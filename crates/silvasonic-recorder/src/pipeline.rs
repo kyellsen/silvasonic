@@ -1244,4 +1244,100 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn r3_xrun_with_backlog_cuts_at_gap_not_consumption_time() {
+        use crate::capture::mock_sine_sample_i16;
+        use crate::wav::read_wav_file;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let sr = 48_000u32;
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            sample_rate_hz: sr,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 2, // 96_000 frames per segment
+            output_format: OutputFormat::Wav,
+            raw_enabled: true,
+            processed_enabled: false,
+            fast_mock: true,
+            ..Default::default()
+        };
+
+        // 3.0 s pre-gap backlog (144_000 frames), then XRUN loses 0.3 s (14_400 frames),
+        // then 1.0 s post-gap (48_000 frames starting at phase 158_400).
+        let pre_frames = 144_000u64;
+        let lost_frames = 14_400u64;
+        let post_frames = 48_000u64;
+
+        let (mut prod, cons) = create_sample_ring(SampleFormat::S16LE, 240_000);
+        let pre_samples: Vec<i16> = (0..pre_frames)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+        assert_eq!(prod.push_i16(&pre_samples), 0);
+
+        let counters = Arc::new(CaptureCounters::default());
+        counters.overruns.fetch_add(1, Ordering::Relaxed);
+
+        let post_samples: Vec<i16> = (pre_frames + lost_frames
+            ..pre_frames + lost_frames + post_frames)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+        assert_eq!(prod.push_i16(&post_samples), 0);
+        drop(prod);
+
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let health = HealthState::new_from_config(&cfg);
+        let last_promo = Arc::new(AtomicU64::new(0));
+
+        run_writer_loop(
+            &cfg,
+            cons,
+            "1a2b3c4d".to_string(),
+            1_765_310_400,
+            true,
+            Instant::now(),
+            &stats,
+            &health,
+            &last_promo,
+            &counters,
+            None,
+        )
+        .expect("writer exits cleanly");
+
+        let mut files: Vec<_> = std::fs::read_dir(tmp.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        // Expect 3 segments: [0..96_000] (2.0s), [96_000..144_000] (1.0s cut at gap),
+        // [158_400..206_400] (1.0s after gap) — NEVER 2 spliced full segments!
+        assert_eq!(
+            files.len(),
+            3,
+            "XRUN at 3.0s must cut segment 1 at 1.0s and start segment 2 after gap, got {files:?}"
+        );
+        let seg0 = read_wav_file(&files[0]).unwrap();
+        let seg1 = read_wav_file(&files[1]).unwrap();
+        let seg2 = read_wav_file(&files[2]).unwrap();
+        assert_eq!(seg0.samples.len(), 96_000);
+        assert_eq!(seg1.samples.len(), 48_000);
+        assert_eq!(seg2.samples.len(), 48_000);
+        for (i, &s) in seg1.samples.iter().enumerate() {
+            assert_eq!(s, i32::from(mock_sine_sample_i16(96_000 + i as u64, sr)));
+        }
+        for (i, &s) in seg2.samples.iter().enumerate() {
+            assert_eq!(
+                s,
+                i32::from(mock_sine_sample_i16(
+                    pre_frames + lost_frames + i as u64,
+                    sr
+                ))
+            );
+        }
+    }
 }

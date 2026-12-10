@@ -1229,3 +1229,101 @@ fn r2_health_and_status_turn_unhealthy_after_segment_plus_ten_seconds() {
     let _ = srv.join();
     let _ = hb.join();
 }
+
+#[test]
+fn r3_ring_overflow_cuts_segment_and_never_splices_audio() {
+    // 1 s ring buffer with a 2.5 s disk stall on segment 0 (2 s segments at 48 kHz):
+    // ring MUST overflow during the stall, and no promoted segment may contain a
+    // silent splice across the dropped samples.
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let cfg = RecorderConfig {
+        workspace: dir.path().to_path_buf(),
+        mock_source: true,
+        fast_mock: false,
+        sample_rate_hz: 48_000,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        raw_enabled: true,
+        processed_enabled: false,
+        segment_duration_s: 2,
+        ring_buffer_s: 1,
+        output_format: OutputFormat::Flac,
+        oneshot_segments: Some(3), // 6 s total captured (288_000 frames)
+        inject_write_delay_ms: 2_500,
+        watchdog_stall_timeout_s: 20.0,
+        redis_url: None,
+        ..Default::default()
+    };
+
+    let health = HealthState::new_from_config(&cfg);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+
+    let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    raw_files.sort();
+    assert!(
+        raw_files.len() >= 3,
+        "expected overflow to split segment around gap, got {} files",
+        raw_files.len()
+    );
+
+    let total_captured_frames = 3 * 2 * 48_000usize;
+    let mut total_recorded_frames = 0usize;
+    let mut search_from = 0usize;
+
+    for p in &raw_files {
+        verify_flac_with_cli(p);
+        let pcm = decode_flac_to_pcm_i16(p);
+        assert!(!pcm.is_empty());
+        total_recorded_frames += pcm.len();
+
+        // Find the exact capture frame index where this segment starts, then verify
+        // EVERY sample in this segment is contiguous (zero silent splices inside!).
+        let probe_len = pcm.len().min(64);
+        let base_idx = (search_from..=total_captured_frames.saturating_sub(probe_len))
+            .find(|&start| {
+                (0..probe_len).all(|k| pcm[k] == mock_sine_sample_i16((start + k) as u64, 48_000))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "segment {} does not start with valid mock sine from {search_from}",
+                    p.display()
+                )
+            });
+
+        for (i, &sample) in pcm.iter().enumerate() {
+            let expected = mock_sine_sample_i16((base_idx + i) as u64, 48_000);
+            assert_eq!(
+                sample,
+                expected,
+                "silent splice / discontinuity inside segment {} at local frame {i} (global {})",
+                p.display(),
+                base_idx + i
+            );
+        }
+        search_from = base_idx + pcm.len();
+    }
+
+    let actually_lost_frames = total_captured_frames - total_recorded_frames;
+    assert!(
+        actually_lost_frames > 10_000,
+        "test must actually trigger ring overflow (lost_frames={actually_lost_frames})"
+    );
+    let expected_missing_s = (actually_lost_frames as f64) / 48_000.0;
+    let short = stats.short_segments_json();
+    let reported_missing_s = short["raw"]["missing_s"]
+        .as_f64()
+        .expect("short_segments.raw.missing_s must be reported");
+    assert!(
+        (reported_missing_s - expected_missing_s).abs() < 0.05,
+        "reported missing_s ({reported_missing_s:.3}s) must equal actual lost audio ({expected_missing_s:.3}s)"
+    );
+}
