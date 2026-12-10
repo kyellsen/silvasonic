@@ -1035,6 +1035,11 @@ fn validate_ymd_hms(
 }
 
 fn parse_filename_timestamp_to_rfc3339(ts: &str) -> Result<String, ContractError> {
+    if !ts.is_ascii() {
+        return Err(ContractError::new(format!(
+            "invalid segment filename timestamp '{ts}'"
+        )));
+    }
     let bytes = ts.as_bytes();
     if bytes.len() != 20
         || bytes[4] != b'-'
@@ -1061,6 +1066,11 @@ fn parse_filename_timestamp_to_rfc3339(ts: &str) -> Result<String, ContractError
 }
 
 pub fn parse_rfc3339_utc_to_unix_ns(s: &str) -> Result<i128, ContractError> {
+    if !s.is_ascii() {
+        return Err(ContractError::new(format!(
+            "invalid RFC 3339 timestamp '{s}'"
+        )));
+    }
     let bytes = s.as_bytes();
     if bytes.len() < 20
         || bytes[4] != b'-'
