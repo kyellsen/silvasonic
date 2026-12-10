@@ -1,4 +1,4 @@
-"""Detections: ``GET /detections``, its export, ``GET /detections/{detection_id}`` and its clip.
+"""Detections: ``GET /detections``, export, ``GET``/``PATCH /detections/{detection_id}`` and clip.
 
 ``/detections/export`` is registered before ``/detections/{detection_id}``:
 the first route whose path matches answers, and ``export`` is no UUID.
@@ -24,6 +24,7 @@ from silvasonic.api.export import (
     FORMATS,
     TIME_ORDER_MIN_ROWS,
     ExportFormat,
+    ExportRow,
     SlotResponse,
     encode_chunks,
 )
@@ -35,6 +36,7 @@ from silvasonic.api.media import (
     media_unavailable,
     resolve,
 )
+from silvasonic.api.writes import Writers, audit, write
 from silvasonic.apikit.pagination import SortOrder, count_up_to, fetch_chunks, fetch_page
 from silvasonic.apikit.params import (
     DEFAULT_LIMIT,
@@ -50,7 +52,7 @@ from silvasonic.apikit.params import (
     parse_uuids,
     split_list,
 )
-from silvasonic.apikit.problems import ApiError, not_found
+from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.database.models import AnalysisModel, Detection, Recording, Species
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
@@ -108,6 +110,7 @@ def statement() -> Select[*tuple[Any, ...]]:
             Recording.clock_synced,
             Species.scientific_name,
             Species.common_names,
+            Species.category,
             AnalysisModel.version.label("model_version"),
         )
         .join(Recording, Recording.id == Detection.recording_id)
@@ -340,7 +343,7 @@ async def export_detections(
             chunk=CHUNK_ROWS,
             limit=limit,
             key_of=lambda row: sort_key("started_at", row.Detection),
-            item_of=lambda row: detection_of(row, languages),
+            item_of=lambda row: ExportRow(detection_of(row, languages), row.category),
         )
         stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
         return SlotResponse(
@@ -362,6 +365,107 @@ async def export_detections(
         raise
 
 
+#: Columns of ``detections`` audited when a review changes them.
+REVIEW_AUDITED = ("review_state", "corrected_species_id", "review_note")
+
+
+@dataclass(frozen=True)
+class StoredReview:
+    """The review columns of a detection row before a patch."""
+
+    review_state: str
+    corrected_species_id: str | None
+    review_note: str | None
+    reviewed_at: datetime | None
+    reviewed_by: uuid.UUID | None
+
+
+def plan_review(
+    stored: StoredReview,
+    review: v1.DetectionReview,
+    *,
+    now: datetime,
+    reviewer_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    """Validate a review merge patch against ``stored`` and return changed columns.
+
+    Rules:
+    - ``reviewed_at`` and ``reviewed_by`` are read-only (server-owned).
+    - ``unreviewed`` clears ``corrected_species_id``, ``review_note``,
+      ``reviewed_at`` and ``reviewed_by``; sending a non-null correction or
+      note alongside ``unreviewed`` is refused (``422``).
+    - ``confirmed`` with a ``corrected_species_id`` (sent or preserved from
+      a previous correction) is refused (``422``).
+    - Repeating the same state, correction and note changes nothing (keeping
+      ``reviewed_at`` and ``reviewed_by`` intact).
+    """
+    fields = review.model_fields_set
+    if "reviewed_at" in fields:
+        raise invalid_parameter(
+            "/review/reviewed_at",
+            "not_allowed",
+            "reviewed_at is set by the server and cannot be written.",
+        )
+    if "reviewed_by" in fields:
+        raise invalid_parameter(
+            "/review/reviewed_by",
+            "not_allowed",
+            "reviewed_by is set by the server and cannot be written.",
+        )
+
+    if review.state == "unreviewed":
+        if "corrected_species_id" in fields and review.corrected_species_id is not None:
+            raise invalid_parameter(
+                "/review/corrected_species_id",
+                "not_allowed",
+                "An unreviewed detection carries no corrected species.",
+            )
+        if "note" in fields and review.note is not None:
+            raise invalid_parameter(
+                "/review/note",
+                "not_allowed",
+                "An unreviewed detection carries no review note.",
+            )
+        desired: dict[str, Any] = {
+            "review_state": "unreviewed",
+            "corrected_species_id": None,
+            "review_note": None,
+            "reviewed_at": None,
+            "reviewed_by": None,
+        }
+    else:
+        corrected = (
+            review.corrected_species_id
+            if "corrected_species_id" in fields
+            else stored.corrected_species_id
+        )
+        note = review.note if "note" in fields else stored.review_note
+        if review.state == "confirmed" and corrected is not None:
+            raise invalid_parameter(
+                "/review/corrected_species_id",
+                "not_allowed",
+                "A confirmed detection carries no corrected species; reject it to name "
+                "another species, or pass null to clear an earlier correction.",
+            )
+        same_review = (
+            review.state == stored.review_state
+            and corrected == stored.corrected_species_id
+            and note == stored.review_note
+            and stored.reviewed_at is not None
+        )
+        if same_review:
+            return {}
+        desired = {
+            "review_state": review.state,
+            "corrected_species_id": corrected,
+            "review_note": note,
+            "reviewed_at": now,
+            "reviewed_by": reviewer_id,
+        }
+
+    return {field: value for field, value in desired.items() if getattr(stored, field) != value}
+
+
 @router.get(
     "/detections/{detection_id}", response_model=v1.Detection, dependencies=[VARY_ON_LANGUAGE]
 )
@@ -373,6 +477,51 @@ async def get_detection(
     if row is None:
         raise not_found("detection", detection_id)
     return detection_of(row, parse_accept_language(accept_language))
+
+
+@router.patch(
+    "/detections/{detection_id}", response_model=v1.Detection, dependencies=[VARY_ON_LANGUAGE]
+)
+async def review_detection(
+    detection_id: uuid.UUID,
+    update: v1.DetectionUpdate,
+    writers: Writers,
+    accept_language: AcceptLanguage = None,
+) -> v1.Detection:
+    """Confirm, reject or correct a detection (RFC 7396 merge patch)."""
+    now = datetime.now(UTC)
+    languages = parse_accept_language(accept_language)
+    async with write(writers) as writer:
+        row = (await writer.execute(statement().where(Detection.id == detection_id))).first()
+        if row is None:
+            raise not_found("detection", detection_id)
+        detection: Detection = row.Detection
+        stored = StoredReview(
+            review_state=detection.review_state,
+            corrected_species_id=detection.corrected_species_id,
+            review_note=detection.review_note,
+            reviewed_at=detection.reviewed_at,
+            reviewed_by=detection.reviewed_by,
+        )
+        changes = plan_review(stored, update.review, now=now, reviewer_id=None)
+        corrected = changes.get("corrected_species_id")
+        if corrected is not None and await writer.get(Species, corrected) is None:
+            raise invalid_parameter(
+                "/review/corrected_species_id",
+                "unknown_species",
+                "The station has no species with this id.",
+            )
+        for field, value in changes.items():
+            setattr(detection, field, value)
+        if changes:
+            await writer.flush()
+        answer = detection_of(row, languages)
+    for field in sorted(REVIEW_AUDITED):
+        if field in changes:
+            audit(
+                "detection", str(detection_id), field, getattr(stored, field), changes[field], now
+            )
+    return answer
 
 
 @router.api_route(

@@ -35,6 +35,7 @@ test("the menu downloads the detections of the list with the page's filters", as
     species_id: SPECIES,
     microphone_id: MICROPHONE,
     min_confidence: "0.7",
+    review_state: "unreviewed,confirmed",
   });
 });
 

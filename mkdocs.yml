@@ -107,6 +107,7 @@ nav:
       - "ADR-0048: Network Setup of a Station — Wi-Fi": adr/0048-network-setup-wifi.md
       - "ADR-0049: Reference Hardware, Storage Media and Platforms": adr/0049-reference-hardware-media-and-platforms.md
       - "ADR-0050: Fleet Platform Identity, Tenancy and Remote Access": adr/0050-fleet-platform-identity-and-tenancy.md
+      - "ADR-0053: Environmental Data Model and Sources": adr/0053-environmental-data-model-and-sources.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
       - "Milestone v0.2.0": development/milestones/milestone_0_2_0.md
@@ -127,7 +128,9 @@ nav:
       - "Milestone v0.13.0": development/milestones/milestone_0_13_0.md
       - "Milestone v0.14.0": development/milestones/milestone_0_14_0.md
       - "Milestone v0.15.0": development/milestones/milestone_0_15_0.md
+      - "Milestone v0.16.0": development/milestones/milestone_0_16_0.md
       - "Milestone v1.0.0": development/milestones/milestone_1_0_0.md
+      - "Milestone v1.2.0": development/milestones/milestone_1_2_0.md
       - "Milestone Fleet Stage 1": development/milestones/milestone_fleet_stage_1.md
       - Milestone Template: development/milestones/_template.md
       - Commit Message Guidelines: development/commit.md

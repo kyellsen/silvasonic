@@ -5,7 +5,7 @@
 import { API_BASE } from "#lib/api/client.ts";
 import type { paths } from "#lib/api/schema.d.ts";
 import type { TimeWindow } from "#lib/range/range.ts";
-import { categoryOf, type Filters } from "./filters.ts";
+import { categoryOf, type Filters, reviewStateParam } from "./filters.ts";
 
 export const EXPORT_FORMATS = ["csv", "ndjson"] as const;
 export type ExportFormat = (typeof EXPORT_FORMATS)[number];
@@ -34,6 +34,7 @@ export function exportQuery(
     species_id: filters.species ? [filters.species] : undefined,
     microphone_id: filters.microphone ? [filters.microphone] : undefined,
     min_confidence: filters.confidence ?? undefined,
+    review_state: reviewStateParam(filters.review),
   };
 }
 

@@ -4,7 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -208,6 +208,7 @@ class TestSeasonalMask:
             patch.object(service, "_refresh_config"),
             patch.object(service, "_previous_segment_path", return_value=None),
             patch.object(service, "_process_recording", side_effect=process) as mock_process,
+            patch.object(service, "_finish_recording", new=AsyncMock()),
             patch.object(
                 service, "_get_allowed_species_mask", return_value=(np.array([True]), True)
             ) as mock_mask,

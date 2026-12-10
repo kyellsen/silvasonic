@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import itertools
 import os
@@ -458,6 +459,40 @@ class TestModelStart:
         await service.run()
         assert pull.model.await_count == 2
         pull.claim.assert_awaited()
+
+    async def test_shutdown_during_model_registration_retry_ends_run_within_half_second(
+        self, tmp_path: Path, fake_classifier: Any, pull: SimpleNamespace
+    ) -> None:
+        """Shutdown requested during the DB retry wait ends run() at once."""
+        failed = asyncio.Event()
+
+        async def fail_register(_info: Any) -> str:
+            failed.set()
+            raise OperationalError(
+                "INSERT INTO analysis_models", {}, Exception("database is locked")
+            )
+
+        pull.model.side_effect = fail_register
+        service = _service(tmp_path, model=fake_classifier())
+        service.env_settings.DB_RETRY_INTERVAL_S = 30.0
+
+        task = asyncio.create_task(service.run())
+        try:
+            await asyncio.wait_for(failed.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            assert not task.done(), "run() should still be waiting to retry model registration"
+            started = time.monotonic()
+            service._shutdown_event.set()
+            await asyncio.wait_for(task, timeout=0.5)
+            assert time.monotonic() - started < 0.5
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        assert pull.model.await_count == 1
+        pull.claim.assert_not_called()
 
 
 @pytest.mark.unit

@@ -42,7 +42,11 @@ from silvasonic.core.schemas.alerts import Severity
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.cloud_sync import CONFIG_SCHEMAS
 from silvasonic.core.schemas.settings import SETTINGS_SECTIONS
-from silvasonic.core.schemas.species import SPECIES_CATEGORIES
+from silvasonic.core.schemas.species import (
+    CATEGORY_VALIDATIONS,
+    SPECIES_CATEGORIES,
+    SpeciesRecordType,
+)
 
 API_DIR = Path(__file__).resolve().parents[4] / "docs" / "api"
 STATION_DOC = "openapi.yaml"
@@ -63,6 +67,8 @@ DUMPED_WITHOUT_NONE: dict[type[BaseModel], str] = {
 #: schema (or ``Schema.property``) that lists them.
 VOCABULARIES: dict[str, frozenset[str]] = {
     "SpeciesCategory": SPECIES_CATEGORIES,
+    "SpeciesRecordType": frozenset(get_args(SpeciesRecordType)),
+    "CategoryValidation": CATEGORY_VALIDATIONS,
     "Analyzer": frozenset(ANALYZER_MODULES),
     "Severity": frozenset(get_args(Severity.__value__)),
     # ``station`` is a stored section served by ``/station``, not ``/settings``.
@@ -81,6 +87,18 @@ KNOWN: dict[str, str] = {
     ),
     "SettingsSectionName: values only in the contract ['notifications', 'weather'], "
     "only in core []": "planned modules; each brings its section and model with it",
+    "ApiToken: fields only in the model ['scopes']": (
+        "B1-F12 read-only personal token scope added in sign-in part 1; "
+        "docs/api/openapi.yaml is updated in part 2"
+    ),
+    "ApiTokenCreate: fields only in the model ['scopes']": (
+        "B1-F12 read-only personal token scope added in sign-in part 1; "
+        "docs/api/openapi.yaml is updated in part 2"
+    ),
+    "ApiTokenCreated: fields only in the model ['scopes']": (
+        "B1-F12 read-only personal token scope added in sign-in part 1; "
+        "docs/api/openapi.yaml is updated in part 2"
+    ),
 }
 
 

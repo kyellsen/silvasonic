@@ -291,6 +291,37 @@ class TestStatistics:
         cells = stats.heatmap([(hour, 3)], ZoneInfo("Europe/Berlin"))
         assert [(c.date, c.hour, c.detection_count) for c in cells] == [("2026-11-10", 7, 3)]
 
+    def test_category_stats_query_reads_rollups_joined_to_species_not_detections(self) -> None:
+        """``GET /stats/categories`` is one query on ``detection_rollups`` joined to ``species``."""
+        conditions = stats.rollup_conditions(0, HOUR_US, (), (), (), models=["m-1"])
+        sql = _sql(stats.category_stats_statement(conditions))
+        assert (
+            "FROM detection_rollups JOIN species ON species.id = detection_rollups.species_id"
+            in sql
+        )
+        assert "FROM detections" not in sql
+        assert "JOIN detections" not in sql
+
+    def test_category_stats_orders_and_deduplicates_across_models(self) -> None:
+        """Categories follow ``SpeciesCategory`` order; shared species count once."""
+        rows = [
+            ("environment", "engine", 2),
+            ("dragon", "smaug", 1),
+            ("bird", "turdus-merula", 3),
+            ("bird", "turdus-merula", 2),  # second analyzer reporting the same species
+            ("insect", "gryllus-campestris", 4),
+        ]
+        items = stats.category_stats(rows)
+        assert [
+            (i.category, i.record_type, i.detection_count, i.species_count, i.validation)
+            for i in items
+        ] == [
+            ("bird", "species", 5, 1, "benchmarked"),
+            ("insect", "species", 4, 1, "unvalidated"),
+            ("environment", "sound_class", 2, 1, "unvalidated"),
+            ("dragon", "species", 1, 1, "unvalidated"),
+        ]
+
 
 @pytest.mark.unit
 class TestStorage:

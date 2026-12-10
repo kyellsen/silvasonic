@@ -12,6 +12,7 @@ import {
   NO_FILTERS,
   narrows,
   parseFilters,
+  reviewStateParam,
   roundConfidence,
   speciesCategories,
   tabSearch,
@@ -33,20 +34,23 @@ describe("parseFilters", () => {
   it("reads every filter", () => {
     expect(
       parse(
-        `group=birds&species=turdus-merula&microphone=${MICROPHONE}&confidence=0.7&sort=confidence`,
+        `group=birds&species=turdus-merula&microphone=${MICROPHONE}&confidence=0.7&review=confirmed&sort=confidence`,
       ),
     ).toEqual({
       group: "birds",
       species: "turdus-merula",
       microphone: MICROPHONE,
       confidence: 0.7,
+      review: "confirmed",
       sort: "confidence",
     });
   });
 
   it("takes what it cannot read as no filter", () => {
     expect(
-      parse("group=fish&species=Turdus%20merula&microphone=1&confidence=0.33&sort=name"),
+      parse(
+        "group=fish&species=Turdus%20merula&microphone=1&confidence=0.33&review=maybe&sort=name",
+      ),
     ).toEqual(NO_FILTERS);
   });
 });
@@ -71,6 +75,7 @@ describe("withFilters", () => {
       species: "bubo-bubo",
       microphone: MICROPHONE,
       confidence: 0.5,
+      review: "rejected",
       sort: "oldest",
     };
     expect(parseFilters(withFilters(new URLSearchParams(), filters))).toEqual(filters);
@@ -85,16 +90,30 @@ describe("the filters as a whole", () => {
       filtersKey({ ...NO_FILTERS, species: "bubo-bubo" }),
       filtersKey({ ...NO_FILTERS, microphone: MICROPHONE }),
       filtersKey({ ...NO_FILTERS, confidence: 0.5 }),
+      filtersKey({ ...NO_FILTERS, review: "all" }),
+      filtersKey({ ...NO_FILTERS, review: "rejected" }),
       filtersKey({ ...NO_FILTERS, sort: "oldest" }),
     ]);
-    expect(keys.size).toBe(6);
+    expect(keys.size).toBe(8);
   });
 
-  it("narrow the list by anything but the order", () => {
+  it("narrow the list by anything but the order and showing all review states", () => {
     expect(narrows(NO_FILTERS)).toBe(false);
     expect(narrows({ ...NO_FILTERS, sort: "confidence" })).toBe(false);
+    expect(narrows({ ...NO_FILTERS, review: "all" })).toBe(false);
+    expect(narrows({ ...NO_FILTERS, review: "rejected" })).toBe(true);
+    expect(narrows({ ...NO_FILTERS, review: "confirmed" })).toBe(true);
+    expect(narrows({ ...NO_FILTERS, review: "unreviewed" })).toBe(true);
     expect(narrows({ ...NO_FILTERS, group: "bats" })).toBe(true);
     expect(narrows({ ...NO_FILTERS, confidence: 0.5 })).toBe(true);
+  });
+
+  it("maps review filters to the API review_state query parameter", () => {
+    expect(reviewStateParam("active")).toEqual(["unreviewed", "confirmed"]);
+    expect(reviewStateParam("all")).toBeUndefined();
+    expect(reviewStateParam("unreviewed")).toEqual(["unreviewed"]);
+    expect(reviewStateParam("confirmed")).toEqual(["confirmed"]);
+    expect(reviewStateParam("rejected")).toEqual(["rejected"]);
   });
 
   it("map a group to the species category of the contract", () => {

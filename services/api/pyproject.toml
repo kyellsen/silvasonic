@@ -8,6 +8,7 @@ description = "Silvasonic Station API — the /api/v1 contract over HTTP (ADR-00
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "argon2-cffi>=25.1.0",  # Argon2id password hashing (ADR-0034)
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "numpy>=2.0",  # Spectrograms; 2.0 transforms in single precision
