@@ -174,6 +174,13 @@ impl RecordingStats {
             .total_overruns
     }
 
+    pub fn total_not_durable(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_not_durable
+    }
+
     pub fn short_segments_json(&self) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = Map::new();

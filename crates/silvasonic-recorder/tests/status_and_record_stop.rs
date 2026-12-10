@@ -200,7 +200,6 @@ fn a3_process_counters_survive_in_process_reinitialization() {
         rescued_damaged_segments: 1,
         rescued_replaced_frames: 1024,
         rescued_replaced_ms: 21,
-        ..RescueReport::default()
     });
 
     // Simulate N-5 config reload & standby -> recording cycle inside same process
@@ -329,6 +328,7 @@ fn record_stop_maps_every_systemd_result_and_preserves_same_start_stopped_status
 fn r4_golden_status_files_match_rust_output_without_drift() {
     let examples_dir = repo_root().join("contracts/service-status/examples");
     let goldens = build_golden_status_docs();
+    let update = std::env::var("SILVASONIC_UPDATE_GOLDEN").as_deref() == Ok("1");
 
     for (filename, expected_doc) in goldens {
         let expected_json: Value = serde_json::to_value(&expected_doc).unwrap();
@@ -340,6 +340,9 @@ fn r4_golden_status_files_match_rust_output_without_drift() {
         assert_eq!(parsed.version.as_deref(), Some("0.13.0+01234567"));
 
         let path = examples_dir.join(&filename);
+        if update {
+            fs::write(&path, &expected_pretty).unwrap();
+        }
         let disk_raw = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("missing R4 golden file {}: {e}", path.display()));
         let disk_json: Value = serde_json::from_str(&disk_raw).unwrap();
