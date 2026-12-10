@@ -32,11 +32,12 @@ from silvasonic.api.auth.tokens import (
     create_personal_token,
     issue_fleet_agent_token,
     revoke_api_token,
+    touch_token_last_used,
     verify_api_token,
 )
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
-from silvasonic.core.database.models.auth import AuditLog
+from silvasonic.core.database.models.auth import ApiToken, AuditLog
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy import event, select
@@ -394,6 +395,33 @@ class TestApiTokensAndScopes:
                 create_personal_token(db, admin, name="bad", role=bad_role, now=T0)
             assert exc.value.status == 422
             assert exc.value.code == "validation_failed"
+
+    async def test_touch_token_last_used_refuses_revoked_and_expired_tokens(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+    ) -> None:
+        """touch_token_last_used() must not stamp revoked or expired tokens (R2-F4)."""
+        _, _, writers = db_pair
+        user = await _add_user(writers, username="touch-tok", password="fake-touch-pass-1234")
+
+        async with write(writers) as db:
+            revoked_row, _ = create_personal_token(db, user, name="rev", role="viewer", now=T0)
+            expired_row, _ = create_personal_token(
+                db, user, name="exp", role="viewer", expires_at=T0 + timedelta(hours=1), now=T0
+            )
+            await db.flush()
+            assert await revoke_api_token(db, revoked_row.id, now=T0 + timedelta(minutes=10))
+
+        after_both = T0 + timedelta(hours=2)
+        async with write(writers) as db:
+            assert await touch_token_last_used(db, revoked_row.id, now=after_both) is False
+            assert await touch_token_last_used(db, expired_row.id, now=after_both) is False
+
+        async with writers() as db:
+            rev_db = await db.get(ApiToken, revoked_row.id)
+            exp_db = await db.get(ApiToken, expired_row.id)
+            assert rev_db is not None and rev_db.last_used_at is None
+            assert exp_db is not None and exp_db.last_used_at is None
 
 
 @pytest.mark.integration
