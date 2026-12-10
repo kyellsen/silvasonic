@@ -312,6 +312,56 @@ test("account security manages password, active sessions, and API tokens", async
   await expect(page.getByTestId("tokens-none")).toBeVisible();
 });
 
+test("changing the password reloads sessions once without looping", async ({ page }) => {
+  const current: Schemas["Session"] = {
+    ...makeSession(ADMIN_USER, "00000000-0000-4000-8000-000000000100"),
+    client: { user_agent: "Firefox 132 on Linux", ip: "198.51.100.10" },
+  };
+  let sessionReads = 0;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await setupAuthPlayback(page, { session: current });
+
+  await page.route("**/api/v1/auth/password", async (route) => {
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.route("**/api/v1/auth/sessions", async (route) => {
+    if (route.request().method() === "GET") sessionReads += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [current], next_cursor: null }),
+    });
+  });
+
+  await page.route("**/api/v1/auth/tokens**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+
+  await page.goto("/account");
+  await expect(page.getByTestId("session-row")).toHaveCount(1);
+  expect(sessionReads).toBe(1);
+
+  await page.getByTestId("password-current").fill("old-password-123");
+  await page.getByTestId("password-new").fill("brand-new-password-456");
+  await page.getByTestId("password-confirm").fill("brand-new-password-456");
+  await page.getByTestId("password-submit").click();
+  await expect(page.getByTestId("password-notice")).toContainText("Password changed");
+
+  // Wait 5 s after the password change: a reactive loop in SessionsPanel keeps
+  // re-requesting GET /api/v1/auth/sessions on every round trip instead of
+  // stopping after the initial mount read and one post-change reload.
+  await page.waitForTimeout(5_000);
+  expect(pageErrors).toEqual([]);
+  expect(sessionReads).toBeLessThanOrEqual(2);
+});
+
 test("admin manages users and views filtered audit log", async ({ page }) => {
   let usersList: Schemas["User"][] = [ADMIN_USER, VIEWER_USER];
 
