@@ -12,10 +12,12 @@ const STALE: Stale = { asOf: new Date("2026-12-05T18:49:00Z"), reason: { kind: "
 const PROBLEM: QueryState<never> = {
   kind: "problem",
   problem: {
-    type: "https://docs.silvasonic.de/api/problems#internal_error",
     title: "Internal Server Error",
     status: 500,
     code: "internal_error",
+    detail: null,
+    request_id: null,
+    extra: {},
   },
 };
 

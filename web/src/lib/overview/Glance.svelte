@@ -16,6 +16,12 @@ import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { cleanupForecast } from "#lib/station/forecast.ts";
 import Tile from "./Tile.svelte";
+import {
+  recordingTileState,
+  storageTileState,
+  type TileState,
+  uploadTileState,
+} from "./tile-states.ts";
 
 let {
   summary,
@@ -39,6 +45,67 @@ let switchedOn = $derived(
     (microphone) => microphone.enabled && microphone.enrollment_state === "enrolled",
   ).length ?? null,
 );
+
+function recordingBadge(
+  query: QueryState<Schemas["StationStatus"]>,
+): { state: TileState; label: string } | undefined {
+  if (query.kind === "loading") return undefined;
+  const state = recordingTileState(query);
+  if (query.kind === "ok" && query.stale) return { state, label: m.overview_state_stale() };
+  switch (state) {
+    case "ok":
+      return { state, label: m.overview_state_ok() };
+    case "warning":
+      return { state, label: m.overview_state_warning() };
+    case "critical":
+      return { state, label: m.overview_recording_stopped() };
+    case "neutral":
+      return { state, label: m.overview_recording_none_expected() };
+    case "unknown":
+      return { state, label: m.overview_state_unknown() };
+  }
+}
+
+function storageBadge(
+  query: QueryState<Schemas["Storage"]>,
+): { state: TileState; label: string } | undefined {
+  if (query.kind === "loading") return undefined;
+  const state = storageTileState(query);
+  if (query.kind === "ok" && !query.stale) {
+    return { state, label: retentionLabel(query.data.retention_level) };
+  }
+  return {
+    state,
+    label:
+      query.kind === "ok" && query.stale ? m.overview_state_stale() : m.overview_state_unknown(),
+  };
+}
+
+function uploadBadge(
+  query: QueryState<Schemas["SyncStatus"]>,
+): { state: TileState; label: string } | undefined {
+  if (query.kind === "loading") return undefined;
+  const state = uploadTileState(query);
+  if (query.kind === "ok" && !query.stale) {
+    const { state: syncState, pending_count } = query.data;
+    if (syncState === "idle" && pending_count !== null && pending_count > 0) {
+      return { state, label: m.overview_upload_waiting() };
+    }
+    if (syncState === "waiting_for_window") {
+      return { state, label: m.overview_upload_window() };
+    }
+    return { state, label: syncStateLabel(syncState) };
+  }
+  return {
+    state,
+    label:
+      query.kind === "ok" && query.stale ? m.overview_state_stale() : m.overview_state_unknown(),
+  };
+}
+
+let recordingStatus = $derived(recordingBadge(station.status.state));
+let storageStatus = $derived(storageBadge(storage));
+let uploadStatus = $derived(uploadBadge(station.sync.state));
 </script>
 
 <section aria-labelledby="glance-title">
@@ -48,6 +115,7 @@ let switchedOn = $derived(
       label={m.status_recording()}
       follows="now"
       href={range.href("/station")}
+      status={recordingStatus}
       testid="tile-recording"
     >
       <QueryView
@@ -90,6 +158,7 @@ let switchedOn = $derived(
       label={m.storage_title()}
       follows="now"
       href={range.href("/station/storage")}
+      status={storageStatus}
       testid="tile-storage"
     >
       <QueryView state={storage} lines={2}>
@@ -117,6 +186,7 @@ let switchedOn = $derived(
       label={m.status_upload()}
       follows="now"
       href={range.href("/station/storage")}
+      status={uploadStatus}
       testid="tile-upload"
     >
       <QueryView
