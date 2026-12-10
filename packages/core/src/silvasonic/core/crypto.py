@@ -22,6 +22,7 @@ Key generation::
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -74,11 +75,13 @@ def load_encryption_key() -> bytes:
     if cred_dir:
         cred_file = Path(cred_dir) / _CREDENTIAL_NAME
         try:
-            is_file = cred_file.is_file()
+            st = cred_file.stat()
+        except FileNotFoundError:
+            st = None
         except OSError:
             msg = f"Failed to access encryption key at {_CREDENTIALS_DIR_ENV}/{_CREDENTIAL_NAME}."
             raise RuntimeError(msg) from None
-        if is_file:
+        if st is not None and stat.S_ISREG(st.st_mode):
             try:
                 raw = cred_file.read_text(encoding="utf-8").strip()
             except OSError, UnicodeDecodeError:
