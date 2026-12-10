@@ -3,7 +3,7 @@
 // T-2: every visible interactive control has a >= 44 x 44 CSS px hit area on coarse pointers.
 import { expect, type Page, test } from "@playwright/test";
 import { onPhone, playBack, recorded } from "./api.ts";
-import { fleet } from "./fleet.ts";
+import { fleet, healthy, silent as silentStation } from "./fleet.ts";
 import {
   ACTIVE_ALERTS,
   ALL_ROUTES,
@@ -554,7 +554,10 @@ test.describe("phone layout invariants (de)", () => {
           const nameRect = nameEl.getBoundingClientRect();
           const statusRect = statusEl.getBoundingClientRect();
           const wrapped = statusRect.top >= nameRect.bottom - 1;
-          const roomW = wrapped ? rowRect.width : Math.max(0, statusRect.left - rowRect.left);
+          const gapPx = Number.parseFloat(getComputedStyle(li).columnGap) || 0;
+          const roomW = wrapped
+            ? rowRect.width - (nameRect.left - rowRect.left)
+            : Math.max(0, statusRect.left - nameRect.left - gapPx);
           const share = rowRect.width > 0 ? roomW / rowRect.width : 0;
           const truncated = nameEl.scrollWidth > nameEl.clientWidth + 1;
           return {
@@ -568,10 +571,11 @@ test.describe("phone layout invariants (de)", () => {
         });
       });
 
+      expect(rows.length).toBeGreaterThan(0);
       for (const row of rows) {
         if (!row) continue;
         // Readable means either status wrapped onto its own line below (so name has the full row)
-        // or the name keeps >= 60% of the row width without being crushed.
+        // or the name text itself keeps >= 60% of the row width without being crushed.
         if (!row.wrapped && row.share < 60) {
           violations.push(
             `@ ${width}px "${row.name}": ${row.roomW}/${row.rowW}px (${row.share}% < 60%, truncated=${row.truncated})`,
@@ -581,6 +585,80 @@ test.describe("phone layout invariants (de)", () => {
     }
 
     expect(violations, `Crushed microphone names:\n${violations.join("\n")}`).toEqual([]);
+  });
+
+  test("T-5: failed microphone without last_segment_at keeps >= 60% name text room at 360 px", async ({
+    browser,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone console card medium-status check");
+    // Use en-US so "Recording failed" (~105 px) tests the borderline wrap threshold on 360 px.
+    const context = await browser.newContext({
+      viewport: { width: 360, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      locale: "en-US",
+      timezoneId: "Europe/Berlin",
+      baseURL: testInfo.project.use.baseURL,
+    });
+    const page = await context.newPage();
+    try {
+      const baseMic = healthy.report.microphones?.[0] ?? recorded.microphones.items[0];
+      if (!baseMic) throw new Error("recorded fixtures hold no microphone");
+      const failedMic = {
+        ...baseMic,
+        name: "UltraMic384K_EVO 16bit r0",
+        recording: {
+          state: "failed" as const,
+          last_segment_at: null,
+          failure_reason: "device_busy",
+        },
+      };
+      const stationWithFailed = {
+        ...healthy,
+        report: { ...healthy.report, microphones: [failedMic] },
+      };
+      await playBack(page, {
+        ...fleet,
+        "/stations": { items: [stationWithFailed, silentStation], next_cursor: null },
+      });
+      await page.goto("/stations");
+      await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+      await settleLayout(page);
+
+      const row = await page.evaluate(() => {
+        const items = [
+          ...document.querySelectorAll<HTMLLIElement>(
+            '[data-testid="fleet-station-microphones"] li',
+          ),
+        ];
+        const li = items.find((item) => item.textContent?.includes("UltraMic384K_EVO"));
+        if (!li) return null;
+        const rowRect = li.getBoundingClientRect();
+        const nameEl = li.querySelector<HTMLElement>(".truncate");
+        const statusEl = li.lastElementChild as HTMLElement | null;
+        if (!nameEl || !statusEl) return null;
+        const nameRect = nameEl.getBoundingClientRect();
+        const statusRect = statusEl.getBoundingClientRect();
+        const wrapped = statusRect.top >= nameRect.bottom - 1;
+        const share = rowRect.width > 0 ? nameRect.width / rowRect.width : 0;
+        return {
+          rowW: Math.round(rowRect.width),
+          nameW: Math.round(nameRect.width),
+          share: Math.round(share * 100),
+          wrapped,
+          status: (statusEl.textContent ?? "").trim(),
+        };
+      });
+
+      expect(row).not.toBeNull();
+      if (!row) return;
+      expect(
+        row.wrapped || row.share >= 60,
+        `Name "${row.nameW}/${row.rowW}px" (${row.share}%) beside "${row.status}" must wrap or keep >= 60%`,
+      ).toBe(true);
+    } finally {
+      await context.close();
+    }
   });
 
   test("T-6a: species sort select fits its chosen label without clipping", async ({ page }) => {
