@@ -14,9 +14,17 @@ API gains reaches the fleet without a change here.
     decimals and without the elevation; the exact position stays here.
 *   **The days are read every 15 minutes,** not every minute: they change
     slowly and cost the API the most.
+*   **Station API authentication (ADR-0034 §5.2).**  When a token file is
+    configured, the agent reads it safely, caches the Bearer token in memory,
+    and on HTTP ``401`` re-reads the file once to pick up an atomic rotation.
 """
 
+import contextlib
+import errno
+import os
+import stat
 from datetime import UTC, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -41,6 +49,9 @@ TIMELINE_DAYS = 7
 
 #: Pages of microphones followed at most; a station has a handful.
 MAX_PAGES = 10
+
+#: Maximum bytes read from the station-owned API token file (ADR-0034 §5.2).
+MAX_STATION_TOKEN_BYTES = 4096
 
 
 #: The parts of a report the agent reads, each with the shape the contract gives it.
@@ -98,21 +109,126 @@ def _shaped(part: str, document: Any) -> Any:
     return document
 
 
+def _warn_token_unavailable(path: Path, reason: str) -> None:
+    """Log why the station token file could not be used, never the token itself."""
+    logger.warning("fleet_agent.station_token_unavailable", path=str(path), reason=reason)
+
+
+def read_station_token(path: Path | None) -> str | None:
+    """Read the station-owned API token from ``path``, or ``None`` if unavailable.
+
+    Opens ``path`` with ``O_RDONLY | O_NONBLOCK | O_NOFOLLOW``, verifies that
+    the descriptor is a regular file, reads at most :data:`MAX_STATION_TOKEN_BYTES`
+    bytes, decodes UTF-8, and strips surrounding whitespace.  Missing,
+    symlinked, non-regular, oversized, empty, or unreadable files return
+    ``None`` and log a structured warning without ever logging token contents
+    or prefixes.
+    """
+    if path is None:
+        return None
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            _warn_token_unavailable(path, "not_regular_file")
+            return None
+        if info.st_size > MAX_STATION_TOKEN_BYTES:
+            _warn_token_unavailable(path, "too_large")
+            return None
+        chunks: list[bytes] = []
+        remaining = MAX_STATION_TOKEN_BYTES
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if remaining == 0 and os.read(fd, 1):
+            _warn_token_unavailable(path, "too_large")
+            return None
+    except FileNotFoundError:
+        _warn_token_unavailable(path, "missing")
+        return None
+    except OSError as exc:
+        reason = "symlink" if exc.errno == errno.ELOOP else exc.__class__.__name__
+        _warn_token_unavailable(path, reason)
+        return None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    try:
+        token = b"".join(chunks).decode("utf-8").strip()
+    except UnicodeDecodeError:
+        _warn_token_unavailable(path, "invalid_utf8")
+        return None
+
+    if not token:
+        _warn_token_unavailable(path, "empty")
+        return None
+    if not token.isascii() or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token
+    ):
+        _warn_token_unavailable(path, "invalid_format")
+        return None
+    return token
+
+
 class Collector:
     """Reads the Station API and remembers what a report needs across intervals."""
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
-        """Read through ``client``, whose ``base_url`` is the Station API."""
+    def __init__(self, client: httpx.AsyncClient, token_path: Path | None = None) -> None:
+        """Read through ``client``, whose ``base_url`` is the Station API.
+
+        Args:
+            client: HTTP client targeting the Station API.
+            token_path: Optional path to the station-owned Bearer token file.
+        """
         self._client = client
+        self._token_path = token_path
+        self._token: str | None = None
+        self._token_loaded = False
         self._station: dict[str, Any] | None = None
         self._timeline: dict[str, Any] | None = None
         self._timeline_read_at: datetime | None = None
         self._failing: set[str] = set()
 
+    def _current_token(self) -> str | None:
+        if not self._token_loaded:
+            self._token = read_station_token(self._token_path)
+            self._token_loaded = True
+        return self._token
+
+    def _refresh_token(self) -> str | None:
+        self._token = read_station_token(self._token_path)
+        self._token_loaded = True
+        return self._token
+
+    @staticmethod
+    def _auth_headers(token: str | None) -> dict[str, str] | None:
+        if token is None:
+            return None
+        return {"Authorization": f"Bearer {token}"}
+
     async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         """The JSON document at ``path``, or ``None`` if it cannot be had."""
         try:
-            response = await self._client.get(API_PREFIX + path, params=params)
+            response = await self._client.get(
+                API_PREFIX + path,
+                params=params,
+                headers=self._auth_headers(self._current_token()),
+            )
+            if response.status_code == 401 and self._token_path is not None:
+                refreshed = self._refresh_token()
+                if refreshed is not None:
+                    response = await self._client.get(
+                        API_PREFIX + path,
+                        params=params,
+                        headers=self._auth_headers(refreshed),
+                    )
             response.raise_for_status()
             document = response.json()
         except httpx.HTTPError, ValueError:
