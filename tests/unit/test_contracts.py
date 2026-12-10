@@ -126,6 +126,26 @@ def _station_status_openapi_validator(station_openapi: dict[str, Any]) -> Any:
     )
 
 
+def _fleet_report_openapi_validator(station_openapi: dict[str, Any]) -> Any:
+    fleet_openapi = yaml.safe_load(FLEET_OPENAPI.read_text(encoding="utf-8"))
+    registry = (
+        Registry()
+        .with_resource(
+            "openapi.yaml",
+            Resource.from_contents(station_openapi, default_specification=DRAFT202012),
+        )
+        .with_resource(
+            "fleet-openapi.yaml",
+            Resource.from_contents(fleet_openapi, default_specification=DRAFT202012),
+        )
+    )
+    return Draft202012Validator(
+        {"$ref": "fleet-openapi.yaml#/components/schemas/StationReport"},
+        registry=registry,
+        format_checker=_FORMAT_CHECKER,
+    )
+
+
 @pytest.mark.unit
 class TestContractExport:
     """Checked-in JSON Schemas stay in lockstep with packages/core Pydantic models."""
@@ -284,6 +304,35 @@ class TestFleetReportSharesStationApiStatus:
                 v1.StationStatus.model_validate(status)
                 assert list(openapi_validator.iter_errors(status)) == []
         assert checked_any, "Expected at least one valid fleet-report example with non-null status"
+
+    def test_fleet_examples_and_frozen_fixtures_match_fleet_openapi_contract(
+        self, fleet_schema: dict[str, Any], station_openapi: dict[str, Any]
+    ) -> None:
+        openapi_validator = _fleet_report_openapi_validator(station_openapi)
+        examples_dir = CONTRACTS_DIR / "fleet-report" / "examples"
+        for path in sorted(examples_dir.glob("valid_*.json")):
+            errors = list(openapi_validator.iter_errors(_load_json(path)))
+            assert errors == [], (
+                f"{path.name} failed docs/api/fleet-openapi.yaml StationReport: "
+                f"{[e.message for e in errors]}"
+            )
+        for path in sorted(examples_dir.glob("invalid_*.json")):
+            errors = list(openapi_validator.iter_errors(_load_json(path)))
+            assert len(errors) == 1, (
+                f"{path.name} expected 1 fleet-openapi.yaml error, got {len(errors)}: "
+                f"{[e.message for e in errors]}"
+            )
+
+        frozen_dir = ROOT / "services" / "fleet" / "tests" / "fixtures" / "reports"
+        frozen_files = sorted(frozen_dir.glob("*.json"))
+        assert frozen_files, f"Expected frozen fleet report fixtures under {frozen_dir}"
+        contract_validator = _schema_validator(fleet_schema)
+        for fixture in frozen_files:
+            payload = _load_json(fixture)
+            assert list(contract_validator.iter_errors(payload)) == [], (
+                f"Frozen report fixture {fixture.name} failed fleet-report contract"
+            )
+            StationReport.model_validate(payload)
 
     def test_omitted_protocol_version_defaults_to_current_v1(self) -> None:
         legacy = _load_json(
@@ -457,8 +506,7 @@ class TestContractHygieneAndValidation:
     def test_contract_python_files_pass_ruff_format(self) -> None:
         ruff_bin = Path(sys.executable).parent / "ruff"
         ruff = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
-        if ruff is None:
-            pytest.skip("ruff executable not available")
+        assert ruff is not None, "ruff executable must be installed in the test environment"
         result = subprocess.run(
             [
                 ruff,
@@ -467,6 +515,7 @@ class TestContractHygieneAndValidation:
                 str(ROOT / "packages/core/src/silvasonic/core/schemas"),
                 str(ROOT / "scripts/export_contracts.py"),
                 str(ROOT / "tests/unit/test_contracts.py"),
+                str(ROOT / "tests/unit/test_adr_0042_docs.py"),
             ],
             capture_output=True,
             text=True,
@@ -524,8 +573,14 @@ class TestContractHygieneAndValidation:
             payload = _load_json(example_path)
             errors = list(_schema_validator(schema).iter_errors(payload))
             assert len(errors) == 1, (
-                f"{example_path.name} must isolate a single fault, got {len(errors)}: "
+                f"{example_path.name} must isolate a single schema fault, got {len(errors)}: "
                 f"{[e.message for e in errors]}"
+            )
+            with pytest.raises(ValidationError) as exc_info:
+                spec.model.model_validate(payload)
+            assert exc_info.value.error_count() == 1, (
+                f"{example_path.name} must isolate a single Pydantic fault, "
+                f"got {exc_info.value.error_count()}: {exc_info.value.errors()}"
             )
 
     @pytest.mark.parametrize(
