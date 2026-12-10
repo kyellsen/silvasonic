@@ -1053,16 +1053,24 @@ def _desired_host_files(release_dir: Path, env: StationEnv, owner: OwnerInfo) ->
     return _desired_host_files_from_mapping(files, env, owner)
 
 
-def _load_managed_host_files(root: Path) -> list[str]:
+def _load_managed_host_state(root: Path) -> tuple[list[str], bool]:
     state_path = root / _MANAGED_STATE_REL
     if not state_path.is_file():
-        return []
+        return [], False
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as _exc:
-        return []
+        return [], False
+    if not isinstance(data, dict):
+        return [], False
     files = data.get("files", [])
-    return [str(item) for item in files if isinstance(item, str) and _is_safe_relpath(item)]
+    safe_files = [str(item) for item in files if isinstance(item, str) and _is_safe_relpath(item)]
+    return safe_files, bool(data.get("reloads_pending", False))
+
+
+def _load_managed_host_files(root: Path) -> list[str]:
+    files, _ = _load_managed_host_state(root)
+    return files
 
 
 def apply_host_files(
@@ -1106,9 +1114,9 @@ def apply_host_files(
         if not release_dir.is_dir():
             raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
         desired = _desired_host_files(release_dir, env, owner)
-    previous_managed = set(_load_managed_host_files(root))
+    prev_files, previous_reloads_pending = _load_managed_host_state(root)
+    previous_managed = set(prev_files)
     obsolete = sorted(previous_managed - set(desired))
-    changed = False
 
     # Ensure <data_root>/recorder exists as owner (never mkdir/chown by root; refuse symlinks).
     data_root_dir = under_root(root, env.data_root)
@@ -1130,16 +1138,7 @@ def apply_host_files(
         if not dry_run:
             _ensure_data_root_dir_as_owner(data_root_dir, ["recorder"], owner, mode=0o755)
 
-    # Record the union of previously managed and desired files BEFORE the first write so that
-    # any rollback, retry, or uninstall knows every host file written even on partial failure.
-    state_path = root / _MANAGED_STATE_REL
-    union_managed = sorted(previous_managed | set(desired))
-    pre_state_payload = (
-        json.dumps({"release": current_id, "files": union_managed}, indent=2) + "\n"
-    ).encode("utf-8")
-    if not dry_run and (not state_path.is_file() or state_path.read_bytes() != pre_state_payload):
-        _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0, root=root)
-
+    files_to_write: list[tuple[Path, bytes]] = []
     for rel_path in sorted(desired):
         dest = root / rel_path
         content = desired[rel_path]
@@ -1151,20 +1150,49 @@ def apply_host_files(
             except OSError as _exc:
                 needs_write = True
         if needs_write:
-            changed = True
-            if actions is not None:
-                actions.append(f"write {dest}")
-            if not dry_run:
-                _atomic_write_bytes(dest, content, mode=0o644, uid=0, gid=0, root=root)
+            files_to_write.append((dest, content))
 
+    files_to_remove: list[Path] = []
     for rel_path in obsolete:
         target = root / rel_path
         if target.exists() or target.is_symlink():
-            changed = True
-            if actions is not None:
-                actions.append(f"remove {target}")
-            if not dry_run:
-                target.unlink()
+            files_to_remove.append(target)
+
+    files_changed = bool(files_to_write or files_to_remove)
+    need_reload = files_changed or previous_reloads_pending
+
+    # Record the union of previously managed and desired files (plus reloads_pending) BEFORE
+    # the first write so any rollback, retry, or uninstall knows every host file written and
+    # re-runs pending systemd/udev/tmpfiles reloads after a partial or reload failure.
+    state_path = root / _MANAGED_STATE_REL
+    union_managed = sorted(previous_managed | set(desired))
+    pre_state_payload = (
+        json.dumps(
+            {
+                "release": current_id,
+                "files": union_managed,
+                "reloads_pending": need_reload,
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+    if not dry_run and (
+        need_reload or not state_path.is_file() or state_path.read_bytes() != pre_state_payload
+    ):
+        _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0, root=root)
+
+    for dest, content in files_to_write:
+        if actions is not None:
+            actions.append(f"write {dest}")
+        if not dry_run:
+            _atomic_write_bytes(dest, content, mode=0o644, uid=0, gid=0, root=root)
+
+    for target in files_to_remove:
+        if actions is not None:
+            actions.append(f"remove {target}")
+        if not dry_run:
+            target.unlink()
 
     # Remove empty drop-in directory if no drop-in is shipped.
     dropin_dir = root / _DROPIN_DIR_REL
@@ -1179,10 +1207,18 @@ def apply_host_files(
             pass
 
     state_payload = (
-        json.dumps({"release": current_id, "files": sorted(desired)}, indent=2) + "\n"
+        json.dumps(
+            {
+                "release": current_id,
+                "files": sorted(desired),
+                "reloads_pending": False,
+            },
+            indent=2,
+        )
+        + "\n"
     ).encode("utf-8")
     tmpfiles_entries = sorted(rel for rel in desired if rel.startswith("etc/tmpfiles.d/"))
-    if changed:
+    if need_reload:
         if actions is not None:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
@@ -1201,7 +1237,7 @@ def apply_host_files(
         if not dry_run:
             _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0, root=root)
 
-    return changed
+    return need_reload
 
 
 def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = None) -> list[str]:
