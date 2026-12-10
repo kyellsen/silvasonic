@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -315,6 +317,164 @@ class TestPullBehavior:
 
         assert code == 0
         assert capsys.readouterr().err == ""
+
+    def test_timeout_once_then_success_exits_zero_after_two_attempts(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        image = "ghcr.io/example/stalled-once:1.0"
+        seen_timeouts: list[object] = []
+        pull_calls = 0
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal pull_calls
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            if cmd[:2] == ["podman", "pull"]:
+                pull_calls += 1
+                timeout = kwargs.get("timeout")
+                seen_timeouts.append(timeout)
+                if pull_calls == 1:
+                    limit = timeout if isinstance(timeout, (int, float)) else 0
+                    raise subprocess.TimeoutExpired(cmd, limit)
+                return _done(cmd, 0)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        pauses: list[float] = []
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            code = pull_images.main(
+                ["--timeout", "120", "--retry-delays", "5,15", image],
+                sleep=pauses.append,
+            )
+
+        assert code == 0
+        assert pull_calls == 2
+        assert seen_timeouts == [120.0, 120.0]
+        assert pauses == [5.0]
+        captured = capsys.readouterr()
+        assert image in captured.out
+        assert "timed out after 120 s" in captured.out
+        assert captured.err == ""
+
+    def test_three_timeouts_exit_one_and_name_image(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        image = "ghcr.io/example/stalled-always:1.0"
+        seen_timeouts: list[object] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            if cmd[:2] == ["podman", "pull"]:
+                timeout = kwargs.get("timeout")
+                seen_timeouts.append(timeout)
+                limit = timeout if isinstance(timeout, (int, float)) else 0
+                raise subprocess.TimeoutExpired(cmd, limit)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            code = pull_images.main(["--retry-delays", "0,0", image])
+
+        assert code == 1
+        assert seen_timeouts == [600, 600, 600]
+        captured = capsys.readouterr()
+        assert captured.out.count("timed out after 600 s") == 3
+        assert image in captured.err
+
+    def test_stalled_real_subprocess_is_killed_and_retried(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        counter_file = tmp_path / "attempts.txt"
+        podman = bin_dir / "podman"
+        podman.write_text(
+            f"#!{sys.executable}\n"
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"counter = Path({str(counter_file)!r})\n"
+            "if sys.argv[1:3] == ['image', 'exists']:\n"
+            "    sys.exit(1)\n"
+            "n = int(counter.read_text(encoding='utf-8')) if counter.exists() else 0\n"
+            "counter.write_text(str(n + 1), encoding='utf-8')\n"
+            "if n == 0:\n"
+            "    time.sleep(30)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        podman.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        image = "ghcr.io/example/real-stall:1.0"
+        started = time.monotonic()
+        code = pull_images.main(
+            ["--timeout", "0.15", "--heartbeat", "0", "--retry-delays", "0", image]
+        )
+        elapsed = time.monotonic() - started
+
+        assert code == 0
+        assert elapsed < 5.0
+        assert counter_file.read_text(encoding="utf-8") == "2"
+        captured = capsys.readouterr()
+        assert "timed out after 0.15 s" in captured.out
+        assert captured.err == ""
+
+    def test_emits_progress_line_while_attempt_runs(self) -> None:
+        image = "ghcr.io/example/slow-layer:1.0"
+        release = threading.Event()
+        lines: list[str] = []
+        heartbeats: list[str] = []
+
+        def collect(line: str) -> None:
+            lines.append(line)
+            if "still pulling" in line:
+                heartbeats.append(line)
+                if len(heartbeats) >= 2:
+                    release.set()
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            assert release.wait(timeout=2.0), "expected periodic heartbeat lines while pull runs"
+            return _done(cmd, 0)
+
+        assert pull_images.DEFAULT_TIMEOUT_S == 600
+        assert pull_images.DEFAULT_HEARTBEAT_S == 30
+
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            result = pull_images.pull_image(
+                image,
+                timeout_s=10,
+                heartbeat_s=0.02,
+                retry_delays=(0.0,),
+                emit=collect,
+            )
+
+        assert result.ok is True
+        assert len(heartbeats) >= 2
+        assert all(image in line for line in heartbeats)
+        assert lines[-1].startswith(f"✓ {image}")
+
+    @pytest.mark.parametrize(
+        ("argv", "expected_error"),
+        [
+            (["--timeout", "0", "ghcr.io/example/a:1"], "--timeout must be > 0"),
+            (["--timeout", "-5", "ghcr.io/example/a:1"], "--timeout must be > 0"),
+            (["--heartbeat", "-1", "ghcr.io/example/a:1"], "--heartbeat must be >= 0"),
+        ],
+    )
+    def test_cli_rejects_invalid_timeout_or_heartbeat(
+        self,
+        argv: list[str],
+        expected_error: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            pull_images.main(argv)
+        assert exc_info.value.code == 2
+        assert expected_error in capsys.readouterr().err
 
 
 @pytest.mark.unit
