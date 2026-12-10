@@ -23,9 +23,12 @@ in ``KNOWN``, each with the reason it stands; the test fails on a new one and
 on a listed one that is gone, so a fix strikes its entry.
 """
 
+import json
 import types
+import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
@@ -33,7 +36,7 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin
 import annotated_types
 import pytest
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from pydantic.fields import FieldInfo
 from silvasonic.core.archive import BudgetPhase
 from silvasonic.core.schemas import api as v1
@@ -87,18 +90,6 @@ KNOWN: dict[str, str] = {
     ),
     "SettingsSectionName: values only in the contract ['notifications', 'weather'], "
     "only in core []": "planned modules; each brings its section and model with it",
-    "ApiToken: fields only in the model ['scopes']": (
-        "B1-F12 read-only personal token scope added in sign-in part 1; "
-        "docs/api/openapi.yaml is updated in part 2"
-    ),
-    "ApiTokenCreate: fields only in the model ['scopes']": (
-        "B1-F12 read-only personal token scope added in sign-in part 1; "
-        "docs/api/openapi.yaml is updated in part 2"
-    ),
-    "ApiTokenCreated: fields only in the model ['scopes']": (
-        "B1-F12 read-only personal token scope added in sign-in part 1; "
-        "docs/api/openapi.yaml is updated in part 2"
-    ),
 }
 
 
@@ -261,9 +252,14 @@ def _integral(bounds: dict[str, Any]) -> dict[str, Any]:
 
 def _model_bounds(annotation: Any, metadata: list[Any]) -> dict[str, Any]:
     bounds: dict[str, Any] = {}
+    is_array = get_origin(annotation) is list
     for item in metadata:
         for kind, (attribute, keyword) in _BOUNDS.items():
             if isinstance(item, kind):
+                if is_array and keyword == "minLength":
+                    keyword = "minItems"
+                elif is_array and keyword == "maxLength":
+                    keyword = "maxItems"
                 bounds[keyword] = getattr(item, attribute)
         pattern = getattr(item, "pattern", None)
         if isinstance(pattern, str):
@@ -272,7 +268,7 @@ def _model_bounds(annotation: Any, metadata: list[Any]) -> dict[str, Any]:
 
 
 def _contract_bounds(schema: Mapping[str, Any]) -> dict[str, Any]:
-    keywords = [keyword for _, keyword in _BOUNDS.values()] + ["pattern"]
+    keywords = [keyword for _, keyword in _BOUNDS.values()] + ["minItems", "maxItems", "pattern"]
     bounds = {keyword: schema[keyword] for keyword in keywords if keyword in schema}
     return _integral(bounds) if schema.get("type") == "integer" else bounds
 
@@ -463,3 +459,120 @@ class TestContractModels:
         assert {"StationReport", "FleetAlert", "FleetStationPage"} <= names
         assert "StationUpdate" in _request_only()
         assert "MicrophoneProfile" not in _request_only()
+
+
+@pytest.mark.unit
+class TestAuthContractAlignment:
+    """Pre-auth string bounds, nullable station-owned tokens, and auth contract rules."""
+
+    def test_login_request_enforces_pre_auth_string_bounds(self) -> None:
+        """Oversized username, password, or totp_code and empty username fail validation."""
+        valid = v1.LoginRequest(username="u" * 64, password="p" * 256, totp_code="0" * 64)
+        assert len(valid.username) == 64
+        assert len(valid.password) == 256
+        assert valid.totp_code == "0" * 64
+
+        without_totp = v1.LoginRequest(username="alice", password="p" * 12)
+        assert "totp_code" not in without_totp.model_dump()
+
+        for payload in (
+            {"username": "", "password": "p" * 12},
+            {"username": "u" * 65, "password": "p" * 12},
+            {"username": "alice", "password": "p" * 257},
+            {"username": "alice", "password": "p" * 12, "totp_code": "0" * 65},
+        ):
+            with pytest.raises(ValidationError):
+                v1.LoginRequest.model_validate(payload)
+
+    def test_setup_request_enforces_setup_code_bounds(self) -> None:
+        """Empty or oversized setup_code (> 64) fails validation; 64 characters pass."""
+        admin = v1.SetupAdmin(username="admin", password="p" * 12)
+        station = v1.StationUpdate(name="Meadow")
+
+        valid = v1.SetupRequest(setup_code="A" * 64, admin=admin, station=station)
+        assert len(valid.setup_code) == 64
+
+        for bad_code in ("", "A" * 65):
+            with pytest.raises(ValidationError):
+                v1.SetupRequest(setup_code=bad_code, admin=admin, station=station)
+
+    def test_password_change_enforces_current_password_bound(self) -> None:
+        """Oversized current_password (> 256) fails validation; 256 characters pass."""
+        valid = v1.PasswordChange(current_password="p" * 256, new_password="n" * 12)
+        assert len(valid.current_password) == 256
+
+        with pytest.raises(ValidationError):
+            v1.PasswordChange(current_password="p" * 257, new_password="n" * 12)
+
+    def test_api_token_accepts_null_owner_id_with_read_scope(self) -> None:
+        """Station-owned tokens serialize owner_id as null alongside read scopes."""
+        now = datetime(2026, 12, 10, 12, tzinfo=UTC)
+        token = v1.ApiToken(
+            id=uuid.UUID(int=1),
+            name="fleet-agent",
+            role="viewer",
+            token_prefix="sst_0001",
+            owner_id=None,
+            scopes=["read"],
+            created_at=now,
+        )
+        dumped = json.loads(token.model_dump_json())
+        assert dumped["owner_id"] is None
+        assert dumped["scopes"] == ["read"]
+
+        default_owner = v1.ApiToken(
+            id=uuid.UUID(int=2),
+            name="fleet-agent",
+            role="viewer",
+            token_prefix="sst_0002",
+            scopes=["read"],
+            created_at=now,
+        )
+        assert default_owner.owner_id is None
+        assert json.loads(default_owner.model_dump_json())["owner_id"] is None
+
+    def test_openapi_auth_security_responses_and_problem_codes(self) -> None:
+        """Session-only security, POST /setup error responses, and Problem.code examples match."""
+        doc = _document(STATION_DOC)
+        paths = doc["paths"]
+
+        session_only = (
+            ("post", "/auth/logout"),
+            ("get", "/auth/session"),
+            ("put", "/auth/password"),
+            ("post", "/auth/tokens"),
+            ("post", "/users"),
+            ("patch", "/users/{user_id}"),
+            ("delete", "/users/{user_id}"),
+        )
+        for method, path in session_only:
+            assert paths[path][method].get("security") == [{"sessionCookie": []}], (
+                f"{method.upper()} {path} must declare session-only security"
+            )
+
+        setup_responses = paths["/setup"]["post"]["responses"]
+        assert "401" in setup_responses
+        assert "503" in setup_responses
+
+        delete_user_409 = paths["/users/{user_id}"]["delete"]["responses"]["409"]
+        assert "user_has_reviews" in str(delete_user_409)
+
+        problem_codes = set(
+            doc["components"]["schemas"]["Problem"]["properties"]["code"]["examples"]
+        )
+        expected_codes = {
+            "setup_code_unavailable",
+            "session_required",
+            "auth_busy",
+            "payload_too_large",
+            "user_has_reviews",
+        }
+        assert expected_codes <= problem_codes
+
+        schemas = doc["components"]["schemas"]
+        assert "owner_type" not in schemas["ApiToken"]["properties"]
+        assert "owner_id" in schemas["ApiToken"]["required"]
+        for name in ("ApiToken", "ApiTokenCreate"):
+            scopes_schema = schemas[name]["properties"]["scopes"]
+            assert "default" not in scopes_schema
+            assert "scopes" not in schemas[name].get("required", ())
