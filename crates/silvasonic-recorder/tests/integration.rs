@@ -1139,6 +1139,20 @@ fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
                 || stdout.contains("write")),
         "stdout JSON log must record the real writer error:\n{stdout}"
     );
+    let writer_failed_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("\"event\":\"pipeline.writer_failed\""))
+        .collect();
+    assert_eq!(
+        writer_failed_lines.len(),
+        1,
+        "each failed attempt must emit pipeline.writer_failed exactly once (rev3-F5), got {writer_failed_lines:?}\nstdout:\n{stdout}"
+    );
+    assert!(
+        writer_failed_lines[0].contains("\"stream\":\"raw\""),
+        "single pipeline.writer_failed log must retain the stream field: {}",
+        writer_failed_lines[0]
+    );
 }
 
 #[test]
@@ -1480,7 +1494,21 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
     let seg_s = 2u32;
     let seg_frames = u64::from(sr) * u64::from(seg_s); // 768_000
 
-    for offset in [0u64, 1, 4] {
+    // Deterministic exact counts and two-way pairing per XRUN offset (C-7):
+    // - offset 0: XRUN lands right on the seg 0/1 boundary -> 4 full paired segments (seq 0..3).
+    // - offset 1: 1 raw frame @ 384 kHz precedes the XRUN (seq 1); 8:1 decimation yields 0
+    //   processed frames for that 2.6 us stub, so raw has 5 segments (seq 0..4) and processed
+    //   has 4 (seq 0, 2, 3, 4), with seq 1 verified as the sole 1-frame raw-only stub.
+    // - offset 4: 4 raw frames @ 384 kHz precede the XRUN (seq 1); libsoxr 8:1 flush yields
+    //   1 processed frame (0.5 rounds to 1), so both streams have 5 paired segments (seq 0..4).
+    // - offset 8: 8 raw frames @ 384 kHz precede the XRUN (seq 1); exact 1 processed frame,
+    //   so both streams have 5 paired segments (seq 0..4).
+    for (offset, expected_raw, expected_proc, expected_raw_only_frames) in [
+        (0u64, 4usize, 4usize, None),
+        (1u64, 5usize, 4usize, Some(1usize)),
+        (4u64, 5usize, 5usize, None),
+        (8u64, 5usize, 5usize, None),
+    ] {
         let dir = tempfile::tempdir().expect("tempdir");
         init_workspace(dir.path()).expect("init workspace");
 
@@ -1531,9 +1559,15 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
             .collect();
         proc_files.sort();
 
-        assert!(
-            raw_files.len() >= 3 && proc_files.len() >= 2,
-            "offset={offset}: expected multiple segments, raw={raw_files:?} proc={proc_files:?}"
+        assert_eq!(
+            raw_files.len(),
+            expected_raw,
+            "offset={offset}: expected exact raw segment count {expected_raw}, got raw={raw_files:?} proc={proc_files:?}"
+        );
+        assert_eq!(
+            proc_files.len(),
+            expected_proc,
+            "offset={offset}: expected exact processed segment count {expected_proc}, got raw={raw_files:?} proc={proc_files:?}"
         );
 
         let raw_by_name: std::collections::BTreeMap<String, std::path::PathBuf> = raw_files
@@ -1555,8 +1589,8 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
             })
             .collect();
 
-        // Every processed segment must pair 1:1 with a raw segment of the exact same
-        // filename (same seq + timestamp) and matching duration (~8:1 ratio).
+        // Direction 1 (processed -> raw): every processed segment must pair 1:1 with a raw
+        // segment of the exact same filename (same seq + timestamp) and matching duration.
         for (name, proc_path) in &proc_by_name {
             let raw_path = raw_by_name.get(name).unwrap_or_else(|| {
                 panic!(
@@ -1576,6 +1610,48 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
                 "offset={offset}: mismatched duration for paired {name}: raw={raw_dur:.4}s ({raw_frames}f) vs proc={proc_dur:.4}s ({proc_frames}f)"
             );
         }
+
+        // Direction 2 (raw -> processed): every raw segment must have a matching processed
+        // partner, except a verified sub-decimation (< 8 raw frames) seq-1 stub when expected.
+        let raw_only: Vec<(&String, &std::path::PathBuf)> = raw_by_name
+            .iter()
+            .filter(|(name, _)| !proc_by_name.contains_key(*name))
+            .collect();
+        match expected_raw_only_frames {
+            None => assert!(
+                raw_only.is_empty(),
+                "offset={offset}: raw segments without processed partner: {raw_only:?}"
+            ),
+            Some(expected_stub_frames) => {
+                assert_eq!(
+                    raw_only.len(),
+                    1,
+                    "offset={offset}: expected exactly one sub-decimation seq-1 raw stub, got {raw_only:?}"
+                );
+                let (stub_name, stub_path) = raw_only[0];
+                assert!(
+                    stub_name.contains("_00000001"),
+                    "offset={offset}: only seq 1 may be a raw-only stub, got {stub_name}"
+                );
+                verify_flac_with_cli(stub_path);
+                let stub_frames = decode_flac_to_pcm_i16(stub_path).len();
+                assert_eq!(
+                    stub_frames, expected_stub_frames,
+                    "offset={offset}: raw-only stub {stub_name} must have exact {expected_stub_frames} frame(s), got {stub_frames}"
+                );
+            }
+        }
+
+        // Total raw frames across all segments must equal the exact non-lost capture total.
+        let total_raw_frames: usize = raw_files
+            .iter()
+            .map(|p| decode_flac_to_pcm_i16(p).len())
+            .sum();
+        assert_eq!(
+            total_raw_frames,
+            (4 * seg_frames - 48_000) as usize,
+            "offset={offset}: raw frames across segments must conserve exact capture total minus lost_frames"
+        );
 
         // The last promoted segment (strictly post-gap) must exist in both streams with the same name.
         let last_raw = raw_files
@@ -2140,5 +2216,548 @@ fn rev2_f3_unstatable_buffer_orphan_logs_stat_warning_and_survives() {
     assert!(
         stdout.contains("\"event\":\"workspace.orphan_stat_failed\""),
         "rescue_orphans must reach and log workspace.orphan_stat_failed on metadata() error\nstdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
+    // Create a real truncated `.part.flac` (~30 KiB, needing re-encode), then run the
+    // recorder under a 4 KiB RLIMIT_FSIZE so re-encoding fails with EFBIG while
+    // `data/recovered/` is still writable. C-3 requires leaving the orphan in `.buffer/`,
+    // logging a warning, and rescuing it cleanly on the next start once space returns.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    init_workspace(dir.path()).expect("init workspace");
+
+    let sr = 48_000u32;
+    let src_full = dir.path().join("full.flac");
+    let tags = [
+        ("SILVASONIC_STREAM", "raw"),
+        ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+        ("SILVASONIC_SEQ", "0"),
+        ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+        ("SILVASONIC_CLOCK_SYNCED", "true"),
+    ];
+    let mut enc = FlacEncoder::create(&src_full, sr, 1, 16, 5, u64::from(sr) * 2, &tags).unwrap();
+    let samples: Vec<i32> = (0..u64::from(sr) * 2)
+        .map(|i| i32::from(mock_sine_sample_i16(i, sr)))
+        .collect();
+    enc.write_interleaved(&samples).unwrap();
+    enc.finish().unwrap();
+
+    // Truncate at 80% so verify_or_rescue_flac must re-encode into a temp file.
+    let full_bytes = std::fs::read(&src_full).unwrap();
+    let trunc_len = (full_bytes.len() * 8) / 10;
+    assert!(trunc_len > 8192);
+    let part = dir.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+    std::fs::write(&part, &full_bytes[..trunc_len]).unwrap();
+    let _ = std::fs::remove_file(&src_full);
+
+    // Run 1: tight 4 KiB RLIMIT_FSIZE causes EFBIG during re-encode while renames still work.
+    let mut cmd1 = Command::new(bin_path());
+    cmd1.args(["--fast-mock", "--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":2}}"#,
+        );
+    unsafe {
+        cmd1.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: 4_096,
+                rlim_max: 4_096,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out1 = cmd1.output().expect("run 1 under RLIMIT_FSIZE");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+
+    assert!(
+        part.is_file(),
+        "orphan must remain in .buffer/raw/ after re-encode I/O error instead of moving to recovered/\nstdout:\n{stdout1}"
+    );
+    let recovered_count = std::fs::read_dir(dir.path().join("data/recovered"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(
+        recovered_count, 0,
+        "I/O error during rescue must NOT discard segment into data/recovered/\nstdout:\n{stdout1}"
+    );
+    assert!(
+        stdout1.contains("\"event\":\"workspace.orphan_rescue_io_error\""),
+        "must log warning workspace.orphan_rescue_io_error explaining why orphan stayed\nstdout:\n{stdout1}"
+    );
+
+    // Run 2: normal start without RLIMIT_FSIZE must retry and rescue the orphan cleanly.
+    let out2 = Command::new(bin_path())
+        .args(["--fast-mock", "--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":2}}"#,
+        )
+        .output()
+        .expect("run 2 normal start");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "run 2 failed:\n{stdout2}");
+    assert!(
+        !part.exists(),
+        "orphan must be rescued out of .buffer/raw on next start"
+    );
+    let rescued: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("1a2b3c4d_00000000"))
+        .collect();
+    assert_eq!(
+        rescued.len(),
+        1,
+        "orphan must be promoted to data/raw on retry: {rescued:?}\nstdout:\n{stdout2}"
+    );
+    verify_flac_with_cli(&rescued[0]);
+}
+
+#[test]
+fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_tag() {
+    // Reproduces `hole_exp.sh` (C-1): punch a 64 KiB zeroed hole at 40% of a 10 s 48 kHz
+    // FLAC segment and verify startup rescue preserves the timeline, logs a warning with
+    // error count and seconds replaced, increments the status counter, and writes
+    // `SILVASONIC_RESCUED_REPLACED_FRAMES=<frames>` as a Vorbis comment.
+    // Also verifies a clean 0-error rescue stays untouched (info log, no tag, counter 0).
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws1 = dir.path().join("ws_damaged");
+    let rt1 = dir.path().join("rt_damaged");
+    init_workspace(&ws1).expect("init ws1");
+    std::fs::create_dir(&rt1).expect("create rt1");
+
+    let sr = 48_000u32;
+    let total_frames = u64::from(sr) * 10; // 480_000 frames (10 s)
+    let src_full = dir.path().join("orig_10s.flac");
+    let tags = [
+        ("SILVASONIC_STREAM", "raw"),
+        ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+        ("SILVASONIC_SEQ", "0"),
+        ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+        ("SILVASONIC_CLOCK_SYNCED", "true"),
+    ];
+    let orig_samples: Vec<i16> = (0..total_frames)
+        .map(|i| mock_sine_sample_i16(i, sr))
+        .collect();
+    {
+        let mut enc = FlacEncoder::create(&src_full, sr, 1, 16, 5, total_frames, &tags).unwrap();
+        let i32_samples: Vec<i32> = orig_samples.iter().map(|&s| i32::from(s)).collect();
+        enc.write_interleaved(&i32_samples).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Zero 64 KiB at 40% offset (simulating unwritten SD blocks mid-file after power cut).
+    let mut holed = std::fs::read(&src_full).unwrap();
+    let off = ((holed.len() * 4 / 10) / 4096) * 4096;
+    assert!(off + 65_536 < holed.len(), "FLAC smaller than expected");
+    holed[off..off + 65_536].fill(0);
+    let part = ws1.join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+    std::fs::write(&part, &holed).unwrap();
+
+    // Run binary in real-time 1 s oneshot so heartbeat thread writes status.json before exit.
+    let out = Command::new(bin_path())
+        .args(["--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-c1")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws1)
+        .env("SILVASONIC_RUNTIME_PATH", &rt1)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder for C-1 damaged rescue");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "recorder exited non-zero:\n{stdout}");
+
+    let rescued: Vec<_> = std::fs::read_dir(ws1.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("1a2b3c4d_00000000"))
+        .collect();
+    assert_eq!(rescued.len(), 1, "expected 1 rescued file: {rescued:?}");
+    verify_flac_with_cli(&rescued[0]);
+
+    let decoded = decode_flac_to_pcm_i16(&rescued[0]);
+    assert_eq!(
+        decoded.len(),
+        total_frames as usize,
+        "rescued file must keep exact timeline length (480_000 frames)"
+    );
+    // Audio before and after the damaged hole must match original sample indices bit-for-bit.
+    for i in 0..160_000usize {
+        assert_eq!(decoded[i], orig_samples[i], "pre-hole mismatch at {i}");
+    }
+    for i in 400_000..480_000usize {
+        assert_eq!(
+            decoded[i], orig_samples[i],
+            "post-hole timeline shifted at {i}"
+        );
+    }
+
+    // Vorbis comment must record the exact replaced frame count.
+    let hdr = silvasonic_recorder::ffi_flac::parse_flac_header(&rescued[0])
+        .expect("parse rescued FLAC header");
+    let replaced_tag = hdr
+        .tag("SILVASONIC_RESCUED_REPLACED_FRAMES")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing SILVASONIC_RESCUED_REPLACED_FRAMES Vorbis comment on damaged rescued FLAC; tags={:?}",
+                hdr.tags
+            )
+        });
+    let replaced_frames: u64 = replaced_tag
+        .parse()
+        .expect("SILVASONIC_RESCUED_REPLACED_FRAMES must be integer frames");
+    assert!(
+        (100_000..=240_000).contains(&replaced_frames),
+        "expected ~180_224 replaced frames for 64 KiB hole, got {replaced_frames}"
+    );
+    // Verify the zeroed region in decoded audio matches the reported replaced frame count.
+    let diff_count = decoded
+        .iter()
+        .zip(orig_samples.iter())
+        .filter(|(a, b)| a != b)
+        .count() as u64;
+    assert!(
+        diff_count <= replaced_frames && replaced_frames - diff_count <= 4096,
+        "reported replaced_frames={replaced_frames} must match actual damaged stretch diff_count={diff_count}"
+    );
+
+    // Warning log event must report decode_errors and replaced_s (not silent info orphan_rescued).
+    let warn_line = stdout
+        .lines()
+        .find(|l| l.contains("\"event\":\"workspace.orphan_rescued_damaged\""))
+        .unwrap_or_else(|| {
+            panic!("expected warning event workspace.orphan_rescued_damaged in stdout:\n{stdout}")
+        });
+    let warn_val: serde_json::Value = serde_json::from_str(warn_line).expect("parse warning json");
+    assert_eq!(warn_val["level"], "warning");
+    assert!(warn_val["decode_errors"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(warn_val["replaced_frames"].as_u64(), Some(replaced_frames));
+    let expected_s = ((replaced_frames as f64 / f64::from(sr)) * 1000.0).round() / 1000.0;
+    assert!(
+        (warn_val["replaced_s"].as_f64().unwrap_or(0.0) - expected_s).abs() < 0.005,
+        "warn_val={warn_val}, expected_s={expected_s}"
+    );
+
+    // Status JSON must report the damaged rescue counter.
+    let status_bytes = std::fs::read_to_string(rt1.join("mic-c1/status.json"))
+        .expect("status.json must be written");
+    let status: serde_json::Value = serde_json::from_str(&status_bytes).expect("parse status.json");
+    assert_eq!(
+        status["meta"]["recording"]["rescued_damaged_segments"].as_u64(),
+        Some(1),
+        "status.json must count damaged rescued segments: {status}"
+    );
+    assert_eq!(
+        status["meta"]["recording"]["rescued_replaced_frames"].as_u64(),
+        Some(replaced_frames),
+        "status.json must report replaced frames: {status}"
+    );
+
+    // Part 2: A clean 0-error rescue (unfinalized header with zeroed MD5, zero decoder
+    // errors) must stay untouched: info log `workspace.orphan_rescued`, NO
+    // `SILVASONIC_RESCUED_REPLACED_FRAMES` tag, and counter 0 in status.json.
+    let ws2 = dir.path().join("ws_clean");
+    let rt2 = dir.path().join("rt_clean");
+    init_workspace(&ws2).expect("init ws2");
+    std::fs::create_dir(&rt2).expect("create rt2");
+    let mut unfinalized = std::fs::read(&src_full).unwrap();
+    // Zero the 16-byte STREAMINFO MD5 (bytes 26..42) to force a clean 0-error re-encode.
+    unfinalized[26..42].fill(0);
+    std::fs::write(
+        ws2.join(".buffer/raw/1a2b3c4d_00000001.part.flac"),
+        &unfinalized,
+    )
+    .unwrap();
+
+    let out2 = Command::new(bin_path())
+        .args(["--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-c1-clean")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws2)
+        .env("SILVASONIC_RUNTIME_PATH", &rt2)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder for C-1 clean rescue");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        out2.status.success(),
+        "clean rescue recorder exited non-zero:\n{stdout2}"
+    );
+
+    let rescued2: Vec<_> = std::fs::read_dir(ws2.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("1a2b3c4d_00000001"))
+        .collect();
+    assert_eq!(rescued2.len(), 1);
+    verify_flac_with_cli(&rescued2[0]);
+    let hdr2 = silvasonic_recorder::ffi_flac::parse_flac_header(&rescued2[0]).unwrap();
+    assert!(
+        hdr2.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none(),
+        "clean 0-error rescue must NOT add SILVASONIC_RESCUED_REPLACED_FRAMES tag: {:?}",
+        hdr2.tags
+    );
+    assert!(
+        stdout2.contains("\"event\":\"workspace.orphan_rescued\""),
+        "clean rescue must log info workspace.orphan_rescued:\n{stdout2}"
+    );
+    assert!(
+        !stdout2.contains("\"event\":\"workspace.orphan_rescued_damaged\""),
+        "clean rescue must NOT log workspace.orphan_rescued_damaged:\n{stdout2}"
+    );
+    let status2_bytes = std::fs::read_to_string(rt2.join("mic-c1-clean/status.json"))
+        .expect("status2.json must be written");
+    let status2: serde_json::Value =
+        serde_json::from_str(&status2_bytes).expect("parse status2.json");
+    assert_eq!(
+        status2["meta"]["recording"]["rescued_damaged_segments"].as_u64(),
+        Some(0),
+        "clean rescue must leave rescued_damaged_segments at 0: {status2}"
+    );
+    assert_eq!(
+        status2["meta"]["recording"]["rescued_replaced_frames"].as_u64(),
+        Some(0),
+        "clean rescue must leave rescued_replaced_frames at 0: {status2}"
+    );
+}
+
+#[test]
+fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
+    // End-to-end C-2 test:
+    // 1. Live `HealthState::heartbeat_json()` counts files still marked in
+    //    `.buffer/pending_sync/{raw,processed}/` under `meta.recording.pending_sync_files`.
+    // 2. Startup verifies marked files in place, rescues a marked truncated FLAC with a
+    //    full-length STREAMINFO header (passing `flac -t`), clears its marker so
+    //    `pending_sync_files` drops to 0, and leaves an unmarked corrupt file untouched.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = dir.path().join("ws");
+    let rt = dir.path().join("rt");
+    init_workspace(&ws).expect("init ws");
+    std::fs::create_dir(&rt).expect("create rt");
+
+    let sr = 48_000u32;
+    let total_frames = u64::from(sr) * 4;
+    let src_full = dir.path().join("full4s.flac");
+    let samples: Vec<i32> = (0..total_frames)
+        .map(|i| i32::from(mock_sine_sample_i16(i, sr)))
+        .collect();
+    {
+        let mut enc = FlacEncoder::create(
+            &src_full,
+            sr,
+            1,
+            16,
+            5,
+            total_frames,
+            &[
+                ("SILVASONIC_STREAM", "raw"),
+                ("SILVASONIC_RUN_ID", "2b3c4d5e"),
+                ("SILVASONIC_SEQ", "0"),
+                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ],
+        )
+        .unwrap();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let mut trunc = std::fs::read(&src_full).unwrap();
+    trunc[26..42].fill(0); // zero MD5, STREAMINFO still claims 4 s
+    trunc.truncate(trunc.len() / 2);
+
+    let marked_name = "2026-12-10T10-00-00Z_4s_2b3c4d5e_00000000.flac";
+    let unmarked_name = "2026-12-10T10-00-04Z_4s_2b3c4d5e_00000001.flac";
+    let marked_path = ws.join("data/raw").join(marked_name);
+    let unmarked_path = ws.join("data/raw").join(unmarked_name);
+    std::fs::write(&marked_path, &trunc).unwrap();
+    std::fs::write(&unmarked_path, &trunc).unwrap();
+
+    let marker_dir = ws.join(".buffer/pending_sync/raw");
+    std::fs::create_dir_all(&marker_dir).unwrap();
+    let marker = marker_dir.join(marked_name);
+    std::fs::write(&marker, b"").unwrap();
+
+    // Before startup rescue runs, status must report pending_sync_files == 1.
+    let cfg = RecorderConfig {
+        workspace: ws.clone(),
+        ..Default::default()
+    };
+    let health = HealthState::new_from_config(&cfg);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let beat_before = health.heartbeat_json("mic-c2", 10.0, &stats, serde_json::json!({}));
+    assert_eq!(
+        beat_before["meta"]["recording"]["pending_sync_files"].as_u64(),
+        Some(1),
+        "status must count files still marked in pending_sync: {beat_before}"
+    );
+
+    // Run real binary: startup verifies marked file in place, clears marker, writes status.json.
+    let out = Command::new(bin_path())
+        .args(["--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-c2")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws)
+        .env("SILVASONIC_RUNTIME_PATH", &rt)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder for C-2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "recorder failed:\n{stdout}");
+
+    assert!(!marker.exists(), "marker must be cleared after rescue");
+    verify_flac_with_cli(&marked_path);
+    assert_eq!(
+        std::fs::read(&unmarked_path).unwrap(),
+        trunc,
+        "unmarked corrupt file in data/raw must remain untouched"
+    );
+    assert!(
+        stdout.contains("\"event\":\"workspace.pending_sync_rescued\""),
+        "expected workspace.pending_sync_rescued warning log:\n{stdout}"
+    );
+
+    let status_text =
+        std::fs::read_to_string(rt.join("mic-c2/status.json")).expect("status.json exists");
+    let status: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(
+        status["meta"]["recording"]["pending_sync_files"].as_u64(),
+        Some(0),
+        "pending_sync_files must drop to 0 once marked file is rescued: {status}"
+    );
+}
+
+#[test]
+fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
+    // Reproduces rev3-F2: with heartbeat_interval_s=10.0 and watchdog_max_restarts=1,
+    // a fatal writer failure shortly after a healthy heartbeat tick must still flush
+    // the final `status.json` before process exit so callers never see stale
+    // `status="ok", active=true, watchdog_giving_up=false` after exit code 1.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = dir.path().join("ws");
+    let rt = dir.path().join("rt");
+    init_workspace(&ws).expect("init ws");
+    std::fs::create_dir(&rt).expect("create rt");
+
+    let mut child = Command::new(bin_path())
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-fatal-01")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws)
+        .env("SILVASONIC_RUNTIME_PATH", &rt)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "10.0")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn recorder for rev3-F2");
+
+    let status_path = rt.join("mic-fatal-01/status.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_healthy = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&status_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if v["health"]["status"] == "ok" && v["meta"]["recording"]["active"] == true {
+                    saw_healthy = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_healthy,
+        "recorder never wrote initial healthy status.json within 6 s"
+    );
+
+    // Trigger a permanent processed-stream rename failure (ENOTDIR works for both root and non-root).
+    let proc_dir = ws.join("data/processed");
+    std::fs::rename(&proc_dir, ws.join("data/processed_moved")).expect("move data/processed");
+    std::fs::write(&proc_dir, b"not-a-directory").expect("replace data/processed with file");
+
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let status_code = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if std::time::Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("recorder did not exit within 6 s after permanent processed failure");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !status_code.success(),
+        "expected non-zero fatal exit code, got {status_code:?}"
+    );
+
+    let final_text = std::fs::read_to_string(&status_path).expect("status.json exists after exit");
+    let final_status: serde_json::Value =
+        serde_json::from_str(&final_text).expect("parse final status.json");
+    assert_eq!(
+        final_status["health"]["status"], "error",
+        "final status.json must reflect fatal error instead of stale ok: {final_status}"
+    );
+    assert_eq!(
+        final_status["meta"]["recording"]["active"], false,
+        "final status.json must mark recording inactive: {final_status}"
+    );
+    assert_eq!(
+        final_status["meta"]["recording"]["watchdog_giving_up"], true,
+        "final status.json must flush watchdog_giving_up=true on exit: {final_status}"
+    );
+    assert!(
+        final_status["meta"]["recording"]["watchdog_last_failure"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "final status.json must record watchdog_last_failure: {final_status}"
     );
 }

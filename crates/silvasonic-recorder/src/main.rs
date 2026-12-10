@@ -67,29 +67,31 @@ fn run_self_test() -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
 
     let res = run_pipeline_once(&cfg, &health, &stats, &stop);
-    let raw_files: Vec<_> = std::fs::read_dir(tmp.join("data/raw"))
+    let mut raw_names: Vec<String> = std::fs::read_dir(tmp.join("data/raw"))
         .map_err(|e| e.to_string())?
         .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    let proc_files: Vec<_> = std::fs::read_dir(tmp.join("data/processed"))
+    raw_names.sort();
+    let mut proc_names: Vec<String> = std::fs::read_dir(tmp.join("data/processed"))
         .map_err(|e| e.to_string())?
         .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    proc_names.sort();
     let _ = std::fs::remove_dir_all(&tmp);
 
     res?;
-    if raw_files.len() < 2 || proc_files.len() < 2 {
+    if raw_names.len() != 2 || raw_names != proc_names {
         return Err(format!(
-            "self-test expected >=2 raw and >=2 processed FLAC segments, got raw={} processed={}",
-            raw_files.len(),
-            proc_files.len()
+            "self-test expected 2 exact 1:1 paired FLAC segments, got raw={raw_names:?} processed={proc_names:?}"
         ));
     }
     logging::info(
         "recorder.self_test_passed",
         &[
-            ("raw_segments", json!(raw_files.len())),
-            ("processed_segments", json!(proc_files.len())),
+            ("raw_segments", json!(raw_names.len())),
+            ("processed_segments", json!(proc_names.len())),
         ],
     );
     Ok(())
@@ -134,13 +136,14 @@ fn main() -> ExitCode {
         logging::error("workspace.init_failed", &[("error", json!(err))]);
         return ExitCode::FAILURE;
     }
-    rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+    let initial_rescue = rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
 
     let stop = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop));
 
     let health = HealthState::new_from_config(&cfg);
+    health.record_rescue_report(&initial_rescue);
     let stats = Arc::new(RecordingStats::new(
         cfg.log_startup_s,
         cfg.log_summary_interval_s,
@@ -188,7 +191,8 @@ fn main() -> ExitCode {
     let mut first_attempt = true;
     let exit_code = match run_watchdog_loop(&cfg, &health, &stats, &stop, || {
         if !first_attempt {
-            rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+            let r = rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+            health.record_rescue_report(&r);
         }
         first_attempt = false;
         run_pipeline_once(&cfg, &health, &stats, &stop)
@@ -197,7 +201,7 @@ fn main() -> ExitCode {
         Err(_) => ExitCode::FAILURE,
     };
 
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
     sd_notify("STOPPING=1");
     stats.emit_final_summary();
     let _ = hb_handle.join();

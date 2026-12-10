@@ -22,11 +22,26 @@ struct FlacStreamDecoder {
 }
 
 #[repr(C)]
-struct FlacFrameHeaderPrefix {
+union FlacFrameNumber {
+    frame_number: u32,
+    sample_number: u64,
+}
+
+/// Exact prefix of C `FLAC__Frame` (`FLAC__FrameHeader` sits at offset 0).
+#[repr(C)]
+#[allow(dead_code)]
+struct FlacFrameHeader {
     blocksize: c_uint,
     sample_rate: c_uint,
     channels: c_uint,
+    channel_assignment: c_int,
+    bits_per_sample: c_uint,
+    number_type: c_int,
+    number: FlacFrameNumber,
+    crc: u8,
 }
+
+const FLAC_FRAME_NUMBER_TYPE_FRAME_NUMBER: c_int = 0;
 
 #[repr(C)]
 struct FlacStreamMetadata {
@@ -80,7 +95,7 @@ type FlacEncoderMetadataCb = extern "C" fn(
 
 type FlacDecoderWriteCb = extern "C" fn(
     decoder: *const FlacStreamDecoder,
-    frame: *const FlacFrameHeaderPrefix,
+    frame: *const FlacFrameHeader,
     buffer: *const *const i32,
     client_data: *mut c_void,
 ) -> c_int;
@@ -164,6 +179,10 @@ extern "C" {
     ) -> c_int;
     fn FLAC__stream_decoder_process_until_end_of_stream(decoder: *mut FlacStreamDecoder) -> c_int;
     fn FLAC__stream_decoder_finish(decoder: *mut FlacStreamDecoder) -> c_int;
+    fn FLAC__stream_decoder_get_decode_position(
+        decoder: *const FlacStreamDecoder,
+        position: *mut u64,
+    ) -> c_int;
 }
 
 trait WriteSeek: Write + Seek + Send {}
@@ -495,12 +514,18 @@ impl Drop for FlacEncoder {
     }
 }
 
+/// Vorbis comment tag written on rescued FLAC files that experienced decoder
+/// errors or missing frames, recording the exact number of replaced frames (C-1).
+pub const RESCUED_REPLACED_FRAMES_TAG: &str = "SILVASONIC_RESCUED_REPLACED_FRAMES";
+
 /// Parsed FLAC STREAMINFO + Vorbis comments (pure Rust, RFC 9639).
 #[derive(Debug, Clone)]
 pub struct FlacHeaderInfo {
     pub sample_rate_hz: u32,
     pub channels: u32,
     pub bits_per_sample: u32,
+    pub min_blocksize: u16,
+    pub max_blocksize: u16,
     pub total_samples: u64,
     pub md5: [u8; 16],
     pub tags: Vec<(String, String)>,
@@ -513,26 +538,66 @@ impl FlacHeaderInfo {
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str())
     }
+
+    fn frame_start_sample(&self, hdr: &FlacFrameHeader) -> u64 {
+        // SAFETY: `hdr.number_type` discriminates the C union per `FLAC/format.h`.
+        unsafe {
+            if hdr.number_type == FLAC_FRAME_NUMBER_TYPE_FRAME_NUMBER {
+                let fixed_bs = if self.min_blocksize == self.max_blocksize && self.min_blocksize > 0
+                {
+                    u64::from(self.min_blocksize)
+                } else {
+                    u64::from(hdr.blocksize)
+                };
+                u64::from(hdr.number.frame_number).saturating_mul(fixed_bs)
+            } else {
+                hdr.number.sample_number
+            }
+        }
+    }
 }
 
 /// Parse STREAMINFO and VORBIS_COMMENT metadata blocks from a FLAC file without
 /// relying on C struct layouts. Works on truncated / unfinished FLAC files.
 pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
-    let mut file = File::open(path).ok()?;
+    parse_flac_header_result(path).ok().flatten()
+}
+
+/// Like [`parse_flac_header`], distinguishing real I/O errors (`Err`) from
+/// malformed/truncated non-FLAC headers (`Ok(None)`) so rescue never discards
+/// recoverable orphans on transient storage errors (C-3).
+pub fn parse_flac_header_result(path: &Path) -> Result<Option<FlacHeaderInfo>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).ok()?;
+    match file.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    }
     if &magic != b"fLaC" {
-        return None;
+        return Ok(None);
     }
 
-    let mut streaminfo: Option<(u32, u32, u32, u64, [u8; 16])> = None;
+    struct ParsedStreamInfo {
+        sample_rate_hz: u32,
+        channels: u32,
+        bits_per_sample: u32,
+        min_blocksize: u16,
+        max_blocksize: u16,
+        total_samples: u64,
+        md5: [u8; 16],
+    }
+
+    let mut streaminfo: Option<ParsedStreamInfo> = None;
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut total_meta_bytes: usize = 0;
 
     for _ in 0..256 {
         let mut hdr = [0u8; 4];
-        if file.read_exact(&mut hdr).is_err() {
-            break;
+        match file.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
         }
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
@@ -543,17 +608,22 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
         }
 
         let mut payload = vec![0u8; len];
-        if file.read_exact(&mut payload).is_err() {
-            break;
+        match file.read_exact(&mut payload) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
         }
 
         if block_type == 0 && len == 34 {
-            let sr = (u32::from(payload[10]) << 12)
+            let min_blocksize = u16::from_be_bytes([payload[0], payload[1]]);
+            let max_blocksize = u16::from_be_bytes([payload[2], payload[3]]);
+            let sample_rate_hz = (u32::from(payload[10]) << 12)
                 | (u32::from(payload[11]) << 4)
                 | (u32::from(payload[12]) >> 4);
-            let ch = ((u32::from(payload[12]) >> 1) & 0x07) + 1;
-            let bps = (((u32::from(payload[12]) & 0x01) << 4) | (u32::from(payload[13]) >> 4)) + 1;
-            let total = ((u64::from(payload[13]) & 0x0F) << 32)
+            let channels = ((u32::from(payload[12]) >> 1) & 0x07) + 1;
+            let bits_per_sample =
+                (((u32::from(payload[12]) & 0x01) << 4) | (u32::from(payload[13]) >> 4)) + 1;
+            let total_samples = ((u64::from(payload[13]) & 0x0F) << 32)
                 | u64::from(u32::from_be_bytes([
                     payload[14],
                     payload[15],
@@ -562,7 +632,15 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
                 ]));
             let mut md5 = [0u8; 16];
             md5.copy_from_slice(&payload[18..34]);
-            streaminfo = Some((sr, ch, bps, total, md5));
+            streaminfo = Some(ParsedStreamInfo {
+                sample_rate_hz,
+                channels,
+                bits_per_sample,
+                min_blocksize,
+                max_blocksize,
+                total_samples,
+                md5,
+            });
         } else if block_type == 4 && len >= 8 {
             parse_vorbis_comment_block(&payload, &mut tags);
         }
@@ -572,18 +650,25 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
         }
     }
 
-    let (sample_rate_hz, channels, bits_per_sample, total_samples, md5) = streaminfo?;
-    if sample_rate_hz == 0 || !(1..=8).contains(&channels) || !(4..=32).contains(&bits_per_sample) {
-        return None;
+    let Some(si) = streaminfo else {
+        return Ok(None);
+    };
+    if si.sample_rate_hz == 0
+        || !(1..=8).contains(&si.channels)
+        || !(4..=32).contains(&si.bits_per_sample)
+    {
+        return Ok(None);
     }
-    Some(FlacHeaderInfo {
-        sample_rate_hz,
-        channels,
-        bits_per_sample,
-        total_samples,
-        md5,
+    Ok(Some(FlacHeaderInfo {
+        sample_rate_hz: si.sample_rate_hz,
+        channels: si.channels,
+        bits_per_sample: si.bits_per_sample,
+        min_blocksize: si.min_blocksize,
+        max_blocksize: si.max_blocksize,
+        total_samples: si.total_samples,
+        md5: si.md5,
         tags,
-    })
+    }))
 }
 
 fn parse_vorbis_comment_block(payload: &[u8], out: &mut Vec<(String, String)>) {
@@ -615,6 +700,23 @@ fn parse_vorbis_comment_block(payload: &[u8], out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Damage summary observed while rescuing a partial or corrupted FLAC stream (C-1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlacRescueDamage {
+    /// Number of decoder error callbacks fired while reading the source file.
+    pub decode_errors: u64,
+    /// Number of audio frames filled with zeros to preserve the recording timeline
+    /// (covering both sample-number gaps filled directly by us and synthetic silent
+    /// frames inserted by `libFLAC >= 1.5` during error recovery).
+    pub replaced_frames: u64,
+}
+
+impl FlacRescueDamage {
+    pub fn is_damaged(&self) -> bool {
+        self.decode_errors > 0 || self.replaced_frames > 0
+    }
+}
+
 /// Outcome of verifying or rescuing a buffered FLAC file on startup.
 #[derive(Debug)]
 pub enum FlacRescueResult {
@@ -622,9 +724,138 @@ pub enum FlacRescueResult {
     AlreadyValid { info: FlacHeaderInfo, frames: u64 },
     /// Partial/unfinished FLAC had decodable frames re-encoded into `dst_path`
     /// with exact `STREAMINFO.total_samples` and a valid 128-bit PCM MD5.
-    Reencoded { info: FlacHeaderInfo, frames: u64 },
+    Reencoded {
+        info: FlacHeaderInfo,
+        frames: u64,
+        damage: FlacRescueDamage,
+    },
     /// Not a FLAC file, or contains zero decodable audio frames.
     Unrecoverable,
+}
+
+/// Pure-Rust timeline-preserving state machine for FLAC rescue (C-1).
+///
+/// Works identically across both `libFLAC <= 1.4` (which skips corrupt stretches
+/// and jumps `frame->header.number`) and `libFLAC >= 1.5` (which resyncs to the
+/// next frame and emits synthetic all-zero fill frames while `decode_position`
+/// stays frozen at the resynced frame's byte offset).
+#[derive(Debug, Default)]
+pub(crate) struct RescueStreamAssembler {
+    expected_next_sample: u64,
+    decode_errors: u64,
+    replaced_frames: u64,
+    in_error_recovery: bool,
+    pending_zero: Option<(u64, u64)>,
+    max_gap_frames: u64,
+}
+
+impl RescueStreamAssembler {
+    pub(crate) fn new(max_gap_frames: u64) -> Self {
+        Self {
+            max_gap_frames,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn on_error(&mut self) {
+        self.decode_errors = self.decode_errors.saturating_add(1);
+        self.in_error_recovery = true;
+    }
+
+    /// Process one decoded frame and return the number of missing zero frames
+    /// the caller must emit BEFORE writing this frame to keep the timeline aligned.
+    pub(crate) fn on_frame(
+        &mut self,
+        start_sample: u64,
+        blocksize: u64,
+        decode_pos: Option<u64>,
+        all_zero: bool,
+    ) -> Result<u64, String> {
+        if let Some((prev_pos, prev_blk)) = self.pending_zero.take() {
+            // A real FLAC frame consumes bytes from the bitstream, so `decode_pos`
+            // strictly advances. libFLAC >= 1.5 emits synthetic silent fill frames
+            // back-to-back with `decode_pos` frozen at the resynced frame's offset.
+            if decode_pos == Some(prev_pos) {
+                self.replaced_frames = self.replaced_frames.saturating_add(prev_blk);
+            }
+        }
+
+        let gap = if start_sample > self.expected_next_sample {
+            let g = start_sample - self.expected_next_sample;
+            if g > self.max_gap_frames {
+                return Err(format!(
+                    "FLAC rescue gap {g} frames exceeds safety cap {}",
+                    self.max_gap_frames
+                ));
+            }
+            self.replaced_frames = self.replaced_frames.saturating_add(g);
+            g
+        } else {
+            0
+        };
+
+        self.expected_next_sample = self
+            .expected_next_sample
+            .saturating_add(gap)
+            .saturating_add(blocksize);
+
+        if self.in_error_recovery && all_zero {
+            if let Some(pos) = decode_pos {
+                self.pending_zero = Some((pos, blocksize));
+            }
+        } else {
+            self.in_error_recovery = false;
+        }
+        Ok(gap)
+    }
+
+    pub(crate) fn total_frames(&self) -> u64 {
+        self.expected_next_sample
+    }
+
+    pub(crate) fn damage(&self) -> FlacRescueDamage {
+        FlacRescueDamage {
+            decode_errors: self.decode_errors,
+            replaced_frames: self.replaced_frames,
+        }
+    }
+}
+
+pub(crate) fn build_rescue_tags(
+    base_tags: &[(String, String)],
+    damage: FlacRescueDamage,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = base_tags
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(RESCUED_REPLACED_FRAMES_TAG))
+        .cloned()
+        .collect();
+    if damage.is_damaged() {
+        out.push((
+            RESCUED_REPLACED_FRAMES_TAG.to_string(),
+            damage.replaced_frames.to_string(),
+        ));
+    }
+    out
+}
+
+pub(crate) fn write_zero_frames(
+    enc: &mut FlacEncoder,
+    mut frames: u64,
+    channels: usize,
+    zero_buf: &mut Vec<i32>,
+) -> Result<(), String> {
+    const CHUNK_FRAMES: usize = 4096;
+    while frames > 0 {
+        let n = (frames.min(CHUNK_FRAMES as u64)) as usize;
+        let needed = n * channels;
+        if zero_buf.len() != needed {
+            zero_buf.resize(needed, 0);
+        }
+        enc.write_interleaved(zero_buf)?;
+        frames -= n as u64;
+    }
+    Ok(())
 }
 
 struct VerifyDecodeState {
@@ -634,7 +865,7 @@ struct VerifyDecodeState {
 
 extern "C" fn verify_write_cb(
     _decoder: *const FlacStreamDecoder,
-    frame: *const FlacFrameHeaderPrefix,
+    frame: *const FlacFrameHeader,
     _buffer: *const *const i32,
     client_data: *mut c_void,
 ) -> c_int {
@@ -700,23 +931,102 @@ fn verify_complete_flac(path: &Path, expected_frames: u64) -> Option<u64> {
     }
 }
 
-struct ReencodeDecodeState<'a> {
-    dst_path: &'a Path,
+/// Check whether all decoded samples in `buffer` are zero.
+///
+/// # Safety
+/// `buffer` must point to `channels` valid channel buffers, each of length `blocksize`.
+unsafe fn decoded_frame_all_zero(
+    buffer: *const *const i32,
+    channels: usize,
+    blocksize: usize,
+) -> bool {
+    for c in 0..channels {
+        let chan_ptr = *buffer.add(c);
+        let slice = std::slice::from_raw_parts(chan_ptr, blocksize);
+        if slice.iter().any(|&s| s != 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read `libFLAC`'s current byte offset in the input stream, if available.
+///
+/// # Safety
+/// `decoder` must be a valid initialized `FLAC__StreamDecoder`.
+unsafe fn decoder_position(decoder: *const FlacStreamDecoder) -> Option<u64> {
+    let mut pos: u64 = 0;
+    if FLAC__stream_decoder_get_decode_position(decoder, &mut pos) != 0 {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+struct InspectDecodeState<'a> {
     info: &'a FlacHeaderInfo,
-    compression_level: u32,
-    encoder: Option<FlacEncoder>,
+    assembler: RescueStreamAssembler,
+    corrupt_abort: bool,
+}
+
+extern "C" fn inspect_write_cb(
+    decoder: *const FlacStreamDecoder,
+    frame: *const FlacFrameHeader,
+    buffer: *const *const i32,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `frame`, `buffer`, `decoder`, and `client_data` are valid for this callback.
+    unsafe {
+        let state = &mut *(client_data as *mut InspectDecodeState<'_>);
+        let hdr = &*frame;
+        let blocksize = hdr.blocksize as usize;
+        let channels = hdr.channels as usize;
+        if blocksize == 0 || channels != state.info.channels as usize {
+            return FLAC_DECODER_WRITE_STATUS_ABORT;
+        }
+        let start_sample = state.info.frame_start_sample(hdr);
+        let pos = decoder_position(decoder);
+        let all_zero = decoded_frame_all_zero(buffer, channels, blocksize);
+        if state
+            .assembler
+            .on_frame(start_sample, blocksize as u64, pos, all_zero)
+            .is_err()
+        {
+            state.corrupt_abort = true;
+            return FLAC_DECODER_WRITE_STATUS_ABORT;
+        }
+    }
+    FLAC_DECODER_WRITE_STATUS_CONTINUE
+}
+
+extern "C" fn inspect_error_cb(
+    _decoder: *const FlacStreamDecoder,
+    _status: c_int,
+    client_data: *mut c_void,
+) {
+    // SAFETY: `client_data` points to caller's `InspectDecodeState`.
+    unsafe {
+        let state = &mut *(client_data as *mut InspectDecodeState<'_>);
+        state.assembler.on_error();
+    }
+}
+
+struct ReencodeDecodeState<'a> {
+    info: &'a FlacHeaderInfo,
+    assembler: RescueStreamAssembler,
+    encoder: FlacEncoder,
     interleaved: Vec<i32>,
-    frames: u64,
+    zero_buf: Vec<i32>,
     encode_err: Option<String>,
 }
 
 extern "C" fn reencode_write_cb(
-    _decoder: *const FlacStreamDecoder,
-    frame: *const FlacFrameHeaderPrefix,
+    decoder: *const FlacStreamDecoder,
+    frame: *const FlacFrameHeader,
     buffer: *const *const i32,
     client_data: *mut c_void,
 ) -> c_int {
-    // SAFETY: `frame`, `buffer`, and `client_data` are valid pointers for this callback.
+    // SAFETY: `frame`, `buffer`, `decoder`, and `client_data` are valid pointers for this callback.
     unsafe {
         let state = &mut *(client_data as *mut ReencodeDecodeState<'_>);
         let hdr = &*frame;
@@ -726,27 +1036,26 @@ extern "C" fn reencode_write_cb(
             return FLAC_DECODER_WRITE_STATUS_ABORT;
         }
 
-        if state.encoder.is_none() {
-            let tag_refs: Vec<(&str, &str)> = state
-                .info
-                .tags
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            match FlacEncoder::create(
-                state.dst_path,
-                state.info.sample_rate_hz,
-                state.info.channels,
-                state.info.bits_per_sample,
-                state.compression_level,
-                0,
-                &tag_refs,
-            ) {
-                Ok(enc) => state.encoder = Some(enc),
-                Err(err) => {
-                    state.encode_err = Some(err);
-                    return FLAC_DECODER_WRITE_STATUS_ABORT;
-                }
+        let start_sample = state.info.frame_start_sample(hdr);
+        let pos = decoder_position(decoder);
+        let all_zero = decoded_frame_all_zero(buffer, channels, blocksize);
+        let gap = match state
+            .assembler
+            .on_frame(start_sample, blocksize as u64, pos, all_zero)
+        {
+            Ok(g) => g,
+            Err(err) => {
+                state.encode_err = Some(err);
+                return FLAC_DECODER_WRITE_STATUS_ABORT;
+            }
+        };
+
+        if gap > 0 {
+            if let Err(err) =
+                write_zero_frames(&mut state.encoder, gap, channels, &mut state.zero_buf)
+            {
+                state.encode_err = Some(err);
+                return FLAC_DECODER_WRITE_STATUS_ABORT;
             }
         }
 
@@ -759,13 +1068,10 @@ extern "C" fn reencode_write_cb(
             }
         }
 
-        if let Some(ref mut enc) = state.encoder {
-            if let Err(err) = enc.write_interleaved(&state.interleaved) {
-                state.encode_err = Some(err);
-                return FLAC_DECODER_WRITE_STATUS_ABORT;
-            }
+        if let Err(err) = state.encoder.write_interleaved(&state.interleaved) {
+            state.encode_err = Some(err);
+            return FLAC_DECODER_WRITE_STATUS_ABORT;
         }
-        state.frames = state.frames.saturating_add(blocksize as u64);
     }
     FLAC_DECODER_WRITE_STATUS_CONTINUE
 }
@@ -773,21 +1079,27 @@ extern "C" fn reencode_write_cb(
 extern "C" fn reencode_error_cb(
     _decoder: *const FlacStreamDecoder,
     _status: c_int,
-    _client_data: *mut c_void,
+    client_data: *mut c_void,
 ) {
-    // Truncated trailing frames in a killed `.part.flac` trigger decode errors at EOF;
-    // keep all valid frames decoded so far.
+    // SAFETY: `client_data` points to caller's `ReencodeDecodeState`.
+    unsafe {
+        let state = &mut *(client_data as *mut ReencodeDecodeState<'_>);
+        state.assembler.on_error();
+    }
 }
 
 /// Inspect a FLAC file; if already complete and MD5-valid, report `AlreadyValid`.
-/// Otherwise decode every valid frame and re-encode into `dst_path` as a finalized
-/// FLAC file with exact `STREAMINFO.total_samples`, valid MD5, and preserved tags.
+/// Otherwise decode every valid frame, fill any sample-number gaps with exact
+/// zero stretches to preserve the recording timeline, record damage via
+/// `SILVASONIC_RESCUED_REPLACED_FRAMES` when any decoder error or gap occurred
+/// (C-1), and re-encode into `dst_path` with exact `STREAMINFO.total_samples`
+/// and a valid MD5.
 pub fn verify_or_rescue_flac(
     src_path: &Path,
     dst_path: &Path,
     compression_level: u32,
 ) -> Result<FlacRescueResult, String> {
-    let Some(info) = parse_flac_header(src_path) else {
+    let Some(info) = parse_flac_header_result(src_path)? else {
         return Ok(FlacRescueResult::Unrecoverable);
     };
 
@@ -799,14 +1111,73 @@ pub fn verify_or_rescue_flac(
 
     let c_path = CString::new(src_path.to_string_lossy().as_bytes())
         .map_err(|_| format!("invalid path for FLAC rescue: {}", src_path.display()))?;
+    let max_gap_frames = info
+        .total_samples
+        .max(u64::from(info.sample_rate_hz).saturating_mul(3600));
+
+    // Pass 1: inspect total timeline length and damage (errors + replaced frames)
+    // in O(1) RAM before creating the output encoder so Vorbis tags are exact.
+    let mut inspect_state = InspectDecodeState {
+        info: &info,
+        assembler: RescueStreamAssembler::new(max_gap_frames),
+        corrupt_abort: false,
+    };
+    // SAFETY: valid C path and stack-pinned callback state for synchronous decode.
+    unsafe {
+        let dec = FLAC__stream_decoder_new();
+        if dec.is_null() {
+            return Err("FLAC__stream_decoder_new returned null".to_string());
+        }
+        let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
+        let status = FLAC__stream_decoder_init_file(
+            dec,
+            c_path.as_ptr(),
+            inspect_write_cb,
+            None,
+            inspect_error_cb,
+            (&mut inspect_state as *mut InspectDecodeState<'_>) as *mut c_void,
+        );
+        if status != FLAC_DECODER_INIT_STATUS_OK {
+            FLAC__stream_decoder_delete(dec);
+            return Err(format!(
+                "FLAC decoder init failed (status={status}) for {}",
+                src_path.display()
+            ));
+        }
+        let _ = FLAC__stream_decoder_process_until_end_of_stream(dec);
+        let _ = FLAC__stream_decoder_finish(dec);
+        FLAC__stream_decoder_delete(dec);
+    }
+
+    if inspect_state.corrupt_abort || inspect_state.assembler.total_frames() == 0 {
+        return Ok(FlacRescueResult::Unrecoverable);
+    }
+
+    let planned_frames = inspect_state.assembler.total_frames();
+    let damage = inspect_state.assembler.damage();
+    let rescue_tags = build_rescue_tags(&info.tags, damage);
+    let tag_refs: Vec<(&str, &str)> = rescue_tags
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    // Pass 2: stream decoded frames + any missing gap zeros directly into `dst_path`.
+    let encoder = FlacEncoder::create(
+        dst_path,
+        info.sample_rate_hz,
+        info.channels,
+        info.bits_per_sample,
+        compression_level,
+        planned_frames,
+        &tag_refs,
+    )?;
 
     let mut state = ReencodeDecodeState {
-        dst_path,
         info: &info,
-        compression_level,
-        encoder: None,
+        assembler: RescueStreamAssembler::new(max_gap_frames),
+        encoder,
         interleaved: Vec::new(),
-        frames: 0,
+        zero_buf: Vec::new(),
         encode_err: None,
     };
 
@@ -814,6 +1185,8 @@ pub fn verify_or_rescue_flac(
     unsafe {
         let dec = FLAC__stream_decoder_new();
         if dec.is_null() {
+            drop(state.encoder);
+            let _ = std::fs::remove_file(dst_path);
             return Err("FLAC__stream_decoder_new returned null".to_string());
         }
         let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
@@ -827,7 +1200,12 @@ pub fn verify_or_rescue_flac(
         );
         if status != FLAC_DECODER_INIT_STATUS_OK {
             FLAC__stream_decoder_delete(dec);
-            return Ok(FlacRescueResult::Unrecoverable);
+            drop(state.encoder);
+            let _ = std::fs::remove_file(dst_path);
+            return Err(format!(
+                "FLAC decoder init failed (status={status}) for {}",
+                src_path.display()
+            ));
         }
         let _ = FLAC__stream_decoder_process_until_end_of_stream(dec);
         let _ = FLAC__stream_decoder_finish(dec);
@@ -840,19 +1218,23 @@ pub fn verify_or_rescue_flac(
         return Err(err);
     }
 
-    if let Some(encoder) = state.encoder.take() {
-        if state.frames > 0 {
-            let written = encoder.finish()?;
-            return Ok(FlacRescueResult::Reencoded {
-                info,
-                frames: written,
-            });
+    let written = match state.encoder.finish() {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = std::fs::remove_file(dst_path);
+            return Err(err);
         }
-        drop(encoder);
+    };
+    if written == 0 {
         let _ = std::fs::remove_file(dst_path);
+        return Ok(FlacRescueResult::Unrecoverable);
     }
 
-    Ok(FlacRescueResult::Unrecoverable)
+    Ok(FlacRescueResult::Reencoded {
+        info,
+        frames: written,
+        damage,
+    })
 }
 
 #[cfg(test)]
@@ -992,7 +1374,7 @@ mod tests {
 
         let res2 = verify_or_rescue_flac(&partial, &rescued, 5).expect("rescue partial");
         match res2 {
-            FlacRescueResult::Reencoded { info, frames } => {
+            FlacRescueResult::Reencoded { info, frames, .. } => {
                 assert!(frames > 40_000, "got frames={frames}");
                 assert_eq!(info.channels, 2);
                 assert_eq!(info.bits_per_sample, 24);
@@ -1205,5 +1587,254 @@ mod tests {
             dropped_abort.load(Ordering::SeqCst),
             "FlacWriteSink must be freed when FlacEncoder is dropped without finish()"
         );
+    }
+
+    #[test]
+    fn c1_frame_header_c_abi_layout_matches_libflac() {
+        assert_eq!(std::mem::size_of::<FlacFrameHeader>(), 40);
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, blocksize), 0);
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, sample_rate), 4);
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, channels), 8);
+        assert_eq!(
+            std::mem::offset_of!(FlacFrameHeader, channel_assignment),
+            12
+        );
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, bits_per_sample), 16);
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, number_type), 20);
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, number), 24);
+        assert_eq!(std::mem::offset_of!(FlacFrameHeader, crc), 32);
+    }
+
+    #[test]
+    fn c1_forced_skipping_libflac_path_zero_fills_gap_and_keeps_timeline() {
+        // Simulates a `libFLAC <= 1.4` decoder that skips damaged mid-file frames and
+        // jumps `frame.header.number` forward rather than emitting synthetic zeros (C-1).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dst = dir.path().join("rescued_skipping.flac");
+        let sr = 48_000u32;
+        let blocksize = 4096usize;
+        let total_frames = 480_000usize; // 10 s
+        let orig: Vec<i32> = (0..total_frames)
+            .map(|i| ((2.0 * PI * 440.0 * (i as f64) / f64::from(sr)).sin() * 16_000.0) as i32)
+            .collect();
+
+        // Simulate missing frames #45..#88 (44 * 4096 = 180_224 frames).
+        let hole_start = 45 * blocksize; // 184_320
+        let hole_end = 89 * blocksize; // 364_544
+        let expected_gap = (hole_end - hole_start) as u64; // 180_224
+
+        let mut frames_in: Vec<(u64, &[i32])> = Vec::new();
+        let mut pos = 0usize;
+        while pos < total_frames {
+            let end = (pos + blocksize).min(total_frames);
+            if pos < hole_start || pos >= hole_end {
+                frames_in.push((pos as u64, &orig[pos..end]));
+            }
+            pos = end;
+        }
+
+        // Pass 1: inspect skipping stream.
+        let mut insp = RescueStreamAssembler::new(total_frames as u64);
+        let mut fake_byte_pos = 4096u64;
+        for &(start, slice) in &frames_in {
+            if start == hole_end as u64 {
+                insp.on_error();
+            }
+            fake_byte_pos += 1500;
+            insp.on_frame(start, slice.len() as u64, Some(fake_byte_pos), false)
+                .expect("inspect frame");
+        }
+        let damage = insp.damage();
+        assert_eq!(insp.total_frames(), total_frames as u64);
+        assert_eq!(damage.decode_errors, 1);
+        assert_eq!(damage.replaced_frames, expected_gap);
+        assert!(damage.is_damaged());
+
+        // Pass 2: encode via the same helper path (`build_rescue_tags` + `write_zero_frames`).
+        let base_tags = vec![
+            ("SILVASONIC_STREAM".to_string(), "raw".to_string()),
+            ("SILVASONIC_RUN_ID".to_string(), "cafebabe".to_string()),
+        ];
+        let tags = build_rescue_tags(&base_tags, damage);
+        let tag_refs: Vec<(&str, &str)> =
+            tags.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mut enc =
+            FlacEncoder::create(&dst, sr, 1, 16, 5, insp.total_frames(), &tag_refs).unwrap();
+        let mut enc_asm = RescueStreamAssembler::new(total_frames as u64);
+        let mut zero_buf = Vec::new();
+        fake_byte_pos = 4096;
+        for &(start, slice) in &frames_in {
+            if start == hole_end as u64 {
+                enc_asm.on_error();
+            }
+            fake_byte_pos += 1500;
+            let gap = enc_asm
+                .on_frame(start, slice.len() as u64, Some(fake_byte_pos), false)
+                .unwrap();
+            if gap > 0 {
+                write_zero_frames(&mut enc, gap, 1, &mut zero_buf).unwrap();
+            }
+            enc.write_interleaved(slice).unwrap();
+        }
+        let written = enc.finish().unwrap();
+        assert_eq!(written, total_frames as u64);
+
+        // Verify MD5-valid complete FLAC with exact Vorbis comment tag and aligned timeline.
+        let hdr = parse_flac_header(&dst).expect("parse rescued header");
+        assert_eq!(hdr.total_samples, total_frames as u64);
+        assert_eq!(
+            hdr.tag(RESCUED_REPLACED_FRAMES_TAG),
+            Some(expected_gap.to_string().as_str())
+        );
+        assert_eq!(
+            verify_complete_flac(&dst, total_frames as u64),
+            Some(total_frames as u64)
+        );
+
+        // Decode with `flac -d -c` or our own verifier? Use libFLAC via `verify_or_rescue_flac`
+        // and check sample-for-sample via `flac` if present, plus direct decode check.
+        let decoded = decode_pcm_for_test(&dst);
+        assert_eq!(decoded.len(), total_frames);
+        assert_eq!(&decoded[..hole_start], &orig[..hole_start]);
+        assert!(
+            decoded[hole_start..hole_end].iter().all(|&s| s == 0),
+            "filled gap must be exact zeros"
+        );
+        assert_eq!(&decoded[hole_end..], &orig[hole_end..]);
+    }
+
+    #[test]
+    fn c1_filling_libflac_handles_corrupt_hole_clean_rescue_and_real_silent_frame() {
+        // 1. State machine: genuine silent frame right after a hole on filling libFLAC
+        //    must NOT be miscounted as replaced because `decode_pos` advances on the next frame.
+        let mut asm = RescueStreamAssembler::new(480_000);
+        assert_eq!(asm.on_frame(0, 4096, Some(10_000), false).unwrap(), 0);
+        asm.on_error();
+        // Two synthetic zero frames frozen at pos=20_000, followed by a REAL silent frame at
+        // pos=20_000, followed by a real non-silent frame at pos=20_120.
+        assert_eq!(asm.on_frame(4096, 4096, Some(20_000), true).unwrap(), 0);
+        assert_eq!(asm.on_frame(8192, 4096, Some(20_000), true).unwrap(), 0);
+        assert_eq!(asm.on_frame(12_288, 4096, Some(20_000), true).unwrap(), 0);
+        assert_eq!(asm.on_frame(16_384, 4096, Some(20_120), false).unwrap(), 0);
+        assert_eq!(asm.damage().decode_errors, 1);
+        assert_eq!(
+            asm.damage().replaced_frames,
+            8192,
+            "only the 2 synthetic frozen-pos frames must be counted, not the real silent frame"
+        );
+
+        // 2. Real `verify_or_rescue_flac` with 64 KiB 0xAA mid-file corruption AND clean rescue.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let total_frames = 480_000u64;
+        let orig: Vec<i32> = (0..total_frames)
+            .map(|i| ((2.0 * PI * 660.0 * (i as f64) / f64::from(sr)).sin() * 14_000.0) as i32)
+            .collect();
+        let src_ok = dir.path().join("orig.flac");
+        let mut enc = FlacEncoder::create(
+            &src_ok,
+            sr,
+            1,
+            16,
+            5,
+            total_frames,
+            &[("SILVASONIC_RUN_ID", "11223344")],
+        )
+        .unwrap();
+        enc.write_interleaved(&orig).unwrap();
+        enc.finish().unwrap();
+
+        let mut corrupted = std::fs::read(&src_ok).unwrap();
+        let off = ((corrupted.len() * 4 / 10) / 4096) * 4096;
+        corrupted[off..off + 65_536].fill(0xAA);
+        let src_bad = dir.path().join("bad_mid.part.flac");
+        let dst_bad = dir.path().join("bad_mid_rescued.flac");
+        std::fs::write(&src_bad, &corrupted).unwrap();
+
+        match verify_or_rescue_flac(&src_bad, &dst_bad, 5).expect("rescue bad_mid") {
+            FlacRescueResult::Reencoded { frames, damage, .. } => {
+                assert_eq!(frames, total_frames);
+                assert!(damage.is_damaged());
+                assert!(damage.decode_errors >= 1);
+                assert!(damage.replaced_frames >= 100_000);
+                let hdr = parse_flac_header(&dst_bad).unwrap();
+                assert_eq!(
+                    hdr.tag(RESCUED_REPLACED_FRAMES_TAG),
+                    Some(damage.replaced_frames.to_string().as_str())
+                );
+            }
+            other => panic!("expected Reencoded, got {other:?}"),
+        }
+
+        // Clean 0-error rescue (MD5 zeroed, zero decode errors): no damage, no tag.
+        let mut clean = std::fs::read(&src_ok).unwrap();
+        clean[26..42].fill(0);
+        let src_clean = dir.path().join("clean_unfin.part.flac");
+        let dst_clean = dir.path().join("clean_rescued.flac");
+        std::fs::write(&src_clean, &clean).unwrap();
+        match verify_or_rescue_flac(&src_clean, &dst_clean, 5).expect("rescue clean") {
+            FlacRescueResult::Reencoded { frames, damage, .. } => {
+                assert_eq!(frames, total_frames);
+                assert!(!damage.is_damaged());
+                assert_eq!(damage.decode_errors, 0);
+                assert_eq!(damage.replaced_frames, 0);
+                let hdr = parse_flac_header(&dst_clean).unwrap();
+                assert!(hdr.tag(RESCUED_REPLACED_FRAMES_TAG).is_none());
+            }
+            other => panic!("expected clean Reencoded, got {other:?}"),
+        }
+    }
+
+    fn decode_pcm_for_test(path: &Path) -> Vec<i32> {
+        struct CollectState {
+            samples: Vec<i32>,
+        }
+        extern "C" fn collect_write(
+            _dec: *const FlacStreamDecoder,
+            frame: *const FlacFrameHeader,
+            buffer: *const *const i32,
+            client_data: *mut c_void,
+        ) -> c_int {
+            unsafe {
+                let st = &mut *(client_data as *mut CollectState);
+                let hdr = &*frame;
+                let bs = hdr.blocksize as usize;
+                let ch = hdr.channels as usize;
+                for i in 0..bs {
+                    for c in 0..ch {
+                        st.samples.push(*(*buffer.add(c)).add(i));
+                    }
+                }
+            }
+            FLAC_DECODER_WRITE_STATUS_CONTINUE
+        }
+        extern "C" fn collect_err(
+            _dec: *const FlacStreamDecoder,
+            _status: c_int,
+            _client_data: *mut c_void,
+        ) {
+        }
+
+        let c_path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let mut st = CollectState {
+            samples: Vec::new(),
+        };
+        unsafe {
+            let dec = FLAC__stream_decoder_new();
+            let _ = FLAC__stream_decoder_set_md5_checking(dec, 1);
+            let status = FLAC__stream_decoder_init_file(
+                dec,
+                c_path.as_ptr(),
+                collect_write,
+                None,
+                collect_err,
+                (&mut st as *mut CollectState) as *mut c_void,
+            );
+            assert_eq!(status, FLAC_DECODER_INIT_STATUS_OK);
+            assert_ne!(FLAC__stream_decoder_process_until_end_of_stream(dec), 0);
+            assert_ne!(FLAC__stream_decoder_finish(dec), 0);
+            FLAC__stream_decoder_delete(dec);
+        }
+        st.samples
     }
 }

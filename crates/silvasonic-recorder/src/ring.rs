@@ -39,6 +39,7 @@ pub struct RingMetrics {
     pub dropped_samples: AtomicU64,
     pub pushed_samples: AtomicU64,
     pub pending_gap_samples: AtomicU64,
+    pub dropped_gap_markers: AtomicU64,
 }
 
 impl RingMetrics {
@@ -48,6 +49,7 @@ impl RingMetrics {
             dropped_samples: AtomicU64::new(0),
             pushed_samples: AtomicU64::new(0),
             pending_gap_samples: AtomicU64::new(0),
+            dropped_gap_markers: AtomicU64::new(0),
         })
     }
 }
@@ -69,6 +71,9 @@ pub struct SampleProducer {
     stride: usize,
     pushed_samples: u64,
     pending_overflow: Option<GapEvent>,
+    /// Single combined gap marker holding any gaps that could not be pushed
+    /// while `self.gaps` was full; flushed as soon as a slot opens (C-4).
+    coalesced_gap: Option<GapEvent>,
 }
 
 pub struct SampleConsumer {
@@ -116,6 +121,7 @@ pub fn create_sample_ring_with_stride(
             stride,
             pushed_samples: 0,
             pending_overflow: None,
+            coalesced_gap: None,
         },
         SampleConsumer {
             samples: cons_s,
@@ -144,22 +150,54 @@ impl SampleProducer {
         }
     }
 
-    fn emit_gap(&mut self, ev: GapEvent) {
-        if self.gaps.push(ev).is_ok() {
+    fn try_flush_coalesced(&mut self) -> bool {
+        if let Some(ev) = self.coalesced_gap {
+            if self.gaps.push(ev).is_ok() {
+                self.coalesced_gap = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    fn push_or_coalesce_gap(&mut self, ev: GapEvent, already_counted_in_pending: bool) {
+        if !already_counted_in_pending {
             self.metrics
                 .pending_gap_samples
                 .fetch_add(ev.lost_samples, Ordering::Release);
         }
+        if self.try_flush_coalesced() {
+            if self.gaps.push(ev).is_err() {
+                self.metrics
+                    .dropped_gap_markers
+                    .fetch_add(1, Ordering::Relaxed);
+                self.coalesced_gap = Some(ev);
+            }
+        } else {
+            self.metrics
+                .dropped_gap_markers
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(ref mut prev) = self.coalesced_gap {
+                prev.lost_samples = prev.lost_samples.saturating_add(ev.lost_samples);
+            } else {
+                self.coalesced_gap = Some(ev);
+            }
+        }
+    }
+
+    fn emit_gap(&mut self, ev: GapEvent) {
+        self.push_or_coalesce_gap(ev, false);
     }
 
     fn flush_pending_overflow(&mut self) {
+        self.try_flush_coalesced();
         if let Some(ev) = self.pending_overflow.take() {
             // `ev.lost_samples` was already counted in `pending_gap_samples` on drop
             // so consumer lag sees unflushed overflow with zero flicker or double-count.
-            // Only subtract if the gap queue is full and the event cannot be delivered.
-            if self.gaps.push(ev).is_err() {
-                sub_pending_gap_samples(&self.metrics.pending_gap_samples, ev.lost_samples);
-            }
+            self.push_or_coalesce_gap(ev, true);
         }
     }
 
@@ -207,6 +245,7 @@ impl SampleProducer {
 
     /// Push interleaved `i16` samples without blocking. Returns dropped sample count.
     pub fn push_i16(&mut self, samples: &[i16]) -> usize {
+        self.try_flush_coalesced();
         let avail = (self.slots() / self.stride) * self.stride;
         let to_write = samples.len().min(avail);
         if to_write > 0 {
@@ -236,6 +275,7 @@ impl SampleProducer {
 
     /// Push interleaved `i32` samples without blocking. Returns dropped sample count.
     pub fn push_i32(&mut self, samples: &[i32]) -> usize {
+        self.try_flush_coalesced();
         let avail = (self.slots() / self.stride) * self.stride;
         let to_write = samples.len().min(avail);
         if to_write > 0 {
@@ -269,8 +309,9 @@ impl SampleProducer {
 
 impl Drop for SampleProducer {
     fn drop(&mut self) {
-        // Flush any trailing overflow marker before `self.samples` drops and signals abandon.
+        // Flush any trailing overflow or coalesced gap marker before `self.samples` drops.
         self.flush_pending_overflow();
+        self.try_flush_coalesced();
     }
 }
 
@@ -351,6 +392,11 @@ impl SampleConsumer {
 
     pub fn dropped_samples(&self) -> u64 {
         self.metrics.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    /// Number of gap-marker pushes that hit a full gap queue and were coalesced (C-4).
+    pub fn dropped_gap_markers(&self) -> u64 {
+        self.metrics.dropped_gap_markers.load(Ordering::Relaxed)
     }
 }
 
@@ -452,6 +498,49 @@ mod tests {
         assert_eq!(gap.kind, GapKind::RingOverflow);
         assert_eq!(gap.lost_samples, (3 * sr) as u64);
         cons.ack_gap_processed(gap.lost_samples);
+        assert_eq!(cons.pending_gap_samples(), 0);
+    }
+
+    #[test]
+    fn c4_full_gap_queue_coalesces_overflowed_markers_and_pushes_combined_when_room_opens() {
+        let (mut prod, mut cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 8192, 1);
+
+        // Fill the gap queue completely (GAP_QUEUE_CAPACITY = 4096).
+        for _ in 0..GAP_QUEUE_CAPACITY {
+            prod.record_xrun(10);
+        }
+        // Push 5 additional gap markers while the queue is full (5 * 100 = 500 lost samples).
+        for _ in 0..5 {
+            prod.record_xrun(100);
+        }
+        assert_eq!(
+            cons.dropped_gap_markers(),
+            5,
+            "every failed gap-marker push must increment dropped_gap_markers"
+        );
+
+        // Drain the initial 4096 queued markers so room opens in the queue.
+        let mut drained = 0usize;
+        while let Some(ev) = cons.pop_gap() {
+            cons.ack_gap_processed(ev.lost_samples);
+            drained += 1;
+        }
+        assert_eq!(drained, GAP_QUEUE_CAPACITY);
+
+        // Next producer operation must flush ONE combined marker for the 5 overflowed gaps.
+        assert_eq!(prod.push_i16(&[1, 2, 3, 4]), 0);
+        let combined = cons
+            .pop_gap()
+            .expect("full gap queue must push one combined marker once room opens");
+        assert_eq!(
+            combined.lost_samples, 500,
+            "combined marker must conserve all lost samples from the 5 overflowed gaps"
+        );
+        assert!(
+            cons.pop_gap().is_none(),
+            "overflowed gaps must coalesce into a single combined marker"
+        );
+        cons.ack_gap_processed(combined.lost_samples);
         assert_eq!(cons.pending_gap_samples(), 0);
     }
 }

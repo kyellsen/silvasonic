@@ -295,11 +295,16 @@ class TestCiWorkflowRustMatrix:
         )
 
     def test_ci_and_check_docstrings_have_no_stale_stage_counts(self) -> None:
-        """scripts/ci.py and scripts/check.py docstrings must not claim pre-Rust stage counts."""
+        """scripts/ci.py, check.py, and test.py docstrings match Rust stages."""
         import check
         import ci
+        import test as test_script
 
         ci_doc = ci.__doc__ or ""
         check_doc = check.main.__doc__ or ""
+        test_doc = test_script.__doc__ or ""
         assert "17 stages" not in ci_doc
         assert "stages 1-7" not in check_doc
+        always_run_para = ci_doc.split("always all")[0].rsplit("\n\n", 1)[-1]
+        assert "Rust Static" in always_run_para
+        assert "unit+rust+int+system+smoke+e2e" in test_doc
