@@ -1581,3 +1581,107 @@ fn finding4_removing_config_releases_workspace_lock_for_another_microphone() {
         Some(0)
     );
 }
+
+#[test]
+fn finding6_capture_thread_panic_maps_to_exit_internal_13_and_stopped_crashed() {
+    use silvasonic_recorder::config::{RecorderConfig, StationEnv, TestOverrides};
+    use silvasonic_recorder::durable::init_workspace;
+    use silvasonic_recorder::exit_codes::EXIT_INTERNAL;
+    use silvasonic_recorder::lifecycle::{run_lifecycle_with_presence_override, RunOptions};
+    use silvasonic_recorder::pipeline::{run_pipeline_session, PipelineOutcome};
+    use silvasonic_recorder::stats::RecordingStats;
+    use silvasonic_recorder::status::StatusTracker;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    // Part 1: Panicking capture thread returns PipelineOutcome::InternalError cleanly.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_direct = tmp.path().join("direct-ws");
+    init_workspace(&ws_direct).unwrap();
+    let cfg = RecorderConfig {
+        workspace: ws_direct,
+        mock_source: true,
+        sample_rate_hz: 48_000,
+        capture_channels: 1,
+        output_channels: 1,
+        segment_duration_s: 1,
+        processed_enabled: false,
+        ..Default::default()
+    };
+    let tracker = StatusTracker::new("0869-0389-00000000F601".to_string(), 1);
+    let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let panicking_check: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(|| panic!("injected capture thread panic"));
+
+    let outcome = run_pipeline_session(
+        &cfg,
+        &tracker,
+        &stats,
+        &stop,
+        None,
+        None,
+        None,
+        Some(panicking_check),
+        None,
+        &[],
+    );
+    assert!(
+        matches!(outcome, PipelineOutcome::InternalError(ref msg) if msg.contains("panicked")),
+        "capture panic must yield PipelineOutcome::InternalError, got: {outcome:?}"
+    );
+
+    // Part 2: Full lifecycle dispatches InternalError -> EXIT_INTERNAL (13) + stopped/crashed status.json.
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F602";
+    let serial = "00000000F602";
+    create_fake_usb_card(&sysfs, 0, "1-6.1", "0869", "0389", Some(serial));
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "f6-ws", serial, 0.0, 10.0),
+    );
+
+    let opts = RunOptions {
+        instance_id: id.to_string(),
+        config_path: cfg_path,
+        station_env: StationEnv {
+            data_root,
+            runtime_path: runtime.clone(),
+            development_mode: false,
+        },
+        test_opts: TestOverrides {
+            mock_source: true,
+            sysfs_root: Some(sysfs),
+            poll_interval_ms: 100,
+            ..Default::default()
+        },
+    };
+    let global_stop = Arc::new(AtomicBool::new(false));
+    let exit_code = run_lifecycle_with_presence_override(
+        opts,
+        global_stop,
+        Some(Arc::new(|| panic!("injected lifecycle internal panic"))),
+    );
+    assert_eq!(
+        exit_code, EXIT_INTERNAL,
+        "PipelineOutcome::InternalError must exit with EXIT_INTERNAL (13)"
+    );
+    assert_eq!(exit_code, 13);
+
+    let final_doc = read_status(&runtime, id).expect("status.json must be written on exit 13");
+    let rec = final_doc.recorder.expect("recorder status block");
+    assert_eq!(rec.state, RecorderState::Stopped);
+    assert_eq!(rec.reason, Some(RecorderStatusReason::Crashed));
+    assert!(
+        rec.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("panicked")),
+        "exit 13 detail must explain the panic: {rec:?}"
+    );
+}
