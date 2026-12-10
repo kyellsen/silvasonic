@@ -490,6 +490,13 @@ class MarkerFakeWorker(FakeWorker):
         self._refresh_config = self.refresh
         self.release_calls = 0
         self.on_analyse: tuple[asyncio.Event, asyncio.Event] | None = None
+        self.on_ready_model: Any = None
+
+    async def ready_model(self) -> str | None:
+        if self.on_ready_model is not None:
+            result: str | None = await self.on_ready_model()
+            return result
+        return await super().ready_model()
 
     async def analyse(self, recording: Any, audio: Path, model: str) -> AnalysisOutcome:
         if self.on_analyse is not None:
@@ -653,3 +660,98 @@ class TestMarkerGatedLifecycle:
         settings = WorkerEnvSettings()
         assert settings.RECORDINGS_DIR == "/tmp/station/recorder"
         assert settings.WORKER_MARKER_REQUIRED is True
+
+    async def test_marker_removal_while_ready_model_holds_unhealthy_returns_to_idle_and_retries(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Removing the marker cancels a held/retrying ready_model() and returns to idle (M2)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+
+        attempts = 0
+        held = asyncio.Event()
+
+        async def flaky_ready_model() -> str | None:
+            nonlocal attempts
+            attempts += 1
+            svc.calls.append(f"ready_model:{attempts}")
+            if attempts == 1:
+                held.set()
+                await svc.hold_unhealthy("fake", "model file not the pinned one")
+                return None
+            return "model-b"
+
+        svc.on_ready_model = flaky_ready_model
+        run_task = asyncio.create_task(svc.run())
+        try:
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(held.wait(), timeout=2.0)
+
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                svc.health.get_status()["components"].get("fake", {}).get("healthy", True)
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert svc.health.get_status()["components"]["fake"] == {
+                "healthy": False,
+                "details": "model file not the pinned one",
+                "required": True,
+            }
+
+            # Removing the marker must interrupt hold_unhealthy, call release_model(), and go idle.
+            svc.marker_file.unlink()
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while svc.release_calls < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert svc.release_calls == 1
+            assert svc.health.get_status()["components"]["fake"] == {
+                "healthy": True,
+                "details": "idle",
+                "required": True,
+            }
+
+            # Re-creating the marker retries ready_model() and activates normally.
+            svc.marker_file.write_bytes(b"")
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while (
+                "on_ready:model-b" not in svc.calls and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert "on_ready:model-b" in svc.calls
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_slow_ready_model_after_idle_keeps_liveness_alive(
+        self, tmp_path: Path, pull: SimpleNamespace
+    ) -> None:
+        """Liveness enabled during idle stays alive while ready_model() loads (L5)."""
+        self._prepare_audio(tmp_path)
+        svc = MarkerFakeWorker(tmp_path, marker_required=True)
+        svc.health._liveness_timeout = 0.06
+
+        live_samples: list[bool] = []
+        load_done = asyncio.Event()
+
+        async def slow_ready_model() -> str | None:
+            for _ in range(4):
+                await asyncio.sleep(0.04)
+                live_samples.append(svc.health.is_live())
+            load_done.set()
+            return "model-slow"
+
+        svc.on_ready_model = slow_ready_model
+        run_task = asyncio.create_task(svc.run())
+        try:
+            # Idle first so health.touch() has enabled the liveness watchdog.
+            await asyncio.sleep(0.04)
+            assert svc.health._liveness_enabled is True
+
+            svc.marker_file.write_bytes(b"")
+            await asyncio.wait_for(load_done.wait(), timeout=2.0)
+            assert live_samples == [True, True, True, True]
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
