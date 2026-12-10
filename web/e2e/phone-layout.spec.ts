@@ -209,6 +209,86 @@ test.describe("phone layout invariants (de)", () => {
     ).toEqual([]);
   });
 
+  test("T-2: wide coarse-pointer shell keeps RangeControl radios and PlayerBar seek slider >= 44 px", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "coarse-pointer wide-shell check");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await playBack(page, {
+      ...reported,
+      "/stats/recordings/coverage": recorded.coverage.today,
+    });
+    await page.route("**/api/v1/recordings/*/audio*", (route) =>
+      route.fulfill({ status: 200, contentType: "audio/wav", body: Buffer.alloc(44) }),
+    );
+    await page.goto("/timeline");
+    await expect(page.getByTestId("range-control")).toBeVisible();
+    await page.getByTestId("timeline-recordings").getByRole("button").first().click();
+    await expect(page.getByTestId("recording-details")).toBeVisible();
+    await page.getByTestId("recording-details").getByRole("button").first().click();
+    await expect(page.getByTestId("player-bar")).toBeVisible();
+    await settleLayout(page);
+
+    const check = await page.evaluate(() => {
+      const isCoarse = matchMedia("(pointer: coarse)").matches;
+      const shell = document.querySelector("[data-shell]")?.getAttribute("data-shell");
+      const radios = [
+        ...document.querySelectorAll<HTMLElement>('[data-testid="range-control"] [role="radio"]'),
+      ].map((el) => {
+        const r = el.getBoundingClientRect();
+        let effW = r.width;
+        let effH = r.height;
+        const after = getComputedStyle(el, "::after");
+        if (after.content && after.content !== "none" && after.pointerEvents !== "none") {
+          const pw = Number.parseFloat(after.width);
+          const ph = Number.parseFloat(after.height);
+          if (!Number.isNaN(pw) && pw > effW) effW = pw;
+          if (!Number.isNaN(ph) && ph > effH) effH = ph;
+        }
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const topHit = document.elementFromPoint(cx, cy - 20);
+        const bottomHit = document.elementFromPoint(cx, cy + 20);
+        return {
+          text: (el.textContent ?? "").trim(),
+          effW: Math.round(effW * 10) / 10,
+          effH: Math.round(effH * 10) / 10,
+          hitSpanOk:
+            (topHit === el || el.contains(topHit)) && (bottomHit === el || el.contains(bottomHit)),
+        };
+      });
+      const slider = document.querySelector<HTMLElement>('[data-testid="player-position"]');
+      const sliderRect = slider?.getBoundingClientRect() ?? null;
+      return {
+        isCoarse,
+        shell,
+        radios,
+        sliderW: sliderRect ? Math.round(sliderRect.width * 10) / 10 : 0,
+        sliderH: sliderRect ? Math.round(sliderRect.height * 10) / 10 : 0,
+      };
+    });
+
+    expect(check.isCoarse).toBe(true);
+    expect(check.shell).toBe("wide");
+    expect(check.radios.length).toBeGreaterThanOrEqual(5);
+    for (const radio of check.radios) {
+      expect(
+        radio.effW,
+        `RangeControl radio "${radio.text}" width ${radio.effW}px < 44px`,
+      ).toBeGreaterThanOrEqual(MIN_HIT_PX);
+      expect(
+        radio.effH,
+        `RangeControl radio "${radio.text}" height ${radio.effH}px < 44px`,
+      ).toBeGreaterThanOrEqual(MIN_HIT_PX);
+      expect(
+        radio.hitSpanOk,
+        `RangeControl radio "${radio.text}" hit area does not span +-20px vertically`,
+      ).toBe(true);
+    }
+    expect(check.sliderW).toBeGreaterThanOrEqual(MIN_HIT_PX);
+    expect(check.sliderH).toBeGreaterThanOrEqual(MIN_HIT_PX);
+  });
+
   test("T-3: phone timeline hourly coverage scrolls inside its card with >= 28 px cells and opens on the current hour", async ({
     page,
   }, testInfo) => {
