@@ -148,6 +148,25 @@ impl RecordingStats {
             .total_promoted
     }
 
+    pub fn stream_promoted(&self, stream: &str) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream_promoted
+            .get(stream)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Snapshot `(raw_promoted, processed_promoted)` atomically under one lock.
+    pub fn stream_promoted_counts(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.stream_promoted.get("raw").copied().unwrap_or(0),
+            g.stream_promoted.get("processed").copied().unwrap_or(0),
+        )
+    }
+
     pub fn total_overruns(&self) -> u64 {
         self.inner
             .lock()
