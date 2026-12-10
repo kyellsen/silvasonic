@@ -772,6 +772,29 @@ class TestUpgrade:
                 ),
             )
             connection.execute(
+                "INSERT INTO sessions "
+                "(id, token_hash, user_id, auth_method, created_at, last_used_at, expires_at) "
+                "VALUES (?, ?, ?, 'password', 1764547200000024, 1764547200000025, "
+                "1767139200000024)",
+                (
+                    "019ad5c00000700080000000000000c1",
+                    "1" * 64,
+                    legacy_admin_id,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO api_tokens "
+                "(id, name, token_hash, token_prefix, owner_type, user_id, role, scopes, "
+                "created_at) "
+                "VALUES (?, 'Legacy Admin Token', ?, 'sst_0001', 'user', ?, 'admin', '[\"read\"]', "
+                "1764547200000026)",
+                (
+                    "019ad5c00000700080000000000000c2",
+                    "2" * 64,
+                    legacy_admin_id,
+                ),
+            )
+            connection.execute(
                 "UPDATE detections SET reviewed_by = ?",
                 (legacy_admin_id,),
             )
@@ -792,6 +815,10 @@ class TestUpgrade:
             connection.close()
 
         assert [row["username"] for row in after["users"]] == ["fixture-admin"]
+        assert all(row["user_id"] != legacy_admin_id for row in after["sessions"])
+        assert all(row["user_id"] != legacy_admin_id for row in after["api_tokens"])
+        assert len(after["sessions"]) == 1
+        assert len(after["api_tokens"]) == 2
         assert all(row["reviewed_by"] is None for row in after["detections"])
         assert after["trusted_devices"] == []
         assert await problems_at_head(path, expected_at_head(before, 4)) == []

@@ -584,6 +584,81 @@ class TestRetentionBoundaries:
             f"{count_queries_in_write_tx[:2]}"
         )
 
+    async def test_prune_auth_tables_always_enforces_row_caps_offline_and_online(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """prune_auth_tables enforces row caps with include_age_cutoffs both False and True."""
+        db_path, _, writers = db_pair
+        pw_hash = await hash_password(f"pw-{secrets.token_hex(12)}")
+        user = User(username="cap-owner", password_hash=pw_hash, role="admin", active=True)
+
+        async with write(writers) as db:
+            db.add(user)
+            await db.flush()
+            db.add(
+                AuthSession(
+                    token_hash=hash_token(secrets.token_hex(16)),
+                    user_id=user.id,
+                    created_at=NOW - timedelta(days=60),
+                    last_used_at=NOW - timedelta(days=60),
+                    expires_at=NOW - timedelta(days=30),
+                )
+            )
+
+        # Seed THROTTLE_MAX_ROWS + 5 recent rows (all within 1 h so age pruning deletes 0).
+        recent_us = to_epoch_us(NOW - timedelta(minutes=30))
+        con = sqlite3.connect(db_path)
+        try:
+            con.executemany(
+                "INSERT INTO auth_throttle (key_hash, scope, updated_at) VALUES (?, 'account', ?)",
+                ((f"{i:064x}", recent_us + i) for i in range(THROTTLE_MAX_ROWS + 5)),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # Offline mode (include_age_cutoffs=False): enforces row cap (5 deleted), skips expiry.
+        offline = await prune_auth_tables(
+            writers, now=NOW, include_age_cutoffs=False, batch_pause_s=0.0
+        )
+        assert offline.throttle_cap_deleted == 5
+        assert offline.throttle_age_deleted == 0
+        assert offline.sessions_deleted == 0
+
+        con = sqlite3.connect(db_path)
+        try:
+            assert (
+                con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0] == THROTTLE_MAX_ROWS
+            )
+            assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+            # Add 5 more recent rows to prove include_age_cutoffs=True ALSO runs row caps.
+            con.executemany(
+                "INSERT INTO auth_throttle (key_hash, scope, updated_at) VALUES (?, 'account', ?)",
+                (
+                    (f"{THROTTLE_MAX_ROWS + 100 + j:064x}", recent_us + THROTTLE_MAX_ROWS + 100 + j)
+                    for j in range(5)
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        online = await prune_auth_tables(
+            writers, now=NOW, include_age_cutoffs=True, batch_pause_s=0.0
+        )
+        assert online.throttle_cap_deleted == 5
+        assert online.throttle_age_deleted == 0
+        assert online.sessions_deleted == 1
+
+        con = sqlite3.connect(db_path)
+        try:
+            assert (
+                con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0] == THROTTLE_MAX_ROWS
+            )
+            assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        finally:
+            con.close()
+
 
 @pytest.mark.integration
 class TestAuditPruning100kScale:
