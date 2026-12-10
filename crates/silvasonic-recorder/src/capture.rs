@@ -379,6 +379,13 @@ fn negotiate_alsa_format(hwp: &HwParams, wanted: SampleFormat) -> Result<Format,
     ))
 }
 
+/// Re-anchor `AlsaXrunClock` after this much steady XRUN-free capture so USB
+/// microphone crystal drift (±30–100 ppm) stays bounded below ~0.5 ms (rev1-F7).
+const XRUN_CLOCK_REANCHOR_INTERVAL: Duration = Duration::from_secs(5);
+/// Only re-anchor when the stream is caught up within this tolerance of nominal rate,
+/// so a mid-stall ALSA backlog is never prematurely discarded before an imminent XRUN.
+const XRUN_CLOCK_STEADY_TOLERANCE_S: f64 = 0.05;
+
 struct AlsaXrunClock {
     sample_rate_hz: u32,
     channels: usize,
@@ -404,8 +411,18 @@ impl AlsaXrunClock {
         self.note_frames_at(frames, Instant::now());
     }
 
-    fn note_frames_at(&mut self, frames: u64, _now: Instant) {
+    fn note_frames_at(&mut self, frames: u64, now: Instant) {
         self.frames_since_origin = self.frames_since_origin.saturating_add(frames);
+        let elapsed = now.duration_since(self.stream_origin);
+        if elapsed >= XRUN_CLOCK_REANCHOR_INTERVAL {
+            let expected = (elapsed.as_secs_f64() * f64::from(self.sample_rate_hz)).round() as u64;
+            let steady_tol =
+                (XRUN_CLOCK_STEADY_TOLERANCE_S * f64::from(self.sample_rate_hz)).round() as u64;
+            if expected.abs_diff(self.frames_since_origin) <= steady_tol {
+                self.stream_origin = now;
+                self.frames_since_origin = 0;
+            }
+        }
     }
 
     fn estimate_xrun_lost_frames(&mut self, now: Instant) -> u64 {
