@@ -3055,3 +3055,359 @@ fn r11_4_standby_sends_two_watchdog_pings_without_ever_recording() {
         "R11.4: expected at least 2 WATCHDOG=1 pings while idling in standby without recording; got {wd_pings} in {msgs:?}"
     );
 }
+
+#[test]
+fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exact() {
+    use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::durable::{fsync_path, init_workspace, SyncFn};
+    use silvasonic_recorder::ffi_flac::parse_flac_header;
+    use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
+    use silvasonic_recorder::stats::RecordingStats;
+    use silvasonic_recorder::status::StatusTracker;
+    use silvasonic_recorder::verify::verify_paths;
+    use silvasonic_recorder::wav::WavWriter;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let decode_flac_i16 = |path: &Path| -> Vec<i16> {
+        let out = Command::new("flac")
+            .args([
+                "-d",
+                "-s",
+                "-c",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--",
+            ])
+            .arg(path)
+            .output()
+            .expect("flac -d");
+        assert!(
+            out.status.success(),
+            "flac -d failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    };
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+
+    // -------------------------------------------------------------------------
+    // Part A: In-process check that writer's mover drain itself obeys
+    // `cfg.exit_deadline_ms` (rather than hanging on a 60 s internal limit).
+    // -------------------------------------------------------------------------
+    {
+        let ws_inproc = tmp.path().join("r7-inproc");
+        init_workspace(&ws_inproc).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_cb = Arc::clone(&gate);
+        let sync_fn: SyncFn = Arc::new(move |path: &Path, is_dir: bool| {
+            if !is_dir {
+                let _ = entered_tx.send(());
+                let (m, cv) = &*gate_cb;
+                let mut open = m.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            fsync_path(path, is_dir)
+        });
+
+        let cfg = RecorderConfig {
+            workspace: ws_inproc,
+            mock_source: true,
+            fast_mock: false,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            sample_format: SampleFormat::S16LE,
+            output_format: OutputFormat::Flac,
+            segment_duration_s: 1,
+            raw_enabled: true,
+            processed_enabled: false,
+            exit_deadline_ms: 400,
+            ..Default::default()
+        };
+        let status = Arc::new(StatusTracker::new("0869-0389-00000000R7IP".to_string(), 1));
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            run_pipeline_session_with_options(
+                &cfg,
+                &status,
+                &stats,
+                &stop_bg,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                None,
+                None,
+                Some(sync_fn),
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("mover entered blocked fsync");
+        let t0 = Instant::now();
+        stop.store(true, Ordering::Release);
+        let outcome = handle.join().unwrap();
+        let elapsed = t0.elapsed();
+
+        // Release blocked mover thread so background thread terminates cleanly.
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "R7: in-process stop must complete within exit_deadline_ms=400ms, took {elapsed:?}"
+        );
+        match outcome {
+            PipelineOutcome::WriteFailed(ref msg) if msg.contains("mover drain deadline") => {}
+            other => panic!(
+                "R7: writer thread itself must finish at exit_deadline_ms (reporting mover drain deadline, not writer timeout), got {other:?}"
+            ),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: Real binary test — blocked sync -> SIGTERM -> exit within
+    // exit_deadline_ms -> fresh binary restart -> every segment once in data/,
+    // sample-exact, verify green.
+    // -------------------------------------------------------------------------
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000R700";
+    let serial = "00000000R700";
+    create_fake_usb_card(&sysfs, 0, "1-6.1", "0869", "0389", Some(serial));
+
+    let sr = 48_000u32;
+    let total_frames = (sr as usize) * 6;
+    let expected_pcm: Vec<i16> = (0..total_frames)
+        .map(|i| ((i % 25_013) as i32 - 12_506) as i16)
+        .collect();
+    let wav_path = tmp.path().join("r7_input_6s.wav");
+    {
+        let mut w = WavWriter::create(&wav_path, sr, 1, SampleFormat::S16LE).unwrap();
+        let i32_samples: Vec<i32> = expected_pcm.iter().map(|&s| i32::from(s)).collect();
+        w.write_interleaved(&i32_samples).unwrap();
+        w.finish().unwrap();
+    }
+
+    let ws_name = "r7-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    fs::write(&block_file, "hold").unwrap();
+
+    let notify_path = tmp.path().join("r7-notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_MOCK_FILE", &wav_path)
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "600")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait deterministically for seg 0 to close (~1.0 s) and enter blocked fsync.
+    let wait_entered = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_entered && !entered_file.exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        entered_file.exists(),
+        "R7: binary mover must enter blocked fsync on seg 0 within 2 s"
+    );
+
+    // Let seg 1 accumulate ~250 ms of live audio while seg 0 sync remains blocked.
+    thread::sleep(Duration::from_millis(250));
+    assert!(
+        fs::read_dir(ws.join("data/raw")).unwrap().next().is_none(),
+        "R7/R1: nothing may enter data/raw/ while seg 0 sync is blocked"
+    );
+
+    // Send SIGTERM and assert bounded exit within exit_deadline_ms=600ms (with scheduling margin).
+    let t_sig = Instant::now();
+    proc1.send_sigterm();
+    let exit1 = proc1
+        .wait_with_timeout(Duration::from_millis(2000))
+        .expect("R7: binary must exit within exit_deadline_ms even with fsync blocked");
+    let sig_elapsed = t_sig.elapsed();
+    assert_eq!(exit1.code(), Some(0), "R7: SIGTERM exit must be code 0");
+    assert!(
+        sig_elapsed < Duration::from_millis(1600),
+        "R7: binary took {sig_elapsed:?} after SIGTERM (expected ~600 ms exit_deadline_ms)"
+    );
+
+    let notify_msgs = drain_notify_messages(&notify_sock);
+    assert!(
+        notify_msgs.iter().any(|m| m.contains("STOPPING=1")),
+        "R7: expected STOPPING=1 on SIGTERM; got {notify_msgs:?}"
+    );
+    let stopped_doc = read_status(&runtime, id).expect("stopped status.json");
+    let stopped_rec = stopped_doc.recorder.as_ref().unwrap();
+    assert_eq!(stopped_rec.state, RecorderState::Stopped);
+    assert_eq!(stopped_rec.reason, Some(RecorderStatusReason::Signal));
+
+    // Nothing unsynced entered data/raw/; .buffer/raw/ holds >= 2 closed FLAC segments
+    // (seg 0 that was blocked in sync + seg 1 that was closed and handed over at SIGTERM).
+    assert!(
+        fs::read_dir(ws.join("data/raw")).unwrap().next().is_none(),
+        "R7/R1: data/raw/ must stay empty after SIGTERM while sync was blocked"
+    );
+    let mut buf_parts: Vec<PathBuf> = fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    buf_parts.sort();
+    assert!(
+        buf_parts.len() >= 2,
+        "R7: expected >= 2 unpromoted segments in .buffer/raw/ (seg 0 + closed final partial seg 1), got {buf_parts:?}"
+    );
+    let run1_id = buf_parts[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split('_')
+        .next()
+        .unwrap()
+        .to_string();
+    let expected_run1_count = buf_parts.len();
+    for p in &buf_parts {
+        let hdr = parse_flac_header(p)
+            .unwrap_or_else(|| panic!("R7: {} must have a valid closed FLAC header", p.display()));
+        assert!(
+            hdr.total_samples > 0,
+            "R7: open segment {} must have been closed before exit (total_samples=0)",
+            p.display()
+        );
+    }
+
+    // Remove sync block and restart the binary (fresh process, 1 oneshot segment).
+    let _ = fs::remove_file(&block_file);
+    let _ = fs::remove_file(&entered_file);
+    let out2 = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+        .output()
+        .expect("spawn restart binary");
+    assert!(
+        out2.status.success(),
+        "R7: restart binary failed: status={:?}\nstdout={}\nstderr={}",
+        out2.status.code(),
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr),
+    );
+
+    assert!(
+        fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "R7: .buffer/raw/ must be empty after restart rescue"
+    );
+    let recovered_dir = ws.join("data/recovered");
+    assert!(
+        !recovered_dir.exists() || fs::read_dir(&recovered_dir).unwrap().next().is_none(),
+        "R7: nothing should end up in data/recovered/"
+    );
+
+    // Every segment of run 1 is in data/raw/ exactly once, decodes, and is sample-exact.
+    let mut run1_promoted: Vec<(u64, PathBuf)> = fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let marker = format!("_{run1_id}_");
+            let idx = name.find(&marker)?;
+            let seq: u64 = name[idx + marker.len()..].get(..8)?.parse().ok()?;
+            Some((seq, e.path()))
+        })
+        .collect();
+    run1_promoted.sort_by_key(|(s, _)| *s);
+    let expected_seqs: Vec<u64> = (0..expected_run1_count as u64).collect();
+    assert_eq!(
+        run1_promoted.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        expected_seqs,
+        "R7: every segment from run 1 must appear in data/raw/ exactly once"
+    );
+
+    let mut decoded_all = Vec::new();
+    for (_, p) in &run1_promoted {
+        decoded_all.extend(decode_flac_i16(p));
+    }
+    assert!(
+        decoded_all.len() >= (sr as usize) + 4_000,
+        "R7: decoded audio must cover full seg 0 + closed final partial seg 1, got {} samples",
+        decoded_all.len()
+    );
+    assert_eq!(
+        decoded_all,
+        expected_pcm[..decoded_all.len()],
+        "R7: rescued segments from run 1 must be sample-exact against input WAV"
+    );
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "R7: verify must pass after restart rescue: {v:#?}"
+    );
+}
