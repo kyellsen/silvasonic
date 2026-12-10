@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import hashlib
+import http.server
 import json
 import os
 import sqlite3
@@ -21,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -245,6 +247,7 @@ sys.exit(0)
         self.bin_dir = tmp_path / "fake-bin"
         self.bin_dir.mkdir(exist_ok=True)
         self.sys_state_file = tmp_path / "systemctl-state.json"
+        self.sys_log_file = tmp_path / "systemctl-calls.jsonl"
         self.sys_state: dict[str, Any] = {
             self.unit: {
                 "active": True,
@@ -266,6 +269,8 @@ from pathlib import Path
 
 state = json.loads(Path({str(self.sys_state_file)!r}).read_text(encoding="utf-8"))
 args = sys.argv[1:]
+with Path({str(self.sys_log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
 if args and args[0] == "is-active":
     unit = args[-1]
     if state.get(unit, {{}}).get("active"):
@@ -338,8 +343,14 @@ sys.exit(0)
         self.status_file.write_text(json.dumps(doc), encoding="utf-8")
         os.utime(self.status_file, (now, now))
 
-    def run_accept(self, argv: list[str]) -> tuple[int, dict[str, Any]]:
-        env = {**os.environ, "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    def run_accept(
+        self, argv: list[str], extra_env: dict[str, str] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            **(extra_env or {}),
+        }
         proc = subprocess.run(
             [sys.executable, str(_ACCEPT_SCRIPT), "--root", str(self.root), *argv],
             capture_output=True,
@@ -542,10 +553,17 @@ class TestNativeAcceptRecorder:
 
     def test_restart_during_window_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path, start_count=1, n_restarts=0)
-        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        t0 = dt.datetime.now(dt.UTC).replace(microsecond=0)
 
         def _trigger_restart_and_segment() -> None:
-            time.sleep(0.15)
+            # Wait deterministically until pre-window `systemctl show ... NRestarts` completes.
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if env.sys_log_file.is_file():
+                    lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                    if any("NRestarts" in line for line in lines):
+                        break
+                time.sleep(0.01)
             entry = _write_segment(env.workspace, start=t0, seq=0)
             _init_recordings_db(
                 env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
@@ -557,7 +575,7 @@ class TestNativeAcceptRecorder:
         worker = threading.Thread(target=_trigger_restart_and_segment)
         worker.start()
         try:
-            code, out = env.run_accept(["--window", "0.4", "--index-grace", "999999999"])
+            code, out = env.run_accept(["--window", "0.5", "--index-grace", "999999999"])
         finally:
             worker.join()
 
@@ -830,3 +848,466 @@ class TestNativeAcceptRecorder:
         assert out["totals"]["segments"] >= 2
         assert out["totals"]["frames_lost"] == 0
         assert out["totals"]["restarts"] == 0
+
+    def test_fault_sigkill_fails_when_open_segment_deleted_not_rescued(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, run_id="1a2b3c4d")
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+
+        victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        env.pid = victim.pid
+        env.sys_state[env.unit]["MainPID"] = victim.pid
+        env._save_sys_state()
+        proc_dir = env.root / "proc" / str(victim.pid)
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+
+        stop_supervisor = threading.Event()
+
+        def _fake_supervisor_drops_open_segment() -> None:
+            victim.wait()
+            if stop_supervisor.is_set():
+                return
+            new_pid = victim.pid + 1000
+            new_proc = env.root / "proc" / str(new_pid)
+            new_proc.mkdir(parents=True, exist_ok=True)
+            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            # Deliberately DO NOT rescue run_id "1a2b3c4d"; write ONLY a brand-new run_id segment!
+            _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=20),
+                seq=0,
+                run_id="9f8e7d6c",
+                frames_lost_before=10 * 384000,
+            )
+            env.sys_state[env.unit]["MainPID"] = new_pid
+            env.sys_state[env.unit]["NRestarts"] = 1
+            env._save_sys_state()
+            env.write_status(version=env.release_id, state="recording", start_count=2)
+
+        sup = threading.Thread(target=_fake_supervisor_drops_open_segment)
+        sup.start()
+        try:
+            code, out = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault",
+                    "sigkill",
+                    "--fault-timeout",
+                    "0.6",
+                ]
+            )
+        finally:
+            stop_supervisor.set()
+            if victim.poll() is None:
+                victim.kill()
+                victim.wait()
+            sup.join()
+
+        assert code == 1
+        sig_chk = _check_map(out)["fault_sigkill"]
+        assert sig_chk["ok"] is False
+        assert sig_chk["rescued"] is False
+
+    def test_fault_sigkill_allows_segment_duration_for_post_restart_gap_line(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        # 30 s segment microphone (e.g., 48 kHz RODE NT-USB) with 1 s restart delay.
+        env.config_data["stream"]["segment_duration_s"] = 30
+        env.config_file.write_text(json.dumps(env.config_data, indent=2), encoding="utf-8")
+        env.sys_state[env.unit]["RestartUSec"] = "1s"
+
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, duration_s=30, seq=0, run_id="1a2b3c4d")
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+
+        victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        env.pid = victim.pid
+        env.sys_state[env.unit]["MainPID"] = victim.pid
+        env._save_sys_state()
+        proc_dir = env.root / "proc" / str(victim.pid)
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+
+        stop_supervisor = threading.Event()
+
+        def _fake_supervisor_two_phase() -> None:
+            victim.wait()
+            if stop_supervisor.is_set():
+                return
+            # Phase 1 (< 0.4s restart deadline): reactivate and rescue open segment immediately.
+            new_pid = victim.pid + 1000
+            new_proc = env.root / "proc" / str(new_pid)
+            new_proc.mkdir(parents=True, exist_ok=True)
+            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=30),
+                duration_s=30,
+                seq=1,
+                run_id="1a2b3c4d",
+                raw_frames=384000 * 12,
+                proc_frames=48000 * 12,
+            )
+            env.sys_state[env.unit]["MainPID"] = new_pid
+            env.sys_state[env.unit]["NRestarts"] = 1
+            env._save_sys_state()
+            env.write_status(version=env.release_id, state="recording", start_count=2)
+            # Phase 2 (after 0.4s restart deadline, within segment_duration_s): first post-restart
+            # segment completes and writes its journal line carrying frames_lost_before > 0.
+            time.sleep(0.55)
+            if stop_supervisor.is_set():
+                return
+            _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=45),
+                duration_s=30,
+                seq=0,
+                run_id="9f8e7d6c",
+                frames_lost_before=3 * 384000,
+            )
+
+        sup = threading.Thread(target=_fake_supervisor_two_phase)
+        sup.start()
+        try:
+            code, out = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:30Z",
+                    "--fault",
+                    "sigkill",
+                    "--fault-timeout",
+                    "0.4",
+                ]
+            )
+        finally:
+            stop_supervisor.set()
+            if victim.poll() is None:
+                victim.kill()
+                victim.wait()
+            sup.join()
+
+        assert code == 0
+        sig_chk = _check_map(out)["fault_sigkill"]
+        assert sig_chk["ok"] is True
+        assert sig_chk["rescued"] is True
+        assert sig_chk["gap_recorded"] is True
+
+    @pytest.mark.parametrize("missing_what", ["n_restarts", "status_file"])
+    def test_stability_and_memory_fails_when_counters_missing(
+        self, tmp_path: Path, missing_what: str
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        if missing_what == "n_restarts":
+            env.sys_state[env.unit]["NRestarts"] = ""
+            env._save_sys_state()
+        else:
+            env.status_file.unlink()
+
+        code, out = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert code == 1
+        assert _check_map(out)["stability_and_memory"]["ok"] is False
+
+    def test_api_indexed_enforces_microphone_identity_and_bypasses_proxy(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 10, 0, 0, tzinfo=dt.UTC)
+        _write_segment(env.workspace, start=t0, seq=0)
+        our_uuid = "11111111-1111-1111-1111-111111111111"
+        other_uuid = "22222222-2222-2222-2222-222222222222"
+        api_recordings: list[dict[str, Any]] = [
+            {"id": "rec-other", "microphone_id": other_uuid, "started_at": "2026-12-10T10:00:00Z"}
+        ]
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path == "/api/v1/microphones":
+                    body = {
+                        "items": [
+                            {"id": our_uuid, "hardware_id": env.instance_id},
+                            {"id": other_uuid, "hardware_id": "OTHER-MIC"},
+                        ]
+                    }
+                elif parsed.path == "/api/v1/recordings":
+                    qs = parse_qs(parsed.query)
+                    want_mic = qs.get("microphone_id", [None])[0]
+                    items = [
+                        r
+                        for r in api_recordings
+                        if want_mic is None or r["microphone_id"] == want_mic
+                    ]
+                    body = {"items": items, "next_cursor": None}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            api_url = f"http://127.0.0.1:{port}"
+            proxy_env = {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}
+
+            # Recording belongs to OTHER microphone -> indexed MUST fail!
+            code1, out1 = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T10:00:00Z",
+                    "--window-end",
+                    "2026-12-10T10:00:10Z",
+                    "--index-grace",
+                    "60",
+                    "--api-url",
+                    api_url,
+                ],
+                extra_env=proxy_env,
+            )
+            assert code1 == 1
+            assert _check_map(out1)["indexed"]["ok"] is False
+
+            # Now add recording for OUR microphone -> indexed MUST pass even with HTTP_PROXY set!
+            api_recordings.append(
+                {"id": "rec-ours", "microphone_id": our_uuid, "started_at": "2026-12-10T10:00:00Z"}
+            )
+            code2, out2 = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T10:00:00Z",
+                    "--window-end",
+                    "2026-12-10T10:00:10Z",
+                    "--index-grace",
+                    "60",
+                    "--api-url",
+                    api_url,
+                ],
+                extra_env=proxy_env,
+            )
+            assert code2 == 0
+            assert _check_map(out2)["indexed"]["ok"] is True
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_live_window_excludes_pre_window_boundary_frames_lost_before(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+
+        def _promote_segment_with_prewindow_gap() -> None:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if env.sys_log_file.is_file() and any(
+                    "NRestarts" in line
+                    for line in env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                ):
+                    break
+                time.sleep(0.01)
+            # Segment started 5 s BEFORE live window after a 30 s pre-window crash gap,
+            # then got promoted during the live window.
+            pre_start = dt.datetime.now(dt.UTC).replace(microsecond=0) - dt.timedelta(seconds=5)
+            _write_segment(
+                env.workspace,
+                start=pre_start,
+                duration_s=10,
+                seq=0,
+                frames_lost_before=30 * 384000,
+            )
+
+        t = threading.Thread(target=_promote_segment_with_prewindow_gap)
+        t.start()
+        try:
+            code, out = env.run_accept(["--window", "0.4", "--index-grace", "999999999"])
+        finally:
+            t.join()
+
+        assert code == 0
+        assert _check_map(out)["window_segments_and_journal"]["ok"] is True
+
+    def test_soak_detects_inter_round_restart_and_subtracts_window_from_interval(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path, start_count=1, n_restarts=0)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+
+        # Wait until round 1's end-of-round `NRestarts` check runs, then simulate a crash/restart
+        # during the sleep BEFORE round 2 starts.
+        def _restart_between_rounds() -> None:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if env.sys_log_file.is_file():
+                    lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                    # Round 1 calls `show ... NRestarts` twice (before + after); trigger right
+                    # after the second NRestarts query!
+                    if sum(1 for line in lines if "NRestarts" in line) >= 2:
+                        break
+                time.sleep(0.01)
+            env.write_status(version=env.release_id, start_count=2)
+            env.sys_state[env.unit]["NRestarts"] = 1
+            env._save_sys_state()
+
+        worker = threading.Thread(target=_restart_between_rounds)
+        worker.start()
+        started = time.monotonic()
+        try:
+            code, out = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--soak",
+                    "0.001",
+                    "--soak-interval",
+                    "0.25",
+                    "--soak-rounds",
+                    "2",
+                ]
+            )
+        finally:
+            worker.join()
+        _ = time.monotonic() - started
+
+        assert code == 1
+        assert out["ok"] is False
+        assert out["totals"]["restarts"] >= 1
+        assert _check_map(out["rounds"][1])["stability_and_memory"]["ok"] is False
+
+        # Verify soak cadence subtracts round window duration from --soak-interval
+        # (so --window 120 --soak-interval 300 repeats every 5 min, not 7 min).
+        env2 = _FakeStationEnv(tmp_path / "cadence", start_count=1, n_restarts=0)
+        cadence_start = time.monotonic()
+        _, _ = env2.run_accept(
+            [
+                "--window",
+                "0.50",
+                "--soak",
+                "0.001",
+                "--soak-interval",
+                "0.55",
+                "--soak-rounds",
+                "2",
+                "--index-grace",
+                "999999999",
+            ]
+        )
+        cadence_elapsed = time.monotonic() - cadence_start
+        # Fixed cadence: ~0.50 + 0.05 + 0.50 = 1.05s (+ startup ~0.15s < 1.50s);
+        # broken sleep(0.55) after window: >= 0.50 + 0.55 + 0.50 = 1.55s+.
+        assert cadence_elapsed < 1.50, (
+            f"soak cadence did not subtract window: {cadence_elapsed:.2f}s"
+        )
+
+    def test_fault_config_remove_requires_finalised_segment_and_5s_default_timeout(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+
+        # Fake watcher transitions to standby(no_config) WITHOUT finalising an open segment.
+        stop_watcher = threading.Event()
+
+        def _watcher_without_finalise() -> None:
+            while not stop_watcher.is_set():
+                if not env.config_file.exists():
+                    env.write_status(
+                        version=env.release_id,
+                        state="standby",
+                        reason="no_config",
+                        start_count=1,
+                        config_revision=None,
+                    )
+                else:
+                    env.write_status(
+                        version=env.release_id,
+                        state="recording",
+                        start_count=1,
+                        config_revision=1,
+                    )
+                time.sleep(0.03)
+
+        t = threading.Thread(target=_watcher_without_finalise)
+        t.start()
+        try:
+            code, out = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault",
+                    "config-remove",
+                    "--fault-timeout",
+                    "0.5",
+                ]
+            )
+        finally:
+            stop_watcher.set()
+            t.join()
+
+        assert code == 1
+        rem_chk = _check_map(out)["fault_config_remove"]
+        assert rem_chk["ok"] is False
+
+        # Also assert default config-fault timeout constant matches R2a's 5 s bound.
+        spec = _ACCEPT_SCRIPT.read_text(encoding="utf-8")
+        assert "DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0" in spec
