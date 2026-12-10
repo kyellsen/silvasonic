@@ -490,6 +490,23 @@ class TestMultiAnalyzerPolling:
             ((pipistrelle, bats_dir), {"analyzer": "bats"}),
         ]
         assert multi.pending == ()
+        assert multi.pending_items == ()
+
+    def test_pending_stays_tuple_of_labels_and_pending_items_pairs_analyzers(
+        self, tmp_path: Path
+    ) -> None:
+        """Keep ``pending`` as ``tuple[str, ...]`` and pair analyzers in ``pending_items``."""
+        pipistrelle = "Pipistrellus pipistrellus"
+        multi = EnrichmentTask.for_analyzers(
+            [("birdnet", tmp_path / "birdnet"), ("bats", tmp_path / "bats")]
+        )
+        multi.enqueue({BLACKBIRD}, analyzer="birdnet")
+        multi.enqueue({pipistrelle}, analyzer="bats")
+
+        labels: tuple[str, ...] = multi.pending
+        items: tuple[tuple[str, str], ...] = multi.pending_items
+        assert labels == (BLACKBIRD, pipistrelle)
+        assert items == (("birdnet", BLACKBIRD), ("bats", pipistrelle))
 
     async def test_periodic_polling_discovers_newly_detected_species(
         self, tmp_path: Path, enrichment_io: SimpleNamespace
