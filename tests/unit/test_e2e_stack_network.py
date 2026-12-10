@@ -454,6 +454,165 @@ class TestStackExtraHosts:
         )
         assert not results_dir.exists()
 
+    def test_app_on_stack_includes_diagnostics_when_browser_wait_raises(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        diag_text = "[gateway lookup api]\nhosts entry (getent hosts): 10.89.0.3 api"
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-hang"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: diag_text,
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.side_effect = TimeoutError("read timed out waiting for container")
+        wrapped.logs.return_value = b"running web/e2e-stack/live.spec.ts\n"
+
+        container = MagicMock()
+        for method in (
+            "with_kwargs",
+            "with_volume_mapping",
+            "with_env",
+            "with_network",
+            "with_command",
+        ):
+            getattr(container, method).return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(_fake_stack_http_handler(seeded)),
+            ),
+            patch.object(_browser, "DockerContainer", return_value=container),
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        failure_text = str(exc_info.value)
+        assert diag_text in failure_text
+        assert "read timed out waiting for container" in failure_text
+        assert "running web/e2e-stack/live.spec.ts" in failure_text
+        wrapped.wait.assert_called_once_with(timeout=test_app_on_stack.BROWSER_TIMEOUT_S)
+        container.stop.assert_called_once()
+        assert results_dir.exists()
+
+    def test_app_on_stack_includes_diagnostics_when_wait_raises_and_logs_fail(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        diag_text = "[gateway lookup api]\nhosts entry (getent hosts): 10.89.0.3 api"
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-hang-nologs"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: diag_text,
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.side_effect = TimeoutError("wait timed out")
+        wrapped.logs.side_effect = RuntimeError("socket closed")
+
+        container = MagicMock()
+        for method in (
+            "with_kwargs",
+            "with_volume_mapping",
+            "with_env",
+            "with_network",
+            "with_command",
+        ):
+            getattr(container, method).return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(_fake_stack_http_handler(seeded)),
+            ),
+            patch.object(_browser, "DockerContainer", return_value=container),
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        failure_text = str(exc_info.value)
+        assert diag_text in failure_text
+        assert "wait timed out" in failure_text
+        container.stop.assert_called_once()
+        assert results_dir.exists()
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["timeout", "bad-gateway"],
+    )
+    def test_app_on_stack_includes_diagnostics_when_host_http_check_raises(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        diag_text = "[gateway lookup api]\nhosts entry (getent hosts): 10.89.0.3 api"
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-http"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: diag_text,
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            if mode == "timeout":
+                raise httpx.ReadTimeout("gateway read timeout", request=request)
+            return httpx.Response(502, text="bad gateway")
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(failing_handler),
+            ),
+            patch.object(test_app_on_stack, "run_playwright") as mock_run,
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        failure_text = str(exc_info.value)
+        assert diag_text in failure_text
+        if mode == "timeout":
+            assert "gateway read timeout" in failure_text
+        mock_run.assert_not_called()
+        assert results_dir.exists()
+
 
 def _container_with_logs(
     name: str,
