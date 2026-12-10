@@ -2610,3 +2610,100 @@ class TestNativeAcceptRecorder:
         assert code2 == 1
         assert out2["ok"] is False
         assert "--config" in out2["error"]
+
+    @pytest.mark.parametrize(
+        ("case_name", "expected_field", "expected_line"),
+        [
+            ("files_list", "files", ":2:"),
+            ("sample_rate_null", "sample_rate_hz", ":2:"),
+            ("sample_rate_bool", "sample_rate_hz", ":2:"),
+            ("frames_str", "frames", ":2:"),
+            ("frames_negative", "frames", ":2:"),
+            ("missing_prev_frames", "frames", ":1:"),
+            ("frames_lost_str", "frames_lost_before", ":2:"),
+            ("frames_lost_bool", "frames_lost_before", ":2:"),
+            ("frames_lost_negative", "frames_lost_before", ":2:"),
+            ("frames_lost_missing", "frames_lost_before", ":2:"),
+        ],
+    )
+    def test_f3_malformed_or_negative_journal_fields_fail_named_check_with_line_and_field(
+        self, tmp_path: Path, case_name: str, expected_field: str, expected_line: str
+    ) -> None:
+        """F-3: Bad/missing/bool/negative journal fields fail Check 2 cleanly with line & field."""
+        env = _FakeStationEnv(tmp_path / case_name, processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e1 = _write_segment(
+            env.workspace,
+            start=t0,
+            duration_s=10,
+            seq=0,
+            processed_enabled=False,
+            write_journal=False,
+        )
+        e2 = _write_segment(
+            env.workspace,
+            start=t0 + dt.timedelta(seconds=10),
+            duration_s=10,
+            seq=1,
+            processed_enabled=False,
+            write_journal=False,
+        )
+        _init_recordings_db(
+            env.db_path,
+            [
+                f"{env.workspace_name}/data/raw/{e1['files']['raw']['name']}",
+                f"{env.workspace_name}/data/raw/{e2['files']['raw']['name']}",
+            ],
+        )
+
+        # Mutate the journal entry for this case before writing the JSONL file.
+        if case_name == "files_list":
+            e2["files"] = ["unexpected"]
+        elif case_name == "sample_rate_null":
+            e2["files"]["raw"]["sample_rate_hz"] = None
+        elif case_name == "sample_rate_bool":
+            e2["files"]["raw"]["sample_rate_hz"] = True
+        elif case_name == "frames_str":
+            e2["files"]["raw"]["frames"] = "bad"
+        elif case_name == "frames_negative":
+            e2["files"]["raw"]["frames"] = -100
+        elif case_name == "missing_prev_frames":
+            del e1["files"]["raw"]["frames"]
+        elif case_name == "frames_lost_str":
+            e2["frames_lost_before"] = "bad"
+        elif case_name == "frames_lost_bool":
+            e2["frames_lost_before"] = True
+        elif case_name == "frames_lost_negative":
+            e2["frames_lost_before"] = -3840000
+        elif case_name == "frames_lost_missing":
+            del e2["frames_lost_before"]
+
+        jfile = env.workspace / "journal" / "segments-2026-12-10.jsonl"
+        jfile.write_text(
+            json.dumps(e1, separators=(",", ":"))
+            + "\n"
+            + json.dumps(e2, separators=(",", ":"))
+            + "\n",
+            encoding="utf-8",
+        )
+
+        code, out = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:20Z",
+            ]
+        )
+        assert code == 1, out
+        assert "error_type" not in out, out
+        assert len(out["checks"]) == 5, out
+        checks = _check_map(out)
+        assert checks["unit_and_status"]["ok"] is True
+        win = checks["window_segments_and_journal"]
+        assert win["ok"] is False
+        joined_issues = "\n".join(win["issues"])
+        assert expected_field in joined_issues, joined_issues
+        assert expected_line in joined_issues, joined_issues
