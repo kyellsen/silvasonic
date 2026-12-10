@@ -65,3 +65,35 @@ export function hasFreshLiveState(liveStates: readonly QueryState<unknown>[]): b
   }
   return false;
 }
+
+/**
+ * Fires at most once per `false -> true` edge of a condition, and never more
+ * often than `minIntervalMs`. Reading only the edge boolean keeps a reactive
+ * effect from re-triggering on state that its own request writes.
+ */
+export class EdgeCooldown {
+  #wasActive = false;
+  #lastFiredAt: number | null = null;
+  readonly #minIntervalMs: number;
+
+  constructor(minIntervalMs: number) {
+    this.#minIntervalMs = minIntervalMs;
+  }
+
+  /**
+   * Records `active` and returns true only on a `false -> true` edge when
+   * `ready` is true and at least `minIntervalMs` has passed since the last
+   * firing (an edge with `ready === false` updates edge state without
+   * consuming the cooldown window).
+   */
+  trigger(active: boolean, nowMs: number, ready = true): boolean {
+    const rose = active && !this.#wasActive;
+    this.#wasActive = active;
+    if (!rose || !ready) return false;
+    if (this.#lastFiredAt !== null && nowMs - this.#lastFiredAt < this.#minIntervalMs) {
+      return false;
+    }
+    this.#lastFiredAt = nowMs;
+    return true;
+  }
+}
