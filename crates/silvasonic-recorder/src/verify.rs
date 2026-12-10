@@ -385,6 +385,7 @@ fn verify_file_against_journal_entry(
         return;
     }
 
+    let already_probed = checked_probes.contains_key(file_path);
     let probe_res = checked_probes
         .entry(file_path.to_path_buf())
         .or_insert_with(|| {
@@ -394,7 +395,9 @@ fn verify_file_against_journal_entry(
 
     match probe_res {
         Err(e) => {
-            push_err(report, "audio_corrupt", file_path, e.clone());
+            if !already_probed {
+                push_err(report, "audio_corrupt", file_path, e.clone());
+            }
         }
         Ok(probe) => {
             if probe.sample_rate_hz != expected.sample_rate_hz {

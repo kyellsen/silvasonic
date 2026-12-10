@@ -14,18 +14,38 @@
 //! of [`verify_one_pending_sync_marker`] is a single localized swap.
 
 use crate::durable::{rescue_orphans_with_duration, RescueReport};
-use crate::journal::backfill_missing_journal_entries;
+use crate::journal::{backfill_missing_journal_entries, reconcile_journal_for_segment};
 use crate::logging;
 use crate::status::StatusTracker;
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+
+static VIEW_SEQ: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_SYNC_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn workspace_sync_lock(workspace: &Path) -> Arc<Mutex<()>> {
+    let map_mutex = WORKSPACE_SYNC_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(workspace.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn unique_buffer_view(workspace: &Path, prefix: &str) -> PathBuf {
+    let seq = VIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+    workspace
+        .join(".buffer")
+        .join(format!(".{prefix}_{}_{seq}", std::process::id()))
+}
 
 /// Exclusive non-blocking advisory lock held on `<workspace>/.recorder.lock` (N-8).
 ///
@@ -84,7 +104,7 @@ impl WorkspaceLock {
 ///
 /// Caller MUST ensure no writer is running on `workspace` when invoking this function.
 pub fn rescue_buffer_orphans_only(workspace: &Path, seg_dur_s: Option<u32>) -> RescueReport {
-    let view = workspace.join(".buffer/.orphan_view");
+    let view = unique_buffer_view(workspace, "orphan_view");
     let _ = fs::remove_dir_all(&view);
 
     let report = if stage_orphan_view(workspace, &view).is_ok() {
@@ -157,12 +177,18 @@ pub fn snapshot_pending_sync_markers(workspace: &Path) -> Vec<(String, String)> 
 /// Seam function: verify and repair (if needed) ONE `pending_sync` marker via `durable.rs` (A-1).
 ///
 /// Returns `(cleared, report)`: `cleared == true` iff the marker was verified/repaired and removed.
-/// Stays completely isolated from any live `.buffer/{raw,processed}` files of the running writer.
+/// Serialized per workspace and staged under a unique temporary view directory so overlapping
+/// background checkers across rapid in-process reloads never collide on `.buffer/` or `data/`.
+/// Once the marker is cleared, reconciles the segment journal entry so `verify` sees exact
+/// post-repair metadata and SHA-256.
 pub fn verify_one_pending_sync_marker(
     workspace: &Path,
     stream: &str,
     filename: &str,
 ) -> (bool, RescueReport) {
+    let ws_lock = workspace_sync_lock(workspace);
+    let _guard = ws_lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let real_marker = workspace
         .join(".buffer/pending_sync")
         .join(stream)
@@ -171,7 +197,7 @@ pub fn verify_one_pending_sync_marker(
         return (false, RescueReport::default());
     }
 
-    let view = workspace.join(".buffer/.sync_view");
+    let view = unique_buffer_view(workspace, "sync_view");
     let _ = fs::remove_dir_all(&view);
     if stage_single_marker_view(workspace, &view, stream, filename).is_err() {
         let _ = fs::remove_dir_all(&view);
@@ -188,6 +214,16 @@ pub fn verify_one_pending_sync_marker(
 
     if cleared {
         let _ = fs::remove_file(&real_marker);
+        if let Err(err) = reconcile_journal_for_segment(workspace, filename) {
+            logging::warning(
+                "journal.reconcile_failed",
+                &[
+                    ("workspace", json!(workspace.display().to_string())),
+                    ("filename", json!(filename)),
+                    ("error", json!(err)),
+                ],
+            );
+        }
     }
     (cleared, report)
 }
@@ -292,13 +328,20 @@ mod tests {
             "startup orphan rescue must leave pending_sync markers for background thread"
         );
 
-        // Journal backfill DID record the promoted file.
-        assert!(ws.join("journal/segments-2027-01-01.jsonl").is_file());
+        // Journal backfill must defer pending_sync segments until after A-1 verification (Finding 1).
+        assert!(
+            !ws.join("journal/segments-2027-01-01.jsonl").exists(),
+            "startup backfill must skip segments that still have a pending_sync marker"
+        );
 
-        // Background one-marker seam verifies and removes the marker cleanly.
+        // Background one-marker seam verifies, removes the marker, and reconciles the journal.
         let (cleared, _rep) = verify_one_pending_sync_marker(ws, "raw", seg);
         assert!(cleared);
         assert!(!marker.exists());
+        assert!(
+            ws.join("journal/segments-2027-01-01.jsonl").is_file(),
+            "A-1 marker completion must backfill/reconcile the segment journal entry"
+        );
     }
 
     #[test]
