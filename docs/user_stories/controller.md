@@ -194,15 +194,15 @@
 
 - [x] Standard configuration is loaded on startup (only if not already present).
 - [x] Standard microphone profiles are loaded and updated from YAML seed files (ADR-0016).
-- [x] A default admin account is created on startup if none exists (ADR-0023 §2.4). Password is hashed with bcrypt.
 - [x] Already changed values and user-created profiles are never overwritten.
 - [x] After a database reset, all defaults are automatically restored on the next startup.
 
-> **Note:** The default password must be changed in production via the web interface.
+> **Note:** No default user credentials are seeded on startup ([ADR-0034](../adr/0034-authentication-and-authorization.md)). Fresh installations start unclaimed and create the first administrator via the Station API first-boot setup (`POST /setup`) using the station's unique setup code.
 
 ### References
 
 - [ADR-0023: Configuration Management](../adr/0023-configuration-management.md)
+- [ADR-0034: Authentication and Authorization](../adr/0034-authentication-and-authorization.md)
 
 ---
 
