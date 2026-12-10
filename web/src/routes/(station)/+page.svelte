@@ -59,9 +59,10 @@ function load(how: "anew" | "again"): void {
   const timezone = range.zone;
   // Detections and species of animal species only: sound classes such as
   // engines or speech are no species (ANIMAL_CATEGORIES), so the charts count
-  // what *All* counts on Discover › Statistics. The latest detections show
-  // every detection, as the list of Discover does; the recording figures do
-  // not depend on a species.
+  // what *All* counts on Discover › Statistics. The latest detections stay
+  // unfiltered so sound classes such as engines or voices still show on the
+  // front page (unlike Discover › Detections at *All*, which shows animal
+  // species only); the recording figures do not depend on a species.
   const category = [...ANIMAL_CATEGORIES];
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
