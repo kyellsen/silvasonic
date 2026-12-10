@@ -315,7 +315,20 @@ test("the station detail page shows status, microphones, storage, timeline, aler
   await expect(page.getByTestId("fleet-token-created")).toHaveCount(0);
   await expect(page.getByTestId("fleet-token-row")).toHaveCount(2);
 
+  // Revoking a fleet station token asks first and explains that the station stops reporting.
   await page.getByTestId("fleet-token-revoke").first().click();
+  const confirmDialog = page.getByTestId("confirm");
+  await expect(confirmDialog).toBeVisible();
+  await expect(confirmDialog).toContainText("stops reporting");
+  await confirmDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirmDialog).toHaveCount(0);
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(2);
+  expect(csrfHeaders).toEqual(["1"]);
+
+  await page.getByTestId("fleet-token-revoke").first().click();
+  await expect(confirmDialog).toBeVisible();
+  await expect(confirmDialog.getByTestId("confirm-action")).toBeEnabled();
+  await confirmDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("fleet-token-row")).toHaveCount(1);
   expect(csrfHeaders).toEqual(["1", "1"]);
 
