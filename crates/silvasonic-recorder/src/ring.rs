@@ -543,4 +543,42 @@ mod tests {
         cons.ack_gap_processed(combined.lost_samples);
         assert_eq!(cons.pending_gap_samples(), 0);
     }
+
+    #[test]
+    fn l2_coalesced_gap_on_full_queue_drop_is_delivered_to_consumer_not_lost() {
+        let (mut prod, mut cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 8192, 2);
+
+        // Fill the gap queue completely (4096 slots), then coalesce 5 more gaps (5 * 200 = 1000 samples).
+        for _ in 0..GAP_QUEUE_CAPACITY {
+            prod.record_xrun(20);
+        }
+        for _ in 0..5 {
+            prod.record_xrun(200);
+        }
+        assert_eq!(cons.dropped_gap_markers(), 5);
+
+        // Drop producer while the gap queue is STILL full!
+        drop(prod);
+        assert!(cons.is_abandoned());
+
+        // Consumer draining all gaps must still receive the 1000 coalesced samples (not silently lost).
+        let mut total_lost = 0u64;
+        let mut count = 0usize;
+        while let Some(ev) = cons.pop_gap() {
+            total_lost += ev.lost_samples;
+            cons.ack_gap_processed(ev.lost_samples);
+            count += 1;
+        }
+        assert_eq!(
+            count,
+            GAP_QUEUE_CAPACITY + 1,
+            "consumer must receive all queued gaps plus the producer's drop-tail coalesced gap"
+        );
+        assert_eq!(
+            total_lost,
+            (GAP_QUEUE_CAPACITY as u64) * 20 + 1_000,
+            "coalesced lost samples must never be lost silently on producer drop"
+        );
+        assert_eq!(cons.pending_gap_samples(), 0);
+    }
 }
