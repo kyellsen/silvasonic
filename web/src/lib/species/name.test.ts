@@ -50,4 +50,37 @@ describe("speciesDisplayName", () => {
       secondary: null,
     });
   });
+
+  it("keeps sound classes upright when common and scientific names are identical", () => {
+    const engine = {
+      common_name: "Engine",
+      scientific_name: "Engine",
+      category: "environment" as const,
+    };
+    const voice = {
+      common_name: "Human voice",
+      scientific_name: "Human voice",
+      category: "human" as const,
+    };
+    const tools = {
+      common_name: "Power tools",
+      scientific_name: "Power tools",
+      category: "other" as const,
+    };
+    expect(speciesDisplayName(engine)).toEqual({
+      primary: "Engine",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(speciesDisplayName(voice)).toEqual({
+      primary: "Human voice",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(speciesDisplayName(tools)).toEqual({
+      primary: "Power tools",
+      scientificOnly: false,
+      secondary: null,
+    });
+  });
 });
