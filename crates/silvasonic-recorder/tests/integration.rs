@@ -3010,10 +3010,11 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
     use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
     use silvasonic_recorder::contracts::OutputFormatKind;
     use silvasonic_recorder::durable::{
-        fsync_path, rescue_orphans_for_active_runs_stoppable, rescue_orphans_with_sync_fn,
-        set_target_xattr, ActiveRunSet, DurableMover, PromoteRequest, RenameFn, SyncFn,
+        fsync_path, rescue_orphans_for_active_runs_with_failed, rescue_orphans_with_sync_fn,
+        set_target_xattr, ActiveRunSet, DurableMover, FailedSyncSet, PromoteRequest, RenameFn,
+        SyncFn,
     };
-    use silvasonic_recorder::journal::complete_last_run_journal_counted_with_extra_runs;
+    use silvasonic_recorder::journal::complete_last_run_journal_counted_with_active_runs;
     use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
     use silvasonic_recorder::stats::RecordingStats;
     use silvasonic_recorder::status::StatusTracker;
@@ -3049,34 +3050,32 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             let _ = set_target_xattr(part_path, target_name);
         };
 
-    let rescue_and_complete =
-        |ws: &Path, next_run_id: &str, extra_run: Option<(&str, OutputFormatKind)>| {
-            let active = ActiveRunSet::new();
-            let outcome = rescue_orphans_for_active_runs_stoppable(
-                ws,
-                Some(next_run_id),
-                &active,
-                Some(1),
-                None,
-            );
-            assert_eq!(outcome.report.rescue_io_errors, 0);
-            assert_eq!(outcome.report.rescued_damaged_segments, 0);
-            let mut runs = outcome.promoted_runs;
-            if let Some((r, ext)) = extra_run {
-                let pair = (r.to_string(), ext);
-                if !runs.contains(&pair) {
-                    runs.push(pair);
-                }
-            }
-            complete_last_run_journal_counted_with_extra_runs(
-                ws,
-                Some(next_run_id),
-                &runs,
-                None,
-                None,
-            )
-            .expect("journal completion after rescue");
-        };
+    // Exact production recovery sequence from `lifecycle.rs`: rescue orphans (skipping
+    // active runs and failed-sync paths) then complete the journal using ONLY
+    // `outcome.promoted_runs` and the workspace's own journal — never forged test hints (L1).
+    let rescue_and_complete = |ws: &Path, next_run_id: &str| {
+        let active = ActiveRunSet::new();
+        let failed = FailedSyncSet::new();
+        let outcome = rescue_orphans_for_active_runs_with_failed(
+            ws,
+            Some(next_run_id),
+            &active,
+            &failed,
+            Some(1),
+            None,
+        );
+        assert_eq!(outcome.report.rescue_io_errors, 0);
+        assert_eq!(outcome.report.rescued_damaged_segments, 0);
+        complete_last_run_journal_counted_with_active_runs(
+            ws,
+            Some(next_run_id),
+            Some(&active),
+            &outcome.promoted_runs,
+            None,
+            None,
+        )
+        .expect("journal completion after rescue");
+    };
 
     let assert_recovered_once_exact = |label: &str,
                                        ws: &Path,
@@ -3217,7 +3216,7 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             "CP1: real recorder pipeline must leave closed processed part in .buffer/processed/"
         );
 
-        rescue_and_complete(&ws, "bb880001", None);
+        rescue_and_complete(&ws, "bb880001");
         let raw_entries: Vec<String> = std::fs::read_dir(ws.join("data/raw"))
             .unwrap()
             .flatten()
@@ -3278,7 +3277,7 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             .next()
             .is_none());
 
-        rescue_and_complete(&ws, "bb880002", None);
+        rescue_and_complete(&ws, "bb880002");
         assert_recovered_once_exact("CP2 during-sync", &ws, &target, &pcm);
     }
 
@@ -3321,44 +3320,136 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             .next()
             .is_none());
 
-        rescue_and_complete(&ws, "bb880003", None);
+        rescue_and_complete(&ws, "bb880003");
         assert_recovered_once_exact("CP3 after-sync-before-rename", &ws, &target, &pcm);
     }
 
     // -------------------------------------------------------------------------
-    // Crash Point 4: After rename(2) and BEFORE directory fsync(data_dir).
+    // Crash Point 4 (L1): Real 2-segment pipeline run where segment 0 promotes
+    // and journals normally, and segment 1 crashes AFTER `rename(2)` and BEFORE
+    // `fsync(data_dir)`. Production recovery (`rescue_and_complete` with no
+    // forged hints) discovers the prior run from the journal and backfills seg 1.
     // -------------------------------------------------------------------------
     {
         let ws = tmp.path().join("cp4");
         init_workspace(&ws).unwrap();
-        let pcm = make_pcm(4, sr as usize);
+        let pcm0 = make_pcm(40, sr as usize);
+        let pcm1 = make_pcm(41, sr as usize);
+        let wav_path = tmp.path().join("cp4_input.wav");
+        {
+            let mut w = WavWriter::create(&wav_path, sr, 1, SampleFormat::S16LE).unwrap();
+            let i32_samples: Vec<i32> = pcm0
+                .iter()
+                .chain(pcm1.iter())
+                .map(|&s| i32::from(s))
+                .collect();
+            w.write_interleaved(&i32_samples).unwrap();
+            w.finish().unwrap();
+        }
         let run_id = "aa880004";
-        let target = format!("2026-12-10T10-00-04Z_1s_{run_id}_00000000.flac");
-        let part = ws.join(format!(".buffer/raw/{run_id}_00000000.part.flac"));
-        write_finished_part(&part, run_id, "2026-12-10T10:00:04Z", &target, &pcm);
-
-        let sync_fn: SyncFn = Arc::new(|p, is_dir| {
-            if is_dir {
-                return Err("simulated crash before dir fsync".to_string());
+        let dir_sync_calls = Arc::new(AtomicUsize::new(0));
+        let dir_sync_cb = Arc::clone(&dir_sync_calls);
+        let sync_fn: SyncFn = Arc::new(move |p, is_dir| {
+            if is_dir && dir_sync_cb.fetch_add(1, Ordering::SeqCst) >= 1 {
+                return Err("simulated crash after rename before dir fsync".to_string());
             }
             fsync_path(p, is_dir)
         });
-        let mut mover = DurableMover::with_hooks("raw", sync_fn, None, None);
-        mover.enqueue(PromoteRequest {
-            src: part.clone(),
-            data_dir: ws.join("data/raw"),
-            final_name: target.clone(),
-            size_bytes: std::fs::metadata(&part).unwrap().len(),
-            seq: 0,
-            awaiting_ticket: None,
-        });
-        assert!(mover.finish_and_wait_until(std::time::Instant::now() + Duration::from_secs(5)));
-        assert!(ws.join("data/raw").join(&target).is_file());
+        let cfg = RecorderConfig {
+            workspace: ws.clone(),
+            mock_source: true,
+            fast_mock: true,
+            mock_file: Some(wav_path),
+            sample_rate_hz: sr,
+            capture_channels: 1,
+            output_channels: 1,
+            sample_format: SampleFormat::S16LE,
+            output_format: OutputFormat::Flac,
+            segment_duration_s: 1,
+            raw_enabled: true,
+            processed_enabled: false,
+            oneshot_segments: Some(2),
+            ..Default::default()
+        };
+        let status = StatusTracker::new("0869-0389-00000000R804".to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = run_pipeline_session_with_options(
+            &cfg,
+            &status,
+            &stats,
+            &stop,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            Some(run_id.to_string()),
+            Some(sync_fn),
+        );
+        assert_eq!(out, PipelineOutcome::CleanStop);
 
-        // File is already in data/raw/ from CP4; pass its run_id as prior run to confirm
-        // rescue + completion leaves it verified and journaled.
-        rescue_and_complete(&ws, "bb880004", Some((run_id, OutputFormatKind::Flac)));
-        assert_recovered_once_exact("CP4 after-rename-before-dir-sync", &ws, &target, &pcm);
+        let mut raw_before: Vec<String> = std::fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        raw_before.sort();
+        assert_eq!(
+            raw_before.len(),
+            2,
+            "CP4: seg 0 (promoted) and seg 1 (renamed before dir sync) must both be in data/raw/: {raw_before:?}"
+        );
+        assert!(std::fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .next()
+            .is_none());
+
+        // Pre-recovery: seg 0 is journaled, seg 1 is unjournaled.
+        let v_before = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+        assert_eq!(v_before.journal_entries_checked, 1);
+        assert_eq!(v_before.unjournaled_files, 1);
+
+        // Production recovery with zero forged arguments backfills seg 1 cleanly.
+        rescue_and_complete(&ws, "bb880004");
+
+        let mut raw_after: Vec<String> = std::fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        raw_after.sort();
+        assert_eq!(raw_after, raw_before);
+        assert!(std::fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .next()
+            .is_none());
+        let recovered_dir = ws.join("data/recovered");
+        if recovered_dir.exists() {
+            assert!(std::fs::read_dir(&recovered_dir).unwrap().next().is_none());
+        }
+        assert_eq!(
+            decode_flac_to_pcm_i16(&ws.join("data/raw").join(&raw_after[0])),
+            pcm0,
+            "R8 (CP4): seg 0 PCM must be sample-exact"
+        );
+        assert_eq!(
+            decode_flac_to_pcm_i16(&ws.join("data/raw").join(&raw_after[1])),
+            pcm1,
+            "R8 (CP4): seg 1 PCM must be sample-exact"
+        );
+        let v_after = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+        assert!(
+            v_after.ok
+                && v_after.errors.is_empty()
+                && v_after.journal_entries_checked == 2
+                && v_after.unjournaled_files == 0,
+            "R8 (CP4): verify must pass with 2 journaled segments and 0 unjournaled: {v_after:#?}"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -3397,7 +3488,7 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             "CP5a: original source must still exist in .buffer/raw/ before unlink"
         );
 
-        rescue_and_complete(&ws, "bb88005a", None);
+        rescue_and_complete(&ws, "bb88005a");
         assert_recovered_once_exact(
             "CP5a rescue-promoted-before-unlink-finished",
             &ws,
@@ -3490,7 +3581,7 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
 
         // Fresh restart cleans `.rescue_cc88005b_*.flac.tmp`, deterministically re-encodes `part`
         // to byte-identical bytes, deduplicates without `.collision`, and journals the segment.
-        rescue_and_complete(&ws, "bb88005b", None);
+        rescue_and_complete(&ws, "bb88005b");
         assert_recovered_once_exact(
             "CP5b rescue-promoted-before-unlink-reencoded",
             &ws,
