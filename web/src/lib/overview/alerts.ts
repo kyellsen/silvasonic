@@ -33,8 +33,9 @@ export function topOpenAlerts<A extends Schemas["Alert"]>(
     .sort((a, b) => {
       const rankDiff = severityRank(a.severity) - severityRank(b.severity);
       if (rankDiff !== 0) return rankDiff;
-      const timeDiff = raisedMs(b.raised_at) - raisedMs(a.raised_at);
-      if (timeDiff !== 0) return timeDiff;
+      const aMs = raisedMs(a.raised_at);
+      const bMs = raisedMs(b.raised_at);
+      if (aMs !== bMs) return bMs > aMs ? 1 : -1;
       return a.id.localeCompare(b.id);
     })
     .slice(0, limit);
