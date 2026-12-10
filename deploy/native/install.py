@@ -92,6 +92,12 @@ _CURRENT_REL = "opt/silvasonic/current"
 _PREVIOUS_REL = "opt/silvasonic/previous"
 _LOCK_REL = "run/silvasonic-install.lock"
 _RECORDER_UNIT_GLOB = "silvasonic-recorder@*.service"
+_SILVASONIC_OWNED_DIRS: tuple[str, ...] = (
+    "etc/silvasonic",
+    "opt/silvasonic",
+    "opt/silvasonic/releases",
+    _DROPIN_DIR_REL,
+)
 
 _HELP_EPILOG = """exit codes:
   0  success
@@ -113,11 +119,48 @@ class InstallerError(RuntimeError):
         self.extra: dict[str, Any] = extra or {}
 
 
+def _ensure_dir_mode(target: Path, *, mode: int = 0o755, root: Path | None = None) -> None:
+    """Create missing directories with explicit ``mode``, unaffected by restrictive root umask.
+
+    Existing non-Silvasonic system directories (such as ``/etc`` or ``/opt``) are left
+    untouched; Silvasonic-owned directories under ``root`` are repaired to ``mode`` if
+    an earlier run created them with restrictive permissions.
+    """
+    missing: list[Path] = []
+    cur = target
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(d, mode)
+        if not d.is_symlink():
+            os.chmod(d, mode)
+
+    if root is not None:
+        owned_paths = {(root / rel) for rel in _SILVASONIC_OWNED_DIRS}
+        check: Path | None = target
+        while check is not None:
+            if (
+                check in owned_paths
+                and check.is_dir()
+                and not check.is_symlink()
+                and (check.stat().st_mode & 0o777) != mode
+            ):
+                os.chmod(check, mode)
+            if check == root or check.parent == check:
+                break
+            check = check.parent
+
+
 @contextlib.contextmanager
 def _acquire_install_lock(root: Path) -> Generator[Path]:
     """Hold one exclusive non-blocking lock outside the data root for the whole run."""
     lock_path = root / _LOCK_REL
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
     if lock_path.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink installer lock: {lock_path}")
     try:
@@ -731,9 +774,10 @@ def _atomic_write_bytes(
     mode: int,
     uid: int | None = None,
     gid: int | None = None,
+    root: Path | None = None,
 ) -> bool:
     """Write ``content`` to ``dest`` atomically if changed; return True if modified."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_mode(dest.parent, mode=0o755, root=root)
     if dest.is_file() and not dest.is_symlink():
         try:
             if dest.read_bytes() == content and (dest.stat().st_mode & 0o777) == mode:
@@ -756,9 +800,9 @@ def _atomic_write_bytes(
     return True
 
 
-def _atomic_symlink(link_path: Path, target: str) -> bool:
+def _atomic_symlink(link_path: Path, target: str, *, root: Path | None = None) -> bool:
     """Point ``link_path`` atomically at relative ``target``; return True if changed."""
-    link_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_mode(link_path.parent, mode=0o755, root=root)
     if link_path.is_symlink() and os.readlink(link_path) == target:
         return False
     tmp = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
@@ -832,7 +876,7 @@ def _unpack_release(
     """Unpack verified release files into ``<root>/opt/silvasonic/releases/<release_id>/``."""
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
     releases_root = root / _RELEASES_REL
-    releases_root.mkdir(parents=True, exist_ok=True)
+    _ensure_dir_mode(releases_root, mode=0o755, root=root)
     final_dir = releases_root / release_id
     if _release_dir_matches_manifest(final_dir, manifest):
         return final_dir
@@ -1094,7 +1138,7 @@ def apply_host_files(
         json.dumps({"release": current_id, "files": union_managed}, indent=2) + "\n"
     ).encode("utf-8")
     if not dry_run and (not state_path.is_file() or state_path.read_bytes() != pre_state_payload):
-        _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0)
+        _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0, root=root)
 
     for rel_path in sorted(desired):
         dest = root / rel_path
@@ -1111,7 +1155,7 @@ def apply_host_files(
             if actions is not None:
                 actions.append(f"write {dest}")
             if not dry_run:
-                _atomic_write_bytes(dest, content, mode=0o644, uid=0, gid=0)
+                _atomic_write_bytes(dest, content, mode=0o644, uid=0, gid=0, root=root)
 
     for rel_path in obsolete:
         target = root / rel_path
@@ -1155,7 +1199,7 @@ def apply_host_files(
         if actions is not None:
             actions.append(f"write {state_path}")
         if not dry_run:
-            _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0)
+            _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0, root=root)
 
     return changed
 
@@ -1470,10 +1514,10 @@ def _execute_rollback(
         actions.append(f"switch current -> releases/{prev_id}")
     if not dry_run:
         if symlink_changed:
-            _atomic_symlink(root / _CURRENT_REL, f"releases/{prev_id}")
+            _atomic_symlink(root / _CURRENT_REL, f"releases/{prev_id}", root=root)
         if restore_previous_on_failure:
             if previous_before is not None and previous_before != prev_id:
-                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}")
+                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}", root=root)
             else:
                 prev_link = root / _PREVIOUS_REL
                 if prev_link.exists() or prev_link.is_symlink():
@@ -1548,7 +1592,7 @@ def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
     content = f"SILVASONIC_DATA_ROOT={data_root}\nSILVASONIC_RUNTIME_PATH={runtime_path}\n".encode()
     actions.append(f"write {env_path} (mode 0640)")
     if not dry_run:
-        _atomic_write_bytes(env_path, content, mode=0o640, uid=0, gid=owner.gid)
+        _atomic_write_bytes(env_path, content, mode=0o640, uid=0, gid=owner.gid, root=root)
 
     return {
         "ok": True,
@@ -1720,8 +1764,8 @@ def _cmd_install_unlocked(
 
     if not dry_run:
         if current_before is not None and current_before != release_id:
-            _atomic_symlink(root / _PREVIOUS_REL, f"releases/{current_before}")
-        _atomic_symlink(root / _CURRENT_REL, f"releases/{release_id}")
+            _atomic_symlink(root / _PREVIOUS_REL, f"releases/{current_before}", root=root)
+        _atomic_symlink(root / _CURRENT_REL, f"releases/{release_id}", root=root)
 
     if dry_run:
         apply_host_files(
@@ -1754,9 +1798,9 @@ def _cmd_install_unlocked(
         rollback_error: str | None = None
         if current_before is not None and current_before != release_id:
             actions.append(f"rollback current -> releases/{current_before}")
-            _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}")
+            _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}", root=root)
             if previous_before is not None and previous_before != current_before:
-                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}")
+                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}", root=root)
             else:
                 prev_link = root / _PREVIOUS_REL
                 if prev_link.exists() or prev_link.is_symlink():
