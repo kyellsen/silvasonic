@@ -360,6 +360,30 @@ test("an unknown station id shows a not-found state", async ({ page }) => {
   );
   await page.goto(`/stations/${missingId}`);
   await expect(page.getByText("Station not found")).toBeVisible();
+  await expect(
+    page.getByText("No station with this id has reported to the fleet server."),
+  ).toBeVisible();
+  await expect(page.getByText("Not offered by this server")).toHaveCount(0);
+
+  // 501 still renders the generic fleet unavailable state, not station-not-found.
+  const unsupportedId = "00000000-0000-0000-0000-000000000001";
+  await page.route(
+    (url) => url.pathname === `/api/v1/stations/${unsupportedId}`,
+    (route) =>
+      route.fulfill({
+        status: 501,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "about:blank",
+          title: "Not Implemented",
+          status: 501,
+          code: "not_implemented",
+        }),
+      }),
+  );
+  await page.goto(`/stations/${unsupportedId}`);
+  await expect(page.getByText("Not offered by this server")).toBeVisible();
+  await expect(page.getByText("Station not found")).toHaveCount(0);
 });
 
 test("the station detail page loads once without reactive request loops or effect errors", async ({
