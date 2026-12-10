@@ -522,6 +522,7 @@ class _HandoverHarness:
         back_container_start_time: dt.datetime | None = None,
         final_native_segment_on_stop: dt.datetime | None = None,
         promote_container_seg_on_disable: dt.datetime | None = None,
+        accept_script_body: str | None = None,
     ) -> None:
         self.tmp_path = tmp_path
         self.root = tmp_path / "root"
@@ -680,7 +681,9 @@ class _HandoverHarness:
         self.version = "0.13.0"
         self.commit = "0123456789abcdef0123456789abcdef01234567"
         self.release_id = f"{self.version}+{self.commit[:8]}"
-        self.tarball = self._build_tarball(check_config_ok=check_config_ok)
+        self.tarball = self._build_tarball(
+            check_config_ok=check_config_ok, accept_script_body=accept_script_body
+        )
 
         # Fake accept_recorder.py wrapper so handover tests run fast without 120s sleep.
         self.fake_accept = tmp_path / "fake_accept.py"
@@ -835,7 +838,9 @@ sys.exit(0 if ok else 1)
             else:
                 _emit_container_wav()
 
-    def _build_tarball(self, *, check_config_ok: bool) -> Path:
+    def _build_tarball(
+        self, *, check_config_ok: bool, accept_script_body: str | None = None
+    ) -> Path:
         repo = self.tmp_path / "pkg-src"
         repo.mkdir(parents=True, exist_ok=True)
         (repo / "pyproject.toml").write_text(
@@ -855,7 +860,10 @@ sys.exit(0 if ok else 1)
         (native / "tmpfiles").mkdir(parents=True, exist_ok=True)
         for s in ("install.py", "accept_recorder.py", "handover.py"):
             p = native / s
-            p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            if s == "accept_recorder.py" and accept_script_body is not None:
+                p.write_text(accept_script_body, encoding="utf-8")
+            else:
+                p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
             p.chmod(0o755)
         (native / "systemd" / "silvasonic-recorder@.service").write_text(
             "[Unit]\nDescription=Recorder (%i)\n", encoding="utf-8"
@@ -3101,5 +3109,106 @@ class TestNativeHandover:
             assert proc_fwd.stderr == "", proc_fwd.stderr
             assert out_fwd["ok"] is False
             assert out_fwd["failed_step"] == "preconditions"
+        finally:
+            h.close()
+
+    def test_review_f7_forward_without_accept_script_runs_installed_release_copy(
+        self, tmp_path: Path
+    ) -> None:
+        """Review F-7: omitting --accept-script runs the installed release accept_recorder.py."""
+        marker_file = tmp_path / "accept-invoked.json"
+        embedded_accept = (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(marker_file)!r}).write_text(\n"
+            "    json.dumps({'script': str(Path(__file__).resolve()), 'argv': sys.argv[1:]}),\n"
+            "    encoding='utf-8',\n"
+            ")\n"
+            "print(json.dumps({'ok': True, 'checks': []}))\n"
+            "sys.exit(0)\n"
+        )
+        h = _HandoverHarness(tmp_path / "run", accept_script_body=embedded_accept)
+        try:
+            # Stage handover.py and install.py in a separate 0700 directory (like /root/stage1)
+            # with a poison decoy accept_recorder.py that must NEVER be executed.
+            stage_dir = tmp_path / "stage1"
+            stage_dir.mkdir(mode=0o700)
+            staged_handover = stage_dir / "handover.py"
+            staged_install = stage_dir / "install.py"
+            staged_handover.write_text(
+                _HANDOVER_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            staged_install.write_text(
+                (_ROOT / "deploy" / "native" / "install.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            decoy_accept = stage_dir / "accept_recorder.py"
+            decoy_accept.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stderr.write('decoy ran\\n')\n"
+                "sys.exit(99)\n",
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "PATH": f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(staged_handover),
+                    "--root",
+                    str(h.root),
+                    "--api-url",
+                    h.api.url,
+                    "--data-root",
+                    h.data_root_host,
+                    "--install-script",
+                    str(staged_install),
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "5",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            out = json.loads(proc.stdout)
+            assert out["ok"] is True, out
+            assert "acceptance" in out["steps_completed"]
+
+            expected_accept = (
+                h.root
+                / "opt"
+                / "silvasonic"
+                / "releases"
+                / h.release_id
+                / "deploy"
+                / "native"
+                / "accept_recorder.py"
+            ).resolve()
+            assert marker_file.is_file(), "installed release accept_recorder.py did not run"
+            invoked = json.loads(marker_file.read_text(encoding="utf-8"))
+            assert invoked["script"] == str(expected_accept)
+            assert invoked["script"] != str(decoy_accept.resolve())
+            assert "--fault" in invoked["argv"] and "sigkill" in invoked["argv"]
+
+            runuser_accept_calls = [
+                c["args"]
+                for c in h.read_calls()
+                if c["tool"] == "runuser" and str(expected_accept) in c["args"]
+            ]
+            assert runuser_accept_calls, (
+                f"expected runuser to invoke {expected_accept}, calls={h.read_calls()}"
+            )
         finally:
             h.close()
