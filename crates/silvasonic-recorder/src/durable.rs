@@ -2073,4 +2073,233 @@ mod tests {
             "in-place WAV header finalize must not clobber pre-rescue mtime"
         );
     }
+
+    #[test]
+    fn c2_stalled_fsync_error_and_debt_leave_marker_until_sync_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+
+        // 1. Stalled fsync leaves a marker immediately upon promotion; marker disappears
+        //    once the slow fsync + dir fsync finish.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(40),
+            2,
+            Arc::new(move |path, is_dir| {
+                if !is_dir && path.to_string_lossy().contains("00000000") {
+                    let (lock, cv) = &*gate_bg;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(())
+            }),
+        );
+
+        let src0 = buf_raw.join("1a2b3c4d_00000000.part.flac");
+        fs::write(&src0, b"seg0").unwrap();
+        let name0 = "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000000.flac";
+        let out0 = mover.promote(&src0, &data_raw, name0).unwrap();
+        assert!(!out0.durable);
+        assert!(
+            marker_dir.join(name0).is_file(),
+            "stalled promotion must leave pending_sync marker on disk"
+        );
+
+        // 2. While helper is busy, debt-path promotions also leave markers; evicted debt
+        //    entries must keep their markers even after the remaining debt drains.
+        for seq in 1..=4u64 {
+            let src = buf_raw.join(format!("1a2b3c4d_{seq:08}.part.flac"));
+            fs::write(&src, format!("seg{seq}")).unwrap();
+            let name = format!(
+                "2025-12-09T20-00-{:02}Z_10s_1a2b3c4d_{seq:08}.flac",
+                seq * 10
+            );
+            let out = mover.promote(&src, &data_raw, &name).unwrap();
+            assert!(!out.durable);
+            assert!(
+                marker_dir.join(&name).is_file(),
+                "debt promotion {name} must leave pending_sync marker"
+            );
+        }
+
+        // Release stall and wait until background helper finishes active job + queued debt.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(mover.wait_idle(Duration::from_secs(2)));
+
+        // seg0 (active job) + seg3 & seg4 (the 2 surviving debt entries) were synced -> markers gone.
+        assert!(
+            !marker_dir.join(name0).exists(),
+            "marker must disappear once stalled fsync + dir fsync succeed"
+        );
+        assert!(
+            !marker_dir
+                .join("2025-12-09T20-00-30Z_10s_1a2b3c4d_00000003.flac")
+                .exists(),
+            "synced debt entry 3 marker must disappear"
+        );
+        assert!(
+            !marker_dir
+                .join("2025-12-09T20-00-40Z_10s_1a2b3c4d_00000004.flac")
+                .exists(),
+            "synced debt entry 4 marker must disappear"
+        );
+        // seg1 & seg2 were evicted from debt_max=2 without syncing -> markers MUST remain!
+        assert!(
+            marker_dir
+                .join("2025-12-09T20-00-10Z_10s_1a2b3c4d_00000001.flac")
+                .is_file(),
+            "evicted unsynced debt entry 1 must retain its pending_sync marker"
+        );
+        assert!(
+            marker_dir
+                .join("2025-12-09T20-00-20Z_10s_1a2b3c4d_00000002.flac")
+                .is_file(),
+            "evicted unsynced debt entry 2 must retain its pending_sync marker"
+        );
+
+        // 3. Fsync error on file must leave the marker behind (never removed on error).
+        let err_mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_secs(1),
+            4,
+            Arc::new(|_path, is_dir| {
+                if !is_dir {
+                    Err("EIO on file fsync".to_string())
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let src5 = buf_raw.join("1a2b3c4d_00000005.part.flac");
+        fs::write(&src5, b"seg5").unwrap();
+        let name5 = "2025-12-09T20-00-50Z_10s_1a2b3c4d_00000005.flac";
+        let out5 = err_mover.promote(&src5, &data_raw, name5).unwrap();
+        assert!(!out5.durable);
+        assert!(err_mover.wait_idle(Duration::from_secs(1)));
+        assert!(
+            marker_dir.join(name5).is_file(),
+            "failed file fsync must retain pending_sync marker"
+        );
+    }
+
+    #[test]
+    fn c2_startup_verifies_marked_truncated_flac_and_wav_and_ignores_unmarked() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let data_raw = tmp.path().join("data/raw");
+        let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+        fs::create_dir_all(&marker_dir).unwrap();
+
+        // Build a 2 s 48 kHz valid FLAC, then create two truncated copies whose STREAMINFO
+        // still claims full 96_000 frames with zeroed MD5 (simulating unsynced promotion + cut).
+        let full_flac = tmp.path().join("full.flac");
+        let sr = 48_000u32;
+        let full_frames = u64::from(sr) * 2;
+        let samples: Vec<i32> = (0..full_frames)
+            .map(|i| ((i as f64 * 0.05).sin() * 12_000.0) as i32)
+            .collect();
+        {
+            let mut enc = crate::ffi_flac::FlacEncoder::create(
+                &full_flac,
+                sr,
+                1,
+                16,
+                5,
+                full_frames,
+                &[
+                    ("SILVASONIC_STREAM", "raw"),
+                    ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&samples).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut trunc_flac = fs::read(&full_flac).unwrap();
+        trunc_flac[26..42].fill(0); // zero MD5 like pre-finish header
+        trunc_flac.truncate(trunc_flac.len() / 2);
+
+        // Marked truncated FLAC -> MUST be rescued in place and marker removed.
+        let marked_flac_name = "2026-12-10T10-00-00Z_2s_1a2b3c4d_00000001.flac";
+        let marked_flac_path = data_raw.join(marked_flac_name);
+        fs::write(&marked_flac_path, &trunc_flac).unwrap();
+        fs::write(marker_dir.join(marked_flac_name), b"").unwrap();
+
+        // Unmarked truncated FLAC -> MUST NEVER be touched (startup does not walk data/).
+        let unmarked_flac_name = "2026-12-10T10-00-02Z_2s_1a2b3c4d_00000002.flac";
+        let unmarked_flac_path = data_raw.join(unmarked_flac_name);
+        fs::write(&unmarked_flac_path, &trunc_flac).unwrap();
+
+        // Marked truncated WAV with full-length RIFF/data header -> MUST be repaired in place.
+        let marked_wav_name = "2026-12-10T10-00-04Z_2s_1a2b3c4d_00000003.wav";
+        let marked_wav_path = data_raw.join(marked_wav_name);
+        {
+            let mut wav = crate::wav::WavWriter::create(
+                &marked_wav_path,
+                sr,
+                1,
+                crate::config::SampleFormat::S16LE,
+            )
+            .unwrap();
+            wav.write_interleaved(&samples).unwrap();
+            wav.finish().unwrap();
+        }
+        let mut trunc_wav = fs::read(&marked_wav_path).unwrap();
+        // Cut to 1 s + 1 odd trailing byte while RIFF/data header still claims 2 s.
+        trunc_wav.truncate(44 + (sr as usize * 2) + 1);
+        fs::write(&marked_wav_path, &trunc_wav).unwrap();
+        fs::write(marker_dir.join(marked_wav_name), b"").unwrap();
+
+        let _report = rescue_orphans_with_duration(tmp.path(), Some(2));
+
+        // 1. Marked FLAC is now complete, MD5-valid, with accurate shorter total_samples.
+        assert!(
+            !marker_dir.join(marked_flac_name).exists(),
+            "marker must be removed after in-place FLAC rescue"
+        );
+        let verify_tmp = tmp.path().join("verify.tmp");
+        match verify_or_rescue_flac(&marked_flac_path, &verify_tmp, 5).unwrap() {
+            FlacRescueResult::AlreadyValid { info, frames } => {
+                assert!(frames > 10_000 && frames < full_frames, "frames={frames}");
+                assert_eq!(info.total_samples, frames);
+                assert_ne!(info.md5, [0u8; 16]);
+            }
+            other => panic!("marked FLAC must verify AlreadyValid after rescue, got {other:?}"),
+        }
+
+        // 2. Unmarked FLAC is completely untouched byte-for-byte.
+        assert_eq!(
+            fs::read(&unmarked_flac_path).unwrap(),
+            trunc_flac,
+            "unmarked file in data/raw must NEVER be touched at startup"
+        );
+
+        // 3. Marked WAV header now matches actual truncated payload length (1 s, even bytes).
+        assert!(
+            !marker_dir.join(marked_wav_name).exists(),
+            "marker must be removed after in-place WAV repair"
+        );
+        let repaired_wav = fs::read(&marked_wav_path).unwrap();
+        let expected_data_bytes = sr * 2;
+        assert_eq!(repaired_wav.len(), 44 + expected_data_bytes as usize);
+        assert_eq!(
+            u32::from_le_bytes(repaired_wav[4..8].try_into().unwrap()),
+            36 + expected_data_bytes
+        );
+        assert_eq!(
+            u32::from_le_bytes(repaired_wav[40..44].try_into().unwrap()),
+            expected_data_bytes
+        );
+    }
 }
