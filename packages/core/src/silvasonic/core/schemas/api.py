@@ -39,6 +39,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from silvasonic.core.schemas.alerts import Severity
 from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConfig
+from silvasonic.core.schemas.species import SpeciesRecordType
 
 #: ``info.version`` of the contract these shapes implement.
 API_VERSION = "1.0.0-draft.1"
@@ -581,6 +582,24 @@ class StatsSummary(BaseModel):
     detection_count: int
     species_count: int
     new_species_count: int
+
+
+class CategoryStats(BaseModel):
+    """Detection and distinct-class figures for one species category (``CategoryStats``)."""
+
+    #: Open enum (``SpeciesCategory``).
+    category: str
+    record_type: SpeciesRecordType
+    detection_count: int
+    species_count: int
+    #: Open enum (``CategoryValidation``).
+    validation: str
+
+
+class CategoryStatsList(BaseModel):
+    """Figures per species category with detections in a window (``CategoryStatsList``)."""
+
+    items: list[CategoryStats]
 
 
 class TimelineBucket(BaseModel):
