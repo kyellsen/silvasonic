@@ -1098,4 +1098,69 @@ mod tests {
         assert_eq!(&buf[..n], b"WATCHDOG=1");
         assert!(!sd_notify_to("", "READY=1"));
     }
+
+    #[test]
+    fn f4_watchdog_restart_preserves_promotion_freshness_across_retries() {
+        // Case 1: Never promoted yet — once stale past segment_duration_s + 10 s,
+        // a watchdog restart calling `set_pipeline_status(true, "recording")` must
+        // NOT wipe the freshness window or report healthy until a segment is promoted.
+        let mut cfg = RecorderConfig::default();
+        cfg.segment_duration_s = 1; // limit = 11_000 ms
+        let health = HealthState::new_from_config(&cfg);
+        let limit_ms = 11_000u64;
+
+        health.set_pipeline_status(true, "recording");
+        let first_start = health.pipeline_started_ms.load(Ordering::Relaxed);
+        assert_ne!(first_start, NO_TIMESTAMP_MS);
+
+        // Simulate attempt 1 failing after exceeding freshness limit with zero promotions,
+        // then attempt 2 starting later after initial start.
+        health.set_pipeline_status(false, "error: device hung");
+        health.pipeline_started_ms.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(5));
+        health.set_pipeline_status(true, "recording");
+
+        // `pipeline_started_ms` must NOT have been reset forward to `now` when already set,
+        // and querying at t = 15_000 ms must remain unhealthy with true age 15.0 s.
+        assert_eq!(
+            health.pipeline_started_ms.load(Ordering::Relaxed),
+            0,
+            "watchdog restart must not reset pipeline_started_ms"
+        );
+        let (ok, active, details, age) = health.effective_status_at(limit_ms + 4_000);
+        assert!(
+            !ok && !active,
+            "restart without promotion must stay unhealthy (ok={ok}, active={active}, details={details})"
+        );
+        assert_eq!(age, Some(15.0));
+
+        // Case 2: Previously promoted at t = 5_000 ms, then stalled & restarted at t = 20_000 ms.
+        health.last_promoted_ms.store(5_000, Ordering::Relaxed);
+        health.set_pipeline_status(false, "error: write failed");
+        health.set_pipeline_status(true, "recording");
+
+        assert_eq!(
+            health.last_promoted_ms.load(Ordering::Relaxed),
+            5_000,
+            "watchdog restart must not wipe last_promoted_ms"
+        );
+        let (ok, active, details, age) = health.effective_status_at(5_000 + limit_ms + 2_000);
+        assert!(
+            !ok && !active,
+            "stale after restart must stay unhealthy: {details}"
+        );
+        assert!(
+            details.contains("last segment promoted"),
+            "details={details}"
+        );
+        assert_eq!(age, Some(13.0));
+
+        // Only an actual promotion recovers health.
+        health
+            .last_promoted_ms
+            .store(5_000 + limit_ms + 2_000, Ordering::Relaxed);
+        let (ok, active, _, age) = health.effective_status_at(5_000 + limit_ms + 2_000);
+        assert!(ok && active);
+        assert_eq!(age, Some(0.0));
+    }
 }
