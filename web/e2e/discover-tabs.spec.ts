@@ -168,7 +168,8 @@ test("a bar opens with the group its counts are of, and another group closes it"
   await page.keyboard.press("Enter");
   const period = page.getByTestId("inspector").getByTestId("period-details");
   await expect(period).toBeVisible();
-  await expect(period).toContainText("Animal group");
+  await expect(period).toContainText("Group");
+  await expect(period).not.toContainText("Animal group");
   await expect(period).toContainText("Birds");
   await page.getByTestId("discover-groups").getByRole("link", { name: "Amphibians" }).click();
   await expect(page).toHaveURL(/[?&]group=amphibian\b/);
