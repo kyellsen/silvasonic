@@ -190,6 +190,10 @@ def verify_tarball_manifest(tarball_path: Path, *, expected_commit: str) -> dict
         raise FetchReleaseError(f"manifest built_at must include timezone offset: {built_at!r}")
     if not isinstance(target_arch, str) or target_arch not in _TARGET_TO_ARCH:
         raise FetchReleaseError(f"unsupported manifest target_arch: {target_arch!r}")
+    if "target_os" in manifest:
+        target_os = manifest["target_os"]
+        if not isinstance(target_os, str) or not target_os.strip():
+            raise FetchReleaseError(f"invalid manifest target_os: {target_os!r}")
     if not isinstance(contracts, dict) or not contracts:
         raise FetchReleaseError("manifest contracts must be a non-empty object")
     for cname, cver in contracts.items():
