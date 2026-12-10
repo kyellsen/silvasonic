@@ -4671,6 +4671,8 @@ fn m2_replug_during_processed_promotion_stall_writes_one_valid_journal_line_per_
     write_atomic_json(&cfg_path, &cfg);
 
     let block_file = tmp.path().join("sync.block");
+    let block_tmp = tmp.path().join("sync.block.tmp");
+    let entered_file = tmp.path().join("sync.entered");
     let mut proc1 = ChildGuard::new(
         Command::new(bin_path())
             .args([
@@ -4687,6 +4689,7 @@ fn m2_replug_during_processed_promotion_stall_writes_one_valid_journal_line_per_
             .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
             .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "3000")
             .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -4744,30 +4747,26 @@ fn m2_replug_during_processed_promotion_stall_writes_one_valid_journal_line_per_
         "M2: expected at least 2 initial journal lines"
     );
 
-    // Deterministically catch a segment right after `raw` promotes into `data/raw/` while
-    // `processed` has not yet promoted into `data/processed/`.
+    // Deterministically block ONLY the `processed` mover's `fsync` (via atomic `match:/processed/`
+    // filter) so `raw` promotes cleanly into `data/raw/` while `processed` stalls in `.buffer/processed/`.
+    fs::write(&block_tmp, "match:/processed/").unwrap();
+    fs::rename(&block_tmp, &block_file).unwrap();
+
     let mut split_caught = false;
-    for _attempt in 0..8 {
-        let raw_before = count_dir(ws.join("data/raw"));
-        let wait_raw = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < wait_raw {
-            if count_dir(ws.join("data/raw")) > raw_before {
-                fs::write(&block_file, "hold").unwrap();
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        thread::sleep(Duration::from_millis(200));
-        if count_dir(ws.join("data/raw")) > count_dir(ws.join("data/processed")) {
+    let wait_split = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < wait_split {
+        if entered_file.exists()
+            && count_dir(ws.join("data/raw")) > count_dir(ws.join("data/processed"))
+        {
             split_caught = true;
             break;
         }
-        let _ = fs::remove_file(&block_file);
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
     assert!(
         split_caught,
-        "M2: failed to block processed sync right after raw promoted (raw={}, proc={})",
+        "M2: failed to block processed sync while raw promoted (entered={}, raw={}, proc={})",
+        entered_file.exists(),
         count_dir(ws.join("data/raw")),
         count_dir(ws.join("data/processed"))
     );

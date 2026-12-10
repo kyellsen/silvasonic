@@ -1573,6 +1573,15 @@ fn maybe_test_block_sync(path: &Path, directory: bool) {
     if !block_path.exists() {
         return;
     }
+    // Optional path-substring filter (`match:<substr>`) lets tests hold only one stream's
+    // mover (e.g. `match:/processed/`) deterministically without timing races.
+    if let Ok(content) = fs::read_to_string(&block_path) {
+        if let Some(needle) = content.trim().strip_prefix("match:") {
+            if !needle.is_empty() && !path.to_string_lossy().contains(needle) {
+                return;
+            }
+        }
+    }
     if let Some(entered_os) = std::env::var_os("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE") {
         let name = path
             .file_name()
