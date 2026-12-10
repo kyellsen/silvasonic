@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import type { ApiResult, Schemas } from "#lib/api/client.ts";
+import { render } from "svelte/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type ApiResult, api, type Schemas } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
-import { DiscoverCategories } from "./categories.svelte.ts";
+import { DiscoverCategories, discoverCategories } from "./categories.svelte.ts";
+import GroupsFallbackNotice from "./GroupsFallbackNotice.svelte";
 
 const SAMPLE: Schemas["CategoryStatsList"] = {
   items: [
@@ -89,5 +91,47 @@ describe("DiscoverCategories", () => {
     await store.ensure();
     expect(store.failed).toBe(true);
     expect(store.items).toEqual([]);
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("GroupsFallbackNotice", () => {
+  it("omits the retry button on a 422 refusal and keeps it on a 500 failure", async () => {
+    vi.spyOn(api, "GET").mockImplementationOnce((async () => ({
+      error: {
+        type: "https://docs.silvasonic.de/api/problems#invalid_parameter",
+        title: "Invalid parameter",
+        status: 422,
+        code: "invalid_parameter",
+      },
+      response: new Response(null, {
+        status: 422,
+        headers: { "content-type": "application/problem+json" },
+      }),
+    })) as typeof api.GET);
+    await discoverCategories.ensure();
+    const refused = render(GroupsFallbackNotice).body;
+    expect(refused).toContain("discover-groups-fallback");
+    expect(refused).not.toContain("discover-groups-retry");
+
+    vi.spyOn(api, "GET").mockImplementationOnce((async () => ({
+      error: {
+        type: "https://docs.silvasonic.de/api/problems#internal_error",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+      },
+      response: new Response(null, {
+        status: 500,
+        headers: { "content-type": "application/problem+json" },
+      }),
+    })) as typeof api.GET);
+    await discoverCategories.ensure();
+    const transient = render(GroupsFallbackNotice).body;
+    expect(transient).toContain("discover-groups-fallback");
+    expect(transient).toContain("discover-groups-retry");
   });
 });
