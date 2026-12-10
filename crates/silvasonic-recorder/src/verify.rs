@@ -518,7 +518,7 @@ fn verify_workspace(ws: &Path, expected_format: OutputFormatKind, report: &mut V
                 Err(e) => {
                     push_err(
                         report,
-                        "invalid_journal_line",
+                        e.code().unwrap_or("invalid_journal_line"),
                         jpath,
                         format!("line {}: {e}", idx + 1),
                     );
