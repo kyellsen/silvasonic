@@ -300,4 +300,56 @@ mod tests {
         assert!(cleared);
         assert!(!marker.exists());
     }
+
+    #[test]
+    fn finding6_concurrent_sync_checkers_do_not_collide_on_sync_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        init_workspace(ws).unwrap();
+
+        let mut markers = Vec::new();
+        for seq in 0..12u64 {
+            let seg = format!("2027-01-01T06-30-{:02}Z_1s_66666666_{seq:08}.flac", seq);
+            let promoted = ws.join("data/raw").join(&seg);
+            let mut enc = FlacEncoder::create(&promoted, 48_000, 1, 16, 1, 48_000, &[]).unwrap();
+            enc.write_interleaved(&vec![400i32; 48_000]).unwrap();
+            enc.finish().unwrap();
+            let marker = ws.join(".buffer/pending_sync/raw").join(&seg);
+            fs::write(&marker, b"").unwrap();
+            markers.push(("raw".to_string(), seg));
+        }
+
+        // Launch 4 concurrent callers against the same workspace (simulating overlapping
+        // background checkers across rapid in-process reloads).
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for worker in 0..4usize {
+            let ws_c = ws.to_path_buf();
+            let my_markers: Vec<_> = markers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 4 == worker)
+                .map(|(_, m)| m.clone())
+                .collect();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let mut cleared_count = 0usize;
+                for (stream, fname) in my_markers {
+                    let (cleared, _) = verify_one_pending_sync_marker(&ws_c, &stream, &fname);
+                    if cleared {
+                        cleared_count += 1;
+                    }
+                }
+                cleared_count
+            }));
+        }
+
+        let total_cleared: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(
+            total_cleared, 12,
+            "concurrent pending_sync verification must not collide on .buffer/.sync_view (cleared {total_cleared}/12)"
+        );
+        assert!(snapshot_pending_sync_markers(ws).is_empty());
+    }
 }
