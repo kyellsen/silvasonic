@@ -209,14 +209,11 @@ async def _prune_to_row_cap(
     if current_count <= max_rows:
         return 0
 
+    remaining = current_count - max_rows
     cap_deleted = 0
-    while True:
+    while remaining > 0:
+        take = min(batch_size, remaining)
         async with write(writers) as db:
-            total = int((await db.execute(count_stmt)).scalar_one())
-            excess = total - max_rows
-            if excess <= 0:
-                break
-            take = min(batch_size, excess)
             result = await db.execute(
                 delete_stmt_factory(take),
                 execution_options={"synchronize_session": False},
@@ -224,7 +221,8 @@ async def _prune_to_row_cap(
             assert isinstance(result, CursorResult)
             deleted = max(0, int(result.rowcount or 0))
         cap_deleted += deleted
-        if deleted == 0 or excess <= batch_size:
+        remaining -= deleted
+        if deleted < take or remaining <= 0:
             break
         await asyncio.sleep(batch_pause_s)
 
