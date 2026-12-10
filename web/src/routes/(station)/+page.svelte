@@ -16,7 +16,11 @@ import LatestDetections from "#lib/overview/LatestDetections.svelte";
 import { ReadPace } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
-import { hasResolvedOverviewState, isOverviewUnreachable } from "#lib/overview/unreachable.ts";
+import {
+  hasFreshLiveState,
+  hasResolvedOverviewState,
+  isOverviewUnreachable,
+} from "#lib/overview/unreachable.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
@@ -145,7 +149,16 @@ let pageStates = $derived([
 let liveStates = $derived([station.status.state, station.sync.state]);
 let pageUnreachable = $derived(isOverviewUnreachable(pageStates));
 let allUnreachable = $derived(isOverviewUnreachable(pageStates, liveStates));
-let anyResolved = $derived(hasResolvedOverviewState(pageStates, liveStates));
+let anyResolved = $derived(hasResolvedOverviewState(pageStates));
+let liveRecovered = $derived(hasFreshLiveState(liveStates));
+
+// Keep the single unreachable notice calm while automatic retries are in flight,
+// clearing it only once a page-owned Overview query answers again.
+let showUnreachable = $state(false);
+$effect(() => {
+  if (allUnreachable) showUnreachable = true;
+  else if (anyResolved) showUnreachable = false;
+});
 
 // If every page-owned Overview query failed as unreachable while the shell's
 // live singletons still hold an unrefreshed answer from an earlier view,
@@ -153,6 +166,7 @@ let anyResolved = $derived(hasResolvedOverviewState(pageStates, liveStates));
 // settle immediately instead of repeating per-card alerts until the next tick.
 $effect(() => {
   if (
+    !showUnreachable &&
     pageUnreachable &&
     liveStates.some((state) => state.kind === "ok" && state.stale === undefined)
   ) {
@@ -162,12 +176,16 @@ $effect(() => {
   }
 });
 
-// Keep the single unreachable notice calm while automatic retries are in flight,
-// clearing it as soon as the station answers again.
-let showUnreachable = $state(false);
+// If the shell's live singletons hear from the station again while Overview is
+// unreachable (e.g. out-of-phase 30 s timers after navigating from another
+// page), retry Overview's own queries immediately while keeping the single
+// unreachable notice up until they answer.
 $effect(() => {
-  if (allUnreachable) showUnreachable = true;
-  else if (anyResolved) showUnreachable = false;
+  if (showUnreachable && liveRecovered) {
+    untrack(() => {
+      load("again");
+    });
+  }
 });
 
 // Keep storage and open alerts refreshed alongside live status so stale
