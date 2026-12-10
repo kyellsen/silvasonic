@@ -2,7 +2,7 @@
 
 > **Target:** v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice
 >
-> **Status:** ⏳ Planned (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is ordered. Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
+> **Status:** 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Of Phase 1 the Station API's part is built, the interface's part is ordered. Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
 >
 > **References:** [ADR-0045](../../adr/0045-rust-signal-kernels.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) (*Proposed*), [Milestone v0.15.0](milestone_0_15_0.md), [Prior-art survey](../research/prior_art_2026_11.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -42,7 +42,7 @@
 
 ### Tasks
 
-- [ ] The Station API gives the figures of each species category in a time window (species and detections), and says whether an accuracy is published for that group
+- [x] The Station API gives the figures of each species category in a time window (species and detections), and says whether an accuracy is published for that group (`GET /stats/categories`; the export of detections names category and validation in every row)
 - [ ] Discover builds its group switch from those figures; a group the station has not heard is not offered
 - [ ] Sound classes and human voices have a place of their own and never stand between the animals in a list, a count or an export
 - [ ] A sign of its own for each group
@@ -87,6 +87,7 @@ The measurement and the change of the default are tasks of [v0.15.0](milestone_0
 ### Tasks
 
 - [ ] On a station that runs V3.0, its animal groups, sound classes and human voices arrive in the places Phase 1 built
+- [ ] A stored class's record type agrees with its category before V3.0 is the default: today V3.0 stores *Homo sapiens* as a species under the category `human`, and an animal of a taxon group without a category as a species under `other`, while both categories count as sound classes. Classes of `human` are stored as sound classes, and such an animal gets a category that counts as a species group
 
 ---
 
