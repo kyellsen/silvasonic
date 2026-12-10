@@ -8,6 +8,7 @@ import {
   isTransient,
   isUnavailable,
   type Schemas,
+  setDraftHoldCheck,
   setUnauthenticatedHandler,
 } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
@@ -57,6 +58,7 @@ class AuthState {
 
   constructor() {
     setUnauthenticatedHandler(({ write }) => this.handleUnauthenticated(write));
+    setDraftHoldCheck(() => this.expiredOnWrite);
   }
 
   /** Whether authentication is active on this station. */
