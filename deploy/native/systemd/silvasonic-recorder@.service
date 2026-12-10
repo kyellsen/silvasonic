@@ -32,11 +32,11 @@ NotifyAccess=main
 # WATCHDOG_USEC to 2 * stall_timeout_s (10s..60s) and restores 60s in standby.
 WatchdogSec=60s
 
-# Station paths: defaults match ADR-0042; /etc/silvasonic/station.env supplies
-# SILVASONIC_DATA_ROOT and SILVASONIC_RUNTIME_PATH.
+# Station paths: defaults match ADR-0042; /etc/silvasonic/station.env optionally
+# overrides SILVASONIC_DATA_ROOT and SILVASONIC_RUNTIME_PATH when present.
 Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
 Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
-EnvironmentFile=/etc/silvasonic/station.env
+EnvironmentFile=-/etc/silvasonic/station.env
 
 ExecStart=/opt/silvasonic/current/bin/silvasonic-recorder run --instance %i --config ${SILVASONIC_DATA_ROOT}/config/recorder/%i.json
 # Records state=stopped from $SERVICE_RESULT / $EXIT_CODE / $EXIT_STATUS when
