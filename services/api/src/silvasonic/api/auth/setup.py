@@ -20,6 +20,7 @@ import contextlib
 import errno
 import os
 import secrets
+import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -138,7 +139,7 @@ def create_setup_code_file(path: Path) -> str:
     Never overwrites an existing file (raises :class:`SetupCodeExistsError`) and
     never logs the generated code.
     """
-    if path.is_dir():
+    if not path.is_symlink() and path.is_dir():
         raise IsADirectoryError(errno.EISDIR, "Setup code path is a directory", str(path))
     code = generate_setup_code()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,6 +147,18 @@ def create_setup_code_file(path: Path) -> str:
     try:
         fd = os.open(path, flags, 0o600)
     except FileExistsError as exc:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            raise SetupCodeExistsError(f"Setup code file already exists: {path}") from exc
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(
+                errno.EISDIR, "Setup code path is a directory", str(path)
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "Setup code path must not be a symlink", str(path)) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Setup code path is not a regular file", str(path)) from exc
         raise SetupCodeExistsError(f"Setup code file already exists: {path}") from exc
     try:
         os.fchmod(fd, 0o600)
