@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
-import { hasCriticalAlert, highestAlertSeverity, topOpenAlerts } from "./alerts.ts";
+import { highestAlertSeverity, topOpenAlerts } from "./alerts.ts";
 
 function alert(
   id: string,
@@ -58,24 +58,6 @@ describe("topOpenAlerts", () => {
     const b = alert("b", "critical", "2026-12-05T17:00:00Z");
     expect(topOpenAlerts([a, b]).map((item) => item.id)).toEqual(["b", "a"]);
     expect(topOpenAlerts([a, b], 1).map((item) => item.id)).toEqual(["b"]);
-  });
-});
-
-describe("hasCriticalAlert", () => {
-  it("is true only when at least one alert is critical", () => {
-    expect(hasCriticalAlert([])).toBe(false);
-    expect(
-      hasCriticalAlert([
-        alert("w1", "warning", "2026-12-05T18:00:00Z"),
-        alert("i1", "info", "2026-12-05T18:10:00Z"),
-      ]),
-    ).toBe(false);
-    expect(
-      hasCriticalAlert([
-        alert("w1", "warning", "2026-12-05T18:00:00Z"),
-        alert("c1", "critical", "2026-12-05T17:00:00Z"),
-      ]),
-    ).toBe(true);
   });
 });
 

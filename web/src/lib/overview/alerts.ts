@@ -40,11 +40,6 @@ export function topOpenAlerts<A extends Schemas["Alert"]>(
     .slice(0, limit);
 }
 
-/** Whether at least one open alert has critical severity. */
-export function hasCriticalAlert(alerts: readonly Schemas["Alert"][]): boolean {
-  return alerts.some((alert) => alert.severity === "critical");
-}
-
 /** Highest severity across a set of open alerts, or null when none are open. */
 export function highestAlertSeverity(
   alerts: readonly Schemas["Alert"][],
