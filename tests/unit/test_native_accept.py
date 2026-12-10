@@ -15,6 +15,7 @@ import http.server
 import importlib.util
 import json
 import os
+import pwd
 import sqlite3
 import stat
 import subprocess
@@ -111,10 +112,11 @@ def _write_segment(
 
 
 def _init_recordings_db(db_path: Path, raw_paths: list[str]) -> None:
-    """Create a minimal SQLite DB with a ``recordings`` table containing ``raw_paths``."""
+    """Create a minimal WAL-mode SQLite DB with a ``recordings`` table containing ``raw_paths``."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     try:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS recordings ("
             "id TEXT PRIMARY KEY, raw_path TEXT UNIQUE NOT NULL, deleted_at TEXT)"
@@ -127,6 +129,32 @@ def _init_recordings_db(db_path: Path, raw_paths: list[str]) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def _tree_snapshot(
+    root: Path,
+    *,
+    ignore_rel_paths: frozenset[str] = frozenset(),
+) -> dict[str, tuple[str, int, int]]:
+    """Map relative paths under ``root`` to ``(sha256_or_symlink, uid, gid)``."""
+    snap: dict[str, tuple[str, int, int]] = {}
+    if not root.exists():
+        return snap
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        for name in filenames:
+            p = Path(dirpath) / name
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if rel in ignore_rel_paths:
+                continue
+            st = os.lstat(p)
+            if p.is_symlink():
+                snap[rel] = (f"SL:{os.readlink(p)}", st.st_uid, st.st_gid)
+            else:
+                snap[rel] = (hashlib.sha256(p.read_bytes()).hexdigest(), st.st_uid, st.st_gid)
+    return snap
 
 
 class _FakeStationEnv:
@@ -1347,9 +1375,58 @@ class TestNativeAcceptRecorder:
         rem_chk = _check_map(out)["fault_config_remove"]
         assert rem_chk["ok"] is False
 
-        # Also assert default config-fault timeout constant matches R2a's 5 s bound.
-        spec = _ACCEPT_SCRIPT.read_text(encoding="utf-8")
-        assert "DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0" in spec
+    def test_config_fault_default_timeout_is_5s_at_runtime(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_timeout", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        seen_timeouts: dict[str, float] = {}
+
+        def _spy_change(_runtime_dir: Path, _target: Any, timeout_s: float) -> dict[str, Any]:
+            seen_timeouts["config-change"] = timeout_s
+            return {"name": "fault_config_change", "ok": True, "issues": []}
+
+        def _spy_remove(_runtime_dir: Path, _target: Any, timeout_s: float) -> dict[str, Any]:
+            seen_timeouts["config-remove"] = timeout_s
+            return {"name": "fault_config_remove", "ok": True, "issues": []}
+
+        monkeypatch.setattr(accept_mod, "_run_fault_config_change", _spy_change)
+        monkeypatch.setattr(accept_mod, "_run_fault_config_remove", _spy_remove)
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        code = accept_mod.main(
+            [
+                "--root",
+                str(env.root),
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--fault",
+                "config-change",
+                "--fault",
+                "config-remove",
+            ]
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert code == 0, out
+        assert seen_timeouts == {"config-change": 5.0, "config-remove": 5.0}
 
     @pytest.mark.parametrize("boundary", ["start", "end"])
     def test_live_window_boundary_promotion_between_reads_does_not_false_fail(
@@ -1431,3 +1508,464 @@ class TestNativeAcceptRecorder:
         assert promoted_boundary[0] is True
         c2 = next(c for c in checks if c["name"] == "window_segments_and_journal")
         assert c2["ok"] is True, c2["issues"]
+
+    def test_sqlite_read_wal_tree_digest_and_root_delegates_to_db_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        rel_path = f"{env.workspace_name}/data/raw/2026-12-10T12-00-00Z_10s_1a2b3c4d_00000000.flac"
+        _init_recordings_db(env.db_path, [rel_path])
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_wal", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        wal_sidecars = frozenset({"database/silvasonic.db-wal", "database/silvasonic.db-shm"})
+        before = _tree_snapshot(env.data_root, ignore_rel_paths=wal_sidecars)
+        db_uid = env.db_path.stat().st_uid
+        db_user = pwd.getpwuid(db_uid).pw_name
+
+        # 1. Owner read on WAL DB leaves tree digest & owners unchanged apart from WAL sidecars.
+        found = accept_mod._lookup_indexed_sqlite(env.db_path, [rel_path])
+        assert found == {rel_path}
+        after = _tree_snapshot(env.data_root, ignore_rel_paths=wal_sidecars)
+        assert after == before
+        for sidecar_name in ("silvasonic.db-wal", "silvasonic.db-shm"):
+            sidecar = env.db_path.parent / sidecar_name
+            if sidecar.exists():
+                assert sidecar.stat().st_uid == db_uid
+
+        # 2. With effective user faked to root, query_sqlite_ro delegates to injected runner as
+        # DB owner and NEVER calls sqlite3.connect in the root process.
+        runner_calls: list[tuple[int, str, list[str]]] = []
+
+        def _fake_owner_runner(
+            uid: int,
+            user: str,
+            cmd: list[str],
+            stdin_data: str,
+        ) -> subprocess.CompletedProcess[str]:
+            runner_calls.append((uid, user, cmd))
+            return subprocess.run(
+                cmd,
+                input=stdin_data,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        def _forbid_root_connect(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("root process must never call sqlite3.connect")
+
+        monkeypatch.setattr(accept_mod.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(accept_mod.sqlite3, "connect", _forbid_root_connect)
+
+        rows = accept_mod.query_sqlite_ro(
+            env.db_path,
+            [{"sql": "SELECT raw_path FROM recordings WHERE raw_path = ?", "params": [rel_path]}],
+            runner=_fake_owner_runner,
+        )
+        assert rows == [[[rel_path]]]
+        assert len(runner_calls) == 1
+        assert runner_calls[0][0] == db_uid
+        assert runner_calls[0][1] == db_user
+
+        # Also prove _lookup_indexed_sqlite goes through the same seam via _sqlite_owner_runner.
+        monkeypatch.setattr(accept_mod, "_sqlite_owner_runner", _fake_owner_runner)
+        found_via_root = accept_mod._lookup_indexed_sqlite(env.db_path, [rel_path])
+        assert found_via_root == {rel_path}
+        assert len(runner_calls) == 2
+
+    @pytest.mark.parametrize(
+        ("label", "mutator"),
+        [
+            ("non_numeric_interval", lambda d: {**d, "interval_s": "not-a-number"}),
+            ("bool_interval", lambda d: {**d, "interval_s": True}),
+            ("zero_interval", lambda d: {**d, "interval_s": 0}),
+            ("bool_contract_version", lambda d: {**d, "contract_version": True}),
+            ("zero_contract_version", lambda d: {**d, "contract_version": 0}),
+            ("wrong_instance_id", lambda d: {**d, "instance_id": "COMPLETELY-WRONG-INSTANCE"}),
+            ("string_timestamp", lambda d: {**d, "timestamp": "2026-12-10T12:00:00Z"}),
+            ("non_dict_array", lambda _d: []),
+        ],
+    )
+    def test_unit_and_status_validates_status_json_without_crashing(
+        self, tmp_path: Path, label: str, mutator: Any
+    ) -> None:
+        _ = label
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        _write_segment(env.workspace, start=t0, seq=0)
+        doc = json.loads(env.status_file.read_text(encoding="utf-8"))
+        env.status_file.write_text(json.dumps(mutator(doc)), encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_ACCEPT_SCRIPT),
+                "--root",
+                str(env.root),
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--index-grace",
+                "999999999",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert proc.stdout.strip(), f"expected JSON on stdout, stderr={proc.stderr!r}"
+        out = json.loads(proc.stdout)
+        assert out["ok"] is False
+        assert _check_map(out)["unit_and_status"]["ok"] is False
+
+    def test_main_outermost_json_error_boundary_on_unhandled_exception(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_err", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        def _boom(**_kwargs: Any) -> Any:
+            raise RuntimeError("synthetic accept crash")
+
+        monkeypatch.setattr(accept_mod, "_run_core_round", _boom)
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        code = accept_mod.main(["--root", str(env.root), "--window", "0"])
+        captured = capsys.readouterr()
+
+        assert code == accept_mod.EXIT_FAIL
+        assert "RuntimeError: synthetic accept crash" in captured.err
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert payload["error_type"] == "RuntimeError"
+        assert "synthetic accept crash" in payload["error"]
+        assert "exit codes" in accept_mod.build_parser().format_help().lower()
+
+    def test_fault_sigkill_passes_with_zero_frames_lost_at_new_run_start(
+        self, tmp_path: Path
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        env.config_data["stream"]["segment_duration_s"] = 1
+        env.config_file.write_text(json.dumps(env.config_data, indent=2), encoding="utf-8")
+        env.sys_state[env.unit]["RestartUSec"] = "2s"
+        env._save_sys_state()
+
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, duration_s=10, seq=0, run_id="11111111")
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+
+        victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        env.pid = victim.pid
+        env.sys_state[env.unit]["MainPID"] = victim.pid
+        env._save_sys_state()
+        proc_dir = env.root / "proc" / str(victim.pid)
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+
+        stop_sup = threading.Event()
+
+        def _respawn_contract_compliant() -> None:
+            victim.wait()
+            if stop_sup.is_set():
+                return
+            new_pid = victim.pid + 1000
+            new_proc = env.root / "proc" / str(new_pid)
+            new_proc.mkdir(parents=True, exist_ok=True)
+            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+            # Rescued segment: 12:00:10..12:00:14 (4 s captured before SIGKILL).
+            _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=10),
+                duration_s=10,
+                seq=1,
+                run_id="11111111",
+                raw_frames=384000 * 4,
+                proc_frames=48000 * 4,
+            )
+            # First segment of new run: frames_lost_before == 0 (per segment-journal v1.0.0!),
+            # starting at 12:00:17 -> cross_run_gap_s == 3.0 s (< 2s + 10s).
+            _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=17),
+                duration_s=10,
+                seq=0,
+                run_id="22222222",
+                frames_lost_before=0,
+            )
+            env.sys_state[env.unit]["MainPID"] = new_pid
+            env.sys_state[env.unit]["NRestarts"] = 1
+            env._save_sys_state()
+            env.write_status(version=env.release_id, state="recording", start_count=2)
+
+        sup = threading.Thread(target=_respawn_contract_compliant)
+        sup.start()
+        try:
+            code, out = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--index-grace",
+                    "999999999",
+                    "--fault",
+                    "sigkill",
+                    "--fault-timeout",
+                    "2",
+                ]
+            )
+        finally:
+            stop_sup.set()
+            if victim.poll() is None:
+                victim.kill()
+                victim.wait()
+            sup.join()
+
+        sig_chk = _check_map(out)["fault_sigkill"]
+        assert code == 0, sig_chk
+        assert sig_chk["ok"] is True
+        assert sig_chk["rescued"] is True
+        assert sig_chk["cross_run_gap_s"] == pytest.approx(3.0, abs=0.01)
+
+    @pytest.mark.parametrize(
+        "defect",
+        ["nonpositive_gap", "oversized_gap", "nonzero_seq", "corrupt_rescue"],
+    )
+    def test_fault_sigkill_rejects_bad_cross_run_gap_seq_or_rescue_checksum(
+        self, tmp_path: Path, defect: str
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        env.config_data["stream"]["segment_duration_s"] = 1
+        env.config_file.write_text(json.dumps(env.config_data, indent=2), encoding="utf-8")
+        env.sys_state[env.unit]["RestartUSec"] = "1s"
+        env._save_sys_state()
+
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, duration_s=10, seq=0, run_id="11111111")
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+
+        victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        env.pid = victim.pid
+        env.sys_state[env.unit]["MainPID"] = victim.pid
+        env._save_sys_state()
+        proc_dir = env.root / "proc" / str(victim.pid)
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+
+        stop_sup = threading.Event()
+
+        def _respawn_defective() -> None:
+            victim.wait()
+            if stop_sup.is_set():
+                return
+            new_pid = victim.pid + 1000
+            new_proc = env.root / "proc" / str(new_pid)
+            new_proc.mkdir(parents=True, exist_ok=True)
+            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+
+            rescued = _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=10),
+                duration_s=10,
+                seq=1,
+                run_id="11111111",
+                raw_frames=384000 * 4,
+                proc_frames=48000 * 4,
+            )
+            if defect == "corrupt_rescue":
+                raw_file = env.workspace / "data" / "raw" / rescued["files"]["raw"]["name"]
+                raw_file.write_bytes(b"corrupted-bytes-wrong-sha256")
+
+            next_offset = 17
+            next_seq = 0
+            if defect == "nonpositive_gap":
+                next_offset = 14  # gap == 0.0 s (must be > 0)
+            elif defect == "oversized_gap":
+                next_offset = 26  # gap == 12.0 s (>= RestartUSec 1s + 10s = 11s)
+            elif defect == "nonzero_seq":
+                next_seq = 1
+
+            _write_segment(
+                env.workspace,
+                start=t0 + dt.timedelta(seconds=next_offset),
+                duration_s=10,
+                seq=next_seq,
+                run_id="22222222",
+                frames_lost_before=3 * 384000,
+            )
+            env.sys_state[env.unit]["MainPID"] = new_pid
+            env.sys_state[env.unit]["NRestarts"] = 1
+            env._save_sys_state()
+            env.write_status(version=env.release_id, state="recording", start_count=2)
+
+        sup = threading.Thread(target=_respawn_defective)
+        sup.start()
+        try:
+            code, out = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--index-grace",
+                    "999999999",
+                    "--fault",
+                    "sigkill",
+                    "--fault-timeout",
+                    "0.4",
+                ]
+            )
+        finally:
+            stop_sup.set()
+            if victim.poll() is None:
+                victim.kill()
+                victim.wait()
+            sup.join()
+
+        sig_chk = _check_map(out)["fault_sigkill"]
+        assert code == 1, sig_chk
+        assert sig_chk["ok"] is False, sig_chk
+        if defect == "corrupt_rescue":
+            assert sig_chk["rescued"] is False
+
+    def test_post_window_journal_retry_closes_promotion_micro_race(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Part 1: promotion lands between after_processed and journal append -> 1 retry succeeds.
+        env = _FakeStationEnv(tmp_path / "race")
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_race", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        targets = accept_mod._load_targets(env.data_root, None)
+
+        in_post_phase = [False]
+        post_journal_reads = [0]
+        delayed_entry: list[dict[str, Any]] = []
+        real_load_journal = accept_mod._load_journal_entries
+
+        def _fake_sleep(_secs: float) -> None:
+            # Segment 0 promoted completely during window.
+            _write_segment(env.workspace, start=now, duration_s=10, seq=0)
+            # Segment 1 has files promoted BEFORE post-window snapshot, journal line delayed!
+            pending = _write_segment(
+                env.workspace,
+                start=now + dt.timedelta(seconds=10),
+                duration_s=10,
+                seq=1,
+                write_journal=False,
+            )
+            delayed_entry.append(pending)
+            in_post_phase[0] = True
+
+        def _hook_load_journal(ws: Path) -> tuple[list[dict[str, Any]], list[str]]:
+            res = real_load_journal(ws)
+            if in_post_phase[0]:
+                post_journal_reads[0] += 1
+                if post_journal_reads[0] == 1 and delayed_entry:
+                    # Recorder finishes appending segment 1's journal line right after first read!
+                    entry = delayed_entry.pop()
+                    jfile = ws / "journal" / f"segments-{entry['started_at'][:10]}.jsonl"
+                    with jfile.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+            return res
+
+        monkeypatch.setattr(accept_mod, "_load_journal_entries", _hook_load_journal)
+        monkeypatch.setattr(
+            accept_mod,
+            "time",
+            types.SimpleNamespace(
+                monotonic=lambda: 1020.0 if in_post_phase[0] else 1000.0,
+                sleep=_fake_sleep,
+                time=time.time,
+            ),
+        )
+
+        checks, _, _ = accept_mod._run_core_round(
+            root=env.root,
+            data_root_dir=env.data_root,
+            runtime_dir=env.root / "run" / "silvasonic",
+            release_id=env.release_id,
+            release_dir=env.release_dir,
+            targets=targets,
+            window_s=20.0,
+            window_start=None,
+            window_end=None,
+            index_grace_s=999999999.0,
+            db_path=env.db_path,
+            api_url=None,
+        )
+        c2 = next(c for c in checks if c["name"] == "window_segments_and_journal")
+        assert c2["ok"] is True, c2["issues"]
+        assert post_journal_reads[0] >= 2
+
+        # Part 2: a genuinely unjournaled file still fails even after the one retry!
+        env2 = _FakeStationEnv(tmp_path / "orphan")
+        targets2 = accept_mod._load_targets(env2.data_root, None)
+        monkeypatch.setattr(accept_mod, "_load_journal_entries", real_load_journal)
+        in_post2 = [False]
+
+        def _fake_sleep_orphan(_secs: float) -> None:
+            _write_segment(env2.workspace, start=now, duration_s=10, seq=0)
+            _write_segment(
+                env2.workspace,
+                start=now + dt.timedelta(seconds=10),
+                duration_s=10,
+                seq=1,
+                write_journal=False,
+            )
+            in_post2[0] = True
+
+        monkeypatch.setattr(
+            accept_mod,
+            "time",
+            types.SimpleNamespace(
+                monotonic=lambda: 1020.0 if in_post2[0] else 1000.0,
+                sleep=_fake_sleep_orphan,
+                time=time.time,
+            ),
+        )
+        monkeypatch.setenv("PATH", f"{env2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        checks2, _, _ = accept_mod._run_core_round(
+            root=env2.root,
+            data_root_dir=env2.data_root,
+            runtime_dir=env2.root / "run" / "silvasonic",
+            release_id=env2.release_id,
+            release_dir=env2.release_dir,
+            targets=targets2,
+            window_s=20.0,
+            window_start=None,
+            window_end=None,
+            index_grace_s=999999999.0,
+            db_path=env2.db_path,
+            api_url=None,
+        )
+        c2_orphan = next(c for c in checks2 if c["name"] == "window_segments_and_journal")
+        assert c2_orphan["ok"] is False
+        assert any("has no journal line" in iss for iss in c2_orphan["issues"])
