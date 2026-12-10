@@ -48,6 +48,7 @@ from silvasonic.api.auth.throttle import (
     issue_trusted_device,
     release_throttle_lease,
     revoke_user_trusted_devices,
+    rollback_unjudged_throttle_lease,
     verify_trusted_device,
 )
 from silvasonic.api.writes import write
@@ -408,8 +409,6 @@ class TestTrustedDeviceThrottleRules:
         self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
     ) -> None:
         """Unjudged attempts (e.g. 503 auth_busy) undo only their own reservation (M-1)."""
-        from silvasonic.api.auth.throttle import rollback_unjudged_throttle_lease
-
         _, _, writers = db_pair
         alice = await _add_user(writers, username="alice")
         async with write(writers) as db:
@@ -435,9 +434,7 @@ class TestTrustedDeviceThrottleRules:
                 now=T0 + timedelta(seconds=idx),
             )
             assert lease.trusted_device_used is True
-            await rollback_unjudged_throttle_lease(
-                writers, lease, now=T0 + timedelta(seconds=idx)
-            )
+            await rollback_unjudged_throttle_lease(writers, lease, now=T0 + timedelta(seconds=idx))
 
         async with writers() as db:
             owner_row = await db.get(TrustedDevice, hash_token(owner_cookie))
@@ -543,9 +540,7 @@ class TestTrustedDeviceThrottleRules:
                 .scalars()
                 .all()
             )
-            carol_row = next(
-                r for r in carol_rows if r.key_hash == hash_token("account:carol")
-            )
+            carol_row = next(r for r in carol_rows if r.key_hash == hash_token("account:carol"))
             assert len(carol_row.failure_timestamps) == 3
 
     async def test_10th_attempt_success_cannot_revive_device_revoked_by_password_change(
@@ -589,9 +584,10 @@ class TestTrustedDeviceThrottleRules:
             now=T0,
         )
 
-        # The in-flight 10th attempt (checked against the old hash) now finishes and releases:
-        # it MUST NOT revive the revoked device row!
+        # The in-flight 10th attempt (checked against the old hash) now finishes and releases
+        # or rolls back: neither outcome may revive the revoked device row!
         await release_throttle_lease(writers, tenth, now=T0)
+        await rollback_unjudged_throttle_lease(writers, tenth, now=T0)
         async with writers() as db:
             assert await db.get(TrustedDevice, hash_token(alice_cookie)) is None
 
