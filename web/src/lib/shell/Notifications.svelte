@@ -7,6 +7,7 @@
 // warning that cannot come.
 import Bell from "@lucide/svelte/icons/bell";
 import { Popover } from "bits-ui";
+import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -14,25 +15,30 @@ import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import AlertList from "./AlertList.svelte";
-import { station } from "./station.svelte.ts";
+import { REFRESH_MS, station } from "./station.svelte.ts";
 import { stationAlertHref } from "./station-alerts.ts";
 
 let { variant = "ghost" }: { variant?: "ghost" } = $props();
 
-const alerts = new Query<Schemas["AlertPage"]>();
+const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 let open = $state(false);
-let asked = false;
 
-function load(): void {
+function refresh(): void {
   if (alerts.state.kind === "unavailable") return;
-  void alerts.load(() => call(api.GET("/alerts", { params: { query: { state: ["active"] } } })));
+  void alerts.refresh((signal) =>
+    call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
+  );
 }
 
 $effect(() => {
-  if (!asked) {
-    asked = true;
-    load();
-  }
+  untrack(() => refresh());
+  const timer = setInterval(() => {
+    if (document.visibilityState === "visible") refresh();
+  }, REFRESH_MS);
+  return () => {
+    clearInterval(timer);
+    alerts.abort();
+  };
 });
 
 let count = $derived(alerts.data?.items.length ?? 0);
@@ -51,7 +57,7 @@ $effect(() => {
 <Popover.Root
   bind:open
   onOpenChange={(now) => {
-    if (now) load();
+    if (now) refresh();
   }}
 >
   <Popover.Trigger
