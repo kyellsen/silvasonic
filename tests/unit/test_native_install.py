@@ -2982,3 +2982,198 @@ class TestNativeInstaller:
             assert mode == 0o755, f"{rel_dir} has mode {oct(mode)}, expected 0o755"
 
         assert ((root / "etc" / "silvasonic" / "station.env").stat().st_mode & 0o777) == 0o640
+
+    def test_r6_f1_rollback_retry_reruns_pending_reloads_after_reload_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-6 F-1: retry after a failed reload re-runs daemon-reload/udev/tmpfiles."""
+
+        def _setup_v2_station(sub: Path) -> tuple[Path, Path, Path, str, list[str]]:
+            sub.mkdir()
+            root, _ = _setup_station_root(sub)
+            units = ["silvasonic-recorder@0869-0389-00000001.service"]
+            bin_dir, log_file, _ = _install_fake_tools(sub, root=root, active_units=units)
+            assert (
+                _run_installer(
+                    bin_dir,
+                    [
+                        "--root",
+                        str(root),
+                        "init-env",
+                        "--data-root",
+                        "/var/lib/silvasonic",
+                        "--runtime-path",
+                        "/run/silvasonic",
+                    ],
+                )[0]
+                == 0
+            )
+            v1_tb, v1_id = _build_test_tarball(
+                sub / "v1",
+                version="0.13.0",
+                commit="1111111111111111111111111111111111111111",
+                udev_content="# udev v1\n",
+            )
+            v2_tb, _ = _build_test_tarball(
+                sub / "v2",
+                version="0.13.1",
+                commit="2222222222222222222222222222222222222222",
+                udev_content="# udev v2\n",
+            )
+            assert (
+                _run_installer(
+                    bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+                )[0]
+                == 0
+            )
+            assert (
+                _run_installer(
+                    bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+                )[0]
+                == 0
+            )
+            return root, bin_dir, log_file, v1_id, units
+
+        # 1. Permanently failing systemd-tmpfiles must keep failing on retry (never exit 0).
+        root1, bin_dir1, log1, _, _ = _setup_v2_station(tmp_path / "fail-always")
+        tf_always = bin_dir1 / "systemd-tmpfiles"
+        tf_always.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(log1)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'systemd-tmpfiles', 'args': sys.argv[1:]}) + '\\n')\n"
+            "sys.stderr.write('persistent tmpfiles failure\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        tf_always.chmod(0o755)
+        log1.write_text("", encoding="utf-8")
+
+        rc1, _ = _run_installer(
+            bin_dir1, ["--root", str(root1), "rollback", "--check-timeout", "3"]
+        )
+        assert rc1 == 1
+        tf_calls_after_1 = [c for c in _read_calls(log1) if c["tool"] == "systemd-tmpfiles"]
+        assert len(tf_calls_after_1) == 1
+
+        rc2, out2 = _run_installer(
+            bin_dir1, ["--root", str(root1), "rollback", "--check-timeout", "3"]
+        )
+        assert rc2 == 1, f"retry skipped failing systemd-tmpfiles and exited {rc2}: {out2}"
+        tf_calls_after_2 = [c for c in _read_calls(log1) if c["tool"] == "systemd-tmpfiles"]
+        assert len(tf_calls_after_2) == 2
+
+        # 2. Fail-once systemd-tmpfiles: retry runs all 3 reloads BEFORE restart; 3rd run is no-op.
+        root2, bin_dir2, log2, v1_id2, units2 = _setup_v2_station(tmp_path / "fail-once-tmpfiles")
+        flag2 = tmp_path / "fail-once-tmpfiles" / "fail-once"
+        flag2.write_text("1", encoding="utf-8")
+        tf_once = bin_dir2 / "systemd-tmpfiles"
+        tf_once.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(log2)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'systemd-tmpfiles', 'args': sys.argv[1:]}) + '\\n')\n"
+            f"flag = Path({str(flag2)!r})\n"
+            "if flag.exists():\n"
+            "    flag.unlink()\n"
+            "    sys.stderr.write('transient tmpfiles failure\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        tf_once.chmod(0o755)
+        log2.write_text("", encoding="utf-8")
+
+        rc_a, _ = _run_installer(
+            bin_dir2, ["--root", str(root2), "rollback", "--check-timeout", "3"]
+        )
+        assert rc_a == 1
+        log2.write_text("", encoding="utf-8")
+
+        rc_b, out_b = _run_installer(
+            bin_dir2, ["--root", str(root2), "rollback", "--check-timeout", "3"]
+        )
+        assert rc_b == 0, out_b
+        assert out_b["current"] == v1_id2
+        assert out_b["restarted_units"] == units2
+        retry_calls = _read_calls(log2)
+        reload_idx = next(
+            (
+                i
+                for i, c in enumerate(retry_calls)
+                if c["tool"] == "systemctl" and c["args"] == ["daemon-reload"]
+            ),
+            None,
+        )
+        udev_idx = next(
+            (
+                i
+                for i, c in enumerate(retry_calls)
+                if c["tool"] == "udevadm" and c["args"] == ["control", "--reload"]
+            ),
+            None,
+        )
+        tf_idx = next(
+            (i for i, c in enumerate(retry_calls) if c["tool"] == "systemd-tmpfiles"), None
+        )
+        restart_idx = next(
+            (
+                i
+                for i, c in enumerate(retry_calls)
+                if c["tool"] == "systemctl" and c["args"][:1] == ["restart"]
+            ),
+            None,
+        )
+        assert reload_idx is not None, f"daemon-reload missing on retry: {retry_calls}"
+        assert udev_idx is not None, f"udevadm reload missing on retry: {retry_calls}"
+        assert tf_idx is not None, f"systemd-tmpfiles missing on retry: {retry_calls}"
+        assert restart_idx is not None and reload_idx < udev_idx < tf_idx < restart_idx
+
+        # Converged 3rd rollback skips reloads and reports changed=False.
+        log2.write_text("", encoding="utf-8")
+        rc_c, out_c = _run_installer(
+            bin_dir2, ["--root", str(root2), "rollback", "--check-timeout", "3"]
+        )
+        assert rc_c == 0, out_c
+        assert out_c["changed"] is False
+        assert not [c for c in _read_calls(log2) if c["tool"] == "systemd-tmpfiles"]
+
+        # 3. Fail-once systemctl daemon-reload: retry re-runs daemon-reload and succeeds.
+        root3, bin_dir3, log3, v1_id3, _ = _setup_v2_station(tmp_path / "fail-once-daemon")
+        flag3 = tmp_path / "fail-once-daemon" / "fail-daemon-once"
+        flag3.write_text("1", encoding="utf-8")
+        sc_real = bin_dir3 / "systemctl.real"
+        (bin_dir3 / "systemctl").rename(sc_real)
+        sc_wrap = bin_dir3 / "systemctl"
+        sc_wrap.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"flag = Path({str(flag3)!r})\n"
+            "if sys.argv[1:] == ['daemon-reload'] and flag.exists():\n"
+            "    flag.unlink()\n"
+            "    sys.stderr.write('transient dbus timeout\\n')\n"
+            "    sys.exit(1)\n"
+            f"rc = subprocess.run([{str(sc_real)!r}, *sys.argv[1:]], check=False).returncode\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        sc_wrap.chmod(0o755)
+        log3.write_text("", encoding="utf-8")
+
+        rc_d1, _ = _run_installer(
+            bin_dir3, ["--root", str(root3), "rollback", "--check-timeout", "3"]
+        )
+        assert rc_d1 == 1
+        log3.write_text("", encoding="utf-8")
+
+        rc_d2, out_d2 = _run_installer(
+            bin_dir3, ["--root", str(root3), "rollback", "--check-timeout", "3"]
+        )
+        assert rc_d2 == 0, out_d2
+        assert out_d2["current"] == v1_id3
+        calls3 = _read_calls(log3)
+        assert any(c["tool"] == "systemctl" and c["args"] == ["daemon-reload"] for c in calls3)
+        assert any(c["tool"] == "systemd-tmpfiles" for c in calls3)
