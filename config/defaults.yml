@@ -158,5 +158,6 @@ bats:
   # Janitor does not read it.
   trigger_threshold_db: 23.0
   # Activity trigger: lower edge (Hz, 9000-100000) of the band it listens in.
-  # 9000 is the lower edge of the model's band.
-  trigger_min_frequency_hz: 9000.0
+  # 15000 keeps bird song and wind below 15 kHz out of the trigger while the
+  # model itself listens from 9 kHz on.
+  trigger_min_frequency_hz: 15000.0

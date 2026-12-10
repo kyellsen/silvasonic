@@ -60,7 +60,10 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
 
     A release that adds a migration states its effect here, for every older
     version.  0002 bounds a stored ``thread_count`` of the analysis workers
-    to 4 (the fixture of 0001 holds 2, so it changes no row of it).
+    to 4 (the fixture of 0001 holds 2, so it changes no row of it).  0003
+    raises the old factory defaults of the bats trigger (16 dB -> 23 dB,
+    9 kHz -> 15 kHz) independently where stored (the fixtures hold custom
+    values 18 dB and 12 kHz, so it changes none of them).
     """
     if version < 2:
         for row in rows["settings"]:
@@ -71,6 +74,34 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
                 # SQLite's json_set writes the object compact, keys in place
                 row["value"] = json.dumps({**value, "thread_count": 4}, separators=(",", ":"))
                 row["revision"] += 1  # the trigger counts the update
+    if version < 3:
+        for row in rows["settings"]:
+            if row["section"] != "bats":
+                continue
+            value = json.loads(row["value"])
+            if not isinstance(value, dict):
+                continue
+            threshold = value.get("trigger_threshold_db")
+            min_freq = value.get("trigger_min_frequency_hz")
+            update_threshold = (
+                isinstance(threshold, int | float)
+                and not isinstance(threshold, bool)
+                and threshold == 16.0
+            )
+            update_min_freq = (
+                isinstance(min_freq, int | float)
+                and not isinstance(min_freq, bool)
+                and min_freq == 9000.0
+            )
+            if update_threshold or update_min_freq:
+                updated = dict(value)
+                if update_threshold:
+                    updated["trigger_threshold_db"] = 23.0
+                if update_min_freq:
+                    updated["trigger_min_frequency_hz"] = 15000.0
+                # SQLite's json_set writes the object compact, keys in place
+                row["value"] = json.dumps(updated, separators=(",", ":"))
+                row["revision"] += 1  # one UPDATE, so the trigger bumps revision once
     return rows
 
 

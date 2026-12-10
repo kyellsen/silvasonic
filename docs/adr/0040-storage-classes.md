@@ -78,7 +78,7 @@ A 1 TB NVMe at the Janitor's warning threshold of 70 % holds about **8 days** of
 | **Target full** | What went up before | Everything the ring buffer drops after that (Panic, §2.1) | All of it |
 
 *   **Results are not audio and stay on the station.** Detections, rollups and clips stay in the station database whatever the archive takes ([ADR-0037](0037-sqlite-station-database.md)); this ADR does not archive them.
-*   **The trigger in winter.** Bats hibernate from about November to March; until then the trigger fires on rain, insects and electronics, at a rate not yet measured outdoors. On synthetic noise the default threshold (16 dB above the noise floor) fires on 0.25 % of the recordings, about 0.17 GB of PCM a day and microphone; at 17 dB on none (bat worker, 2026-12-05).
+*   **The trigger in winter.** Bats hibernate from about November to March; until then the trigger fires on rain, wind, insects and electronics. Under trigger rule 3 (`23 dB` per mel bin above the bin's floor or the model's log offset `1e-6`, `15 kHz` lower edge), an offline replay of 798 outdoor December 384 kHz segments (496 segments that had detections under rule 1 at `16 dB` / `9 kHz` and a 302-segment hourly sample without detections) fired on 190 of 798 segments (23.81 %, 722 of 15,149 windows = 4.77 %), and on 14 of 302 segments (4.64 %, 33 of 5,725 windows = 0.58 %) in the no-detection sample (`services/bats/README.md`). On synthetic white noise at the default threshold, no window triggers (white noise reaches about 11 dB).
 *   **The trigger in late summer.** Bush crickets can keep it on for whole nights; an opted-in microphone then saves little on those nights.
 
 ### 2.4 The budget: a warning, never a cut

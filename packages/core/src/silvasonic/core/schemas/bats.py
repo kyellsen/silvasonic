@@ -38,10 +38,11 @@ class BatsSettings(BaseModel):
     #: provisional: measured on reference recordings and one quiet room, not
     #: yet on a station's nights.
     trigger_threshold_db: float = Field(23.0, ge=3.0, le=60.0)
-    #: Activity trigger: lower edge of the band it listens in. The default is
-    #: the lower edge of the model's band; sound below this frequency neither
+    #: Activity trigger: lower edge of the band it listens in. The default
+    #: (15 kHz) keeps audible sound below 15 kHz out of the trigger while the
+    #: model itself listens from 9 kHz on; sound below this frequency neither
     #: reaches the model nor counts as ultrasonic activity.
-    trigger_min_frequency_hz: float = Field(9000.0, ge=9000.0, le=100000.0)
+    trigger_min_frequency_hz: float = Field(15000.0, ge=9000.0, le=100000.0)
 
 
 #: The rule of the activity trigger the worker computes ``activity_db`` with
