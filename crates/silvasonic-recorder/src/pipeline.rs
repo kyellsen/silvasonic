@@ -209,6 +209,30 @@ pub enum WriterFaultKind {
     FinishFailed,
 }
 
+/// Error returned by the writer thread carrying the originating stream when known,
+/// so `run_pipeline_once` emits `pipeline.writer_failed` exactly once (rev3-F5).
+#[derive(Debug)]
+struct WriterError {
+    stream: Option<&'static str>,
+    message: String,
+}
+
+impl WriterError {
+    fn stream(stream: &'static str, message: String) -> Self {
+        Self {
+            stream: Some(stream),
+            message,
+        }
+    }
+
+    fn general(message: String) -> Self {
+        Self {
+            stream: None,
+            message,
+        }
+    }
+}
+
 /// Fault target for [`run_pipeline_once_with_fault`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineFault {
@@ -341,7 +365,7 @@ impl StreamWriter {
         }
     }
 
-    fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), String> {
+    fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), WriterError> {
         let (wall_now_secs, wall_now_micros) = now_utc_parts();
         let clock_synced = is_clock_synced();
         let (seg_start_secs, seg_start_micros, synced) = {
@@ -384,22 +408,28 @@ impl StreamWriter {
                     ("SILVASONIC_STARTED_AT", started_str.as_str()),
                     ("SILVASONIC_CLOCK_SYNCED", synced_str),
                 ];
-                SegmentEncoder::Flac(FlacEncoder::create(
+                SegmentEncoder::Flac(
+                    FlacEncoder::create(
+                        &part_path,
+                        self.sample_rate_hz,
+                        self.channels,
+                        self.sample_format.bits_per_sample(),
+                        self.flac_level,
+                        target_frames,
+                        &tags,
+                    )
+                    .map_err(|e| WriterError::stream(self.stream_name, e))?,
+                )
+            }
+            OutputFormat::Wav => SegmentEncoder::Wav(
+                WavWriter::create(
                     &part_path,
                     self.sample_rate_hz,
                     self.channels,
-                    self.sample_format.bits_per_sample(),
-                    self.flac_level,
-                    target_frames,
-                    &tags,
-                )?)
-            }
-            OutputFormat::Wav => SegmentEncoder::Wav(WavWriter::create(
-                &part_path,
-                self.sample_rate_hz,
-                self.channels,
-                self.sample_format,
-            )?),
+                    self.sample_format,
+                )
+                .map_err(|e| WriterError::stream(self.stream_name, e))?,
+            ),
         };
 
         // Tag the in-progress `.part` with its intended target name immediately so even
@@ -427,7 +457,7 @@ impl StreamWriter {
         health: &HealthState,
         last_promo: &LastPromoTracker,
         epoch: Instant,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, WriterError> {
         let ch = self.channels as usize;
         let mut offset_frames = 0usize;
         let total_frames = samples.len() / ch;
@@ -446,22 +476,14 @@ impl StreamWriter {
                     "write failed on {} stream: No space left on device (os error 28)",
                     self.stream_name
                 );
-                logging::error(
-                    "pipeline.writer_failed",
-                    &[("stream", json!(self.stream_name)), ("error", json!(err))],
-                );
-                return Err(err);
+                return Err(WriterError::stream(self.stream_name, err));
             }
             if let Some(WriterFaultKind::IoError) = self.injected_fault {
                 let err = format!(
                     "write failed on {} stream: Input/output error (os error 5)",
                     self.stream_name
                 );
-                logging::error(
-                    "pipeline.writer_failed",
-                    &[("stream", json!(self.stream_name)), ("error", json!(err))],
-                );
-                return Err(err);
+                return Err(WriterError::stream(self.stream_name, err));
             }
             let seg = self.open.as_mut().unwrap();
             let remaining_in_seg = (seg.target_frames - seg.encoder.frames_written()) as usize;
@@ -480,11 +502,7 @@ impl StreamWriter {
                 seg.encoder.write_interleaved(slice)
             };
             if let Err(err) = write_res {
-                logging::error(
-                    "pipeline.writer_failed",
-                    &[("stream", json!(self.stream_name)), ("error", json!(err))],
-                );
-                return Err(err);
+                return Err(WriterError::stream(self.stream_name, err));
             }
             offset_frames += take_frames;
 
@@ -503,7 +521,7 @@ impl StreamWriter {
         health: &HealthState,
         last_promo: &LastPromoTracker,
         epoch: Instant,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, WriterError> {
         let Some(seg) = self.open.take() else {
             if let CloseReason::Gap { lost_s } = reason {
                 if lost_s > 0.0 {
@@ -518,20 +536,12 @@ impl StreamWriter {
                 "FLAC finish failed on {} stream ({}): injected finish I/O error",
                 self.stream_name, seg.final_name
             );
-            logging::error(
-                "pipeline.writer_failed",
-                &[("stream", json!(self.stream_name)), ("error", json!(err))],
-            );
-            return Err(err);
+            return Err(WriterError::stream(self.stream_name, err));
         } else {
             match seg.encoder.finish() {
                 Ok(n) => n,
                 Err(err) => {
-                    logging::error(
-                        "pipeline.writer_failed",
-                        &[("stream", json!(self.stream_name)), ("error", json!(err))],
-                    );
-                    return Err(err);
+                    return Err(WriterError::stream(self.stream_name, err));
                 }
             }
         };
@@ -591,7 +601,7 @@ impl StreamWriter {
             }
             Err(err) => {
                 stats.record_error(self.stream_name, &seg.final_name, &err);
-                Err(err)
+                Err(WriterError::stream(self.stream_name, err))
             }
         }
     }
@@ -708,7 +718,7 @@ pub fn run_pipeline_once_with_hooks(
     let writer_exit = Arc::clone(&exit_notify);
     let writer_handle = thread::Builder::new()
         .name("silva-writer".to_string())
-        .spawn(move || -> Result<(), String> {
+        .spawn(move || -> Result<(), WriterError> {
             let _guard = ExitNotify {
                 shared: writer_exit,
                 is_writer: true,
@@ -793,13 +803,20 @@ pub fn run_pipeline_once_with_hooks(
         .unwrap_or_else(|_| Err("capture thread panicked".to_string()));
     let writer_res = writer_handle
         .join()
-        .unwrap_or_else(|_| Err("writer thread panicked".to_string()));
+        .unwrap_or_else(|_| Err(WriterError::general("writer thread panicked".to_string())));
 
     // Always surface the real writer/capture error before any stall fallback (A1-F2).
     if let Err(err) = writer_res {
-        logging::error("pipeline.writer_failed", &[("error", json!(err))]);
-        health.set_pipeline_status(false, &err);
-        return Err(err);
+        if let Some(stream) = err.stream {
+            logging::error(
+                "pipeline.writer_failed",
+                &[("stream", json!(stream)), ("error", json!(err.message))],
+            );
+        } else {
+            logging::error("pipeline.writer_failed", &[("error", json!(err.message))]);
+        }
+        health.set_pipeline_status(false, &err.message);
+        return Err(err.message);
     }
     if let Err(err) = cap_res {
         logging::error("pipeline.capture_failed", &[("error", json!(err))]);
@@ -923,7 +940,7 @@ fn run_writer_loop(
     last_promo: &LastPromoTracker,
     counters: &CaptureCounters,
     fault: Option<PipelineFault>,
-) -> Result<(), String> {
+) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
     let samples_per_sec = f64::from(cfg.sample_rate_hz) * (cap_ch as f64);
@@ -957,12 +974,15 @@ fn run_writer_loop(
     };
 
     let mut processed_dsp = if cfg.processed_enabled {
-        Some(ProcessedDsp::new(
-            cfg.sample_rate_hz,
-            cfg.output_channels,
-            cfg.sample_format,
-            cfg.gain_db,
-        )?)
+        Some(
+            ProcessedDsp::new(
+                cfg.sample_rate_hz,
+                cfg.output_channels,
+                cfg.sample_format,
+                cfg.gain_db,
+            )
+            .map_err(|e| WriterError::stream("processed", e))?,
+        )
     } else {
         None
     };
@@ -1005,7 +1025,7 @@ fn run_writer_loop(
                                 proc_out: &mut Vec<i32>,
                                 raw_gap: &mut bool,
                                 proc_gap: &mut bool|
-     -> Result<(), String> {
+     -> Result<(), WriterError> {
         let missing_s = (gap.lost_samples as f64) / samples_per_sec;
         match gap.kind {
             GapKind::AlsaXrun => {
@@ -1038,7 +1058,8 @@ fn run_writer_loop(
                 / samples_per_sec
         };
         if let (Some(dsp), Some(pw)) = (processed_dsp.as_mut(), processed_writer.as_mut()) {
-            dsp.flush(proc_out)?;
+            dsp.flush(proc_out)
+                .map_err(|e| WriterError::stream("processed", e))?;
             if !proc_out.is_empty() {
                 let capped = if let Some(ref rw) = raw_writer {
                     let ch = pw.channels as usize;
@@ -1081,7 +1102,8 @@ fn run_writer_loop(
                 cfg.output_channels,
                 cfg.sample_format,
                 cfg.gain_db,
-            )?;
+            )
+            .map_err(|e| WriterError::stream("processed", e))?;
         }
 
         if let Some(ref mut rw) = raw_writer {
@@ -1224,7 +1246,8 @@ fn run_writer_loop(
             )?;
         }
         if let (Some(ref mut dsp), Some(ref mut pw)) = (&mut processed_dsp, &mut processed_writer) {
-            dsp.process(&selected, &mut proc_out)?;
+            dsp.process(&selected, &mut proc_out)
+                .map_err(|e| WriterError::stream("processed", e))?;
             if !proc_out.is_empty() {
                 pw.write_samples(
                     &proc_out,
@@ -1242,7 +1265,8 @@ fn run_writer_loop(
     // Drain any remaining resampler filter tail and finalize open partial segments
     let zero_buffered = || 0.0;
     if let (Some(ref mut dsp), Some(ref mut pw)) = (&mut processed_dsp, &mut processed_writer) {
-        dsp.flush(&mut proc_out)?;
+        dsp.flush(&mut proc_out)
+            .map_err(|e| WriterError::stream("processed", e))?;
         if !proc_out.is_empty() {
             pw.write_samples(
                 &proc_out,

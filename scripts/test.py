@@ -13,7 +13,7 @@ Usage:
     python3 scripts/test.py system_hw     # hardware system tests (USB mic)
     python3 scripts/test.py smoke         # container smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
-    python3 scripts/test.py all           # all non-HW tests (unit+int+system+smoke+e2e)
+    python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
 import os

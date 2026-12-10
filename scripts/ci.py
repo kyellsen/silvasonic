@@ -15,7 +15,7 @@ Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
 may fail without aborting the pipeline; their results are still
 reported in the summary and affect the exit code.
 
-Ruff Lint, Type-ignore Syntax, Test Tiers, Release Consistency and ty always all
+Ruff Lint, Type-ignore Syntax, Test Tiers, Release Consistency, ty and Rust Static always all
 run so the developer gets full lint+type feedback in a single pass.  If any fails the
 pipeline aborts before moving on to the test stages.
 
