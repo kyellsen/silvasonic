@@ -21,7 +21,7 @@ CI builds the native Recorder release tarball in `.github/workflows/ci.yml` (`re
   * `deploy/native/**` (systemd units, slice, udev rule, tmpfiles entry, installer, acceptance check, hand-over script)
   * `manifest.json` conforming to [`contracts/release-manifest/schema.json`](../../contracts/release-manifest/schema.json) (no `min_schema_version` in Stage 1)
 
-Build a local `amd64` bench tarball on the workstation without CI:
+Build a local bench tarball for the host architecture (for example `amd64` on an `x86_64` workstation) without CI:
 
 ```bash
 just release-local
@@ -154,7 +154,7 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
      check --microphone <instance-id> --config /root/silvasonic-stage1/<instance-id>.json
    ```
 
-   If `check` exits `6` (`api_auth_required: true`), it still prints every check it could decide (`flac_support`, `free_space`, `station_env`, with `microphones_recording` marked undecided and naming the reason); switch `<instance-id>` off manually in the web app and pass `--microphone-is-off` to `forward` below. Read-only fallback queries against `silvasonic.db` always execute as the database file's owner via `runuser` (never as `root`).
+   If `check` exits `6` (`api_auth_required: true`), every decidable check (`flac_support`, `free_space`, `station_env`) passed and only `microphones_recording` is undecided behind Station API authentication; in that case switch `<instance-id>` off manually in the web app and pass `--microphone-is-off` to `forward` below. If any decidable check (`flac_support`, `free_space`) fails even when the Station API requires authentication, `check` (and `forward`) exits `3` (while still reporting `api_auth_required: true` and every check result) so you resolve those preconditions before switching the live microphone off. Read-only fallback queries against `silvasonic.db` always execute as the database file's owner via `runuser` (never as `root`).
 
 4. **Switch one microphone forward to the native Recorder:**
 
