@@ -411,3 +411,121 @@ fn stereo_extensible_empty_and_invalid_wavs_are_handled() {
     let _ = std::fs::remove_file(&non_riff);
     assert!(err_riff.contains("RIFF"), "unexpected error: {err_riff}");
 }
+
+#[test]
+fn read_up_to_retries_on_eintr() {
+    use std::io::{self, Read};
+
+    struct FlakyReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        calls: usize,
+    }
+
+    impl Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls % 2 == 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated EINTR",
+                ));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(buf.len()).min(3);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let payload = b"0123456789abcdef";
+    let mut reader = FlakyReader {
+        data: payload,
+        pos: 0,
+        calls: 0,
+    };
+    let mut out = [0_u8; 16];
+    let n = segment_example::read_up_to(&mut reader, &mut out).expect("EINTR must be retried");
+    assert_eq!(n, payload.len());
+    assert_eq!(&out, payload);
+}
+
+#[test]
+fn cli_flags_multi_file_and_error_exit_codes() {
+    use std::process::ExitCode;
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        segment_example::run_cli(["--help"], &mut out, &mut err),
+        ExitCode::SUCCESS
+    );
+    assert!(String::from_utf8_lossy(&err).contains("Usage:"));
+
+    out.clear();
+    err.clear();
+    assert_eq!(
+        segment_example::run_cli(std::iter::empty::<&str>(), &mut out, &mut err),
+        ExitCode::FAILURE
+    );
+
+    for bad_args in [
+        vec!["--min-frequency-hz"],
+        vec!["--min-frequency-hz", "NaN", "x.wav"],
+        vec!["--min-frequency-hz", "inf", "x.wav"],
+        vec!["--threshold-db"],
+        vec!["--threshold-db", "notanumber", "x.wav"],
+        vec!["/nonexistent/silvasonic_dsp_missing.wav"],
+    ] {
+        out.clear();
+        err.clear();
+        assert_eq!(
+            segment_example::run_cli(&bad_args, &mut out, &mut err),
+            ExitCode::FAILURE,
+            "expected failure for {bad_args:?}"
+        );
+    }
+
+    // Multi-file invocation with custom --min-frequency-hz and --threshold-db.
+    let wav_a =
+        std::env::temp_dir().join(format!("silvasonic_dsp_cli_a_{}.wav", std::process::id()));
+    let wav_b =
+        std::env::temp_dir().join(format!("silvasonic_dsp_cli_b_{}.wav", std::process::id()));
+    write_header_only_wav(&wav_a, 1, 0);
+    write_header_only_wav(&wav_b, 1, 0);
+
+    out.clear();
+    err.clear();
+    let code = segment_example::run_cli(
+        [
+            "--min-frequency-hz",
+            "9000",
+            "--threshold-db",
+            "20.5",
+            &wav_a.to_string_lossy(),
+            &wav_b.to_string_lossy(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    let _ = std::fs::remove_file(&wav_a);
+    let _ = std::fs::remove_file(&wav_b);
+
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let stdout = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        let parsed: SegmentOutput = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed.min_frequency_hz, 9_000.0);
+        assert_eq!(parsed.threshold_db, 20.5);
+    }
+}
