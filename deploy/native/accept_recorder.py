@@ -32,6 +32,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -202,6 +203,35 @@ def _main():
             if not stat.S_ISREG(src_st.st_mode):
                 raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
             os.unlink(filename, dir_fd=parent_fd)
+            print(json.dumps({"ok": True}))
+        elif op == "rename_file":
+            dst_name = req["dst_name"]
+            _check_part(dst_name)
+            allow_replace = bool(req.get("allow_replace", False))
+            src_st = os.lstat(filename, dir_fd=parent_fd)
+            if stat.S_ISLNK(src_st.st_mode):
+                raise RuntimeError(f"refusing symlink source '{joined}' below data root")
+            if not stat.S_ISREG(src_st.st_mode):
+                raise RuntimeError(f"refusing non-regular source '{joined}' below data root")
+            joined_dst = "/".join([*dir_parts, dst_name])
+            try:
+                dst_st = os.lstat(dst_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                dst_st = None
+            if dst_st is not None:
+                if stat.S_ISLNK(dst_st.st_mode):
+                    raise RuntimeError(
+                        f"refusing symlink target '{joined_dst}' below data root"
+                    )
+                if not allow_replace:
+                    raise RuntimeError(
+                        f"refusing existing destination '{joined_dst}' below data root"
+                    )
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise RuntimeError(
+                        f"refusing non-regular target '{joined_dst}' below data root"
+                    )
+            os.replace(filename, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             print(json.dumps({"ok": True}))
         else:
             raise ValueError(f"unsupported op {op!r}")
@@ -1378,6 +1408,33 @@ def _data_root_fs_op(
                 raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
             os.unlink(filename, dir_fd=parent_fd)
             return {"ok": True}
+        if op["op"] == "rename_file":
+            dst_name = str(op["dst_name"])
+            _check_rel_part(dst_name)
+            allow_replace = bool(op.get("allow_replace", False))
+            src_st = os.lstat(filename, dir_fd=parent_fd)
+            if stat.S_ISLNK(src_st.st_mode):
+                raise RuntimeError(f"refusing symlink source '{joined}' below data root")
+            if not stat.S_ISREG(src_st.st_mode):
+                raise RuntimeError(f"refusing non-regular source '{joined}' below data root")
+            joined_dst = "/".join([*dir_parts, dst_name])
+            try:
+                dst_st: os.stat_result | None = os.lstat(dst_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                dst_st = None
+            if dst_st is not None:
+                if stat.S_ISLNK(dst_st.st_mode):
+                    raise RuntimeError(f"refusing symlink target '{joined_dst}' below data root")
+                if not allow_replace:
+                    raise RuntimeError(
+                        f"refusing existing destination '{joined_dst}' below data root"
+                    )
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise RuntimeError(
+                        f"refusing non-regular target '{joined_dst}' below data root"
+                    )
+            os.replace(filename, dst_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            return {"ok": True}
         raise RuntimeError(f"unsupported data-root op {op['op']!r}")
     finally:
         os.close(parent_fd)
@@ -1405,22 +1462,35 @@ def _atomic_write_text(
     )
 
 
-def _unlink_data_root_file(
+def _rename_data_root_file(
     path: Path,
+    dst_name: str,
     *,
     data_root_dir: Path | None = None,
     runner: SqliteOwnerRunner | None = None,
-) -> None:
+    allow_replace: bool = False,
+) -> Path:
     base_dir, dir_parts, filename = _resolve_base_and_parts(path, data_root_dir)
     _data_root_fs_op(
         base_dir,
         {
-            "op": "unlink_file",
+            "op": "rename_file",
             "dir_parts": dir_parts,
             "filename": filename,
+            "dst_name": dst_name,
+            "allow_replace": allow_replace,
         },
         runner=runner,
     )
+    return path.parent / dst_name
+
+
+class _FaultInterrupted(BaseException):
+    """Raised by temporary signal handlers so fault cleanup restores station state."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = signum
 
 
 def _entry_files_verify(target: RecorderTarget, entry: dict[str, Any]) -> tuple[bool, str | None]:
@@ -1780,16 +1850,41 @@ def _run_fault_config_remove(
     target: RecorderTarget,
     timeout_s: float,
 ) -> dict[str, Any]:
-    """Remove config file, expect finalised segment + standby ``no_config``, restore, resume."""
-    original_text = target.config_path.read_text(encoding="utf-8")
+    """Move config aside on disk (as owner), expect finalised segment + standby, restore, resume."""
     before_entries, _ = _load_journal_entries(target.workspace_dir)
     before_stems = {str(e.get("segment")) for e in before_entries}
     issues: list[str] = []
 
+    ts = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    aside_name = f"{target.config_path.name}.accept-fault.{ts}.{secrets.token_hex(6)}"
+    aside_path = target.config_path.parent / aside_name
+    moved_aside = False
+    restored_file = False
+
+    handled_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        raise _FaultInterrupted(signum)
+
     entered_standby = False
     finalised = False
+    interrupted_signum: int | None = None
+
+    if is_main_thread:
+        for sig in handled_signals:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+
     try:
-        _unlink_data_root_file(target.config_path, data_root_dir=target.data_root_dir)
+        aside_path = _rename_data_root_file(
+            target.config_path,
+            aside_name,
+            data_root_dir=target.data_root_dir,
+            allow_replace=False,
+        )
+        moved_aside = True
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
@@ -1818,8 +1913,28 @@ def _run_fault_config_remove(
             issues.append(
                 f"open segment was not finalised to journal within {timeout_s:.1f}s after removal"
             )
+    except _FaultInterrupted as exc:
+        interrupted_signum = exc.signum
     finally:
-        _atomic_write_text(target.config_path, original_text, data_root_dir=target.data_root_dir)
+        if is_main_thread:
+            for sig in handled_signals:
+                signal.signal(sig, signal.SIG_IGN)
+        try:
+            if moved_aside and not restored_file:
+                _rename_data_root_file(
+                    aside_path,
+                    target.config_path.name,
+                    data_root_dir=target.data_root_dir,
+                    allow_replace=True,
+                )
+                restored_file = True
+        finally:
+            if is_main_thread:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
+
+    if interrupted_signum is not None:
+        raise SystemExit(128 + interrupted_signum)
 
     deadline = time.monotonic() + timeout_s
     resumed = False
