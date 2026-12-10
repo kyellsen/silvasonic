@@ -253,3 +253,18 @@ class TestCiWorkflowRustMatrix:
         assert "libflac-dev" in install_step["run"]
         assert "libsoxr-dev" in install_step["run"]
         assert "flac" in install_step["run"]
+
+    def test_keep_file_protects_cargo_target_directory(self) -> None:
+        """``just clear`` runs inside ``just ci`` after Rust Tests; ``target/`` must stay kept."""
+        import clear
+
+        assert "target" in clear.load_keep_entries()
+
+    def test_docs_distinguish_run_termination_from_watchdog_exit(self) -> None:
+        """Docs must distinguish 1 s run termination from watchdog give-up process exit."""
+        for rel in (
+            "docs/adr/0051-rust-recorder-and-flac-first-storage.md",
+            "services/recorder/README.md",
+        ):
+            text = (_ROOT / rel).read_text(encoding="utf-8")
+            assert "exits non-zero within 1 s" not in text, rel
