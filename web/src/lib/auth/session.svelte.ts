@@ -21,7 +21,13 @@ export type AuthCheckFailure =
   | { kind: "problem"; problem: Problem }
   | { kind: "unavailable" };
 
-/** Bounded retry delays (ms) for transient non-401 failures of `GET /auth/session`. */
+/** Per-attempt timeout (ms) for `GET /auth/session` (matches `INFO_WAIT_MS`). */
+export const AUTH_CHECK_TIMEOUT_MS = 5_000;
+
+/**
+ * Bounded retry delays (ms) for transient non-401 failures of `GET /auth/session`.
+ * Worst-case bound: 4 attempts × 5,000 ms + (250 + 500 + 1,000) ms = 21,750 ms.
+ */
 export const AUTH_CHECK_RETRY_DELAYS_MS = [250, 500, 1000] as const;
 
 function isRetryableAuthFailure(result: ApiResult<unknown>): boolean {
@@ -95,7 +101,9 @@ class AuthState {
     }
     const run = (async () => {
       for (let attempt = 0; ; attempt += 1) {
-        const result = await call(api.GET("/auth/session"));
+        const result = await call(
+          api.GET("/auth/session", { signal: AbortSignal.timeout(AUTH_CHECK_TIMEOUT_MS) }),
+        );
         if (runId !== this.#run) return;
         if (result.kind === "ok") {
           this.session = result.data;
