@@ -718,6 +718,245 @@ class TestStationCriticalAlerts:
 
 
 @pytest.mark.integration
+class TestAlertDamping:
+    """Resolve hold, per-code push budget, and once-per-episode held logs (F1, F10 / A-1)."""
+
+    async def test_flapping_critical_alert_for_a_simulated_day_stays_within_bounds(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """A-1: alternating on/off every minute for a day causes <= 2 raises, 2 resolves, 2 rows."""
+        alert = _station_alert("storage.critical", params={"used_percent": 92.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+
+        for minute in range(1, 24 * 60):
+            clock.advance(minutes=1)
+            alerts = [alert] if minute % 2 == 0 else []
+            await fleet.report(station, alerts=alerts)
+            await watch.run_once()
+
+        messages = outbox.take()
+        raises = [msg for msg in messages if msg.urgent]
+        resolves = [msg for msg in messages if not msg.urgent]
+        rows = await _count(sessions, models.Alert)
+        assert len(raises) <= 2
+        assert len(resolves) <= 2
+        assert rows <= 2
+        assert len(raises) >= 1
+
+    async def test_reappearing_within_hold_continues_same_row_and_resolves_after_hold(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Condition absent < 600 s stays active; reappearance continues the same row."""
+        alert = _station_alert("storage.critical", params={"used_percent": 92.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+        [initial_raise] = outbox.take()
+        assert initial_raise.urgent is True
+        [opened] = await _alerts(client)
+
+        # Absent for 599 s: still active, no resolve message.
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=599)
+        await watch.run_once()
+        assert outbox.take() == []
+        [still_open] = await _alerts(client)
+        assert (still_open["id"], still_open["state"]) == (opened["id"], "active")
+
+        # Reappears within hold: same row continues, no message sent.
+        await fleet.report(station, alerts=[alert])
+        await watch.run_once()
+        assert outbox.take() == []
+        [continued] = await _alerts(client)
+        assert (continued["id"], continued["state"]) == (opened["id"], "active")
+
+        # Absent for full 600 s: resolves on the same row with one resolve message.
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=599)
+        await watch.run_once()
+        assert outbox.take() == []
+        clock.advance(seconds=1)
+        await watch.run_once()
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+        [ended] = await _alerts(client)
+        assert (ended["id"], ended["state"]) == (opened["id"], "resolved")
+
+    async def test_condition_present_for_an_hour_produces_exactly_one_raise(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """R1: a steady critical condition reported every minute for an hour raises once."""
+        alert = _station_alert("storage.critical", params={"used_percent": 93.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+
+        for _ in range(60):
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[alert])
+            await watch.run_once()
+
+        messages = outbox.take()
+        assert len(messages) == 1
+        assert messages[0].urgent is True
+        [row] = await _alerts(client)
+        assert row["state"] == "active"
+
+    async def test_per_code_budget_holds_only_push_and_pushes_another_code_at_once(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """R1: 5th alert of one code is stored with push held; another code pushes at once."""
+        overheats = [
+            _station_alert(
+                "sensor.overheat",
+                subject={"type": "sensor", "id": f"s-{i}"},
+                params={"temp_c": 80 + i},
+            )
+            for i in range(5)
+        ]
+        storage = _station_alert("storage.critical", params={"used_percent": 95.0})
+
+        with capture_logs() as logs:
+            station = await fleet.add("Garten Nord", alerts=overheats)
+            await watch.run_once()
+
+            stored = await _alerts(client)
+            assert len(stored) == 5
+            assert all(item["state"] == "active" for item in stored)
+            first_hour = outbox.take()
+            assert len(first_hour) == 4
+            assert all(msg.urgent for msg in first_hour)
+
+            # A genuinely new critical alert of another code is pushed immediately.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            other_code_msgs = outbox.take()
+            assert [msg.title for msg in other_code_msgs] == ["Garten Nord: storage.critical"]
+
+            # Health stays 200 while a push is held by budget (channels are healthy).
+            clock.advance(minutes=20)
+            await watch.run_once()
+            assert (await client.get(HEALTH)).status_code == 200
+
+            # Once the hour rolls over and budget allows, the held 5th alert is pushed once.
+            clock.advance(minutes=45)
+            await watch.run_once()
+            released = outbox.take()
+            assert len(released) == 1
+            assert released[0].title == "Garten Nord: sensor.overheat"
+            assert released[0].urgent is True
+
+            # Subsequent passes do not re-push it.
+            clock.advance(minutes=5)
+            await watch.run_once()
+            assert outbox.take() == []
+
+        held_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
+        assert len(held_logs) == 1
+
+    async def test_held_alert_that_resolves_before_budget_allows_is_never_pushed(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """A-1: an alert held by budget is pushed when budget allows only if still active."""
+        faults = [
+            _station_alert(
+                "power.fault",
+                alert_id=str(uuid.UUID(int=100 + i)),
+                subject={"type": "rail", "id": f"r-{i}"},
+            )
+            for i in range(5)
+        ]
+        station = await fleet.add("Garten Nord", alerts=faults)
+        await watch.run_once()
+        assert len(outbox.take()) == 4
+
+        # Clear the 5th (unpushed) alert while keeping the first 4 active.
+        alerts = await _alerts(client)
+        assert len(alerts) == 5
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=faults[:4])
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # Budget opens an hour later: the already-resolved held alert is never pushed.
+        clock.advance(hours=1)
+        await watch.run_once()
+        assert outbox.take() == []
+        assert (await client.get(HEALTH)).status_code == 200
+
+    async def test_held_warnings_are_logged_once_per_episode_for_stalls_and_station_alerts(
+        self,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """F10: fleet.stalls_held and fleet.station_alerts_held log once per held episode."""
+        limit = alerting_module.MAX_STALLS_PER_HOUR
+        first = example["microphones"][0]
+        mics = []
+        for number in range(limit + 2):
+            microphone = copy.deepcopy(first)
+            microphone["id"] = str(uuid.UUID(int=number + 1))
+            microphone["name"] = f"Mikrofon {number}"
+            microphone["recording"]["last_segment_at"] = iso(clock() - STALE)
+            mics.append(microphone)
+        overheats = [
+            _station_alert("sensor.overheat", subject={"type": "sensor", "id": f"s-{i}"})
+            for i in range(5)
+        ]
+
+        with capture_logs() as logs:
+            station = await fleet.add("Garten Nord", microphones=mics, alerts=overheats)
+            for _ in range(5):
+                await watch.run_once()
+                clock.advance(minutes=1)
+                await fleet.report(station, microphones=mics, alerts=overheats)
+
+        stall_logs = [entry for entry in logs if entry["event"] == "fleet.stalls_held"]
+        alert_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
+        assert len(stall_logs) == 1
+        assert len(alert_logs) >= 1
+        # At most one held warning per code episode (recording.stalled + sensor.overheat),
+        # never repeated on every pass.
+        by_code = [entry.get("code") for entry in alert_logs]
+        assert len(by_code) == len(set(by_code))
+
+
+@pytest.mark.integration
 class TestAMessageThatDoesNotLeave:
     async def test_it_stays_due_and_leaves_once_when_the_channel_is_back(
         self,
