@@ -453,21 +453,27 @@ class TestProcessorDatabaseMaintenance:
         """The Janitor has its own loop: a slow Indexer cycle does not delay it (P-01)."""
         svc = _make_bare_service()
         svc._env_config = MagicMock(PROCESSOR_LOG_STARTUP_S=0, PROCESSOR_LOG_SUMMARY_INTERVAL_S=300)
-        svc._settings = StorageSettings(cleanup_interval_s=1)
+        svc._settings = StorageSettings().model_copy(update={"cleanup_interval_s": 0.05})
         svc._refresh_config = AsyncMock()
         svc._run_reconciliation_audit_once = AsyncMock()
         svc._run_detection_retention = AsyncMock()
         svc._run_wal_checkpoint = AsyncMock()
         never = asyncio.Event()
+        index_started = asyncio.Event()
+        two_cleanups = asyncio.Event()
 
         async def hanging_index(*_: object, **__: object) -> None:
+            index_started.set()
             await never.wait()
 
-        cleanup = AsyncMock(
-            return_value=JanitorResult(mode=RetentionMode.IDLE, disk_usage_percent=10.0)
-        )
+        async def record_cleanup(*_: object, **__: object) -> JanitorResult:
+            if cleanup.await_count >= 2:
+                two_cleanups.set()
+            return JanitorResult(mode=RetentionMode.IDLE, disk_usage_percent=10.0)
+
+        cleanup = AsyncMock(side_effect=record_cleanup)
         with (
-            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.05),
+            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.01),
             patch("silvasonic.processor.upload_worker.UploadWorker") as worker,
             patch("silvasonic.processor.__main__.get_session"),
             patch("silvasonic.processor.__main__.indexer.index_recordings", hanging_index),
@@ -475,11 +481,14 @@ class TestProcessorDatabaseMaintenance:
         ):
             worker.return_value.run = AsyncMock()
             task = asyncio.create_task(svc.run())
-            await asyncio.sleep(2.5)
-            svc._shutdown_event.set()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            try:
+                await asyncio.wait_for(index_started.wait(), timeout=2.0)
+                await asyncio.wait_for(two_cleanups.wait(), timeout=2.0)
+            finally:
+                svc._shutdown_event.set()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
         assert cleanup.await_count >= 2
         assert svc._maintenance_task is not None
