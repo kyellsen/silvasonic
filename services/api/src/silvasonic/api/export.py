@@ -1,12 +1,13 @@
 """Detections as a file (``GET /detections/export``): CSV or NDJSON, streamed.
 
-**Formats.**  NDJSON is one ``Detection`` of the contract per line, exactly
-as ``GET /detections`` lists it.  CSV is RFC 4180 (comma, ``"`` quoting,
-CRLF), UTF-8 without a byte order mark, with a header row; its columns are
-:data:`CSV_COLUMNS`, the contract's field names, the review flattened to
-``review_state``, ``corrected_species_id``, ``review_note`` and
+**Formats.**  NDJSON is one ``Detection`` of the contract per line, with the
+species' ``category`` and ``validation`` appended.  CSV is RFC 4180 (comma,
+``"`` quoting, CRLF), UTF-8 without a byte order mark, with a header row; its
+columns are :data:`CSV_COLUMNS`, the contract's field names, the review
+flattened to ``review_state``, ``corrected_species_id``, ``review_note`` and
 ``reviewed_at`` (not who reviewed: a user id means nothing in a table),
-and the analyzer-specific ``details`` left out.
+``category`` and ``validation`` appended after them, and the analyzer-specific
+``details`` left out.
 
 **Spreadsheets.**  A spreadsheet runs a cell that starts with ``=``, ``+``,
 ``-`` or ``@`` (or a tab or carriage return before one) as a formula.  A text
@@ -40,6 +41,7 @@ passes and it is aborted (:class:`SlotResponse`).
 
 import csv
 import io
+import json
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -50,6 +52,7 @@ from fastapi.responses import StreamingResponse
 from silvasonic.apikit.pagination import TooManyRowsError
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.species import validation_of
 from starlette.types import Receive, Scope, Send
 
 logger = structlog.get_logger()
@@ -89,7 +92,18 @@ CSV_COLUMNS: tuple[str, ...] = (
     "corrected_species_id",
     "review_note",
     "reviewed_at",
+    "category",
+    "validation",
 )
+
+
+@dataclass(frozen=True)
+class ExportRow:
+    """One exported detection paired with its species category."""
+
+    detection: v1.Detection
+    category: str
+
 
 #: First characters that make a spreadsheet read a cell as a formula.
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -106,31 +120,45 @@ def csv_cell(value: Any) -> Any:
     return value
 
 
-def csv_record(detection: v1.Detection) -> list[Any]:
+def csv_record(row: ExportRow) -> list[Any]:
     """The CSV cells of one detection, in :data:`CSV_COLUMNS` order."""
+    detection = row.detection
     fields = detection.model_dump(mode="json", exclude={"details", "review"})
     review = detection.review.model_dump(mode="json")
     fields["review_state"] = review["state"]
     fields["corrected_species_id"] = review["corrected_species_id"]
     fields["review_note"] = review["note"]
     fields["reviewed_at"] = review["reviewed_at"]
+    fields["category"] = row.category
+    fields["validation"] = validation_of(row.category)
     return [csv_cell(fields[column]) for column in CSV_COLUMNS]
 
 
-def encode_csv(detections: Iterable[v1.Detection], *, header: bool) -> bytes:
-    """CSV lines of ``detections``, the header row first if ``header``."""
+def encode_csv(rows: Iterable[ExportRow], *, header: bool) -> bytes:
+    """CSV lines of ``rows``, the header row first if ``header``."""
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
     if header:
         writer.writerow(CSV_COLUMNS)
-    writer.writerows(csv_record(detection) for detection in detections)
+    writer.writerows(csv_record(row) for row in rows)
     return buffer.getvalue().encode()
 
 
-def encode_ndjson(detections: Iterable[v1.Detection], *, header: bool) -> bytes:
-    """One JSON ``Detection`` per line; NDJSON has no header, so ``header`` is ignored."""
+def ndjson_record(row: ExportRow) -> dict[str, Any]:
+    """The JSON object of one exported detection: ``Detection`` plus category and validation."""
+    fields = row.detection.model_dump(mode="json")
+    fields["category"] = row.category
+    fields["validation"] = validation_of(row.category)
+    return fields
+
+
+def encode_ndjson(rows: Iterable[ExportRow], *, header: bool) -> bytes:
+    """One JSON detection per line; NDJSON has no header, so ``header`` is ignored."""
     del header
-    return b"".join(detection.model_dump_json().encode() + b"\n" for detection in detections)
+    return b"".join(
+        json.dumps(ndjson_record(row), ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        for row in rows
+    )
 
 
 @dataclass(frozen=True)
@@ -228,7 +256,7 @@ class SlotResponse(StreamingResponse):
 
 
 async def encode_chunks(
-    chunks: AsyncIterator[Sequence[v1.Detection]], file_format: FileFormat
+    chunks: AsyncIterator[Sequence[ExportRow]], file_format: FileFormat
 ) -> AsyncIterator[bytes]:
     """The bytes of the file, one piece per chunk; a CSV header even without rows.
 
