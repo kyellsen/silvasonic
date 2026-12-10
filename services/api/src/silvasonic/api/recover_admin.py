@@ -94,28 +94,47 @@ def _is_lock_error(error: sqlite3.Error) -> bool:
     return name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")) or "locked" in text or "busy" in text
 
 
+def _translate_sqlite_error(
+    error: sqlite3.Error, database: Path, lock_timeout_s: float
+) -> RecoveryError:
+    if _is_lock_error(error):
+        return RecoveryLockedError(
+            f"{database} stayed write-locked for {lock_timeout_s:g} s; "
+            "stop busy writers or retry shortly."
+        )
+    return RecoveryError(f"Database error on {database}: {error}")
+
+
 def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
     if not math.isfinite(lock_timeout_s) or lock_timeout_s <= 0:
         raise RecoveryError("Lock timeout must be a finite positive number.")
     if not database.is_file():
         raise RecoveryError(f"Station database file does not exist: {database}")
-    conn = sqlite3.connect(database, isolation_level=None, timeout=lock_timeout_s)
-    timeout_ms = max(1, int(lock_timeout_s * 1000))
-    conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        probe_fd = os.open(database, os.O_RDWR)
+    except OSError as exc:
+        raise RecoveryError(f"Station database file is not writable: {database}: {exc}") from exc
+    os.close(probe_fd)
+    uri = f"{database.resolve().as_uri()}?mode=rw"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=lock_timeout_s)
+        timeout_ms = max(1, int(lock_timeout_s * 1000))
+        conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+    except sqlite3.Error as exc:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+        raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
 
 
 def _begin_immediate(cursor: sqlite3.Cursor, database: Path, lock_timeout_s: float) -> None:
     try:
         cursor.execute("BEGIN IMMEDIATE")
-    except sqlite3.OperationalError as exc:
-        if _is_lock_error(exc):
-            raise RecoveryLockedError(
-                f"{database} stayed write-locked for {lock_timeout_s:g} s; "
-                "stop busy writers or retry shortly."
-            ) from exc
-        raise RecoveryError(f"Could not start recovery transaction on {database}: {exc}") from exc
+    except sqlite3.Error as exc:
+        raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
 
 
 def _stage_setup_code_file(path: Path) -> tuple[str, str]:
@@ -181,17 +200,6 @@ def recover_issue_setup_code(
                     "pass --replace to issue a fresh code."
                 )
 
-            try:
-                if replace and existed_before:
-                    code, staged_tmp = _stage_setup_code_file(setup_code_path)
-                else:
-                    code = create_setup_code_file(setup_code_path)
-                    created_new_file = True
-            except (SetupCodeExistsError, OSError) as exc:
-                raise RecoveryError(
-                    f"Failed to write setup code file {setup_code_path}: {exc}"
-                ) from exc
-
             audit_id = record_audit_sync(
                 cursor,
                 actor_type="system",
@@ -204,6 +212,18 @@ def recover_issue_setup_code(
                 changes={"path": str(setup_code_path), "replaced": replace and existed_before},
                 occurred_at=ts,
             )
+
+            try:
+                if replace and existed_before:
+                    code, staged_tmp = _stage_setup_code_file(setup_code_path)
+                else:
+                    code = create_setup_code_file(setup_code_path)
+                    created_new_file = True
+            except (SetupCodeExistsError, OSError) as exc:
+                raise RecoveryError(
+                    f"Failed to write setup code file {setup_code_path}: {exc}"
+                ) from exc
+
             cursor.execute("COMMIT")
             if staged_tmp is not None:
                 try:
@@ -219,7 +239,7 @@ def recover_issue_setup_code(
                 replaced=replace and existed_before,
                 audit_id=audit_id,
             )
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(sqlite3.Error):
                 cursor.execute("ROLLBACK")
             if staged_tmp is not None:
@@ -228,6 +248,8 @@ def recover_issue_setup_code(
             if created_new_file:
                 with contextlib.suppress(OSError):
                     setup_code_path.unlink(missing_ok=True)
+            if isinstance(exc, sqlite3.Error):
+                raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
             raise
         finally:
             cursor.close()
@@ -335,9 +357,11 @@ def recover_reset_admin_password(
                 reactivated=was_reactivated,
                 audit_id=audit_id,
             )
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(sqlite3.Error):
                 cursor.execute("ROLLBACK")
+            if isinstance(exc, sqlite3.Error):
+                raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
             raise
         finally:
             cursor.close()
