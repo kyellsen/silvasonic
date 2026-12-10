@@ -41,8 +41,6 @@ from silvasonic.api.auth.audit import record_audit_sync
 from silvasonic.api.auth.crypto import hash_password_sync, hash_token, validate_password_policy
 from silvasonic.api.auth.setup import (
     SETUP_CODE_MAX_LENGTH,
-    SetupCodeExistsError,
-    create_setup_code_file,
     generate_setup_code,
     normalize_setup_code,
 )
@@ -124,7 +122,7 @@ def _translate_db_error(
     return RecoveryError(f"Database error on {database}: {error}")
 
 
-def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+def _validate_recovery_database(database: Path, *, lock_timeout_s: float) -> None:
     if not math.isfinite(lock_timeout_s) or lock_timeout_s <= 0:
         raise RecoveryError("Lock timeout must be a finite positive number.")
     if not database.is_file():
@@ -134,6 +132,10 @@ def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Conn
     except OSError as exc:
         raise RecoveryError(f"Station database file is not writable: {database}: {exc}") from exc
     os.close(probe_fd)
+
+
+def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+    _validate_recovery_database(database, lock_timeout_s=lock_timeout_s)
     uri = f"{database.resolve().as_uri()}?mode=rw"
     conn: sqlite3.Connection | None = None
     try:
@@ -197,29 +199,49 @@ def _is_spent_code_hash(db: SyncSession, code_hash: str) -> bool:
     return db.get(SpentSetupCode, code_hash) is not None
 
 
-def _file_holds_spent_code(db: SyncSession, path: Path) -> bool:
-    """Return ``True`` if *path* is a regular file containing a spent setup code."""
-    if path.is_symlink() or not path.is_file():
-        return False
+def _read_setup_code_hash(path: Path) -> str | None:
+    """Return the normalized setup code hash from a regular non-symlink *path*, else ``None``."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
     try:
         with path.open("r", encoding="utf-8") as handle:
             raw = handle.read(SETUP_CODE_MAX_LENGTH + 1)
     except OSError, UnicodeDecodeError:
-        return False
+        return None
     if len(raw) > SETUP_CODE_MAX_LENGTH:
-        return False
+        return None
     normalized = normalize_setup_code(raw)
     if not normalized:
-        return False
-    return _is_spent_code_hash(db, hash_token(normalized))
+        return None
+    return hash_token(normalized)
 
 
-def _generate_unspent_setup_code(db: SyncSession) -> str:
-    """Generate a fresh 100-bit setup code guaranteed not to be in ``spent_setup_codes``."""
-    while True:
-        code = generate_setup_code()
-        if not _is_spent_code_hash(db, hash_token(normalize_setup_code(code))):
-            return code
+def _file_holds_spent_code(db: SyncSession, path: Path) -> bool:
+    """Return ``True`` if *path* is a regular file containing a spent setup code."""
+    code_hash = _read_setup_code_hash(path)
+    return code_hash is not None and _is_spent_code_hash(db, code_hash)
+
+
+def _capture_backup(path: Path) -> tuple[bytes | None, int, str | None]:
+    """Snapshot an existing symlink target or regular file contents/mode before replacing."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None, 0o600, None
+    if stat.S_ISLNK(st.st_mode):
+        with contextlib.suppress(OSError):
+            return None, 0o600, os.readlink(path)
+        return None, 0o600, None
+    if stat.S_ISREG(st.st_mode):
+        mode = stat.S_IMODE(st.st_mode)
+        with contextlib.suppress(OSError):
+            return path.read_bytes(), mode, None
+        return None, mode, None
+    return None, 0o600, None
 
 
 def _stage_setup_code_file(path: Path, code: str) -> str:
@@ -250,13 +272,19 @@ def _restore_setup_code_file(
     backup_mode: int,
     backup_symlink: str | None,
 ) -> None:
-    """Best-effort rollback restore if SQLite ``COMMIT`` fails after ``os.replace``."""
+    """Best-effort rollback restore if SQLite ``COMMIT`` fails after ``os.replace``.
+
+    If the prior file was unreadable (no backup bytes or symlink target could
+    be captured), unlink *path* so no newly placed unaudited code stays on disk.
+    """
     if backup_symlink is not None:
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
         os.symlink(backup_symlink, path)
         return
     if backup_bytes is None:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
         return
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code-restore.")
     try:
@@ -284,121 +312,147 @@ def recover_issue_setup_code(
 
     Automatically replaces a regular file holding a spent setup code; otherwise
     refuses to overwrite an existing file or symlink unless *replace* is ``True``.
+    All file reads, staging and ``fsync`` happen outside SQLite's write lock so
+    ``BEGIN IMMEDIATE`` holds only the audit insert and atomic path placement.
     """
     if setup_code_path.is_dir():
         raise RecoveryError(f"Setup code path is a directory: {setup_code_path}")
+    _validate_recovery_database(database, lock_timeout_s=lock_timeout_s)
 
     ts = now or datetime.now(UTC)
-    created_new_file = False
-    replaced_on_disk = False
-    staged_tmp: str | None = None
-    backup_symlink: str | None = None
+
+    # 1. Read any existing file and capture rollback backup outside SQLite's write lock.
+    prior_code_hash = _read_setup_code_hash(setup_code_path) if not replace else None
     backup_bytes: bytes | None = None
     backup_mode = 0o600
-    try:
-        with _recovery_session(database, lock_timeout_s=lock_timeout_s) as db:
-            active_admins = int(
-                db.execute(
-                    select(func.count())
-                    .select_from(User)
-                    .where(User.role == "admin", User.active.is_(True))
-                ).scalar_one()
-            )
-            if active_admins > 0:
-                raise RecoveryError(
-                    f"Station already has {active_admins} active administrator(s); "
-                    "use `reset-password` instead."
-                )
+    backup_symlink: str | None = None
+    if os.path.lexists(setup_code_path):
+        backup_bytes, backup_mode, backup_symlink = _capture_backup(setup_code_path)
 
-            existed_before = os.path.lexists(setup_code_path)
-            replaced_spent = False
-            if existed_before and not replace:
-                if _file_holds_spent_code(db, setup_code_path):
-                    replaced_spent = True
-                else:
+    # 2. Generate, stage and fsync outside BEGIN IMMEDIATE; retry only on a spent-code collision.
+    while True:
+        fresh_code = generate_setup_code()
+        fresh_code_hash = hash_token(normalize_setup_code(fresh_code))
+        try:
+            staged_tmp: str | None = _stage_setup_code_file(setup_code_path, fresh_code)
+        except OSError as exc:
+            raise RecoveryError(
+                f"Failed to write setup code file {setup_code_path}: {exc}"
+            ) from exc
+
+        created_new_file = False
+        replaced_on_disk = False
+        collided_spent = False
+        replacing_existing = False
+        audit_id = ""
+        try:
+            # 3. Short BEGIN IMMEDIATE transaction: check invariants, flush audit, place file.
+            with _recovery_session(database, lock_timeout_s=lock_timeout_s) as db:
+                active_admins = int(
+                    db.execute(
+                        select(func.count())
+                        .select_from(User)
+                        .where(User.role == "admin", User.active.is_(True))
+                    ).scalar_one()
+                )
+                if active_admins > 0:
                     raise RecoveryError(
-                        f"Setup code file already exists at {setup_code_path}; "
-                        "pass --replace to issue a fresh code."
+                        f"Station already has {active_admins} active administrator(s); "
+                        "use `reset-password` instead."
                     )
 
-            replacing_existing = existed_before and (replace or replaced_spent)
-            audit_changes: dict[str, object] = {
-                "path": str(setup_code_path),
-                "replaced": replacing_existing,
-            }
-            if replaced_spent:
-                audit_changes["replaced_spent"] = True
+                existed_before = os.path.lexists(setup_code_path)
+                replaced_spent = False
+                if existed_before and not replace:
+                    if (
+                        prior_code_hash is not None and _is_spent_code_hash(db, prior_code_hash)
+                    ) or _file_holds_spent_code(db, setup_code_path):
+                        replaced_spent = True
+                    else:
+                        raise RecoveryError(
+                            f"Setup code file already exists at {setup_code_path}; "
+                            "pass --replace to issue a fresh code."
+                        )
 
-            audit_id = record_audit_sync(
-                db,
-                actor_type="system",
-                actor_id=None,
-                actor_name="recover_admin",
-                action="auth.recovery_setup_code_issued",
-                target_type="system",
-                target_id="setup_code",
-                outcome="success",
-                changes=audit_changes,
-                occurred_at=ts,
-            )
-
-            fresh_code = _generate_unspent_setup_code(db)
-            if replacing_existing:
-                if setup_code_path.is_symlink():
-                    backup_symlink = os.readlink(setup_code_path)
+                if _is_spent_code_hash(db, fresh_code_hash):
+                    collided_spent = True
                 else:
-                    with contextlib.suppress(OSError):
-                        backup_mode = stat.S_IMODE(setup_code_path.stat().st_mode)
-                        backup_bytes = setup_code_path.read_bytes()
-                try:
-                    staged_tmp = _stage_setup_code_file(setup_code_path, fresh_code)
-                except OSError as exc:
-                    raise RecoveryError(
-                        f"Failed to write setup code file {setup_code_path}: {exc}"
-                    ) from exc
-                try:
-                    os.replace(staged_tmp, setup_code_path)
-                except OSError as exc:
-                    raise RecoveryError(
-                        f"Failed to replace setup code file {setup_code_path}: {exc}"
-                    ) from exc
-                staged_tmp = None
-                replaced_on_disk = True
-                code = fresh_code
-            else:
-                try:
-                    code = create_setup_code_file(setup_code_path)
-                    while _is_spent_code_hash(db, hash_token(normalize_setup_code(code))):
-                        setup_code_path.unlink(missing_ok=True)
-                        code = create_setup_code_file(setup_code_path)
-                    created_new_file = True
-                except (SetupCodeExistsError, OSError) as exc:
-                    raise RecoveryError(
-                        f"Failed to write setup code file {setup_code_path}: {exc}"
-                    ) from exc
+                    replacing_existing = existed_before and (replace or replaced_spent)
+                    audit_changes: dict[str, object] = {
+                        "path": str(setup_code_path),
+                        "replaced": replacing_existing,
+                    }
+                    if replaced_spent:
+                        audit_changes["replaced_spent"] = True
 
-        return RecoverySetupCodeResult(
-            setup_code_path=setup_code_path,
-            setup_code=code,
-            replaced=replacing_existing,
-            audit_id=audit_id,
-        )
-    except BaseException:
-        if staged_tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(staged_tmp)
-        if replaced_on_disk:
-            with contextlib.suppress(OSError):
-                _restore_setup_code_file(
-                    setup_code_path,
-                    backup_bytes=backup_bytes,
-                    backup_mode=backup_mode,
-                    backup_symlink=backup_symlink,
-                )
-        if created_new_file:
-            with contextlib.suppress(OSError):
-                setup_code_path.unlink(missing_ok=True)
-        raise
+                    audit_id = record_audit_sync(
+                        db,
+                        actor_type="system",
+                        actor_id=None,
+                        actor_name="recover_admin",
+                        action="auth.recovery_setup_code_issued",
+                        target_type="system",
+                        target_id="setup_code",
+                        outcome="success",
+                        changes=audit_changes,
+                        occurred_at=ts,
+                    )
+
+                    assert staged_tmp is not None
+                    if replacing_existing:
+                        try:
+                            os.replace(staged_tmp, setup_code_path)
+                        except OSError as exc:
+                            raise RecoveryError(
+                                f"Failed to replace setup code file {setup_code_path}: {exc}"
+                            ) from exc
+                        staged_tmp = None
+                        replaced_on_disk = True
+                    else:
+                        try:
+                            os.link(staged_tmp, setup_code_path)
+                            created_new_file = True
+                        except FileExistsError as exc:
+                            raise RecoveryError(
+                                f"Setup code file already exists at {setup_code_path}; "
+                                "pass --replace to issue a fresh code."
+                            ) from exc
+                        except OSError as exc:
+                            raise RecoveryError(
+                                f"Failed to write setup code file {setup_code_path}: {exc}"
+                            ) from exc
+                        with contextlib.suppress(OSError):
+                            os.unlink(staged_tmp)
+                        staged_tmp = None
+
+            if collided_spent:
+                if staged_tmp is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(staged_tmp)
+                continue
+
+            return RecoverySetupCodeResult(
+                setup_code_path=setup_code_path,
+                setup_code=fresh_code,
+                replaced=replacing_existing,
+                audit_id=audit_id,
+            )
+        except BaseException:
+            if staged_tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged_tmp)
+            if replaced_on_disk:
+                with contextlib.suppress(OSError):
+                    _restore_setup_code_file(
+                        setup_code_path,
+                        backup_bytes=backup_bytes,
+                        backup_mode=backup_mode,
+                        backup_symlink=backup_symlink,
+                    )
+            if created_new_file:
+                with contextlib.suppress(OSError):
+                    setup_code_path.unlink(missing_ok=True)
+            raise
 
 
 def recover_reset_admin_password(
