@@ -2741,3 +2741,262 @@ fn r5_failed_fsync_leaves_one_of_five_in_buffer_and_restart_completes_journal() 
         v.journal_entries_checked
     );
 }
+
+#[test]
+fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
+    use silvasonic_recorder::durable::{fsync_path, SyncFn};
+    use silvasonic_recorder::journal::JournalOpenCounts;
+    use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
+    use silvasonic_recorder::wav::WavWriter;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+
+    // -------------------------------------------------------------------------
+    // Part A: A promotion sync stall longer than BOTH stall_timeout_s (0.4 s)
+    // and wd_timeout (0.8 s) must NOT trigger a stall/restart or drop any sample.
+    // Every queued segment promotes in strict FIFO order once sync returns.
+    // -------------------------------------------------------------------------
+    let ws_a = tmp.path().join("r6-promo-stall");
+    init_workspace(&ws_a).unwrap();
+
+    let sr = 48_000u32;
+    let total_frames = (sr as usize) * 4;
+    let expected_pcm: Vec<i16> = (0..total_frames)
+        .map(|i| ((i % 27_103) as i32 - 13_551) as i16)
+        .collect();
+    let wav_path = tmp.path().join("r6_input_4s.wav");
+    {
+        let mut w = WavWriter::create(&wav_path, sr, 1, SampleFormat::S16LE).unwrap();
+        let i32_samples: Vec<i32> = expected_pcm.iter().map(|&s| i32::from(s)).collect();
+        w.write_interleaved(&i32_samples).unwrap();
+        w.finish().unwrap();
+    }
+
+    let run_id = "aa660001";
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_cb = Arc::clone(&gate);
+    let promotion_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_cb = Arc::clone(&promotion_order);
+
+    let sync_fn: SyncFn = Arc::new(move |path: &Path, is_dir: bool| {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !is_dir && name == format!("{run_id}_00000000.part.flac") {
+            let _ = entered_tx.send(());
+            let (m, cv) = &*gate_cb;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+        let res = fsync_path(path, is_dir);
+        if !is_dir && res.is_ok() {
+            order_cb.lock().unwrap().push(name);
+        }
+        res
+    });
+
+    let mut cfg_a = RecorderConfig::default();
+    cfg_a.workspace = ws_a.clone();
+    cfg_a.mock_source = true;
+    cfg_a.mock_file = Some(wav_path);
+    cfg_a.fast_mock = false;
+    cfg_a.sample_rate_hz = sr;
+    cfg_a.capture_channels = 1;
+    cfg_a.output_channels = 1;
+    cfg_a.sample_format = SampleFormat::S16LE;
+    cfg_a.output_format = OutputFormat::Flac;
+    cfg_a.segment_duration_s = 1;
+    cfg_a.raw_enabled = true;
+    cfg_a.processed_enabled = false;
+    cfg_a.stall_timeout_s = 0.4; // wd_timeout = 0.8 s, wd_interval = 0.267 s
+    cfg_a.oneshot_segments = Some(4);
+
+    let status_a = Arc::new(StatusTracker::new("0869-0389-00000000R60A".to_string(), 1));
+    let stats_a = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let counts_a = Arc::new(JournalOpenCounts::default());
+
+    let status_bg = Arc::clone(&status_a);
+    let stats_bg = Arc::clone(&stats_a);
+    let stop_bg = Arc::clone(&stop_a);
+    let counts_bg = Arc::clone(&counts_a);
+    let session_handle = thread::spawn(move || {
+        run_pipeline_session_with_options(
+            &cfg_a,
+            &status_bg,
+            &stats_bg,
+            &stop_bg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            Some(counts_bg),
+            Some(run_id.to_string()),
+            Some(sync_fn),
+        )
+    });
+
+    // Wait deterministically until the mover enters blocked fsync on seq 0.
+    entered_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("mover must enter blocked fsync on seq 0");
+
+    // Hold the sync blocked for > 1.3 s (> both stall_timeout_s=0.4s and wd_timeout=0.8s)
+    // until at least 2 segments are queued awaiting promotion while recording keeps running.
+    let hold_start = Instant::now();
+    let deadline = hold_start + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if hold_start.elapsed() >= Duration::from_millis(1300)
+            && status_a.awaiting_promotion_count() >= 2
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        status_a.awaiting_promotion_count() >= 2,
+        "R6: expected >= 2 segments awaiting promotion while seg 0 sync is blocked, got {}",
+        status_a.awaiting_promotion_count()
+    );
+    let mid_doc = serde_json::to_value(status_a.build_status_doc(
+        &stats_a,
+        json!({}),
+        1_798_785_100.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    let oldest_age = mid_doc["meta"]["recording"]["oldest_awaiting_promotion_s"]
+        .as_f64()
+        .expect("oldest_awaiting_promotion_s must be non-null while blocked");
+    assert!(
+        oldest_age >= 1.0,
+        "R6: oldest_awaiting_promotion_s must reflect blocked age (>= 1.0 s), got {oldest_age}"
+    );
+    assert!(
+        std::fs::read_dir(ws_a.join("data/raw"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "R6/R1: nothing may enter data/raw/ while seg 0 sync is still blocked"
+    );
+    assert!(
+        counts_a.first_watchdog_ping_seq() > 0,
+        "R6: WATCHDOG=1 pings must be active while promotion is stalled"
+    );
+
+    // Release sync -> session completes cleanly with zero drops, FIFO order, exact PCM.
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let outcome_a = session_handle.join().expect("session A join");
+    assert_eq!(
+        outcome_a,
+        PipelineOutcome::CleanStop,
+        "R6: a promotion sync stall longer than stall_timeout_s and wd_timeout must NOT stall/restart"
+    );
+    assert_eq!(
+        status_a.awaiting_promotion_count(),
+        0,
+        "R6: awaiting_promotion must return to 0 after sync unblocks"
+    );
+    let end_doc = serde_json::to_value(status_a.build_status_doc(
+        &stats_a,
+        json!({}),
+        1_798_785_110.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(end_doc["recorder"]["frames_dropped"], 0);
+    assert_eq!(end_doc["meta"]["recording"]["ring_overruns"], 0);
+    assert_eq!(end_doc["meta"]["recording"]["overruns"], 0);
+
+    let expected_order: Vec<String> = (0..4)
+        .map(|i| format!("{run_id}_{i:08}.part.flac"))
+        .collect();
+    assert_eq!(
+        *promotion_order.lock().unwrap(),
+        expected_order,
+        "R6: all waiting segments must promote in strict FIFO order once sync returns"
+    );
+
+    let mut promoted_files: Vec<PathBuf> = std::fs::read_dir(ws_a.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    promoted_files.sort();
+    assert_eq!(promoted_files.len(), 4);
+    let mut decoded_all = Vec::with_capacity(total_frames);
+    for p in &promoted_files {
+        decoded_all.extend(decode_flac_to_pcm_i16(p));
+    }
+    assert_eq!(
+        decoded_all, expected_pcm,
+        "R6: zero samples may be lost during a promotion sync stall"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part B: Watchdog progress MUST be what the writer writes (not capture
+    // pushing into the ring while the writer itself is stalled).
+    // -------------------------------------------------------------------------
+    let ws_b = tmp.path().join("r6-writer-stall");
+    init_workspace(&ws_b).unwrap();
+
+    let mut cfg_b = RecorderConfig::default();
+    cfg_b.workspace = ws_b;
+    cfg_b.mock_source = true;
+    cfg_b.fast_mock = false;
+    cfg_b.sample_rate_hz = 48_000;
+    cfg_b.capture_channels = 1;
+    cfg_b.output_channels = 1;
+    cfg_b.sample_format = SampleFormat::S16LE;
+    cfg_b.output_format = OutputFormat::Flac;
+    cfg_b.segment_duration_s = 1;
+    cfg_b.raw_enabled = true;
+    cfg_b.processed_enabled = false;
+    cfg_b.stall_timeout_s = 0.25;
+    cfg_b.inject_write_delay_ms = 750; // writer stops writing for 750 ms > 250 ms while capture still runs
+    cfg_b.oneshot_segments = Some(2);
+
+    let status_b = Arc::new(StatusTracker::new("0869-0389-00000000R60B".to_string(), 1));
+    let stats_b = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop_b = Arc::new(AtomicBool::new(false));
+
+    let outcome_b = run_pipeline_session_with_options(
+        &cfg_b,
+        &status_b,
+        &stats_b,
+        &stop_b,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        matches!(outcome_b, PipelineOutcome::Stall(_)),
+        "R6: supervisor watchdog must track what the writer writes (expected Stall when writer stalls 750 ms > 250 ms while capture still feeds ring), got {outcome_b:?}"
+    );
+}
