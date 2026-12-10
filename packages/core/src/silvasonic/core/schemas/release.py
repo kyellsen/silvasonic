@@ -36,9 +36,16 @@ SEMVER_PATTERN = r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 #: Full 40-character lowercase Git commit SHA-1.
 COMMIT_SHA_PATTERN = r"^[0-9a-f]{40}$"
 
+#: One safe POSIX path segment allowing '+' and dot-prefixed names while blocking '.' and '..'.
+_PATH_SEGMENT = (
+    r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.\.[A-Za-z0-9._+@-]+)"
+)
+
 #: Safe relative POSIX path without leading slash, empty segments, or '.' / '..' traversal.
 #: Avoids lookarounds so both Python/JSON Schema and Rust regex engines accept it.
-RELATIVE_PATH_PATTERN = r"^[A-Za-z0-9_@][A-Za-z0-9._@-]*(?:/[A-Za-z0-9_@][A-Za-z0-9._@-]*)*$"
+RELATIVE_PATH_PATTERN = f"^{_PATH_SEGMENT}(?:/{_PATH_SEGMENT})*$"
 
 
 class ReleaseArtifact(BaseModel):

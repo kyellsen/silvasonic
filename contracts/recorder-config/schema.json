@@ -20,7 +20,7 @@
           "description": "Explicit ALSA capture device string (e.g. 'hw:0,0', 'default')",
           "maxLength": 64,
           "minLength": 1,
-          "pattern": "^(?:hw|plughw|default)(?::[A-Za-z0-9_.-]+(?:,\\d+)?)?$",
+          "pattern": "^(?:hw|plughw|default|sysdefault|dsnoop)(?::[A-Za-z0-9_.=-]+(?:,[A-Za-z0-9_.=-]+)*)?$",
           "title": "Alsa Device",
           "type": "string"
         }

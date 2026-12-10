@@ -57,7 +57,7 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
 3. Update the contract version in `scripts/export_contracts.py` (`CONTRACTS`) according to the versioning rules above.
 4. Regenerate the JSON Schemas:
    ```bash
-   python scripts/export_contracts.py
+   uv run python scripts/export_contracts.py
    ```
 5. Add or update `examples/valid_*.json` and `examples/invalid_*.json` to cover the new behaviour — **never weaken or delete a historical valid example** within the same major version.
 6. Update the prose specification in `docs/arch/contracts/`.

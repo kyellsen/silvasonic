@@ -22,9 +22,7 @@ SegmentStream = Literal["raw", "processed"]
 SegmentFormat = Literal["wav", "flac"]
 
 #: 8-character lowercase hex run ID (matching ADR-0011 filenames) or lowercase UUID.
-RUN_ID_PATTERN = (
-    r"^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
-)
+RUN_ID_PATTERN = r"^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
 
 #: Plain segment filename inside ``data/<stream>/`` (no directory prefix).
 SEGMENT_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:wav|flac)$"
