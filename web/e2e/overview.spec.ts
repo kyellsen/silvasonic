@@ -936,6 +936,194 @@ test("out-of-phase recovery from unreachable never floods alerts and restores ra
   );
 });
 
+test("overview-first automatic recovery refreshes live tiles and bell without flashing alerts", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const secondMic = recorded.microphones.items[1];
+  const criticalAlert = {
+    id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+    code: "recording.stalled",
+    severity: "critical" as const,
+    state: "active" as const,
+    subject: { type: "microphone", id: secondMic?.id ?? "" },
+    params: {},
+    raised_at: "2026-12-05T18:10:00Z",
+  };
+
+  let offline = true;
+  let statusAfterRecovery = 0;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/station/status") statusAfterRecovery += 1;
+    if (url.pathname === "/api/v1/alerts") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [criticalAlert], next_cursor: null }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Start offline on another route at t = 0 so station.start()'s 30 s timer
+  // ticks at t = 30 s and t = 60 s.
+  await page.goto("/discover?range=season");
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await expect(nav).toBeVisible();
+  await expect(page.getByRole("alert").first()).toBeVisible();
+  await page.clock.runFor(10_000);
+
+  // Navigate to Overview at t = 10 s: Overview's 30 s retry fires at t = 40 s.
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  // Advance past station.start()'s failed t = 30 s tick to t = 35 s, then recover.
+  await page.clock.runFor(25_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  offline = false;
+
+  // At t = 40 s Overview's retry fires 20 s before station.start()'s t = 60 s tick.
+  await page.clock.runFor(5_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "critical");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+
+  // Live refresh stays bounded to a single recovery check (no reactive loop).
+  await page.clock.runFor(5_000);
+  expect(statusAfterRecovery).toBeLessThanOrEqual(1);
+});
+
+test("cached-online overview-first recovery clears stale live tiles immediately", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Start online on /discover at t = 0 so live singletons cache fresh ok data.
+  await page.goto("/discover?range=season");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+  await page.clock.runFor(10_000);
+
+  // Go offline at t = 10 s and navigate to Overview (retry fires at t = 40 s).
+  offline = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  // Advance past station.start()'s failed t = 30 s tick to t = 35 s, then recover.
+  await page.clock.runFor(25_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  offline = false;
+
+  // At t = 40 s Overview's retry clears stale live tiles before t = 60 s.
+  await page.clock.runFor(5_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("query-stale")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+});
+
+test("switching range on an unreachable overview after recovery restores live tiles and bell", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const secondMic = recorded.microphones.items[1];
+  const criticalAlert = {
+    id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+    code: "recording.stalled",
+    severity: "critical" as const,
+    state: "active" as const,
+    subject: { type: "microphone", id: secondMic?.id ?? "" },
+    params: {},
+    raised_at: "2026-12-05T18:10:00Z",
+  };
+
+  let offline = true;
+  let statusAfterRecovery = 0;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/station/status") statusAfterRecovery += 1;
+    if (url.pathname === "/api/v1/alerts") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [criticalAlert], next_cursor: null }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(page.getByTestId("notifications-badge")).toHaveCount(0);
+
+  await page.clock.runFor(5_000);
+  offline = false;
+
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "critical");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+
+  await page.waitForTimeout(500);
+  expect(statusAfterRecovery).toBeLessThanOrEqual(1);
+});
+
 test("live status re-check stays bounded over a simulated minute when all page queries fail and live status answers 200", async ({
   page,
 }, testInfo) => {
