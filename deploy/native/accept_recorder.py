@@ -37,6 +37,9 @@ from typing import Any
 EXIT_OK = 0
 EXIT_FAIL = 1
 
+#: Default timeout (seconds) for config-change and config-remove faults (R2a R1/R3: 5 s).
+DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
+
 _STATION_ENV_REL = "etc/silvasonic/station.env"
 _CURRENT_REL = "opt/silvasonic/current"
 _RELEASES_REL = "opt/silvasonic/releases"
@@ -465,7 +468,11 @@ def _evaluate_window_for_target(
         include_lost = True
         if idx == 0 and window_start is not None and lost > 0:
             start_dt = _parse_iso_utc(str(entry["started_at"]))
-            if (start_dt - window_start).total_seconds() < (lost / rate) - 1.0:
+            delta_s = (start_dt - window_start).total_seconds()
+            if delta_s < (lost / rate) - 1.0:
+                in_window_gap_s = max(0.0, delta_s)
+                gap_s += in_window_gap_s
+                total_frames_lost += round(in_window_gap_s * rate)
                 include_lost = False
         if include_lost:
             gap_s += lost / rate
@@ -563,10 +570,11 @@ def _check_stability_and_memory(
     runtime_dir: Path,
     targets: list[RecorderTarget],
     before_snapshots: dict[str, dict[str, Any]],
-) -> tuple[dict[str, Any], int]:
+) -> tuple[dict[str, Any], int, dict[str, dict[str, Any]]]:
     """Check 4: no restart during window, no OOM kill, memory below ``MemoryHigh``."""
     issues: list[str] = []
     details: dict[str, Any] = {}
+    after_snapshots: dict[str, dict[str, Any]] = {}
     restarts_total = 0
 
     for target in targets:
@@ -574,6 +582,8 @@ def _check_stability_and_memory(
         doc, _ = _read_status(runtime_dir, target.instance_id)
         rec = doc.get("recorder") if isinstance(doc, dict) else None
         after_start_count = rec.get("start_count") if isinstance(rec, dict) else None
+        if isinstance(after_start_count, bool):
+            after_start_count = None
 
         props = _systemctl_show(
             target.unit,
@@ -585,16 +595,25 @@ def _check_stability_and_memory(
         mem_high = _parse_int_prop(props.get("MemoryHigh"))
         oom_kills = _parse_int_prop(props.get("OOMKills")) or 0
 
+        after_snapshots[target.instance_id] = {
+            "start_count": after_start_count if isinstance(after_start_count, int) else None,
+            "n_restarts": after_nrestarts,
+        }
+
         unit_issues: list[str] = []
         before_sc = before.get("start_count")
         before_nr = before.get("n_restarts")
 
         sc_delta = 0
         if (
-            isinstance(before_sc, int)
-            and isinstance(after_start_count, int)
-            and after_start_count != before_sc
+            not isinstance(before_sc, int)
+            or isinstance(before_sc, bool)
+            or not isinstance(after_start_count, int)
         ):
+            unit_issues.append(
+                f"start_count unavailable (before={before_sc!r}, after={after_start_count!r})"
+            )
+        elif after_start_count != before_sc:
             sc_delta = max(0, after_start_count - before_sc)
             unit_issues.append(
                 f"start_count changed during window ({before_sc} -> {after_start_count})"
@@ -602,10 +621,14 @@ def _check_stability_and_memory(
 
         nr_delta = 0
         if (
-            isinstance(before_nr, int)
-            and isinstance(after_nrestarts, int)
-            and after_nrestarts != before_nr
+            not isinstance(before_nr, int)
+            or isinstance(before_nr, bool)
+            or not isinstance(after_nrestarts, int)
         ):
+            unit_issues.append(
+                f"NRestarts unavailable (before={before_nr!r}, after={after_nrestarts!r})"
+            )
+        elif after_nrestarts != before_nr:
             nr_delta = max(0, after_nrestarts - before_nr)
             unit_issues.append(
                 f"NRestarts changed during window ({before_nr} -> {after_nrestarts})"
@@ -640,6 +663,7 @@ def _check_stability_and_memory(
             "instances": details,
         },
         restarts_total,
+        after_snapshots,
     )
 
 
@@ -668,33 +692,58 @@ def _lookup_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> set[str]:
         conn.close()
 
 
-def _lookup_indexed_api(api_url: str, started_times: list[dt.datetime]) -> set[str]:
-    """Query ``GET /api/v1/recordings`` read-only and return set of indexed ISO timestamps."""
+def _lookup_indexed_api(
+    api_url: str,
+    instance_ids: set[str],
+    started_times: list[dt.datetime],
+) -> set[tuple[str, str]]:
+    """Query ``/api/v1/microphones`` and ``/api/v1/recordings`` read-only per microphone."""
     base = api_url.rstrip("/")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    with opener.open(f"{base}/api/v1/microphones", timeout=10.0) as resp:
+        mic_page = json.loads(resp.read().decode("utf-8"))
+    hw_to_uuid: dict[str, str] = {}
+    for item in mic_page.get("items", []):
+        hw = item.get("hardware_id")
+        uid = item.get("id")
+        if isinstance(hw, str) and isinstance(uid, str):
+            hw_to_uuid[hw] = uid
+
+    missing_mics = sorted(inst for inst in instance_ids if inst not in hw_to_uuid)
+    if missing_mics:
+        raise RuntimeError(
+            f"microphone(s) not found in Station API /api/v1/microphones: {', '.join(missing_mics)}"
+        )
+
     earliest = min(started_times) - dt.timedelta(seconds=5)
     latest = max(started_times) + dt.timedelta(seconds=5)
-    found: set[str] = set()
-    cursor: str | None = None
-    while True:
-        params: dict[str, str] = {
-            "from": earliest.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "to": latest.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "deleted": "include",
-            "limit": "200",
-        }
-        if cursor:
-            params["cursor"] = cursor
-        url = f"{base}/api/v1/recordings?{urllib.parse.urlencode(params)}"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=10.0) as resp:
-            page = json.loads(resp.read().decode("utf-8"))
-        for item in page.get("items", []):
-            ts = item.get("started_at")
-            if isinstance(ts, str):
-                found.add(_parse_iso_utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        cursor = page.get("next_cursor")
-        if not cursor:
-            break
+    found: set[tuple[str, str]] = set()
+    for inst in sorted(instance_ids):
+        mic_uuid = hw_to_uuid[inst]
+        cursor: str | None = None
+        while True:
+            params: dict[str, str] = {
+                "microphone_id": mic_uuid,
+                "from": earliest.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "to": latest.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "deleted": "include",
+                "limit": "200",
+            }
+            if cursor:
+                params["cursor"] = cursor
+            url = f"{base}/api/v1/recordings?{urllib.parse.urlencode(params)}"
+            with opener.open(url, timeout=10.0) as resp:
+                page = json.loads(resp.read().decode("utf-8"))
+            for item in page.get("items", []):
+                if str(item.get("microphone_id", "")) != mic_uuid:
+                    continue
+                ts = item.get("started_at")
+                if isinstance(ts, str):
+                    found.add((inst, _parse_iso_utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ")))
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
     return found
 
 
@@ -732,10 +781,14 @@ def _check_indexed(
     if expected_paths:
         try:
             if api_url:
-                indexed_ts = _lookup_indexed_api(api_url, [item[2] for item in expected_paths])
+                indexed_pairs = _lookup_indexed_api(
+                    api_url,
+                    {item[0] for item in expected_paths},
+                    [item[2] for item in expected_paths],
+                )
                 for inst, rel, started_dt in expected_paths:
-                    key = started_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                    if key not in indexed_ts:
+                    key = (inst, started_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    if key not in indexed_pairs:
                         missing_all.append(rel)
                         issues.append(f"{inst}: missing recordings row for {rel}")
             else:
@@ -775,6 +828,25 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp.unlink()
 
 
+def _entry_files_exist(target: RecorderTarget, entry: dict[str, Any]) -> bool:
+    """Return True iff the raw (and enabled processed) file named by ``entry`` exists on disk."""
+    files_obj = entry.get("files")
+    if not isinstance(files_obj, dict):
+        return False
+    raw_obj = files_obj.get("raw")
+    if not isinstance(raw_obj, dict) or not isinstance(raw_obj.get("name"), str):
+        return False
+    if not (target.workspace_dir / "data" / "raw" / raw_obj["name"]).is_file():
+        return False
+    if target.processed_enabled:
+        proc_obj = files_obj.get("processed")
+        if not isinstance(proc_obj, dict) or not isinstance(proc_obj.get("name"), str):
+            return False
+        if not (target.workspace_dir / "data" / "processed" / proc_obj["name"]).is_file():
+            return False
+    return True
+
+
 def _run_fault_sigkill(
     root: Path,
     runtime_dir: Path,
@@ -794,7 +866,8 @@ def _run_fault_sigkill(
         }
 
     restart_delay_s = _parse_systemd_duration_s(props.get("RestartUSec", ""), default=5.0)
-    wait_s = timeout_override if timeout_override is not None else (restart_delay_s + 10.0)
+    restart_wait_s = timeout_override if timeout_override is not None else (restart_delay_s + 10.0)
+    gap_wait_s = float(target.segment_duration_s) + 10.0
 
     before_status, _ = _read_status(runtime_dir, target.instance_id)
     before_sc = (
@@ -804,7 +877,8 @@ def _run_fault_sigkill(
     )
     before_entries, _ = _load_journal_entries(target.workspace_dir)
     before_stems = {str(e.get("segment")) for e in before_entries}
-    before_run_ids = {str(e.get("run_id")) for e in before_entries}
+    before_run_ids = {str(e.get("run_id")) for e in before_entries if e.get("run_id")}
+    kill_utc = dt.datetime.now(dt.UTC)
 
     try:
         os.kill(old_pid, signal.SIGKILL)
@@ -815,13 +889,14 @@ def _run_fault_sigkill(
             "issues": [f"failed to send SIGKILL to pid {old_pid}: {exc}"],
         }
 
-    deadline = time.monotonic() + wait_s
+    restart_deadline = time.monotonic() + restart_wait_s
+    gap_deadline: float | None = None
     restarted_ok = False
     new_pid = 0
     rescued = False
     gap_recorded = False
 
-    while time.monotonic() < deadline:
+    while True:
         active = _systemctl_is_active(target.unit)
         cur_props = _systemctl_show(target.unit, ["MainPID"])
         cur_pid = _parse_int_prop(cur_props.get("MainPID")) or 0
@@ -832,7 +907,8 @@ def _run_fault_sigkill(
         state = rec.get("state") if isinstance(rec, dict) else None
 
         if (
-            active
+            not restarted_ok
+            and active
             and cur_pid > 0
             and cur_pid != old_pid
             and exe_ok
@@ -841,36 +917,53 @@ def _run_fault_sigkill(
         ):
             restarted_ok = True
             new_pid = cur_pid
+            gap_deadline = max(restart_deadline, time.monotonic() + gap_wait_s)
 
         after_entries, _ = _load_journal_entries(target.workspace_dir)
-        new_entries = [e for e in after_entries if str(e.get("segment")) not in before_stems]
+        new_entries = [
+            e
+            for e in after_entries
+            if str(e.get("segment")) not in before_stems and _entry_files_exist(target, e)
+        ]
         if new_entries:
-            # Verify all new entries' raw files exist on disk.
-            all_files_exist = all(
-                (
-                    target.workspace_dir
-                    / "data"
-                    / "raw"
-                    / str((e.get("files") or {})["raw"]["name"])
-                ).is_file()
-                for e in new_entries
-                if isinstance((e.get("files") or {}).get("raw"), dict)
-            )
-            if all_files_exist:
-                if (
-                    any(str(e.get("run_id")) in before_run_ids for e in new_entries)
-                    or len(new_entries) >= 1
-                ):
+            if before_run_ids:
+                if any(str(e.get("run_id")) in before_run_ids for e in new_entries):
                     rescued = True
-                if any(int(e.get("frames_lost_before", 0)) > 0 for e in new_entries):
-                    gap_recorded = True
+            else:
+                # No journal entries existed prior to SIGKILL: a rescued segment started before
+                # the kill (started_at <= kill_utc) with zero gap of its own.
+                for e in new_entries:
+                    started_raw = e.get("started_at")
+                    if (
+                        isinstance(started_raw, str)
+                        and _parse_iso_utc(started_raw) <= kill_utc
+                        and int(e.get("frames_lost_before", 0)) == 0
+                    ):
+                        rescued = True
+                        break
+
+            if any(
+                int(e.get("frames_lost_before", 0)) > 0
+                and str(e.get("run_id")) not in before_run_ids
+                for e in new_entries
+            ):
+                gap_recorded = True
 
         if restarted_ok and rescued and gap_recorded:
+            break
+
+        now_mono = time.monotonic()
+        if not (restarted_ok and rescued):
+            if now_mono >= restart_deadline:
+                break
+        elif gap_deadline is not None and now_mono >= gap_deadline:
             break
         time.sleep(0.1)
 
     if not restarted_ok:
-        issues.append(f"unit did not return to recording with a new MainPID within {wait_s:.1f}s")
+        issues.append(
+            f"unit did not return to recording with a new MainPID within {restart_wait_s:.1f}s"
+        )
     if not rescued:
         issues.append("no rescued segment with journal line found after SIGKILL")
     if not gap_recorded:
@@ -882,7 +975,8 @@ def _run_fault_sigkill(
         "instance_id": target.instance_id,
         "old_pid": old_pid,
         "new_pid": new_pid,
-        "wait_limit_s": wait_s,
+        "wait_limit_s": restart_wait_s,
+        "gap_wait_limit_s": gap_wait_s,
         "rescued": rescued,
         "gap_recorded": gap_recorded,
         "issues": issues,
@@ -968,14 +1062,17 @@ def _run_fault_config_remove(
     target: RecorderTarget,
     timeout_s: float,
 ) -> dict[str, Any]:
-    """Remove config file, expect standby ``no_config``, restore atomically, expect recording."""
+    """Remove config file, expect finalised segment + standby ``no_config``, restore, resume."""
     original_text = target.config_path.read_text(encoding="utf-8")
+    before_entries, _ = _load_journal_entries(target.workspace_dir)
+    before_stems = {str(e.get("segment")) for e in before_entries}
     issues: list[str] = []
 
+    entered_standby = False
+    finalised = False
     try:
         target.config_path.unlink()
         deadline = time.monotonic() + timeout_s
-        entered_standby = False
         while time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
             rec = doc.get("recorder") if isinstance(doc, dict) else None
@@ -985,12 +1082,23 @@ def _run_fault_config_remove(
                 and rec.get("reason") == "no_config"
             ):
                 entered_standby = True
+            after_entries, _ = _load_journal_entries(target.workspace_dir)
+            if any(
+                str(e.get("segment")) not in before_stems and _entry_files_exist(target, e)
+                for e in after_entries
+            ):
+                finalised = True
+            if entered_standby and finalised:
                 break
             time.sleep(0.05)
 
         if not entered_standby:
             issues.append(
                 f"recorder did not enter standby(no_config) within {timeout_s:.1f}s after removal"
+            )
+        if not finalised:
+            issues.append(
+                f"open segment was not finalised to journal within {timeout_s:.1f}s after removal"
             )
     finally:
         _atomic_write_text(target.config_path, original_text)
@@ -1014,6 +1122,7 @@ def _run_fault_config_remove(
         "name": "fault_config_remove",
         "ok": not issues,
         "instance_id": target.instance_id,
+        "finalised": finalised,
         "issues": issues,
     }
 
@@ -1084,8 +1193,9 @@ def _run_core_round(
     index_grace_s: float,
     db_path: Path | None,
     api_url: str | None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Run checks 1 to 5 once and return ``(checks_list, round_totals)``."""
+    baseline_snapshots: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, dict[str, Any]]]:
+    """Run checks 1 to 5 once and return ``(checks_list, round_totals, after_snapshots)``."""
     # Pre-window snapshots
     before_snapshots: dict[str, dict[str, Any]] = {}
     before_files: dict[str, dict[str, set[str]]] = {}
@@ -1095,8 +1205,9 @@ def _run_core_round(
         doc, _ = _read_status(runtime_dir, target.instance_id)
         rec = doc.get("recorder") if isinstance(doc, dict) else None
         props = _systemctl_show(target.unit, ["NRestarts"])
+        sc = rec.get("start_count") if isinstance(rec, dict) else None
         before_snapshots[target.instance_id] = {
-            "start_count": rec.get("start_count") if isinstance(rec, dict) else None,
+            "start_count": sc if isinstance(sc, int) and not isinstance(sc, bool) else None,
             "n_restarts": _parse_int_prop(props.get("NRestarts")),
         }
         before_files[target.instance_id] = {
@@ -1110,6 +1221,7 @@ def _run_core_round(
         entries, _ = _load_journal_entries(target.workspace_dir)
         before_stems[target.instance_id] = {str(e.get("segment")) for e in entries}
 
+    live_start_utc = dt.datetime.now(dt.UTC)
     live_start_mono = time.monotonic()
     if window_start is None and window_s > 0:
         time.sleep(window_s)
@@ -1118,6 +1230,7 @@ def _run_core_round(
         if window_start is not None and window_end is not None
         else time.monotonic() - live_start_mono
     )
+    effective_window_start = window_start if window_start is not None else live_start_utc
 
     check_1 = _check_unit_and_status(root, runtime_dir, release_id, targets)
 
@@ -1165,7 +1278,7 @@ def _run_core_round(
             window_entries=win_entries,
             window_files=win_files,
             wall_s=elapsed_wall,
-            window_start=window_start,
+            window_start=effective_window_start,
             journal_parse_errors=parse_errors,
         )
         c2_instances[target.instance_id] = t_summary
@@ -1182,7 +1295,10 @@ def _run_core_round(
     }
 
     check_3 = _check_recorder_verify(release_dir, targets, verified_paths_by_instance)
-    check_4, restarts_delta = _check_stability_and_memory(runtime_dir, targets, before_snapshots)
+    stability_baseline = baseline_snapshots if baseline_snapshots is not None else before_snapshots
+    check_4, restarts_delta, after_snapshots = _check_stability_and_memory(
+        runtime_dir, targets, stability_baseline
+    )
     check_5 = _check_indexed(
         data_root_dir,
         targets,
@@ -1199,6 +1315,7 @@ def _run_core_round(
             "frames_lost": round_frames_lost,
             "restarts": restarts_delta,
         },
+        after_snapshots,
     )
 
 
@@ -1358,10 +1475,12 @@ def main(argv: list[str] | None = None) -> int:
         soak_end = time.monotonic() + max(0.0, args.soak * 3600.0)
         rounds: list[dict[str, Any]] = []
         totals = {"segments": 0, "frames_lost": 0, "restarts": 0}
+        prev_snapshots: dict[str, dict[str, Any]] | None = None
         round_idx = 0
         while True:
             round_idx += 1
-            checks, r_totals = _run_core_round(
+            round_start_mono = time.monotonic()
+            checks, r_totals, after_snapshots = _run_core_round(
                 root=args.root,
                 data_root_dir=data_root_dir,
                 runtime_dir=runtime_dir,
@@ -1374,7 +1493,9 @@ def main(argv: list[str] | None = None) -> int:
                 index_grace_s=args.index_grace,
                 db_path=args.db_path,
                 api_url=args.api_url,
+                baseline_snapshots=prev_snapshots,
             )
+            prev_snapshots = after_snapshots
             round_ok = all(c["ok"] for c in checks)
             rounds.append(
                 {
@@ -1394,7 +1515,10 @@ def main(argv: list[str] | None = None) -> int:
                     break
             elif time.monotonic() >= soak_end:
                 break
-            time.sleep(max(0.0, args.soak_interval))
+            round_elapsed = time.monotonic() - round_start_mono
+            sleep_s = max(0.0, args.soak_interval - round_elapsed)
+            if sleep_s > 0:
+                time.sleep(sleep_s)
 
         all_ok = all(r["ok"] for r in rounds)
         print(
@@ -1411,7 +1535,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_OK if all_ok else EXIT_FAIL
 
-    checks, round_totals = _run_core_round(
+    checks, round_totals, _ = _run_core_round(
         root=args.root,
         data_root_dir=data_root_dir,
         runtime_dir=runtime_dir,
@@ -1426,7 +1550,9 @@ def main(argv: list[str] | None = None) -> int:
         api_url=args.api_url,
     )
 
-    fault_timeout = args.fault_timeout if args.fault_timeout is not None else 10.0
+    fault_timeout = (
+        args.fault_timeout if args.fault_timeout is not None else DEFAULT_CONFIG_FAULT_TIMEOUT_S
+    )
     primary_target = targets[0]
     for fault in args.fault:
         if fault == "sigkill":
