@@ -24,17 +24,17 @@ let {
   detection,
   scientific = false,
   picture = true,
-  soundClass = false,
+  soundClass = undefined,
 }: {
   detection: Schemas["Detection"];
   /**
    * Shows the scientific name beside the common one where there is room. A
-   * sound class that is no species (an engine, speech) has one name for both.
+   * sound class that is no species (an engine, speech, fire) has no Latin name.
    */
   scientific?: boolean;
   /** Shows the species' picture; off where every row is of one species. */
   picture?: boolean;
-  /** True when the row is known to belong to a sound-class group (keeps one-name labels upright). */
+  /** Known classification when the caller's list already filters to sound classes (`true`) or animal species (`false`). */
   soundClass?: boolean;
 } = $props();
 
@@ -56,11 +56,12 @@ let name = $derived(
   }),
 );
 
-// When common and scientific names are equal and the row is not already marked
-// as a sound class, look up the species' category once so biological species
-// without a common name turn italic reactively while sound classes stay upright.
+// When the caller has not established whether this row is a sound class or an
+// animal species and the row could italicize it (a one-name label or a
+// secondary scientific name), look up the species' category once.
 $effect(() => {
-  if (soundClass || !needsCategoryForItalic(detection)) return;
+  if (soundClass !== undefined) return;
+  if (!scientific && !needsCategoryForItalic(detection)) return;
   const id = detection.species_id;
   const locale = i18n.locale;
   if (untrack(() => cachedSpeciesName(id, locale)?.category !== undefined)) return;

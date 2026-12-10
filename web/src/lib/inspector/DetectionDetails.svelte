@@ -25,7 +25,7 @@ import { detectionCaption } from "#lib/shell/held.ts";
 import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
-import { needsCategoryForItalic, speciesDisplayName } from "#lib/species/name.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
 let { detection }: { detection: Schemas["Detection"] } = $props();
@@ -41,10 +41,10 @@ let name = $derived(
   }),
 );
 
-// Resolve the species' category when common and scientific names are equal so
-// biological species without a common name italicize while sound classes stay upright.
+// Resolve the species' category so biological species show italic scientific
+// names (as primary or secondary) while sound classes never do, including
+// translated sound classes whose common and scientific names differ.
 $effect(() => {
-  if (!needsCategoryForItalic(detection)) return;
   const id = detection.species_id;
   const locale = i18n.locale;
   if (untrack(() => cachedSpeciesName(id, locale)?.category !== undefined)) return;
