@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 import pytest
+from argon2 import PasswordHasher, Type
 from silvasonic.api.auth import crypto
 from silvasonic.apikit.problems import ApiError
 
@@ -116,6 +117,24 @@ class TestArgon2NonBlockingAndSerialized:
         assert crypto.needs_rehash(hashed) is False
         assert crypto.needs_rehash("not-a-hash") is True
         await crypto.verify_dummy_password("unknown-user-password-attempt")
+
+    @pytest.mark.parametrize("variant", [Type.I, Type.D], ids=["argon2i", "argon2d"])
+    async def test_verify_password_rejects_argon2i_and_argon2d_variants(
+        self, variant: Type
+    ) -> None:
+        """Only Argon2id ($argon2id$) hashes may verify; Argon2i/Argon2d are refused (F8)."""
+        password = "fake-variant-test-passphrase-2026"
+        other_hash = PasswordHasher(
+            time_cost=1,
+            memory_cost=8192,
+            parallelism=1,
+            type=variant,
+        ).hash(password)
+        assert not other_hash.startswith("$argon2id$")
+
+        assert crypto.verify_password_sync(other_hash, password) is False
+        assert await crypto.verify_password(other_hash, password) is False
+        assert crypto.needs_rehash(other_hash) is True
 
     def test_token_generators_and_constant_time_equal(self) -> None:
         """Session and API tokens carry 256-bit entropy and SHA-256 hex digests."""
