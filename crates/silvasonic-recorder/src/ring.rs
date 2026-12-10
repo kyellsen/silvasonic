@@ -695,7 +695,9 @@ mod tests {
         );
         assert_eq!(cons.pending_gap_samples(), 0);
         assert_eq!(
-            cons.metrics.undelivered_gap_warnings.load(Ordering::Relaxed),
+            cons.metrics
+                .undelivered_gap_warnings
+                .load(Ordering::Relaxed),
             0
         );
 
