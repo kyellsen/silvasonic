@@ -6,7 +6,7 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;
@@ -41,9 +41,42 @@ struct FlacVorbisCommentEntry {
 
 const FLAC_METADATA_TYPE_VORBIS_COMMENT: c_int = 4;
 const FLAC_INIT_STATUS_OK: c_int = 0;
+const FLAC_ENCODER_WRITE_STATUS_OK: c_int = 0;
+const FLAC_ENCODER_WRITE_STATUS_FATAL_ERROR: c_int = 1;
+const FLAC_ENCODER_SEEK_STATUS_OK: c_int = 0;
+const FLAC_ENCODER_SEEK_STATUS_ERROR: c_int = 1;
+const FLAC_ENCODER_TELL_STATUS_OK: c_int = 0;
+const FLAC_ENCODER_TELL_STATUS_ERROR: c_int = 1;
 const FLAC_DECODER_INIT_STATUS_OK: c_int = 0;
 const FLAC_DECODER_WRITE_STATUS_CONTINUE: c_int = 0;
 const FLAC_DECODER_WRITE_STATUS_ABORT: c_int = 1;
+
+type FlacEncoderWriteCb = extern "C" fn(
+    encoder: *const FlacStreamEncoder,
+    buffer: *const u8,
+    bytes: usize,
+    samples: u32,
+    current_frame: u32,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacEncoderSeekCb = extern "C" fn(
+    encoder: *const FlacStreamEncoder,
+    absolute_byte_offset: u64,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacEncoderTellCb = extern "C" fn(
+    encoder: *const FlacStreamEncoder,
+    absolute_byte_offset: *mut u64,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacEncoderMetadataCb = extern "C" fn(
+    encoder: *const FlacStreamEncoder,
+    metadata: *const FlacStreamMetadata,
+    client_data: *mut c_void,
+);
 
 type FlacDecoderWriteCb = extern "C" fn(
     decoder: *const FlacStreamDecoder,
@@ -87,10 +120,12 @@ extern "C" {
     fn FLAC__stream_encoder_get_resolved_state_string(
         encoder: *const FlacStreamEncoder,
     ) -> *const c_char;
-    fn FLAC__stream_encoder_init_file(
+    fn FLAC__stream_encoder_init_stream(
         encoder: *mut FlacStreamEncoder,
-        filename: *const c_char,
-        progress_callback: *const c_void,
+        write_callback: FlacEncoderWriteCb,
+        seek_callback: Option<FlacEncoderSeekCb>,
+        tell_callback: Option<FlacEncoderTellCb>,
+        metadata_callback: Option<FlacEncoderMetadataCb>,
         client_data: *mut c_void,
     ) -> c_int;
     fn FLAC__stream_encoder_process_interleaved(
@@ -131,17 +166,97 @@ extern "C" {
     fn FLAC__stream_decoder_finish(decoder: *mut FlacStreamDecoder) -> c_int;
 }
 
-/// Per-segment native FLAC encoder backed by `libFLAC`.
+trait WriteSeek: Write + Seek + Send {}
+impl<T: Write + Seek + Send> WriteSeek for T {}
+
+struct FlacWriteSink {
+    writer: Box<dyn WriteSeek>,
+    last_io_error: Option<std::io::Error>,
+}
+
+extern "C" fn encoder_write_cb(
+    _encoder: *const FlacStreamEncoder,
+    buffer: *const u8,
+    bytes: usize,
+    _samples: u32,
+    _current_frame: u32,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `buffer` holds `bytes` initialized bytes and `client_data` points to pinned `FlacWriteSink`.
+    unsafe {
+        let sink = &mut *(client_data as *mut FlacWriteSink);
+        let data = if bytes == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(buffer, bytes)
+        };
+        match sink.writer.write_all(data) {
+            Ok(()) => FLAC_ENCODER_WRITE_STATUS_OK,
+            Err(err) => {
+                sink.last_io_error = Some(err);
+                FLAC_ENCODER_WRITE_STATUS_FATAL_ERROR
+            }
+        }
+    }
+}
+
+extern "C" fn encoder_seek_cb(
+    _encoder: *const FlacStreamEncoder,
+    absolute_byte_offset: u64,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `client_data` points to pinned `FlacWriteSink`.
+    unsafe {
+        let sink = &mut *(client_data as *mut FlacWriteSink);
+        if let Err(err) = sink.writer.flush() {
+            sink.last_io_error = Some(err);
+            return FLAC_ENCODER_SEEK_STATUS_ERROR;
+        }
+        match sink.writer.seek(SeekFrom::Start(absolute_byte_offset)) {
+            Ok(_) => FLAC_ENCODER_SEEK_STATUS_OK,
+            Err(err) => {
+                sink.last_io_error = Some(err);
+                FLAC_ENCODER_SEEK_STATUS_ERROR
+            }
+        }
+    }
+}
+
+extern "C" fn encoder_tell_cb(
+    _encoder: *const FlacStreamEncoder,
+    absolute_byte_offset: *mut u64,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `client_data` points to pinned `FlacWriteSink` and `absolute_byte_offset` is valid.
+    unsafe {
+        let sink = &mut *(client_data as *mut FlacWriteSink);
+        match sink.writer.stream_position() {
+            Ok(pos) => {
+                *absolute_byte_offset = pos;
+                FLAC_ENCODER_TELL_STATUS_OK
+            }
+            Err(err) => {
+                sink.last_io_error = Some(err);
+                FLAC_ENCODER_TELL_STATUS_ERROR
+            }
+        }
+    }
+}
+
+/// Per-segment native FLAC encoder backed by `libFLAC` via `init_stream` over a
+/// Rust `File`, so every write/seek/flush error (including during `finish()`)
+/// surfaces its real OS error instead of being hidden by stdio `fclose` (A1-F9).
 pub struct FlacEncoder {
     encoder: *mut FlacStreamEncoder,
     metadata: *mut FlacStreamMetadata,
+    sink: Box<FlacWriteSink>,
     channels: u32,
     frames_written: u64,
     finished: bool,
 }
 
-// SAFETY: `FlacEncoder` owns its `libFLAC` pointers exclusively and is only used
-// from one thread at a time (moved to writer thread, never shared via `&self`).
+// SAFETY: `FlacEncoder` owns its `libFLAC` pointers and heap-pinned `FlacWriteSink`
+// exclusively and is only used from one thread at a time (never shared via `&self`).
 unsafe impl Send for FlacEncoder {}
 
 impl FlacEncoder {
@@ -155,8 +270,39 @@ impl FlacEncoder {
         total_samples_estimate: u64,
         tags: &[(&str, &str)],
     ) -> Result<Self, String> {
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| format!("invalid path for FLAC encoder: {}", path.display()))?;
+        let file = File::create(path)
+            .map_err(|e| format!("failed to create FLAC {}: {e}", path.display()))?;
+        let res = Self::create_with_writer(
+            Box::new(file),
+            &path.display().to_string(),
+            sample_rate_hz,
+            channels,
+            bits_per_sample,
+            compression_level,
+            total_samples_estimate,
+            tags,
+        );
+        if res.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_with_writer(
+        writer: Box<dyn WriteSeek>,
+        label: &str,
+        sample_rate_hz: u32,
+        channels: u32,
+        bits_per_sample: u32,
+        compression_level: u32,
+        total_samples_estimate: u64,
+        tags: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        let mut sink = Box::new(FlacWriteSink {
+            writer,
+            last_io_error: None,
+        });
 
         // SAFETY: libFLAC C API called with valid pointers and checked return codes.
         unsafe {
@@ -166,6 +312,7 @@ impl FlacEncoder {
             }
 
             let mut metadata = ptr::null_mut();
+            let sink_ptr: *mut FlacWriteSink = &mut *sink;
 
             let mut setup = || -> Result<(), String> {
                 if FLAC__stream_encoder_set_verify(encoder, 0) == 0 {
@@ -227,20 +374,24 @@ impl FlacEncoder {
                     }
                 }
 
-                let init_status = FLAC__stream_encoder_init_file(
+                let init_status = FLAC__stream_encoder_init_stream(
                     encoder,
-                    c_path.as_ptr(),
-                    ptr::null(),
-                    ptr::null_mut(),
+                    encoder_write_cb,
+                    Some(encoder_seek_cb),
+                    Some(encoder_tell_cb),
+                    None,
+                    sink_ptr as *mut c_void,
                 );
                 if init_status != FLAC_INIT_STATUS_OK {
+                    if let Some(io_err) = (*sink_ptr).last_io_error.take() {
+                        return Err(format!("FLAC init_stream I/O error for {label}: {io_err}"));
+                    }
                     let state =
                         CStr::from_ptr(FLAC__stream_encoder_get_resolved_state_string(encoder))
                             .to_string_lossy()
                             .into_owned();
                     return Err(format!(
-                        "FLAC init_file failed (status={init_status}, state={state}) for {}",
-                        path.display()
+                        "FLAC init_stream failed (status={init_status}, state={state}) for {label}"
                     ));
                 }
                 Ok(())
@@ -257,6 +408,7 @@ impl FlacEncoder {
             Ok(Self {
                 encoder,
                 metadata,
+                sink,
                 channels,
                 frames_written: 0,
                 finished: false,
@@ -276,6 +428,9 @@ impl FlacEncoder {
         let ok = unsafe {
             FLAC__stream_encoder_process_interleaved(self.encoder, samples.as_ptr(), frames)
         };
+        if let Some(io_err) = self.sink.last_io_error.take() {
+            return Err(format!("FLAC write I/O error: {io_err}"));
+        }
         if ok == 0 {
             let state = unsafe {
                 CStr::from_ptr(FLAC__stream_encoder_get_resolved_state_string(self.encoder))
@@ -288,11 +443,14 @@ impl FlacEncoder {
         Ok(())
     }
 
-    /// Flush encoder, seek back to finalize `STREAMINFO.total_samples` + MD5, and close file.
+    /// Flush encoder, seek back to finalize `STREAMINFO.total_samples` + MD5, and flush the file.
     pub fn finish(mut self) -> Result<u64, String> {
         self.finished = true;
-        // SAFETY: encoder is initialized and valid.
+        // SAFETY: encoder is initialized and valid; `self.sink` stays alive until after Drop.
         let ok = unsafe { FLAC__stream_encoder_finish(self.encoder) };
+        if let Some(io_err) = self.sink.last_io_error.take() {
+            return Err(format!("FLAC finish I/O error: {io_err}"));
+        }
         if ok == 0 {
             let state = unsafe {
                 CStr::from_ptr(FLAC__stream_encoder_get_resolved_state_string(self.encoder))
@@ -301,6 +459,10 @@ impl FlacEncoder {
             };
             return Err(format!("FLAC finish failed: {state}"));
         }
+        self.sink
+            .writer
+            .flush()
+            .map_err(|e| format!("FLAC finish flush failed: {e}"))?;
         Ok(self.frames_written)
     }
 
@@ -834,5 +996,65 @@ mod tests {
             verify_or_rescue_flac(&rescued, &check_tmp, 5).unwrap(),
             FlacRescueResult::AlreadyValid { .. }
         ));
+    }
+
+    struct FailOnSeekOrFlush {
+        buf: std::io::Cursor<Vec<u8>>,
+        fail_seek: bool,
+        fail_flush: bool,
+    }
+
+    impl Write for FailOnSeekOrFlush {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(std::io::Error::other("injected ENOSPC on flush"));
+            }
+            self.buf.flush()
+        }
+    }
+
+    impl Seek for FailOnSeekOrFlush {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            if self.fail_seek && matches!(pos, SeekFrom::Start(_)) {
+                return Err(std::io::Error::other("injected EIO on STREAMINFO seek"));
+            }
+            self.buf.seek(pos)
+        }
+    }
+
+    #[test]
+    fn finish_surfaces_seek_and_flush_errors() {
+        // 1. Seek failure during STREAMINFO rewrite in finish()
+        let sink1 = FailOnSeekOrFlush {
+            buf: std::io::Cursor::new(Vec::new()),
+            fail_seek: true,
+            fail_flush: false,
+        };
+        let mut enc1 =
+            FlacEncoder::create_with_writer(Box::new(sink1), "mem1", 48_000, 1, 16, 5, 1024, &[])
+                .expect("create");
+        enc1.write_interleaved(&vec![100i32; 1024]).expect("write");
+        let err1 = enc1
+            .finish()
+            .expect_err("seek error during finish must fail");
+        assert!(err1.contains("STREAMINFO seek"), "err1={err1}");
+
+        // 2. Final flush error after encoder finishes
+        let sink2 = FailOnSeekOrFlush {
+            buf: std::io::Cursor::new(Vec::new()),
+            fail_seek: false,
+            fail_flush: true,
+        };
+        let mut enc2 =
+            FlacEncoder::create_with_writer(Box::new(sink2), "mem2", 48_000, 1, 16, 5, 1024, &[])
+                .expect("create");
+        enc2.write_interleaved(&vec![100i32; 1024]).expect("write");
+        let err2 = enc2
+            .finish()
+            .expect_err("flush error during finish must fail");
+        assert!(err2.contains("ENOSPC on flush"), "err2={err2}");
     }
 }

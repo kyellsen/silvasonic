@@ -795,8 +795,13 @@ where
                     );
                     return Err(err);
                 }
-                let backoff_s = cfg.watchdog_base_backoff_s
+                let raw_backoff = cfg.watchdog_base_backoff_s
                     * 2.0f64.powi((consecutive_failures - 1).min(8) as i32);
+                let backoff_s = if raw_backoff.is_finite() {
+                    raw_backoff.clamp(0.0, 3_600.0)
+                } else {
+                    3_600.0
+                };
                 logging::warning(
                     "watchdog.restarting",
                     &[

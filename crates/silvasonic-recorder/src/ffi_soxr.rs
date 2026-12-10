@@ -42,6 +42,7 @@ pub struct SoxrResampler {
     handle: *mut SoxrHandle,
     channels: usize,
     ratio: f64,
+    scratch: Vec<f32>,
 }
 
 // SAFETY: `SoxrResampler` owns its `soxr_t` exclusively and is never shared across threads.
@@ -77,6 +78,7 @@ impl SoxrResampler {
             handle,
             channels: channels as usize,
             ratio: f64::from(output_rate_hz) / f64::from(input_rate_hz),
+            scratch: vec![0.0f32; 4096 * (channels as usize)],
         })
     }
 
@@ -87,10 +89,15 @@ impl SoxrResampler {
         }
         let in_frames = input.len() / self.channels;
         let est_out_frames = ((in_frames as f64) * self.ratio).ceil() as usize + 64;
+        let needed_samples = est_out_frames * self.channels;
+        if self.scratch.len() < needed_samples {
+            self.scratch.resize(needed_samples, 0.0);
+        }
         let mut consumed = 0usize;
-        let mut scratch = vec![0.0f32; est_out_frames * self.channels];
+        let mut stalled_retries = 0u8;
 
         while consumed < in_frames {
+            let out_frames_cap = self.scratch.len() / self.channels;
             let mut idone = 0usize;
             let mut odone = 0usize;
             let in_ptr = unsafe { input.as_ptr().add(consumed * self.channels) as *const c_void };
@@ -100,8 +107,8 @@ impl SoxrResampler {
                     in_ptr,
                     in_frames - consumed,
                     &mut idone,
-                    scratch.as_mut_ptr() as *mut c_void,
-                    est_out_frames,
+                    self.scratch.as_mut_ptr() as *mut c_void,
+                    out_frames_cap,
                     &mut odone,
                 )
             };
@@ -110,19 +117,34 @@ impl SoxrResampler {
                 return Err(format!("soxr_process failed: {msg}"));
             }
             if odone > 0 {
-                out.extend_from_slice(&scratch[..odone * self.channels]);
+                out.extend_from_slice(&self.scratch[..odone * self.channels]);
             }
             consumed += idone;
             if idone == 0 && odone == 0 {
-                break;
+                if stalled_retries == 0 {
+                    // Grow scratch once in case output buffer was too small to emit a block.
+                    stalled_retries += 1;
+                    let new_len = (self.scratch.len() * 2).max(4096 * self.channels);
+                    self.scratch.resize(new_len, 0.0);
+                    continue;
+                }
+                return Err(format!(
+                    "soxr_process stalled with {} unconsumed frames",
+                    in_frames - consumed
+                ));
             }
+            stalled_retries = 0;
         }
         Ok(())
     }
 
     /// Flush remaining buffered filter tail at end-of-stream.
     pub fn flush(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
-        let mut scratch = vec![0.0f32; 4096 * self.channels];
+        let min_len = 4096 * self.channels;
+        if self.scratch.len() < min_len {
+            self.scratch.resize(min_len, 0.0);
+        }
+        let out_frames_cap = self.scratch.len() / self.channels;
         loop {
             let mut idone = 0usize;
             let mut odone = 0usize;
@@ -132,8 +154,8 @@ impl SoxrResampler {
                     ptr::null(),
                     0,
                     &mut idone,
-                    scratch.as_mut_ptr() as *mut c_void,
-                    4096,
+                    self.scratch.as_mut_ptr() as *mut c_void,
+                    out_frames_cap,
                     &mut odone,
                 )
             };
@@ -144,7 +166,7 @@ impl SoxrResampler {
             if odone == 0 {
                 break;
             }
-            out.extend_from_slice(&scratch[..odone * self.channels]);
+            out.extend_from_slice(&self.scratch[..odone * self.channels]);
         }
         Ok(())
     }
