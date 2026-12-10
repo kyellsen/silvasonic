@@ -2,8 +2,8 @@
 
 use silvasonic_recorder::config::SampleFormat;
 use silvasonic_recorder::contracts::{
-    parse_rfc3339_utc_to_unix_ns, OutputFormatKind, SegmentFileEntry, SegmentFiles,
-    SegmentJournalEntry,
+    parse_rfc3339_utc_to_unix_ns, validate_segment_journal_entry, OutputFormatKind,
+    SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
 };
 use silvasonic_recorder::ffi_flac::FlacEncoder;
 use silvasonic_recorder::journal::{
@@ -499,5 +499,139 @@ fn finding11_verify_emits_audio_corrupt_once_per_corrupt_file() {
         corrupt_count, 1,
         "each corrupt promoted file must produce exactly 1 audio_corrupt error, got: {:?}",
         report.errors
+    );
+}
+
+#[test]
+fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_single = tmp.path().join("single");
+    setup_workspace(&ws_single);
+
+    let stem0 = "2027-01-01T06-30-00Z_2s_d3d30001_00000000";
+    let p0 = ws_single.join(format!("data/raw/{stem0}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 96_000, "2027-01-01T06:30:00.500000Z");
+
+    let mut entry0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "d3d30001".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00.999999Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p0, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    assert!(
+        validate_segment_journal_entry(&entry0).is_ok(),
+        "sub-second started_at within the same UTC second must validate"
+    );
+
+    entry0.started_at = "2027-01-01T08:30:00.123456+02:00".to_string();
+    assert!(
+        validate_segment_journal_entry(&entry0).is_ok(),
+        "offset RFC 3339 timestamp matching the same UTC whole second must validate"
+    );
+
+    entry0.started_at = "2027-01-01T06:30:01Z".to_string();
+    assert!(
+        validate_segment_journal_entry(&entry0).is_err(),
+        "D-3: 1-second mismatch between started_at and segment stem must be rejected"
+    );
+
+    // Case 1: Single segment edited to another hour on the same UTC date.
+    entry0.started_at = "2027-01-01T09:00:00Z".to_string();
+    assert!(
+        validate_segment_journal_entry(&entry0).is_err(),
+        "D-3: edited started_at on same UTC date must fail validate_segment_journal_entry"
+    );
+    let jpath_single = ws_single.join("journal/segments-2027-01-01.jsonl");
+    fs::write(
+        &jpath_single,
+        format!("{}\n", serde_json::to_string(&entry0).unwrap()),
+    )
+    .unwrap();
+
+    let report_single = verify_paths(OutputFormatKind::Flac, &[ws_single.clone()]);
+    assert!(
+        !report_single.ok,
+        "D-3: verify must reject 1-segment journal with edited started_at: {report_single:#?}"
+    );
+    assert_eq!(
+        report_single
+            .errors
+            .iter()
+            .filter(|e| e.code == "started_at_mismatch")
+            .count(),
+        1,
+        "D-3: expected 1 started_at_mismatch error, got {:?}",
+        report_single.errors
+    );
+
+    // Case 2: Two consecutive segments shifted uniformly (+2 h) on the same UTC date,
+    // preserving their 2 s inter-segment delta.
+    let ws_pair = tmp.path().join("pair");
+    setup_workspace(&ws_pair);
+    let stem_a = "2027-01-01T06-30-00Z_2s_d3d30002_00000000";
+    let stem_b = "2027-01-01T06-30-02Z_2s_d3d30002_00000001";
+    let pa = ws_pair.join(format!("data/raw/{stem_a}.flac"));
+    let pb = ws_pair.join(format!("data/raw/{stem_b}.flac"));
+    write_valid_flac(&pa, 48_000, 1, 96_000, "2027-01-01T06:30:00Z");
+    write_valid_flac(&pb, 48_000, 1, 96_000, "2027-01-01T06:30:02Z");
+
+    let entry_a = SegmentJournalEntry {
+        v: 1,
+        segment: stem_a.to_string(),
+        run_id: "d3d30002".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T08:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&pa, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    let entry_b = SegmentJournalEntry {
+        v: 1,
+        segment: stem_b.to_string(),
+        run_id: "d3d30002".to_string(),
+        sequence: 1,
+        started_at: "2027-01-01T08:30:02Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&pb, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    let jpath_pair = ws_pair.join("journal/segments-2027-01-01.jsonl");
+    fs::write(
+        &jpath_pair,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&entry_a).unwrap(),
+            serde_json::to_string(&entry_b).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let report_pair = verify_paths(OutputFormatKind::Flac, &[ws_pair.clone()]);
+    assert!(
+        !report_pair.ok,
+        "D-3: verify must reject two uniformly shifted segments: {report_pair:#?}"
+    );
+    assert_eq!(
+        report_pair
+            .errors
+            .iter()
+            .filter(|e| e.code == "started_at_mismatch")
+            .count(),
+        2,
+        "D-3: expected 2 started_at_mismatch errors for shifted pair, got {:?}",
+        report_pair.errors
     );
 }
