@@ -2590,3 +2590,98 @@ fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
         "pending_sync_files must drop to 0 once marked file is rescued: {status}"
     );
 }
+
+#[test]
+fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
+    // Reproduces rev3-F2: with heartbeat_interval_s=10.0 and watchdog_max_restarts=1,
+    // a fatal writer failure shortly after a healthy heartbeat tick must still flush
+    // the final `status.json` before process exit so callers never see stale
+    // `status="ok", active=true, watchdog_giving_up=false` after exit code 1.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = dir.path().join("ws");
+    let rt = dir.path().join("rt");
+    init_workspace(&ws).expect("init ws");
+    std::fs::create_dir(&rt).expect("create rt");
+
+    let mut child = Command::new(bin_path())
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-fatal-01")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws)
+        .env("SILVASONIC_RUNTIME_PATH", &rt)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "10.0")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn recorder for rev3-F2");
+
+    let status_path = rt.join("mic-fatal-01/status.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_healthy = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(&status_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if v["health"]["status"] == "ok" && v["meta"]["recording"]["active"] == true {
+                    saw_healthy = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_healthy,
+        "recorder never wrote initial healthy status.json within 6 s"
+    );
+
+    // Trigger a permanent processed-stream rename failure (ENOTDIR works for both root and non-root).
+    let proc_dir = ws.join("data/processed");
+    std::fs::rename(&proc_dir, ws.join("data/processed_moved")).expect("move data/processed");
+    std::fs::write(&proc_dir, b"not-a-directory").expect("replace data/processed with file");
+
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let status_code = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if std::time::Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("recorder did not exit within 6 s after permanent processed failure");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !status_code.success(),
+        "expected non-zero fatal exit code, got {status_code:?}"
+    );
+
+    let final_text = std::fs::read_to_string(&status_path).expect("status.json exists after exit");
+    let final_status: serde_json::Value =
+        serde_json::from_str(&final_text).expect("parse final status.json");
+    assert_eq!(
+        final_status["health"]["status"], "error",
+        "final status.json must reflect fatal error instead of stale ok: {final_status}"
+    );
+    assert_eq!(
+        final_status["meta"]["recording"]["active"], false,
+        "final status.json must mark recording inactive: {final_status}"
+    );
+    assert_eq!(
+        final_status["meta"]["recording"]["watchdog_giving_up"], true,
+        "final status.json must flush watchdog_giving_up=true on exit: {final_status}"
+    );
+    assert!(
+        final_status["meta"]["recording"]["watchdog_last_failure"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "final status.json must record watchdog_last_failure: {final_status}"
+    );
+}
