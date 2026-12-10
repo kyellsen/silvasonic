@@ -69,7 +69,7 @@ Single-file Python 3.11+ standard-library script run on the station as the stati
 7. `--fault config-change` / `--fault config-remove`: exercises in-place config reload (`start_count` unchanged) and removal (open segment finalised to journal and `standby`/`no_config`, then `recording` after atomic restore) within `5 s` (overrideable via `--fault-timeout`), always restoring the original file.
 8. `--soak HOURS`: repeats checks 1–5 on a 5-minute cadence (subtracting round window time from `--soak-interval` and tracking restarts across inter-round sleeps), emitting per-round results and cumulative `totals` (`segments`, `frames_lost`, `restarts`).
 
-Root-only USB unbind fault testing uses `--fault-usb-unbind <usb-dev>`, which refuses to run without root privileges.
+Root-only USB unbind fault testing uses `--fault-usb-unbind <usb-dev>`, which refuses to run without root privileges; when run as `root`, `accept_recorder.py` requires the script itself (and any `--config` outside `<data-root>/config/recorder/`) to be root-only writable, while accepting a live non-symlink `--config` directly inside `<data-root>/config/recorder/` owned by `root` or the data root owner.
 
 ---
 
@@ -129,7 +129,6 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
    ```bash
    scp .tmp/releases/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
        deploy/native/install.py \
-       deploy/native/accept_recorder.py \
        deploy/native/handover.py \
        /tmp/<instance-id>.json \
        <station-user>@<station-host>:/tmp/
