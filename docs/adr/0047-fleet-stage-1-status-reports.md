@@ -207,7 +207,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 | A station's own critical alerts are sent (§2.6) | Yes, built as Phase 6b of the milestone | 2026-12-09 |
 | Alarm channel | `ntfy` for push, e-mail as the second channel | 2026-12-09 |
 | Station `recording.stalled` & never-recording microphone (§2.6) | Forwarded and unified with fleet judgement as one condition (two witnesses); a never-recording expected microphone raises an alert when reported failed | 2026-12-10 |
-| Alert resolve damping, push budgets & intake bounds (§2.6) | Report-backed alerts resolve after `ALERT_RESOLVE_HOLD_S` (default 600 s); per-code push budget `ALERT_CODE_BUDGET_PER_HOUR` (default 4/h) beside 32/h per station (push held only, rows stored); station alert fields bounded at intake | 2026-12-10 |
+| Alert resolve damping, push budgets & intake bounds (§2.6) | Report-backed alerts resolve after `ALERT_RESOLVE_HOLD_S` (default 600 s); per-code push budget `ALERT_CODE_BUDGET_PER_HOUR` (default 4/h) beside 32/h per station (push held only, rows stored up to 12 stalls / 128 other station alerts per hour); station alert fields bounded at intake | 2026-12-10 |
 | Resolved alerts retention (§2.5) | Kept without limit; `HISTORY_DAYS` governs `report_samples` only | 2026-12-10 |
 
 ### Open: Kyell decides
