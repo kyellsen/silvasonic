@@ -364,10 +364,13 @@ impl MelStream {
 
     /// Add the next block of mono audio and transform every complete STFT frame.
     ///
+    /// On any error (`NonFiniteInput`, `InvalidParameter`, or `NonFiniteOutput`), stream
+    /// state (`n_samples`, pending tail, and accumulated output frames) is left unchanged.
+    ///
     /// # Errors
-    /// Returns [`DspError::NonFiniteInput`] if `block` contains `NaN` or infinity
-    /// (without mutating stream state), [`DspError::InvalidParameter`] on sample-count
-    /// overflow, or [`DspError::NonFiniteOutput`] if power computation overflows.
+    /// Returns [`DspError::NonFiniteInput`] if `block` contains `NaN` or infinity,
+    /// [`DspError::InvalidParameter`] on sample-count overflow, or
+    /// [`DspError::NonFiniteOutput`] if power computation overflows.
     pub fn add(&mut self, block: &[f32]) -> Result<(), DspError> {
         if !block.iter().all(|s| s.is_finite()) {
             return Err(DspError::NonFiniteInput);
@@ -390,6 +393,8 @@ impl MelStream {
             return Ok(());
         }
 
+        let saved_output_len = self.output.len();
+
         // First process every frame that starts inside `self.pending`.
         let mut cursor = 0_usize;
         while cursor < p && cursor + N_FFT <= total {
@@ -399,7 +404,10 @@ impl MelStream {
             self.frame_buf[from_pending..].copy_from_slice(&block[..from_block]);
             // Copy to local stack array so `&mut self` can process without aliasing `self.frame_buf`.
             let frame = self.frame_buf;
-            self.process_frame(&frame)?;
+            if let Err(err) = self.process_frame(&frame) {
+                self.output.truncate(saved_output_len);
+                return Err(err);
+            }
             cursor += HOP;
         }
 
@@ -411,7 +419,10 @@ impl MelStream {
             // Next frame begins inside `block`: read complete frames directly without copying.
             let mut b_off = cursor - p;
             while b_off + N_FFT <= b {
-                self.process_frame(&block[b_off..b_off + N_FFT])?;
+                if let Err(err) = self.process_frame(&block[b_off..b_off + N_FFT]) {
+                    self.output.truncate(saved_output_len);
+                    return Err(err);
+                }
                 b_off += HOP;
             }
             self.pending.clear();
@@ -464,9 +475,7 @@ impl MelStream {
             *p = mag_sq;
         }
 
-        let base = self.output.len();
-        self.output.resize(base + N_MELS, 0.0_f32);
-        let out_row = &mut self.output[base..base + N_MELS];
+        let mut out_row = [0.0_f32; N_MELS];
         for (dst, filter) in out_row.iter_mut().zip(self.kernel.sparse_filters.iter()) {
             let slice = &self.power[filter.start..filter.start + filter.weights.len()];
             let mut acc = 0.0_f32;
@@ -479,6 +488,7 @@ impl MelStream {
         if any_non_finite {
             return Err(DspError::NonFiniteOutput);
         }
+        self.output.extend_from_slice(&out_row);
 
         Ok(())
     }
