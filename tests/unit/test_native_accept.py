@@ -2961,3 +2961,101 @@ class TestNativeAcceptRecorder:
             "2026-12-10T12-00-05Z_10s_deadbeef_00000099.flac" in msg
             for msg in checks2["window_segments_and_journal"]["issues"]
         ), checks2["window_segments_and_journal"]["issues"]
+
+    def test_f1_segment_journal_contract_processed_null_unknown_nested_and_min_size(
+        self, tmp_path: Path
+    ) -> None:
+        """Review F-1: accept processed=null & unknown files.*, reject size_bytes=0 or no raw."""
+        # 1. Raw-only mic with explicit "processed": null in journal passes end-to-end.
+        env1 = _FakeStationEnv(tmp_path / "processed-null", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e1 = _write_segment(
+            env1.workspace,
+            start=t0,
+            duration_s=10,
+            seq=0,
+            processed_enabled=False,
+            write_journal=False,
+        )
+        e1["files"]["processed"] = None
+        jfile1 = env1.workspace / "journal" / "segments-2026-12-10.jsonl"
+        jfile1.write_text(json.dumps(e1, separators=(",", ":")) + "\n", encoding="utf-8")
+        _init_recordings_db(
+            env1.db_path, [f"{env1.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
+        )
+        c1, out1 = env1.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert c1 == 0, out1
+        assert out1["ok"] is True
+        assert _check_map(out1)["window_segments_and_journal"]["ok"] is True
+
+        # 2. Every official contracts/segment-journal/examples/valid_*.json loads with 0 errors.
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f1", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        examples_dir = _ROOT / "contracts" / "segment-journal" / "examples"
+        valid_examples = sorted(examples_dir.glob("valid_*.json"))
+        assert valid_examples, f"no valid_*.json fixtures in {examples_dir}"
+        for ex_path in valid_examples:
+            ws = tmp_path / f"ex-{ex_path.stem}"
+            (ws / "journal").mkdir(parents=True)
+            doc = json.loads(ex_path.read_text(encoding="utf-8"))
+            (ws / "journal" / "segments-2027-01-01.jsonl").write_text(
+                json.dumps(doc, separators=(",", ":")) + "\n", encoding="utf-8"
+            )
+            entries, errors = accept_mod._load_journal_entries(ws)
+            assert errors == [], f"{ex_path.name} produced errors: {errors}"
+            assert len(entries) == 1, f"{ex_path.name} dropped valid entry"
+
+        # 3. size_bytes == 0 and missing files.raw both fail Check 2 naming the offending field.
+        for bad_case, expected_field in (
+            ("size_bytes_zero", "size_bytes"),
+            ("missing_raw", "files.raw"),
+        ):
+            env_b = _FakeStationEnv(tmp_path / bad_case, processed_enabled=False)
+            eb = _write_segment(
+                env_b.workspace,
+                start=t0,
+                duration_s=10,
+                seq=0,
+                processed_enabled=False,
+                write_journal=False,
+            )
+            _init_recordings_db(
+                env_b.db_path, [f"{env_b.workspace_name}/data/raw/{eb['files']['raw']['name']}"]
+            )
+            if bad_case == "size_bytes_zero":
+                eb["files"]["raw"]["size_bytes"] = 0
+            else:
+                raw_copy = eb["files"].pop("raw")
+                eb["files"]["processed"] = raw_copy
+            (env_b.workspace / "journal" / "segments-2026-12-10.jsonl").write_text(
+                json.dumps(eb, separators=(",", ":")) + "\n", encoding="utf-8"
+            )
+            cb, outb = env_b.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                ]
+            )
+            assert cb == 1, outb
+            assert "error_type" not in outb, outb
+            win_b = _check_map(outb)["window_segments_and_journal"]
+            assert win_b["ok"] is False
+            joined = "\n".join(win_b["issues"])
+            assert expected_field in joined, joined
