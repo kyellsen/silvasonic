@@ -63,9 +63,9 @@
 - [ADR-0019: Unified Service Infrastructure — SilvaService Pattern](adr/0019-unified-service-infrastructure.md) *(superseded by ADR-0042 for stations)*
 - [ADR-0020: Resource Limits & QoS — Protecting Data Capture Integrity](adr/0020-resource-limits-qos.md) *(amended by ADR-0042)*
 - [ADR-0021: Frontend Design System — Tailwind CSS + DaisyUI + ECharts + Wavesurfer.js](adr/0021-frontend-design-system.md)
-- [ADR-0022: Live Log Streaming — Podman Logs via Redis SSE](adr/0022-live-log-streaming.md)
+- [ADR-0022: Live Log Streaming — Podman Logs via Redis SSE](adr/0022-live-log-streaming.md) *(amended by ADR-0042)*
 - [ADR-0023: Configuration Management — YAML Seed, DB Settings, Users Table](adr/0023-configuration-management.md)
-- [ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path](adr/0024-ffmpeg-audio-engine.md)
+- [ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path](adr/0024-ffmpeg-audio-engine.md) *(superseded by ADR-0042 for stations)*
 - [ADR-0025: Recordings Table — Standard PostgreSQL Table (No Hypertable)](adr/0025-recordings-standard-table.md)
 - [ADR-0026: Database Engine Selection for Edge Analytics](adr/0026-timescaledb-edge-analytics.md) *(superseded by ADR-0037)*
 - [ADR-0027: BirdNET Inference Engine](adr/0027-birdnet-inference-engine.md)

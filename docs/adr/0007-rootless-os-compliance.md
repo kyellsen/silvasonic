@@ -1,6 +1,6 @@
 # ADR-0007: Rootless Podman & OS Compliance
 
-> **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) (previously revised 2026-02-17) • **Date:** 2026-01-31
+> **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-01-31 • **Superseded:** 2026-02-17
 >
 > Unprivileged execution and OS compliance for station services move from rootless Podman to systemd system units running as the dedicated `silvasonic` user with systemd sandboxing ([ADR-0042](0042-native-units-rust-first.md)); rootless Podman remains for the off-station fleet server.
 

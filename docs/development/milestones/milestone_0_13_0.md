@@ -4,7 +4,7 @@
 >
 > **Status:** 🔨 In Progress ([ADR-0042](../../adr/0042-native-units-rust-first.md) accepted 2026-12-10; Stages 0–2 execute ahead of 2027-01-01)
 >
-> **References:** [ADR-0042](../../adr/0042-native-units-rust-first.md), [ADR-0004](../../adr/0004-use-podman.md), [ADR-0007](../../adr/0007-rootless-os-compliance.md), [ADR-0013](../../adr/0013-tier2-container-management.md), [ADR-0014](../../adr/0014-dual-deployment-strategy.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0029](../../adr/0029-system-worker-orchestration.md), [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0044](../../adr/0044-rollout-and-updates.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [ADR-0048](../../adr/0048-network-setup-wifi.md), [ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
+> **References:** [ADR-0042](../../adr/0042-native-units-rust-first.md), [ADR-0004](../../adr/0004-use-podman.md), [ADR-0007](../../adr/0007-rootless-os-compliance.md), [ADR-0013](../../adr/0013-tier2-container-management.md), [ADR-0014](../../adr/0014-dual-deployment-strategy.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0020](../../adr/0020-resource-limits-qos.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [ADR-0024](../../adr/0024-ffmpeg-audio-engine.md), [ADR-0029](../../adr/0029-system-worker-orchestration.md), [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0044](../../adr/0044-rollout-and-updates.md), [ADR-0045](../../adr/0045-rust-signal-kernels.md), [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [ADR-0048](../../adr/0048-network-setup-wifi.md), [ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
 > **User Stories:** `n/a`
 
@@ -72,7 +72,17 @@ Dates are targets, not commitments. Full architectural detail and the unit layou
 - **Stage 3 (Target: 2026-12-22, parallel from Stage 1):** Station authentication in small slices (v0.10.0, [ADR-0034](../../adr/0034-authentication-and-authorization.md)), web app fixes & live events (v0.11.0), ultrasonic bat trigger and signal processing in Rust + negative test + re-enabling the bat module (v0.15.0).
 - **Stage 4 (Target: 2026-12-28):** Fleet server operational with fixed alarms ([ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), adopting `protocol_version` in `fleet-agent` and `fleet`), second station provisioned cleanly from the release bundle.
 - **Stage 5 (Target: 2026-12-31):** Continuous soak of both stations and final cleanup ahead of 2027-01-01.
-- **Post-MVP (2027):** Processor and network helper rewritten in Rust ([ADR-0042 §2.1](../../adr/0042-native-units-rust-first.md#21-language-split-d-1)); network setup access point ([ADR-0048 §2.5](../../adr/0048-network-setup-wifi.md)); RAUC A/B OS image carrying the same release layout (v0.14.0, [ADR-0044](../../adr/0044-rollout-and-updates.md)); fleet-triggered updates.
+- **Post-MVP (2027):** Processor and network helper rewritten in Rust ([ADR-0042 §2.1](../../adr/0042-native-units-rust-first.md#21-language-split-d-1)); RAUC A/B OS image carrying the same release layout (v0.14.0, [ADR-0044](../../adr/0044-rollout-and-updates.md)); fleet-triggered updates.
+
+---
+
+## Phase 3: Network Setup — Wi-Fi (ADR-0048, TO-BE)
+
+> **TO-BE (Active — not replaced by ADR-0042).** Added on 2026-12-06 with the acceptance of [ADR-0048](../../adr/0048-network-setup-wifi.md). The network helper runs as a native system unit (`silvasonic-network-helper.service`, Stage 2; Rust rewrite post-MVP per [ADR-0042 §2.1](../../adr/0042-native-units-rust-first.md#21-language-split-d-1)).
+
+- [ ] The network helper runs as its own native host unit (ADR-0048), separate from the Recorder start, with the same socket interface
+- [ ] Setup access point: after 10 minutes without Ethernet and without a known network the station opens `Silvasonic-<short id>`, WPA2 with a password unique to the unit; it closes when a known network is joined, steps aside every 15 minutes for a scan, and `admin` can switch it off
+- [ ] The connection type of ADR-0038 is read through the helper; no unprivileged station service needs the system D-Bus
 
 ---
 
@@ -86,12 +96,48 @@ A task that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) left open and
 
 ## Replaced Historical Plan (2026-12-07 / 2026-12-09 — Kept for Record)
 
-> **Replaced on 2026-12-10 by the Active Plan above ([ADR-0042](../../adr/0042-native-units-rust-first.md)).** Kept intact for history; no tasks below are executed separately.
+> **Replaced on 2026-12-10 by the Active Plan above ([ADR-0042](../../adr/0042-native-units-rust-first.md)).** Historical Phase 1, Phase 2, and Phase 4 checklists are preserved verbatim for history; do not execute them separately (Phase 3 above remains active).
 
-*   **Replaced Phase 1 (2026-12-07):** Planned a trial with the existing Python+FFmpeg Recorder as a native host unit (`silvasonic-recorder@<hardware_id>.service`) before writing ADR-0042, moving only the recording path and the `boot`/`slot-a`/`slot-b`/`data` partition layout ahead of 2027-01-01 with a ~2026-12-28 cut-off while keeping the Controller's container stack running for all other services. *Replaced by Stage 1 (Rust Recorder without FFmpeg directly) and Stage 2 (full container exit before 2027-01-01).*
-*   **Replaced Phase 2 (2026-12-07):** Deferred migrating the remaining station services to native units, removing Podman/compose/Redis, and switching logs to journald until *after* 2027-01-01. *Pulled forward into Stage 2 (target 2026-12-18).*
-*   **Replaced Phase 3 (2026-12-06):** Network helper host unit + 10-minute setup access point ([ADR-0048](../../adr/0048-network-setup-wifi.md)). *The network helper unit moves into Stage 2 (and Rust post-MVP); the setup access point remains tracked for host networking follow-up.*
-*   **Replaced Phase 4 (2026-12-09):** Grouped the Rust Recorder binary with full-stack FLAC-first local storage under **ADR-0051 (proposed)** as a late phase with Python+FFmpeg fallback. *The FFmpeg-free Rust Recorder is now Stage 1 under accepted [ADR-0042](../../adr/0042-native-units-rust-first.md); full-stack FLAC-first storage details remain **ADR-0051 (proposed)**.*
+### Replaced Phase 1: Recording Path under systemd (Before 2027-01-01 — Replaced 2026-12-10 by Stage 1 & Stage 2)
+
+**Historical Goal:** A Recorder runs as a native host systemd unit started by udev when its microphone appears, even with the Controller and database stopped, and station state lives on a data partition of its own before the year of data begins. *Replaced on 2026-12-10 by Stage 1 (Rust Recorder without FFmpeg directly) and Stage 2 (full container exit before 2027-01-01).*
+
+#### Historical Tasks (Replaced)
+
+- [ ] Trial on the measuring station with today's Python Recorder as a native host template unit (`silvasonic-recorder@<hardware_id>.service`), started by a udev rule, with real `OOMScoreAdjust=-999`; measure the reboot recording gap to confirm the one-level RAUC baseline in [ADR-0044](../../adr/0044-rollout-and-updates.md)
+- [ ] ADR-0042 (written after the trial, from its measurements): systemd as supervisor of native station units without containers. Covers unit ownership (udev for Recorders, never the Controller), per-microphone configuration contract, `WatchdogSec` / `sd_notify` instead of heartbeat eviction (for a Recorder only on new audio written, never on bare liveness: it rides out write stalls of up to 20 s), and journald as log source; supersedes ADR-0013, ADR-0014 and ADR-0029 and amends the affected ADRs
+- [ ] Segment name and workspace layout as one module of core
+- [ ] Host template unit per microphone (`silvasonic-recorder@<hardware_id>.service`) and udev rule starting it at boot and on hot-plug
+- [ ] One configuration file per microphone written by the Controller; the Recorder unit reads it at start
+- [ ] Switch in the Controller ("the host runs the Recorder") so the Controller stops launching Recorder containers while keeping container management for the other services until the switch-over day
+- [ ] Workspace and station database on a data partition of their own (`boot` + `slot-a` [10–12 GB] + `slot-b` [10–12 GB, reserved] + `data` [remainder], drawn forward from [v0.14.0](milestone_0_14_0.md) / [ADR-0044](../../adr/0044-rollout-and-updates.md))
+- [ ] Verification against the host unit before switching over; the container path stays startable until the cut-off (about 2026-12-28)
+
+### Replaced Phase 2: Remaining Services as Native Units (After 2027-01-01 — Replaced 2026-12-10 by Stage 2)
+
+**Historical Goal:** Every other service of a station runs as a native systemd unit in one virtual environment; compose, the Podman half of the Controller and Redis are retired; the gate and CI start units. *Pulled forward on 2026-12-10 into Stage 2 (target 2026-12-18).*
+
+#### Historical Tasks (Replaced)
+
+- [ ] Native systemd unit files for every remaining station service in one lockfile-pinned virtual environment (`uv sync --frozen`, including fixing `silvasonic-birdnet` so nothing installs past `uv.lock`), with the resource limits and OOM order of ADR-0020 (`OOMScoreAdjust=` and systemd resource controls, replacing compose and Podman limits)
+- [ ] Boot order and restart policy in the units instead of compose dependencies
+- [ ] `WatchdogSec` with `sd_notify` from the services replaces the Controller's heartbeat eviction; a Recorder notifies only after new audio was written
+- [ ] Live logs leave Redis (ADR-0041, second stage) with journald as their source. Whether the API reads the journal itself or the log files of the runtime directory that ADR-0041 describes is decided in ADR-0042. The Controller's log forwarder is removed, and the `redis` service, its port and the `SILVASONIC_REDIS_*` variables leave the station
+- [ ] The Controller loses the Podman client, container specifications and privileged access; the Podman half of the Controller and `compose.yml` are retired on the switch-over day
+- [ ] Gate and CI start native systemd units (in a test environment with systemd); system tests for hot-plug, crash recovery and the watchdog run against units instead of the Podman API
+- [ ] Development and the gate keep compose until the switch-over day
+
+### Replaced Phase 4: Native Rust Recorder Binary & FLAC-First Storage (`ADR-0051` — Pulled Forward, Replaced 2026-12-10 by Stage 1)
+
+**Historical Goal:** Replace the Python+FFmpeg Recorder with a native Rust Recorder binary and move local recording storage to FLAC-first across the stack, proven on a non-production Pi 5 soak before retiring Python+FFmpeg. *On 2026-12-10 the FFmpeg-free Rust Recorder moved into Stage 1 under accepted [ADR-0042](../../adr/0042-native-units-rust-first.md); full-stack FLAC-first local storage details remain **ADR-0051 (proposed)**.*
+
+#### Historical Conditions & Tasks (Replaced)
+
+- [ ] Native Rust binary `crates/silvasonic-recorder`: captures directly via `alsa-rs` into a 25 s `rtrb` RAM ring buffer, resamples to 48 kHz with `libsoxr` and encodes directly with `libFLAC` (zero FFmpeg)
+- [ ] Host template unit `deploy/recorder/silvasonic-recorder@.service` (`OOMScoreAdjust=-999`) and ARM64 build (`Containerfile.arm64`)
+- [ ] Full-stack FLAC-first compatibility: Processor without FFmpeg, `processed` upload deduplication (amending ADR-0040 §2.2), BirdNET and Bats `.flac` clips, API/OpenAPI `soundfile` + `audio/flac` and `audio/wav`, 30 s segment duration for 48 kHz profiles / 10 s for ultrasonic profiles
+- [ ] Proof from outside: one test series comparing written segments, status file and logs against the Python+FFmpeg reference before retiring it
+- [ ] Pi 5 field soak run on a non-production test device; Python+FFmpeg remains the fallback until the soak passes
 
 ---
 
