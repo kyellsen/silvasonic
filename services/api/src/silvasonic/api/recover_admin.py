@@ -38,11 +38,12 @@ from pathlib import Path
 
 import structlog
 from silvasonic.api.auth.audit import record_audit_sync
-from silvasonic.api.auth.crypto import hash_password_sync, validate_password_policy
+from silvasonic.api.auth.crypto import hash_password_sync, hash_token, validate_password_policy
 from silvasonic.api.auth.setup import (
     SetupCodeExistsError,
     create_setup_code_file,
     generate_setup_code,
+    normalize_setup_code,
 )
 from silvasonic.api.settings import ApiSettings
 from silvasonic.apikit.problems import ApiError
@@ -138,14 +139,40 @@ def _begin_immediate(cursor: sqlite3.Cursor, database: Path, lock_timeout_s: flo
         raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
 
 
-def _stage_setup_code_file(path: Path) -> tuple[str, str]:
-    """Stage a fresh 100-bit setup code in a mode-``0600`` temp file beside *path*.
+def _is_spent_code_hash(cursor: sqlite3.Cursor, code_hash: str) -> bool:
+    cursor.execute("SELECT 1 FROM spent_setup_codes WHERE code_hash = ?", (code_hash,))
+    return cursor.fetchone() is not None
 
-    The caller moves the returned temp path into place with ``os.replace`` only
-    after the database transaction commits, leaving any existing file intact if
-    the audit insert or ``COMMIT`` fails.
+
+def _file_holds_spent_code(cursor: sqlite3.Cursor, path: Path) -> bool:
+    """Return ``True`` if *path* is a regular file containing a spent setup code."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw = handle.read(256)
+    except OSError, UnicodeDecodeError:
+        return False
+    normalized = normalize_setup_code(raw)
+    if not normalized:
+        return False
+    return _is_spent_code_hash(cursor, hash_token(normalized))
+
+
+def _generate_unspent_setup_code(cursor: sqlite3.Cursor) -> str:
+    """Generate a fresh 100-bit setup code guaranteed not to be in ``spent_setup_codes``."""
+    while True:
+        code = generate_setup_code()
+        if not _is_spent_code_hash(cursor, hash_token(normalize_setup_code(code))):
+            return code
+
+
+def _stage_setup_code_file(path: Path, code: str) -> str:
+    """Stage *code* in a mode-``0600`` temp file beside *path* and return its path.
+
+    The caller moves the returned temp path into place with ``os.replace`` while
+    holding SQLite's write lock so a replace failure rolls back the audit row.
     """
-    code = generate_setup_code()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code.")
     try:
@@ -158,7 +185,7 @@ def _stage_setup_code_file(path: Path) -> tuple[str, str]:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
-    return code, tmp_name
+    return tmp_name
 
 
 def _restore_setup_code_file(
@@ -231,11 +258,23 @@ def recover_issue_setup_code(
                 )
 
             existed_before = os.path.lexists(setup_code_path)
+            replaced_spent = False
             if existed_before and not replace:
-                raise RecoveryError(
-                    f"Setup code file already exists at {setup_code_path}; "
-                    "pass --replace to issue a fresh code."
-                )
+                if _file_holds_spent_code(cursor, setup_code_path):
+                    replaced_spent = True
+                else:
+                    raise RecoveryError(
+                        f"Setup code file already exists at {setup_code_path}; "
+                        "pass --replace to issue a fresh code."
+                    )
+
+            replacing_existing = existed_before and (replace or replaced_spent)
+            audit_changes: dict[str, object] = {
+                "path": str(setup_code_path),
+                "replaced": replacing_existing,
+            }
+            if replaced_spent:
+                audit_changes["replaced_spent"] = True
 
             audit_id = record_audit_sync(
                 cursor,
@@ -246,11 +285,12 @@ def recover_issue_setup_code(
                 target_type="system",
                 target_id="setup_code",
                 outcome="success",
-                changes={"path": str(setup_code_path), "replaced": replace and existed_before},
+                changes=audit_changes,
                 occurred_at=ts,
             )
 
-            if replace and existed_before:
+            fresh_code = _generate_unspent_setup_code(cursor)
+            if replacing_existing:
                 if setup_code_path.is_symlink():
                     backup_symlink = os.readlink(setup_code_path)
                 else:
@@ -258,7 +298,7 @@ def recover_issue_setup_code(
                         backup_mode = stat.S_IMODE(setup_code_path.stat().st_mode)
                         backup_bytes = setup_code_path.read_bytes()
                 try:
-                    code, staged_tmp = _stage_setup_code_file(setup_code_path)
+                    staged_tmp = _stage_setup_code_file(setup_code_path, fresh_code)
                 except OSError as exc:
                     raise RecoveryError(
                         f"Failed to write setup code file {setup_code_path}: {exc}"
@@ -271,9 +311,13 @@ def recover_issue_setup_code(
                     ) from exc
                 staged_tmp = None
                 replaced_on_disk = True
+                code = fresh_code
             else:
                 try:
                     code = create_setup_code_file(setup_code_path)
+                    while _is_spent_code_hash(cursor, hash_token(normalize_setup_code(code))):
+                        setup_code_path.unlink(missing_ok=True)
+                        code = create_setup_code_file(setup_code_path)
                     created_new_file = True
                 except (SetupCodeExistsError, OSError) as exc:
                     raise RecoveryError(
@@ -284,7 +328,7 @@ def recover_issue_setup_code(
             return RecoverySetupCodeResult(
                 setup_code_path=setup_code_path,
                 setup_code=code,
-                replaced=replace and existed_before,
+                replaced=replacing_existing,
                 audit_id=audit_id,
             )
         except BaseException as exc:

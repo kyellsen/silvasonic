@@ -103,6 +103,10 @@ class TestAuthQueryPlans:
                 "ORDER BY occurred_at DESC, id DESC LIMIT 50",
                 "ix_audit_log_action",
             ),
+            (
+                "SELECT spent_at FROM spent_setup_codes WHERE code_hash = 'a'",
+                "sqlite_autoindex_spent_setup_codes_1",
+            ),
         ],
     )
     def test_auth_query_uses_expected_index_without_temp_btree(
