@@ -662,6 +662,17 @@ fn dropped_tail_log_fields(
     }
 }
 
+fn files_have_identical_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let ma = fs::metadata(a)?;
+    let mb = fs::metadata(b)?;
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let ha = crate::sha256::sha256_file(a)?;
+    let hb = crate::sha256::sha256_file(b)?;
+    Ok(ha == hb)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_or_preserve_collision(
     src_to_move: &Path,
@@ -766,6 +777,36 @@ fn promote_or_preserve_collision(
             }
         }
         LinkMoveOutcome::AlreadyExists => {
+            // R8 crash point 5: if a previous rescue already promoted the exact same
+            // bytes into `data/<stream>/<target_name>` and crashed before unlinking its
+            // `.buffer/` source, confirm `dst` + `data_dir` are synced and clean up the
+            // leftover source without creating a duplicate `.collision` file.
+            if matches!(files_have_identical_bytes(src_to_move, &dst), Ok(true)) {
+                if let Err(err) = sync_fn(&dst, false).and_then(|()| sync_fn(data_dir, true)) {
+                    if remove_orig_on_success && orig_path != src_to_move {
+                        let _ = fs::remove_file(src_to_move);
+                    }
+                    report.record_io_error();
+                    logging::warning(
+                        "workspace.orphan_rescue_io_error",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err)),
+                        ],
+                    );
+                    return;
+                }
+                let _ = fs::remove_file(src_to_move);
+                if remove_orig_on_success && orig_path != src_to_move {
+                    let _ = fs::remove_file(orig_path);
+                }
+                logging::info(
+                    "workspace.orphan_already_promoted",
+                    &[("stream", json!(stream)), ("filename", json!(target_name))],
+                );
+                return;
+            }
             match move_to_unique_collision(src_to_move, orig_path, file_name, sync_fn) {
                 Ok(kept) => {
                     if remove_orig_on_success && orig_path != src_to_move {
