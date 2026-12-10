@@ -63,7 +63,10 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
     to 4 (the fixture of 0001 holds 2, so it changes no row of it).  0003
     raises the old factory defaults of the bats trigger (16 dB -> 23 dB,
     9 kHz -> 15 kHz) independently where stored (the fixtures hold custom
-    values 18 dB and 12 kHz, so it changes none of them).
+    values 18 dB and 12 kHz, so it changes none of them).  0004 adds auth
+    columns and tables and removes legacy ``users`` rows whose password hash
+    is not Argon2id (clearing ``detections.reviewed_by`` where it referenced
+    a removed row so foreign keys stay intact).
     """
     if version < 2:
         for row in rows["settings"]:
@@ -102,6 +105,29 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
                 # SQLite's json_set writes the object compact, keys in place
                 row["value"] = json.dumps(updated, separators=(",", ":"))
                 row["revision"] += 1  # one UPDATE, so the trigger bumps revision once
+    if version < 4:
+        removed_user_ids = {
+            row["id"]
+            for row in rows["users"]
+            if not str(row["password_hash"]).startswith("$argon2id$")
+        }
+        rows["users"] = [
+            {
+                **row,
+                "role": row.get("role", "viewer"),
+                "display_name": row.get("display_name", None),
+                "language": row.get("language", None),
+                "totp_enabled": row.get("totp_enabled", 0),
+                "last_login_at": row.get("last_login_at", None),
+            }
+            for row in rows["users"]
+            if row["id"] not in removed_user_ids
+        ]
+        for detection in rows["detections"]:
+            if detection["reviewed_by"] in removed_user_ids:
+                detection["reviewed_by"] = None
+        for table in ("sessions", "api_tokens", "auth_throttle", "audit_log"):
+            rows.setdefault(table, [])
     return rows
 
 
@@ -647,3 +673,48 @@ class TestUpgrade:
         ):
             assert after[table] == before[table], f"{table} changed during upgrade"
         assert await problems_at_head(path, expected_at_head(before, 2)) == []
+
+    async def test_0004_preserves_argon2id_users_while_removing_legacy_hashes(
+        self, tmp_path: Path
+    ) -> None:
+        """0004 deletes non-Argon2id users (bcrypt/plain) and preserves Argon2id rows."""
+        path = tmp_path / "mixed_users.db"
+        build(path, 3)
+        argon2_hash = (
+            "$argon2id$v=19$m=65536,t=3,p=4$Zml4dHVyZS1zYWx0LW5vdC1yZWFs"
+            "$Zml4dHVyZS1oYXNoLW5vdC1hLXBhc3N3b3Jk"
+        )
+        connection = connect(path)
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(
+                "INSERT INTO users (id, username, password_hash, active, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, 1764547200000010, 1764547200000011)",
+                ("019ad5c00000700080000000000000aa", "kept-user", argon2_hash),
+            )
+            connection.execute(
+                "INSERT INTO users (id, username, password_hash, active, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, 1764547200000012, 1764547200000013)",
+                (
+                    "019ad5c00000700080000000000000bb",
+                    "legacy-bcrypt",
+                    "$2b$12$fakelegacybcrypthashvalue0000000000000000000000000000",
+                ),
+            )
+            connection.commit()
+            before = table_rows(connection)
+        finally:
+            connection.close()
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (3, SCHEMA_VERSION)
+
+        connection = connect(path)
+        try:
+            after_users = table_rows(connection)["users"]
+        finally:
+            connection.close()
+
+        assert [row["username"] for row in after_users] == ["kept-user"]
+        assert after_users[0]["password_hash"] == argon2_hash
+        assert await problems_at_head(path, expected_at_head(before, 3)) == []
