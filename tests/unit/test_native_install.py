@@ -8,16 +8,19 @@ Runs entirely unprivileged against a temporary ``--root`` directory and fake
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import platform
+import pwd
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -31,6 +34,151 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 import build_release  # noqa: E402
+
+
+def _forbid_root_writes_below(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> None:
+    """Fail immediately if the root process (main thread) mutates any path below ``data_root``."""
+    main_thread = threading.current_thread()
+    data_str = os.path.normpath(str(data_root))
+    try:
+        data_real = os.path.realpath(data_root)
+    except OSError:
+        data_real = data_str
+
+    def _is_below(path: Any) -> bool:
+        if isinstance(path, int):
+            return False
+        try:
+            raw = os.fspath(path)
+        except TypeError:
+            return False
+        p_str = os.path.normpath(
+            raw.decode("utf-8", "surrogateescape") if isinstance(raw, bytes) else raw
+        )
+        if p_str == data_str or p_str.startswith(data_str + os.sep):
+            return True
+        try:
+            p_real = os.path.realpath(p_str)
+            if p_real == data_real or p_real.startswith(data_real + os.sep):
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _guard(op: str, *paths: Any) -> None:
+        if threading.current_thread() is not main_thread:
+            return
+        for p in paths:
+            if _is_below(p):
+                raise AssertionError(f"root process performed {op} below data_root: {p}")
+
+    real_open = builtins.open
+    real_io_open = io.open
+    real_os_open = os.open
+    real_mkdir = os.mkdir
+    real_makedirs = os.makedirs
+    real_path_mkdir = Path.mkdir
+    real_chmod = os.chmod
+    real_path_chmod = Path.chmod
+    real_chown = os.chown
+    real_replace = os.replace
+    real_rename = os.rename
+    real_path_replace = Path.replace
+    real_path_rename = Path.rename
+    real_unlink = os.unlink
+    real_remove = os.remove
+    real_path_unlink = Path.unlink
+    real_path_open = Path.open
+
+    def _w_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"open({mode!r})", file)
+        return real_open(file, mode, *args, **kwargs)
+
+    def _w_io_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"io.open({mode!r})", file)
+        return real_io_open(file, mode, *args, **kwargs)
+
+    def _w_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            _guard("os.open(write)", path)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def _w_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.mkdir", path)
+        real_mkdir(path, *args, **kwargs)
+
+    def _w_makedirs(name: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.makedirs", name)
+        real_makedirs(name, *args, **kwargs)
+
+    def _w_path_mkdir(self_p: Path, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.mkdir", self_p)
+        real_path_mkdir(self_p, *args, **kwargs)
+
+    def _w_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        _guard("os.chmod", path)
+        real_chmod(path, mode, *args, **kwargs)
+
+    def _w_path_chmod(self_p: Path, mode: int, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.chmod", self_p)
+        real_path_chmod(self_p, mode, *args, **kwargs)
+
+    def _w_chown(path: Any, uid: int, gid: int, *args: Any, **kwargs: Any) -> None:
+        _guard("os.chown", path)
+        real_chown(path, uid, gid, *args, **kwargs)
+
+    def _w_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.replace", src, dst)
+        real_replace(src, dst, *args, **kwargs)
+
+    def _w_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.rename", src, dst)
+        real_rename(src, dst, *args, **kwargs)
+
+    def _w_path_replace(self_p: Path, target: Any) -> Path:
+        _guard("Path.replace", self_p, target)
+        return real_path_replace(self_p, target)
+
+    def _w_path_rename(self_p: Path, target: Any) -> Path:
+        _guard("Path.rename", self_p, target)
+        return real_path_rename(self_p, target)
+
+    def _w_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.unlink", path)
+        real_unlink(path, *args, **kwargs)
+
+    def _w_remove(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.remove", path)
+        real_remove(path, *args, **kwargs)
+
+    def _w_path_unlink(self_p: Path, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.unlink", self_p)
+        real_path_unlink(self_p, *args, **kwargs)
+
+    def _w_path_open(self_p: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"Path.open({mode!r})", self_p)
+        return real_path_open(self_p, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _w_open)
+    monkeypatch.setattr(io, "open", _w_io_open)
+    monkeypatch.setattr(os, "open", _w_os_open)
+    monkeypatch.setattr(os, "mkdir", _w_mkdir)
+    monkeypatch.setattr(os, "makedirs", _w_makedirs)
+    monkeypatch.setattr(Path, "mkdir", _w_path_mkdir)
+    monkeypatch.setattr(os, "chmod", _w_chmod)
+    monkeypatch.setattr(Path, "chmod", _w_path_chmod)
+    monkeypatch.setattr(os, "chown", _w_chown)
+    monkeypatch.setattr(os, "replace", _w_replace)
+    monkeypatch.setattr(os, "rename", _w_rename)
+    monkeypatch.setattr(Path, "replace", _w_path_replace)
+    monkeypatch.setattr(Path, "rename", _w_path_rename)
+    monkeypatch.setattr(os, "unlink", _w_unlink)
+    monkeypatch.setattr(os, "remove", _w_remove)
+    monkeypatch.setattr(Path, "unlink", _w_path_unlink)
+    monkeypatch.setattr(Path, "open", _w_path_open)
 
 
 def _host_arch_token() -> str:
@@ -1701,3 +1849,82 @@ class TestNativeInstaller:
         with pytest.raises(inst_mod.InstallerError) as bad_exc:
             inst_mod._decompress_zstd(b"bad")
         assert bad_exc.value.code == inst_mod.EXIT_VERIFICATION
+
+    def test_o1_root_delegates_data_root_recorder_mkdir_and_refuses_symlink(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """O-1: install creates <data-root>/recorder as owner and refuses symlinks."""
+        spec = importlib.util.spec_from_file_location("silvasonic_install_o1", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        # 1. Missing <data-root>/recorder is created via runuser as owner, never by root.
+        case1 = tmp_path / "case1"
+        case1.mkdir()
+        root1, data_root1 = _setup_station_root(case1)
+        bin_dir1, log_file1, _ = _install_fake_tools(case1, root=root1)
+        tarball1, rel_id1 = _build_test_tarball(
+            case1, version="0.13.0", commit="1111111111111111111111111111111111111111"
+        )
+        code_env, _ = _run_installer(
+            bin_dir1,
+            [
+                "--root",
+                str(root1),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_env == 0
+        # Unpack once and point current at rel_id1, then remove <data-root>/recorder and run
+        # apply_host_files as faked root with root-write guard active.
+        code_inst, _ = _run_installer(bin_dir1, ["--root", str(root1), "install", str(tarball1)])
+        assert code_inst == 0
+        rec_dir1 = data_root1 / "recorder"
+        assert rec_dir1.is_dir()
+        import shutil as _shutil
+
+        _shutil.rmtree(rec_dir1)
+        assert not rec_dir1.exists()
+
+        env1 = inst_mod.read_station_env(root1)
+        owner1 = inst_mod.resolve_data_root_owner(root1, env1.data_root)
+        monkeypatch.setattr(inst_mod.os, "geteuid", lambda: 0)
+        monkeypatch.setenv("PATH", f"{bin_dir1}{os.pathsep}{os.environ.get('PATH', '')}")
+        _forbid_root_writes_below(monkeypatch, data_root1)
+
+        inst_mod.apply_host_files(root1, env1, owner1, dry_run=False, release_id_override=rel_id1)
+        assert rec_dir1.is_dir() and not rec_dir1.is_symlink()
+        assert (rec_dir1.stat().st_mode & 0o777) == 0o755
+        owner_user = pwd.getpwuid(data_root1.stat().st_uid).pw_name
+        calls1 = [
+            json.loads(line)
+            for line in log_file1.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(
+            c["tool"] == "runuser" and c["args"][:2] == ["-u", owner_user] and "-c" in c["args"]
+            for c in calls1
+        )
+
+        # 2. Symlink at <data-root>/recorder -> victim outside data_root is refused; untouched.
+        victim = tmp_path / "victim-dir"
+        victim.mkdir()
+        os.chmod(victim, 0o700)
+        before_victim = victim.stat()
+        rec_dir1.rmdir()
+        rec_dir1.symlink_to(victim)
+
+        with pytest.raises(inst_mod.InstallerError) as sym_exc:
+            inst_mod.apply_host_files(
+                root1, env1, owner1, dry_run=False, release_id_override=rel_id1
+            )
+        assert "symlink" in str(sym_exc.value).lower()
+        assert (victim.stat().st_mode & 0o777) == 0o700
+        assert victim.stat().st_uid == before_victim.st_uid
+        assert list(victim.iterdir()) == []

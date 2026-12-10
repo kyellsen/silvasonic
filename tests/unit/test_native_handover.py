@@ -10,10 +10,12 @@ a real local ``http.server`` mimicking the Station API (including ETag /
 from __future__ import annotations
 
 import ast
+import builtins
 import datetime as dt
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import platform
@@ -38,6 +40,180 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 import build_release  # noqa: E402
+
+
+def _forbid_root_writes_below(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> None:
+    """Fail immediately if the root process (main thread) mutates any path below ``data_root``."""
+    main_thread = threading.current_thread()
+    data_str = os.path.normpath(str(data_root))
+    try:
+        data_real = os.path.realpath(data_root)
+    except OSError:
+        data_real = data_str
+
+    def _is_below(path: Any) -> bool:
+        if isinstance(path, int):
+            return False
+        try:
+            raw = os.fspath(path)
+        except TypeError:
+            return False
+        p_str = os.path.normpath(
+            raw.decode("utf-8", "surrogateescape") if isinstance(raw, bytes) else raw
+        )
+        if p_str == data_str or p_str.startswith(data_str + os.sep):
+            return True
+        try:
+            p_real = os.path.realpath(p_str)
+            if p_real == data_real or p_real.startswith(data_real + os.sep):
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _guard(op: str, *paths: Any) -> None:
+        if threading.current_thread() is not main_thread:
+            return
+        for p in paths:
+            if _is_below(p):
+                raise AssertionError(f"root process performed {op} below data_root: {p}")
+
+    real_open = builtins.open
+    real_io_open = io.open
+    real_os_open = os.open
+    real_mkdir = os.mkdir
+    real_makedirs = os.makedirs
+    real_path_mkdir = Path.mkdir
+    real_chmod = os.chmod
+    real_path_chmod = Path.chmod
+    real_chown = os.chown
+    real_replace = os.replace
+    real_rename = os.rename
+    real_path_replace = Path.replace
+    real_path_rename = Path.rename
+    real_unlink = os.unlink
+    real_remove = os.remove
+    real_path_unlink = Path.unlink
+    real_path_open = Path.open
+
+    def _w_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"open({mode!r})", file)
+        return real_open(file, mode, *args, **kwargs)
+
+    def _w_io_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"io.open({mode!r})", file)
+        return real_io_open(file, mode, *args, **kwargs)
+
+    def _w_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        write_mask = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        if flags & write_mask:
+            _guard("os.open(write)", path)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def _w_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.mkdir", path)
+        real_mkdir(path, *args, **kwargs)
+
+    def _w_makedirs(name: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.makedirs", name)
+        real_makedirs(name, *args, **kwargs)
+
+    def _w_path_mkdir(self_p: Path, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.mkdir", self_p)
+        real_path_mkdir(self_p, *args, **kwargs)
+
+    def _w_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        _guard("os.chmod", path)
+        real_chmod(path, mode, *args, **kwargs)
+
+    def _w_path_chmod(self_p: Path, mode: int, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.chmod", self_p)
+        real_path_chmod(self_p, mode, *args, **kwargs)
+
+    def _w_chown(path: Any, uid: int, gid: int, *args: Any, **kwargs: Any) -> None:
+        _guard("os.chown", path)
+        real_chown(path, uid, gid, *args, **kwargs)
+
+    def _w_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.replace", src, dst)
+        real_replace(src, dst, *args, **kwargs)
+
+    def _w_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.rename", src, dst)
+        real_rename(src, dst, *args, **kwargs)
+
+    def _w_path_replace(self_p: Path, target: Any) -> Path:
+        _guard("Path.replace", self_p, target)
+        return real_path_replace(self_p, target)
+
+    def _w_path_rename(self_p: Path, target: Any) -> Path:
+        _guard("Path.rename", self_p, target)
+        return real_path_rename(self_p, target)
+
+    def _w_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.unlink", path)
+        real_unlink(path, *args, **kwargs)
+
+    def _w_remove(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.remove", path)
+        real_remove(path, *args, **kwargs)
+
+    def _w_path_unlink(self_p: Path, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.unlink", self_p)
+        real_path_unlink(self_p, *args, **kwargs)
+
+    def _w_path_open(self_p: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"Path.open({mode!r})", self_p)
+        return real_path_open(self_p, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _w_open)
+    monkeypatch.setattr(io, "open", _w_io_open)
+    monkeypatch.setattr(os, "open", _w_os_open)
+    monkeypatch.setattr(os, "mkdir", _w_mkdir)
+    monkeypatch.setattr(os, "makedirs", _w_makedirs)
+    monkeypatch.setattr(Path, "mkdir", _w_path_mkdir)
+    monkeypatch.setattr(os, "chmod", _w_chmod)
+    monkeypatch.setattr(Path, "chmod", _w_path_chmod)
+    monkeypatch.setattr(os, "chown", _w_chown)
+    monkeypatch.setattr(os, "replace", _w_replace)
+    monkeypatch.setattr(os, "rename", _w_rename)
+    monkeypatch.setattr(Path, "replace", _w_path_replace)
+    monkeypatch.setattr(Path, "rename", _w_path_rename)
+    monkeypatch.setattr(os, "unlink", _w_unlink)
+    monkeypatch.setattr(os, "remove", _w_remove)
+    monkeypatch.setattr(Path, "unlink", _w_path_unlink)
+    monkeypatch.setattr(Path, "open", _w_path_open)
+
+
+def _forward_args_for_harness(h: _HandoverHarness) -> Any:
+    parser = handover.build_parser()
+    return parser.parse_args(
+        [
+            "--root",
+            str(h.root),
+            "--api-url",
+            h.api.url,
+            "--data-root",
+            h.data_root_host,
+            "--install-script",
+            str(_ROOT / "deploy" / "native" / "install.py"),
+            "--accept-script",
+            str(h.fake_accept),
+            "forward",
+            str(h.tarball),
+            "--microphone",
+            h.mic_id,
+            "--config",
+            str(h.config_src),
+            "--accept-window",
+            "0",
+            "--abort-after",
+            "5",
+        ]
+    )
 
 
 def _load_handover_module() -> Any:
@@ -1604,74 +1780,227 @@ class TestNativeHandover:
         after_f = handover._segment_bounds(ws_flac)
         assert handover._measure_switch_gap_s(before_f, after_f) == pytest.approx(10.0, abs=0.1)
 
-    def test_step6_chowns_and_chmods_both_config_parent_and_recorder_dir(
+    def test_o1_step6_and_back_delegate_below_data_root_without_root_writes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """O-1: Running as root never writes, mkdirs, chmods, chowns, or renames below data_root."""
         h = _HandoverHarness(tmp_path)
         try:
             assert not (h.data_root / "config").exists()
-            chown_calls: list[tuple[Path, int, int]] = []
-            chmod_calls: list[tuple[Path, int]] = []
-
-            def _rec_chown(path: Any, uid: int, gid: int) -> None:
-                chown_calls.append((Path(path), uid, gid))
-
-            real_chmod = os.chmod
-
-            def _rec_chmod(path: Any, mode: int) -> None:
-                chmod_calls.append((Path(path), mode))
-                real_chmod(path, mode)
-
             monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
-            monkeypatch.setattr(handover.os, "chown", _rec_chown)
-            monkeypatch.setattr(handover.os, "chmod", _rec_chmod)
             monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            _forbid_root_writes_below(monkeypatch, h.data_root)
 
-            parser = handover.build_parser()
-            args = parser.parse_args(
-                [
-                    "--root",
-                    str(h.root),
-                    "--api-url",
-                    h.api.url,
-                    "--data-root",
-                    h.data_root_host,
-                    "--install-script",
-                    str(_ROOT / "deploy" / "native" / "install.py"),
-                    "--accept-script",
-                    str(h.fake_accept),
-                    "forward",
-                    str(h.tarball),
-                    "--microphone",
-                    h.mic_id,
-                    "--config",
-                    str(h.config_src),
-                    "--accept-window",
-                    "0",
-                    "--abort-after",
-                    "5",
-                ]
-            )
-            code, out = handover.cmd_forward(args)
+            code, out = handover.cmd_forward(_forward_args_for_harness(h))
             assert code == 0, out
 
             config_parent = h.data_root / "config"
             recorder_dir = config_parent / "recorder"
-            owner_stat = h.data_root.stat()
+            placed = recorder_dir / f"{h.mic_id}.json"
+            assert config_parent.is_dir() and not config_parent.is_symlink()
+            assert recorder_dir.is_dir() and not recorder_dir.is_symlink()
+            assert placed.is_file() and not placed.is_symlink()
+            assert (config_parent.stat().st_mode & 0o777) == 0o755
+            assert (recorder_dir.stat().st_mode & 0o777) == 0o755
+            assert (placed.stat().st_mode & 0o777) == 0o644
+            assert json.loads(placed.read_text(encoding="utf-8"))["instance_id"] == h.mic_id
 
-            chowned_paths = {p: (u, g) for p, u, g in chown_calls}
-            assert chowned_paths.get(config_parent) == (owner_stat.st_uid, owner_stat.st_gid)
-            assert chowned_paths.get(recorder_dir) == (owner_stat.st_uid, owner_stat.st_gid)
+            # Verify runuser was invoked for placing the config file as the data root owner.
+            owner_user = pwd.getpwuid(h.data_root.stat().st_uid).pw_name
+            runuser_calls = [c for c in h.read_calls() if c["tool"] == "runuser"]
             assert any(
-                p.parent == recorder_dir and p.name.startswith(f".{h.mic_id}.json.tmp.")
-                for p in chowned_paths
+                c["args"][:2] == ["-u", owner_user] and "-c" in c["args"] for c in runuser_calls
             )
 
-            chmodded = {p: m for p, m in chmod_calls}
-            assert chmodded.get(config_parent) == 0o755
-            assert chmodded.get(recorder_dir) == 0o755
+            # Back also delegates the rename below data_root to the owner (no root os.replace).
+            back_res = handover._do_back(
+                root=h.root,
+                api_url=h.api.url,
+                data_root_arg=h.data_root_host,
+                runtime_path_arg="/run/silvasonic",
+                mic_id=h.mic_id,
+                wait_recording=False,
+                wait_timeout_s=5.0,
+                dry_run=False,
+            )
+            assert back_res["ok"] is True
+            assert not placed.exists()
+            disabled_copies = list(recorder_dir.glob(f"{h.mic_id}.json.disabled-*"))
+            assert len(disabled_copies) == 1
+            assert json.loads(disabled_copies[0].read_text(encoding="utf-8"))["instance_id"] == (
+                h.mic_id
+            )
         finally:
             h.close()
+
+    def test_o1_step6_refuses_symlink_on_config_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """O-1 (repro r1a): symlink at <data-root>/config is refused; target outside untouched."""
+        h = _HandoverHarness(tmp_path)
+        try:
+            victim = tmp_path / "victim-root-owned-dir"
+            victim.mkdir()
+            os.chmod(victim, 0o700)
+            before_stat = victim.stat()
+            (h.data_root / "config").symlink_to(victim)
+
+            chowned: list[str] = []
+            monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(
+                handover.os, "chown", lambda p, _u, _g: chowned.append(os.path.realpath(p))
+            )
+            monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            code, out = handover.cmd_forward(_forward_args_for_harness(h))
+            assert code != 0, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "place_config"
+            assert "symlink" in out["error"].lower()
+            assert "config" in out["error"]
+            assert chowned == []
+            after_stat = victim.stat()
+            assert (after_stat.st_mode & 0o777) == 0o700
+            assert after_stat.st_uid == before_stat.st_uid
+            assert list(victim.iterdir()) == []
+        finally:
+            h.close()
+
+    def test_o1_step6_refuses_symlink_on_config_recorder_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """O-1: symlink at <data-root>/config/recorder is refused; target outside untouched."""
+        h = _HandoverHarness(tmp_path)
+        try:
+            victim = tmp_path / "victim-recorder-dir"
+            victim.mkdir()
+            os.chmod(victim, 0o700)
+            before_stat = victim.stat()
+            (h.data_root / "config").mkdir()
+            (h.data_root / "config" / "recorder").symlink_to(victim)
+
+            chowned: list[str] = []
+            monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(
+                handover.os, "chown", lambda p, _u, _g: chowned.append(os.path.realpath(p))
+            )
+            monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            code, out = handover.cmd_forward(_forward_args_for_harness(h))
+            assert code != 0, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "place_config"
+            assert "symlink" in out["error"].lower()
+            assert "recorder" in out["error"]
+            assert chowned == []
+            after_stat = victim.stat()
+            assert (after_stat.st_mode & 0o777) == 0o700
+            assert after_stat.st_uid == before_stat.st_uid
+            assert list(victim.iterdir()) == []
+        finally:
+            h.close()
+
+    def test_o1_step6_refuses_symlink_at_temp_name_and_ignores_predictable_pid_symlink(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """O-1 (repro r1b + exact tmp symlink + target symlink): unpredictable exclusive tmp."""
+        # 1. Repro r1b turned around: predictable .<id>.json.tmp.<pid> symlink is never followed.
+        h1 = _HandoverHarness(tmp_path / "pid-symlink")
+        try:
+            victim1 = tmp_path / "victim-shadow-1"
+            victim1.write_text("root:SECRET-HASH:1\n", encoding="utf-8")
+            os.chmod(victim1, 0o600)
+            before1 = victim1.stat()
+            cfg_dir1 = h1.data_root / "config" / "recorder"
+            cfg_dir1.mkdir(parents=True)
+            (cfg_dir1 / f".{h1.mic_id}.json.tmp.{os.getpid()}").symlink_to(victim1)
+
+            chowned1: list[str] = []
+            monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(
+                handover.os, "chown", lambda p, _u, _g: chowned1.append(os.path.realpath(p))
+            )
+            monkeypatch.setenv("PATH", f"{h1.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            code1, out1 = handover.cmd_forward(_forward_args_for_harness(h1))
+            assert code1 == 0, out1
+            assert chowned1 == []
+            assert victim1.read_text(encoding="utf-8") == "root:SECRET-HASH:1\n"
+            assert (victim1.stat().st_mode & 0o777) == 0o600
+            assert victim1.stat().st_uid == before1.st_uid
+            assert (cfg_dir1 / f"{h1.mic_id}.json").is_file()
+        finally:
+            h1.close()
+
+        # 2. Symlink planted at the exact temporary name -> O_CREAT|O_EXCL|O_NOFOLLOW refuses.
+        h2 = _HandoverHarness(tmp_path / "exact-tmp-symlink")
+        try:
+            victim2 = tmp_path / "victim-shadow-2"
+            victim2.write_text("root:SECRET-HASH:2\n", encoding="utf-8")
+            os.chmod(victim2, 0o600)
+            before2 = victim2.stat()
+            cfg_dir2 = h2.data_root / "config" / "recorder"
+            cfg_dir2.mkdir(parents=True)
+            planted_tmp = f".{h2.mic_id}.json.tmp.planted"
+            (cfg_dir2 / planted_tmp).symlink_to(victim2)
+            (cfg_dir2 / f".{h2.mic_id}.json.tmp.{os.getpid()}").symlink_to(victim2)
+
+            chowned2: list[str] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(handover.os, "geteuid", lambda: 0)
+                mp.setattr(
+                    handover.os, "chown", lambda p, _u, _g: chowned2.append(os.path.realpath(p))
+                )
+                mp.setattr(
+                    handover,
+                    "_generate_tmp_name",
+                    lambda _name, fixed=planted_tmp: fixed,
+                    raising=False,
+                )
+                mp.setenv("PATH", f"{h2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+                code2, out2 = handover.cmd_forward(_forward_args_for_harness(h2))
+            assert code2 != 0, out2
+            assert out2["ok"] is False
+            assert out2["failed_step"] == "place_config"
+            assert "symlink" in out2["error"].lower()
+            assert chowned2 == []
+            assert victim2.read_text(encoding="utf-8") == "root:SECRET-HASH:2\n"
+            assert (victim2.stat().st_mode & 0o777) == 0o600
+            assert victim2.stat().st_uid == before2.st_uid
+        finally:
+            h2.close()
+
+        # 3. Symlink planted at the final config file target -> refused, victim untouched.
+        h3 = _HandoverHarness(tmp_path / "target-symlink")
+        try:
+            victim3 = tmp_path / "victim-shadow-3"
+            victim3.write_text("root:SECRET-HASH:3\n", encoding="utf-8")
+            os.chmod(victim3, 0o600)
+            before3 = victim3.stat()
+            cfg_dir3 = h3.data_root / "config" / "recorder"
+            cfg_dir3.mkdir(parents=True)
+            (cfg_dir3 / f"{h3.mic_id}.json").symlink_to(victim3)
+
+            chowned3: list[str] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(handover.os, "geteuid", lambda: 0)
+                mp.setattr(
+                    handover.os, "chown", lambda p, _u, _g: chowned3.append(os.path.realpath(p))
+                )
+                mp.setenv("PATH", f"{h3.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+                code3, out3 = handover.cmd_forward(_forward_args_for_harness(h3))
+            assert code3 != 0, out3
+            assert out3["ok"] is False
+            assert out3["failed_step"] == "place_config"
+            assert "symlink" in out3["error"].lower()
+            assert chowned3 == []
+            assert victim3.read_text(encoding="utf-8") == "root:SECRET-HASH:3\n"
+            assert (victim3.stat().st_mode & 0o777) == 0o600
+            assert victim3.stat().st_uid == before3.st_uid
+        finally:
+            h3.close()
 
     def test_wal_check_and_dry_run_preserve_tree_and_root_delegates_db_reads_to_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

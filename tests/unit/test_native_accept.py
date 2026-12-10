@@ -9,10 +9,12 @@ SQLite database opened read-only, fake ``systemctl``, and a fake
 from __future__ import annotations
 
 import ast
+import builtins
 import datetime as dt
 import hashlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import pwd
@@ -31,6 +33,151 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _ACCEPT_SCRIPT = _ROOT / "deploy" / "native" / "accept_recorder.py"
+
+
+def _forbid_root_writes_below(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> None:
+    """Fail immediately if the root process (main thread) mutates any path below ``data_root``."""
+    main_thread = threading.current_thread()
+    data_str = os.path.normpath(str(data_root))
+    try:
+        data_real = os.path.realpath(data_root)
+    except OSError:
+        data_real = data_str
+
+    def _is_below(path: Any) -> bool:
+        if isinstance(path, int):
+            return False
+        try:
+            raw = os.fspath(path)
+        except TypeError:
+            return False
+        p_str = os.path.normpath(
+            raw.decode("utf-8", "surrogateescape") if isinstance(raw, bytes) else raw
+        )
+        if p_str == data_str or p_str.startswith(data_str + os.sep):
+            return True
+        try:
+            p_real = os.path.realpath(p_str)
+            if p_real == data_real or p_real.startswith(data_real + os.sep):
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _guard(op: str, *paths: Any) -> None:
+        if threading.current_thread() is not main_thread:
+            return
+        for p in paths:
+            if _is_below(p):
+                raise AssertionError(f"root process performed {op} below data_root: {p}")
+
+    real_open = builtins.open
+    real_io_open = io.open
+    real_os_open = os.open
+    real_mkdir = os.mkdir
+    real_makedirs = os.makedirs
+    real_path_mkdir = Path.mkdir
+    real_chmod = os.chmod
+    real_path_chmod = Path.chmod
+    real_chown = os.chown
+    real_replace = os.replace
+    real_rename = os.rename
+    real_path_replace = Path.replace
+    real_path_rename = Path.rename
+    real_unlink = os.unlink
+    real_remove = os.remove
+    real_path_unlink = Path.unlink
+    real_path_open = Path.open
+
+    def _w_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"open({mode!r})", file)
+        return real_open(file, mode, *args, **kwargs)
+
+    def _w_io_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"io.open({mode!r})", file)
+        return real_io_open(file, mode, *args, **kwargs)
+
+    def _w_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            _guard("os.open(write)", path)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    def _w_mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.mkdir", path)
+        real_mkdir(path, *args, **kwargs)
+
+    def _w_makedirs(name: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.makedirs", name)
+        real_makedirs(name, *args, **kwargs)
+
+    def _w_path_mkdir(self_p: Path, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.mkdir", self_p)
+        real_path_mkdir(self_p, *args, **kwargs)
+
+    def _w_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        _guard("os.chmod", path)
+        real_chmod(path, mode, *args, **kwargs)
+
+    def _w_path_chmod(self_p: Path, mode: int, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.chmod", self_p)
+        real_path_chmod(self_p, mode, *args, **kwargs)
+
+    def _w_chown(path: Any, uid: int, gid: int, *args: Any, **kwargs: Any) -> None:
+        _guard("os.chown", path)
+        real_chown(path, uid, gid, *args, **kwargs)
+
+    def _w_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.replace", src, dst)
+        real_replace(src, dst, *args, **kwargs)
+
+    def _w_rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.rename", src, dst)
+        real_rename(src, dst, *args, **kwargs)
+
+    def _w_path_replace(self_p: Path, target: Any) -> Path:
+        _guard("Path.replace", self_p, target)
+        return real_path_replace(self_p, target)
+
+    def _w_path_rename(self_p: Path, target: Any) -> Path:
+        _guard("Path.rename", self_p, target)
+        return real_path_rename(self_p, target)
+
+    def _w_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.unlink", path)
+        real_unlink(path, *args, **kwargs)
+
+    def _w_remove(path: Any, *args: Any, **kwargs: Any) -> None:
+        _guard("os.remove", path)
+        real_remove(path, *args, **kwargs)
+
+    def _w_path_unlink(self_p: Path, *args: Any, **kwargs: Any) -> None:
+        _guard("Path.unlink", self_p)
+        real_path_unlink(self_p, *args, **kwargs)
+
+    def _w_path_open(self_p: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if any(ch in mode for ch in ("w", "a", "x", "+")):
+            _guard(f"Path.open({mode!r})", self_p)
+        return real_path_open(self_p, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _w_open)
+    monkeypatch.setattr(io, "open", _w_io_open)
+    monkeypatch.setattr(os, "open", _w_os_open)
+    monkeypatch.setattr(os, "mkdir", _w_mkdir)
+    monkeypatch.setattr(os, "makedirs", _w_makedirs)
+    monkeypatch.setattr(Path, "mkdir", _w_path_mkdir)
+    monkeypatch.setattr(os, "chmod", _w_chmod)
+    monkeypatch.setattr(Path, "chmod", _w_path_chmod)
+    monkeypatch.setattr(os, "chown", _w_chown)
+    monkeypatch.setattr(os, "replace", _w_replace)
+    monkeypatch.setattr(os, "rename", _w_rename)
+    monkeypatch.setattr(Path, "replace", _w_path_replace)
+    monkeypatch.setattr(Path, "rename", _w_path_rename)
+    monkeypatch.setattr(os, "unlink", _w_unlink)
+    monkeypatch.setattr(os, "remove", _w_remove)
+    monkeypatch.setattr(Path, "unlink", _w_path_unlink)
+    monkeypatch.setattr(Path, "open", _w_path_open)
 
 
 def _seg_stem(start: dt.datetime, duration_s: int, run_id: str, seq: int) -> str:
@@ -2290,3 +2437,114 @@ class TestNativeAcceptRecorder:
         assert code2 == 1
         assert "error_type" not in out2
         assert _check_map(out2)["fault_usb_unbind"]["ok"] is False
+
+    def test_o1_root_delegates_config_writes_below_data_root_and_refuses_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """O-1: Root never writes/unlinks/chmods below data_root; symlinks and tmp refused."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_o1", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+        env = _FakeStationEnv(tmp_path / "root-write")
+        runuser_log = tmp_path / "runuser.log"
+        fake_runuser = env.bin_dir / "runuser"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            f"with Path({str(runuser_log)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "cmd = args[args.index('--') + 1:]\n"
+            "proc = subprocess.run(cmd, check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+        owner_user = pwd.getpwuid(env.data_root.stat().st_uid).pw_name
+
+        # 1. Under faked geteuid()==0 + root-write guard, _atomic_write_text delegates to owner.
+        monkeypatch.setattr(accept_mod.os, "geteuid", lambda: 0)
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        _forbid_root_writes_below(monkeypatch, env.data_root)
+
+        victim_pid = tmp_path / "victim-pid-tmp"
+        victim_pid.write_text("SECRET-PID\n", encoding="utf-8")
+        os.chmod(victim_pid, 0o600)
+        before_pid = victim_pid.stat()
+        (env.config_file.parent / f".{env.config_file.name}.tmp.{os.getpid()}").symlink_to(
+            victim_pid
+        )
+
+        orig_text = env.config_file.read_text(encoding="utf-8")
+        updated_text = orig_text.replace('"revision": 1', '"revision": 2')
+        accept_mod._atomic_write_text(env.config_file, updated_text)
+        assert '"revision": 2' in env.config_file.read_text(encoding="utf-8")
+        assert victim_pid.read_text(encoding="utf-8") == "SECRET-PID\n"
+        assert (victim_pid.stat().st_mode & 0o777) == 0o600
+        assert victim_pid.stat().st_uid == before_pid.st_uid
+        logged = [json.loads(line) for line in runuser_log.read_text(encoding="utf-8").splitlines()]
+        assert any(args[:2] == ["-u", owner_user] and "-c" in args for args in logged)
+
+        # 2. Symlink at exact temp name is refused by O_CREAT|O_EXCL|O_NOFOLLOW.
+        victim_tmp = tmp_path / "victim-exact-tmp"
+        victim_tmp.write_text("SECRET-EXACT\n", encoding="utf-8")
+        os.chmod(victim_tmp, 0o600)
+        planted = f".{env.config_file.name}.tmp.planted"
+        (env.config_file.parent / planted).symlink_to(victim_tmp)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                accept_mod, "_generate_tmp_name", lambda _n, fixed=planted: fixed, raising=False
+            )
+            with pytest.raises(RuntimeError, match="symlink"):
+                accept_mod._atomic_write_text(env.config_file, orig_text)
+        assert victim_tmp.read_text(encoding="utf-8") == "SECRET-EXACT\n"
+        assert (victim_tmp.stat().st_mode & 0o777) == 0o600
+
+        # 3. Symlink at config target is refused without touching target outside data_root.
+        env2 = _FakeStationEnv(tmp_path / "symlink-config")
+        victim_cfg = tmp_path / "victim-cfg-target"
+        victim_cfg.write_text("SECRET-CFG\n", encoding="utf-8")
+        os.chmod(victim_cfg, 0o600)
+        # Swap config_file to a symlink before installing root-write guard on env2.data_root.
+        cfg_sym = env2.config_file
+        cfg_sym.unlink()
+        cfg_sym.symlink_to(victim_cfg)
+        _forbid_root_writes_below(monkeypatch, env2.data_root)
+        with pytest.raises(RuntimeError, match="symlink"):
+            accept_mod._atomic_write_text(cfg_sym, orig_text)
+        assert victim_cfg.read_text(encoding="utf-8") == "SECRET-CFG\n"
+        assert (victim_cfg.stat().st_mode & 0o777) == 0o600
+
+        # 4. Symlink at <data-root>/config is refused when data_root_dir is traversed.
+        env3 = _FakeStationEnv(tmp_path / "symlink-parent")
+        victim_dir = tmp_path / "victim-cfg-dir"
+        victim_dir.mkdir()
+        os.chmod(victim_dir, 0o700)
+        (victim_dir / "recorder").mkdir()
+        # Replace <data-root>/config with symlink to victim_dir.
+        import shutil as _shutil
+
+        _shutil.rmtree(env3.data_root / "config")
+        (env3.data_root / "config").symlink_to(victim_dir)
+        _forbid_root_writes_below(monkeypatch, env3.data_root)
+        with pytest.raises(RuntimeError, match="symlink"):
+            accept_mod._atomic_write_text(
+                env3.data_root / "config" / "recorder" / f"{env3.instance_id}.json",
+                orig_text,
+                data_root_dir=env3.data_root,
+            )
+        assert (victim_dir.stat().st_mode & 0o777) == 0o700
+        assert list((victim_dir / "recorder").iterdir()) == []
+
+        # 5. _run_fault_config_remove also never unlinks/writes below data_root as root.
+        env4 = _FakeStationEnv(tmp_path / "root-remove")
+        target4 = accept_mod._load_targets(env4.data_root, None)[0]
+        _forbid_root_writes_below(monkeypatch, env4.data_root)
+        res_rm = accept_mod._run_fault_config_remove(
+            env4.root / "run" / "silvasonic", target4, timeout_s=0.1
+        )
+        assert res_rm["name"] == "fault_config_remove"
+        assert target4.config_path.is_file()
