@@ -17,7 +17,6 @@ Design invariants (S-2, B1-F1, B1-F2):
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
 import secrets
 from dataclasses import dataclass
@@ -252,18 +251,22 @@ async def _apply_station_update(db: AsyncSession, patch: v1.StationUpdate, now: 
 
 
 def _delete_setup_code_after_claim(path: Path) -> None:
-    """Delete the spent setup code file after the claim transaction committed."""
+    """Delete the spent setup code file after the claim transaction committed.
+
+    Once the first active admin is committed to SQLite, setup is closed for good.
+    A post-commit unlink failure (for example ``EBUSY`` on a Linux single-file
+    bind mount or ``EROFS``/``EACCES``/``EPERM`` on a read-only mount) is logged
+    and never aborts the already-committed claim or drops the admin's session.
+    """
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:
-        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
-            log.warning(
-                "auth.setup_code_delete_failed",
-                path=str(path),
-                errno=exc.errno,
-            )
-            return
-        raise
+        log.warning(
+            "auth.setup_code_delete_failed",
+            path=str(path),
+            errno=exc.errno,
+            error=exc.__class__.__name__,
+        )
 
 
 async def claim_station(
