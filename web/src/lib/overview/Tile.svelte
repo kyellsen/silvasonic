@@ -27,7 +27,7 @@ let {
 let frame = $derived(
   `flex min-h-32 min-w-0 flex-col gap-2 rounded-xl bg-card p-4 text-card-foreground ring-1 ring-foreground/10 ${
     wide ? "max-sm:col-span-2 max-sm:min-h-0" : ""
-  }`,
+  } ${follows === "now" ? "max-sm:gap-1 max-sm:px-3.5 max-sm:py-2.5" : ""}`,
 );
 </script>
 
