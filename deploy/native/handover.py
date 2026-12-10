@@ -600,7 +600,9 @@ def query_sqlite_ro(
         exec_runner = runner if runner is not None else _sqlite_owner_runner
         payload = json.dumps({"db_path": str(db_path), "queries": queries})
         try:
-            proc = exec_runner(db_uid, db_user, [sys.executable, "-c", _SQLITE_RO_HELPER], payload)
+            proc = exec_runner(
+                db_uid, db_user, [sys.executable, "-I", "-c", _SQLITE_RO_HELPER], payload
+            )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"timed out querying {db_path} as {db_user}") from exc
         if proc.returncode != 0:
@@ -1694,12 +1696,45 @@ def _resolve_alsa_status_paths(root: Path, device_cfg: dict[str, Any]) -> list[P
 
     if kind == "alsa":
         alsa_dev = str(device_cfg.get("alsa_device", ""))
-        match = re.match(r"^(?:plug)?hw:(\d+)(?:,(\d+))?(?:,(\d+))?$", alsa_dev)
-        if match:
-            card = match.group(1)
-            dev = match.group(2) or "0"
-            sub = match.group(3) or "0"
-            return [asound / f"card{card}" / f"pcm{dev}c" / f"sub{sub}" / "status"]
+        prefix_match = re.match(r"^(?:hw|plughw|default|sysdefault|dsnoop):(.+)$", alsa_dev)
+        if prefix_match:
+            tokens = [tok.strip() for tok in prefix_match.group(1).split(",") if tok.strip()]
+            card: str | None = None
+            dev = "0"
+            sub = "0"
+            valid_parse = True
+            if any("=" in tok for tok in tokens):
+                kv: dict[str, str] = {}
+                for tok in tokens:
+                    if "=" not in tok:
+                        valid_parse = False
+                        break
+                    k, v = tok.split("=", 1)
+                    kv[k.upper()] = v
+                card = kv.get("CARD")
+                dev = kv.get("DEV", "0")
+                sub = kv.get("SUBDEV", "0")
+                if not dev.isdigit() or not sub.isdigit():
+                    valid_parse = False
+            elif 1 <= len(tokens) <= 3:
+                card = tokens[0]
+                if len(tokens) >= 2:
+                    dev = tokens[1]
+                if len(tokens) == 3:
+                    sub = tokens[2]
+                if not dev.isdigit() or not sub.isdigit():
+                    valid_parse = False
+            else:
+                valid_parse = False
+
+            if (
+                valid_parse
+                and card is not None
+                and re.fullmatch(r"[A-Za-z0-9_.-]+", card)
+                and card not in (".", "..")
+            ):
+                card_dir_name = f"card{card}" if card.isdigit() else card
+                return [asound / card_dir_name / f"pcm{dev}c" / f"sub{sub}" / "status"]
 
     if kind in ("usb_serial", "usb_port"):
         want_vid = str(device_cfg.get("usb_vendor_id", "")).lower()
