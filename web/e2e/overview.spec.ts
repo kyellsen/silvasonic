@@ -1133,4 +1133,8 @@ test("an info-only alert strip stays neutral instead of styling as a warning", a
   await expect(
     page.getByTestId("overview-alerts-list").getByRole("listitem").first().locator("[data-tone]"),
   ).toHaveAttribute("data-tone", "neutral");
+
+  const badge = page.getByTestId("notifications-badge");
+  await expect(badge).toHaveText("1");
+  await expect(badge).toHaveAttribute("data-severity", "info");
 });
