@@ -2851,3 +2851,39 @@ class TestNativeAcceptRecorder:
         assert res["name"] == "fault_config_remove"
         assert target.config_path.is_file()
         assert seen_ops == ["rename_file", "rename_file"], seen_ops
+
+    @pytest.mark.parametrize(
+        "extra_args",
+        [
+            ["--window-start", "2026-12-10T12:00:00Z"],
+            ["--window-end", "2026-12-10T12:00:10Z"],
+            ["--window-start", "2026-12-10T12:00:10Z", "--window-end", "2026-12-10T12:00:10Z"],
+            ["--window-start", "2026-12-10T12:00:20Z", "--window-end", "2026-12-10T12:00:10Z"],
+            ["--window-start", "not-a-timestamp", "--window-end", "2026-12-10T12:00:10Z"],
+            ["--window-start", "2026-12-10T12:00:00Z", "--window-end", "not-a-timestamp"],
+        ],
+    )
+    def test_f6_window_bounds_validated_as_cli_usage_error_before_any_check(
+        self, tmp_path: Path, extra_args: list[str]
+    ) -> None:
+        """F-6: Partial, inverted, equal, or unparseable window bounds exit 2 before any check."""
+        started = time.monotonic()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(_ACCEPT_SCRIPT),
+                "--root",
+                str(tmp_path / "missing-root"),
+                "--window",
+                "60",
+                *extra_args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        elapsed = time.monotonic() - started
+        assert proc.returncode == 2, f"rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}"
+        assert elapsed < 3.0
+        assert "--window-start" in proc.stderr or "--window-end" in proc.stderr, proc.stderr
