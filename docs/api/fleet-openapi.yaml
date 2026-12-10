@@ -390,7 +390,6 @@ components:
         protocol_version:
           type: integer
           minimum: 1
-          default: 1
           description: Fleet report protocol major version. Optional for stations predating this field (treated as 1). The fleet server accepts the current and the previous protocol version.
         id: {$ref: 'openapi.yaml#/components/schemas/Uuid', description: Chosen by the station. A report delivered twice has no second effect.}
         sent_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: The station clock when the report was sent}
