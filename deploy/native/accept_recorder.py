@@ -20,7 +20,9 @@ import dataclasses
 import datetime as dt
 import hashlib
 import json
+import math
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -28,9 +30,11 @@ import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +53,31 @@ _SEGMENT_RE = re.compile(
     r"(?P<dur>[1-9][0-9]*)s_(?P<run>[0-9a-f]{8})_(?P<seq>[0-9]{8})(?:_unsynced)?\.(?:flac|wav)$"
 )
 _MAX_CONTRACT_VERSION = 1
+
+_HELP_EPILOG = """exit codes:
+  0  all acceptance checks passed
+  1  one or more checks failed, precondition refused, or unexpected internal error (JSON on stdout)
+  2  CLI usage error
+"""
+
+_SQLITE_RO_HELPER = (
+    "import json, sqlite3, sys, urllib.parse\n"
+    "req = json.loads(sys.stdin.read())\n"
+    "uri = 'file:' + urllib.parse.quote(req['db_path']) + '?mode=ro'\n"
+    "conn = sqlite3.connect(uri, uri=True, timeout=5.0)\n"
+    "try:\n"
+    "    conn.execute('PRAGMA query_only = ON')\n"
+    "    conn.execute('PRAGMA busy_timeout = 5000')\n"
+    "    out = [\n"
+    "        [list(r) for r in conn.execute(q['sql'], q.get('params', [])).fetchall()]\n"
+    "        for q in req['queries']\n"
+    "    ]\n"
+    "    print(json.dumps(out))\n"
+    "finally:\n"
+    "    conn.close()\n"
+)
+
+SqliteOwnerRunner = Callable[[int, str, list[str], str], subprocess.CompletedProcess[str]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -234,19 +263,54 @@ def _load_targets(data_root_dir: Path, config_overrides: list[Path] | None) -> l
     return targets
 
 
-def _read_status(runtime_dir: Path, instance_id: str) -> tuple[dict[str, Any] | None, float | None]:
-    """Read ``status.json`` and return ``(document, age_seconds)``."""
-    path = runtime_dir / instance_id / "status.json"
-    if not path.is_file():
-        return None, None
+def read_and_validate_status(
+    status_path: Path,
+    *,
+    expected_instance_id: str | None = None,
+) -> tuple[dict[str, Any] | None, float | None, str | None]:
+    """Read and validate one ``status.json`` against the ``service-status`` contract."""
+    if not status_path.is_file():
+        return None, None, "status_file_missing"
     try:
-        st = path.stat()
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return None, None
-    if not isinstance(doc, dict):
-        return None, None
+        st = status_path.stat()
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, None, f"status_unreadable ({exc})"
     age_s = max(0.0, time.time() - st.st_mtime)
+    if not isinstance(doc, dict):
+        return None, age_s, f"status_not_json_object (got {type(doc).__name__})"
+    cv = doc.get("contract_version", 1)
+    if isinstance(cv, bool) or not isinstance(cv, int) or cv < 1 or cv > _MAX_CONTRACT_VERSION:
+        return None, age_s, f"status_invalid_contract_version ({cv!r})"
+    ts = doc.get("timestamp")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return None, age_s, f"status_invalid_timestamp ({ts!r})"
+    interval_raw = doc.get("interval_s")
+    if interval_raw is not None and (
+        isinstance(interval_raw, bool)
+        or not isinstance(interval_raw, (int, float))
+        or not math.isfinite(interval_raw)
+        or interval_raw <= 0
+    ):
+        return None, age_s, f"status_invalid_interval_s ({interval_raw!r})"
+    if expected_instance_id is not None:
+        actual_inst = doc.get("instance_id")
+        if not isinstance(actual_inst, str) or actual_inst != expected_instance_id:
+            return (
+                None,
+                age_s,
+                "status_instance_id_mismatch "
+                f"(got={actual_inst!r}, expected={expected_instance_id!r})",
+            )
+    return doc, age_s, None
+
+
+def _read_status(runtime_dir: Path, instance_id: str) -> tuple[dict[str, Any] | None, float | None]:
+    """Read and validate ``status.json`` and return ``(document, age_seconds)``."""
+    doc, age_s, _ = read_and_validate_status(
+        runtime_dir / instance_id / "status.json",
+        expected_instance_id=instance_id,
+    )
     return doc, age_s
 
 
@@ -335,7 +399,10 @@ def _check_unit_and_status(
         pid = _parse_int_prop(props.get("MainPID")) or 0
         exe = _read_proc_exe(root, pid)
         exe_ok = _exe_in_release(root, exe, release_id)
-        doc, age_s = _read_status(runtime_dir, target.instance_id)
+        doc, age_s, status_err = read_and_validate_status(
+            runtime_dir / target.instance_id / "status.json",
+            expected_instance_id=target.instance_id,
+        )
 
         unit_issues: list[str] = []
         if not active:
@@ -343,12 +410,14 @@ def _check_unit_and_status(
         if not exe_ok:
             unit_issues.append(f"main process exe {exe!r} is outside release {release_id}")
         if doc is None or age_s is None:
-            unit_issues.append("status.json missing or unreadable")
+            unit_issues.append(status_err or "status.json missing or unreadable")
         else:
-            cv = doc.get("contract_version", 1)
-            if not isinstance(cv, int) or cv > _MAX_CONTRACT_VERSION:
-                unit_issues.append(f"unsupported service-status contract_version={cv!r}")
-            interval_s = float(doc.get("interval_s") or target.heartbeat_interval_s or 10.0)
+            interval_raw = doc.get("interval_s")
+            interval_s = (
+                float(interval_raw)
+                if interval_raw is not None
+                else float(target.heartbeat_interval_s or 10.0)
+            )
             fresh_limit = max(30.0, 3.0 * interval_s)
             if age_s > fresh_limit:
                 unit_issues.append(f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)")
@@ -667,29 +736,106 @@ def _check_stability_and_memory(
     )
 
 
-def _lookup_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> set[str]:
-    """Query ``recordings.raw_path`` from SQLite opened strictly read-only."""
-    if not raw_paths:
-        return set()
+def _sqlite_owner_runner(
+    uid: int,
+    user: str,
+    cmd: list[str],
+    stdin_data: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` as the database owner via ``runuser`` with ``stdin_data``."""
+    exe = shutil.which("runuser")
+    if exe is None:
+        return subprocess.CompletedProcess(
+            ["runuser", "-u", user, "--", *cmd], 127, "", "command not found: runuser"
+        )
+    env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{uid}"}
+    return subprocess.run(
+        [exe, "-u", user, "--", *cmd],
+        input=stdin_data,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15.0,
+        check=False,
+    )
+
+
+def query_sqlite_ro(
+    db_path: Path,
+    queries: list[dict[str, Any]],
+    *,
+    runner: SqliteOwnerRunner | None = None,
+) -> list[list[list[Any]]]:
+    """Execute read-only SQLite queries as the owner of ``db_path`` (never as root).
+
+    When ``os.geteuid()`` differs from the database file owner, delegates the
+    read to a subprocess running as that owner so a root process never opens
+    ``silvasonic.db`` or creates root-owned WAL sidecar files.
+    """
     if not db_path.is_file():
         raise RuntimeError(f"station database not found at {db_path}")
+    st = os.stat(db_path)
+    db_uid = st.st_uid
+    try:
+        db_user = pwd.getpwuid(db_uid).pw_name
+    except KeyError:
+        db_user = str(db_uid)
+
+    euid = os.geteuid()
+    if euid != db_uid:
+        exec_runner = runner if runner is not None else _sqlite_owner_runner
+        payload = json.dumps({"db_path": str(db_path), "queries": queries})
+        try:
+            proc = exec_runner(db_uid, db_user, [sys.executable, "-c", _SQLITE_RO_HELPER], payload)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"timed out querying {db_path} as {db_user}") from exc
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"failed to query {db_path} as {db_user}: {detail}")
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"invalid JSON from sqlite reader on {db_path}: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise RuntimeError(f"unexpected result shape from sqlite reader on {db_path}")
+        return parsed
+
+    if euid == 0:
+        raise RuntimeError(f"refusing to open root-owned database {db_path} as root")
+
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA query_only = ON")
-        found: set[str] = set()
-        chunk_size = 500
-        for idx in range(0, len(raw_paths), chunk_size):
-            batch = raw_paths[idx : idx + chunk_size]
-            placeholders = ",".join("?" for _ in batch)
-            rows = conn.execute(
-                f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders})",
-                batch,
-            ).fetchall()
-            found.update(str(row[0]) for row in rows)
-        return found
+        conn.execute("PRAGMA busy_timeout = 5000")
+        results: list[list[list[Any]]] = []
+        for query in queries:
+            rows = conn.execute(str(query["sql"]), list(query.get("params", []))).fetchall()
+            results.append([list(row) for row in rows])
+        return results
     finally:
         conn.close()
+
+
+def _lookup_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> set[str]:
+    """Query ``recordings.raw_path`` from SQLite opened strictly read-only as DB owner."""
+    if not raw_paths:
+        return set()
+    queries: list[dict[str, Any]] = []
+    chunk_size = 500
+    for idx in range(0, len(raw_paths), chunk_size):
+        batch = raw_paths[idx : idx + chunk_size]
+        placeholders = ",".join("?" for _ in batch)
+        queries.append(
+            {
+                "sql": f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders})",
+                "params": batch,
+            }
+        )
+    found: set[str] = set()
+    for batch_rows in query_sqlite_ro(db_path, queries):
+        found.update(str(row[0]) for row in batch_rows)
+    return found
 
 
 def _lookup_indexed_api(
@@ -828,23 +974,60 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp.unlink()
 
 
-def _entry_files_exist(target: RecorderTarget, entry: dict[str, Any]) -> bool:
-    """Return True iff the raw (and enabled processed) file named by ``entry`` exists on disk."""
+def _entry_files_verify(target: RecorderTarget, entry: dict[str, Any]) -> tuple[bool, str | None]:
+    """Verify raw (and enabled processed) files exist with matching size, SHA-256, and frames."""
     files_obj = entry.get("files")
     if not isinstance(files_obj, dict):
-        return False
-    raw_obj = files_obj.get("raw")
-    if not isinstance(raw_obj, dict) or not isinstance(raw_obj.get("name"), str):
-        return False
-    if not (target.workspace_dir / "data" / "raw" / raw_obj["name"]).is_file():
-        return False
-    if target.processed_enabled:
-        proc_obj = files_obj.get("processed")
-        if not isinstance(proc_obj, dict) or not isinstance(proc_obj.get("name"), str):
-            return False
-        if not (target.workspace_dir / "data" / "processed" / proc_obj["name"]).is_file():
-            return False
-    return True
+        return False, "missing 'files' object in journal entry"
+    streams = ("raw", "processed") if target.processed_enabled else ("raw",)
+    for stream in streams:
+        finfo = files_obj.get(stream)
+        if not isinstance(finfo, dict):
+            return False, f"missing '{stream}' file metadata in journal entry"
+        fname = finfo.get("name")
+        if not isinstance(fname, str) or not fname:
+            return False, f"invalid '{stream}' filename in journal entry"
+        frames = finfo.get("frames")
+        rate = finfo.get("sample_rate_hz")
+        expected_size = finfo.get("size_bytes")
+        expected_sha = finfo.get("sha256")
+        if (
+            isinstance(frames, bool)
+            or not isinstance(frames, int)
+            or frames <= 0
+            or isinstance(rate, bool)
+            or not isinstance(rate, int)
+            or rate <= 0
+        ):
+            return False, f"invalid frames/sample_rate_hz for {stream}/{fname}"
+        if isinstance(expected_size, bool) or not isinstance(expected_size, int):
+            return False, f"invalid size_bytes for {stream}/{fname}"
+        if not isinstance(expected_sha, str) or not expected_sha:
+            return False, f"missing sha256 for {stream}/{fname}"
+        fpath = target.workspace_dir / "data" / stream / fname
+        if not fpath.is_file():
+            return False, f"file {stream}/{fname} missing on disk"
+        actual_size = fpath.stat().st_size
+        if actual_size != expected_size:
+            return (
+                False,
+                f"file {stream}/{fname} size mismatch "
+                f"(journal={expected_size}, disk={actual_size})",
+            )
+        actual_sha = _sha256_file(fpath)
+        if actual_sha != expected_sha.lower():
+            return (
+                False,
+                f"file {stream}/{fname} sha256 mismatch "
+                f"(journal={expected_sha}, disk={actual_sha})",
+            )
+    return True, None
+
+
+def _entry_files_exist(target: RecorderTarget, entry: dict[str, Any]) -> bool:
+    """Return True iff the raw (and enabled processed) files verify against ``entry``."""
+    ok, _ = _entry_files_verify(target, entry)
+    return ok
 
 
 def _run_fault_sigkill(
@@ -854,7 +1037,7 @@ def _run_fault_sigkill(
     target: RecorderTarget,
     timeout_override: float | None,
 ) -> dict[str, Any]:
-    """Kill MainPID once via SIGKILL; verify restart, rescued segment, journal line, and gap."""
+    """Kill MainPID once via SIGKILL; verify restart, rescued segment, and cross-run gap."""
     issues: list[str] = []
     props = _systemctl_show(target.unit, ["MainPID", "RestartUSec"])
     old_pid = _parse_int_prop(props.get("MainPID")) or 0
@@ -866,7 +1049,8 @@ def _run_fault_sigkill(
         }
 
     restart_delay_s = _parse_systemd_duration_s(props.get("RestartUSec", ""), default=5.0)
-    restart_wait_s = timeout_override if timeout_override is not None else (restart_delay_s + 10.0)
+    max_cross_run_gap_s = restart_delay_s + 10.0
+    restart_wait_s = timeout_override if timeout_override is not None else max_cross_run_gap_s
     gap_wait_s = float(target.segment_duration_s) + 10.0
 
     before_status, _ = _read_status(runtime_dir, target.instance_id)
@@ -894,7 +1078,11 @@ def _run_fault_sigkill(
     restarted_ok = False
     new_pid = 0
     rescued = False
-    gap_recorded = False
+    rescue_error: str | None = None
+    next_entry_seen = False
+    gap_ok = False
+    gap_error: str | None = None
+    cross_run_gap_s: float | None = None
 
     while True:
         active = _systemctl_is_active(target.unit)
@@ -920,36 +1108,92 @@ def _run_fault_sigkill(
             gap_deadline = max(restart_deadline, time.monotonic() + gap_wait_s)
 
         after_entries, _ = _load_journal_entries(target.workspace_dir)
-        new_entries = [
-            e
-            for e in after_entries
-            if str(e.get("segment")) not in before_stems and _entry_files_exist(target, e)
-        ]
-        if new_entries:
+
+        # 1. Identify the rescued segment from the killed run.
+        rescued_idx: int | None = None
+        rescued_entry: dict[str, Any] | None = None
+        for idx, entry in enumerate(after_entries):
+            if str(entry.get("segment")) in before_stems:
+                continue
             if before_run_ids:
-                if any(str(e.get("run_id")) in before_run_ids for e in new_entries):
-                    rescued = True
+                if str(entry.get("run_id")) in before_run_ids:
+                    rescued_idx = idx
+                    rescued_entry = entry
             else:
-                # No journal entries existed prior to SIGKILL: a rescued segment started before
-                # the kill (started_at <= kill_utc) with zero gap of its own.
-                for e in new_entries:
-                    started_raw = e.get("started_at")
+                started_raw = entry.get("started_at")
+                if isinstance(started_raw, str):
+                    try:
+                        if _parse_iso_utc(started_raw) <= kill_utc:
+                            rescued_idx = idx
+                            rescued_entry = entry
+                    except ValueError as _exc:
+                        continue
+
+        rescued = False
+        rescue_error = None
+        next_entry_seen = False
+        gap_ok = False
+        gap_error = None
+        cross_run_gap_s = None
+
+        if rescued_entry is not None and rescued_idx is not None:
+            rescued_ok_files, r_err = _entry_files_verify(target, rescued_entry)
+            if rescued_ok_files:
+                rescued = True
+            else:
+                rescue_error = r_err
+
+            # 2 & 3. Inspect the next journal line after the rescued segment.
+            if rescued_idx + 1 < len(after_entries):
+                next_entry = after_entries[rescued_idx + 1]
+                if str(next_entry.get("segment")) not in before_stems:
+                    next_entry_seen = True
+                    killed_run_id = str(rescued_entry.get("run_id", ""))
+                    next_run_id = str(next_entry.get("run_id", ""))
+                    next_seq = next_entry.get("sequence")
+                    next_files_ok, next_files_err = _entry_files_verify(target, next_entry)
+
                     if (
-                        isinstance(started_raw, str)
-                        and _parse_iso_utc(started_raw) <= kill_utc
-                        and int(e.get("frames_lost_before", 0)) == 0
+                        not next_run_id
+                        or next_run_id == killed_run_id
+                        or next_run_id in before_run_ids
                     ):
-                        rescued = True
-                        break
+                        gap_error = (
+                            f"post-restart journal line did not start a new run_id "
+                            f"(killed={killed_run_id!r}, next={next_run_id!r})"
+                        )
+                    elif isinstance(next_seq, bool) or next_seq != 0:
+                        gap_error = (
+                            f"post-restart run first line must have sequence 0, got {next_seq!r}"
+                        )
+                    elif not next_files_ok:
+                        gap_error = (
+                            f"post-restart segment files failed verification: {next_files_err}"
+                        )
+                    else:
+                        rescued_raw = (rescued_entry.get("files") or {}).get("raw") or {}
+                        try:
+                            rescued_start = _parse_iso_utc(str(rescued_entry["started_at"]))
+                            rescued_dur_s = int(rescued_raw["frames"]) / int(
+                                rescued_raw["sample_rate_hz"]
+                            )
+                            killed_end = rescued_start + dt.timedelta(seconds=rescued_dur_s)
+                            next_start = _parse_iso_utc(str(next_entry["started_at"]))
+                            cross_run_gap_s = round((next_start - killed_end).total_seconds(), 3)
+                        except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+                            gap_error = f"cannot compute cross_run_gap_s from journal: {exc}"
+                        else:
+                            if cross_run_gap_s <= 0.0:
+                                gap_error = f"cross_run_gap_s ({cross_run_gap_s:.3f}s) must be > 0"
+                            elif cross_run_gap_s >= max_cross_run_gap_s:
+                                gap_error = (
+                                    f"cross_run_gap_s ({cross_run_gap_s:.3f}s) >= "
+                                    f"RestartUSec + 10s ({max_cross_run_gap_s:.1f}s)"
+                                )
+                            else:
+                                gap_ok = True
 
-            if any(
-                int(e.get("frames_lost_before", 0)) > 0
-                and str(e.get("run_id")) not in before_run_ids
-                for e in new_entries
-            ):
-                gap_recorded = True
-
-        if restarted_ok and rescued and gap_recorded:
+        if restarted_ok and next_entry_seen:
             break
 
         now_mono = time.monotonic()
@@ -965,9 +1209,15 @@ def _run_fault_sigkill(
             f"unit did not return to recording with a new MainPID within {restart_wait_s:.1f}s"
         )
     if not rescued:
-        issues.append("no rescued segment with journal line found after SIGKILL")
-    if not gap_recorded:
-        issues.append("no frames_lost_before > 0 gap recorded in journal after SIGKILL")
+        if rescue_error:
+            issues.append(f"rescued segment failed verification after SIGKILL: {rescue_error}")
+        else:
+            issues.append("no rescued segment with journal line found after SIGKILL")
+    if not gap_ok:
+        if gap_error:
+            issues.append(gap_error)
+        else:
+            issues.append("no post-restart new-run journal line observed after SIGKILL")
 
     return {
         "name": "fault_sigkill",
@@ -977,8 +1227,10 @@ def _run_fault_sigkill(
         "new_pid": new_pid,
         "wait_limit_s": restart_wait_s,
         "gap_wait_limit_s": gap_wait_s,
+        "max_cross_run_gap_s": max_cross_run_gap_s,
+        "cross_run_gap_s": cross_run_gap_s,
         "rescued": rescued,
-        "gap_recorded": gap_recorded,
+        "gap_recorded": gap_ok,
         "issues": issues,
     }
 
@@ -1288,6 +1540,15 @@ def _run_core_round(
                     for fname in (after_processed - before_files[target.instance_id]["processed"])
                     if Path(fname).stem not in before_stem_set
                 }
+            # Close the micro-race where audio files were promoted before the journal
+            # append flushed: re-read the journal once before counting any file as missing.
+            journal_stems = {str(e.get("segment")) for e in win_entries}
+            file_stems = {Path(fname).stem for fname in win_files["raw"]}
+            if target.processed_enabled:
+                file_stems |= {Path(fname).stem for fname in win_files["processed"]}
+            if file_stems - journal_stems:
+                entries, parse_errors = _load_journal_entries(target.workspace_dir)
+                win_entries = [e for e in entries if str(e.get("segment")) not in before_stem_set]
 
         t_issues, t_summary, t_paths = _evaluate_window_for_target(
             target,
@@ -1340,6 +1601,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="accept_recorder.py",
         description="Automated acceptance check for the native Silvasonic Rust Recorder.",
+        epilog=_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--root",
@@ -1434,10 +1697,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint printing one JSON object and exiting 0 on pass, 1 on fail."""
-    args = build_parser().parse_args(argv)
-
+def _run_main(args: argparse.Namespace) -> int:
+    """Execute the acceptance CLI with validated arguments."""
     if args.fault_usb_unbind is not None and os.geteuid() != 0:
         print(
             json.dumps(
@@ -1600,6 +1861,28 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     return EXIT_OK if all_ok else EXIT_FAIL
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint printing one JSON object and exiting 0 on pass, 1 on fail."""
+    args = build_parser().parse_args(argv)
+    try:
+        return _run_main(args)
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": EXIT_FAIL,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "checks": [],
+                },
+                indent=2,
+            )
+        )
+        return EXIT_FAIL
 
 
 if __name__ == "__main__":
