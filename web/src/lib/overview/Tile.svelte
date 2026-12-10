@@ -56,7 +56,7 @@ const PILL: Record<TileState, string> = {
 let frame = $derived(
   `flex min-h-32 min-w-0 flex-col gap-2 rounded-xl bg-card p-4 text-card-foreground ring-1 ${
     status ? RING[status.state] : "ring-foreground/10"
-  } ${wide ? "max-sm:col-span-2 max-sm:min-h-0" : ""} ${
+  } ${wide ? "max-sm:col-span-2 max-sm:min-h-0" : "max-sm:px-3 max-sm:py-3"} ${
     follows === "now" ? "max-sm:gap-1 max-sm:px-3.5 max-sm:py-2.5" : ""
   }`,
 );
@@ -67,7 +67,7 @@ let hoverRing = $derived(status ? HOVER_RING[status.state] : "hover:ring-foregro
 {#snippet body()}
   {#if status}
     <div class="flex items-center gap-x-2 gap-y-1.5 sm:flex-wrap">
-      <h3 class="text-sm font-medium text-muted-foreground">{label}</h3>
+      <h3 class="min-w-0 truncate text-sm font-medium text-muted-foreground">{label}</h3>
       <div class="sm:order-last sm:basis-full">
         <span
           class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium {PILL[
@@ -78,11 +78,13 @@ let hoverRing = $derived(status ? HOVER_RING[status.state] : "hover:ring-foregro
           <span>{status.label}</span>
         </span>
       </div>
-      <div class="ml-auto"><Chip {follows} /></div>
+      <div class="ml-auto shrink-0"><Chip {follows} /></div>
     </div>
   {:else}
-    <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <h3 class="mr-auto text-sm font-medium text-muted-foreground">{label}</h3>
+    <div class="flex items-center justify-between gap-1.5 sm:gap-2">
+      <h3 class="min-w-0 truncate text-[0.8125rem] font-medium text-muted-foreground sm:text-sm">
+        {label}
+      </h3>
       <Chip {follows} />
     </div>
   {/if}
