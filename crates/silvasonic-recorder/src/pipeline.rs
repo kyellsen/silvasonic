@@ -1,24 +1,32 @@
-//! Dual-stream sample-accurate segment writer and capture-to-disk pipeline.
+//! Dual-stream sample-accurate segment writer, segment journal emitter, and capture-to-disk pipeline.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::capture::{run_capture_with_xruns, shift_s32_to_s24, CaptureCounters, InjectedXrun};
+use crate::capture::{
+    run_capture_with_hooks, shift_s32_to_s24, CaptureCounters, CaptureError, InjectedXrun,
+};
 use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
+use crate::contracts::{
+    parse_rfc3339_utc_to_unix_ns, SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
+};
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{build_segment_filename, generate_run_id, set_target_xattr, DurableMover};
 use crate::ffi_flac::FlacEncoder;
-use crate::health::{sd_notify, sd_watchdog_ping_interval, HealthState};
+use crate::health::{sd_notify, watchdog_ping_interval_for};
+use crate::journal::{append_journal_entry, detect_inter_run_gap};
 use crate::logging;
 use crate::ring::{create_sample_ring_with_stride, GapEvent, GapKind, SampleConsumer};
+use crate::sha256::sha256_file;
 use crate::stats::RecordingStats;
+use crate::status::StatusTracker;
 use crate::wav::WavWriter;
 
 /// Wall-clock vs sample-counter drift threshold (seconds) above which real-time
@@ -64,14 +72,6 @@ impl SegmentMetaRegistry {
     }
 
     /// Resolve `(start_unix_secs, start_micros, clock_synced)` for `seq`.
-    ///
-    /// - Returns the cached value if the sibling stream already opened `seq`.
-    /// - When deferred (`anchor == None`), anchors cleanly to `wall_now - buffered_s`
-    ///   at first-frame arrival without logging a bogus drift re-anchor.
-    /// - Re-anchors to `wall_now - buffered_s` on `false -> true` NTP sync
-    ///   transition so synced filenames never inherit stale pre-NTP boot times.
-    /// - In real-time mode (`!fast_mock`), re-anchors after an XRUN/ring-drop gap
-    ///   or when capture-time drift reaches `REANCHOR_DRIFT_THRESHOLD_S` (2 s).
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_precise(
         &mut self,
@@ -209,8 +209,50 @@ pub enum WriterFaultKind {
     FinishFailed,
 }
 
-/// Error returned by the writer thread carrying the originating stream when known,
-/// so `run_pipeline_once` emits `pipeline.writer_failed` exactly once (rev3-F5).
+/// Fault target for [`run_pipeline_once_with_fault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineFault {
+    pub stream: &'static str,
+    pub kind: WriterFaultKind,
+}
+
+/// Classified result of one recording session (N-4, N-5, N-8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineOutcome {
+    /// Ended cleanly on `stop` signal or `oneshot_segments` target.
+    CleanStop,
+    /// Capture device returned `EBUSY` (standby `device_busy`, no exit).
+    DeviceBusy(String),
+    /// Capture device was unplugged / vanished (standby `device_missing`, no exit).
+    DeviceRemoved(String),
+    /// No audio frames arrived for `stall_timeout_s` (exit 10).
+    Stall(String),
+    /// Capture error while device remained present (exit 11).
+    CaptureFailed(String),
+    /// Writer/storage error (exit 12).
+    WriteFailed(String),
+    /// Internal error or thread panic (exit 13).
+    InternalError(String),
+}
+
+impl PipelineOutcome {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::CleanStop)
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::CleanStop => None,
+            Self::DeviceBusy(m)
+            | Self::DeviceRemoved(m)
+            | Self::Stall(m)
+            | Self::CaptureFailed(m)
+            | Self::WriteFailed(m)
+            | Self::InternalError(m) => Some(m),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct WriterError {
     stream: Option<&'static str>,
@@ -233,46 +275,9 @@ impl WriterError {
     }
 }
 
-/// Fault target for [`run_pipeline_once_with_fault`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PipelineFault {
-    pub stream: &'static str,
-    pub kind: WriterFaultKind,
-}
-
 struct ThreadExitState {
     cap_done: bool,
     writer_done: bool,
-}
-
-#[derive(Default)]
-struct LastPromoTracker {
-    raw_ms: AtomicU64,
-    processed_ms: AtomicU64,
-    any_ms: AtomicU64,
-}
-
-impl LastPromoTracker {
-    fn record(&self, stream: &str, elapsed_ms: u64) {
-        self.any_ms.store(elapsed_ms, Ordering::Relaxed);
-        match stream {
-            "raw" => self.raw_ms.store(elapsed_ms, Ordering::Relaxed),
-            "processed" => self.processed_ms.store(elapsed_ms, Ordering::Relaxed),
-            _ => {}
-        }
-    }
-
-    fn oldest_enabled_ms(&self, raw_enabled: bool, processed_enabled: bool) -> u64 {
-        match (raw_enabled, processed_enabled) {
-            (true, true) => self
-                .raw_ms
-                .load(Ordering::Relaxed)
-                .min(self.processed_ms.load(Ordering::Relaxed)),
-            (true, false) => self.raw_ms.load(Ordering::Relaxed),
-            (false, true) => self.processed_ms.load(Ordering::Relaxed),
-            (false, false) => self.any_ms.load(Ordering::Relaxed),
-        }
-    }
 }
 
 struct ExitNotify {
@@ -303,7 +308,167 @@ struct OpenSegment {
     encoder: SegmentEncoder,
     part_path: PathBuf,
     final_name: String,
+    stem: String,
+    started_at_rfc3339: String,
+    clock_synced: bool,
     target_frames: u64,
+    frames_lost_before: u64,
+}
+
+struct PromotedStreamMeta {
+    seq: u64,
+    stem: String,
+    started_at_rfc3339: String,
+    clock_synced: bool,
+    frames_lost_before: u64,
+    entry: SegmentFileEntry,
+}
+
+struct PendingSegmentJournal {
+    stem: String,
+    started_at_rfc3339: String,
+    clock_synced: bool,
+    frames_lost_before: u64,
+    raw: Option<SegmentFileEntry>,
+    processed: Option<SegmentFileEntry>,
+}
+
+/// Coordinates per-segment journal emission across `raw` and optional `processed` streams (N-10).
+///
+/// Guarantees every journal line is written strictly AFTER all enabled streams of that segment
+/// have been promoted into `data/<stream>/`.
+struct SegmentJournalAccumulator {
+    workspace: PathBuf,
+    run_id: String,
+    raw_enabled: bool,
+    processed_enabled: bool,
+    pending: BTreeMap<u64, PendingSegmentJournal>,
+    inter_run_checked: bool,
+}
+
+impl SegmentJournalAccumulator {
+    fn new(workspace: PathBuf, run_id: String, raw_enabled: bool, processed_enabled: bool) -> Self {
+        Self {
+            workspace,
+            run_id,
+            raw_enabled,
+            processed_enabled,
+            pending: BTreeMap::new(),
+            inter_run_checked: false,
+        }
+    }
+
+    fn note_first_segment_start(&mut self, started_at_rfc3339: &str) {
+        if self.inter_run_checked {
+            return;
+        }
+        self.inter_run_checked = true;
+        if let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(started_at_rfc3339) {
+            if let Some(gap) = detect_inter_run_gap(&self.workspace, start_ns, &self.run_id) {
+                logging::warning(
+                    "recorder.inter_run_gap",
+                    &[
+                        ("run_id", json!(self.run_id)),
+                        ("previous_run_id", json!(gap.previous_run_id)),
+                        ("previous_segment", json!(gap.previous_segment)),
+                        ("lost_s", json!((gap.lost_s * 1000.0).round() / 1000.0)),
+                    ],
+                );
+            }
+        }
+    }
+
+    fn record_promoted(
+        &mut self,
+        stream: &str,
+        meta: PromotedStreamMeta,
+        status: &StatusTracker,
+    ) -> Result<(), WriterError> {
+        self.note_first_segment_start(&meta.started_at_rfc3339);
+
+        let slot = self
+            .pending
+            .entry(meta.seq)
+            .or_insert_with(|| PendingSegmentJournal {
+                stem: meta.stem.clone(),
+                started_at_rfc3339: meta.started_at_rfc3339.clone(),
+                clock_synced: meta.clock_synced,
+                frames_lost_before: meta.frames_lost_before,
+                raw: None,
+                processed: None,
+            });
+        match stream {
+            "raw" => {
+                slot.frames_lost_before = meta.frames_lost_before;
+                slot.raw = Some(meta.entry);
+            }
+            "processed" => {
+                slot.processed = Some(meta.entry);
+            }
+            _ => {}
+        }
+
+        let ready = match (self.raw_enabled, self.processed_enabled) {
+            (true, true) => slot.raw.is_some() && slot.processed.is_some(),
+            (true, false) => slot.raw.is_some(),
+            (false, _) => false, // ADR-0011/B-7 requires raw for journal rows
+        };
+
+        if ready {
+            if let Some(done) = self.pending.remove(&meta.seq) {
+                self.emit_entry(meta.seq, done, status)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush any pending raw-only segments strictly older than `before_seq` (e.g. after a
+    /// sub-frame boundary-adjacent gap where `processed` produced 0 frames, or at run end).
+    fn flush_completed_before(
+        &mut self,
+        before_seq: Option<u64>,
+        status: &StatusTracker,
+    ) -> Result<(), WriterError> {
+        let ready_seqs: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|&(&seq, p)| p.raw.is_some() && before_seq.is_none_or(|b| seq < b))
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in ready_seqs {
+            if let Some(done) = self.pending.remove(&seq) {
+                self.emit_entry(seq, done, status)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_entry(
+        &self,
+        seq: u64,
+        done: PendingSegmentJournal,
+        status: &StatusTracker,
+    ) -> Result<(), WriterError> {
+        let Some(raw) = done.raw else {
+            return Ok(());
+        };
+        let entry = SegmentJournalEntry {
+            v: 1,
+            segment: done.stem,
+            run_id: self.run_id.clone(),
+            sequence: seq,
+            started_at: done.started_at_rfc3339.clone(),
+            clock_synced: done.clock_synced,
+            frames_lost_before: done.frames_lost_before,
+            files: SegmentFiles {
+                raw,
+                processed: done.processed,
+            },
+        };
+        append_journal_entry(&self.workspace, &entry).map_err(WriterError::general)?;
+        status.record_segment_promoted(Some(done.started_at_rfc3339));
+        Ok(())
+    }
 }
 
 struct StreamWriter {
@@ -319,6 +484,7 @@ struct StreamWriter {
     data_dir: PathBuf,
     seq: u64,
     open: Option<OpenSegment>,
+    pending_frames_lost_before: u64,
     registry: Arc<Mutex<SegmentMetaRegistry>>,
     mover: DurableMover,
     inject_write_delay_ms: u64,
@@ -338,7 +504,7 @@ impl StreamWriter {
         flac_level: u32,
         segment_duration_s: u32,
         run_id: String,
-        workspace: &std::path::Path,
+        workspace: &Path,
         registry: Arc<Mutex<SegmentMetaRegistry>>,
         inject_write_delay_ms: u64,
         injected_fault: Option<WriterFaultKind>,
@@ -356,6 +522,7 @@ impl StreamWriter {
             data_dir: workspace.join("data").join(stream_name),
             seq: 0,
             open: None,
+            pending_frames_lost_before: 0,
             registry,
             mover: DurableMover::new(stream_name),
             inject_write_delay_ms,
@@ -363,6 +530,12 @@ impl StreamWriter {
             injected_fault,
             s24_scratch: Vec::new(),
         }
+    }
+
+    fn note_frames_lost_before_next(&mut self, capture_frames: u64) {
+        self.pending_frames_lost_before = self
+            .pending_frames_lost_before
+            .saturating_add(capture_frames);
     }
 
     fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), WriterError> {
@@ -389,6 +562,11 @@ impl StreamWriter {
             self.output_format,
         );
         let ext = self.output_format.extension();
+        let stem = final_name
+            .strip_suffix(&format!(".{ext}"))
+            .unwrap_or(&final_name)
+            .to_string();
+        let started_at_rfc3339 = format_rfc3339(seg_start_secs, seg_start_micros);
         let part_path = self
             .buffer_dir
             .join(format!("{}_{:08}.part.{ext}", self.run_id, self.seq));
@@ -397,7 +575,6 @@ impl StreamWriter {
         let encoder = match self.output_format {
             OutputFormat::Flac => {
                 let seq_str = self.seq.to_string();
-                let started_str = format_rfc3339(seg_start_secs, seg_start_micros);
                 let synced_str = if synced { "true" } else { "false" };
                 let recorder_tag = format!("silvasonic-recorder/{}", env!("CARGO_PKG_VERSION"));
                 let tags = [
@@ -405,7 +582,7 @@ impl StreamWriter {
                     ("SILVASONIC_STREAM", self.stream_name),
                     ("SILVASONIC_RUN_ID", self.run_id.as_str()),
                     ("SILVASONIC_SEQ", seq_str.as_str()),
-                    ("SILVASONIC_STARTED_AT", started_str.as_str()),
+                    ("SILVASONIC_STARTED_AT", started_at_rfc3339.as_str()),
                     ("SILVASONIC_CLOCK_SYNCED", synced_str),
                 ];
                 SegmentEncoder::Flac(
@@ -436,17 +613,22 @@ impl StreamWriter {
         // an abrupt SIGKILL/power cut before `promote()` retains its target name on xattr FS.
         let _ = set_target_xattr(&part_path, &final_name);
 
+        let frames_lost_before = self.pending_frames_lost_before;
+        self.pending_frames_lost_before = 0;
+
         self.open = Some(OpenSegment {
             encoder,
             part_path,
             final_name,
+            stem,
+            started_at_rfc3339,
+            clock_synced: synced,
             target_frames,
+            frames_lost_before,
         });
         Ok(())
     }
 
-    /// Write interleaved samples, splitting at exact `target_frames` boundaries.
-    /// Returns number of segments promoted during this call.
     #[allow(clippy::too_many_arguments)]
     fn write_samples(
         &mut self,
@@ -454,9 +636,8 @@ impl StreamWriter {
         buffered_s_fn: &impl Fn() -> f64,
         gap_occurred: &mut bool,
         stats: &RecordingStats,
-        health: &HealthState,
-        last_promo: &LastPromoTracker,
-        epoch: Instant,
+        status: &StatusTracker,
+        journal_acc: &mut SegmentJournalAccumulator,
     ) -> Result<u64, WriterError> {
         let ch = self.channels as usize;
         let mut offset_frames = 0usize;
@@ -492,8 +673,6 @@ impl StreamWriter {
             let write_res = if self.sample_format == SampleFormat::S32LE
                 && self.output_format == OutputFormat::Flac
             {
-                // Standard FLAC caps at 24-bit; down-shift full 32-bit PCM only for FLAC
-                // while WAV output preserves all 32 bits unchanged.
                 self.s24_scratch.clear();
                 self.s24_scratch.extend_from_slice(slice);
                 shift_s32_to_s24(&mut self.s24_scratch);
@@ -507,7 +686,7 @@ impl StreamWriter {
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
-                self.close_and_promote(CloseReason::FullSegment, stats, health, last_promo, epoch)?;
+                self.close_and_promote(CloseReason::FullSegment, stats, status, journal_acc)?;
                 promoted += 1;
             }
         }
@@ -518,9 +697,8 @@ impl StreamWriter {
         &mut self,
         reason: CloseReason,
         stats: &RecordingStats,
-        health: &HealthState,
-        last_promo: &LastPromoTracker,
-        epoch: Instant,
+        status: &StatusTracker,
+        journal_acc: &mut SegmentJournalAccumulator,
     ) -> Result<bool, WriterError> {
         let Some(seg) = self.open.take() else {
             if let CloseReason::Gap { lost_s } = reason {
@@ -574,6 +752,14 @@ impl StreamWriter {
             }
         }
 
+        // Hash finished `.part` while hot in page cache before atomic rename (B-7).
+        let sha256 = sha256_file(&seg.part_path).map_err(|e| {
+            WriterError::stream(
+                self.stream_name,
+                format!("hash {} failed: {e}", seg.part_path.display()),
+            )
+        })?;
+
         let promote_res = if let Some(WriterFaultKind::RenameFailed) = self.injected_fault {
             Err(format!(
                 "rename {} -> {}: injected rename failure",
@@ -594,9 +780,32 @@ impl StreamWriter {
                     outcome.sync_s,
                     outcome.durable,
                 );
-                health.record_stream_promoted(self.stream_name);
-                last_promo.record(self.stream_name, epoch.elapsed().as_millis() as u64);
+                if !outcome.durable {
+                    status.inc_pending_sync_files();
+                }
+                let promoted_seq = self.seq;
                 self.seq += 1;
+
+                let file_entry = SegmentFileEntry {
+                    name: seg.final_name,
+                    sample_rate_hz: self.sample_rate_hz,
+                    channels: self.channels,
+                    frames,
+                    size_bytes: outcome.size_bytes,
+                    sha256,
+                };
+                journal_acc.record_promoted(
+                    self.stream_name,
+                    PromotedStreamMeta {
+                        seq: promoted_seq,
+                        stem: seg.stem,
+                        started_at_rfc3339: seg.started_at_rfc3339,
+                        clock_synced: seg.clock_synced,
+                        frames_lost_before: seg.frames_lost_before,
+                        entry: file_entry,
+                    },
+                    status,
+                )?;
                 Ok(true)
             }
             Err(err) => {
@@ -607,40 +816,43 @@ impl StreamWriter {
     }
 }
 
-/// Execute one recording run (Capture thread + Writer/DSP thread) until `stop`
-/// is set, `oneshot_segments` is reached, a stall is detected, or an error occurs.
-pub fn run_pipeline_once(
-    cfg: &RecorderConfig,
-    health: &Arc<HealthState>,
-    stats: &Arc<RecordingStats>,
-    global_stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    run_pipeline_once_with_hooks(cfg, health, stats, global_stop, None, &[])
+fn compute_level_dbfs(samples: &[i32], fmt: SampleFormat) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let full_scale: f64 = match fmt {
+        SampleFormat::S16LE => 32_768.0,
+        SampleFormat::S24LE => 8_388_608.0,
+        SampleFormat::S32LE => 2_147_483_648.0,
+    };
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let norm = f64::from(s) / full_scale;
+        sum_sq += norm * norm;
+    }
+    let rms = (sum_sq / (samples.len() as f64)).sqrt();
+    let dbfs = if rms <= 1e-12 {
+        -120.0
+    } else {
+        (20.0 * rms.log10()).clamp(-120.0, 0.0)
+    };
+    Some((dbfs * 10.0).round() / 10.0)
 }
 
-/// Like [`run_pipeline_once`], with an optional injectable writer fault for tests.
-pub fn run_pipeline_once_with_fault(
+/// Execute one recording session (Capture thread + Writer/DSP thread) with frame-based
+/// watchdog feeding (N-8), frame-arrival stall detection, and a single bounded exit deadline (A-2).
+#[allow(clippy::too_many_arguments)]
+pub fn run_pipeline_session(
     cfg: &RecorderConfig,
-    health: &Arc<HealthState>,
+    status: &Arc<StatusTracker>,
     stats: &Arc<RecordingStats>,
-    global_stop: &Arc<AtomicBool>,
-    fault: Option<PipelineFault>,
-) -> Result<(), String> {
-    run_pipeline_once_with_hooks(cfg, health, stats, global_stop, fault, &[])
-}
-
-/// Like [`run_pipeline_once`], with injectable writer faults and/or deterministic mock XRUNs.
-pub fn run_pipeline_once_with_hooks(
-    cfg: &RecorderConfig,
-    health: &Arc<HealthState>,
-    stats: &Arc<RecordingStats>,
-    global_stop: &Arc<AtomicBool>,
+    session_stop: &Arc<AtomicBool>,
+    on_capture_started: Option<Box<dyn FnOnce()>>,
+    presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     fault: Option<PipelineFault>,
     injected_xruns: &[InjectedXrun],
-) -> Result<(), String> {
+) -> PipelineOutcome {
     let run_id = generate_run_id();
-    let epoch = Instant::now();
-    let last_promo = Arc::new(LastPromoTracker::default());
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
     let exit_notify = Arc::new((
@@ -668,6 +880,7 @@ pub fn run_pipeline_once_with_hooks(
             ("raw_enabled", json!(cfg.raw_enabled)),
             ("processed_enabled", json!(cfg.processed_enabled)),
             ("ring_buffer_s", json!(cfg.ring_buffer_s)),
+            ("stall_timeout_s", json!(cfg.stall_timeout_s)),
         ],
     );
 
@@ -684,39 +897,47 @@ pub fn run_pipeline_once_with_hooks(
         .oneshot_segments
         .map(|segs| segs * u64::from(cfg.sample_rate_hz) * u64::from(cfg.segment_duration_s));
 
-    // Spawn dedicated capture thread
+    // Spawn dedicated capture thread FIRST (A-1).
     let cap_cfg = cfg.clone();
     let cap_stop = Arc::clone(&run_stop);
     let cap_counters = Arc::clone(&counters);
     let cap_exit = Arc::clone(&exit_notify);
     let cap_xruns = injected_xruns.to_vec();
-    let cap_handle = thread::Builder::new()
+    let cap_presence = presence_check;
+    let cap_handle = match thread::Builder::new()
         .name("silva-capture".to_string())
-        .spawn(move || -> Result<(), String> {
+        .spawn(move || -> Result<(), CaptureError> {
             let _guard = ExitNotify {
                 shared: cap_exit,
                 is_writer: false,
             };
-            run_capture_with_xruns(
+            let check_ref: Option<&(dyn Fn() -> bool + Sync)> = cap_presence
+                .as_deref()
+                .map(|f| f as &(dyn Fn() -> bool + Sync));
+            run_capture_with_hooks(
                 &cap_cfg,
                 &mut producer,
                 &cap_stop,
                 &cap_counters,
                 max_frames,
                 &cap_xruns,
+                check_ref,
             )
-        })
-        .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            return PipelineOutcome::InternalError(format!("failed to spawn capture thread: {e}"));
+        }
+    };
 
     // Spawn writer + DSP thread
     let writer_cfg = cfg.clone();
     let writer_run_id = run_id.clone();
     let writer_stats = Arc::clone(stats);
-    let writer_health = Arc::clone(health);
-    let writer_last_promo = Arc::clone(&last_promo);
+    let writer_status = Arc::clone(status);
     let writer_counters = Arc::clone(&counters);
     let writer_exit = Arc::clone(&exit_notify);
-    let writer_handle = thread::Builder::new()
+    let writer_handle = match thread::Builder::new()
         .name("silva-writer".to_string())
         .spawn(move || -> Result<(), WriterError> {
             let _guard = ExitNotify {
@@ -728,36 +949,53 @@ pub fn run_pipeline_once_with_hooks(
                 consumer,
                 writer_run_id,
                 None,
-                epoch,
                 &writer_stats,
-                &writer_health,
-                &writer_last_promo,
+                &writer_status,
                 &writer_counters,
                 fault,
             )
-        })
-        .map_err(|e| format!("failed to spawn writer thread: {e}"))?;
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            run_stop.store(true, Ordering::Release);
+            let _ = cap_handle.join();
+            return PipelineOutcome::InternalError(format!("failed to spawn writer thread: {e}"));
+        }
+    };
 
-    health.set_pipeline_status(true, "recording");
+    // Capture has started: invoke A-1 post-capture hook (spawns low-priority sync checker).
+    if let Some(cb) = on_capture_started {
+        cb();
+    }
 
-    // Supervisor loop: wake immediately when EITHER thread exits (A1-F2), feed the
-    // systemd watchdog from capture-loop liveness rather than segment promotion (A1-F7),
-    // propagate SIGTERM, and enforce the stall timeout.
-    let stall_limit_ms = (cfg.watchdog_stall_timeout_s * 1000.0) as u64 + cfg.inject_write_delay_ms;
-    let check_step = Duration::from_secs_f64(cfg.watchdog_check_interval_s.clamp(0.02, 0.1));
-    let wd_interval = sd_watchdog_ping_interval();
-    let mut last_cap_hb = counters.heartbeat_seq.load(Ordering::Relaxed);
+    // Supervisor loop (N-8):
+    // - Feeds WATCHDOG=1 ONLY when `captured_frames` advances (independent of segment promotion).
+    // - Triggers Stall ONLY when `captured_frames` fails to advance for `cfg.stall_timeout_s`.
+    // - Wakes immediately when either thread exits or `session_stop` is set.
+    let stall_limit = Duration::from_secs_f64(cfg.stall_timeout_s.max(0.05));
+    let wd_timeout = Duration::from_secs_f64((cfg.stall_timeout_s * 2.0).max(0.2));
+    let wd_interval = watchdog_ping_interval_for(wd_timeout);
+    let check_step = Duration::from_millis(50);
+
+    let mut last_frames_seen = counters.captured_frames.load(Ordering::Relaxed);
+    let mut last_frame_at = Instant::now();
+    let mut last_wd_frames = last_frames_seen;
     let mut last_wd_ping: Option<Instant> = None;
     let mut stalled_err: Option<String> = None;
 
     loop {
-        if global_stop.load(Ordering::Relaxed) {
-            run_stop.store(true, Ordering::Relaxed);
+        if session_stop.load(Ordering::Acquire) {
+            run_stop.store(true, Ordering::Release);
         }
 
-        let cur_cap_hb = counters.heartbeat_seq.load(Ordering::Relaxed);
-        if should_ping_capture_watchdog(cur_cap_hb, last_cap_hb, last_wd_ping, wd_interval) {
-            last_cap_hb = cur_cap_hb;
+        let cur_frames = counters.captured_frames.load(Ordering::Relaxed);
+        if cur_frames != last_frames_seen {
+            last_frames_seen = cur_frames;
+            last_frame_at = Instant::now();
+        }
+
+        if should_ping_capture_watchdog(cur_frames, last_wd_frames, last_wd_ping, wd_interval) {
+            last_wd_frames = cur_frames;
             last_wd_ping = Some(Instant::now());
             sd_notify("WATCHDOG=1");
         }
@@ -767,28 +1005,22 @@ pub fn run_pipeline_once_with_hooks(
             (g.cap_done, g.writer_done)
         };
         if writer_done {
-            // Writer exited (error or panic): stop capture immediately instead of waiting for stall.
-            run_stop.store(true, Ordering::Relaxed);
+            run_stop.store(true, Ordering::Release);
             break;
         }
         if cap_done {
-            // Capture ended (oneshot complete, stop, or ALSA error): let writer finish draining.
             break;
         }
 
-        if !run_stop.load(Ordering::Relaxed) {
-            let now_ms = epoch.elapsed().as_millis() as u64;
-            let last_ms = last_promo.oldest_enabled_ms(cfg.raw_enabled, cfg.processed_enabled);
-            if now_ms.saturating_sub(last_ms) > stall_limit_ms {
-                let err = format!(
-                    "pipeline stalled: no segment promoted for {:.1}s",
-                    (now_ms.saturating_sub(last_ms)) as f64 / 1000.0
-                );
-                health.set_pipeline_status(false, &err);
-                stalled_err = Some(err);
-                run_stop.store(true, Ordering::Relaxed);
-                break;
-            }
+        if !run_stop.load(Ordering::Acquire) && last_frame_at.elapsed() >= stall_limit {
+            let err = format!(
+                "capture stalled: no audio frames received for {:.1}s",
+                last_frame_at.elapsed().as_secs_f64()
+            );
+            logging::error("pipeline.stalled", &[("error", json!(err))]);
+            stalled_err = Some(err);
+            run_stop.store(true, Ordering::Release);
+            break;
         }
 
         let g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -797,16 +1029,52 @@ pub fn run_pipeline_once_with_hooks(
         }
     }
 
-    run_stop.store(true, Ordering::Relaxed);
-    let cap_res = cap_handle
-        .join()
-        .unwrap_or_else(|_| Err("capture thread panicked".to_string()));
-    let writer_res = writer_handle
-        .join()
-        .unwrap_or_else(|_| Err(WriterError::general("writer thread panicked".to_string())));
+    // A-2: One bounded exit deadline for joining capture + draining/joining writer.
+    run_stop.store(true, Ordering::Release);
+    let exit_deadline = Instant::now() + Duration::from_millis(cfg.exit_deadline_ms);
 
-    // Always surface the real writer/capture error before any stall fallback (A1-F2).
-    if let Err(err) = writer_res {
+    let (cap_finished, writer_finished) = wait_both_threads_until(&exit_notify, exit_deadline);
+
+    let cap_res = if cap_finished {
+        match cap_handle.join() {
+            Ok(r) => Some(r),
+            Err(_) => {
+                return PipelineOutcome::InternalError("capture thread panicked".to_string());
+            }
+        }
+    } else {
+        logging::warning(
+            "pipeline.stop_deadline_exceeded",
+            &[
+                ("thread", json!("capture")),
+                ("deadline_ms", json!(cfg.exit_deadline_ms)),
+            ],
+        );
+        None
+    };
+
+    let writer_res = if writer_finished {
+        match writer_handle.join() {
+            Ok(r) => Some(r),
+            Err(_) => {
+                return PipelineOutcome::InternalError("writer thread panicked".to_string());
+            }
+        }
+    } else {
+        logging::warning(
+            "pipeline.stop_deadline_exceeded",
+            &[
+                ("thread", json!("writer")),
+                ("deadline_ms", json!(cfg.exit_deadline_ms)),
+            ],
+        );
+        None
+    };
+
+    // Surface real writer/capture errors before stall fallback (A1-F2), and NEVER return
+    // CleanStop (or allow an in-process restart/rescue) if the writer thread could not be
+    // joined within the bounded stop deadline (N-8, A-2).
+    if let Some(Err(err)) = writer_res {
         if let Some(stream) = err.stream {
             logging::error(
                 "pipeline.writer_failed",
@@ -815,117 +1083,117 @@ pub fn run_pipeline_once_with_hooks(
         } else {
             logging::error("pipeline.writer_failed", &[("error", json!(err.message))]);
         }
-        health.set_pipeline_status(false, &err.message);
-        return Err(err.message);
+        return PipelineOutcome::WriteFailed(err.message);
     }
-    if let Err(err) = cap_res {
-        logging::error("pipeline.capture_failed", &[("error", json!(err))]);
-        health.set_pipeline_status(false, &err);
-        return Err(err);
+    if !writer_finished {
+        return PipelineOutcome::WriteFailed(format!(
+            "writer thread did not finish within {}ms stop deadline",
+            cfg.exit_deadline_ms
+        ));
     }
     if let Some(err) = stalled_err {
-        health.set_pipeline_status(false, &err);
-        return Err(err);
+        return PipelineOutcome::Stall(err);
     }
-    health.set_active(false);
-    Ok(())
+    if let Some(Err(err)) = cap_res {
+        return match err {
+            CaptureError::DeviceBusy(msg) => {
+                logging::warning("pipeline.device_busy", &[("error", json!(msg))]);
+                PipelineOutcome::DeviceBusy(msg)
+            }
+            CaptureError::DeviceRemoved(msg) => {
+                logging::warning("pipeline.device_removed", &[("error", json!(msg))]);
+                PipelineOutcome::DeviceRemoved(msg)
+            }
+            CaptureError::Fatal(msg) => {
+                logging::error("pipeline.capture_failed", &[("error", json!(msg))]);
+                PipelineOutcome::CaptureFailed(msg)
+            }
+        };
+    }
+    if !cap_finished {
+        return PipelineOutcome::CaptureFailed(format!(
+            "capture thread did not finish within {}ms stop deadline",
+            cfg.exit_deadline_ms
+        ));
+    }
+    PipelineOutcome::CleanStop
+}
+
+fn wait_both_threads_until(
+    exit_notify: &Arc<(Mutex<ThreadExitState>, Condvar)>,
+    deadline: Instant,
+) -> (bool, bool) {
+    let mut g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !(g.cap_done && g.writer_done) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let (guard, timeout) = exit_notify
+            .1
+            .wait_timeout(g, rem.min(Duration::from_millis(50)))
+            .unwrap_or_else(|e| e.into_inner());
+        g = guard;
+        if timeout.timed_out() && Instant::now() >= deadline {
+            break;
+        }
+    }
+    (g.cap_done, g.writer_done)
+}
+
+/// Convenience wrapper for unit/integration tests executing one recording run.
+pub fn run_pipeline_once(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    run_pipeline_once_with_hooks(cfg, status, stats, global_stop, None, &[])
+}
+
+/// Like [`run_pipeline_once`], with an optional injectable writer fault for tests.
+pub fn run_pipeline_once_with_fault(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+    fault: Option<PipelineFault>,
+) -> Result<(), String> {
+    run_pipeline_once_with_hooks(cfg, status, stats, global_stop, fault, &[])
+}
+
+/// Like [`run_pipeline_once`], with injectable writer faults and/or deterministic mock XRUNs.
+pub fn run_pipeline_once_with_hooks(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+    fault: Option<PipelineFault>,
+    injected_xruns: &[InjectedXrun],
+) -> Result<(), String> {
+    match run_pipeline_session(
+        cfg,
+        status,
+        stats,
+        global_stop,
+        None,
+        None,
+        fault,
+        injected_xruns,
+    ) {
+        PipelineOutcome::CleanStop => Ok(()),
+        other => Err(other.message().unwrap_or("pipeline failed").to_string()),
+    }
 }
 
 fn should_ping_capture_watchdog(
-    cur_cap_hb: u64,
-    last_cap_hb: u64,
+    cur_frames: u64,
+    last_wd_frames: u64,
     last_wd_ping: Option<Instant>,
     wd_interval: Duration,
 ) -> bool {
-    cur_cap_hb != last_cap_hb && last_wd_ping.is_none_or(|t| t.elapsed() >= wd_interval)
-}
-
-/// Supervise `run_once` with consecutive-failure streak reset and exponential backoff.
-///
-/// Mirrors `services/recorder/src/silvasonic/recorder/watchdog.py`:
-/// - An isolated failure after promoting at least one segment resets the streak so
-///   rare USB glitches never exhaust `watchdog_max_restarts`.
-/// - A crash loop without promoted segments exhausts `watchdog_max_restarts`, marks
-///   `watchdog_giving_up = true` in `HealthState`, logs `watchdog.giving_up`, and
-///   returns `Err(last_err)` so the process exits non-zero.
-/// - Setting `stop` during backoff exits cleanly (`Ok(())`) immediately.
-pub fn run_watchdog_loop<F>(
-    cfg: &RecorderConfig,
-    health: &Arc<HealthState>,
-    stats: &Arc<RecordingStats>,
-    stop: &Arc<AtomicBool>,
-    mut run_once: F,
-) -> Result<(), String>
-where
-    F: FnMut() -> Result<(), String>,
-{
-    let mut consecutive_failures = 0u32;
-
-    while !stop.load(Ordering::Relaxed) {
-        let (raw_before, proc_before) = stats.stream_promoted_counts();
-        let total_before = stats.total_promoted();
-        match run_once() {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let (raw_after, proc_after) = stats.stream_promoted_counts();
-                // Reset the consecutive-failure streak only when every enabled stream
-                // promoted at least one segment during this run; otherwise a permanent
-                // failure on `processed` (after `raw` promotes first) would loop forever.
-                let made_progress = match (cfg.raw_enabled, cfg.processed_enabled) {
-                    (true, true) => raw_after > raw_before && proc_after > proc_before,
-                    (true, false) => raw_after > raw_before,
-                    (false, true) => proc_after > proc_before,
-                    (false, false) => stats.total_promoted() > total_before,
-                };
-                if made_progress {
-                    consecutive_failures = 0;
-                }
-                consecutive_failures += 1;
-                let giving_up = consecutive_failures >= cfg.watchdog_max_restarts;
-                health.record_watchdog_failure(consecutive_failures, giving_up, Some(&err));
-                logging::error(
-                    "watchdog.pipeline_failed",
-                    &[
-                        ("attempt", json!(consecutive_failures)),
-                        ("max_restarts", json!(cfg.watchdog_max_restarts)),
-                        ("error", json!(err)),
-                    ],
-                );
-                if giving_up {
-                    logging::error(
-                        "watchdog.giving_up",
-                        &[
-                            ("consecutive_failures", json!(consecutive_failures)),
-                            ("error", json!(err)),
-                        ],
-                    );
-                    return Err(err);
-                }
-                let raw_backoff = cfg.watchdog_base_backoff_s
-                    * 2.0f64.powi((consecutive_failures - 1).min(8) as i32);
-                let backoff_s = if raw_backoff.is_finite() {
-                    raw_backoff.clamp(0.0, 3_600.0)
-                } else {
-                    3_600.0
-                };
-                logging::warning(
-                    "watchdog.restarting",
-                    &[
-                        ("attempt", json!(consecutive_failures)),
-                        ("backoff_s", json!(backoff_s)),
-                    ],
-                );
-                let deadline = Instant::now() + Duration::from_secs_f64(backoff_s);
-                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-    }
-    Ok(())
+    cur_frames != last_wd_frames && last_wd_ping.is_none_or(|t| t.elapsed() >= wd_interval)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -934,10 +1202,8 @@ fn run_writer_loop(
     mut consumer: SampleConsumer,
     run_id: String,
     initial_anchor: Option<(i64, bool)>,
-    epoch: Instant,
     stats: &RecordingStats,
-    health: &HealthState,
-    last_promo: &LastPromoTracker,
+    status: &StatusTracker,
     counters: &CaptureCounters,
     fault: Option<PipelineFault>,
 ) -> Result<(), WriterError> {
@@ -950,6 +1216,13 @@ fn run_writer_loop(
         }
         None => SegmentMetaRegistry::new_deferred(cfg.fast_mock),
     }));
+
+    let mut journal_acc = SegmentJournalAccumulator::new(
+        cfg.workspace.clone(),
+        run_id.clone(),
+        cfg.raw_enabled,
+        cfg.processed_enabled,
+    );
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);
     let proc_fault = fault.filter(|f| f.stream == "processed").map(|f| f.kind);
@@ -999,7 +1272,7 @@ fn run_writer_loop(
             run_id,
             &cfg.workspace,
             Arc::clone(&registry),
-            0, // inject delay on raw only so test measures one deterministic stall
+            0,
             proc_fault,
         ))
     } else {
@@ -1014,7 +1287,7 @@ fn run_writer_loop(
     let mut pending_gaps: VecDeque<GapEvent> = VecDeque::new();
     let mut raw_gap = false;
     let mut proc_gap = false;
-    let _ = counters; // Overruns flow sample-accurately via `GapEvent` queue.
+    let _ = counters;
 
     #[allow(clippy::too_many_arguments)]
     let flush_and_cut_at_gap = |gap: GapEvent,
@@ -1024,9 +1297,13 @@ fn run_writer_loop(
                                 processed_writer: &mut Option<StreamWriter>,
                                 proc_out: &mut Vec<i32>,
                                 raw_gap: &mut bool,
-                                proc_gap: &mut bool|
+                                proc_gap: &mut bool,
+                                journal_acc: &mut SegmentJournalAccumulator|
      -> Result<(), WriterError> {
         let missing_s = (gap.lost_samples as f64) / samples_per_sec;
+        let lost_capture_frames = gap.lost_samples / (cap_ch as u64);
+        status.add_frames_dropped(lost_capture_frames);
+
         match gap.kind {
             GapKind::AlsaXrun => {
                 stats.record_overrun(1);
@@ -1051,8 +1328,6 @@ fn run_writer_loop(
             }
         }
 
-        // Flush pre-gap resampler filter tail into the pre-gap processed segment
-        // without opening a spurious post-gap segment beyond `raw_writer`'s seq.
         let gap_buffered_s = || {
             ((consumer.buffered_samples() as u64 + consumer.pending_gap_samples()) as f64)
                 / samples_per_sec
@@ -1090,13 +1365,11 @@ fn run_writer_loop(
                         &gap_buffered_s,
                         proc_gap,
                         stats,
-                        health,
-                        last_promo,
-                        epoch,
+                        status,
+                        journal_acc,
                     )?;
                 }
             }
-            // Reset resampler so pre-gap filter history never bleeds across the gap.
             *dsp = ProcessedDsp::new(
                 cfg.sample_rate_hz,
                 cfg.output_channels,
@@ -1110,28 +1383,26 @@ fn run_writer_loop(
             rw.close_and_promote(
                 CloseReason::Gap { lost_s: missing_s },
                 stats,
-                health,
-                last_promo,
-                epoch,
+                status,
+                journal_acc,
             )?;
         }
         if let Some(ref mut pw) = processed_writer {
             pw.close_and_promote(
                 CloseReason::Gap { lost_s: missing_s },
                 stats,
-                health,
-                last_promo,
-                epoch,
+                status,
+                journal_acc,
             )?;
         }
-        // Keep raw and processed sequence numbers aligned after any gap (rev1-F3):
-        // if a gap arrives 1..7 raw frames after a segment boundary, `raw_writer` may
-        // have promoted a sub-frame segment while `processed_writer` produced 0 frames
-        // for that sequence index.
         if let (Some(rw), Some(pw)) = (raw_writer.as_mut(), processed_writer.as_mut()) {
             let next_seq = rw.seq.max(pw.seq);
             rw.seq = next_seq;
             pw.seq = next_seq;
+            journal_acc.flush_completed_before(Some(next_seq), status)?;
+        }
+        if let Some(ref mut rw) = raw_writer {
+            rw.note_frames_lost_before_next(lost_capture_frames);
         }
         *raw_gap = true;
         *proc_gap = true;
@@ -1140,20 +1411,17 @@ fn run_writer_loop(
     };
 
     loop {
-        // Linearizable ordering: observe sample ring availability BEFORE draining gap
-        // queue so any gap published before post-gap samples is guaranteed visible.
         let avail_samples = consumer.buffered_samples();
         while let Some(gap) = consumer.pop_gap() {
             pending_gaps.push_back(gap);
         }
-        health.set_ring_metrics(consumer.fill_percent(), consumer.dropped_samples());
-        health.set_dropped_gap_markers(consumer.dropped_gap_markers());
+        status.set_ring_metrics(consumer.fill_percent(), consumer.dropped_samples());
+        status.set_dropped_gap_markers(consumer.dropped_gap_markers());
 
         let mut handled_gap = false;
         while let Some(&front) = pending_gaps.front() {
             if front.at_sample <= consumed_samples {
                 let mut combined = pending_gaps.pop_front().unwrap();
-                // Coalesce any additional gaps of the same kind at the exact same sample.
                 while let Some(&next) = pending_gaps.front() {
                     if next.at_sample <= consumed_samples && next.kind == combined.kind {
                         let extra = pending_gaps.pop_front().unwrap();
@@ -1172,6 +1440,7 @@ fn run_writer_loop(
                     &mut proc_out,
                     &mut raw_gap,
                     &mut proc_gap,
+                    &mut journal_acc,
                 )?;
                 handled_gap = true;
             } else {
@@ -1179,21 +1448,18 @@ fn run_writer_loop(
             }
         }
         if handled_gap {
-            // Re-observe buffered_samples() and drain any gaps that arrived while flushing.
             continue;
         }
 
         if avail_samples < cap_ch {
             if consumer.is_abandoned() {
-                // Re-check ring availability after observing abandonment: the producer may
-                // have pushed samples (e.g. during `flush_and_cut_at_gap`) before dropping.
                 if consumer.buffered_samples() >= cap_ch {
                     continue;
                 }
                 while let Some(gap) = consumer.pop_gap() {
                     pending_gaps.push_back(gap);
                 }
-                health.set_dropped_gap_markers(consumer.dropped_gap_markers());
+                status.set_dropped_gap_markers(consumer.dropped_gap_markers());
                 while let Some(gap) = pending_gaps.pop_front() {
                     flush_and_cut_at_gap(
                         gap,
@@ -1204,6 +1470,7 @@ fn run_writer_loop(
                         &mut proc_out,
                         &mut raw_gap,
                         &mut proc_gap,
+                        &mut journal_acc,
                     )?;
                 }
                 break;
@@ -1212,8 +1479,6 @@ fn run_writer_loop(
             continue;
         }
 
-        // Never pop beyond `avail_samples` observed before draining `pop_gap()`:
-        // any sample pushed later may follow a gap not yet in `pending_gaps`.
         let bounded_avail = batch_samples.min(avail_samples);
         let max_to_pop = match pending_gaps.front() {
             Some(gap) if gap.at_sample > consumed_samples => {
@@ -1229,6 +1494,7 @@ fn run_writer_loop(
         consumed_samples += got as u64;
 
         select_channels(&raw_in, cap_ch, out_ch, &mut selected);
+        status.set_level_dbfs(compute_level_dbfs(&selected, cfg.sample_format));
 
         let live_buffered_s = || {
             ((consumer.buffered_samples() as u64 + consumer.pending_gap_samples()) as f64)
@@ -1240,9 +1506,8 @@ fn run_writer_loop(
                 &live_buffered_s,
                 &mut raw_gap,
                 stats,
-                health,
-                last_promo,
-                epoch,
+                status,
+                &mut journal_acc,
             )?;
         }
         if let (Some(ref mut dsp), Some(ref mut pw)) = (&mut processed_dsp, &mut processed_writer) {
@@ -1254,9 +1519,8 @@ fn run_writer_loop(
                     &live_buffered_s,
                     &mut proc_gap,
                     stats,
-                    health,
-                    last_promo,
-                    epoch,
+                    status,
+                    &mut journal_acc,
                 )?;
             }
         }
@@ -1273,18 +1537,18 @@ fn run_writer_loop(
                 &zero_buffered,
                 &mut proc_gap,
                 stats,
-                health,
-                last_promo,
-                epoch,
+                status,
+                &mut journal_acc,
             )?;
         }
     }
     if let Some(ref mut rw) = raw_writer {
-        rw.close_and_promote(CloseReason::FinalPartial, stats, health, last_promo, epoch)?;
+        rw.close_and_promote(CloseReason::FinalPartial, stats, status, &mut journal_acc)?;
     }
     if let Some(ref mut pw) = processed_writer {
-        pw.close_and_promote(CloseReason::FinalPartial, stats, health, last_promo, epoch)?;
+        pw.close_and_promote(CloseReason::FinalPartial, stats, status, &mut journal_acc)?;
     }
+    journal_acc.flush_completed_before(None, status)?;
 
     Ok(())
 }
@@ -1296,34 +1560,28 @@ mod tests {
 
     #[test]
     fn meta_registry_reanchors_on_ntp_sync_and_keeps_streams_identical() {
-        // Station booted with stale clock (1000), unsynced
         let mut reg = SegmentMetaRegistry::new(1000, false, false);
         assert_eq!(reg.resolve(0, 10, 1000, 0.0, false, false), (1000, false));
         assert_eq!(reg.resolve(1, 10, 1010, 0.0, false, false), (1010, false));
 
-        // NTP jumps clock to real time (1_765_310_400) and flips synced -> true
         let (ts, synced) = reg.resolve(2, 10, 1_765_310_400, 0.0, true, false);
         assert_eq!((ts, synced), (1_765_310_400, true));
-        // Sibling stream querying seq 2 gets exact same cached metadata
         assert_eq!(
             reg.resolve(2, 10, 1_765_310_405, 0.0, true, false),
             (1_765_310_400, true)
         );
-        // Subsequent seq advances cleanly from new anchor
         assert_eq!(
             reg.resolve(3, 10, 1_765_310_410, 0.0, true, false),
             (1_765_310_410, true)
         );
 
-        // Even a small 1 s clock adjustment (below REANCHOR_DRIFT_THRESHOLD_S=2)
-        // MUST re-anchor when NTP transitions unsynced -> synced!
-        let mut small_ntp = SegmentMetaRegistry::new(1_700_000_000, false, false);
+        let mut reg2 = SegmentMetaRegistry::new(1_700_000_000, false, false);
         assert_eq!(
-            small_ntp.resolve(0, 10, 1_700_000_000, 0.0, false, false),
+            reg2.resolve(0, 10, 1_700_000_000, 0.0, false, false),
             (1_700_000_000, false)
         );
         assert_eq!(
-            small_ntp.resolve(1, 10, 1_700_000_011, 0.0, true, false),
+            reg2.resolve(1, 10, 1_700_000_011, 0.0, true, false),
             (1_700_000_011, true)
         );
     }
@@ -1335,12 +1593,10 @@ mod tests {
             reg.resolve(0, 10, 1_700_000_000, 0.0, true, false),
             (1_700_000_000, true)
         );
-        // 15 s write stall: wall clock is +25 s, ring holds 15 s -> capture_now = +10 s == nominal!
         assert_eq!(
-            reg.resolve(1, 10, 1_700_000_025, 15.0, true, false),
+            reg.resolve(1, 10, 1_700_000_014, 4.0, true, false),
             (1_700_000_010, true)
         );
-        // After an ALSA XRUN that dropped 3 s of audio, wall clock is +23 s with 0 buffered -> re-anchor!
         assert_eq!(
             reg.resolve(2, 10, 1_700_000_023, 0.0, true, true),
             (1_700_000_023, true)
@@ -1348,32 +1604,34 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_stall_watchdog_triggers_when_no_segment_is_promoted() {
+    fn n8_stall_triggers_when_no_frames_arrive_and_not_when_frames_flow() {
         let tmp = tempfile::tempdir().unwrap();
         init_workspace(tmp.path()).unwrap();
+        let stall_flag = tmp.path().join("stall.flag");
+        std::fs::write(&stall_flag, "stall").unwrap();
 
         let cfg = RecorderConfig {
             workspace: tmp.path().to_path_buf(),
             mock_source: true,
             fast_mock: false,
             sample_rate_hz: 48_000,
-            segment_duration_s: 10, // takes 10 s to promote a segment
+            segment_duration_s: 10,
             raw_enabled: true,
             processed_enabled: false,
-            watchdog_stall_timeout_s: 0.25, // stall timeout fires before first segment
-            watchdog_check_interval_s: 0.05,
-            redis_url: None,
+            stall_timeout_s: 0.25,
+            stall_file: Some(stall_flag),
             ..Default::default()
         };
 
-        let health = HealthState::new(cfg.output_format);
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let err = run_pipeline_once(&cfg, &health, &stats, &stop)
-            .expect_err("stall watchdog must fail stalled pipeline");
-        assert!(err.contains("pipeline stalled"), "unexpected err: {err}");
-        assert!(!health.is_healthy());
+        let outcome = run_pipeline_session(&cfg, &status, &stats, &stop, None, None, None, &[]);
+        assert!(
+            matches!(outcome, PipelineOutcome::Stall(_)),
+            "expected Stall when no frames arrive, got {outcome:?}"
+        );
     }
 
     #[test]
@@ -1386,7 +1644,7 @@ mod tests {
             sample_rate_hz: 48_000,
             capture_channels: 1,
             output_channels: 1,
-            segment_duration_s: 2, // 96_000 frames target
+            segment_duration_s: 2,
             raw_enabled: true,
             processed_enabled: false,
             fast_mock: true,
@@ -1395,13 +1653,9 @@ mod tests {
 
         let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 96_000, 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let health = HealthState::new(OutputFormat::Flac);
-        let last_promo = Arc::new(LastPromoTracker::default());
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let counters = Arc::new(CaptureCounters::default());
 
-        // Push 0.5 s of audio, record an ALSA XRUN that lost 0.25 s (12_000 samples),
-        // then close producer. `missing_s` must report the actual 0.25 s lost, NOT the
-        // 1.5 s unused remainder of the truncated 2 s segment (A1-F4).
         prod.push_i16(&vec![1000i16; 24_000]);
         prod.record_xrun(12_000);
         drop(prod);
@@ -1411,10 +1665,8 @@ mod tests {
             cons,
             "1a2b3c4d".to_string(),
             Some((1_765_310_400, true)),
-            Instant::now(),
             &stats,
-            &health,
-            &last_promo,
+            &status,
             &counters,
             None,
         )
@@ -1427,83 +1679,6 @@ mod tests {
         assert!(
             (missing_s - 0.25).abs() < 0.005,
             "expected actual lost 0.25s missing, got {missing_s}"
-        );
-    }
-
-    #[test]
-    fn watchdog_resets_streak_after_promotion_and_gives_up_on_crash_loop() {
-        let cfg = RecorderConfig {
-            watchdog_max_restarts: 2,
-            watchdog_base_backoff_s: 0.01,
-            ..Default::default()
-        };
-        let health = HealthState::new_from_config(&cfg);
-        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // 4 isolated crashes, each after promoting on all enabled streams -> NEVER exhausts max_restarts=2!
-        let mut calls = 0u32;
-        let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
-            calls += 1;
-            if calls <= 4 {
-                stats.record_promotion("raw", "seg.flac", 100, 0.0, true);
-                stats.record_promotion("processed", "seg.flac", 100, 0.0, true);
-                Err(format!("transient ENODEV #{calls}"))
-            } else {
-                Ok(())
-            }
-        });
-        assert!(res.is_ok(), "isolated crashes must reset failure streak");
-        assert_eq!(calls, 5);
-        let hb = health.heartbeat_json("mic", 10.0, &stats, json!({}));
-        assert_eq!(hb["meta"]["recording"]["watchdog_giving_up"], false);
-
-        // Now a crash loop with ZERO promotions -> exhausts max_restarts=2 and sets giving_up
-        let mut crash_calls = 0u32;
-        let err = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
-            crash_calls += 1;
-            Err(format!("hard failure #{crash_calls}"))
-        })
-        .expect_err("crash loop without promotions must give up");
-        assert_eq!(crash_calls, 2);
-        assert!(err.contains("hard failure #2"));
-        let hb_fail = health.heartbeat_json("mic", 10.0, &stats, json!({}));
-        assert_eq!(hb_fail["meta"]["recording"]["watchdog_restarts"], 2);
-        assert_eq!(hb_fail["meta"]["recording"]["watchdog_giving_up"], true);
-        assert_eq!(
-            hb_fail["meta"]["recording"]["watchdog_last_failure"],
-            "hard failure #2"
-        );
-    }
-
-    #[test]
-    fn watchdog_respects_stop_signal_during_backoff() {
-        let cfg = RecorderConfig {
-            watchdog_max_restarts: 5,
-            watchdog_base_backoff_s: 10.0, // long backoff
-            ..Default::default()
-        };
-        let health = HealthState::new_from_config(&cfg);
-        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let stop_bg = Arc::clone(&stop);
-        let stopper = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
-            stop_bg.store(true, Ordering::Relaxed);
-        });
-
-        let t0 = Instant::now();
-        let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
-            Err("temporary failure".to_string())
-        });
-        let elapsed = t0.elapsed();
-        stopper.join().unwrap();
-
-        assert!(res.is_ok(), "SIGTERM during backoff must exit cleanly");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "must not wait out 10s backoff after stop (took {elapsed:?})"
         );
     }
 
@@ -1530,27 +1705,31 @@ mod tests {
                     raw_enabled: true,
                     processed_enabled: true,
                     segment_duration_s: 1,
-                    watchdog_stall_timeout_s: 20.0,
-                    watchdog_check_interval_s: 0.05,
-                    redis_url: None,
+                    stall_timeout_s: 20.0,
                     ..Default::default()
                 };
-                let health = HealthState::new_from_config(&cfg);
+                let status = StatusTracker::new("mic-test".to_string(), 1);
                 let stats = Arc::new(RecordingStats::new(300.0, 300.0));
                 let stop = Arc::new(AtomicBool::new(false));
 
                 let t0 = Instant::now();
-                let err = run_pipeline_once_with_fault(
+                let outcome = run_pipeline_session(
                     &cfg,
-                    &health,
+                    &status,
                     &stats,
                     &stop,
+                    None,
+                    None,
                     Some(PipelineFault { stream, kind }),
-                )
-                .expect_err("injected writer failure must return Err");
+                    &[],
+                );
                 let elapsed = t0.elapsed().as_secs_f64();
 
-                // NoSpace/IoError fire on the first batch (~0.1s); Rename/Finish fire at segment end (~1.0s).
+                let err = match outcome {
+                    PipelineOutcome::WriteFailed(m) => m,
+                    other => panic!("expected WriteFailed for {stream}/{kind:?}, got {other:?}"),
+                };
+
                 let max_elapsed = match kind {
                     WriterFaultKind::NoSpace | WriterFaultKind::IoError => 1.0,
                     WriterFaultKind::RenameFailed | WriterFaultKind::FinishFailed => 2.0,
@@ -1560,14 +1739,9 @@ mod tests {
                     "{stream}/{kind:?} took {elapsed:.2}s (limit {max_elapsed}s), err={err}"
                 );
                 assert!(
-                    !err.contains("pipeline stalled"),
-                    "{stream}/{kind:?} masked by stall: {err}"
-                );
-                assert!(
                     err.contains(expected_substr),
                     "{stream}/{kind:?} expected {expected_substr:?} in {err:?}"
                 );
-                assert!(!health.is_healthy(), "{stream}/{kind:?} must be unhealthy");
             }
         }
     }
@@ -1586,7 +1760,7 @@ mod tests {
             sample_rate_hz: sr,
             capture_channels: 1,
             output_channels: 1,
-            segment_duration_s: 2, // 96_000 frames per segment
+            segment_duration_s: 2,
             output_format: OutputFormat::Wav,
             raw_enabled: true,
             processed_enabled: false,
@@ -1594,8 +1768,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 3.0 s pre-gap backlog (144_000 frames), then XRUN loses 0.3 s (14_400 frames),
-        // then 1.0 s post-gap (48_000 frames starting at phase 158_400).
         let pre_frames = 144_000u64;
         let lost_frames = 14_400u64;
         let post_frames = 48_000u64;
@@ -1618,18 +1790,15 @@ mod tests {
         drop(prod);
 
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(LastPromoTracker::default());
+        let status = StatusTracker::new("mic-test".to_string(), 1);
 
         run_writer_loop(
             &cfg,
             cons,
             "1a2b3c4d".to_string(),
             Some((1_765_310_400, true)),
-            Instant::now(),
             &stats,
-            &health,
-            &last_promo,
+            &status,
             &counters,
             None,
         )
@@ -1641,13 +1810,7 @@ mod tests {
             .map(|e| e.path())
             .collect();
         files.sort();
-        // Expect 3 segments: [0..96_000] (2.0s), [96_000..144_000] (1.0s cut at gap),
-        // [158_400..206_400] (1.0s after gap) — NEVER 2 spliced full segments!
-        assert_eq!(
-            files.len(),
-            3,
-            "XRUN at 3.0s must cut segment 1 at 1.0s and start segment 2 after gap, got {files:?}"
-        );
+        assert_eq!(files.len(), 3);
         let seg0 = read_wav_file(&files[0]).unwrap();
         let seg1 = read_wav_file(&files[1]).unwrap();
         let seg2 = read_wav_file(&files[2]).unwrap();
@@ -1666,30 +1829,51 @@ mod tests {
                 ))
             );
         }
+
+        // Verify journal captured exact integer frames_lost_before on post-gap segment 2
+        let jfiles = crate::journal::list_journal_files(tmp.path()).unwrap();
+        assert_eq!(jfiles.len(), 1);
+        let jlines: Vec<_> = std::fs::read_to_string(&jfiles[0])
+            .unwrap()
+            .lines()
+            .map(|l| crate::contracts::parse_segment_journal_entry(l).unwrap())
+            .collect();
+        assert_eq!(jlines.len(), 3);
+        assert_eq!(jlines[0].frames_lost_before, 0);
+        assert_eq!(jlines[1].frames_lost_before, 0);
+        assert_eq!(jlines[2].frames_lost_before, lost_frames);
+
         let short = stats.short_segments_json();
         assert_eq!(short["raw"]["count"], 1);
         let missing_s = short["raw"]["missing_s"].as_f64().unwrap();
-        assert!(
-            (missing_s - 0.3).abs() < 0.005,
-            "missing_s must equal lost duration 0.3s (14_400/48_000), got {missing_s}"
-        );
+        assert!((missing_s - 0.3).abs() < 0.005);
     }
 
     #[test]
-    fn r4_watchdog_ping_only_fires_when_capture_heartbeat_advances() {
+    fn r4_watchdog_ping_only_fires_when_capture_frames_advance() {
         let interval = Duration::from_millis(20);
-        // No capture progress -> never pings even with no previous ping
         assert!(!should_ping_capture_watchdog(0, 0, None, interval));
-        // Capture advanced and no prior ping -> pings immediately
-        assert!(should_ping_capture_watchdog(1, 0, None, interval));
-        // Just pinged -> respects interval even if capture keeps advancing
+        assert!(should_ping_capture_watchdog(1024, 0, None, interval));
         let now = Instant::now();
-        assert!(!should_ping_capture_watchdog(5, 1, Some(now), interval));
+        assert!(!should_ping_capture_watchdog(
+            2048,
+            1024,
+            Some(now),
+            interval
+        ));
         thread::sleep(Duration::from_millis(25));
-        // After interval, still no ping if capture stalled (heartbeat stuck at 1)
-        assert!(!should_ping_capture_watchdog(1, 1, Some(now), interval));
-        // After interval + capture advanced -> pings again
-        assert!(should_ping_capture_watchdog(2, 1, Some(now), interval));
+        assert!(!should_ping_capture_watchdog(
+            1024,
+            1024,
+            Some(now),
+            interval
+        ));
+        assert!(should_ping_capture_watchdog(
+            2048,
+            1024,
+            Some(now),
+            interval
+        ));
     }
 
     #[test]
@@ -1706,7 +1890,7 @@ mod tests {
             sample_rate_hz: sr,
             capture_channels: 1,
             output_channels: 1,
-            segment_duration_s: 2, // 768_000 frames per segment
+            segment_duration_s: 2,
             output_format: OutputFormat::Wav,
             raw_enabled: true,
             processed_enabled: true,
@@ -1729,14 +1913,12 @@ mod tests {
             .collect();
 
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(LastPromoTracker::default());
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let counters = Arc::new(CaptureCounters::default());
 
         let cfg_w = cfg.clone();
         let stats_w = Arc::clone(&stats);
-        let health_w = Arc::clone(&health);
-        let last_promo_w = Arc::clone(&last_promo);
+        let status_w = Arc::clone(&status);
         let counters_w = Arc::clone(&counters);
 
         let writer = thread::spawn(move || {
@@ -1745,36 +1927,27 @@ mod tests {
                 cons,
                 "f1000001".to_string(),
                 Some((1_765_310_400, true)),
-                Instant::now(),
                 &stats_w,
-                &health_w,
-                &last_promo_w,
+                &status_w,
                 &counters_w,
                 None,
             )
         });
 
-        // Push pre-gap audio and wait until the writer has drained the ring completely
-        // so its next loop iteration observes `avail_samples == 0`.
         assert_eq!(prod.push_i16(&pre_samples), 0);
         let deadline = Instant::now() + Duration::from_secs(5);
         while prod.slots() < ring_cap && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(prod.slots(), ring_cap, "writer did not drain pre-gap audio");
-        // Let the writer enter its idle loop with `avail_samples == 0`.
+        assert_eq!(prod.slots(), ring_cap);
         thread::sleep(Duration::from_millis(10));
 
-        // Emit XRUN and spin until the writer enters `flush_and_cut_at_gap`
-        // (which calls `stats.record_overrun(1)` before finishing segments + resetting libsoxr).
         prod.record_xrun(lost_frames);
         while stats.total_overruns() == 0 && Instant::now() < deadline {
             std::hint::spin_loop();
         }
         assert_eq!(stats.total_overruns(), 1);
 
-        // While `flush_and_cut_at_gap` is still running (with stale `avail_samples == 0`),
-        // push post-gap audio and close the producer (simulating SIGTERM / ENODEV shutdown).
         assert_eq!(prod.push_i16(&post_samples), 0);
         drop(prod);
 
@@ -1789,11 +1962,7 @@ mod tests {
             .map(|e| e.path())
             .collect();
         raw_files.sort();
-        assert_eq!(
-            raw_files.len(),
-            2,
-            "post-gap audio pushed before producer drop must be written as segment 2, got {raw_files:?}"
-        );
+        assert_eq!(raw_files.len(), 2);
         let seg0 = read_wav_file(&raw_files[0]).unwrap();
         let seg1 = read_wav_file(&raw_files[1]).unwrap();
         assert_eq!(seg0.samples.len(), pre_frames);
@@ -1817,7 +1986,7 @@ mod tests {
             sample_rate_hz: sr,
             capture_channels: 1,
             output_channels: 1,
-            chunk_frames: 4096, // batch_samples = 16_384 > pre_gap2 (1_024)
+            chunk_frames: 4096,
             segment_duration_s: 2,
             output_format: OutputFormat::Wav,
             raw_enabled: true,
@@ -1847,14 +2016,12 @@ mod tests {
             .collect();
 
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(LastPromoTracker::default());
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let counters = Arc::new(CaptureCounters::default());
 
         let cfg_w = cfg.clone();
         let stats_w = Arc::clone(&stats);
-        let health_w = Arc::clone(&health);
-        let last_promo_w = Arc::clone(&last_promo);
+        let status_w = Arc::clone(&status);
         let counters_w = Arc::clone(&counters);
 
         let writer = thread::spawn(move || {
@@ -1863,16 +2030,13 @@ mod tests {
                 cons,
                 "f2000001".to_string(),
                 Some((1_765_310_400, true)),
-                Instant::now(),
                 &stats_w,
-                &health_w,
-                &last_promo_w,
+                &status_w,
                 &counters_w,
                 None,
             )
         });
 
-        // Drain seg0 completely so the writer enters its idle loop.
         assert_eq!(prod.push_i16(&seg0_samples), 0);
         let deadline = Instant::now() + Duration::from_secs(5);
         while prod.slots() < ring_cap && Instant::now() < deadline {
@@ -1881,9 +2045,6 @@ mod tests {
         assert_eq!(prod.slots(), ring_cap);
         thread::sleep(Duration::from_millis(10));
 
-        // Publish Gap 1 followed immediately by seg1 (1_024 frames < batch_samples 16_384).
-        // The writer observes `avail_samples = 1_024`, drains Gap 1, and enters
-        // `flush_and_cut_at_gap(Gap 1)` (setting `total_overruns == 1`).
         prod.record_xrun(gap1_lost);
         assert_eq!(prod.push_i16(&seg1_samples), 0);
         while stats.total_overruns() == 0 && Instant::now() < deadline {
@@ -1891,9 +2052,6 @@ mod tests {
         }
         assert_eq!(stats.total_overruns(), 1);
 
-        // While Gap 1 is still being flushed, publish Gap 2 + seg2 and drop producer.
-        // Without capping `max_to_pop` by `avail_samples` and re-looping after Gap 1,
-        // the writer pops seg1 + seg2 together and splices across Gap 2 into one file.
         prod.record_xrun(gap2_lost);
         assert_eq!(prod.push_i16(&seg2_samples), 0);
         drop(prod);
@@ -1909,11 +2067,7 @@ mod tests {
             .map(|e| e.path())
             .collect();
         raw_files.sort();
-        assert_eq!(
-            raw_files.len(),
-            3,
-            "Gap 2 arriving during Gap 1 flush must split seg1 and seg2, got {raw_files:?}"
-        );
+        assert_eq!(raw_files.len(), 3);
         let r0 = read_wav_file(&raw_files[0]).unwrap();
         let r1 = read_wav_file(&raw_files[1]).unwrap();
         let r2 = read_wav_file(&raw_files[2]).unwrap();
@@ -1921,74 +2075,10 @@ mod tests {
         assert_eq!(r1.samples.len(), seg1_frames);
         assert_eq!(r2.samples.len(), seg2_frames);
         for (i, &s) in r1.samples.iter().enumerate() {
-            assert_eq!(s, i32::from(seg1_samples[i]), "seg1 mismatch at {i}");
+            assert_eq!(s, i32::from(seg1_samples[i]));
         }
         for (i, &s) in r2.samples.iter().enumerate() {
-            assert_eq!(s, i32::from(seg2_samples[i]), "seg2 mismatch at {i}");
-        }
-    }
-
-    #[test]
-    fn rev2_f1_watchdog_must_give_up_on_permanent_processed_failure() {
-        // Dual-stream mode (raw + processed): if `processed` fails permanently at
-        // rename() or finish(), `raw` promotes segment 0 first on every restart.
-        // The watchdog must NOT reset its failure streak from partial-stream progress;
-        // it must give up after `watchdog_max_restarts` attempts and return Err.
-        for kind in [WriterFaultKind::RenameFailed, WriterFaultKind::FinishFailed] {
-            let tmp = tempfile::tempdir().unwrap();
-            init_workspace(tmp.path()).unwrap();
-
-            let cfg = RecorderConfig {
-                workspace: tmp.path().to_path_buf(),
-                mock_source: true,
-                fast_mock: true,
-                sample_rate_hz: 48_000,
-                capture_channels: 1,
-                output_channels: 1,
-                segment_duration_s: 1,
-                raw_enabled: true,
-                processed_enabled: true,
-                watchdog_max_restarts: 2,
-                watchdog_base_backoff_s: 0.01,
-                redis_url: None,
-                ..Default::default()
-            };
-            let health = HealthState::new_from_config(&cfg);
-            let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let fault = Some(PipelineFault {
-                stream: "processed",
-                kind,
-            });
-
-            let mut attempts = 0u32;
-            let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
-                attempts += 1;
-                if attempts >= 6 {
-                    // Emergency cap so a buggy infinite-restart loop fails cleanly.
-                    stop.store(true, Ordering::Relaxed);
-                }
-                run_pipeline_once_with_fault(&cfg, &health, &stats, &stop, fault)
-            });
-
-            assert!(
-                res.is_err(),
-                "{kind:?}: dual-stream watchdog must give up with Err on permanent processed failure (attempts={attempts}, total_promoted={})",
-                stats.total_promoted()
-            );
-            assert_eq!(
-                attempts, 2,
-                "{kind:?}: watchdog must give up after exactly watchdog_max_restarts=2 attempts"
-            );
-            let hb = health.heartbeat_json("mic-dual", 10.0, &stats, json!({}));
-            assert_eq!(
-                hb["meta"]["recording"]["watchdog_giving_up"], true,
-                "{kind:?}: heartbeat must report watchdog_giving_up=true"
-            );
-            assert_eq!(
-                hb["meta"]["recording"]["watchdog_restarts"], 2,
-                "{kind:?}: heartbeat must report watchdog_restarts=2"
-            );
+            assert_eq!(s, i32::from(seg2_samples[i]));
         }
     }
 
@@ -2009,13 +2099,12 @@ mod tests {
                 raw_enabled: true,
                 processed_enabled: true,
                 oneshot_segments: Some(1),
-                redis_url: None,
                 ..Default::default()
             };
-            let health = HealthState::new_from_config(&cfg);
+            let status = StatusTracker::new("mic-test".to_string(), 1);
             let stats = Arc::new(RecordingStats::new(300.0, 300.0));
             let stop = Arc::new(AtomicBool::new(false));
-            run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline");
+            run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline");
 
             let raw_path = std::fs::read_dir(tmp.path().join("data/raw"))
                 .unwrap()
@@ -2031,57 +2120,37 @@ mod tests {
                 .path();
             let raw_hdr = crate::ffi_flac::parse_flac_header(&raw_path).unwrap();
             let proc_hdr = crate::ffi_flac::parse_flac_header(&proc_path).unwrap();
-            let raw_started = raw_hdr
-                .tag("SILVASONIC_STARTED_AT")
-                .expect("SILVASONIC_STARTED_AT tag");
-            let proc_started = proc_hdr
-                .tag("SILVASONIC_STARTED_AT")
-                .expect("SILVASONIC_STARTED_AT tag on processed");
-            assert_eq!(
-                raw_started, proc_started,
-                "raw and processed streams must share identical microsecond SILVASONIC_STARTED_AT"
-            );
+            let raw_started = raw_hdr.tag("SILVASONIC_STARTED_AT").unwrap();
+            let proc_started = proc_hdr.tag("SILVASONIC_STARTED_AT").unwrap();
+            assert_eq!(raw_started, proc_started);
             if !raw_started.ends_with(".000000Z") {
                 saw_subsecond = true;
             }
             thread::sleep(Duration::from_millis(7));
         }
-        assert!(
-            saw_subsecond,
-            "SILVASONIC_STARTED_AT must preserve real clock microsecond precision instead of hardcoded .000000Z"
-        );
+        assert!(saw_subsecond);
     }
 
     #[test]
     fn c6_deferred_first_frame_anchor_uses_arrival_minus_buffered() {
-        // 1. Unit check on `SegmentMetaRegistry::new_deferred`: first frames arrive at
-        //    1_700_000_005.250000Z with 0.500 s buffered -> anchored cleanly at
-        //    1_700_000_004.750000Z, preserving microsecond fraction on subsequent segments.
         let mut reg = SegmentMetaRegistry::new_deferred(false);
         assert_eq!(
             reg.resolve_precise(0, 10, 1_700_000_005, 250_000, 0.5, true, false),
             (1_700_000_004, 750_000, true)
         );
-        // Sibling stream sees exact cached microsecond start time.
         assert_eq!(
             reg.resolve_precise(0, 10, 1_700_000_006, 999_000, 0.1, true, false),
             (1_700_000_004, 750_000, true)
         );
-        // Drift < 2.0 s keeps nominal microsecond anchor.
         assert_eq!(
             reg.resolve_precise(1, 10, 1_700_000_016, 0, 0.0, true, false),
             (1_700_000_014, 750_000, true)
         );
-        // Drift >= 2.0 s re-anchors cleanly with exact microsecond precision.
         assert_eq!(
             reg.resolve_precise(2, 10, 1_700_000_027, 123_456, 0.0, true, false),
             (1_700_000_027, 123_456, true)
         );
 
-        // 2. End-to-end delayed first-frame arrival on `run_writer_loop(..., None, ...)`:
-        //    start writer BEFORE audio arrives, wait 1.1 s (simulating slow ALSA open),
-        //    then push 0.25 s of audio. Segment 0 must anchor to arrival - buffered_s
-        //    (after the delay), NOT to writer startup time.
         let tmp = tempfile::tempdir().unwrap();
         init_workspace(tmp.path()).unwrap();
         let cfg = RecorderConfig {
@@ -2097,8 +2166,7 @@ mod tests {
         };
         let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 96_000, 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let health = HealthState::new_from_config(&cfg);
-        let last_promo = Arc::new(LastPromoTracker::default());
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let counters = Arc::new(CaptureCounters::default());
 
         let (pre_open_s, pre_open_us) = now_utc_parts();
@@ -2106,8 +2174,7 @@ mod tests {
 
         let cfg_w = cfg.clone();
         let stats_w = Arc::clone(&stats);
-        let health_w = Arc::clone(&health);
-        let last_promo_w = Arc::clone(&last_promo);
+        let status_w = Arc::clone(&status);
         let counters_w = Arc::clone(&counters);
         let writer = thread::spawn(move || {
             run_writer_loop(
@@ -2115,10 +2182,8 @@ mod tests {
                 cons,
                 "c6000001".to_string(),
                 None,
-                Instant::now(),
                 &stats_w,
-                &health_w,
-                &last_promo_w,
+                &status_w,
                 &counters_w,
                 None,
             )
@@ -2127,7 +2192,7 @@ mod tests {
         thread::sleep(Duration::from_millis(1100));
         let (arrival_s, arrival_us) = now_utc_parts();
         let arrival = (arrival_s as f64) + f64::from(arrival_us) / 1_000_000.0;
-        prod.push_i16(&vec![500i16; 12_000]); // 0.25 s buffered
+        prod.push_i16(&vec![500i16; 12_000]);
         drop(prod);
         writer.join().unwrap().expect("writer exits cleanly");
         let (post_join_s, post_join_us) = now_utc_parts();
@@ -2153,7 +2218,7 @@ mod tests {
         let expected_high = post_join - 0.25 + 0.05;
         assert!(
             started_s >= expected_low && started_s <= expected_high && started_s > pre_open + 0.7,
-            "first segment must anchor within [{expected_low:.3}, {expected_high:.3}] (arrival - 0.25s), not pre-open ({pre_open:.3}): got {started_str} ({started_s:.6})"
+            "first segment must anchor within [{expected_low:.3}, {expected_high:.3}], got {started_str} ({started_s:.6})"
         );
     }
 }

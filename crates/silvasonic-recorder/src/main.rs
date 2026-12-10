@@ -1,100 +1,402 @@
-//! `silvasonic-recorder` — native ALSA + libsoxr + libFLAC bioacoustic recorder.
-
-use std::env;
-use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+//! `silvasonic-recorder` — native systemd audio recorder binary (ADR-0042, ADR-0051).
 
 use serde_json::json;
-
-use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
-use silvasonic_recorder::durable::{init_workspace, rescue_orphans_with_duration};
-use silvasonic_recorder::health::{
-    read_oom_score_adj, sd_notify, spawn_health_server, spawn_heartbeat_thread, HealthState,
-};
-use silvasonic_recorder::logging;
-use silvasonic_recorder::pipeline::{run_pipeline_once, run_watchdog_loop};
-use silvasonic_recorder::stats::RecordingStats;
+use silvasonic_recorder::config::{StationEnv, TestOverrides};
+use silvasonic_recorder::contracts::{parse_recorder_config, OutputFormatKind};
+use silvasonic_recorder::device::{effective_sysfs_root, udev_identify_from_sysfs};
+use silvasonic_recorder::exit_codes::{EXIT_CHECK_FAILED, EXIT_OK, EXIT_USAGE_OR_INSTALL};
+use silvasonic_recorder::lifecycle::{run_lifecycle, RunOptions};
+use silvasonic_recorder::status::record_stop;
+use silvasonic_recorder::verify::verify_paths;
+use silvasonic_recorder::version::format_version_banner;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 fn print_help() {
     println!(
-        "silvasonic-recorder {} (native ALSA + libsoxr + libFLAC)\n\
+        "{}\n\
          \n\
          USAGE:\n\
-           silvasonic-recorder [OPTIONS]\n\
-         \n\
-         OPTIONS:\n\
-           -V, --version                  Print version and exit\n\
-           -h, --help                     Print this help message\n\
-               --self-test                Run 384 kHz + 48 kHz synthetic FLAC self-test\n\
-               --format <flac|wav>        Output segment format (default: flac)\n\
-               --device <alsa-dev>        ALSA device string (default: hw:1,0)\n\
-               --workspace <dir>          Workspace directory (default: /app/workspace)\n\
-               --config-json <json>       Runtime profile JSON\n\
-               --mock-source              Use deterministic 440 Hz sine mock source\n\
-               --mock-file <wav-path>     Loop WAV file as mock source\n\
-               --fast-mock                Run mock source without real-time pacing\n\
-               --oneshot-segments <n>     Record exactly N segments and exit 0\n\
-               --inject-write-delay-ms <ms> Inject disk delay on first segment (testing)",
-        env!("CARGO_PKG_VERSION")
+           silvasonic-recorder --version | -V\n\
+           silvasonic-recorder --help | -h\n\
+           silvasonic-recorder run --instance <id> --config <file>\n\
+           silvasonic-recorder check-config --instance <id> <file>\n\
+           silvasonic-recorder udev-identify [--sysfs-root <dir>] [--devpath <path>]\n\
+           silvasonic-recorder record-stop --instance <id> [--runtime-path <dir>]\n\
+           silvasonic-recorder verify (--config <file> | --format flac|wav) <path>...",
+        format_version_banner()
     );
 }
 
-#[allow(clippy::field_reassign_with_default)]
-fn run_self_test() -> Result<(), String> {
-    let tmp = env::temp_dir().join(format!("silvasonic-self-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    init_workspace(&tmp)?;
+fn cmd_run(args: &[String]) -> u8 {
+    let mut instance_id: Option<String> = None;
+    let mut config_path: Option<PathBuf> = None;
 
-    let mut cfg = RecorderConfig::default();
-    cfg.workspace = tmp.clone();
-    cfg.mock_source = true;
-    cfg.fast_mock = true;
-    cfg.sample_rate_hz = 384_000;
-    cfg.capture_channels = 1;
-    cfg.output_channels = 1;
-    cfg.sample_format = SampleFormat::S16LE;
-    cfg.gain_db = 12.0;
-    cfg.raw_enabled = true;
-    cfg.processed_enabled = true;
-    cfg.segment_duration_s = 1;
-    cfg.output_format = OutputFormat::Flac;
-    cfg.oneshot_segments = Some(2);
-    cfg.redis_url = None;
-
-    let health = HealthState::new(cfg.output_format);
-    let stats = Arc::new(RecordingStats::new(60.0, 60.0));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let res = run_pipeline_once(&cfg, &health, &stats, &stop);
-    let mut raw_names: Vec<String> = std::fs::read_dir(tmp.join("data/raw"))
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    raw_names.sort();
-    let mut proc_names: Vec<String> = std::fs::read_dir(tmp.join("data/processed"))
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    proc_names.sort();
-    let _ = std::fs::remove_dir_all(&tmp);
-
-    res?;
-    if raw_names.len() != 2 || raw_names != proc_names {
-        return Err(format!(
-            "self-test expected 2 exact 1:1 paired FLAC segments, got raw={raw_names:?} processed={proc_names:?}"
-        ));
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--instance" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --instance requires a value");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                instance_id = Some(val.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --config requires a file path");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                config_path = Some(PathBuf::from(val));
+            }
+            "-h" | "--help" => {
+                print_help();
+                return EXIT_OK;
+            }
+            other => {
+                eprintln!("error: unknown argument to `run`: {other}");
+                return EXIT_USAGE_OR_INSTALL;
+            }
+        }
+        i += 1;
     }
-    logging::info(
-        "recorder.self_test_passed",
-        &[
-            ("raw_segments", json!(raw_names.len())),
-            ("processed_segments", json!(proc_names.len())),
-        ],
-    );
-    Ok(())
+
+    let Some(instance_id) = instance_id else {
+        eprintln!("error: `run` requires --instance <id>");
+        return EXIT_USAGE_OR_INSTALL;
+    };
+    let Some(config_path) = config_path else {
+        eprintln!("error: `run` requires --config <file>");
+        return EXIT_USAGE_OR_INSTALL;
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop));
+
+    run_lifecycle(
+        RunOptions {
+            instance_id,
+            config_path,
+            station_env: StationEnv::from_process_env(),
+            test_opts: TestOverrides::from_process_env(),
+        },
+        stop,
+    )
+}
+
+fn cmd_check_config(args: &[String]) -> u8 {
+    let mut instance_id: Option<String> = None;
+    let mut file_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--instance" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --instance requires a value");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                instance_id = Some(val.clone());
+            }
+            "-h" | "--help" => {
+                print_help();
+                return EXIT_OK;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option to `check-config`: {other}");
+                return EXIT_USAGE_OR_INSTALL;
+            }
+            path_arg => {
+                if file_path.is_some() {
+                    eprintln!("error: unexpected extra argument to `check-config`: {path_arg}");
+                    return EXIT_USAGE_OR_INSTALL;
+                }
+                file_path = Some(PathBuf::from(path_arg));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(instance_id) = instance_id else {
+        eprintln!("error: `check-config` requires --instance <id>");
+        return EXIT_USAGE_OR_INSTALL;
+    };
+    let Some(file_path) = file_path else {
+        eprintln!("error: `check-config` requires <file>");
+        return EXIT_USAGE_OR_INSTALL;
+    };
+
+    let raw = match fs::read_to_string(&file_path) {
+        Ok(c) => c,
+        Err(e) => {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "path": file_path.display().to_string(),
+                    "error": format!("failed to read config file: {e}"),
+                })
+            );
+            return EXIT_CHECK_FAILED;
+        }
+    };
+
+    match parse_recorder_config(&raw, Some(&instance_id)) {
+        Ok(doc) => {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "path": file_path.display().to_string(),
+                    "contract_version": doc.contract_version,
+                    "revision": doc.revision,
+                    "instance_id": doc.instance_id,
+                    "profile_slug": doc.profile_slug,
+                    "workspace_name": doc.workspace_name,
+                    "output_format": doc.output_format.as_str(),
+                })
+            );
+            EXIT_OK
+        }
+        Err(err) => {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "path": file_path.display().to_string(),
+                    "error": err.to_string(),
+                })
+            );
+            EXIT_CHECK_FAILED
+        }
+    }
+}
+
+fn cmd_udev_identify(args: &[String]) -> u8 {
+    let (mut sysfs_root, _) = effective_sysfs_root();
+    let mut devpath = env::var("DEVPATH").ok();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sysfs-root" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --sysfs-root requires a path");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                sysfs_root = PathBuf::from(val);
+            }
+            "--devpath" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --devpath requires a path");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                devpath = Some(val.clone());
+            }
+            "-h" | "--help" => {
+                print_help();
+                return EXIT_OK;
+            }
+            other => {
+                eprintln!("error: unknown argument to `udev-identify`: {other}");
+                return EXIT_USAGE_OR_INSTALL;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(devpath) = devpath.filter(|d| !d.trim().is_empty()) else {
+        eprintln!("error: DEVPATH environment variable (or --devpath) is required");
+        return EXIT_CHECK_FAILED;
+    };
+
+    match udev_identify_from_sysfs(&sysfs_root, &devpath) {
+        Ok(line) => {
+            println!("{line}");
+            EXIT_OK
+        }
+        Err(err) => {
+            // Print NOTHING to stdout so udev IMPORT{program} imports no variable (N-3).
+            eprintln!("udev-identify: {err}");
+            EXIT_CHECK_FAILED
+        }
+    }
+}
+
+fn cmd_record_stop(args: &[String]) -> u8 {
+    let mut instance_id: Option<String> = None;
+    let mut runtime_path = StationEnv::from_process_env().runtime_path;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--instance" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --instance requires a value");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                instance_id = Some(val.clone());
+            }
+            "--runtime-path" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --runtime-path requires a directory");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                runtime_path = PathBuf::from(val);
+            }
+            "-h" | "--help" => {
+                print_help();
+                return EXIT_OK;
+            }
+            other => {
+                eprintln!("error: unknown argument to `record-stop`: {other}");
+                return EXIT_USAGE_OR_INSTALL;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(instance_id) = instance_id else {
+        eprintln!("error: `record-stop` requires --instance <id>");
+        return EXIT_USAGE_OR_INSTALL;
+    };
+
+    let service_result = env::var("SERVICE_RESULT").unwrap_or_default();
+    let exit_code = env::var("EXIT_CODE").unwrap_or_default();
+    let exit_status = env::var("EXIT_STATUS").unwrap_or_default();
+
+    match record_stop(
+        &runtime_path,
+        &instance_id,
+        &service_result,
+        &exit_code,
+        &exit_status,
+        None,
+    ) {
+        Ok(_) => EXIT_OK,
+        Err(err) => {
+            eprintln!("record-stop: {err}");
+            EXIT_CHECK_FAILED
+        }
+    }
+}
+
+fn cmd_verify(args: &[String]) -> u8 {
+    let mut format_opt: Option<OutputFormatKind> = None;
+    let mut config_opt: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --format requires flac or wav");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                format_opt = match val.as_str() {
+                    "flac" => Some(OutputFormatKind::Flac),
+                    "wav" => Some(OutputFormatKind::Wav),
+                    other => {
+                        eprintln!("error: unsupported --format '{other}' (expected flac or wav)");
+                        return EXIT_USAGE_OR_INSTALL;
+                    }
+                };
+            }
+            "--config" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("error: --config requires a file path");
+                    return EXIT_USAGE_OR_INSTALL;
+                };
+                config_opt = Some(PathBuf::from(val));
+            }
+            "-h" | "--help" => {
+                print_help();
+                return EXIT_OK;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option to `verify`: {other}");
+                return EXIT_USAGE_OR_INSTALL;
+            }
+            p => paths.push(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+
+    let expected_format = match (format_opt, config_opt) {
+        (Some(_), Some(_)) => {
+            eprintln!("error: specify either --config or --format, not both");
+            return EXIT_USAGE_OR_INSTALL;
+        }
+        (None, None) => {
+            eprintln!("error: `verify` requires --config <file> or --format flac|wav");
+            return EXIT_USAGE_OR_INSTALL;
+        }
+        (Some(fmt), None) => fmt,
+        (None, Some(cfg_path)) => {
+            let raw = match fs::read_to_string(&cfg_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "errors": [{
+                                "code": "config_read_error",
+                                "path": cfg_path.display().to_string(),
+                                "message": format!("failed to read config: {e}"),
+                            }]
+                        })
+                    );
+                    return EXIT_CHECK_FAILED;
+                }
+            };
+            match parse_recorder_config(&raw, None) {
+                Ok(doc) => doc.output_format,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "errors": [{
+                                "code": "config_invalid",
+                                "path": cfg_path.display().to_string(),
+                                "message": e.to_string(),
+                            }]
+                        })
+                    );
+                    return EXIT_CHECK_FAILED;
+                }
+            }
+        }
+    };
+
+    if paths.is_empty() {
+        eprintln!("error: `verify` requires at least one <path>");
+        return EXIT_USAGE_OR_INSTALL;
+    }
+
+    let report = verify_paths(expected_format, &paths);
+    println!("{}", serde_json::to_string(&report).unwrap());
+    if report.ok {
+        EXIT_OK
+    } else {
+        EXIT_CHECK_FAILED
+    }
 }
 
 fn main() -> ExitCode {
@@ -106,107 +408,30 @@ fn main() -> ExitCode {
     }
 
     let args: Vec<String> = env::args().collect();
-    let cfg = match RecorderConfig::load_from_env_and_args(&args) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
+    if args.len() < 2 {
+        eprintln!("error: missing subcommand (try --help)");
+        return ExitCode::from(EXIT_USAGE_OR_INSTALL);
+    }
+
+    let code = match args[1].as_str() {
+        "-V" | "--version" => {
+            println!("{}", format_version_banner());
+            EXIT_OK
+        }
+        "-h" | "--help" => {
+            print_help();
+            EXIT_OK
+        }
+        "run" => cmd_run(&args[2..]),
+        "check-config" => cmd_check_config(&args[2..]),
+        "udev-identify" => cmd_udev_identify(&args[2..]),
+        "record-stop" => cmd_record_stop(&args[2..]),
+        "verify" => cmd_verify(&args[2..]),
+        other => {
+            eprintln!("error: unknown subcommand '{other}' (try --help)");
+            EXIT_USAGE_OR_INSTALL
         }
     };
 
-    if cfg.show_version {
-        println!("silvasonic-recorder {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    if cfg.show_help {
-        print_help();
-        return ExitCode::SUCCESS;
-    }
-    if cfg.self_test {
-        return match run_self_test() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                logging::error("recorder.self_test_failed", &[("error", json!(err))]);
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    if let Err(err) = init_workspace(&cfg.workspace) {
-        logging::error("workspace.init_failed", &[("error", json!(err))]);
-        return ExitCode::FAILURE;
-    }
-    let initial_rescue = rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop));
-
-    let health = HealthState::new_from_config(&cfg);
-    health.record_rescue_report(&initial_rescue);
-    let stats = Arc::new(RecordingStats::new(
-        cfg.log_startup_s,
-        cfg.log_summary_interval_s,
-    ));
-
-    let health_handle = if cfg.health_port > 0 {
-        Some(spawn_health_server(
-            &cfg.health_host,
-            cfg.health_port,
-            Arc::clone(&health),
-            Arc::clone(&stop),
-        ))
-    } else {
-        None
-    };
-
-    let hb_handle = spawn_heartbeat_thread(
-        cfg.instance_id.clone(),
-        cfg.workspace.clone(),
-        cfg.runtime_path.clone(),
-        cfg.redis_url.clone(),
-        cfg.heartbeat_interval_s,
-        Arc::clone(&health),
-        Arc::clone(&stats),
-        Arc::clone(&stop),
-    );
-
-    logging::info(
-        "recorder.oom_score_adj",
-        &[("value", json!(read_oom_score_adj()))],
-    );
-    logging::info(
-        "recorder.starting",
-        &[
-            ("version", json!(env!("CARGO_PKG_VERSION"))),
-            ("engine", json!("rust")),
-            ("instance_id", json!(cfg.instance_id)),
-            ("device", json!(cfg.device)),
-            ("format", json!(cfg.output_format.as_str())),
-            ("workspace", json!(cfg.workspace.display().to_string())),
-        ],
-    );
-    sd_notify("READY=1");
-
-    let mut first_attempt = true;
-    let exit_code = match run_watchdog_loop(&cfg, &health, &stats, &stop, || {
-        if !first_attempt {
-            let r = rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
-            health.record_rescue_report(&r);
-        }
-        first_attempt = false;
-        run_pipeline_once(&cfg, &health, &stats, &stop)
-    }) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    };
-
-    stop.store(true, Ordering::Release);
-    sd_notify("STOPPING=1");
-    stats.emit_final_summary();
-    let _ = hb_handle.join();
-    if let Some(h) = health_handle {
-        let _ = h.join();
-    }
-    exit_code
+    ExitCode::from(code)
 }

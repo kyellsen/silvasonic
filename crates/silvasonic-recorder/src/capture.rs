@@ -6,6 +6,7 @@
 //! zero disk/network I/O, zero stdout locking on the hot path.
 
 use std::f64::consts::PI;
+use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,6 +19,27 @@ use alsa::{Direction, ValueOr};
 use crate::config::{RecorderConfig, SampleFormat};
 use crate::ring::SampleProducer;
 use crate::wav::read_wav_file;
+
+/// Classified error returned by a capture source (N-4, N-8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureError {
+    /// Device is present but held exclusively by another process (`EBUSY` -> standby `device_busy`).
+    DeviceBusy(String),
+    /// Device was unplugged or disappeared (`ENODEV`/`ENOENT` or sysfs vanished -> standby `device_missing`).
+    DeviceRemoved(String),
+    /// Capture error while device is still present (`capture_failed`, exit 11).
+    Fatal(String),
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceBusy(m) | Self::DeviceRemoved(m) | Self::Fatal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
 
 /// Poll timeout for non-blocking ALSA `pcm.wait()` so SIGTERM and the stall
 /// watchdog can interrupt a hung USB audio device within 250 ms.
@@ -132,15 +154,15 @@ fn wait_for_ring_slots(producer: &SampleProducer, needed: usize, stop: &Arc<Atom
 }
 
 /// Run the configured audio capture source until `stop` is set, `max_frames` is
-/// reached (if `Some`), or a fatal ALSA error occurs.
+/// reached (if `Some`), or an error occurs.
 pub fn run_capture(
     cfg: &RecorderConfig,
     producer: &mut SampleProducer,
     stop: &Arc<AtomicBool>,
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
-) -> Result<(), String> {
-    run_capture_with_xruns(cfg, producer, stop, counters, max_frames, &[])
+) -> Result<(), CaptureError> {
+    run_capture_with_hooks(cfg, producer, stop, counters, max_frames, &[], None)
 }
 
 /// Like [`run_capture`], injecting deterministic XRUNs in mock-sine mode for testing.
@@ -151,16 +173,99 @@ pub fn run_capture_with_xruns(
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
     injected_xruns: &[InjectedXrun],
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
+    run_capture_with_hooks(
+        cfg,
+        producer,
+        stop,
+        counters,
+        max_frames,
+        injected_xruns,
+        None,
+    )
+}
+
+/// Like [`run_capture_with_xruns`], with an optional mock-mode device-presence callback
+/// used by lifecycle tests (`SILVASONIC_RECORDER_TEST_SYSFS_ROOT`) to simulate hot-unplug.
+pub fn run_capture_with_hooks(
+    cfg: &RecorderConfig,
+    producer: &mut SampleProducer,
+    stop: &Arc<AtomicBool>,
+    counters: &Arc<CaptureCounters>,
+    max_frames: Option<u64>,
+    injected_xruns: &[InjectedXrun],
+    presence_check: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), CaptureError> {
     if cfg.mock_source {
+        if let Some(ref busy) = cfg.busy_file {
+            if busy.exists() {
+                return Err(CaptureError::DeviceBusy(format!(
+                    "mock capture device {} busy ({})",
+                    cfg.device,
+                    busy.display()
+                )));
+            }
+        }
         if let Some(ref path) = cfg.mock_file {
-            run_mock_file(cfg, path, producer, stop, counters, max_frames)
+            run_mock_file(
+                cfg,
+                path,
+                producer,
+                stop,
+                counters,
+                max_frames,
+                presence_check,
+            )
         } else {
-            run_mock_sine(cfg, producer, stop, counters, max_frames, injected_xruns)
+            run_mock_sine(
+                cfg,
+                producer,
+                stop,
+                counters,
+                max_frames,
+                injected_xruns,
+                presence_check,
+            )
         }
     } else {
         run_alsa_capture(cfg, producer, stop, counters, max_frames)
     }
+}
+
+fn check_mock_test_conditions(
+    cfg: &RecorderConfig,
+    stop: &Arc<AtomicBool>,
+    presence_check: Option<&(dyn Fn() -> bool + Sync)>,
+    last_presence_check: &mut Instant,
+) -> Result<bool, CaptureError> {
+    if let Some(ref err_file) = cfg.capture_error_file {
+        if err_file.exists() {
+            return Err(CaptureError::Fatal(format!(
+                "injected capture error ({})",
+                err_file.display()
+            )));
+        }
+    }
+    if let Some(check) = presence_check {
+        if last_presence_check.elapsed() >= Duration::from_millis(50) {
+            *last_presence_check = Instant::now();
+            if !check() {
+                return Err(CaptureError::DeviceRemoved(format!(
+                    "capture device {} disappeared from sysfs",
+                    cfg.device
+                )));
+            }
+        }
+    }
+    if let Some(ref stall_file) = cfg.stall_file {
+        if stall_file.exists() {
+            // Freeze frame emission without advancing `captured_frames` or `heartbeat_seq`
+            // so frame-based watchdog/stall detection (N-8) triggers deterministically.
+            thread::sleep(Duration::from_millis(25));
+            return Ok(stop.load(Ordering::Relaxed));
+        }
+    }
+    Ok(false)
 }
 
 fn run_mock_sine(
@@ -170,7 +275,8 @@ fn run_mock_sine(
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
     injected_xruns: &[InjectedXrun],
-) -> Result<(), String> {
+    presence_check: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), CaptureError> {
     let sr = cfg.sample_rate_hz;
     let ch = cfg.capture_channels as usize;
     let chunk_frames = cfg.chunk_frames;
@@ -179,11 +285,25 @@ fn run_mock_sine(
     let mut sorted_xruns = injected_xruns.to_vec();
     sorted_xruns.sort_by_key(|x| x.at_frame);
     let started = Instant::now();
+    let mut last_presence_check = Instant::now();
 
     let mut buf_i16 = vec![0i16; chunk_frames * ch];
     let mut buf_i32 = vec![0i32; chunk_frames * ch];
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(ref stall_file) = cfg.stall_file {
+            if stall_file.exists() {
+                let _ = check_mock_test_conditions(
+                    cfg,
+                    stop,
+                    presence_check,
+                    &mut last_presence_check,
+                )?;
+                continue;
+            }
+        }
+        let _ = check_mock_test_conditions(cfg, stop, presence_check, &mut last_presence_check)?;
+
         // Trigger any injected XRUN scheduled at `frame_idx`.
         while xrun_cursor < sorted_xruns.len() && frame_idx >= sorted_xruns[xrun_cursor].at_frame {
             let lost = sorted_xruns[xrun_cursor].lost_frames;
@@ -275,7 +395,10 @@ fn run_mock_sine(
                 }
                 let sleep_for = (target - elapsed).min(Duration::from_millis(20));
                 thread::sleep(sleep_for);
-                counters.tick_heartbeat();
+                if check_mock_test_conditions(cfg, stop, presence_check, &mut last_presence_check)?
+                {
+                    break;
+                }
             }
         }
     }
@@ -302,12 +425,16 @@ fn run_mock_file(
     stop: &Arc<AtomicBool>,
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
-) -> Result<(), String> {
-    let wav = read_wav_file(path)?;
+    presence_check: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), CaptureError> {
+    let wav = read_wav_file(path).map_err(CaptureError::Fatal)?;
     let file_ch = wav.channels as usize;
     let total_file_frames = wav.samples.len() / file_ch;
     if total_file_frames == 0 {
-        return Err(format!("mock WAV file {} has 0 frames", path.display()));
+        return Err(CaptureError::Fatal(format!(
+            "mock WAV file {} has 0 frames",
+            path.display()
+        )));
     }
 
     let sr = cfg.sample_rate_hz;
@@ -316,9 +443,23 @@ fn run_mock_file(
     let mut frame_idx = 0u64;
     let mut pos = 0usize;
     let started = Instant::now();
+    let mut last_presence_check = Instant::now();
     let mut buf_i32 = vec![0i32; chunk_frames * target_ch];
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(ref stall_file) = cfg.stall_file {
+            if stall_file.exists() {
+                let _ = check_mock_test_conditions(
+                    cfg,
+                    stop,
+                    presence_check,
+                    &mut last_presence_check,
+                )?;
+                continue;
+            }
+        }
+        let _ = check_mock_test_conditions(cfg, stop, presence_check, &mut last_presence_check)?;
+
         let remaining = match max_frames {
             Some(limit) if frame_idx >= limit => break,
             Some(limit) => (limit - frame_idx).min(chunk_frames as u64) as usize,
@@ -355,7 +496,10 @@ fn run_mock_file(
                     break;
                 }
                 thread::sleep((target - elapsed).min(Duration::from_millis(20)));
-                counters.tick_heartbeat();
+                if check_mock_test_conditions(cfg, stop, presence_check, &mut last_presence_check)?
+                {
+                    break;
+                }
             }
         }
     }
@@ -456,14 +600,14 @@ impl AlsaXrunClock {
         err: alsa::Error,
         producer: &mut SampleProducer,
         counters: &Arc<CaptureCounters>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CaptureError> {
         counters.overruns.fetch_add(1, Ordering::Relaxed);
         pcm.try_recover(err, true)
-            .map_err(|e| format!("ALSA XRUN recovery failed: {e}"))?;
+            .map_err(|e| classify_alsa_error("ALSA XRUN recovery failed", e))?;
         // After ESTRPIPE resume, PCM may already be Running; only start when Prepared (A1-F12).
         if pcm.state() == State::Prepared {
             pcm.start()
-                .map_err(|e| format!("ALSA restart after XRUN failed: {e}"))?;
+                .map_err(|e| classify_alsa_error("ALSA restart after XRUN failed", e))?;
         }
         let lost_frames = self.estimate_xrun_lost_frames(Instant::now());
         producer.record_xrun(lost_frames * (self.channels as u64));
@@ -471,18 +615,32 @@ impl AlsaXrunClock {
     }
 }
 
+fn classify_alsa_error(context: &str, err: alsa::Error) -> CaptureError {
+    let errno = err.errno();
+    let msg = format!("{context} (errno={errno}): {err}");
+    if errno == libc::EBUSY {
+        CaptureError::DeviceBusy(msg)
+    } else if errno == libc::ENODEV || errno == libc::ENOENT {
+        CaptureError::DeviceRemoved(msg)
+    } else {
+        CaptureError::Fatal(msg)
+    }
+}
+
 /// Wait for capture frames to become readable with a bounded timeout so `stop`
-/// (SIGTERM or stall watchdog) is always honored promptly even if the USB device hangs.
+/// (SIGTERM or stall detector) is always honored promptly even if the USB device hangs.
 /// Returns `Ok(true)` when frames are ready, `Ok(false)` when `stop` was set.
+///
+/// Per N-8, `pcm.wait()` timeouts do NOT advance `captured_frames` or `heartbeat_seq`:
+/// only arriving audio frames prove capture liveness.
 fn wait_alsa_ready(
     pcm: &PCM,
     stop: &Arc<AtomicBool>,
     producer: &mut SampleProducer,
     counters: &Arc<CaptureCounters>,
     xrun_clock: &mut AlsaXrunClock,
-) -> Result<bool, String> {
+) -> Result<bool, CaptureError> {
     while !stop.load(Ordering::Relaxed) {
-        counters.tick_heartbeat();
         match pcm.wait(Some(ALSA_WAIT_TIMEOUT_MS)) {
             Ok(true) => return Ok(true),
             Ok(false) => continue,
@@ -493,7 +651,7 @@ fn wait_alsa_ready(
                 } else if errno == libc::EINTR {
                     continue;
                 } else {
-                    return Err(format!("ALSA wait error (errno={errno}): {err}"));
+                    return Err(classify_alsa_error("ALSA wait error", err));
                 }
             }
         }
@@ -507,14 +665,14 @@ fn handle_alsa_read_error(
     producer: &mut SampleProducer,
     counters: &Arc<CaptureCounters>,
     xrun_clock: &mut AlsaXrunClock,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     let errno = err.errno();
     if errno == libc::EPIPE || errno == libc::ESTRPIPE {
         xrun_clock.recover_and_record_xrun(pcm, err, producer, counters)
     } else if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
         Ok(())
     } else {
-        Err(format!("ALSA readi error (errno={errno}): {err}"))
+        Err(classify_alsa_error("ALSA readi error", err))
     }
 }
 
@@ -524,49 +682,57 @@ fn run_alsa_capture(
     stop: &Arc<AtomicBool>,
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
-) -> Result<(), String> {
+) -> Result<(), CaptureError> {
     // Open non-blocking so neither `open()` nor `readi()` can block forever on a hung device.
     let pcm = PCM::new(&cfg.device, Direction::Capture, true)
-        .map_err(|e| format!("ALSA open {} failed: {e}", cfg.device))?;
+        .map_err(|e| classify_alsa_error(&format!("ALSA open {} failed", cfg.device), e))?;
 
     let negotiated_fmt = {
-        let hwp = HwParams::any(&pcm).map_err(|e| format!("ALSA HwParams::any failed: {e}"))?;
+        let hwp =
+            HwParams::any(&pcm).map_err(|e| classify_alsa_error("ALSA HwParams::any failed", e))?;
         hwp.set_access(Access::RWInterleaved)
-            .map_err(|e| format!("ALSA set_access failed: {e}"))?;
-        let fmt = negotiate_alsa_format(&hwp, cfg.sample_format)?;
-        hwp.set_channels(cfg.capture_channels)
-            .map_err(|e| format!("ALSA set_channels({}) failed: {e}", cfg.capture_channels))?;
+            .map_err(|e| classify_alsa_error("ALSA set_access failed", e))?;
+        let fmt = negotiate_alsa_format(&hwp, cfg.sample_format).map_err(CaptureError::Fatal)?;
+        hwp.set_channels(cfg.capture_channels).map_err(|e| {
+            classify_alsa_error(
+                &format!("ALSA set_channels({}) failed", cfg.capture_channels),
+                e,
+            )
+        })?;
         hwp.set_rate(cfg.sample_rate_hz, ValueOr::Nearest)
-            .map_err(|e| format!("ALSA set_rate({}) failed: {e}", cfg.sample_rate_hz))?;
+            .map_err(|e| {
+                classify_alsa_error(&format!("ALSA set_rate({}) failed", cfg.sample_rate_hz), e)
+            })?;
         let _ = hwp.set_buffer_time_near(500_000, ValueOr::Nearest);
         let _ = hwp.set_period_size_near(cfg.chunk_frames as alsa::pcm::Frames, ValueOr::Nearest);
         pcm.hw_params(&hwp)
-            .map_err(|e| format!("ALSA hw_params apply failed: {e}"))?;
+            .map_err(|e| classify_alsa_error("ALSA hw_params apply failed", e))?;
 
         let actual_rate = hwp
             .get_rate()
-            .map_err(|e| format!("ALSA get_rate failed: {e}"))?;
+            .map_err(|e| classify_alsa_error("ALSA get_rate failed", e))?;
         if actual_rate != cfg.sample_rate_hz {
-            return Err(format!(
+            return Err(CaptureError::Fatal(format!(
                 "ALSA device {} negotiated {} Hz instead of requested {} Hz",
                 cfg.device, actual_rate, cfg.sample_rate_hz
-            ));
+            )));
         }
         let actual_ch = hwp
             .get_channels()
-            .map_err(|e| format!("ALSA get_channels failed: {e}"))?;
+            .map_err(|e| classify_alsa_error("ALSA get_channels failed", e))?;
         if actual_ch != cfg.capture_channels {
-            return Err(format!(
+            return Err(CaptureError::Fatal(format!(
                 "ALSA device {} negotiated {} channels instead of requested {}",
                 cfg.device, actual_ch, cfg.capture_channels
-            ));
+            )));
         }
         fmt
     };
 
     pcm.prepare()
-        .map_err(|e| format!("ALSA prepare failed: {e}"))?;
-    pcm.start().map_err(|e| format!("ALSA start failed: {e}"))?;
+        .map_err(|e| classify_alsa_error("ALSA prepare failed", e))?;
+    pcm.start()
+        .map_err(|e| classify_alsa_error("ALSA start failed", e))?;
 
     let ch = cfg.capture_channels as usize;
     let chunk_frames = cfg.chunk_frames;
@@ -576,7 +742,7 @@ fn run_alsa_capture(
     if negotiated_fmt == Format::s16() {
         let io = pcm
             .io_i16()
-            .map_err(|e| format!("ALSA io_i16 failed: {e}"))?;
+            .map_err(|e| classify_alsa_error("ALSA io_i16 failed", e))?;
         let mut buf = vec![0i16; chunk_frames * ch];
         while !stop.load(Ordering::Relaxed) {
             if let Some(limit) = max_frames {
@@ -633,7 +799,7 @@ fn run_alsa_capture(
     } else {
         let io = pcm
             .io_i32()
-            .map_err(|e| format!("ALSA io_i32 failed: {e}"))?;
+            .map_err(|e| classify_alsa_error("ALSA io_i32 failed", e))?;
         let mut buf = vec![0i32; chunk_frames * ch];
         while !stop.load(Ordering::Relaxed) {
             if let Some(limit) = max_frames {
