@@ -3752,4 +3752,76 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn l4_debt_drain_keeps_marker_on_stat_error_and_removes_only_on_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let data_raw = tmp.path().join("data/raw");
+        let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+
+        let shared = MoverShared {
+            stream_name: "raw".to_string(),
+            debt_max: 8,
+            sync_fn: Arc::new(|_p, _is_dir| Ok(())),
+            state: Mutex::new(MoverState {
+                active_job: None,
+                debt: VecDeque::new(),
+                worker_busy: false,
+                dropped_debt: 0,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+        };
+
+        // 1. Genuine NotFound: destination removed -> marker IS removed.
+        let missing_name = "2026-12-10T10-00-00Z_10s_1a2b3c4d_00000000.flac";
+        let missing_marker = marker_dir.join(missing_name);
+        fs::write(&missing_marker, b"").unwrap();
+        drain_debt_batch(
+            &shared,
+            &[DebtEntry {
+                dst: data_raw.join(missing_name),
+                marker: Some(missing_marker.clone()),
+            }],
+        );
+        assert!(
+            !missing_marker.exists(),
+            "NotFound destination must remove its pending_sync marker"
+        );
+
+        // 2. Non-NotFound stat error (EACCES via chmod 000 on data/raw; same non-NotFound
+        //    branch as EIO): marker MUST be kept!
+        if unsafe { libc::geteuid() } != 0 {
+            let blocked_name = "2026-12-10T10-00-10Z_10s_1a2b3c4d_00000001.flac";
+            let blocked_dst = data_raw.join(blocked_name);
+            let blocked_marker = marker_dir.join(blocked_name);
+            fs::write(&blocked_dst, b"audio").unwrap();
+            fs::write(&blocked_marker, b"").unwrap();
+
+            struct RestoreDir(PathBuf);
+            impl Drop for RestoreDir {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            fs::set_permissions(&data_raw, fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = RestoreDir(data_raw.clone());
+
+            drain_debt_batch(
+                &shared,
+                &[DebtEntry {
+                    dst: blocked_dst,
+                    marker: Some(blocked_marker.clone()),
+                }],
+            );
+            assert!(
+                blocked_marker.is_file(),
+                "non-NotFound stat error (EACCES/EIO) must NEVER remove pending_sync marker"
+            );
+        }
+    }
 }
