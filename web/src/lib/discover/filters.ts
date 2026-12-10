@@ -1,48 +1,171 @@
-// The filters of Discover (web_interface_shell.md §8): the animal group, a
-// species, a microphone, a least confidence and the order. The address holds
-// them beside the time range, so a link reproduces the list and both shells
-// show the same one.
+// The filters of Discover (web_interface_shell.md §8): the group (animal
+// species or sound class), a species, a microphone, a least confidence and the
+// order. The address holds them beside the time range, so a link reproduces
+// the list and both shells show the same one.
 import { oneOf, put, uuidOf } from "#lib/api/address.ts";
 import type { Schemas } from "#lib/api/client.ts";
-import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
+import { ANIMAL_CATEGORIES, isSpeciesCategory, speciesGroupLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { type Params, rangeSearch } from "#lib/range/range.ts";
 
-/** The group switch: all detections, or those of one animal group. */
-export const GROUPS = ["all", "birds", "bats"] as const;
-export type Group = (typeof GROUPS)[number];
+/** The group switch: all animal species, or one category of the contract. */
+export type Group = "all" | Schemas["SpeciesCategory"];
 
-const GROUP_LABELS: Record<Group, () => string> = {
-  all: () => m.discover_group_all(),
-  birds: () => m.discover_group_birds(),
-  bats: () => m.discover_group_bats(),
+/** Earlier plural URL values that stay valid and map to the contract's category. */
+const LEGACY_GROUPS: Record<string, Schemas["SpeciesCategory"]> = {
+  birds: "bird",
+  bats: "bat",
 };
+
+const ANIMAL_SET = new Set<string>(ANIMAL_CATEGORIES);
 
 /** A group in the interface language. */
 export function groupLabel(group: Group): string {
-  return GROUP_LABELS[group]();
+  return group === "all" ? m.discover_group_all() : speciesGroupLabel(group);
 }
 
-/** The species category of the contract (`SpeciesCategory`) a group stands for. */
-export function categoryOf(group: Group): "bird" | "bat" | null {
-  if (group === "birds") return "bird";
-  if (group === "bats") return "bat";
-  return null;
+/** The species category of the contract (`SpeciesCategory`) a group stands for, or null for `all`. */
+export function categoryOf(group: Group): Schemas["SpeciesCategory"] | null {
+  return group === "all" ? null : group;
 }
 
 /**
- * The species categories a list or a count of species asks for: those of the
- * group, and for all of them the animal species, without the sound classes an
- * analyzer reports too (engines, speech; labels.ts).
+ * The categories whose `record_type` is `species`: the contract's animal
+ * categories, adjusted by the station's `/stats/categories` answer when
+ * present (leaving out any category the answer marks `sound_class` and adding
+ * any open-enum category the answer marks `species`).
  */
-export function speciesCategories(group: Group): (typeof ANIMAL_CATEGORIES)[number][] {
+export function animalCategories(
+  categories?: readonly Schemas["CategoryStats"][],
+): Schemas["SpeciesCategory"][] {
+  if (!categories || categories.length === 0) return [...ANIMAL_CATEGORIES];
+  const soundClasses = new Set<string>(
+    categories.filter((item) => item.record_type === "sound_class").map((item) => item.category),
+  );
+  const result: Schemas["SpeciesCategory"][] = ANIMAL_CATEGORIES.filter(
+    (category) => !soundClasses.has(category),
+  );
+  for (const item of categories) {
+    if (item.record_type === "species" && !result.includes(item.category)) {
+      result.push(item.category);
+    }
+  }
+  return result;
+}
+
+/**
+ * The species categories a list, a count or an export asks for: for one
+ * category that category alone; for `all`, every category whose `record_type`
+ * is `species`, so sound classes and human voices never appear among animals.
+ */
+export function speciesCategories(
+  group: Group,
+  categories?: readonly Schemas["CategoryStats"][],
+): Schemas["SpeciesCategory"][] {
   const category = categoryOf(group);
-  return category ? [category] : [...ANIMAL_CATEGORIES];
+  return category ? [category] : animalCategories(categories);
+}
+
+/** Whether a category's validation level is neither `benchmarked` nor `validated`. */
+export function isUnvalidated(validation: string | null | undefined): boolean {
+  return (
+    validation !== null &&
+    validation !== undefined &&
+    validation !== "benchmarked" &&
+    validation !== "validated"
+  );
+}
+
+/** Validation level reported for `category` in `/stats/categories`, or null when absent. */
+export function categoryValidation(
+  categories: readonly Schemas["CategoryStats"][],
+  category: string | null,
+): Schemas["CategoryValidation"] | null {
+  if (category === null) return null;
+  return categories.find((item) => item.category === category)?.validation ?? null;
+}
+
+/** Whether `category` is a sound-class category rather than biological species. */
+export function isSoundClassCategory(
+  category: string,
+  categories?: readonly Schemas["CategoryStats"][],
+): boolean {
+  const found = categories?.find((item) => item.category === category);
+  if (found) return found.record_type === "sound_class";
+  return !ANIMAL_SET.has(category);
+}
+
+export interface GroupEntry {
+  group: Group;
+  kind: "all" | Schemas["SpeciesRecordType"];
+  validation: Schemas["CategoryValidation"] | null;
+  /** True when the category's validation is neither `benchmarked` nor `validated`. */
+  unvalidated: boolean;
+  /** True when absent from `/stats/categories` and kept only because the address names it. */
+  absent: boolean;
+}
+
+export interface GroupSwitch {
+  /** `all`, then every `record_type: "species"` category in the answer's order. */
+  species: GroupEntry[];
+  /** Every `record_type: "sound_class"` category in the answer's order, set apart from species. */
+  soundClasses: GroupEntry[];
+}
+
+/**
+ * Builds the group switch from the station's `/stats/categories` answer:
+ * `all`, then `species` categories in answer order, then `sound_class`
+ * categories set apart. A category not in the answer is omitted unless the
+ * address currently names it, in which case it is shown and selected.
+ */
+export function groupSwitchEntries(
+  categories: readonly Schemas["CategoryStats"][],
+  selected: Group,
+): GroupSwitch {
+  const species: GroupEntry[] = [
+    { group: "all", kind: "all", validation: null, unvalidated: false, absent: false },
+  ];
+  const soundClasses: GroupEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const item of categories) {
+    if (seen.has(item.category)) continue;
+    seen.add(item.category);
+    const entry: GroupEntry = {
+      group: item.category,
+      kind: item.record_type,
+      validation: item.validation,
+      unvalidated: isUnvalidated(item.validation),
+      absent: false,
+    };
+    if (item.record_type === "sound_class") soundClasses.push(entry);
+    else species.push(entry);
+  }
+
+  if (selected !== "all" && !seen.has(selected)) {
+    const kind: Schemas["SpeciesRecordType"] = ANIMAL_SET.has(selected) ? "species" : "sound_class";
+    const entry: GroupEntry = {
+      group: selected,
+      kind,
+      validation: null,
+      unvalidated: false,
+      absent: true,
+    };
+    if (kind === "sound_class") soundClasses.push(entry);
+    else species.push(entry);
+  }
+
+  return { species, soundClasses };
 }
 
 /** The group an address names, from the parameter every tab of Discover shares. */
 export function groupOf(params: Params): Group {
-  return oneOf(GROUPS, params.get("group"), NO_FILTERS.group);
+  const raw = params.get("group");
+  if (raw === null || raw === "all") return NO_FILTERS.group;
+  if (Object.hasOwn(LEGACY_GROUPS, raw)) {
+    return LEGACY_GROUPS[raw] as Schemas["SpeciesCategory"];
+  }
+  return isSpeciesCategory(raw) ? raw : NO_FILTERS.group;
 }
 
 /**
@@ -96,13 +219,14 @@ function confidenceOf(text: string | null): number | null {
  * The station's floor: the least confidence its analyzers keep today
  * (settings `birdnet` and `bats`, `min_confidence`), where the slider starts.
  * Nothing new is stored below it, but a threshold can be raised, so older
- * detections may lie beneath it. For all groups the lower of the two; without
- * settings, 0. Rounded down to a step, so the slider's steps stay whole.
+ * detections may lie beneath it. For `bird` and `bat` their own analyzer;
+ * for `all` and any other group the lower of the two; without settings, 0.
+ * Rounded down to a step, so the slider's steps stay whole.
  */
 export function confidenceFloor(settings: Schemas["Settings"] | null, group: Group): number {
   const birds = settings?.birdnet?.min_confidence;
   const bats = settings?.bats?.min_confidence;
-  const kept = group === "birds" ? [birds] : group === "bats" ? [bats] : [birds, bats];
+  const kept = group === "bird" ? [birds] : group === "bat" ? [bats] : [birds, bats];
   const known = kept.filter((value): value is number => typeof value === "number");
   if (known.length === 0) return 0;
   const lowest = Math.min(...known);

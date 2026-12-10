@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import { exportHref, exportQuery } from "./export.ts";
 import { type Filters, NO_FILTERS } from "./filters.ts";
 
@@ -15,13 +16,13 @@ function paramsOf(href: string): URLSearchParams {
 }
 
 describe("exportQuery", () => {
-  it("hides rejected detections by default, matching the list", () => {
+  it("asks for animal species and hides rejected detections by default, matching the list", () => {
     expect(exportQuery("csv", NO_FILTERS, WINDOW, "en")).toEqual({
       format: "csv",
       lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
-      category: undefined,
+      category: [...ANIMAL_CATEGORIES],
       species_id: undefined,
       microphone_id: undefined,
       min_confidence: undefined,
@@ -29,9 +30,9 @@ describe("exportQuery", () => {
     });
   });
 
-  it("carries every filter the list reads with", () => {
+  it("carries every filter the list reads with, for one animal group or a sound class", () => {
     const filters: Filters = {
-      group: "bats",
+      group: "bat",
       species: "myotis-daubentonii",
       microphone: MICROPHONE,
       confidence: 0.7,
@@ -49,6 +50,9 @@ describe("exportQuery", () => {
       min_confidence: 0.7,
       review_state: undefined,
     });
+    expect(
+      exportQuery("csv", { ...NO_FILTERS, group: "environment" }, WINDOW, "en").category,
+    ).toEqual(["environment"]);
   });
 
   it("names the app's language, which a link cannot send as a header", () => {
@@ -71,6 +75,7 @@ describe("exportHref", () => {
       lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
+      category: ANIMAL_CATEGORIES.join(","),
       review_state: "unreviewed,confirmed",
     });
   });
