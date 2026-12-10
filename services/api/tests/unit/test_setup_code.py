@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
 import math
 import os
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 import structlog.testing
+from silvasonic.api import recover_admin
 from silvasonic.api import setup_code as setup_code_cli
+from silvasonic.api.auth import tokens as auth_tokens
 from silvasonic.api.auth.setup import (
     SETUP_CODE_ALPHABET,
     SETUP_CODE_LENGTH,
@@ -186,3 +191,72 @@ class TestSetupCodeGenerationAndFile:
             == setup_code_cli.EXIT_FAILED
         )
         assert "symlink" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.unit
+class TestSecretFileFdCleanup:
+    """Failing os.fchmod closes the open descriptor and removes any temp/target file."""
+
+    @pytest.mark.parametrize(
+        ("label", "invoke"),
+        [
+            (
+                "create_setup_code_file",
+                lambda p: create_setup_code_file(p),
+            ),
+            (
+                "tokens._stage_secret_file",
+                lambda p: auth_tokens._stage_secret_file(p, "sst_fake-secret"),
+            ),
+            (
+                "tokens._restore_secret_file",
+                lambda p: auth_tokens._restore_secret_file(p, b"old\n", mode=0o600),
+            ),
+            (
+                "recover_admin._stage_setup_code_file",
+                lambda p: recover_admin._stage_setup_code_file(p, "ABCD-EFGH"),
+            ),
+            (
+                "recover_admin._restore_setup_code_file",
+                lambda p: recover_admin._restore_setup_code_file(
+                    p,
+                    backup_bytes=b"ABCD-EFGH\n",
+                    backup_mode=0o600,
+                    backup_symlink=None,
+                ),
+            ),
+        ],
+        ids=lambda item: item if isinstance(item, str) else "",
+    )
+    def test_fchmod_failure_does_not_leak_fd_or_leave_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        label: str,
+        invoke: Callable[[Path], object],
+    ) -> None:
+        """All five secret-file helpers close fd and unlink the path when os.fchmod raises."""
+        seen_fds: list[int] = []
+
+        def fail_fchmod(fd: int, _mode: int) -> None:
+            seen_fds.append(fd)
+            raise PermissionError(errno.EPERM, "simulated fchmod failure")
+
+        monkeypatch.setattr(os, "fchmod", fail_fchmod)
+        target = tmp_path / "secret.file"
+        try:
+            with pytest.raises(PermissionError):
+                invoke(target)
+            assert len(seen_fds) == 1, f"{label} did not invoke os.fchmod"
+            leaked = False
+            try:
+                os.fstat(seen_fds[0])
+                leaked = True
+            except OSError as exc:
+                assert exc.errno == errno.EBADF
+            assert not leaked, f"{label} leaked open file descriptor {seen_fds[0]}"
+            assert list(tmp_path.iterdir()) == []
+        finally:
+            for fd in seen_fds:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
