@@ -482,6 +482,109 @@ class TestRetentionBoundaries:
         finally:
             con.close()
 
+    async def test_row_cap_pruning_never_runs_count_query_inside_write_transaction(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Row-cap pruning counts once outside the lock, never COUNT inside BEGIN IMMEDIATE."""
+        _, engine, writers = db_pair
+        pw_hash = await hash_password(f"pw-{secrets.token_hex(12)}")
+        user = User(username="count-lock-owner", password_hash=pw_hash, role="admin", active=True)
+
+        async with write(writers) as db:
+            db.add(user)
+            await db.flush()
+            for idx in range(10):
+                db.add(
+                    AuditLog(
+                        occurred_at=NOW - timedelta(minutes=20) + timedelta(seconds=idx),
+                        actor_type="user",
+                        action="settings.updated",
+                        outcome="success",
+                    )
+                )
+                db.add(
+                    AuditLog(
+                        occurred_at=NOW - timedelta(minutes=20) + timedelta(seconds=idx),
+                        actor_type="system",
+                        action="auth.login_failed",
+                        outcome="failed",
+                    )
+                )
+                db.add(
+                    AuthThrottle(
+                        key_hash=hash_token(f"cap-th-{idx}"),
+                        scope="account",
+                        updated_at=NOW - timedelta(minutes=20) + timedelta(seconds=idx),
+                    )
+                )
+                db.add(
+                    TrustedDevice(
+                        token_hash=hash_token(f"cap-td-{idx}"),
+                        user_id=user.id,
+                        failed_attempts=0,
+                        created_at=NOW - timedelta(minutes=20) + timedelta(seconds=idx),
+                        expires_at=NOW + timedelta(days=30),
+                    )
+                )
+
+        in_write_tx: set[int] = set()
+        count_queries_in_write_tx: list[str] = []
+        deletes_in_write_tx = 0
+
+        def on_begin(conn: Any) -> None:
+            if not conn.get_execution_options().get(READ_SNAPSHOT):
+                in_write_tx.add(id(conn))
+
+        def on_before_execute(
+            conn: Any,
+            _cursor: Any,
+            statement: str,
+            _params: Any,
+            _ctx: Any,
+            _execmany: bool,
+        ) -> None:
+            nonlocal deletes_in_write_tx
+            if id(conn) not in in_write_tx:
+                return
+            upper = statement.lstrip().upper()
+            if upper.startswith("DELETE"):
+                deletes_in_write_tx += 1
+            elif upper.startswith("SELECT") and "COUNT(" in upper:
+                count_queries_in_write_tx.append(statement)
+
+        def on_end(conn: Any) -> None:
+            in_write_tx.discard(id(conn))
+
+        event.listen(engine.sync_engine, "begin", on_begin)
+        event.listen(engine.sync_engine, "before_cursor_execute", on_before_execute)
+        event.listen(engine.sync_engine, "commit", on_end)
+        event.listen(engine.sync_engine, "rollback", on_end)
+        try:
+            result = await prune_auth_row_caps(
+                writers,
+                audit_max_rows=2,
+                audit_refusal_max_rows=2,
+                throttle_max_rows=2,
+                trusted_devices_max_rows=2,
+                batch_size=3,
+                batch_pause_s=0.0,
+            )
+        finally:
+            event.remove(engine.sync_engine, "begin", on_begin)
+            event.remove(engine.sync_engine, "before_cursor_execute", on_before_execute)
+            event.remove(engine.sync_engine, "commit", on_end)
+            event.remove(engine.sync_engine, "rollback", on_end)
+
+        assert result.audit_cap_deleted == 8
+        assert result.audit_refusal_cap_deleted == 8
+        assert result.throttle_cap_deleted == 8
+        assert result.trusted_devices_cap_deleted == 8
+        assert deletes_in_write_tx == 12  # 4 tables x 3 batches (3 + 3 + 2)
+        assert count_queries_in_write_tx == [], (
+            f"Found {len(count_queries_in_write_tx)} COUNT(*) queries inside write transactions: "
+            f"{count_queries_in_write_tx[:2]}"
+        )
+
 
 @pytest.mark.integration
 class TestAuditPruning100kScale:
