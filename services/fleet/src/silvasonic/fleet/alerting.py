@@ -391,55 +391,71 @@ async def judge(
             current[alert.station_id][(alert.code, alert.subject_id or "")] = alert
 
     since = now - timedelta(hours=1)
-    recent_stalls = await session.execute(
-        select(models.Alert.station_id, func.count())
-        .where(
-            models.Alert.code == AlertCode.RECORDING_STALLED.value,
-            models.Alert.raised_at >= since,
-        )
-        .group_by(models.Alert.station_id)
-    )
-    stalls: dict[uuid.UUID, int] = {station_id: count for station_id, count in recent_stalls}
-
-    recent_station_rows = await session.execute(
-        select(models.Alert.station_id, func.count())
-        .where(
-            models.Alert.source_alert_id.is_not(None),
-            models.Alert.code != AlertCode.RECORDING_STALLED.value,
-            models.Alert.raised_at >= since,
-        )
-        .group_by(models.Alert.station_id)
-    )
-    station_rows: dict[uuid.UUID, int] = {
-        station_id: count for station_id, count in recent_station_rows
-    }
+    stalls: dict[uuid.UUID, int] | None = None
+    station_rows: dict[uuid.UUID, int] | None = None
 
     raised = resolved = 0
     for station in stations:
         raised_before = current.get(station.id, {})
         try:
-            (
-                ending,
-                starting,
-                absent_updates,
-                source_updates,
-                held_stalls,
-                held_station_rows,
-            ) = _changes_of(
+            ending, candidates, absent_updates, source_updates = _changes_of(
                 station,
                 raised_before,
                 now=now,
                 rule=rule,
                 stalled_after=stalled_after,
                 resolve_hold=resolve_hold,
-                stall_budget=MAX_STALLS_PER_HOUR - stalls.get(station.id, 0),
-                station_row_budget=MAX_STORED_STATION_ALERTS_PER_HOUR
-                - station_rows.get(station.id, 0),
             )
         except Exception:
             # One station's stored state must not stop the judging of the others.
             logger.exception("fleet.station_unjudged", station_id=str(station.id))
             continue
+        if stalls is None and any(
+            condition.code == AlertCode.RECORDING_STALLED for condition in candidates
+        ):
+            recent_stalls = await session.execute(
+                select(models.Alert.station_id, func.count())
+                .where(
+                    models.Alert.code == AlertCode.RECORDING_STALLED.value,
+                    models.Alert.raised_at >= since,
+                )
+                .group_by(models.Alert.station_id)
+            )
+            stalls = {station_id: count for station_id, count in recent_stalls}
+        if station_rows is None and any(
+            condition.code != AlertCode.RECORDING_STALLED and condition.source_alert_id is not None
+            for condition in candidates
+        ):
+            recent_station_rows = await session.execute(
+                select(models.Alert.station_id, func.count())
+                .where(
+                    models.Alert.source_alert_id.is_not(None),
+                    models.Alert.code != AlertCode.RECORDING_STALLED.value,
+                    models.Alert.raised_at >= since,
+                )
+                .group_by(models.Alert.station_id)
+            )
+            station_rows = {station_id: count for station_id, count in recent_station_rows}
+
+        stall_budget = MAX_STALLS_PER_HOUR - (stalls.get(station.id, 0) if stalls else 0)
+        station_row_budget = MAX_STORED_STATION_ALERTS_PER_HOUR - (
+            station_rows.get(station.id, 0) if station_rows else 0
+        )
+        starting: list[Condition] = []
+        held_stalls = 0
+        held_station_rows = 0
+        for condition in candidates:
+            if condition.code == AlertCode.RECORDING_STALLED:
+                if stall_budget <= 0:
+                    held_stalls += 1
+                    continue
+                stall_budget -= 1
+            elif condition.source_alert_id is not None:
+                if station_row_budget <= 0:
+                    held_station_rows += 1
+                    continue
+                station_row_budget -= 1
+            starting.append(condition)
         if held_stalls:
             if stalls_held is None or station.id not in stalls_held:
                 logger.warning("fleet.stalls_held", station_id=str(station.id), held=held_stalls)
@@ -504,17 +520,13 @@ def _changes_of(
     rule: SilenceRule,
     stalled_after: timedelta,
     resolve_hold: timedelta,
-    stall_budget: int,
-    station_row_budget: int,
 ) -> tuple[
     list[tuple[models.Alert, dict[str, Any]]],
     list[Condition],
     list[tuple[models.Alert, datetime | None]],
     list[tuple[models.Alert, uuid.UUID]],
-    int,
-    int,
 ]:
-    """The alerts of one station that end, conditions to raise, hold/source updates, held stalls.
+    """The alerts of one station that end, candidate conditions to raise, hold/source updates.
 
     Nothing is changed here, so a station whose state cannot be judged
     leaves its alerts as they were.
@@ -582,9 +594,7 @@ def _changes_of(
     }
     still_active_source_ids.update(source_id for _, source_id in source_updates)
 
-    starting: list[Condition] = []
-    held_stalls = 0
-    held_station_rows = 0
+    candidates: list[Condition] = []
     for key, condition in sorted(wanted.items()):
         if key in raised_before:
             continue
@@ -599,18 +609,8 @@ def _changes_of(
             and condition.source_alert_id in still_active_source_ids
         ):
             continue
-        if condition.code == AlertCode.RECORDING_STALLED:
-            if stall_budget <= 0:
-                held_stalls += 1
-                continue
-            stall_budget -= 1
-        elif condition.source_alert_id is not None:
-            if station_row_budget <= 0:
-                held_station_rows += 1
-                continue
-            station_row_budget -= 1
         still_active_tuples.add(tuple_key)
         if condition.source_alert_id is not None:
             still_active_source_ids.add(condition.source_alert_id)
-        starting.append(condition)
-    return ending, starting, absent_updates, source_updates, held_stalls, held_station_rows
+        candidates.append(condition)
+    return ending, candidates, absent_updates, source_updates

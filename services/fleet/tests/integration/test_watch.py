@@ -17,19 +17,25 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from silvasonic.core.ids import uuid7
+from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import alerting as alerting_module
 from silvasonic.fleet import messages as messages_module
 from silvasonic.fleet import models
 from silvasonic.fleet import watch as watch_module
+from silvasonic.fleet.database import create_fleet_engine
+from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.messages import Message
 from silvasonic.fleet.notify import NotifyError
+from silvasonic.fleet.reports import accept_report
 from silvasonic.fleet.settings import FleetServerSettings
+from silvasonic.fleet.tokens import create_token
 from silvasonic.fleet.watch import Watch
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from ._support import PREFIX, T0, Contract, FakeClock, Fleet, Outbox, iso, restarted
+from ._support import PREFIX, T0, Contract, FakeClock, Fleet, Outbox, build_report, iso, restarted
 
 ALERTS = PREFIX + "/alerts"
 STATIONS = PREFIX + "/stations"
@@ -1012,21 +1018,20 @@ class TestStationCriticalAlerts:
 class TestAlertDamping:
     """Resolve hold, per-code push budget, and once-per-episode held logs (F1, F10 / A-1)."""
 
-    async def test_flapping_critical_alert_for_a_simulated_day_stays_within_bounds(
+    async def test_flapping_critical_alert_over_http_intake_stays_within_bounds(
         self,
-        client: httpx.AsyncClient,
         fleet: Fleet,
         sessions: Sessions,
         clock: FakeClock,
         watch: Watch,
         outbox: Outbox,
     ) -> None:
-        """A-1: alternating on/off every minute for a day causes <= 2 raises, 2 resolves, 2 rows."""
+        """A-1 over real HTTP POST /reports on a short flapping window."""
         alert = _station_alert("storage.critical", params={"used_percent": 92.0})
         station = await fleet.add("Garten Nord", alerts=[alert])
         await watch.run_once()
 
-        for minute in range(1, 24 * 60):
+        for minute in range(1, 16):
             clock.advance(minutes=1)
             alerts = [alert] if minute % 2 == 0 else []
             await fleet.report(station, alerts=alerts)
@@ -1035,7 +1040,101 @@ class TestAlertDamping:
         messages = outbox.take()
         raises = [msg for msg in messages if msg.urgent]
         resolves = [msg for msg in messages if not msg.urgent]
-        rows = await _count(sessions, models.Alert)
+        assert len(raises) == 1
+        assert resolves == []
+        assert await _count(sessions, models.Alert) == 1
+
+    async def test_flapping_critical_alert_for_a_simulated_day_stays_within_bounds(
+        self,
+        settings: FleetServerSettings,
+        engine: AsyncEngine,
+        clock: FakeClock,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """A-1: alternating on/off every minute for a day causes <= 2 raises, 2 resolves, 2 rows.
+
+        Drives the 1,440-minute loop through ``accept_report()`` and ``watch.run_once()``
+        directly on persistent read/write connections to the real WAL database so the
+        full-day acceptance check completes in a few seconds under ``-n 6 --cov``.
+        """
+        alert = _station_alert("storage.critical", params={"used_percent": 92.0})
+        reader = create_fleet_engine(settings.DB_PATH, read_only=True)
+        try:
+            async with engine.connect() as write_conn, reader.connect() as read_conn:
+                write_sessions = async_sessionmaker(
+                    bind=write_conn, class_=AsyncSession, expire_on_commit=False
+                )
+                read_sessions = async_sessionmaker(
+                    bind=read_conn, class_=AsyncSession, expire_on_commit=False
+                )
+                clock.advance(days=-1)
+                listening = Listening(clock, monotonic=clock.monotonic)
+                clock.advance(days=1)
+                watch = Watch(
+                    write_sessions=write_sessions,
+                    read_sessions=read_sessions,
+                    notifier=outbox,
+                    settings=settings,
+                    clock=clock,
+                    listening=listening,
+                )
+
+                async with write_sessions() as session:
+                    token, _ = await create_token(session, "Garten Nord", now=clock())
+                    token_id = token.id
+                    await session.commit()
+
+                station_id = str(uuid.UUID(int=uuid7().int))
+                base_on_doc = build_report(
+                    example,
+                    clock(),
+                    station_id=station_id,
+                    name="Garten Nord",
+                    status=None,
+                    microphones=None,
+                    storage=None,
+                    detection_timeline=None,
+                    alerts=[alert],
+                )
+                base_off_doc = {**base_on_doc, "alerts": []}
+                base_on_report = StationReport.model_validate(base_on_doc)
+                base_off_report = StationReport.model_validate(base_off_doc)
+
+                for minute in range(24 * 60):
+                    if minute:
+                        clock.advance(minutes=1)
+                    now = clock()
+                    report_id = uuid7()
+                    doc_tpl, report_tpl = (
+                        (base_on_doc, base_on_report)
+                        if minute % 2 == 0
+                        else (base_off_doc, base_off_report)
+                    )
+                    document = {**doc_tpl, "id": str(report_id), "sent_at": iso(now)}
+                    report = report_tpl.model_copy(update={"id": report_id, "sent_at": now})
+                    async with write_sessions() as session:
+                        bound_token = await session.get(models.Token, token_id)
+                        assert bound_token is not None
+                        accepted = await accept_report(
+                            session,
+                            bound_token,
+                            report,
+                            document,
+                            now=now,
+                            stalled_after=settings.stalled_after,
+                        )
+                        assert accepted is True
+                        await session.commit()
+                    await watch.run_once()
+
+                rows = await _count(write_sessions, models.Alert)
+        finally:
+            await reader.dispose()
+
+        messages = outbox.take()
+        raises = [msg for msg in messages if msg.urgent]
+        resolves = [msg for msg in messages if not msg.urgent]
         assert len(raises) <= 2
         assert len(resolves) <= 2
         assert rows <= 2
@@ -1378,6 +1477,17 @@ class TestAlertDamping:
                         source_alert_id=uuid.UUID(int=50_000 + idx),
                     )
                 )
+            # Also seed one pending active alert so the budget-counting query runs too.
+            session.add(
+                models.Alert(
+                    station_id=uuid.UUID(station.id),
+                    code="storage.critical",
+                    severity="critical",
+                    params={"idx": "pending"},
+                    raised_at=clock(),
+                    source_alert_id=uuid.UUID(int=99_999),
+                )
+            )
             await session.commit()
 
         executed: list[tuple[str, Any]] = []
