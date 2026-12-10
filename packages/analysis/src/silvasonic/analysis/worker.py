@@ -19,6 +19,8 @@ prefix (``bats.claim_lost``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -42,6 +44,7 @@ from silvasonic.core.database.pull import (
 )
 from silvasonic.core.schemas.analysis import AnalysisState
 from silvasonic.core.service import SilvaService
+from silvasonic.core.worker_marker import is_marker_present, marker_path, wait_for_marker
 from sqlalchemy import ColumnElement
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -122,6 +125,14 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
     async def on_ready(self, model: ModelT) -> None:
         """Do what comes once the model is ready, before the first claim."""
 
+    async def release_model(self) -> None:
+        """Release model resources before returning to idle (Ruling E-1).
+
+        Subclasses holding references to loaded model weights or sessions
+        override this hook so ``gc.collect()`` can reclaim their memory when
+        the activation marker is removed.
+        """
+
     async def before_claim(self) -> None:
         """Do what each round of the loop needs before it claims (housekeeping)."""
 
@@ -163,15 +174,35 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
     # Owned by the skeleton
     # ------------------------------------------------------------------
 
-    async def run(self) -> None:
-        """Ready the model, then analyse recordings until shutdown."""
-        model = await self.ready_model()
-        if model is None:
+    def _marker_path(self) -> Path:
+        """Resolve this worker's E-1 activation marker path."""
+        raw = self.env_settings.WORKER_MARKERS_DIR
+        override = Path(raw.strip()) if raw and raw.strip() else None
+        return marker_path(self.analyzer, markers_dir=override)
+
+    def _enter_idle_state(self) -> None:
+        """Report healthy idle state for liveness and status heartbeats."""
+        self.health.update_status(self.analyzer, True, "idle")
+        self.health.touch()
+        if self._ctx.heartbeat is not None:
+            self._ctx.heartbeat.set_activity("idle")
+
+    async def _wait_or_shutdown(self, delay_s: float) -> None:
+        """Sleep up to *delay_s* seconds, waking immediately on shutdown."""
+        if delay_s <= 0:
+            await asyncio.sleep(0)
             return
-        await self.on_ready(model)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._shutdown_event.wait(), timeout=delay_s)
+
+    async def _poll_loop(self, model: ModelT, *, marker: Path | None) -> None:
+        """Claim and analyse recordings until shutdown or *marker* removal."""
         self.health.update_status(self.analyzer, True, "idle")
 
         while not self._shutdown_event.is_set():
+            if marker is not None and not is_marker_present(marker):
+                return
+
             self.health.touch()
             self.stats.maybe_emit_summary()
 
@@ -186,7 +217,15 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
                     self.analyzer, newest_first=self.newest_first(), where=self.candidates()
                 )
                 if recording is None:
-                    await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
+                    if marker is not None:
+                        await self._wait_or_shutdown(
+                            min(
+                                self.env_settings.POLLING_INTERVAL_S,
+                                self.env_settings.MARKER_POLL_INTERVAL_S,
+                            )
+                        )
+                    else:
+                        await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
                     continue
 
                 try:
@@ -209,8 +248,69 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
                 # Soft-fail transient database errors (ADR-0030)
                 log.warning(f"{self.analyzer}.db_cycle_failed", error=str(exc))
                 self.health.update_status(self.analyzer, False, "database_unavailable")
-                await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+                if marker is not None:
+                    await self._wait_or_shutdown(
+                        min(
+                            self.env_settings.DB_RETRY_INTERVAL_S,
+                            self.env_settings.MARKER_POLL_INTERVAL_S,
+                        )
+                    )
+                else:
+                    await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
                 continue
+
+    async def run(self) -> None:
+        """Ready the model, then analyse recordings until shutdown.
+
+        When ``SILVASONIC_WORKER_MARKER_REQUIRED`` is enabled (ADR-0042 §2.5,
+        Ruling E-1), the worker stays live in ``idle`` state without loading
+        its model while the presence-only marker file is absent, activates when
+        the marker appears, and finishes the current recording + releases the
+        model + returns to ``idle`` when the marker is removed.
+        """
+        if not self.env_settings.WORKER_MARKER_REQUIRED:
+            model = await self.ready_model()
+            if model is None:
+                return
+            await self.on_ready(model)
+            await self._poll_loop(model, marker=None)
+            self.stats.emit_final_summary()
+            return
+
+        marker = self._marker_path()
+        while not self._shutdown_event.is_set():
+            if not is_marker_present(marker):
+                self._enter_idle_state()
+                log.info(f"{self.analyzer}.waiting_for_marker", path=str(marker))
+                activated = await wait_for_marker(
+                    marker,
+                    self._shutdown_event,
+                    poll_interval_s=self.env_settings.MARKER_POLL_INTERVAL_S,
+                    on_tick=self.health.touch,
+                )
+                if not activated:
+                    break
+
+            log.info(f"{self.analyzer}.marker_present", path=str(marker))
+            model = await self.ready_model()
+            if model is None:
+                break
+            await self.on_ready(model)
+            if self._ctx.heartbeat is not None:
+                self._ctx.heartbeat.set_activity("running")
+
+            await self._poll_loop(model, marker=marker)
+            if self._shutdown_event.is_set():
+                break
+
+            log.info(f"{self.analyzer}.marker_removed", path=str(marker))
+            model = None
+            try:
+                await self.release_model()
+            except Exception as exc:
+                log.warning(f"{self.analyzer}.release_model_failed", error=str(exc))
+            gc.collect()
+            self._enter_idle_state()
 
         self.stats.emit_final_summary()
 
