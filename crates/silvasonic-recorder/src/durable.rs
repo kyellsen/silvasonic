@@ -1498,6 +1498,16 @@ impl DurableMover {
         rename_fn: Option<RenameFn>,
         on_event: Option<MoverCallback>,
     ) -> Self {
+        Self::with_hooks_spawn_fault(stream_name, sync_fn, rename_fn, on_event, false)
+    }
+
+    pub fn with_hooks_spawn_fault(
+        stream_name: impl Into<String>,
+        sync_fn: SyncFn,
+        rename_fn: Option<RenameFn>,
+        on_event: Option<MoverCallback>,
+        fail_spawn: bool,
+    ) -> Self {
         let name = stream_name.into();
         let shared = Arc::new(MoverShared {
             stream_name: name.clone(),
@@ -1515,10 +1525,14 @@ impl DurableMover {
         });
 
         let worker_shared = Arc::clone(&shared);
-        let worker = thread::Builder::new()
-            .name(format!("silva-mover-{name}"))
-            .spawn(move || mover_worker_loop(worker_shared))
-            .ok();
+        let spawn_res = if fail_spawn {
+            Err(std::io::Error::other("injected mover thread spawn failure"))
+        } else {
+            thread::Builder::new()
+                .name(format!("silva-mover-{name}"))
+                .spawn(move || mover_worker_loop(worker_shared))
+        };
+        let worker = spawn_res.ok();
 
         Self { shared, worker }
     }

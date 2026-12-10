@@ -211,6 +211,7 @@ pub enum WriterFaultKind {
     IoError,
     RenameFailed,
     FinishFailed,
+    MoverSpawnFailed,
 }
 
 /// Fault target for [`run_pipeline_once_with_fault`].
@@ -612,7 +613,8 @@ impl StreamWriter {
             None
         };
         let mover_run_id = run_id.clone();
-        let mover = DurableMover::with_hooks(
+        let fail_spawn = injected_fault == Some(WriterFaultKind::MoverSpawnFailed);
+        let mover = DurableMover::with_hooks_spawn_fault(
             stream_name,
             sync_fn,
             rename_fn,
@@ -652,6 +654,7 @@ impl StreamWriter {
                     acc.on_stream_resolved(stream_name, seq, StreamResolution::Skipped, &status);
                 }
             })),
+            fail_spawn,
         );
 
         Self {
@@ -2212,7 +2215,9 @@ mod tests {
 
                 let max_elapsed = match kind {
                     WriterFaultKind::NoSpace | WriterFaultKind::IoError => 1.0,
-                    WriterFaultKind::RenameFailed | WriterFaultKind::FinishFailed => 2.0,
+                    WriterFaultKind::RenameFailed
+                    | WriterFaultKind::FinishFailed
+                    | WriterFaultKind::MoverSpawnFailed => 2.0,
                 };
                 assert!(
                     elapsed < max_elapsed,
@@ -2825,6 +2830,48 @@ mod tests {
         assert!(
             fired_on_ok.load(Ordering::Acquire),
             "Finding 7: on_capture_started must fire once capture delivers audio frames"
+        );
+    }
+
+    #[test]
+    fn f8_mover_thread_spawn_failure_returns_internal_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            mock_source: true,
+            fast_mock: true,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 1,
+            oneshot_segments: Some(1),
+            raw_enabled: true,
+            processed_enabled: false,
+            exit_deadline_ms: 300,
+            ..Default::default()
+        };
+        let status = StatusTracker::new("0869-0389-00000000F800".to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let outcome = run_pipeline_session(
+            &cfg,
+            &status,
+            &stats,
+            &stop,
+            None,
+            None,
+            None,
+            None,
+            Some(PipelineFault {
+                stream: "raw",
+                kind: WriterFaultKind::MoverSpawnFailed,
+            }),
+            &[],
+        );
+        assert!(
+            matches!(outcome, PipelineOutcome::InternalError(_)),
+            "F8: failed mover thread spawn must surface InternalError, got {outcome:?}"
         );
     }
 }
