@@ -166,7 +166,7 @@ def original_window_starts(n_frames: int) -> list[int]:
 #: Defaults of the worker's settings ``trigger_threshold_db`` and
 #: ``trigger_min_frequency_hz`` (``silvasonic.core.schemas.bats.BatsSettings``).
 TRIGGER_THRESHOLD_DB = 23.0
-TRIGGER_MIN_FREQUENCY_HZ = F_MIN
+TRIGGER_MIN_FREQUENCY_HZ = 15000.0
 #: The plain floor of a mel bin is this quantile of its power over the
 #: recording: calls are short, so a low quantile is the background, a steady
 #: tone included, and a bat calling more than half of the time (horseshoe

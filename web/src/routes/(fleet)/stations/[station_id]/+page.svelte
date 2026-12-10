@@ -1,6 +1,7 @@
 <script lang="ts">
 // Console › Station detail (ADR-0047 §2.7, Phase 6): full status, microphones,
 // storage, daily detection timeline, station alerts, and station tokens.
+import { untrack } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import { Query, type QueryState } from "#lib/api/query.svelte.ts";
@@ -86,7 +87,7 @@ function load(id: string): void {
 $effect(() => {
   const id = stationId;
   if (!id) return;
-  load(id);
+  untrack(() => load(id));
   const reread = (): void => {
     if (document.visibilityState === "visible") load(id);
   };

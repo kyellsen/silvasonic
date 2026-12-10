@@ -5,7 +5,15 @@ import type { Schemas } from "#lib/api/client.ts";
 import { type Problem, problemErrors } from "#lib/api/problem.ts";
 import { messageByKey } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { fieldLabel, type SettingRow, settingRows } from "./fields.ts";
+import {
+  BIRDNET_MODEL_LABELS,
+  type BirdnetModel,
+  fieldLabel,
+  PROCESSING_ORDER_LABELS,
+  type ProcessingOrder,
+  type SettingRow,
+  settingRows,
+} from "./fields.ts";
 
 /** The sections that accept PATCH /settings/{section}. */
 export const WRITABLE_SECTIONS = ["recording", "storage", "sync", "birdnet", "bats"] as const;
@@ -33,8 +41,8 @@ export interface FieldSpec {
   unit?: string;
 }
 
-const PROCESSING_ORDERS = ["oldest_first", "newest_first"] as const;
-const BIRDNET_MODELS = ["birdnet-2.4", "birdnet-plus-3.0-10k-bnl"] as const;
+const PROCESSING_ORDERS = Object.keys(PROCESSING_ORDER_LABELS) as readonly ProcessingOrder[];
+const BIRDNET_MODELS = Object.keys(BIRDNET_MODEL_LABELS) as readonly BirdnetModel[];
 
 export const SECTION_FIELDS: Record<WritableSection, readonly FieldSpec[]> = {
   recording: [
@@ -133,18 +141,13 @@ export function formFieldLabel(section: WritableSection, key: string): string {
 
 /** Human-readable label for an enum option value. */
 export function enumOptionLabel(value: string): string {
-  switch (value) {
-    case "oldest_first":
-      return m.settings_order_oldest_first();
-    case "newest_first":
-      return m.settings_order_newest_first();
-    case "birdnet-2.4":
-      return m.settings_model_birdnet_2_4();
-    case "birdnet-plus-3.0-10k-bnl":
-      return m.settings_model_birdnet_plus_3_0_10k_bnl();
-    default:
-      return value;
+  if (Object.hasOwn(PROCESSING_ORDER_LABELS, value)) {
+    return PROCESSING_ORDER_LABELS[value as ProcessingOrder]();
   }
+  if (Object.hasOwn(BIRDNET_MODEL_LABELS, value)) {
+    return BIRDNET_MODEL_LABELS[value as BirdnetModel]();
+  }
+  return value;
 }
 
 /** Builds the initial flat form draft from a section object returned by the API. */

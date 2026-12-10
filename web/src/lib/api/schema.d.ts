@@ -2821,13 +2821,13 @@ export interface components {
              */
             processing_order: "oldest_first" | "newest_first";
             /**
-             * @description Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model
+             * @description Activity trigger: a window is active when it rises above each mel bin's background (at least the model's log offset) by at least this many decibels; lower sends more windows to the model
              * @default 23
              */
             trigger_threshold_db: number;
             /**
              * @description Activity trigger: lower edge of the band it listens in; sound below it neither reaches the model nor counts as ultrasonic activity
-             * @default 9000
+             * @default 15000
              */
             trigger_min_frequency_hz: number;
         };

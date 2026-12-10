@@ -32,7 +32,7 @@ def _analysed(
     activity_db: float = 1.0,
     windows: int = 19,
     windows_active: int = 0,
-    trigger_min_frequency_hz: float = 9000.0,
+    trigger_min_frequency_hz: float = 15000.0,
 ) -> BatsAnalysisState:
     return BatsAnalysisState.analysed(
         detection_count=detection_count,
@@ -68,7 +68,7 @@ class TestBatsSettings:
         assert settings.thread_count == 1
         assert settings.processing_order == "oldest_first"
         assert settings.trigger_threshold_db == 23.0
-        assert settings.trigger_min_frequency_hz == 9000.0
+        assert settings.trigger_min_frequency_hz == 15000.0
 
     def test_empty_section_is_the_defaults(self) -> None:
         assert BatsSettings.model_validate({}) == BatsSettings()
@@ -104,6 +104,7 @@ class TestBatsSettings:
         )
         assert settings.thread_count == 4
         assert BatsSettings(trigger_threshold_db=3.0).trigger_threshold_db == 3.0
+        assert BatsSettings(trigger_min_frequency_hz=9000.0).trigger_min_frequency_hz == 9000.0
 
 
 @pytest.mark.unit
@@ -116,7 +117,7 @@ class TestBatsAnalysisState:
         assert state.ultrasonic_activity is True
         assert state.activity_db == 23.4
         assert (state.windows, state.windows_active) == (19, 3)
-        assert state.trigger_min_frequency_hz == 9000.0
+        assert state.trigger_min_frequency_hz == 15000.0
 
     def test_analysed_without_activity(self) -> None:
         state = _analysed(activity_db=7.96, windows_active=0)

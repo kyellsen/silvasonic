@@ -3,12 +3,14 @@ import type { Problem } from "#lib/api/problem.ts";
 import {
   deletionConfirmKind,
   draftOfSection,
+  enumOptionLabel,
   isDirtySection,
   issuesFromProblem,
   isWritableSection,
   patchOfSection,
   readOnlyRows,
   rebaseSectionDraft,
+  SECTION_FIELDS,
   sectionIssueText,
 } from "./section-form.ts";
 
@@ -266,5 +268,26 @@ describe("section-form", () => {
     );
     expect(deletionConfirmKind(makeProblem(409, "conflict"))).toBeNull();
     expect(deletionConfirmKind(makeProblem(422, "would_delete_recordings"))).toBeNull();
+  });
+
+  it("accepts and exposes all five BirdNET contract models with labels", () => {
+    const expectedModels = [
+      "auto",
+      "birdnet-2.4",
+      "birdnet-plus-3.0-10k-bnl",
+      "birdnet-plus-3.0-12k",
+      "birdnet-plus-3.0-12k-fp16",
+    ] as const;
+
+    const modelSpec = SECTION_FIELDS.birdnet.find((spec) => spec.key === "model");
+    expect(modelSpec?.options).toBeDefined();
+    expect([...(modelSpec?.options ?? [])].sort()).toEqual([...expectedModels].sort());
+
+    for (const model of expectedModels) {
+      const stored = { ...BIRDNET, model };
+      const draft = draftOfSection("birdnet", stored);
+      expect(patchOfSection("birdnet", stored, draft)).toEqual({ kind: "change", body: {} });
+      expect(enumOptionLabel(model)).not.toBe(model);
+    }
   });
 });

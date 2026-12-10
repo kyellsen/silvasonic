@@ -11,14 +11,17 @@ let {
   listing,
   shown,
   failed,
+  visibleCount,
 }: {
   listing: Listing<T>;
   shown: Shown<T>;
   /** What to say when the next rows could not be read. */
   failed: string;
+  /** Displayed row count when client-side filtering narrows `shown.items`. */
+  visibleCount?: number;
 } = $props();
 
-let count = $derived(formatNumber(shown.items.length, i18n.locale));
+let count = $derived(formatNumber(visibleCount ?? shown.items.length, i18n.locale));
 </script>
 
 <div class="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">

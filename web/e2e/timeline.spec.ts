@@ -282,3 +282,54 @@ test("duration and recording state filters are URL-synced and narrow recordings"
   await expect(page.getByTestId("filter-state")).toHaveValue("all");
   await expect(rows(page)).toHaveCount(today.length);
 });
+
+test("duration filter keeps pagination reachable when the first page has no matches", async ({
+  page,
+}) => {
+  const [template] = today;
+  if (!template) throw new Error("the recording holds no recording");
+
+  const page1 = Array.from({ length: 50 }, (_, index) => ({
+    ...template,
+    id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+    duration_s: 10,
+  }));
+  const shortMatch = {
+    ...template,
+    id: "00000000-0000-4000-8000-000000000099",
+    duration_s: 4,
+  };
+
+  await playBack(page);
+  await page.route("**/api/v1/recordings**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/api/v1/recordings") {
+      await route.fallback();
+      return;
+    }
+    const cursor = url.searchParams.get("cursor");
+    const body =
+      cursor === "page-2"
+        ? { items: [shortMatch], next_cursor: null }
+        : { items: page1, next_cursor: "page-2" };
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(body),
+    });
+  });
+
+  await page.goto("/timeline");
+  await expect(rows(page)).toHaveCount(50);
+
+  // None of the 50 10-second recordings match "short", but page-2 is still reachable.
+  await page.getByTestId("filter-duration").selectOption("short");
+  await expect(page.getByTestId("timeline-none")).toBeVisible();
+  const more = page.getByRole("button", { name: "Show more" });
+  await expect(more).toBeVisible();
+  await expect(more).toBeEnabled();
+
+  await more.click();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(page.getByTestId("timeline-none")).toHaveCount(0);
+});
