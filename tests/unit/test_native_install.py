@@ -2820,3 +2820,106 @@ class TestNativeInstaller:
         )
         assert code_after == 0, out_after
         assert out_after["ok"] is True
+
+    def test_review_f3_convergence_rollback_leaves_untouched_unit_on_previous_alone(
+        self, tmp_path: Path
+    ) -> None:
+        """Review F-3: Convergence rollback restarts only non-previous/attempted units, not mic3."""
+        root, _ = _setup_station_root(tmp_path)
+        mic1 = "silvasonic-recorder@0869-0389-00000001.service"
+        mic2 = "silvasonic-recorder@0869-0389-00000002.service"
+        mic3 = "silvasonic-recorder@0869-0389-00000003.service"
+        units = [mic1, mic2, mic3]
+        bin_dir, log_file, state_file = _install_fake_tools(tmp_path, root=root, active_units=units)
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1111111111111111111111111111111111111111"
+        )
+        v2_tb, v2_id = _build_test_tarball(
+            tmp_path / "v2", version="0.13.1", commit="2222222222222222222222222222222222222222"
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+        # First install v2 cleanly to get v2 unpacked and mic1 on v2, then revert mic2 & mic3
+        # to simulate an interrupted rolling restart where mic1 is on v2 and mic2/mic3 are on v1.
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+            )[0]
+            == 0
+        )
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        v1_bin = root / "opt" / "silvasonic" / "releases" / v1_id / "bin" / "silvasonic-recorder"
+        for lagging in (mic2, mic3):
+            inst = lagging.removeprefix("silvasonic-recorder@").removesuffix(".service")
+            pid = state["units"][lagging]["pid"]
+            exe_link = root / "proc" / str(pid) / "exe"
+            exe_link.unlink()
+            exe_link.symlink_to(v1_bin)
+            st_file = root / "run" / "silvasonic" / inst / "status.json"
+            doc = json.loads(st_file.read_text(encoding="utf-8"))
+            doc["version"] = v1_id
+            st_file.write_text(json.dumps(doc), encoding="utf-8")
+
+        # Make mic2 fail its post-restart verification when restarted onto v2 (succeed on v1).
+        real_sc = bin_dir / "systemctl"
+        real_sc_copy = bin_dir / "systemctl.real"
+        real_sc.rename(real_sc_copy)
+        real_sc.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"root = Path({str(root)!r})\n"
+            f"mic2 = {mic2!r}\n"
+            f"v2_id = {v2_id!r}\n"
+            f"proc = subprocess.run([{str(real_sc_copy)!r}, *sys.argv[1:]], check=False)\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == 'restart' and sys.argv[2] == mic2:\n"
+            "    cur = (root / 'opt' / 'silvasonic' / 'current').resolve().name\n"
+            "    if cur == v2_id:\n"
+            "        st = root / 'run' / 'silvasonic' / '0869-0389-00000002' / 'status.json'\n"
+            "        d = json.loads(st.read_text(encoding='utf-8'))\n"
+            "        d['version'] = 'broken-v2-mismatch'\n"
+            "        st.write_text(json.dumps(d), encoding='utf-8')\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        real_sc.chmod(0o755)
+
+        log_file.write_text("", encoding="utf-8")
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "0.6", str(v2_tb)]
+        )
+        assert code == 5, out
+        assert out["ok"] is False
+        assert out["failed_unit"] == mic2
+        assert out["rolled_back"] is True
+
+        restarts = [
+            c["args"][1]
+            for c in _read_calls(log_file)
+            if c["tool"] == "systemctl" and len(c["args"]) >= 2 and c["args"][0] == "restart"
+        ]
+        assert mic1 in restarts, restarts
+        assert mic2 in restarts, restarts
+        assert mic3 not in restarts, f"untouched mic3 on previous was restarted: {restarts}"
+        _, st = _run_installer(bin_dir, ["--root", str(root), "status"])
+        assert st["current"] == v1_id
+        assert {r["release"] for r in st["active_recorders"]} == {v1_id}
