@@ -14,7 +14,7 @@
 //! of [`verify_one_pending_sync_marker`] is a single localized swap.
 
 use crate::durable::{rescue_orphans_with_duration, RescueReport};
-use crate::journal::{backfill_missing_journal_entries, reconcile_journal_for_segment};
+use crate::journal::reconcile_journal_for_segment;
 use crate::logging;
 use crate::status::StatusTracker;
 use serde_json::json;
@@ -146,34 +146,22 @@ impl WorkspaceLock {
     }
 }
 
-/// Rescue `.buffer/{raw,processed}` orphan files ONLY (never scanning `pending_sync` markers)
-/// and backfill missing segment journal lines for promoted files (N-10, A-1).
+/// Rescue `.buffer/{raw,processed}` orphan files ONLY (never scanning `pending_sync` markers
+/// and never reading the journal — journal completion runs off the capture path per D-1).
 ///
 /// Caller MUST ensure no writer is running on `workspace` when invoking this function.
 pub fn rescue_buffer_orphans_only(workspace: &Path, seg_dur_s: Option<u32>) -> RescueReport {
     let view = unique_buffer_view(workspace, "orphan_view");
     let _ = fs::remove_dir_all(&view);
 
-    let report = if stage_orphan_view(workspace, &view).is_ok() {
+    if stage_orphan_view(workspace, &view).is_ok() {
         let r = rescue_orphans_with_duration(&view, seg_dur_s);
         let _ = fs::remove_dir_all(&view);
         r
     } else {
         let _ = fs::remove_dir_all(&view);
         RescueReport::default()
-    };
-
-    if let Err(err) = backfill_missing_journal_entries(workspace) {
-        logging::warning(
-            "journal.backfill_failed",
-            &[
-                ("workspace", json!(workspace.display().to_string())),
-                ("error", json!(err)),
-            ],
-        );
     }
-
-    report
 }
 
 fn stage_orphan_view(workspace: &Path, view: &Path) -> io::Result<()> {

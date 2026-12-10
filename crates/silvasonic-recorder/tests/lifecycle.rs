@@ -2480,4 +2480,305 @@ fn d1_startup_with_25_legacy_wav_files_sends_watchdog_without_polluting_journal_
     let vjson: Value = serde_json::from_slice(&vout.stdout).expect("valid verify JSON");
     assert_eq!(vjson["ok"], json!(true));
     assert_eq!(vjson["errors"], json!([]));
+    assert_eq!(
+        vjson["unjournaled_files"],
+        json!(25),
+        "D-1: verify must count the 25 unjournaled legacy .wav files in unjournaled_files"
+    );
+}
+
+#[test]
+fn d1_startup_completes_last_run_candidates_off_capture_path_and_verifies() {
+    use silvasonic_recorder::contracts::{SegmentFileEntry, SegmentFiles, SegmentJournalEntry};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use silvasonic_recorder::journal::append_journal_entry;
+    use silvasonic_recorder::sha256::sha256_file;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000D1BG";
+    let serial = "00000000D1BG";
+    create_fake_usb_card(&sysfs, 0, "1-7.3", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/d1-bg-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    fs::create_dir_all(ws.join("journal")).unwrap();
+
+    let write_flac = |path: &Path, ts: &str| {
+        let tags = [("SILVASONIC_STARTED_AT", ts)];
+        let mut enc = FlacEncoder::create(path, 48_000, 1, 16, 5, 48_000, &tags).unwrap();
+        let samples = vec![120i32; 48_000];
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    };
+
+    // Journal ends at beef0001 seq 0; seq 1 and seq 2 were promoted right before a crash.
+    let stem0 = "2027-01-01T06-30-00Z_1s_beef0001_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    write_flac(&p0, "2027-01-01T06:30:00Z");
+    let e0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "beef0001".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: SegmentFileEntry {
+                name: format!("{stem0}.flac"),
+                sample_rate_hz: 48_000,
+                channels: 1,
+                frames: 48_000,
+                size_bytes: fs::metadata(&p0).unwrap().len(),
+                sha256: sha256_file(&p0).unwrap(),
+            },
+            processed: None,
+        },
+    };
+    append_journal_entry(&ws, &e0).unwrap();
+
+    let stem1 = "2027-01-01T06-30-01Z_1s_beef0001_00000001";
+    let stem2 = "2027-01-01T06-30-02Z_1s_beef0001_00000002";
+    write_flac(
+        &ws.join(format!("data/raw/{stem1}.flac")),
+        "2027-01-01T06:30:01Z",
+    );
+    write_flac(
+        &ws.join(format!("data/raw/{stem2}.flac")),
+        "2027-01-01T06:30:02Z",
+    );
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, "d1-bg-ws", serial, 0.0, 10.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let sock_path = tmp.path().join("notify-bg.sock");
+    let sock = UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_nonblocking(true).unwrap();
+
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .env("NOTIFY_SOCKET", &sock_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+
+    // Wait briefly for the off-capture-path background thread to finish writing seq 1 & seq 2.
+    let jpath = ws.join("journal/segments-2027-01-01.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(&jpath) {
+            if content.contains(stem1) && content.contains(stem2) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    let mut msgs = Vec::new();
+    let mut buf = [0u8; 512];
+    while let Ok(n) = sock.recv(&mut buf) {
+        msgs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert!(
+        msgs.iter().any(|m| m.contains("WATCHDOG=1")),
+        "expected WATCHDOG=1 before background journal completion"
+    );
+
+    let jcontent = fs::read_to_string(&jpath).unwrap();
+    assert!(
+        jcontent.contains(stem1) && jcontent.contains(stem2),
+        "D-1: background completion must write missing lines for beef0001 seq 1 and seq 2"
+    );
+
+    let vout = Command::new(bin_path())
+        .args([
+            "verify",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        vout.status.code(),
+        Some(0),
+        "verify --config failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&vout.stdout),
+        String::from_utf8_lossy(&vout.stderr)
+    );
+    let vjson: Value = serde_json::from_slice(&vout.stdout).unwrap();
+    assert_eq!(vjson["ok"], json!(true));
+    assert_eq!(vjson["unjournaled_files"], json!(0));
+}
+
+#[test]
+fn d1_in_process_reload_with_21000_journal_lines_opens_zero_journal_files() {
+    use silvasonic_recorder::config::{StationEnv, TestOverrides};
+    use silvasonic_recorder::journal::JournalOpenCounts;
+    use silvasonic_recorder::lifecycle::{run_lifecycle_with_hooks, RunOptions};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000D1RL";
+    let serial = "00000000D1RL";
+    create_fake_usb_card(&sysfs, 0, "1-7.4", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/d1-reload-ws");
+    fs::create_dir_all(ws.join("journal")).unwrap();
+    let fake_sha = "0".repeat(64);
+    for (day, run_id) in [
+        ("2026-12-08", "11110001"),
+        ("2026-12-09", "11110002"),
+        ("2026-12-10", "11110003"),
+    ] {
+        let mut buf = String::with_capacity(7_000 * 240);
+        for seq in 0..7_000u64 {
+            let h = seq / 3600;
+            let m = (seq / 60) % 60;
+            let s = seq % 60;
+            let stem = format!("{day}T{h:02}-{m:02}-{s:02}Z_1s_{run_id}_{seq:08}");
+            buf.push_str(&format!(
+                "{{\"v\":1,\"segment\":\"{stem}\",\"run_id\":\"{run_id}\",\"sequence\":{seq},\"started_at\":\"{day}T{h:02}:{m:02}:{s:02}Z\",\"clock_synced\":true,\"frames_lost_before\":0,\"files\":{{\"raw\":{{\"name\":\"{stem}.flac\",\"sample_rate_hz\":48000,\"channels\":1,\"frames\":48000,\"size_bytes\":1000,\"sha256\":\"{fake_sha}\"}}}}}}\n"
+            ));
+        }
+        fs::write(ws.join(format!("journal/segments-{day}.jsonl")), buf).unwrap();
+    }
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "d1-reload-ws", serial, 0.0, 10.0),
+    );
+
+    let counts = Arc::new(JournalOpenCounts::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        instance_id: id.to_string(),
+        config_path: cfg_path.clone(),
+        station_env: StationEnv {
+            data_root: data_root.clone(),
+            runtime_path: runtime.clone(),
+            development_mode: false,
+        },
+        test_opts: TestOverrides {
+            mock_source: true,
+            fast_mock: false,
+            mock_file: None,
+            inject_write_delay_ms: 0,
+            sysfs_root: Some(sysfs.clone()),
+            poll_interval_ms: 100,
+            busy_file: None,
+            stall_file: None,
+            capture_error_file: None,
+            exit_deadline_ms: 5_000,
+            oneshot_segments: None,
+            sync_check_delay_ms: 0,
+        },
+    };
+
+    let stop_bg = Arc::clone(&stop);
+    let counts_bg = Arc::clone(&counts);
+    let handle =
+        thread::spawn(move || run_lifecycle_with_hooks(opts, stop_bg, None, Some(counts_bg)));
+
+    // Wait for initial start (rev 1) to promote >=1 segment and finish initial journal work.
+    let doc_rev1 = wait_for_status(&runtime, id, Duration::from_secs(8), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(1)
+                && r.segments_promoted >= 1
+        })
+    });
+    // Wait until initial startup journal completion + inter-run check have finished.
+    let init_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < init_deadline && counts.journal_reads() < 2 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        counts.journal_reads() >= 1,
+        "expected startup seam to observe initial journal read"
+    );
+
+    // Reset seam counters, then trigger an in-process reload to rev 2.
+    let promoted_before_reload = read_status(&runtime, id)
+        .and_then(|d| d.recorder.map(|r| r.segments_promoted))
+        .unwrap_or_else(|| doc_rev1.recorder.as_ref().unwrap().segments_promoted);
+    counts.reset();
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 2, "d1-reload-ws", serial, 6.0, 10.0),
+    );
+
+    // Wait until rev 2 has itself promoted new segments (exercising SegmentJournalAccumulator).
+    wait_for_status(&runtime, id, Duration::from_secs(8), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(2)
+                && r.segments_promoted >= promoted_before_reload + 2
+        })
+    });
+
+    stop.store(true, Ordering::Release);
+    let code = handle.join().unwrap();
+    assert_eq!(code, 0, "lifecycle thread must exit cleanly");
+
+    assert_eq!(
+        counts.journal_reads(),
+        0,
+        "D-1: in-process reload with 21,000 journal lines must open ZERO journal files"
+    );
+    assert_eq!(
+        counts.audio_opens(),
+        0,
+        "D-1: in-process reload must probe ZERO audio files"
+    );
+    assert_eq!(
+        counts.dir_listings(),
+        0,
+        "D-1: in-process reload must perform ZERO journal/data directory listings"
+    );
 }
