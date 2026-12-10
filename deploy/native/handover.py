@@ -2126,10 +2126,19 @@ def _run_preconditions(
     )
 
     all_ok = all(c["ok"] for c in checks)
+    decidable_failed = [str(c["name"]) for c in checks if not c["ok"] and not c.get("undecided")]
     pre_data: dict[str, Any] = {"checks": checks}
     if api_auth_required:
         pre_data["api_auth_required"] = True
-        pre_data["error"] = api_auth_reason
+        if decidable_failed:
+            pre_data["error"] = (
+                f"handover preconditions failed ({', '.join(decidable_failed)}); "
+                "resolve these failures before switching the microphone off"
+            )
+        else:
+            pre_data["error"] = api_auth_reason
+    elif decidable_failed:
+        pre_data["error"] = f"handover preconditions failed ({', '.join(decidable_failed)})"
     return all_ok, pre_data, owner, data_root, runtime_path, env_exists
 
 
@@ -2431,7 +2440,10 @@ def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "dry_run": args.dry_run,
         **pre_data,
     }
-    if pre_data.get("api_auth_required"):
+    has_decidable_failure = any(
+        not c["ok"] and not c.get("undecided") for c in pre_data.get("checks", [])
+    )
+    if pre_data.get("api_auth_required") and not has_decidable_failure:
         return EXIT_AUTH_REQUIRED, payload
     return (EXIT_OK if all_ok else EXIT_PRECONDITION), payload
 
@@ -2472,7 +2484,10 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         skip_api_mic_check=args.microphone_is_off,
     )
     if not pre_ok:
-        if pre_data.get("api_auth_required"):
+        has_decidable_failure = any(
+            not c["ok"] and not c.get("undecided") for c in pre_data.get("checks", [])
+        )
+        if pre_data.get("api_auth_required") and not has_decidable_failure:
             raise HandoverError(
                 EXIT_AUTH_REQUIRED,
                 str(pre_data.get("error") or "Station API requires authentication"),
@@ -2484,15 +2499,18 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     "changed_so_far": changed_so_far,
                 },
             )
+        extra_fail: dict[str, Any] = {
+            "preconditions": pre_data["checks"],
+            "steps_completed": steps_completed,
+            "changed_so_far": changed_so_far,
+        }
+        if pre_data.get("api_auth_required"):
+            extra_fail["api_auth_required"] = True
         raise HandoverError(
             EXIT_PRECONDITION,
-            "one or more handover preconditions failed",
+            str(pre_data.get("error") or "one or more handover preconditions failed"),
             failed_step="preconditions",
-            extra={
-                "preconditions": pre_data["checks"],
-                "steps_completed": steps_completed,
-                "changed_so_far": changed_so_far,
-            },
+            extra=extra_fail,
         )
 
     if not env_exists:
