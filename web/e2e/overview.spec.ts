@@ -1278,3 +1278,90 @@ test("a partial failure of GET /alerts alone is reported on overview instead of 
   await expect(errorStrip).toContainText("The station does not answer");
   await expect(page.getByRole("alert")).toHaveCount(1);
 });
+
+test("a failed GET /alerts refresh shows the age of what is still displayed when empty or non-empty", async ({
+  page,
+}) => {
+  // Case A: initially empty alerts, then 500 on 30 s refresh.
+  let failAlerts: "none" | "500" | "abort" = "none";
+  let alertItems: {
+    id: string;
+    code: string;
+    severity: "warning";
+    state: "active";
+    subject: null;
+    params: Record<string, unknown>;
+    raised_at: string;
+  }[] = [];
+
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/alerts*", async (route) => {
+    if (failAlerts === "500") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#internal_error",
+          title: "Internal Server Error",
+          status: 500,
+          code: "internal_error",
+          detail: "alerts table unavailable",
+        }),
+      });
+      return;
+    }
+    if (failAlerts === "abort") {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: alertItems, next_cursor: null }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("overview-alerts")).toHaveCount(0);
+  await expect(page.getByTestId("overview-alerts-stale")).toHaveCount(0);
+
+  failAlerts = "500";
+  await page.clock.runFor(30_000);
+  const staleEmpty = page.getByTestId("overview-alerts-stale");
+  await expect(staleEmpty).toBeVisible();
+  await expect(staleEmpty.getByTestId("query-stale")).toContainText("As of");
+  await expect(staleEmpty).toContainText("No open alerts.");
+
+  // Case B: recovers with 1 active warning alert, then aborts on next 30 s refresh.
+  alertItems = [
+    {
+      id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+      code: "storage.warning",
+      severity: "warning",
+      state: "active",
+      subject: null,
+      params: { used_percent: 72 },
+      raised_at: "2026-12-05T12:00:00Z",
+    },
+  ];
+  failAlerts = "none";
+  await page.clock.runFor(30_000);
+  const strip = page.getByTestId("overview-alerts");
+  await expect(strip).toBeVisible();
+  await expect(staleEmpty).toHaveCount(0);
+  await expect(strip.getByTestId("query-stale")).toHaveCount(0);
+
+  failAlerts = "abort";
+  await page.clock.runFor(30_000);
+  await expect(strip).toBeVisible();
+  await expect(strip).toContainText("Storage is filling up");
+  await expect(strip.getByTestId("query-stale")).toContainText("As of");
+  await expect(strip.getByTestId("query-stale")).toContainText("The station does not answer");
+
+  // Recovery clears staleness cleanly.
+  failAlerts = "none";
+  await page.clock.runFor(30_000);
+  await expect(strip).toBeVisible();
+  await expect(strip.getByTestId("query-stale")).toHaveCount(0);
+});
