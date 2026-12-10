@@ -2,7 +2,7 @@
 #
 # Runs after 78-sound-card.rules (which emits ENV{SOUND_INITIALIZED}="1" on card*
 # once PCM and control nodes exist with audio group permissions) and before
-# 99-systemd.rules. One static rule covers every plugged USB capture device; no
+# 99-systemd.rules. One static rule covers every plugged USB sound card; no
 # per-microphone rule files are created at enrollment.
 #
 # `silvasonic-recorder udev-identify` derives the opaque instance identifier from
