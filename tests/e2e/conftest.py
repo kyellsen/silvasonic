@@ -10,7 +10,8 @@ workspaces with their directory.
 import asyncio
 import ipaddress
 import shutil
-from collections.abc import Callable, Generator, Mapping
+import subprocess
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import pytest
@@ -31,6 +32,8 @@ from ._seed import SeededStation, seed
 
 #: The gateway's name on the stack's network, the browser's base URL host.
 GATEWAY_ALIAS = "test-gateway"
+#: Seconds a diagnostic command may run before timing out on a failure path.
+_DIAGNOSTIC_TIMEOUT_S = 10
 
 
 def container_ip_on_network(container: DockerContainer, network: Network) -> str:
@@ -94,6 +97,94 @@ def _container_tail(name: str, container: DockerContainer, *, lines: int = 40) -
     return f"[{name} status={status}]\n{tail}"
 
 
+def _one_line(text: str) -> str:
+    """Collapse whitespace and newlines into a single diagnostic line."""
+    return " ".join(text.split())
+
+
+def _network_inspect(network: Network) -> str:
+    """Return ``podman network inspect`` output for ``network``, or a one-line error."""
+    try:
+        result = subprocess.run(
+            ["podman", "network", "inspect", network.name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_DIAGNOSTIC_TIMEOUT_S,
+        )
+    except Exception as exc:
+        return f"[network {network.name}] unavailable: {_one_line(str(exc))}"
+    if result.returncode != 0:
+        detail = _one_line(f"{result.stdout or ''} {result.stderr or ''}") or "no output"
+        return f"[network {network.name}] unavailable (exit {result.returncode}): {detail}"
+    body = (result.stdout or "").strip()
+    if not body:
+        return f"[network {network.name}] unavailable: empty inspect output"
+    return f"[network {network.name}]\n{body}"
+
+
+def _network_addresses(
+    network: Network,
+    containers: Sequence[tuple[str, DockerContainer]],
+) -> str:
+    """Return each stack container's live address on ``network``, or a one-line error."""
+    lines = [f"[network addresses on {network.name}]"]
+    for name, container in containers:
+        try:
+            address = container_ip_on_network(container, network)
+        except Exception as exc:
+            lines.append(f"{name}: unavailable ({_one_line(str(exc))})")
+        else:
+            lines.append(f"{name}: {address}")
+    return "\n".join(lines)
+
+
+def _lookup_from_container(label: str, container: DockerContainer, hostname: str) -> str:
+    """Ask ``container`` to resolve ``hostname`` via ``getent hosts``, or return one-line error."""
+    try:
+        wrapped = container.get_wrapped_container()
+        container_id = getattr(wrapped, "id", None) or getattr(wrapped, "name", None)
+        if not container_id:
+            return f"[{label} lookup {hostname}] unavailable: container has no id"
+        result = subprocess.run(
+            ["podman", "exec", str(container_id), "getent", "hosts", hostname],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_DIAGNOSTIC_TIMEOUT_S,
+        )
+    except Exception as exc:
+        return f"[{label} lookup {hostname}] unavailable: {_one_line(str(exc))}"
+    output = "\n".join(
+        part.strip() for part in (result.stdout or "", result.stderr or "") if part.strip()
+    )
+    if result.returncode != 0:
+        detail = _one_line(output) or "no output"
+        return f"[{label} lookup {hostname}] failed (exit {result.returncode}): {detail}"
+    if not output:
+        return f"[{label} lookup {hostname}] unavailable: no output"
+    return f"[{label} lookup {hostname}]\n{output}"
+
+
+def stack_diagnostics(
+    network: Network,
+    *,
+    redis: DockerContainer,
+    api: DockerContainer,
+    gateway: DockerContainer,
+) -> str:
+    """Collect API/gateway tails, network inspect, container IPs and gateway API lookup."""
+    return "\n\n".join(
+        (
+            _container_tail("api", api),
+            _container_tail("gateway", gateway),
+            _network_inspect(network),
+            _network_addresses(network, (("redis", redis), ("api", api), ("gateway", gateway))),
+            _lookup_from_container("gateway", gateway, API_ALIAS),
+        )
+    )
+
+
 @dataclass(frozen=True)
 class Stack:
     """What a test needs to reach the running stack."""
@@ -106,7 +197,7 @@ class Stack:
     station: SeededStation
     #: Fixed ``/etc/hosts`` entries for the browser container (gateway alias → live IP).
     extra_hosts: Mapping[str, str] = field(default_factory=dict)
-    #: Snapshot of API and gateway container status + tail logs on failure.
+    #: Snapshot of API/gateway logs and stack network diagnostics on failure.
     diagnostics: Callable[[], str] = lambda: ""
 
 
@@ -141,7 +232,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Generator[Stack]:
         station = asyncio.run(seed(database, workspace))
         with (
             Network() as network,
-            redis_on(network),
+            redis_on(network) as redis,
             api_on(network, database, workspace) as api,
         ):
             api_ip = container_ip_on_network(api, network)
@@ -158,11 +249,11 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Generator[Stack]:
                     host_url=f"http://{host}:{gateway.get_exposed_port(80)}",
                     station=station,
                     extra_hosts={GATEWAY_ALIAS: gateway_ip},
-                    diagnostics=lambda: "\n\n".join(
-                        (
-                            _container_tail("api", api),
-                            _container_tail("gateway", gateway),
-                        )
+                    diagnostics=lambda: stack_diagnostics(
+                        network,
+                        redis=redis,
+                        api=api,
+                        gateway=gateway,
                     ),
                 )
     finally:

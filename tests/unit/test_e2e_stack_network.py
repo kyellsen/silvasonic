@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -330,3 +331,142 @@ class TestStackExtraHosts:
         }
         assert built.base_url == f"http://{e2e_conftest.GATEWAY_ALIAS}"
         assert built.extra_hosts == {e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"}
+
+
+def _container_with_logs(
+    name: str,
+    network_name: str,
+    ip: str,
+    *,
+    container_id: str,
+    logs: bytes = b"ready\n",
+) -> MagicMock:
+    wrapped = _FakeWrapped(
+        name=name,
+        container_id=container_id,
+        reloaded_attrs={"NetworkSettings": {"Networks": {network_name: {"IPAddress": ip}}}},
+    )
+    container = _fake_container(wrapped)
+    container.get_logs.return_value = (logs, b"")
+    return container
+
+
+@pytest.mark.unit
+class TestStackDiagnostics:
+    """Failure diagnostics include network inspect, container IPs and gateway lookup (R5)."""
+
+    def test_includes_network_inspect_addresses_and_gateway_lookup_after_tails(self) -> None:
+        network = _fake_network("stack-net-diag")
+        redis = _container_with_logs("redis", "stack-net-diag", "10.89.0.2", container_id="cid-r")
+        api = _container_with_logs(
+            "api", "stack-net-diag", "10.89.0.3", container_id="cid-a", logs=b"api-tail-line\n"
+        )
+        gateway = _container_with_logs(
+            "gateway",
+            "stack-net-diag",
+            "10.89.0.4",
+            container_id="cid-gw",
+            logs=b"gateway-tail-line\n",
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd == ["podman", "network", "inspect", "stack-net-diag"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout='[{"name": "stack-net-diag", "dns_enabled": true}]\n', stderr=""
+                )
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="10.89.0.3         api\n", stderr=""
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        assert calls == [
+            ["podman", "network", "inspect", "stack-net-diag"],
+            ["podman", "exec", "cid-gw", "getent", "hosts", "api"],
+        ]
+        markers = [
+            "[api status=running]",
+            "[gateway status=running]",
+            "[network stack-net-diag]",
+            "[network addresses on stack-net-diag]",
+            "[gateway lookup api]",
+        ]
+        positions = [report.index(marker) for marker in markers]
+        assert positions == sorted(positions), report
+        assert "api-tail-line" in report
+        assert "gateway-tail-line" in report
+        assert '"dns_enabled": true' in report
+        assert "redis: 10.89.0.2" in report
+        assert "api: 10.89.0.3" in report
+        assert "gateway: 10.89.0.4" in report
+        assert "10.89.0.3         api" in report
+
+    def test_unreadable_diagnostics_report_one_line_each_without_raising(self) -> None:
+        network = _fake_network("stack-net-err")
+        redis = _container_with_logs("redis", "stack-net-err", "10.89.0.2", container_id="cid-r")
+        api = _fake_container(_FakeWrapped(name="api", reloaded_attrs={}))
+        api.get_logs.return_value = (b"api-line\n", b"")
+        gateway = MagicMock()
+        gateway.get_wrapped_container.side_effect = RuntimeError("container already gone\ndetails")
+        gateway.get_logs.side_effect = RuntimeError("no logs")
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(
+                    cmd, 125, stdout="", stderr="Error: network\nnot found\n"
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        sections = report.split("\n\n")
+        assert len(sections) == 5
+        # Network inspect failure is reported on a single line.
+        inspect_section = sections[2]
+        assert len(inspect_section.splitlines()) == 1
+        assert "unavailable" in inspect_section
+        assert "125" in inspect_section
+        assert "not found" in inspect_section
+        # Address section keeps working entries and puts each error on one line.
+        address_lines = sections[3].splitlines()
+        assert len(address_lines) == 4
+        assert address_lines[1] == "redis: 10.89.0.2"
+        assert address_lines[2].startswith("api: unavailable (")
+        assert address_lines[3].startswith("gateway: unavailable (")
+        # Gateway lookup failure is reported on a single line.
+        lookup_section = sections[4]
+        assert len(lookup_section.splitlines()) == 1
+        assert "unavailable" in lookup_section
+        assert "container already gone" in lookup_section
+
+    def test_subprocess_timeout_and_nonzero_lookup_are_one_line_and_non_fatal(self) -> None:
+        network = _fake_network("stack-net-to")
+        redis = _container_with_logs("redis", "stack-net-to", "10.89.0.2", container_id="cid-r")
+        api = _container_with_logs("api", "stack-net-to", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-to", "10.89.0.4", container_id="cid-gw"
+        )
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                raise subprocess.TimeoutExpired(cmd, 10)
+            if cmd[:2] == ["podman", "exec"]:
+                return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        sections = report.split("\n\n")
+        assert len(sections[2].splitlines()) == 1
+        assert "timed out" in sections[2]
+        assert len(sections[4].splitlines()) == 1
+        assert "exit 2" in sections[4]
+        assert "no output" in sections[4]
