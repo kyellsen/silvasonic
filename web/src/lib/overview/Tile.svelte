@@ -93,9 +93,9 @@ let hoverRing = $derived(status ? HOVER_RING[status.state] : "hover:ring-foregro
       <div class="ml-auto shrink-0"><Chip {follows} /></div>
     </div>
   {:else}
-    <div class="flex items-center justify-between gap-1 sm:gap-2">
+    <div class="flex items-center justify-between gap-1 sm:flex-wrap sm:gap-x-2 sm:gap-y-1">
       <h3
-        class="min-w-0 max-w-[55%] shrink-0 truncate text-[0.8125rem] font-medium text-muted-foreground sm:text-sm"
+        class="min-w-0 max-w-full shrink-0 truncate text-[0.8125rem] font-medium text-muted-foreground max-sm:max-w-[55%] sm:text-sm"
       >
         {label}
       </h3>
