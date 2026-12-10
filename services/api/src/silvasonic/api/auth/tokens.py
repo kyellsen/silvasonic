@@ -164,10 +164,16 @@ async def touch_token_last_used(
     *,
     now: datetime | None = None,
 ) -> bool:
-    """Refresh ``last_used_at`` when unset or at least :data:`LAST_USED_TOUCH_INTERVAL` old."""
+    """Refresh ``last_used_at`` when unset or at least :data:`LAST_USED_TOUCH_INTERVAL` old.
+
+    Refuses to touch missing, revoked, or expired tokens so deferred touches
+    never record usage after revocation or expiry.
+    """
     ts = now or datetime.now(UTC)
     row = await db.get(ApiToken, token_id)
-    if row is None:
+    if row is None or row.revoked_at is not None:
+        return False
+    if row.expires_at is not None and row.expires_at <= ts:
         return False
     if row.last_used_at is not None and (ts - row.last_used_at) < LAST_USED_TOUCH_INTERVAL:
         return False
