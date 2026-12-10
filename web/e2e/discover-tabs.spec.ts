@@ -21,18 +21,23 @@ const CONFIDENCE: Schemas["DetectionConfidence"] = {
 
 test("a tab keeps the range and the group and leaves the other tabs' choices behind", async ({
   page,
-}) => {
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
   await playBack(page);
   await page.goto("/discover?range=season&group=birds&sort=oldest");
   const tabs = page.getByTestId("discover-tabs");
   await tabs.getByRole("link", { name: "Species" }).click();
-  await expect(page).toHaveURL(/\/discover\/species\?range=season&group=birds$/);
+  await expect(page).toHaveURL(/\/discover\/species\?range=season&group=bird$/);
   await expect(tabs.getByRole("link", { name: "Species" })).toHaveAttribute("aria-current", "page");
   await tabs.getByRole("link", { name: "Statistics" }).click();
-  await expect(page).toHaveURL(/\/discover\/statistics\?range=season&group=birds$/);
-  await expect(
-    page.getByTestId("discover-groups").getByRole("link", { name: "Birds" }),
-  ).toHaveAttribute("aria-current", "true");
+  await expect(page).toHaveURL(/\/discover\/statistics\?range=season&group=bird$/);
+  if (phone) {
+    await expect(page.getByTestId("discover-groups-trigger")).toContainText("Birds");
+  } else {
+    await expect(
+      page.getByTestId("discover-groups").getByRole("link", { name: "Birds" }),
+    ).toHaveAttribute("aria-current", "true");
+  }
 });
 
 test("the species heard in the range are cards, animal species only", async ({ page }) => {
@@ -155,6 +160,7 @@ test("a bar opens with the group its counts are of, and another group closes it"
   test.skip(onPhone(testInfo.project.name), "keys belong to the wide shell");
   await playBack(page);
   await page.goto("/discover/statistics?range=season&group=birds");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveCount(0);
   const timeline = page.getByRole("application").first();
   await expect(timeline.locator("svg path").first()).toBeAttached();
   await timeline.focus();
@@ -164,7 +170,20 @@ test("a bar opens with the group its counts are of, and another group closes it"
   await expect(period).toBeVisible();
   await expect(period).toContainText("Animal group");
   await expect(period).toContainText("Birds");
-  await page.getByTestId("discover-groups").getByRole("link", { name: "Bats" }).click();
-  await expect(page).toHaveURL(/[?&]group=bats\b/);
+  await page.getByTestId("discover-groups").getByRole("link", { name: "Amphibians" }).click();
+  await expect(page).toHaveURL(/[?&]group=amphibian\b/);
   await expect(page.getByTestId("inspector-empty")).toBeVisible();
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(
+    "No accuracy is published for this group; treat a detection as a hint.",
+  );
+});
+
+test("an unvalidated group shows the notice above its species cards too", async ({ page }) => {
+  await playBack(page);
+  await page.goto("/discover/species?range=season&group=amphibian");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(
+    "No accuracy is published for this group; treat a detection as a hint.",
+  );
+  await expect(page.getByTestId("species-card")).toHaveCount(1);
+  await expect(page.getByTestId("species-card").first()).toContainText("European Tree Frog");
 });

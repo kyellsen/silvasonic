@@ -40,6 +40,7 @@ export const recorded = {
   microphones: read<Schemas["MicrophonePage"]>("recorded/microphones"),
   storage: read<Schemas["Storage"]>("recorded/storage"),
   settings: read<Schemas["Settings"]>("recorded/settings"),
+  categories: read<Schemas["CategoryStatsList"]>("recorded/categories"),
   summary: ranged<Schemas["StatsSummary"]>("summary"),
   detections: ranged<Schemas["DetectionPage"]>("detections"),
   species: ranged<Schemas["SpeciesPage"]>("species"),
@@ -66,6 +67,7 @@ const FIXED: Record<string, unknown> = {
   "/microphones": recorded.microphones,
   "/storage": recorded.storage,
   "/settings": recorded.settings,
+  "/stats/categories": recorded.categories,
   [`/species/${recorded.portrait.id}`]: recorded.portrait,
 };
 
@@ -121,13 +123,22 @@ function listOf(url: URL, name: string): string[] | null {
   return values.length > 0 ? values : null;
 }
 
+const EXTRA_CATEGORIES: Record<string, Schemas["SpeciesCategory"]> = {
+  "bulweria-bulwerii": "bird",
+  "psiloscops-flammeolus": "bird",
+  "power-tools": "environment",
+};
+
 /**
- * The category of a detected species, as far as the recording knows it: the
- * species of the season it holds are the most detected ones, so a rarer
- * species has none and matches no category.
+ * The category of a detected species, from the season's species list and the
+ * extra detections recorded outside the top species page.
  */
 export function categoryOf(speciesId: string): string | null {
-  return recorded.species.season.items.find((item) => item.id === speciesId)?.category ?? null;
+  return (
+    recorded.species.season.items.find((item) => item.id === speciesId)?.category ??
+    EXTRA_CATEGORIES[speciesId] ??
+    null
+  );
 }
 
 /**
