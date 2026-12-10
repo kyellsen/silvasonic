@@ -495,7 +495,7 @@ fn derive_rescued_target_name(
 }
 
 fn is_confirmed_empty_file(meta: &std::io::Result<fs::Metadata>) -> bool {
-    matches!(meta, Ok(m) if m.len() == 0)
+    matches!(meta, Ok(m) if m.is_file() && m.len() == 0)
 }
 
 fn move_to_unique_collision(
@@ -624,8 +624,8 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
         };
         let mut paths: Vec<PathBuf> = entries
             .flatten()
+            .filter(|e| !e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
             .map(|e| e.path())
-            .filter(|p| p.is_file())
             .collect();
         paths.sort();
 
@@ -645,16 +645,22 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                 );
                 continue;
             }
-            if let Err(err) = meta_res {
-                // Never treat a transient stat() failure (EIO/EACCES) as a 0-byte file (rev1-F6).
-                logging::warning(
-                    "workspace.orphan_stat_failed",
-                    &[
-                        ("stream", json!(stream)),
-                        ("filename", json!(file_name)),
-                        ("error", json!(err.to_string())),
-                    ],
-                );
+            let meta = match meta_res {
+                Ok(m) => m,
+                Err(err) => {
+                    // Never treat a transient stat() failure (EIO/EACCES) as a 0-byte file (rev1-F6).
+                    logging::warning(
+                        "workspace.orphan_stat_failed",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err.to_string())),
+                        ],
+                    );
+                    continue;
+                }
+            };
+            if !meta.is_file() {
                 continue;
             }
 
