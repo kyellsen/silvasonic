@@ -25,8 +25,8 @@ use crate::status::{
     bump_start_count, write_invocation_id, write_status_doc, ActiveConfigMeta, StatusTracker,
 };
 use crate::sync_check::{
-    rescue_buffer_orphans_only, snapshot_pending_sync_markers, spawn_pending_sync_checker,
-    InstanceLock, WorkspaceLock,
+    rescue_buffer_orphans_only, snapshot_pending_sync_markers,
+    spawn_pending_sync_checker_with_delay, InstanceLock, WorkspaceLock,
 };
 use serde_json::json;
 use std::fs;
@@ -100,7 +100,13 @@ fn flush_status(
     status: &StatusTracker,
     stats: &RecordingStats,
     resources: &Mutex<ResourceCollector>,
+    refresh_pending_sync: bool,
 ) {
+    if refresh_pending_sync && status.pending_sync_files() > 0 {
+        if let Some(ws) = status.active_workspace() {
+            status.sync_pending_sync_files_from_workspace(&ws);
+        }
+    }
     let res_val = {
         let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
         rc.collect()
@@ -199,7 +205,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
 
     // Write initial standby status and announce READY=1 immediately (N-2, A-1).
     status.set_standby(RecorderStatusReason::NoConfig, None, None);
-    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+    flush_status(
+        &opts.station_env.runtime_path,
+        &status,
+        &stats,
+        &resources,
+        false,
+    );
     sd_notify("READY=1");
     sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
 
@@ -256,7 +268,7 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                     let cur_interval =
                         Duration::from_secs_f64(st.heartbeat_interval_s().clamp(1.0, 60.0));
                     if last_flush.elapsed() >= cur_interval {
-                        flush_status(&rt, &st, &stats_hb, &res_hb);
+                        flush_status(&rt, &st, &stats_hb, &res_hb, true);
                         last_flush = Instant::now();
                     }
                 }
@@ -274,6 +286,7 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
     let mut pending_reload: Option<(String, Box<RecorderConfigDoc>)> = None;
     let mut last_standby_wd_ping = Instant::now();
     let mut in_standby_wd = true;
+    let stopping_sent = Arc::new(AtomicBool::new(false));
 
     let exit_code: u8 = loop {
         if global_stop.load(Ordering::Acquire) {
@@ -299,14 +312,27 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
 
             match poll_config_file(&opts.config_path, &opts.instance_id) {
                 ConfigPoll::Absent => {
+                    status.set_active_workspace(None);
                     status.set_standby(RecorderStatusReason::NoConfig, None, None);
-                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    flush_status(
+                        &opts.station_env.runtime_path,
+                        &status,
+                        &stats,
+                        &resources,
+                        false,
+                    );
                     sleep_interruptible(poll_interval, &global_stop);
                     continue;
                 }
                 ConfigPoll::Rejected { error } => {
                     status.set_standby(RecorderStatusReason::ConfigRejected, Some(error), None);
-                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    flush_status(
+                        &opts.station_env.runtime_path,
+                        &status,
+                        &stats,
+                        &resources,
+                        false,
+                    );
                     sleep_interruptible(poll_interval, &global_stop);
                     continue;
                 }
@@ -328,7 +354,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                     Some(err.to_string()),
                     Some(meta),
                 );
-                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                flush_status(
+                    &opts.station_env.runtime_path,
+                    &status,
+                    &stats,
+                    &resources,
+                    false,
+                );
                 sleep_interruptible(poll_interval, &global_stop);
                 continue;
             }
@@ -352,7 +384,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                 Some(format!("capture device {} is busy", resolved.alsa_device)),
                 Some(meta),
             );
-            flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+            flush_status(
+                &opts.station_env.runtime_path,
+                &status,
+                &stats,
+                &resources,
+                false,
+            );
             sleep_interruptible(poll_interval, &global_stop);
             continue;
         }
@@ -368,7 +406,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
             Ok(c) => c,
             Err(err) => {
                 status.set_standby(RecorderStatusReason::ConfigRejected, Some(err), None);
-                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                flush_status(
+                    &opts.station_env.runtime_path,
+                    &status,
+                    &stats,
+                    &resources,
+                    false,
+                );
                 sleep_interruptible(poll_interval, &global_stop);
                 continue;
             }
@@ -395,6 +439,7 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
             break EXIT_WRITE_FAILED;
         }
 
+        status.set_active_workspace(Some(session_cfg.workspace.clone()));
         {
             let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
             rc.set_storage_probe_path(session_cfg.workspace.clone());
@@ -417,7 +462,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
 
         let active_meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
         status.set_recording(active_meta.clone());
-        flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+        flush_status(
+            &opts.station_env.runtime_path,
+            &status,
+            &stats,
+            &resources,
+            false,
+        );
 
         // 7. Spawn session config watcher thread (polls every poll_interval on content hash, N-4/N-5).
         let session_stop = Arc::new(AtomicBool::new(false));
@@ -468,7 +519,7 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                                         &[("error", json!(error))],
                                     );
                                     st_w.set_recording_config_rejected(error);
-                                    flush_status(&rt_w, &st_w, &stats_w, &res_w);
+                                    flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
                                     rejected_reported = true;
                                 }
                                 ConfigPoll::Valid { hash, doc: new_doc } => {
@@ -487,7 +538,7 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                                     } else if rejected_reported {
                                         // Config returned to active valid state: clear warning.
                                         st_w.set_recording(active_meta_w.clone());
-                                        flush_status(&rt_w, &st_w, &stats_w, &res_w);
+                                        flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
                                         rejected_reported = false;
                                     }
                                 }
@@ -510,8 +561,15 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
             let st_bg = Arc::clone(&status);
             let stop_bg = Arc::clone(&sync_stop);
             let slot_bg = Arc::clone(&sync_handle_slot);
+            let delay_ms = opts.test_opts.sync_check_delay_ms;
             Some(Box::new(move || {
-                let h = spawn_pending_sync_checker(ws_bg, pre_markers, st_bg, stop_bg);
+                let h = spawn_pending_sync_checker_with_delay(
+                    ws_bg,
+                    pre_markers,
+                    st_bg,
+                    stop_bg,
+                    delay_ms,
+                );
                 *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
             }))
         };
@@ -533,11 +591,20 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
             &status,
             &stats,
             &session_stop,
+            Some(&global_stop),
+            Some(&stopping_sent),
             on_capture_started,
             presence_check,
             None,
             &[],
         );
+
+        // `run_pipeline_session` already restored `WATCHDOG_USEC=60000000` + `WATCHDOG=1`
+        // (or sent `STOPPING=1`) before draining.
+        if !stopping_sent.load(Ordering::Acquire) {
+            in_standby_wd = true;
+            last_standby_wd_ping = Instant::now();
+        }
 
         // Clean up session watcher and A-1 background sync checker (strictly bounded, A-2).
         watcher_done.store(true, Ordering::Release);
@@ -555,10 +622,15 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
 
         // 8. Dispatch session outcome.
         if global_stop.load(Ordering::Acquire) {
-            status.set_stopped(
-                RecorderStatusReason::Signal,
-                Some("Received termination signal; finalised open segment".to_string()),
-            );
+            let detail = if outcome.is_ok() {
+                "Received termination signal; finalised open segment".to_string()
+            } else {
+                format!(
+                    "Received termination signal; stop deadline exceeded before full drain ({})",
+                    outcome.message().unwrap_or("pipeline did not finish")
+                )
+            };
+            status.set_stopped(RecorderStatusReason::Signal, Some(detail));
             break EXIT_OK;
         }
 
@@ -574,8 +646,15 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                     continue;
                 }
                 Some(SessionConfigAction::Removed) => {
+                    status.set_active_workspace(None);
                     status.set_standby(RecorderStatusReason::NoConfig, None, None);
-                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    flush_status(
+                        &opts.station_env.runtime_path,
+                        &status,
+                        &stats,
+                        &resources,
+                        false,
+                    );
                     continue;
                 }
                 None => {
@@ -593,7 +672,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                     Some(msg),
                     Some(active_meta),
                 );
-                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                flush_status(
+                    &opts.station_env.runtime_path,
+                    &status,
+                    &stats,
+                    &resources,
+                    false,
+                );
                 sleep_interruptible(poll_interval, &global_stop);
                 continue;
             }
@@ -603,7 +688,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                     Some(msg),
                     Some(active_meta),
                 );
-                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                flush_status(
+                    &opts.station_env.runtime_path,
+                    &status,
+                    &stats,
+                    &resources,
+                    false,
+                );
                 sleep_interruptible(poll_interval, &global_stop);
                 continue;
             }
@@ -622,7 +713,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                         Some(msg),
                         Some(active_meta),
                     );
-                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    flush_status(
+                        &opts.station_env.runtime_path,
+                        &status,
+                        &stats,
+                        &resources,
+                        false,
+                    );
                     sleep_interruptible(poll_interval, &global_stop);
                     continue;
                 }
@@ -640,9 +737,12 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
         }
     };
 
-    // Orderly finalisation: notify systemd, stop periodic status writer, write final `stopped`
-    // status with ZERO directory scans (A-2), emit final summary event.
-    sd_notify("STOPPING=1");
+    // Orderly finalisation: notify systemd (if not already sent before drain), stop periodic
+    // status writer, write final `stopped` status with ZERO directory scans (A-2), emit final
+    // summary event.
+    if !stopping_sent.swap(true, Ordering::AcqRel) {
+        sd_notify("STOPPING=1");
+    }
     {
         let mut g = hb_stop.0.lock().unwrap_or_else(|e| e.into_inner());
         *g = true;
@@ -651,7 +751,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
     if let Some(h) = hb_handle {
         join_bounded(h, Duration::from_millis(500));
     }
-    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+    flush_status(
+        &opts.station_env.runtime_path,
+        &status,
+        &stats,
+        &resources,
+        false,
+    );
     stats.emit_final_summary();
     drop(workspace_lock);
     exit_code
