@@ -340,6 +340,7 @@ test("the all-time groups are not asked for again on tab, range or visibility ch
   if (phone) {
     await page.getByTestId("range-chip").click();
     await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+    await expect(page.getByTestId("range-sheet")).toHaveCount(0);
   } else {
     await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
   }
