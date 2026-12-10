@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import secrets
 import threading
+import unicodedata
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -198,56 +199,67 @@ async def _run_argon2[T](func: Callable[..., T], *args: object) -> T:
             raise
 
 
+def normalize_password(password: str) -> str:
+    """Normalize *password* with Unicode NFKC before length, policy, hashing or verification."""
+    return unicodedata.normalize("NFKC", password)
+
+
 def hash_password_sync(password: str) -> str:
     """Hash *password* with Argon2id synchronously (for CLI tools without an event loop)."""
-    if len(password) > PASSWORD_MAX_LENGTH:
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH:
         raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
     with _ARGON2_THREAD_LOCK:
-        return _hasher().hash(password)
+        return _hasher().hash(normalized)
 
 
 def verify_password_sync(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* synchronously."""
-    if len(password) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
         return False
     with _ARGON2_THREAD_LOCK:
         try:
-            return bool(_hasher().verify(password_hash, password))
+            return bool(_hasher().verify(password_hash, normalized))
         except VerifyMismatchError, InvalidHashError, VerificationError:
             return False
 
 
 def _verify_dummy_password_sync(password: str) -> None:
     """Compute the dummy hash lazily and run one verification inside the worker thread."""
-    if len(password) > PASSWORD_MAX_LENGTH:
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH:
         return
     with (
         _ARGON2_THREAD_LOCK,
         contextlib.suppress(VerifyMismatchError, InvalidHashError, VerificationError),
     ):
         dummy = _dummy_hash()
-        _hasher().verify(dummy, password)
+        _hasher().verify(dummy, normalized)
 
 
 async def hash_password(password: str) -> str:
     """Hash *password* with Argon2id off the event loop behind a semaphore of 1."""
-    if len(password) > PASSWORD_MAX_LENGTH:
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH:
         raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
-    return await _run_argon2(hash_password_sync, password)
+    return await _run_argon2(hash_password_sync, normalized)
 
 
 async def verify_password(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* off the event loop."""
-    if len(password) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
         return False
-    return await _run_argon2(verify_password_sync, password_hash, password)
+    return await _run_argon2(verify_password_sync, password_hash, normalized)
 
 
 async def verify_dummy_password(password: str) -> None:
     """Run one off-loop Argon2id verification against a dummy hash for timing parity."""
-    if len(password) > PASSWORD_MAX_LENGTH:
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH:
         return
-    await _run_argon2(_verify_dummy_password_sync, password)
+    await _run_argon2(_verify_dummy_password_sync, normalized)
 
 
 def needs_rehash(password_hash: str) -> bool:
@@ -268,10 +280,12 @@ def validate_password_policy(
 ) -> None:
     """Enforce the station password policy (ADR-0034 §2).
 
-    At least 12 characters, at most 256 characters, no composition rules,
-    common/leaked passwords and trivial single-character repetitions refused.
+    At least 12 characters, at most 256 characters (counted after Unicode NFKC
+    normalization), no composition rules, common/leaked passwords and trivial
+    single-character repetitions refused.
     """
-    if len(password) < PASSWORD_MIN_LENGTH:
+    canonical = normalize_password(password)
+    if len(canonical) < PASSWORD_MIN_LENGTH:
         raise ApiError(
             422,
             "validation_failed",
@@ -284,7 +298,7 @@ def validate_password_policy(
                 )
             ],
         )
-    if len(password) > PASSWORD_MAX_LENGTH:
+    if len(canonical) > PASSWORD_MAX_LENGTH:
         raise ApiError(
             422,
             "validation_failed",
@@ -297,7 +311,7 @@ def validate_password_policy(
                 )
             ],
         )
-    normalized = password.strip().lower()
+    normalized = canonical.strip().lower()
     if normalized in COMMON_PASSWORDS or len(set(normalized)) <= 1:
         raise ApiError(
             422,
@@ -311,7 +325,7 @@ def validate_password_policy(
                 )
             ],
         )
-    if username and normalized == username.strip().lower():
+    if username and normalized == normalize_password(username).strip().lower():
         raise ApiError(
             422,
             "validation_failed",
