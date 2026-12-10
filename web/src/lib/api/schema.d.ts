@@ -165,7 +165,7 @@ export interface paths {
         get?: never;
         /**
          * Change the signed-in user's password
-         * @description Ends every other session of the user.
+         * @description Ends every other session of the user and revokes their personal API tokens and trusted devices.
          */
         put: operations["changePassword"];
         post?: never;
@@ -266,13 +266,16 @@ export interface paths {
         get: operations["getUser"];
         put?: never;
         post?: never;
-        /** Delete an account with its sessions and tokens */
+        /**
+         * Delete an account with its sessions and tokens
+         * @description Refused with `409` (`conflict`) for the last active administrator, or `409` (`user_has_reviews`) when the account has reviewed detections; deactivate the account with `PATCH /users/{user_id}` (`active: false`) instead so the review record stays intact.
+         */
         delete: operations["deleteUser"];
         options?: never;
         head?: never;
         /**
          * Change role, state, language or reset the password
-         * @description The last active administrator can be neither demoted nor deactivated (`409`).
+         * @description The last active administrator can be neither demoted nor deactivated (`409`). Deactivating an account (`active: false`) revokes its sessions, personal API tokens and trusted devices.
          */
         patch: operations["updateUser"];
         trace?: never;
@@ -1719,18 +1722,23 @@ export interface components {
              * @example unauthenticated
              * @example invalid_credentials
              * @example forbidden
+             * @example session_required
              * @example csrf_rejected
              * @example not_found
              * @example module_unavailable
              * @example conflict
              * @example setup_completed
+             * @example user_has_reviews
              * @example media_unavailable
              * @example precondition_failed
              * @example precondition_required
+             * @example payload_too_large
              * @example validation_failed
              * @example export_too_large
              * @example rate_limited
              * @example writes_disabled
+             * @example setup_code_unavailable
+             * @example auth_busy
              * @example database_busy
              * @example database_unavailable
              * @example database_schema_mismatch
@@ -1788,7 +1796,7 @@ export interface components {
          */
         Password: string;
         SetupRequest: {
-            /** @description Printed on the station or shown on its console at first boot */
+            /** @description Unique per-station setup code generated at installation and shown on the station, never logged or served (printed on the device once the OS image exists; ADR-0034 §5.1) */
             setup_code: string;
             admin: {
                 username: string;
@@ -1854,7 +1862,10 @@ export interface components {
              * @example sst_4f9a
              */
             token_prefix: string;
-            owner_id: components["schemas"]["Uuid"];
+            /** @description `null` for a station-owned token such as the fleet-agent's (ADR-0034 §5.2) */
+            owner_id: components["schemas"]["Uuid"] | null;
+            /** @description Optional scope restriction; `null` grants the full permissions of `role`, `["read"]` restricts to read-only operations */
+            scopes?: "read"[] | null;
             created_at: components["schemas"]["Timestamp"];
             expires_at?: components["schemas"]["NullableTimestamp"];
             last_used_at?: components["schemas"]["NullableTimestamp"];
@@ -1862,6 +1873,8 @@ export interface components {
         ApiTokenCreate: {
             name: string;
             role: components["schemas"]["Role"];
+            /** @description Optional scope restriction; omitted or `null` grants the full permissions of `role`, `["read"]` restricts to read-only operations */
+            scopes?: "read"[] | null;
             expires_at?: components["schemas"]["NullableTimestamp"];
         };
         ApiTokenCreated: components["schemas"]["ApiToken"] & {
@@ -3247,7 +3260,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`) */
+        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`, `user_has_reviews`) */
         Conflict: {
             headers: {
                 [name: string]: unknown;
@@ -3476,9 +3489,19 @@ export interface operations {
                     "application/json": components["schemas"]["Session"];
                 };
             };
+            401: components["responses"]["Unauthenticated"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
             429: components["responses"]["RateLimited"];
+            /** @description Setup is required, but the station's setup code is not available (`setup_code_unavailable`), or password hashing is saturated (`auth_busy`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };
@@ -3851,7 +3874,15 @@ export interface operations {
                 content?: never;
             };
             404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
+            /** @description The last active administrator cannot be deleted (`conflict`), or the account has reviewed detections (`user_has_reviews`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             default: components["responses"]["Problem"];
         };
     };

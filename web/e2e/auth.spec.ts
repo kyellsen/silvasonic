@@ -224,8 +224,20 @@ test("account security manages password, active sessions, and API tokens", async
     current: false,
     client: { user_agent: "Safari on iOS", ip: "198.51.100.99" },
   };
+  const stationToken: Schemas["ApiToken"] = {
+    id: "00000000-0000-4000-8000-000000000200",
+    name: "fleet-agent",
+    role: "viewer",
+    token_prefix: "sst_0001",
+    owner_id: null,
+    scopes: ["read"],
+    created_at: "2026-12-01T10:00:00Z",
+    expires_at: null,
+    last_used_at: "2026-12-09T11:55:00Z",
+  };
   let sessions: Schemas["Session"][] = [current, other];
   let tokens: Schemas["ApiToken"][] = [];
+  const createBodies: Schemas["ApiTokenCreate"][] = [];
 
   await setupAuthPlayback(page, { session: current });
 
@@ -251,27 +263,31 @@ test("account security manages password, active sessions, and API tokens", async
   await page.route("**/api/v1/auth/tokens**", async (route) => {
     const method = route.request().method();
     if (method === "GET") {
+      const owner = new URL(route.request().url()).searchParams.get("owner") ?? "me";
+      const items = owner === "all" ? [...tokens, stationToken] : tokens;
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ items: tokens, next_cursor: null }),
+        body: JSON.stringify({ items, next_cursor: null }),
       });
       return;
     }
     if (method === "POST") {
       const body = route.request().postDataJSON() as Schemas["ApiTokenCreate"];
+      createBodies.push(body);
       const created: Schemas["ApiTokenCreated"] = {
-        id: "00000000-0000-4000-8000-000000000201",
+        id: `00000000-0000-4000-8000-00000000020${createBodies.length}`,
         name: body.name,
         role: body.role,
         token_prefix: "sst_9a4c",
         owner_id: ADMIN_USER.id,
+        scopes: body.scopes ?? null,
         created_at: "2026-12-09T12:00:00Z",
         expires_at: body.expires_at ?? null,
         last_used_at: null,
         token: "sst_9a4c_super_secret_token_value_123456",
       };
-      tokens = [created];
+      tokens = [...tokens, created];
       await route.fulfill({
         status: 201,
         contentType: "application/json",
@@ -312,14 +328,33 @@ test("account security manages password, active sessions, and API tokens", async
 
   // Create read-only API token and see one-time secret banner
   await page.getByTestId("token-name-input").fill("Home Assistant");
+  await page.getByTestId("token-role-select").selectOption("operator");
   await page.getByTestId("token-readonly-checkbox").check();
   await page.getByTestId("token-create-submit").click();
   await expect(page.getByTestId("token-secret")).toHaveText(
     "sst_9a4c_super_secret_token_value_123456",
   );
+  expect(createBodies).toHaveLength(1);
+  expect(createBodies[0]?.role).toBe("operator");
+  expect(createBodies[0]?.scopes).toEqual(["read"]);
+  const personalRow = page.locator('[data-token-id="00000000-0000-4000-8000-000000000201"]');
+  await expect(page.getByTestId("token-row")).toHaveCount(1);
+  await expect(personalRow.getByTestId("token-readonly-badge")).toBeVisible();
+  await expect(personalRow.getByTestId("token-station-badge")).toHaveCount(0);
+  await expect(personalRow.getByTestId("token-revoke")).toHaveCount(1);
+
+  // Admin "All tokens" view displays station-owned tokens with no Revoke button.
+  await page.getByTestId("tokens-owner-all").click();
+  await expect(page.getByTestId("token-row")).toHaveCount(2);
+  const stationRow = page.locator('[data-token-id="00000000-0000-4000-8000-000000000200"]');
+  await expect(stationRow.getByTestId("token-station-badge")).toBeVisible();
+  await expect(stationRow.getByTestId("token-readonly-badge")).toBeVisible();
+  await expect(stationRow.getByTestId("token-revoke")).toHaveCount(0);
+
+  await page.getByTestId("tokens-owner-me").click();
   await expect(page.getByTestId("token-row")).toHaveCount(1);
 
-  // Revoke station API token asks first with ConfirmDialog; cancelling leaves it intact.
+  // Revoke personal API token asks first with ConfirmDialog; cancelling leaves it intact.
   await page.getByTestId("token-revoke").click();
   const tokenDialog = page.getByTestId("confirm");
   await expect(tokenDialog).toBeVisible();
@@ -332,6 +367,16 @@ test("account security manages password, active sessions, and API tokens", async
   await expect(tokenDialog.getByTestId("confirm-action")).toBeEnabled();
   await tokenDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("tokens-none")).toBeVisible();
+
+  // Creating a token without the read-only toggle omits/nulls scopes and renders no read-only badge.
+  await page.getByTestId("token-name-input").fill("Backup script");
+  await page.getByTestId("token-readonly-checkbox").uncheck();
+  await page.getByTestId("token-create-submit").click();
+  expect(createBodies).toHaveLength(2);
+  expect(createBodies[1]?.scopes ?? null).toBeNull();
+  const fullRow = page.locator('[data-token-id="00000000-0000-4000-8000-000000000202"]');
+  await expect(fullRow).toBeVisible();
+  await expect(fullRow.getByTestId("token-readonly-badge")).toHaveCount(0);
 });
 
 test("changing the password reloads sessions once without looping", async ({ page }) => {

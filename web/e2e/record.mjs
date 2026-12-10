@@ -3,7 +3,11 @@
 // the app sends at the tests' fixed clock (e2e/clock.json) for two ranges:
 // today and the season.
 //
-//   SILVASONIC_API_ORIGIN=http://127.0.0.1:8000 node e2e/record.mjs
+//   SILVASONIC_API_ORIGIN=http://127.0.0.1:8000 \
+//     node e2e/record.mjs --token-file /path/to/token
+//
+// Alternatively set SILVASONIC_API_TOKEN_FILE=/path/to/token. Raw tokens are
+// never accepted on the command line and are never printed.
 //
 // A recording is a snapshot of one station's data; the tests read their
 // expectations from the recorded files, so recording again needs no new
@@ -16,12 +20,86 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 
 const ORIGIN = process.env.SILVASONIC_API_ORIGIN ?? "http://127.0.0.1:8000";
 const DIR = new URL("./recorded/", import.meta.url);
+const TOKEN_HINT = "--token-file <path> or SILVASONIC_API_TOKEN_FILE";
+
+function failAuth(message) {
+  console.error(`record: ${message}`);
+  process.exit(2);
+}
+
+function parseTokenFile(argv, env) {
+  let cliPath = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--token-file") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        failAuth(`--token-file requires a file path (use ${TOKEN_HINT})`);
+      }
+      cliPath = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--token-file=")) {
+      const value = arg.slice("--token-file=".length);
+      if (!value) {
+        failAuth(`--token-file requires a file path (use ${TOKEN_HINT})`);
+      }
+      cliPath = value;
+      continue;
+    }
+    if (arg === "--token" || arg.startsWith("--token=")) {
+      failAuth(`raw tokens are not accepted as CLI flags; use ${TOKEN_HINT}`);
+    }
+    failAuth(`unexpected argument; only --token-file <path> is supported (or ${TOKEN_HINT})`);
+  }
+  if (cliPath !== null) return cliPath;
+  const fromEnv = env.SILVASONIC_API_TOKEN_FILE?.trim();
+  return fromEnv ? fromEnv : null;
+}
+
+async function loadToken(tokenFile) {
+  if (tokenFile === null) return null;
+  let raw;
+  try {
+    raw = await readFile(tokenFile, "utf8");
+  } catch (error) {
+    const code =
+      error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code
+        : "error";
+    failAuth(`could not read token file (${code}); supply a readable file via ${TOKEN_HINT}`);
+  }
+  const value = raw.trim();
+  if (!value) {
+    failAuth(`token file is empty; supply a non-empty token file via ${TOKEN_HINT}`);
+  }
+  if (/[\r\n]/.test(value)) {
+    failAuth(`token file must contain a single-line token; check ${TOKEN_HINT}`);
+  }
+  return value;
+}
+
+const tokenFile = parseTokenFile(process.argv.slice(2), process.env);
+const token = await loadToken(tokenFile);
 const clock = JSON.parse(await readFile(new URL("./clock.json", import.meta.url), "utf8"));
+
+function requestHeaders(extra = {}) {
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+}
+
+function handleUnauthorized(url) {
+  if (token) {
+    failAuth(`${url} answered 401; check the token configured via ${TOKEN_HINT}`);
+  }
+  failAuth(`${url} answered 401; supply a Station API token via ${TOKEN_HINT}`);
+}
 
 async function get(path, query = {}) {
   const url = new URL(`/api/v1${path}`, ORIGIN);
   for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
-  const response = await fetch(url, { headers: { "Accept-Language": "en" } });
+  const response = await fetch(url, { headers: requestHeaders({ "Accept-Language": "en" }) });
+  if (response.status === 401) handleUnauthorized(url);
   if (!response.ok) throw new Error(`${url} answered ${response.status}`);
   return response.json();
 }
@@ -34,7 +112,8 @@ async function save(name, body) {
 async function getBytes(path, query = {}) {
   const url = new URL(`/api/v1${path}`, ORIGIN);
   for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
-  const response = await fetch(url);
+  const response = await fetch(url, { headers: requestHeaders() });
+  if (response.status === 401) handleUnauthorized(url);
   if (!response.ok) throw new Error(`${url} answered ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 }
@@ -54,9 +133,12 @@ function withoutDescriptions(page) {
   return { ...page, items: page.items.map(withoutDescription) };
 }
 
+const info = await get("/info");
+const station = await get("/station");
+
 await mkdir(DIR, { recursive: true });
-await save("info", await get("/info"));
-await save("station", await get("/station"));
+await save("info", info);
+await save("station", station);
 await save("microphones", await get("/microphones"));
 await save("storage", await get("/storage"));
 await save("settings", await get("/settings"));
