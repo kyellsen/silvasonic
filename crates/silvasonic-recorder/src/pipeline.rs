@@ -2297,4 +2297,53 @@ mod tests {
             "first segment must anchor within [{expected_low:.3}, {expected_high:.3}], got {started_str} ({started_s:.6})"
         );
     }
+
+    #[test]
+    fn finding2_final_partial_close_does_not_scan_pending_sync_dir_on_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 2,
+            raw_enabled: true,
+            processed_enabled: false,
+            fast_mock: true,
+            ..Default::default()
+        };
+
+        let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 96_000, 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let status = StatusTracker::new("mic-f2-exit".to_string(), 1);
+        // Seed counter = 1 while `.buffer/pending_sync/` on disk is empty: if FinalPartial
+        // erroneously scans `.buffer/pending_sync/` on exit, the counter drops to 0.
+        status.set_pending_sync_files(1);
+        let counters = Arc::new(CaptureCounters::default());
+
+        // Push 0.25 s (< 2 s segment_duration_s) and close so ONLY CloseReason::FinalPartial runs.
+        prod.push_i16(&vec![1000i16; 12_000]);
+        drop(prod);
+
+        run_writer_loop(
+            &cfg,
+            cons,
+            "f2000002".to_string(),
+            Some((1_765_310_400, true)),
+            &stats,
+            &status,
+            &counters,
+            None,
+        )
+        .expect("writer exits cleanly");
+
+        assert_eq!(stats.total_promoted(), 1);
+        assert_eq!(
+            status.pending_sync_files(),
+            1,
+            "A-2 / Finding 2: CloseReason::FinalPartial must NOT scan .buffer/pending_sync/ on exit drain"
+        );
+    }
 }

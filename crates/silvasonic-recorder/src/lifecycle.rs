@@ -790,3 +790,103 @@ pub fn run_lifecycle_with_presence_override(
     drop(workspace_lock);
     exit_code
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{parse_service_status, RecorderState};
+    use std::sync::mpsc;
+
+    #[test]
+    fn finding2_exit_status_flush_never_blocks_on_resources_mutex_or_calls_statvfs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("data");
+        let runtime = tmp.path().join("run");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+
+        let id = "0869-0389-00000000F2EX";
+        let status = StatusTracker::new(id.to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
+        let resources = Arc::new(Mutex::new(ResourceCollector::new(data_root.clone())));
+        status.set_stopped(RecorderStatusReason::Signal, Some("SIGTERM".to_string()));
+
+        // Part A: Simulate `hb_handle` wedged inside `libc::statvfs(&workspace)` while holding
+        // `resources.lock()`. Calling `flush_status(..., false)` must NOT block waiting on `resources`.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let rel_bg = Arc::clone(&release);
+        let res_bg = Arc::clone(&resources);
+        let blocker = thread::spawn(move || {
+            let _guard = res_bg.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            while !rel_bg.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let rt_c = runtime.clone();
+        let st_c = Arc::clone(&status);
+        let stats_c = Arc::clone(&stats);
+        let res_c = Arc::clone(&resources);
+        let flusher = thread::spawn(move || {
+            flush_status(&rt_c, &st_c, &stats_c, &res_c, false);
+            let _ = done_tx.send(());
+        });
+
+        let finished_in_time = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        release.store(true, Ordering::Release);
+        blocker.join().unwrap();
+        flusher.join().unwrap();
+        assert!(
+            finished_in_time,
+            "A-2 / Finding 2: flush_status(..., false) deadlocked waiting on resources.lock()"
+        );
+
+        let doc_a = parse_service_status(
+            &fs::read_to_string(runtime.join(id).join("status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc_a.recorder.as_ref().unwrap().state,
+            RecorderState::Stopped
+        );
+
+        // Part B: Even when `resources` is unlocked, the final exit write from `run_lifecycle`
+        // must never invoke `statvfs` on the data disk (no `storage_*` fields on exit).
+        let id2 = "0869-0389-00000000F2ST";
+        let global_stop = Arc::new(AtomicBool::new(true));
+        let opts = RunOptions {
+            instance_id: id2.to_string(),
+            config_path: data_root.join(format!("config/recorder/{id2}.json")),
+            station_env: StationEnv {
+                data_root,
+                runtime_path: runtime.clone(),
+                development_mode: false,
+            },
+            test_opts: TestOverrides {
+                mock_source: true,
+                poll_interval_ms: 100,
+                ..Default::default()
+            },
+        };
+        assert_eq!(run_lifecycle(opts, global_stop), EXIT_OK);
+        let doc_b = parse_service_status(
+            &fs::read_to_string(runtime.join(id2).join("status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc_b.recorder.as_ref().unwrap().state,
+            RecorderState::Stopped
+        );
+        let res_obj = doc_b.meta["resources"].as_object().unwrap();
+        assert!(
+            !res_obj.contains_key("storage_used_gb")
+                && !res_obj.contains_key("storage_total_gb")
+                && !res_obj.contains_key("storage_percent"),
+            "A-2 / Finding 2: final exit status flush must not call statvfs on data disk: {res_obj:?}"
+        );
+    }
+}
