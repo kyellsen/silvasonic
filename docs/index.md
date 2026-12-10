@@ -117,6 +117,7 @@
 - [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates: RAUC A/B OS image *(ADR-0044, deferred until after MVP)*
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: native HTTPS, optional Tailscale
 - [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
+- [Milestone v0.16.0](development/milestones/milestone_0_16_0.md) — Animal groups and sound classes: every class shown as what it is, noise, validation
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
 - [Milestone v1.2.0](development/milestones/milestone_1_2_0.md) — Weather: environmental data from weather services and sensors *(proposed with ADR-0053)*
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
