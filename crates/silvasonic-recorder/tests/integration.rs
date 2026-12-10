@@ -2142,3 +2142,114 @@ fn rev2_f3_unstatable_buffer_orphan_logs_stat_warning_and_survives() {
         "rescue_orphans must reach and log workspace.orphan_stat_failed on metadata() error\nstdout:\n{stdout}"
     );
 }
+
+#[test]
+fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
+    // Create a real truncated `.part.flac` (~30 KiB, needing re-encode), then run the
+    // recorder under a 4 KiB RLIMIT_FSIZE so re-encoding fails with EFBIG while
+    // `data/recovered/` is still writable. C-3 requires leaving the orphan in `.buffer/`,
+    // logging a warning, and rescuing it cleanly on the next start once space returns.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    init_workspace(dir.path()).expect("init workspace");
+
+    let sr = 48_000u32;
+    let src_full = dir.path().join("full.flac");
+    let tags = [
+        ("SILVASONIC_STREAM", "raw"),
+        ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+        ("SILVASONIC_SEQ", "0"),
+        ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+        ("SILVASONIC_CLOCK_SYNCED", "true"),
+    ];
+    let mut enc = FlacEncoder::create(&src_full, sr, 1, 16, 5, u64::from(sr) * 2, &tags).unwrap();
+    let samples: Vec<i32> = (0..u64::from(sr) * 2)
+        .map(|i| i32::from(mock_sine_sample_i16(i, sr)))
+        .collect();
+    enc.write_interleaved(&samples).unwrap();
+    enc.finish().unwrap();
+
+    // Truncate at 80% so verify_or_rescue_flac must re-encode into a temp file.
+    let full_bytes = std::fs::read(&src_full).unwrap();
+    let trunc_len = (full_bytes.len() * 8) / 10;
+    assert!(trunc_len > 8192);
+    let part = dir.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+    std::fs::write(&part, &full_bytes[..trunc_len]).unwrap();
+    let _ = std::fs::remove_file(&src_full);
+
+    // Run 1: tight 4 KiB RLIMIT_FSIZE causes EFBIG during re-encode while renames still work.
+    let mut cmd1 = Command::new(bin_path());
+    cmd1.args(["--fast-mock", "--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":2}}"#,
+        );
+    unsafe {
+        cmd1.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: 4_096,
+                rlim_max: 4_096,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out1 = cmd1.output().expect("run 1 under RLIMIT_FSIZE");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+
+    assert!(
+        part.is_file(),
+        "orphan must remain in .buffer/raw/ after re-encode I/O error instead of moving to recovered/\nstdout:\n{stdout1}"
+    );
+    let recovered_count = std::fs::read_dir(dir.path().join("data/recovered"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(
+        recovered_count, 0,
+        "I/O error during rescue must NOT discard segment into data/recovered/\nstdout:\n{stdout1}"
+    );
+    assert!(
+        stdout1.contains("\"event\":\"workspace.orphan_rescue_io_error\""),
+        "must log warning workspace.orphan_rescue_io_error explaining why orphan stayed\nstdout:\n{stdout1}"
+    );
+
+    // Run 2: normal start without RLIMIT_FSIZE must retry and rescue the orphan cleanly.
+    let out2 = Command::new(bin_path())
+        .args(["--fast-mock", "--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":2}}"#,
+        )
+        .output()
+        .expect("run 2 normal start");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "run 2 failed:\n{stdout2}");
+    assert!(
+        !part.exists(),
+        "orphan must be rescued out of .buffer/raw on next start"
+    );
+    let rescued: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().contains("1a2b3c4d_00000000"))
+        .collect();
+    assert_eq!(
+        rescued.len(),
+        1,
+        "orphan must be promoted to data/raw on retry: {rescued:?}\nstdout:\n{stdout2}"
+    );
+    verify_flac_with_cli(&rescued[0]);
+}
