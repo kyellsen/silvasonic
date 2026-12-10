@@ -1411,4 +1411,16 @@ mod tests {
             assert_eq!(payload["components"]["pipeline"]["healthy"], expected_ok);
         }
     }
+
+    #[test]
+    fn c4_heartbeat_reports_dropped_gap_markers_counter() {
+        let health = HealthState::new(OutputFormat::Flac);
+        let stats = RecordingStats::new(300.0, 300.0);
+        let beat = health.heartbeat_json("mic-c4", 10.0, &stats, json!({}));
+        assert_eq!(
+            beat["meta"]["recording"]["dropped_gap_markers"].as_u64(),
+            Some(0),
+            "heartbeat status must expose dropped_gap_markers counter: {beat}"
+        );
+    }
 }
