@@ -8,6 +8,7 @@ again while it runs.
 """
 
 import ipaddress
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -80,6 +81,19 @@ class FleetAgentSettings(ServiceSettings):
 
     #: The Station API as this container reaches it.
     STATION_API_URL: str = "http://api:8000"
+
+    #: Path to the station-owned API token file (``sst_…``, ADR-0034 §5.2).
+    #: Unset, the agent omits ``Authorization`` on Station API requests.
+    STATION_TOKEN_PATH: Path | None = None
+
+    @field_validator("STATION_TOKEN_PATH", mode="before")
+    @classmethod
+    def _empty_station_token_path_is_none(cls, value: object) -> object:
+        """Treat empty or whitespace-only env values as unset instead of ``Path('.')``."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
 
     @field_validator("URL")
     @classmethod
