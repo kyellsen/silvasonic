@@ -1446,6 +1446,88 @@ def _wav_bytes_per_day(
     return raw_bytes + proc_bytes
 
 
+def _validate_positive_int(value: Any, *, field: str, source: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"invalid {field}={value!r} in {source}: expected positive integer",
+            failed_step="preconditions",
+        )
+    return value
+
+
+def _extract_config_sizing(
+    config_doc: dict[str, Any], *, source: str = "config"
+) -> tuple[int, int, str, bool, int]:
+    """Validate and extract disk-sizing fields from a native Recorder config document."""
+    if "audio" in config_doc:
+        audio = config_doc["audio"]
+        if not isinstance(audio, dict):
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"invalid 'audio' section in {source}: expected JSON object "
+                f"(got {type(audio).__name__})",
+                failed_step="preconditions",
+            )
+    else:
+        audio = {}
+
+    if "stream" in config_doc:
+        stream = config_doc["stream"]
+        if not isinstance(stream, dict):
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"invalid 'stream' section in {source}: expected JSON object "
+                f"(got {type(stream).__name__})",
+                failed_step="preconditions",
+            )
+    else:
+        stream = {}
+
+    sample_rate_hz = (
+        _validate_positive_int(audio["sample_rate_hz"], field="audio.sample_rate_hz", source=source)
+        if "sample_rate_hz" in audio
+        else 384000
+    )
+    channels = (
+        _validate_positive_int(audio["channels"], field="audio.channels", source=source)
+        if "channels" in audio
+        else 1
+    )
+    if "sample_format" in audio:
+        sample_format = audio["sample_format"]
+        if not isinstance(sample_format, str) or sample_format not in _SAMPLE_BYTES:
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"invalid audio.sample_format={sample_format!r} in {source}: "
+                f"expected one of {sorted(_SAMPLE_BYTES)}",
+                failed_step="preconditions",
+            )
+    else:
+        sample_format = "S16LE"
+
+    if "processed_enabled" in stream:
+        processed_enabled = stream["processed_enabled"]
+        if not isinstance(processed_enabled, bool):
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"invalid stream.processed_enabled={processed_enabled!r} in {source}: "
+                "expected boolean",
+                failed_step="preconditions",
+            )
+    else:
+        processed_enabled = True
+
+    segment_duration_s = (
+        _validate_positive_int(
+            stream["segment_duration_s"], field="stream.segment_duration_s", source=source
+        )
+        if "segment_duration_s" in stream
+        else 10
+    )
+    return sample_rate_hz, channels, sample_format, processed_enabled, segment_duration_s
+
+
 def _check_free_space(
     data_root_dir: Path,
     *,
@@ -1460,14 +1542,13 @@ def _check_free_space(
     one_day_bytes = 0
     config_inst = str(config_doc.get("instance_id", "")) if config_doc else ""
     if config_doc:
-        audio = config_doc.get("audio") or {}
-        stream = config_doc.get("stream") or {}
+        sr, ch, fmt, proc_en, seg_dur = _extract_config_sizing(config_doc, source="--config")
         one_day_bytes += _wav_bytes_per_day(
-            sample_rate_hz=int(audio.get("sample_rate_hz", 384000)),
-            channels=int(audio.get("channels", 1)),
-            sample_format=str(audio.get("sample_format", "S16LE")),
-            processed_enabled=bool(stream.get("processed_enabled", True)),
-            segment_duration_s=int(stream.get("segment_duration_s", 10)),
+            sample_rate_hz=sr,
+            channels=ch,
+            sample_format=fmt,
+            processed_enabled=proc_en,
+            segment_duration_s=seg_dur,
         )
     for mic in microphones or []:
         if not mic.get("enabled") or mic.get("enrollment_state") != "enrolled":
@@ -1476,12 +1557,47 @@ def _check_free_space(
             continue
         cap = mic.get("capture")
         if isinstance(cap, dict):
+            mic_src = f"microphone {mic.get('hardware_id', '<unknown>')!r} capture"
+            mic_sr = (
+                _validate_positive_int(
+                    cap["sample_rate_hz"], field="sample_rate_hz", source=mic_src
+                )
+                if "sample_rate_hz" in cap
+                else 48000
+            )
+            mic_ch = (
+                _validate_positive_int(cap["channels"], field="channels", source=mic_src)
+                if "channels" in cap
+                else 1
+            )
+            mic_fmt = cap.get("sample_format", "S16LE")
+            if not isinstance(mic_fmt, str) or mic_fmt not in _SAMPLE_BYTES:
+                raise HandoverError(
+                    EXIT_PRECONDITION,
+                    f"invalid sample_format={mic_fmt!r} in {mic_src}: "
+                    f"expected one of {sorted(_SAMPLE_BYTES)}",
+                    failed_step="preconditions",
+                )
+            mic_proc = cap.get("processed_enabled", True)
+            if not isinstance(mic_proc, bool):
+                raise HandoverError(
+                    EXIT_PRECONDITION,
+                    f"invalid processed_enabled={mic_proc!r} in {mic_src}: expected boolean",
+                    failed_step="preconditions",
+                )
+            mic_seg = (
+                _validate_positive_int(
+                    cap["segment_duration_s"], field="segment_duration_s", source=mic_src
+                )
+                if "segment_duration_s" in cap
+                else 10
+            )
             one_day_bytes += _wav_bytes_per_day(
-                sample_rate_hz=int(cap.get("sample_rate_hz", 48000)),
-                channels=int(cap.get("channels", 1)),
-                sample_format=str(cap.get("sample_format", "S16LE")),
-                processed_enabled=bool(cap.get("processed_enabled", True)),
-                segment_duration_s=int(cap.get("segment_duration_s", 10)),
+                sample_rate_hz=mic_sr,
+                channels=mic_ch,
+                sample_format=mic_fmt,
+                processed_enabled=mic_proc,
+                segment_duration_s=mic_seg,
             )
 
     if one_day_bytes == 0:
@@ -2290,6 +2406,7 @@ def _load_config_file(config_src: Path) -> tuple[str, dict[str, Any]]:
             f"config file {config_src} must be a JSON object (got {type(parsed).__name__})",
             failed_step="preconditions",
         )
+    _extract_config_sizing(parsed, source=str(config_src))
     return raw_text, parsed
 
 
