@@ -206,6 +206,39 @@ class TestOptInCoverage:
         assert len(captured) == 1
         assert ("--cov" in captured[0]) is expect_cov
 
+    @pytest.mark.parametrize(
+        "suite",
+        [
+            "smoke",
+            "system",
+            "e2e",
+            "system_hw_auto",
+            "system_hw_manual",
+            "system_hw_all",
+            "cov-all",
+        ],
+    )
+    def test_cli_rejects_cov_flag_for_unsupported_suites(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        suite: str,
+    ) -> None:
+        monkeypatch.setattr(test_runner.sys, "argv", ["scripts/test.py", suite, "--cov"])
+        with (
+            patch.object(test_runner, "ensure_initialized"),
+            patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner, "_pytest") as run_pytest,
+            pytest.raises(SystemExit) as ended,
+        ):
+            test_runner.main()
+
+        assert ended.value.code == 2
+        run_pytest.assert_not_called()
+        err = capsys.readouterr().err
+        assert "--cov" in err
+        assert suite in err
+
     def test_justfile_exposes_cov_opt_in_and_cov_all(self) -> None:
         justfile = (_ROOT / "justfile").read_text(encoding="utf-8")
         assert "test-cov-all:" in justfile
