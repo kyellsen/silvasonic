@@ -3582,9 +3582,15 @@ fn r11_5_reload_to_different_workspace_rescues_orphans_and_updates_status_while_
     write_atomic_json(&cfg_path, &cfg2);
 
     let doc_rev2 = wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
-        d.recorder
+        let rev_ok = d
+            .recorder
             .as_ref()
-            .is_some_and(|r| r.state == RecorderState::Recording && r.config_revision == Some(2))
+            .is_some_and(|r| r.state == RecorderState::Recording && r.config_revision == Some(2));
+        let rescued_ok = serde_json::to_value(d)
+            .ok()
+            .and_then(|v| v["meta"]["recording"]["rescued_damaged_segments"].as_u64())
+            == Some(1);
+        rev_ok && rescued_ok
     });
 
     assert!(

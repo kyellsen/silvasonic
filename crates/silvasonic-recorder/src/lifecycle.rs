@@ -12,7 +12,9 @@ use crate::contracts::{
     is_valid_instance_id, parse_recorder_config, RecorderConfigDoc, RecorderStatusReason,
 };
 use crate::device::{resolve_device_selector, DeviceError};
-use crate::durable::{fsync_path, generate_run_id, init_workspace, rescue_orphans_for_active_runs};
+use crate::durable::{
+    fsync_path, generate_run_id, init_workspace, rescue_orphans_for_active_runs_stoppable,
+};
 use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
     EXIT_WRITE_FAILED,
@@ -167,10 +169,37 @@ fn join_bounded(handle: thread::JoinHandle<()>, timeout: Duration) {
     }
 }
 
+struct BgRescueTask {
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl BgRescueTask {
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn try_join_if_done(&mut self) -> bool {
+        if !self.is_done() {
+            return false;
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        true
+    }
+}
+
 struct WorkspaceRuntime {
     workspace: PathBuf,
     _lock: WorkspaceLock,
     movers: WorkspaceMovers,
+    rescue_bg: Arc<Mutex<Option<BgRescueTask>>>,
 }
 
 impl WorkspaceRuntime {
@@ -178,8 +207,41 @@ impl WorkspaceRuntime {
         &self.workspace
     }
 
+    fn is_rescue_done(&self) -> bool {
+        self.rescue_bg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(BgRescueTask::is_done)
+    }
+
+    fn has_running_rescue(&self) -> bool {
+        !self.is_rescue_done()
+    }
+
     fn is_idle(&self) -> bool {
-        self.movers.is_idle()
+        self.movers.is_idle() && self.is_rescue_done()
+    }
+
+    fn request_rescue_stop(&self) {
+        if let Some(ref task) = *self.rescue_bg.lock().unwrap_or_else(|e| e.into_inner()) {
+            task.request_stop();
+        }
+    }
+
+    fn try_join_rescue_if_done(&self) -> bool {
+        let mut g = self.rescue_bg.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut() {
+            Some(task) => {
+                if task.try_join_if_done() {
+                    *g = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
     }
 }
 
@@ -192,7 +254,8 @@ fn reap_idle_workspaces(retained: &mut HashMap<PathBuf, WorkspaceRuntime>) {
         if let Some(mut rt) = retained.remove(&key) {
             rt.movers.begin_shutdown();
             let _ = rt.movers.try_join_if_idle();
-            // `_lock` drops here once movers + journal writer are cleanly joined.
+            let _ = rt.try_join_rescue_if_done();
+            // `_lock` drops here once movers, journal writer, and rescue are cleanly joined.
         }
     }
 }
@@ -207,19 +270,30 @@ fn park_active_workspace(
     reap_idle_workspaces(retained);
 }
 
-/// Drain every workspace's movers and journal writer in parallel up to `deadline`.
+/// Drain every workspace's movers, journal writer, and background rescue/journal completion
+/// thread in parallel under the single shared exit `deadline` (R7, F1, F2).
+///
+/// When `abort_rescue` is true (`SIGTERM` or fatal error), signals background rescue/completion
+/// threads to stop between files; on clean oneshot completion (`abort_rescue == false`), lets
+/// rescue + journal completion finish normally up to `deadline`.
 /// Returns any fatal error surfaced by a mover or journal writer during drain.
 fn drain_all_workspaces_until(
     workspaces: &mut HashMap<PathBuf, WorkspaceRuntime>,
     deadline: Instant,
+    abort_rescue: bool,
 ) -> Option<String> {
     for rt in workspaces.values() {
+        if abort_rescue {
+            rt.request_rescue_stop();
+        }
         rt.movers.begin_shutdown();
     }
     loop {
         let mut all_joined = true;
         for rt in workspaces.values_mut() {
-            if !rt.movers.try_join_if_idle() {
+            let movers_ok = rt.movers.try_join_if_idle();
+            let rescue_ok = rt.try_join_rescue_if_done();
+            if !(movers_ok && rescue_ok) {
                 all_joined = false;
             }
         }
@@ -565,6 +639,7 @@ pub fn run_lifecycle_with_hooks(
                     workspace: session_cfg.workspace.clone(),
                     _lock: lock,
                     movers,
+                    rescue_bg: Arc::new(Mutex::new(None)),
                 });
             }
         }
@@ -583,23 +658,14 @@ pub fn run_lifecycle_with_hooks(
             rc.set_storage_probe_path(session_cfg.workspace.clone());
         }
 
-        // 5. Generate this session's `run_id` up front (R4) and, on initial start or a
-        //    reload that enters a different workspace (R11.5), rescue `.buffer/` orphans
-        //    whose run_id is neither this run nor still queued in a persistent mover (F1).
-        //    On a same-workspace reload (D-1, R11.5), nothing crashed: read NO journal
-        //    and list NO directory.
+        // 5. Generate this session's `run_id` up front (R4). Orphan rescue and last-run
+        //    journal completion run OFF the capture path in `on_capture_started` once
+        //    capture is recording and the first `WATCHDOG=1` ping has been sent (R4, F2),
+        //    so a blocked rescue `fsync` or large backlog never delays recording, silences
+        //    the watchdog, or blocks `SIGTERM`. On a same-workspace reload (D-1, R11.5),
+        //    neither rescue nor journal completion runs.
         let is_same_ws_reload = is_reload && same_ws;
         let session_run_id = generate_run_id();
-        if !is_same_ws_reload {
-            let active_runs_ref = active_ws.as_ref().unwrap().movers.active_runs();
-            let orphan_report = rescue_orphans_for_active_runs(
-                &session_cfg.workspace,
-                Some(&session_run_id),
-                active_runs_ref,
-                Some(session_cfg.segment_duration_s),
-            );
-            status.record_rescue_report(&orphan_report);
-        }
 
         // 6. Narrow systemd watchdog to 2 * stall_timeout_s before entering Recording (N-8).
         let rec_wd_usec = (doc.stall_timeout_s * 2.0 * 1_000_000.0).round() as u64;
@@ -696,49 +762,78 @@ pub fn run_lifecycle_with_hooks(
                 .ok()
         };
 
-        // D-1 / R11.5: Spawn background low-priority last-run journal completion AFTER capture
-        // starts and the first WATCHDOG=1 ping is sent (and strictly after rescue of this
-        // workspace has ended). On a same-workspace reload (D-1), it does not run.
-        let journal_stop = Arc::new(AtomicBool::new(false));
-        let journal_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(None));
-        let run_journal_completion = !is_same_ws_reload;
-        let on_capture_started: Option<OnCaptureStarted> = if !run_journal_completion {
+        // R4 / F2 / D-1 / R11.5: Spawn ONE off-capture-path low-priority background thread
+        // AFTER capture starts writing frames and the first `WATCHDOG=1` ping is sent.
+        // Step A rescues `.buffer/` orphans (never touching `active_runs`, flushing rescue
+        // counters to `status.json` immediately); Step B completes the journal strictly after
+        // rescue finishes. On a same-workspace reload (D-1), neither runs.
+        let run_bg_rescue = !is_same_ws_reload && !active_ws.as_ref().unwrap().has_running_rescue();
+        let on_capture_started: Option<OnCaptureStarted> = if !run_bg_rescue {
             None
         } else {
             let ws_bg = session_cfg.workspace.clone();
-            let stop_bg = Arc::clone(&journal_stop);
-            let journal_slot_bg = Arc::clone(&journal_handle_slot);
+            let seg_dur = session_cfg.segment_duration_s;
+            let active_runs_bg = Arc::clone(active_ws.as_ref().unwrap().movers.active_runs());
+            let rescue_slot_bg = Arc::clone(&active_ws.as_ref().unwrap().rescue_bg);
             let counts_bg = journal_counts.clone();
+            let rt_bg = opts.station_env.runtime_path.clone();
+            let st_bg = Arc::clone(&status);
+            let stats_bg = Arc::clone(&stats);
+            let res_bg = Arc::clone(&resources);
             Some(Box::new(move |current_run_id: &str| {
+                let mut slot = rescue_slot_bg.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(|t| !t.is_done()) {
+                    return;
+                }
+                let stop_bg = Arc::new(AtomicBool::new(false));
+                let done_bg = Arc::new(AtomicBool::new(false));
                 let ws_j = ws_bg;
                 let run_id_owned = current_run_id.to_string();
-                let stop_j = stop_bg;
+                let stop_j = Arc::clone(&stop_bg);
+                let done_j = Arc::clone(&done_bg);
                 let h = thread::Builder::new()
-                    .name("silva-journal-chk".to_string())
+                    .name("silva-rescue".to_string())
                     .spawn(move || {
                         // Lower priority of this background thread to absolute nice +10
                         // (independent of systemd Nice=-10).
                         unsafe {
                             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                         }
-                        if let Err(err) = complete_last_run_journal_counted(
+                        let rescue_outcome = rescue_orphans_for_active_runs_stoppable(
                             &ws_j,
                             Some(&run_id_owned),
+                            &active_runs_bg,
+                            Some(seg_dur),
                             Some(&stop_j),
-                            counts_bg.as_deref(),
-                        ) {
-                            logging::warning(
-                                "journal.completion_failed",
-                                &[
-                                    ("workspace", json!(ws_j.display().to_string())),
-                                    ("error", json!(err)),
-                                ],
-                            );
+                        );
+                        st_bg.record_rescue_report(&rescue_outcome.report);
+                        if !stop_j.load(Ordering::Acquire) {
+                            flush_status(&rt_bg, &st_bg, &stats_bg, &res_bg);
+                            if let Err(err) = complete_last_run_journal_counted(
+                                &ws_j,
+                                Some(&run_id_owned),
+                                Some(&stop_j),
+                                counts_bg.as_deref(),
+                            ) {
+                                logging::warning(
+                                    "journal.completion_failed",
+                                    &[
+                                        ("workspace", json!(ws_j.display().to_string())),
+                                        ("error", json!(err)),
+                                    ],
+                                );
+                            }
                         }
+                        done_j.store(true, Ordering::Release);
                     })
                     .ok();
-                *journal_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
+                if let Some(handle) = h {
+                    *slot = Some(BgRescueTask {
+                        stop: stop_bg,
+                        done: done_bg,
+                        handle: Some(handle),
+                    });
+                }
             }))
         };
 
@@ -808,17 +903,11 @@ pub fn run_lifecycle_with_hooks(
             last_standby_wd_ping = Instant::now();
         }
 
-        // Clean up session watcher and background journal completion (strictly bounded, A-2).
+        // Clean up session config watcher (strictly bounded, A-2). Background rescue and
+        // journal completion live on `WorkspaceRuntime` so reloads/unplugs never wait on
+        // blocked rescue syncs and process exit bounds everything under one deadline (F2).
         watcher_done.store(true, Ordering::Release);
         if let Some(h) = watcher_handle {
-            join_bounded(h, Duration::from_millis(500));
-        }
-        journal_stop.store(true, Ordering::Release);
-        if let Some(h) = journal_handle_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
             join_bounded(h, Duration::from_millis(500));
         }
 
@@ -937,7 +1026,10 @@ pub fn run_lifecycle_with_hooks(
     let drain_cutoff = final_deadline
         .checked_sub(flush_margin)
         .unwrap_or(final_deadline);
-    if let Some(fatal_err) = drain_all_workspaces_until(&mut retained_ws, drain_cutoff) {
+    let abort_rescue = global_stop.load(Ordering::Acquire) || exit_code != EXIT_OK;
+    if let Some(fatal_err) =
+        drain_all_workspaces_until(&mut retained_ws, drain_cutoff, abort_rescue)
+    {
         if !global_stop.load(Ordering::Acquire) && exit_code == EXIT_OK {
             logging::error("pipeline.writer_failed", &[("error", json!(fatal_err))]);
             status.set_stopped(RecorderStatusReason::Crashed, Some(fatal_err));

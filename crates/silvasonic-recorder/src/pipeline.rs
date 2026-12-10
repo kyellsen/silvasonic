@@ -492,9 +492,12 @@ impl JournalWriter {
         self.shared.work_cv.notify_one();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn try_join_if_idle(&mut self) -> bool {
-        if !self.is_idle() {
+        let ready = {
+            let g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown && !g.worker_busy && g.queue.is_empty()
+        };
+        if !ready {
             return false;
         }
         if let Some(h) = self.worker.take() {
@@ -890,13 +893,15 @@ impl WorkspaceMovers {
     }
 
     pub(crate) fn begin_shutdown(&self) {
+        // Shut down movers first; `journal_writer` must stay alive until every mover has
+        // finished draining and been joined in `try_join_if_idle`, so `FinalPartial` can
+        // never enqueue into an already-exited `journal_writer`.
         if let Some(ref m) = self.raw_mover {
             m.begin_shutdown();
         }
         if let Some(ref m) = self.proc_mover {
             m.begin_shutdown();
         }
-        self.journal_writer.begin_shutdown();
     }
 
     pub(crate) fn try_join_if_idle(&mut self) -> bool {
@@ -908,12 +913,12 @@ impl WorkspaceMovers {
             .proc_mover
             .as_mut()
             .is_none_or(DurableMover::try_join_if_idle);
-        let journal_ok = if raw_ok && proc_ok {
+        if raw_ok && proc_ok {
+            self.journal_writer.begin_shutdown();
             self.journal_writer.try_join_if_idle()
         } else {
             false
-        };
-        raw_ok && proc_ok && journal_ok
+        }
     }
 
     pub(crate) fn take_fatal_error(&self) -> Option<String> {

@@ -18,6 +18,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -26,6 +27,7 @@ use serde_json::json;
 
 use crate::clock::{format_segment_stamp, now_utc_parts, parse_rfc3339_unix_secs};
 use crate::config::OutputFormat;
+use crate::contracts::{parse_segment_filename, OutputFormatKind};
 use crate::ffi_flac::{
     open_file_reader, verify_or_rescue_flac_with_opener, FlacHeaderInfo, FlacRescueDamage,
     FlacRescueResult, ReaderOpener, TailLoss,
@@ -673,6 +675,25 @@ fn files_have_identical_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(ha == hb)
 }
 
+/// Result of stoppable workspace orphan rescue: damage/error counters plus the set of
+/// `(run_id, format)` pairs promoted into `data/` during this pass (F2, F4).
+#[derive(Debug, Clone, Default)]
+pub struct RescueOutcome {
+    pub report: RescueReport,
+    pub promoted_runs: Vec<(String, OutputFormatKind)>,
+}
+
+fn record_promoted_run(promoted_runs: &mut Vec<(String, OutputFormatKind)>, target_name: &str) {
+    if let Ok(parsed) = parse_segment_filename(target_name) {
+        if let Some(ext) = parsed.extension {
+            let pair = (parsed.run_id, ext);
+            if !promoted_runs.contains(&pair) {
+                promoted_runs.push(pair);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_or_preserve_collision(
     src_to_move: &Path,
@@ -684,6 +705,7 @@ fn promote_or_preserve_collision(
     remove_orig_on_success: bool,
     damage: Option<(FlacRescueDamage, u32)>,
     report: &mut RescueReport,
+    promoted_runs: &mut Vec<(String, OutputFormatKind)>,
     sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
 ) {
     // R1 / M-3: sync the replacement copy BEFORE linking it into `data/` or removing `orig_path`.
@@ -742,6 +764,7 @@ fn promote_or_preserve_collision(
             if remove_orig_on_success && orig_path != src_to_move {
                 let _ = fs::remove_file(orig_path);
             }
+            record_promoted_run(promoted_runs, target_name);
             if let Some((dmg, sr)) = damage.filter(|(d, _)| d.is_damaged()) {
                 report.record_damage(dmg, sr);
                 let replaced_s =
@@ -801,6 +824,7 @@ fn promote_or_preserve_collision(
                 if remove_orig_on_success && orig_path != src_to_move {
                     let _ = fs::remove_file(orig_path);
                 }
+                record_promoted_run(promoted_runs, target_name);
                 logging::info(
                     "workspace.orphan_already_promoted",
                     &[("stream", json!(stream)), ("filename", json!(target_name))],
@@ -975,10 +999,12 @@ pub fn rescue_orphans_for_run(
         active_run_id,
         None,
         configured_segment_duration_s,
+        None,
         &open_file_reader,
         &crate::clock::is_clock_synced,
         &fsync_path,
     )
+    .report
 }
 
 /// Like [`rescue_orphans_for_run`], skipping every `run_id` currently live or queued in
@@ -989,11 +1015,31 @@ pub fn rescue_orphans_for_active_runs(
     active_runs: &ActiveRunSet,
     configured_segment_duration_s: Option<u32>,
 ) -> RescueReport {
+    rescue_orphans_for_active_runs_stoppable(
+        workspace,
+        active_run_id,
+        active_runs,
+        configured_segment_duration_s,
+        None,
+    )
+    .report
+}
+
+/// Off-capture-path workspace orphan rescue honoring a cooperative `stop` flag between
+/// files and returning both damage counters and promoted `(run_id, format)` pairs (F2, F4).
+pub fn rescue_orphans_for_active_runs_stoppable(
+    workspace: &Path,
+    active_run_id: Option<&str>,
+    active_runs: &ActiveRunSet,
+    configured_segment_duration_s: Option<u32>,
+    stop: Option<&AtomicBool>,
+) -> RescueOutcome {
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
         Some(active_runs),
         configured_segment_duration_s,
+        stop,
         &open_file_reader,
         &crate::clock::is_clock_synced,
         &fsync_path,
@@ -1012,10 +1058,12 @@ pub fn rescue_orphans_with_sync_fn(
         active_run_id,
         None,
         configured_segment_duration_s,
+        None,
         &open_file_reader,
         &crate::clock::is_clock_synced,
         sync_fn,
     )
+    .report
 }
 
 #[cfg(test)]
@@ -1029,10 +1077,12 @@ pub(crate) fn rescue_orphans_with_opener(
         None,
         None,
         configured_segment_duration_s,
+        None,
         open_reader,
         &crate::clock::is_clock_synced,
         &fsync_path,
     )
+    .report
 }
 
 fn is_run_protected(
@@ -1049,11 +1099,14 @@ fn rescue_orphans_with_hooks(
     active_run_id: Option<&str>,
     active_runs: Option<&ActiveRunSet>,
     configured_segment_duration_s: Option<u32>,
+    stop: Option<&AtomicBool>,
     open_reader: &ReaderOpener,
     host_clock_synced: &dyn Fn() -> bool,
     sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
-) -> RescueReport {
-    let mut report = RescueReport::default();
+) -> RescueOutcome {
+    let mut outcome = RescueOutcome::default();
+    let report = &mut outcome.report;
+    let promoted_runs = &mut outcome.promoted_runs;
     let recovered_dir = workspace.join("data").join("recovered");
     let mut shared_stamps: HashMap<(String, u64), (i64, bool)> = HashMap::new();
     let scratch_run_id = active_run_id
@@ -1061,6 +1114,9 @@ fn rescue_orphans_with_hooks(
         .unwrap_or_else(generate_run_id);
 
     for stream in ["raw", "processed"] {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            break;
+        }
         let buf_dir = workspace.join(".buffer").join(stream);
         let data_dir = workspace.join("data").join(stream);
         let Ok(entries) = fs::read_dir(&buf_dir) else {
@@ -1077,6 +1133,9 @@ fn rescue_orphans_with_hooks(
         // and never touch scratch files belonging to any protected run.
         let mut orphan_paths: Vec<PathBuf> = Vec::with_capacity(paths.len());
         for path in paths {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
@@ -1110,6 +1169,9 @@ fn rescue_orphans_with_hooks(
 
         // Pass 2 (R4, F1): rescue orphans whose run_id is not protected (and unparsable files).
         for (idx, path) in orphan_paths.into_iter().enumerate() {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
@@ -1207,7 +1269,8 @@ fn rescue_orphans_with_hooks(
                                 &target_name,
                                 false,
                                 None,
-                                &mut report,
+                                report,
+                                promoted_runs,
                                 sync_fn,
                             );
                         } else {
@@ -1268,7 +1331,8 @@ fn rescue_orphans_with_hooks(
                                 &target_name,
                                 true,
                                 Some((damage, info.sample_rate_hz)),
-                                &mut report,
+                                report,
+                                promoted_runs,
                                 sync_fn,
                             );
                         } else {
@@ -1353,7 +1417,8 @@ fn rescue_orphans_with_hooks(
                                 &target_name,
                                 false,
                                 None,
-                                &mut report,
+                                report,
+                                promoted_runs,
                                 sync_fn,
                             );
                         } else {
@@ -1428,7 +1493,7 @@ fn rescue_orphans_with_hooks(
             }
         }
     }
-    report
+    outcome
 }
 
 /// Test-only sync barrier hook (R7): when `SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE`
@@ -1728,9 +1793,13 @@ impl DurableMover {
         self.shared.work_cv.notify_one();
     }
 
-    /// If the mover is idle, join its worker thread and return `true`; otherwise return `false`.
+    /// If shutdown was requested and the mover is idle, join its worker thread and return `true`.
     pub fn try_join_if_idle(&mut self) -> bool {
-        if !self.is_idle() {
+        let ready = {
+            let g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown && !g.worker_busy && g.queue.is_empty()
+        };
+        if !ready {
             return false;
         }
         if let Some(handle) = self.worker.take() {
@@ -2382,6 +2451,7 @@ mod tests {
         let blocker_dir = buf_raw.join("1a2b3c4d_00000004.part.flac.collision");
         fs::create_dir_all(&blocker_dir).unwrap();
         let mut report = RescueReport::default();
+        let mut promoted_runs = Vec::new();
         promote_or_preserve_collision(
             &src_tmp,
             &orig,
@@ -2392,6 +2462,7 @@ mod tests {
             true,
             None,
             &mut report,
+            &mut promoted_runs,
             &fsync_path,
         );
         let fallback_collision = buf_raw.join("1a2b3c4d_00000004.part.flac.1.collision");
@@ -2418,6 +2489,7 @@ mod tests {
             true,
             None,
             &mut report,
+            &mut promoted_runs,
             &fsync_path,
         );
         assert!(
@@ -2465,6 +2537,7 @@ mod tests {
                 true,
                 None,
                 &mut report,
+                &mut promoted_runs,
                 &fsync_path,
             );
             assert!(
@@ -2570,6 +2643,7 @@ mod tests {
             None,
             None,
             Some(10),
+            None,
             &open_file_reader,
             &simulated_synced_host,
             &fsync_path,
@@ -2623,6 +2697,7 @@ mod tests {
             None,
             None,
             Some(10),
+            None,
             &open_file_reader,
             &simulated_unsynced_host,
             &fsync_path,
@@ -3092,6 +3167,7 @@ mod tests {
                 None,
                 None,
                 Some(1),
+                None,
                 &open_file_reader,
                 &|| true,
                 &|_p, is_dir| {
@@ -3101,7 +3177,8 @@ mod tests {
                         Ok(())
                     }
                 },
-            );
+            )
+            .report;
             assert_eq!(
                 fs::read(&part).expect("orphan must remain when rescued file fsync fails"),
                 orig
@@ -3133,6 +3210,7 @@ mod tests {
                 None,
                 None,
                 Some(1),
+                None,
                 &open_file_reader,
                 &|| true,
                 &|_p, is_dir| {
@@ -3142,7 +3220,8 @@ mod tests {
                         Ok(())
                     }
                 },
-            );
+            )
+            .report;
             assert_eq!(
                 fs::read(&part).expect("orphan must remain when data/raw dir fsync fails"),
                 orig
