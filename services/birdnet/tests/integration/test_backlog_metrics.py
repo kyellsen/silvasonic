@@ -3,8 +3,7 @@
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from silvasonic.birdnet.service import BirdNETService
@@ -115,24 +114,30 @@ class TestBacklogMetrics:
         ):
             svc = BirdNETService()
 
-        # Let the service loop run once but skip inference
-        with patch.object(svc, "_shutdown_event"):
-            cast(MagicMock, svc._shutdown_event.is_set).side_effect = [False, True]
+        # Let the service loop run once: stop after the first claim attempt
+        real_claim = svc._claim_next_recording
 
-            with (
-                patch.object(svc, "_get_allowed_species_mask", return_value=(None, False)),
-                patch.object(svc, "load_config"),
-                patch.object(svc, "_refresh_config"),
-                patch("builtins.open"),
-                patch.object(svc, "birdnet_config"),
-                patch.object(svc, "station_config"),
-            ):
-                # Ensure the loop exits immediately and doesn't do processing
-                assert svc.birdnet_config is not None
-                svc.birdnet_config.model = "birdnet-2.4"
-                svc.birdnet_config.processing_order = "oldest_first"
-                svc.birdnet_config.thread_count = 1
-                await svc.run()
+        async def claim_once() -> Recording | None:
+            try:
+                return await real_claim()
+            finally:
+                svc._shutdown_event.set()
+
+        with (
+            patch.object(svc, "_claim_next_recording", side_effect=claim_once),
+            patch.object(svc, "_get_allowed_species_mask", return_value=(None, False)),
+            patch.object(svc, "load_config"),
+            patch.object(svc, "_refresh_config"),
+            patch("builtins.open"),
+            patch.object(svc, "birdnet_config"),
+            patch.object(svc, "station_config"),
+        ):
+            # Ensure the loop exits immediately and doesn't do processing
+            assert svc.birdnet_config is not None
+            svc.birdnet_config.model = "birdnet-2.4"
+            svc.birdnet_config.processing_order = "oldest_first"
+            svc.birdnet_config.thread_count = 1
+            await svc.run()
 
         # After one iteration of the run() loop, _backlog_pending should be populated
         # There are 4 recordings: 2 pending, 1 done, 1 deleted. Backlog should be 2.
@@ -203,23 +208,29 @@ class TestBacklogMetrics:
         ):
             svc = BirdNETService()
 
-        # Let the service loop run once but skip inference
-        with patch.object(svc, "_shutdown_event"):
-            cast(MagicMock, svc._shutdown_event.is_set).side_effect = [False, True]
+        # Let the service loop run once: stop after the first claim attempt
+        real_claim = svc._claim_next_recording
 
-            with (
-                patch.object(svc, "_get_allowed_species_mask", return_value=(None, False)),
-                patch.object(svc, "load_config"),
-                patch.object(svc, "_refresh_config"),
-                patch("builtins.open"),
-                patch.object(svc, "birdnet_config"),
-                patch.object(svc, "station_config"),
-            ):
-                assert svc.birdnet_config is not None
-                svc.birdnet_config.model = "birdnet-2.4"
-                svc.birdnet_config.processing_order = "oldest_first"
-                svc.birdnet_config.thread_count = 1
-                await svc.run()
+        async def claim_once() -> Recording | None:
+            try:
+                return await real_claim()
+            finally:
+                svc._shutdown_event.set()
+
+        with (
+            patch.object(svc, "_claim_next_recording", side_effect=claim_once),
+            patch.object(svc, "_get_allowed_species_mask", return_value=(None, False)),
+            patch.object(svc, "load_config"),
+            patch.object(svc, "_refresh_config"),
+            patch("builtins.open"),
+            patch.object(svc, "birdnet_config"),
+            patch.object(svc, "station_config"),
+        ):
+            assert svc.birdnet_config is not None
+            svc.birdnet_config.model = "birdnet-2.4"
+            svc.birdnet_config.processing_order = "oldest_first"
+            svc.birdnet_config.thread_count = 1
+            await svc.run()
 
         # Only 'done' or 'deleted' recordings, backlog is 0
         assert svc._backlog_pending == 0
