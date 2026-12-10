@@ -2568,10 +2568,11 @@ class TestNativeAcceptRecorder:
         cfg_path = os.path.normpath(str(env.config_file.resolve()))
         cfg_dir = os.path.normpath(str(env.config_file.resolve().parent))
         real_stat = os.stat
+        real_lstat = os.lstat
 
-        def _fake_stat(overrides: dict[str, tuple[int, int]]) -> Any:
+        def _fake_stat_with(base_fn: Any, overrides: dict[str, tuple[int, int]]) -> Any:
             def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-                res = real_stat(p, *args, **kwargs)
+                res = base_fn(p, *args, **kwargs)
                 if not isinstance(p, int):
                     key = os.path.normpath(os.fspath(p))
                     if key in overrides:
@@ -2583,6 +2584,12 @@ class TestNativeAcceptRecorder:
                 return res
 
             return _inner
+
+        def _fake_stat(overrides: dict[str, tuple[int, int]]) -> Any:
+            return _fake_stat_with(real_stat, overrides)
+
+        def _fake_lstat(overrides: dict[str, tuple[int, int]]) -> Any:
+            return _fake_stat_with(real_lstat, overrides)
 
         # 1. Script owned by non-root while running as root -> refused before any checks.
         with monkeypatch.context() as mp:
@@ -2608,7 +2615,7 @@ class TestNativeAcceptRecorder:
                 ext_cfg_dir: (0, 0o700),
             }
             mp.setattr(accept_mod.os, "stat", _fake_stat(ov2))
-            mp.setattr(accept_mod.os, "lstat", _fake_stat(ov2))
+            mp.setattr(accept_mod.os, "lstat", _fake_lstat(ov2))
             code2 = accept_mod.main(
                 ["--root", str(env.root), "--window", "0", "--config", str(ext_cfg)]
             )
@@ -2624,7 +2631,7 @@ class TestNativeAcceptRecorder:
             mp.setattr(accept_mod.os, "geteuid", lambda: 0)
             ov3 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
             mp.setattr(accept_mod.os, "stat", _fake_stat(ov3))
-            mp.setattr(accept_mod.os, "lstat", _fake_stat(ov3))
+            mp.setattr(accept_mod.os, "lstat", _fake_lstat(ov3))
             code3 = accept_mod.main(
                 ["--root", str(env.root), "--window", "0", "--config", str(sym_cfg)]
             )
@@ -2650,6 +2657,7 @@ class TestNativeAcceptRecorder:
         cfg2_doc["instance_id"] = mic2_id
         cfg2_doc["workspace_name"] = mic2_ws_name
         mic2_cfg.write_text(json.dumps(cfg2_doc, indent=2), encoding="utf-8")
+        mic2_cfg.chmod(0o644)
         mic2_unit = f"silvasonic-recorder@{mic2_id}.service"
         env2.sys_state[mic2_unit] = dict(env2.sys_state[env2.unit])
         env2._save_sys_state()
@@ -2694,23 +2702,6 @@ class TestNativeAcceptRecorder:
                 elif unbind_f.read_text(encoding="utf-8").strip() == "1-2":
                     _write_mic2_status("standby", reason="device_missing")
                 time.sleep(0.02)
-
-        real_lstat = os.lstat
-
-        def _fake_lstat(overrides: dict[str, tuple[int, int]]) -> Any:
-            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-                res = real_lstat(p, *args, **kwargs)
-                if not isinstance(p, int):
-                    key = os.path.normpath(os.fspath(p))
-                    if key in overrides:
-                        uid, mode = overrides[key]
-                        lst = list(res)
-                        lst[stat.ST_UID] = uid
-                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
-                        return os.stat_result(lst)
-                return res
-
-            return _inner
 
         watcher = threading.Thread(target=_usb_watcher)
         watcher.start()

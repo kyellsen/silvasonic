@@ -2358,13 +2358,78 @@ def _verify_root_only_writable(path: Path, *, label: str) -> None:
             )
 
 
+def _verify_root_config_path(cfg_path: Path, data_root_dir: Path) -> None:
+    """Validate ``--config`` when running as root.
+
+    Allows a regular, non-symlink live station config directly inside
+    ``<data-root>/config/recorder/`` owned by the data root's owner (required for
+    root-only ``--fault-usb-unbind`` on multi-microphone stations), while refusing
+    symlinks anywhere along that path and requiring root-only ownership for any
+    ``--config`` outside ``<data-root>/config/recorder/``.
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        lst = os.lstat(cfg_path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot inspect --config ({cfg_path}) when running as root: {exc}; {_STAGE_HINT}"
+        ) from exc
+    if stat.S_ISLNK(lst.st_mode):
+        raise RuntimeError(
+            f"refusing symlink --config ({cfg_path}, uid={lst.st_uid}); {_STAGE_HINT}"
+        )
+
+    live_cfg_dir = data_root_dir / "config" / "recorder"
+    same_parent = os.path.normpath(os.fspath(cfg_path.parent)) == os.path.normpath(
+        os.fspath(live_cfg_dir)
+    )
+    if same_parent:
+        # Verify none of data_root, config, or recorder is a symlink.
+        cur = data_root_dir
+        dr_uid: int | None = None
+        dr_gid: int | None = None
+        for idx, part in enumerate(("", "config", "recorder")):
+            if part:
+                cur = cur / part
+            try:
+                p_st = os.lstat(cur)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"cannot inspect live config directory {cur} when running as root: {exc}"
+                ) from exc
+            if stat.S_ISLNK(p_st.st_mode):
+                raise RuntimeError(f"refusing symlink directory {cur} for --config ({cfg_path})")
+            if not stat.S_ISDIR(p_st.st_mode):
+                raise RuntimeError(f"not a directory: {cur}")
+            if idx == 0:
+                dr_uid = p_st.st_uid
+                dr_gid = p_st.st_gid
+        if not stat.S_ISREG(lst.st_mode):
+            raise RuntimeError(f"refusing non-regular --config ({cfg_path})")
+        world_writable = (lst.st_mode & 0o002) != 0
+        foreign_group_writable = (lst.st_mode & 0o020) != 0 and lst.st_gid != dr_gid
+        if (
+            dr_uid is not None
+            and lst.st_uid in (0, dr_uid)
+            and not world_writable
+            and not foreign_group_writable
+        ):
+            return
+        raise RuntimeError(
+            f"refusing --config ({cfg_path}) with unexpected owner/mode "
+            f"(uid={lst.st_uid}, mode={oct(lst.st_mode & 0o7777)}); {_STAGE_HINT}"
+        )
+
+    _verify_root_only_writable(cfg_path, label="--config")
+
+
 def _run_main(args: argparse.Namespace) -> int:
     """Execute the acceptance CLI with validated arguments."""
     try:
         _verify_root_only_writable(Path(__file__), label="accept_recorder.py")
-        if args.config:
-            for cfg_path in args.config:
-                _verify_root_only_writable(cfg_path, label="--config")
     except RuntimeError as exc:
         print(json.dumps({"ok": False, "error": str(exc), "checks": []}, indent=2))
         return EXIT_FAIL
@@ -2384,8 +2449,11 @@ def _run_main(args: argparse.Namespace) -> int:
 
     try:
         data_root_str, runtime_path_str = _read_station_env(args.root, args.env_file)
-        release_id, release_dir = _resolve_current_release(args.root)
         data_root_dir = _under_root(args.root, data_root_str)
+        if args.config:
+            for cfg_path in args.config:
+                _verify_root_config_path(cfg_path, data_root_dir)
+        release_id, release_dir = _resolve_current_release(args.root)
         runtime_dir = _under_root(args.root, runtime_path_str)
         targets = _load_targets(data_root_dir, args.config)
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
