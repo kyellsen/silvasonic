@@ -618,6 +618,28 @@ pub fn validate_recorder_config(
     if doc.stream.segment_duration_s == 0 {
         return Err(ContractError::new("stream.segment_duration_s must be > 0"));
     }
+    if u32::try_from(doc.stream.segment_duration_s).is_err() {
+        return Err(ContractError::new(
+            "stream.segment_duration_s exceeds u32 range",
+        ));
+    }
+    if u64::from(doc.audio.sample_rate_hz)
+        .checked_mul(doc.stream.segment_duration_s)
+        .is_none()
+    {
+        return Err(ContractError::new(
+            "audio.sample_rate_hz * stream.segment_duration_s overflows u64",
+        ));
+    }
+    if (doc.audio.sample_rate_hz as usize)
+        .checked_mul(doc.audio.channels as usize)
+        .and_then(|v| v.checked_mul(doc.ring_buffer_s as usize))
+        .is_none()
+    {
+        return Err(ContractError::new(
+            "ring buffer sample capacity overflows usize",
+        ));
+    }
     if doc.flac_compression_level > 8 {
         return Err(ContractError::new(format!(
             "flac_compression_level must be in 0..=8, got {}",
