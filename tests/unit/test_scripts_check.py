@@ -646,3 +646,46 @@ class TestRootConftestSlimming:
             header = root_conftest.pytest_report_header(integration_run)
         assert header == "ffmpeg: ffmpeg version 9.0 (/usr/bin/ffmpeg)"
         run.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("fixture_name", "args"),
+        [
+            ("shared_network", ()),
+            ("station_db", (MagicMock(),)),
+            ("redis_container", (object(),)),
+        ],
+    )
+    def test_container_fixtures_delegate_to_test_utils(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fixture_name: str,
+        args: tuple[object, ...],
+    ) -> None:
+        """Root conftest container fixtures delegate lazily to silvasonic.test_utils.containers."""
+        root = Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root))
+        try:
+            import conftest as root_conftest
+        finally:
+            sys.path.remove(str(root))
+
+        sentinel = object()
+        events: list[tuple[str, tuple[object, ...]]] = []
+
+        @pytest.fixture(scope="session")
+        def fake_fixture(*received: object) -> Any:
+            events.append(("enter", received))
+            try:
+                yield sentinel
+            finally:
+                events.append(("exit", received))
+
+        fake_containers = SimpleNamespace(**{fixture_name: fake_fixture})
+        monkeypatch.setitem(sys.modules, "silvasonic.test_utils.containers", fake_containers)
+
+        wrapper = inspect.unwrap(getattr(root_conftest, fixture_name))
+        gen = wrapper(*args)
+        assert next(gen) is sentinel
+        with pytest.raises(StopIteration):
+            next(gen)
+        assert events == [("enter", args), ("exit", args)]
