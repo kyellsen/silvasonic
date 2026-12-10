@@ -2260,17 +2260,44 @@ def _do_back(
     }
 
 
+def _load_config_file(config_src: Path) -> tuple[str, dict[str, Any]]:
+    """Read and parse ``--config`` once, failing with ``EXIT_PRECONDITION`` on non-object JSON."""
+    if not config_src.is_file():
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"config file not found: {config_src}",
+            failed_step="preconditions",
+        )
+    try:
+        raw_text = config_src.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"cannot read config file {config_src}: {exc}",
+            failed_step="preconditions",
+        ) from exc
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"config file {config_src} is not valid JSON: {exc}",
+            failed_step="preconditions",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"config file {config_src} must be a JSON object (got {type(parsed).__name__})",
+            failed_step="preconditions",
+        )
+    return raw_text, parsed
+
+
 def cmd_check(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Run preconditions alone without changing anything."""
     config_doc: dict[str, Any] | None = None
     if args.config is not None:
-        if not args.config.is_file():
-            raise HandoverError(
-                EXIT_PRECONDITION,
-                f"config file not found: {args.config}",
-                failed_step="preconditions",
-            )
-        config_doc = json.loads(args.config.read_text(encoding="utf-8"))
+        _, config_doc = _load_config_file(args.config)
 
     all_ok, pre_data, _, _, _, _ = _run_preconditions(
         root=args.root,
@@ -2302,12 +2329,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     install_script: Path = args.install_script
     accept_script: Path = args.accept_script
 
-    if not config_src.is_file():
-        raise HandoverError(
-            EXIT_PRECONDITION, f"config file not found: {config_src}", failed_step="preconditions"
-        )
-    config_text = config_src.read_text(encoding="utf-8")
-    config_doc = json.loads(config_text)
+    config_text, config_doc = _load_config_file(config_src)
     workspace_name = str(config_doc.get("workspace_name", ""))
     device_cfg = config_doc.get("device")
     if not workspace_name or not isinstance(device_cfg, dict):
