@@ -465,3 +465,44 @@ fn deploy_native_readme_lists_every_file_under_deploy_native() {
         "R7: must not claim implemented before station run"
     );
 }
+
+#[test]
+fn r4_f6_unit_avoids_time_sync_ordering_and_guards_stage1_read_write_paths() {
+    let unit_path = repo_root().join("deploy/native/systemd/silvasonic-recorder@.service");
+    let content = fs::read_to_string(&unit_path).unwrap();
+    let sections = parse_unit_sections(&content);
+    let unit_sec = sections.get("Unit").expect("missing [Unit] section");
+    let svc_sec = sections.get("Service").expect("missing [Service] section");
+
+    let after_tokens: Vec<&str> = unit_sec
+        .get("After")
+        .into_iter()
+        .flatten()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    assert!(
+        !after_tokens.contains(&"time-sync.target"),
+        "Finding 6: capture unit must not order After=time-sync.target (offline stations handle NTP jumps via _unsynced): {after_tokens:?}"
+    );
+    let wants_tokens: Vec<&str> = unit_sec
+        .get("Wants")
+        .into_iter()
+        .flatten()
+        .flat_map(|v| v.split_whitespace())
+        .collect();
+    assert!(
+        !wants_tokens.contains(&"time-sync.target"),
+        "Finding 6: capture unit must not pull in Wants=time-sync.target: {wants_tokens:?}"
+    );
+
+    let rw_tokens: Vec<&str> = svc_sec
+        .get("ReadWritePaths")
+        .expect("ReadWritePaths must be set")
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .collect();
+    assert!(
+        rw_tokens.contains(&"-/var/lib/silvasonic/recorder"),
+        "Finding 6: default data-root ReadWritePaths entry must use '-' prefix so Stage 1 drop-ins without /var/lib/silvasonic/recorder never fail 226/NAMESPACE: {rw_tokens:?}"
+    );
+}
