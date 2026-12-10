@@ -234,6 +234,18 @@ test("a species without a common name is shown once in italics, and its page not
   await expect(h1).toHaveClass(/\bitalic\b/);
   await expect(page.getByTestId("species-scientific")).toHaveCount(0);
   await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
+
+  // Sound classes share one name too, but are not Latin species names: upright, never italic.
+  await page.goto("/discover/species/engine?range=season");
+  const engineH1 = page.getByRole("heading", { level: 1 });
+  await expect(engineH1).toHaveText("Engine");
+  await expect(engineH1).not.toHaveClass(/\bitalic\b/);
+  await expect(page.getByTestId("species-scientific")).toHaveCount(0);
+
+  await page.goto("/discover?range=season&group=environment");
+  const engineRow = rows(page).filter({ hasText: "Engine" }).first();
+  await expect(engineRow).toBeVisible();
+  await expect(engineRow.locator(".italic", { hasText: "Engine" })).toHaveCount(0);
 });
 
 test("the filters are in the address and in the request, and survive a reload", async ({
