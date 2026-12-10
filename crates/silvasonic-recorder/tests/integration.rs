@@ -2474,3 +2474,270 @@ fn finding3_dropped_gap_markers_and_ring_overruns_survive_consecutive_sessions()
         "A-3: dropped_gap_markers must survive across consecutive sessions: {after}"
     );
 }
+
+#[test]
+fn r5_failed_fsync_leaves_one_of_five_in_buffer_and_restart_completes_journal() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::durable::{fsync_path, SyncFn};
+    use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
+    use silvasonic_recorder::verify::verify_paths;
+    use silvasonic_recorder::wav::WavWriter;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+
+    let ws_name = "r5-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).expect("init workspace");
+
+    // 5 seconds of deterministic position-encoded audio at 48 kHz mono S16LE.
+    let sr = 48_000u32;
+    let total_frames = (sr as usize) * 5;
+    let expected_pcm: Vec<i16> = (0..total_frames)
+        .map(|i| ((i % 29_989) as i32 - 14_994) as i16)
+        .collect();
+    let wav_path = tmp.path().join("r5_input_5s.wav");
+    {
+        let mut w = WavWriter::create(&wav_path, sr, 1, SampleFormat::S16LE).unwrap();
+        let i32_samples: Vec<i32> = expected_pcm.iter().map(|&s| i32::from(s)).collect();
+        w.write_interleaved(&i32_samples).unwrap();
+        w.finish().unwrap();
+    }
+
+    // Inject an fsync error ONLY on segment 2 (file sync, not directory sync).
+    let run1_id = "aa550001";
+    let sync_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sync_calls_cb = Arc::clone(&sync_calls);
+    let sync_fn: SyncFn = Arc::new(move |path: &Path, is_dir: bool| {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        sync_calls_cb.lock().unwrap().push((name.clone(), is_dir));
+        if !is_dir && name == format!("{run1_id}_00000002.part.flac") {
+            return Err("injected fsync EIO on seq 2".to_string());
+        }
+        fsync_path(path, is_dir)
+    });
+
+    let mut cfg = RecorderConfig::default();
+    cfg.workspace = ws.clone();
+    cfg.mock_source = true;
+    cfg.mock_file = Some(wav_path.clone());
+    cfg.fast_mock = true;
+    cfg.sample_rate_hz = sr;
+    cfg.capture_channels = 1;
+    cfg.output_channels = 1;
+    cfg.sample_format = SampleFormat::S16LE;
+    cfg.output_format = OutputFormat::Flac;
+    cfg.segment_duration_s = 1;
+    cfg.raw_enabled = true;
+    cfg.processed_enabled = false;
+    cfg.oneshot_segments = Some(5);
+
+    let status = Arc::new(StatusTracker::new("0869-0389-00000000R500".to_string(), 1));
+    let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let outcome = run_pipeline_session_with_options(
+        &cfg,
+        &status,
+        &stats,
+        &stop,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        None,
+        Some(run1_id.to_string()),
+        Some(sync_fn),
+    );
+    assert_eq!(outcome, PipelineOutcome::CleanStop);
+
+    // 1. Exactly 4 segments in data/raw/ (0, 1, 3, 4), 1 in .buffer/raw/ (2).
+    let mut raw_after_run1: Vec<String> = std::fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    raw_after_run1.sort();
+    assert_eq!(
+        raw_after_run1.len(),
+        4,
+        "R5: 4 of 5 segments must promote into data/raw/, got {raw_after_run1:?}"
+    );
+    assert!(
+        !raw_after_run1.iter().any(|n| n.contains("_00000002")),
+        "R5: seq 2 must NOT be in data/raw/ after failed fsync: {raw_after_run1:?}"
+    );
+
+    let buf_after_run1: Vec<String> = std::fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        buf_after_run1,
+        vec![format!("{run1_id}_00000002.part.flac")],
+        "R5: failed segment must stay in .buffer/raw/"
+    );
+
+    // 2. The failed file was synced exactly ONCE in run 1 (never retried in this run).
+    let seg2_sync_attempts = sync_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, is_dir)| !*is_dir && name == &format!("{run1_id}_00000002.part.flac"))
+        .count();
+    assert_eq!(
+        seg2_sync_attempts, 1,
+        "R5: run must not sync failed file again (expected 1 attempt, got {seg2_sync_attempts})"
+    );
+
+    // 3. Status reports failed_syncs == 1 and awaiting_promotion == 0.
+    assert_eq!(status.failed_syncs(), 1, "R5: failed_syncs must be 1");
+    assert_eq!(
+        status.awaiting_promotion_count(),
+        0,
+        "R5: awaiting_promotion must be 0 after session drain"
+    );
+    let doc = serde_json::to_value(status.build_status_doc(
+        &stats,
+        json!({}),
+        1_798_785_100.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(doc["meta"]["recording"]["failed_syncs"], 1);
+    assert_eq!(doc["meta"]["recording"]["awaiting_promotion"], 0);
+    assert!(doc["meta"]["recording"]["oldest_awaiting_promotion_s"].is_null());
+
+    // 4. Journal has exactly 4 lines for run1 (seq 0, 1, 3, 4 — hole at 2 did not block 3 or 4).
+    let read_run1_journal_seqs = |ws: &Path| -> Vec<u64> {
+        let mut seqs = Vec::new();
+        for ent in std::fs::read_dir(ws.join("journal")).unwrap().flatten() {
+            let content = std::fs::read_to_string(ent.path()).unwrap();
+            for line in content.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                if v["run_id"].as_str() == Some(run1_id) {
+                    seqs.push(v["sequence"].as_u64().unwrap());
+                }
+            }
+        }
+        seqs.sort();
+        seqs
+    };
+    assert_eq!(
+        read_run1_journal_seqs(&ws),
+        vec![0, 1, 3, 4],
+        "R5: seq 2 must have no journal line in run 1 and must not block seq 3 or 4"
+    );
+
+    // 5. Restart in a FRESH PROCESS (real binary): rescues seq 2 from .buffer/raw/ into
+    //    data/raw/ and completes the journal hole for seq 2.
+    let cfg_path = write_native_test_config(
+        &data_root,
+        "0869-0389-00000000R500",
+        ws_name,
+        sr,
+        false,
+        1,
+        10.0,
+        10.0,
+    );
+    let out = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            "0869-0389-00000000R500",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+        .output()
+        .expect("spawn fresh recorder process");
+    assert!(
+        out.status.success(),
+        "fresh restart process failed: status={:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // .buffer/raw/ must now be empty.
+    let buf_after_restart: Vec<_> = std::fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        buf_after_restart.is_empty(),
+        "R5: fresh-process rescue must clear .buffer/raw/, got {buf_after_restart:?}"
+    );
+
+    // All 5 segments of run1 must now be in data/raw/ and decode sample-exact.
+    let mut run1_files: Vec<(u64, PathBuf)> = std::fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let marker = format!("_{run1_id}_");
+            let idx = name.find(&marker)?;
+            let rest = &name[idx + marker.len()..];
+            let seq: u64 = rest.get(..8)?.parse().ok()?;
+            Some((seq, e.path()))
+        })
+        .collect();
+    run1_files.sort_by_key(|(s, _)| *s);
+    assert_eq!(
+        run1_files.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4],
+        "R5: all 5 segments of run1 must be in data/raw/ after fresh-process rescue"
+    );
+    let mut decoded_all = Vec::with_capacity(total_frames);
+    for (_, path) in &run1_files {
+        decoded_all.extend(decode_flac_to_pcm_i16(path));
+    }
+    assert_eq!(
+        decoded_all, expected_pcm,
+        "R5: all 5 rescued+promoted segments must be sample-exact"
+    );
+
+    // All 5 lines for run1 must be present in the journal (hole seq 2 completed!).
+    assert_eq!(
+        read_run1_journal_seqs(&ws),
+        vec![0, 1, 2, 3, 4],
+        "R5: journal completion after restart must fill the seq 2 hole in the middle"
+    );
+
+    // verify must be completely green with 0 unjournaled files.
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "R5: verify must pass after restart rescue + journal completion: {v:#?}"
+    );
+    assert_eq!(
+        v.unjournaled_files, 0,
+        "R5: zero unjournaled files expected after completion: {v:#?}"
+    );
+    assert!(
+        v.journal_entries_checked >= 6,
+        "R5: expected >= 6 journal entries (5 from run1 + 1 from restart), got {}",
+        v.journal_entries_checked
+    );
+}
