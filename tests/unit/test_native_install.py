@@ -289,27 +289,40 @@ if args and args[0] == "restart":
         status_dir.mkdir(parents=True, exist_ok=True)
         status_file = status_dir / "status.json"
         time.sleep(0.02)
-        reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
-        status_file.write_text(
-            json.dumps({{
-                "contract_version": 1,
-                "service": "recorder",
-                "instance_id": instance_id,
-                "timestamp": time.time(),
-                "health": {{"status": "ok", "live": True, "components": {{}}}},
-                "activity": "recording",
-                "meta": {{}},
-                "interval_s": 10.0,
-                "version": reported,
-                "recorder": {{
-                    "state": "recording",
-                    "start_count": 1,
-                    "frames_dropped": 0,
-                    "segments_promoted": 1,
-                }},
-            }}),
-            encoding="utf-8",
-        )
+        if fail_mode == "non_dict_status":
+            status_file.write_text("[]", encoding="utf-8")
+        elif fail_mode == "null_timestamp":
+            status_file.write_text(
+                json.dumps({{"timestamp": None, "version": release_id}}),
+                encoding="utf-8",
+            )
+        elif fail_mode == "iso_timestamp":
+            status_file.write_text(
+                json.dumps({{"timestamp": "2026-12-10T10:00:00Z", "version": release_id}}),
+                encoding="utf-8",
+            )
+        else:
+            reported = "0.0.0+wrongver" if fail_mode == "wrong_version" else release_id
+            status_file.write_text(
+                json.dumps({{
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": instance_id,
+                    "timestamp": time.time(),
+                    "health": {{"status": "ok", "live": True, "components": {{}}}},
+                    "activity": "recording",
+                    "meta": {{}},
+                    "interval_s": 10.0,
+                    "version": reported,
+                    "recorder": {{
+                        "state": "recording",
+                        "start_count": 1,
+                        "frames_dropped": 0,
+                        "segments_promoted": 1,
+                    }},
+                }}),
+                encoding="utf-8",
+            )
     sys.exit(0)
 
 if args and args[0] == "stop":
@@ -1285,3 +1298,57 @@ class TestNativeInstaller:
         assert out["ok"] is True
         sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
         assert ["stop", unit] in sys_calls
+
+    @pytest.mark.parametrize("fail_mode", ["non_dict_status", "null_timestamp", "iso_timestamp"])
+    def test_malformed_fresh_status_json_triggers_clean_rollback_not_traceback(
+        self, tmp_path: Path, fail_mode: str
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=units)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+        )
+        v2_tb, _ = _build_test_tarball(
+            tmp_path,
+            version="0.13.1",
+            commit="2222222222222222222222222222222222222222",
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+
+        # Remove existing status.json so before_mtime_ns == 0 on the v2 restart check!
+        status_file = root / "run" / "silvasonic" / "0869-0389-00000001" / "status.json"
+        if status_file.exists():
+            status_file.unlink()
+
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state["fail_modes"] = {units[0]: fail_mode}
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--check-timeout", "0.5", str(v2_tb)],
+        )
+        assert code == 5
+        assert out["ok"] is False
+        assert out["rolled_back"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v1_id
