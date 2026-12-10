@@ -7,35 +7,53 @@
 // warning that cannot come.
 import Bell from "@lucide/svelte/icons/bell";
 import { Popover } from "bits-ui";
+import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
+import { highestAlertSeverity, subscribeOverviewRecovered } from "#lib/overview/alerts.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import AlertList from "./AlertList.svelte";
-import { station } from "./station.svelte.ts";
+import { REFRESH_MS, station } from "./station.svelte.ts";
 import { stationAlertHref } from "./station-alerts.ts";
 
 let { variant = "ghost" }: { variant?: "ghost" } = $props();
 
-const alerts = new Query<Schemas["AlertPage"]>();
+const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 let open = $state(false);
-let asked = false;
 
-function load(): void {
+function refresh(): void {
   if (alerts.state.kind === "unavailable") return;
-  void alerts.load(() => call(api.GET("/alerts", { params: { query: { state: ["active"] } } })));
+  void alerts.refresh((signal) =>
+    call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
+  );
 }
 
 $effect(() => {
-  if (!asked) {
-    asked = true;
-    load();
-  }
+  untrack(() => refresh());
+  const timer = setInterval(() => {
+    if (document.visibilityState === "visible") refresh();
+  }, REFRESH_MS);
+  const stopRecovery = subscribeOverviewRecovered(() => {
+    refresh();
+  });
+  return () => {
+    clearInterval(timer);
+    stopRecovery();
+    alerts.abort();
+  };
 });
 
+const BADGE_STYLE: Record<"critical" | "warning" | "info", string> = {
+  critical: "bg-destructive text-(--arbo-danger-ink)",
+  warning: "bg-warning text-warning-foreground",
+  info: "bg-muted text-foreground ring-1 ring-foreground/20",
+};
+
 let count = $derived(alerts.data?.items.length ?? 0);
+let badgeSeverity = $derived(highestAlertSeverity(alerts.data?.items ?? []));
 
 // Shown from the first answer on, and kept while a later read is under way.
 let shown = $state(false);
@@ -50,7 +68,7 @@ $effect(() => {
 <Popover.Root
   bind:open
   onOpenChange={(now) => {
-    if (now) load();
+    if (now) refresh();
   }}
 >
   <Popover.Trigger
@@ -60,9 +78,13 @@ $effect(() => {
       : m.notifications_label()}
   >
     <Bell aria-hidden="true" />
-    {#if count > 0}
+    {#if count > 0 && badgeSeverity}
       <span
-        class="num absolute top-1.5 right-1.5 min-w-4 rounded-full bg-warning px-1 text-center text-[0.65rem] leading-4 font-semibold text-warning-foreground"
+        class="num absolute top-1.5 right-1.5 min-w-4 rounded-full px-1 text-center text-[0.65rem] leading-4 font-semibold {BADGE_STYLE[
+          badgeSeverity
+        ]}"
+        data-testid="notifications-badge"
+        data-severity={badgeSeverity}
       >
         {count}
       </span>
