@@ -2205,11 +2205,18 @@ fn run_sync_job(shared: &MoverShared, job: &SyncJob) {
 fn drain_debt_batch(shared: &MoverShared, entries: &[DebtEntry]) {
     let mut synced_by_dir: HashMap<PathBuf, Vec<Option<PathBuf>>> = HashMap::new();
     for entry in entries {
-        if !entry.dst.exists() {
-            if let Some(ref mp) = entry.marker {
-                let _ = fs::remove_file(mp);
+        match fs::metadata(&entry.dst) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Some(ref mp) = entry.marker {
+                    let _ = fs::remove_file(mp);
+                }
+                continue;
             }
-            continue;
+            Err(_) => {
+                // L-4: non-NotFound stat error (EIO / EACCES) keeps the marker for retry.
+                continue;
+            }
         }
         if (shared.sync_fn)(&entry.dst, false).is_ok() {
             if let Some(parent) = entry.dst.parent() {
