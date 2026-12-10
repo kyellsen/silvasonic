@@ -12,6 +12,7 @@ import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
+import { highestAlertSeverity } from "#lib/overview/alerts.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import AlertList from "./AlertList.svelte";
@@ -41,8 +42,14 @@ $effect(() => {
   };
 });
 
+const BADGE_STYLE: Record<"critical" | "warning" | "info", string> = {
+  critical: "bg-destructive text-(--arbo-danger-ink)",
+  warning: "bg-warning text-warning-foreground",
+  info: "bg-muted text-foreground ring-1 ring-foreground/20",
+};
+
 let count = $derived(alerts.data?.items.length ?? 0);
-let critical = $derived(alerts.data?.items.some((alert) => alert.severity === "critical") ?? false);
+let badgeSeverity = $derived(highestAlertSeverity(alerts.data?.items ?? []));
 
 // Shown from the first answer on, and kept while a later read is under way.
 let shown = $state(false);
@@ -67,13 +74,13 @@ $effect(() => {
       : m.notifications_label()}
   >
     <Bell aria-hidden="true" />
-    {#if count > 0}
+    {#if count > 0 && badgeSeverity}
       <span
-        class="num absolute top-1.5 right-1.5 min-w-4 rounded-full px-1 text-center text-[0.65rem] leading-4 font-semibold {critical
-          ? 'bg-destructive text-(--arbo-danger-ink)'
-          : 'bg-warning text-warning-foreground'}"
+        class="num absolute top-1.5 right-1.5 min-w-4 rounded-full px-1 text-center text-[0.65rem] leading-4 font-semibold {BADGE_STYLE[
+          badgeSeverity
+        ]}"
         data-testid="notifications-badge"
-        data-severity={critical ? "critical" : "warning"}
+        data-severity={badgeSeverity}
       >
         {count}
       </span>
