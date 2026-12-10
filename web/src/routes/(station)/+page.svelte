@@ -16,7 +16,7 @@ import LatestDetections from "#lib/overview/LatestDetections.svelte";
 import { ReadPace } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
-import { isOverviewUnreachable } from "#lib/overview/unreachable.ts";
+import { hasResolvedOverviewState, isOverviewUnreachable } from "#lib/overview/unreachable.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
@@ -132,7 +132,7 @@ $effect(() =>
   }),
 );
 
-let overviewStates = $derived([
+let pageStates = $derived([
   summary.state,
   latest.state,
   species.state,
@@ -141,13 +141,27 @@ let overviewStates = $derived([
   coverage.state,
   storage.state,
   alerts.state,
-  station.status.state,
-  station.sync.state,
 ]);
-let allUnreachable = $derived(isOverviewUnreachable(overviewStates));
-let anyResolved = $derived(
-  overviewStates.some((state) => state.kind === "ok" || state.kind === "problem"),
-);
+let liveStates = $derived([station.status.state, station.sync.state]);
+let pageUnreachable = $derived(isOverviewUnreachable(pageStates));
+let allUnreachable = $derived(isOverviewUnreachable(pageStates, liveStates));
+let anyResolved = $derived(hasResolvedOverviewState(pageStates, liveStates));
+
+// If every page-owned Overview query failed as unreachable while the shell's
+// live singletons still hold an unrefreshed answer from an earlier view,
+// re-verify them now so the single unreachable notice and header status dot
+// settle immediately instead of repeating per-card alerts until the next tick.
+$effect(() => {
+  if (
+    pageUnreachable &&
+    liveStates.some((state) => state.kind === "ok" && state.stale === undefined)
+  ) {
+    untrack(() => {
+      void station.refresh();
+    });
+  }
+});
+
 // Keep the single unreachable notice calm while automatic retries are in flight,
 // clearing it as soon as the station answers again.
 let showUnreachable = $state(false);

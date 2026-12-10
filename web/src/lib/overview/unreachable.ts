@@ -3,20 +3,59 @@
 // the same alert in every card).
 import type { QueryState } from "#lib/api/query.svelte.ts";
 
+function isStaleUnreachable(state: QueryState<unknown>): boolean {
+  return state.kind === "ok" && state.stale?.reason.kind === "unreachable";
+}
+
 /**
- * True when at least one Overview query is `unreachable` and every other query
- * is either `unreachable` or `unavailable` (none succeeded, holds stale data,
- * is still loading, or returned an API problem).
+ * True when at least one page-owned Overview query is `unreachable`, every
+ * other page query is `unreachable` or `unavailable` (none succeeded, holds
+ * stale data, is loading, or returned an API problem), and any shared live
+ * singleton queries are also `unreachable`, `unavailable`, or stale because
+ * the station is unreachable.
  */
-export function isOverviewUnreachable(states: readonly QueryState<unknown>[]): boolean {
-  if (states.length === 0) return false;
+export function isOverviewUnreachable(
+  pageStates: readonly QueryState<unknown>[],
+  liveStates: readonly QueryState<unknown>[] = [],
+): boolean {
+  if (pageStates.length === 0) return false;
   let sawUnreachable = false;
-  for (const state of states) {
+  for (const state of pageStates) {
     if (state.kind === "unreachable") {
       sawUnreachable = true;
     } else if (state.kind !== "unavailable") {
       return false;
     }
   }
-  return sawUnreachable;
+  if (!sawUnreachable) return false;
+  for (const state of liveStates) {
+    if (
+      state.kind !== "unreachable" &&
+      state.kind !== "unavailable" &&
+      !isStaleUnreachable(state)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True when any page-owned Overview query has resolved (`ok` or `problem`) or
+ * any shared live singleton query has a fresh `ok` or `problem` state (so
+ * stale-unreachable singletons never clear the unreachable notice during
+ * automatic retries).
+ */
+export function hasResolvedOverviewState(
+  pageStates: readonly QueryState<unknown>[],
+  liveStates: readonly QueryState<unknown>[] = [],
+): boolean {
+  for (const state of pageStates) {
+    if (state.kind === "ok" || state.kind === "problem") return true;
+  }
+  for (const state of liveStates) {
+    if (state.kind === "problem") return true;
+    if (state.kind === "ok" && !isStaleUnreachable(state)) return true;
+  }
+  return false;
 }
