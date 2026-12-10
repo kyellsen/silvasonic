@@ -1982,6 +1982,9 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
     let _ = std::fs::remove_file(&src_full);
 
     // Run 1: tight 4 KiB RLIMIT_FSIZE causes EFBIG during re-encode while renames still work.
+    // Under F2 orphan rescue runs off the capture path on `silva-rescue` once capture writes its
+    // first frames, so use real-time pacing (not FAST_MOCK=1) so `silva-rescue` runs and hits
+    // EFBIG before the live writer itself reaches 4 KiB ~170 ms later.
     let mut cmd1 = Command::new(bin_path());
     cmd1.args([
         "run",
@@ -1994,7 +1997,6 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
     .env("SILVASONIC_DATA_ROOT", &data_root)
     .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
     .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-    .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
     .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
     .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150");
     unsafe {
