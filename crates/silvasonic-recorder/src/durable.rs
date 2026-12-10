@@ -844,20 +844,9 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                     }
                     continue;
                 }
-            } else if let Some(target_name) = valid_xattr {
-                promote_or_preserve_collision(
-                    &path,
-                    &path,
-                    &data_dir,
-                    stream,
-                    &file_name,
-                    &target_name,
-                    false,
-                );
-                continue;
             }
 
-            // Any non-empty file that could not be finalized or named is preserved in recovered/.
+            // Any non-empty file that could not be decoded/finalized or named is preserved in recovered/.
             match move_to_recovered(&path, &recovered_dir, stream, &file_name, None) {
                 Ok(rec) => logging::warning(
                     "workspace.orphan_recovered",
@@ -1533,15 +1522,22 @@ mod tests {
         let existing_collision = buf_raw.join("old.part.flac.collision");
         fs::write(&existing_collision, b"keep-me").unwrap();
 
-        // 4. Finalized orphan with valid matching xattr (when filesystem supports xattr)
+        // 4. Finalized valid FLAC orphan with matching xattr (when filesystem supports xattr)
+        let write_valid_flac = |path: &Path, sample: i32| {
+            let mut enc =
+                crate::ffi_flac::FlacEncoder::create(path, 48_000, 1, 16, 5, 4_096, &[]).unwrap();
+            enc.write_interleaved(&vec![sample; 4_096]).unwrap();
+            enc.finish().unwrap();
+        };
         let good = buf_raw.join("1a2b3c4d_00000002.part.flac");
-        fs::write(&good, b"good-segment").unwrap();
+        write_valid_flac(&good, 1234);
+        let good_bytes = fs::read(&good).unwrap();
         let good_name = "2025-12-09T20-00-20Z_10s_1a2b3c4d_00000002.flac";
         let xattr_supported = set_target_xattr(&good, good_name);
 
-        // 5. Finalized orphan whose target already exists in data/ -> never overwrite!
+        // 5. Finalized valid FLAC orphan whose target already exists in data/ -> never overwrite!
         let colliding = buf_raw.join("1a2b3c4d_00000003.part.flac");
-        fs::write(&colliding, b"new-duplicate").unwrap();
+        write_valid_flac(&colliding, 5678);
         let col_name = "2025-12-09T20-00-30Z_10s_1a2b3c4d_00000003.flac";
         fs::write(data_raw.join(col_name), b"original-data").unwrap();
         if xattr_supported {
@@ -1586,7 +1582,7 @@ mod tests {
         );
 
         if xattr_supported {
-            assert_eq!(fs::read(data_raw.join(good_name)).unwrap(), b"good-segment");
+            assert_eq!(fs::read(data_raw.join(good_name)).unwrap(), good_bytes);
             assert!(
                 buf_raw
                     .join("1a2b3c4d_00000003.part.flac.collision")
