@@ -2,7 +2,7 @@
 
 > **Target:** v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice
 >
-> **Status:** ⏳ Planned (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is ordered. Where Phase 6 stands to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
+> **Status:** ⏳ Planned (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is ordered. Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
 >
 > **References:** [ADR-0045](../../adr/0045-rust-signal-kernels.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) (*Proposed*), [Milestone v0.15.0](milestone_0_15_0.md), [Prior-art survey](../research/prior_art_2026_11.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -17,11 +17,12 @@
 *   **The data model and the Station API carry every group.** A Species has one of eleven categories and is a species or a sound class (`silvasonic.core.schemas.species`); `category` filters detections, species and statistics.
 *   **The interface knows three groups:** all, birds and bats. At "all" the list of detections holds sound classes and human voices between the animals, and every class that is neither bird nor bat gets the same sign.
 *   **BirdNET+ V3.0 reports more than birds:** insects, amphibians and mammals, sound classes such as engines, sirens and gunshots, and human voices. A search on 2026-12-10 found a published accuracy for its birds only.
+*   **A second model hears insects above BirdNET's range.** BirdNET hears up to 16 kHz. [EuroInsectNet](https://huggingface.co/HearTheSpecies/InsectNet) covers 80 European grasshoppers, crickets and cicadas from audio at 96 kHz, so up to 48 kHz; its card reports a macro F1 of 0.67 on the authors' test set (read on 2026-12-10). Its licence is CC BY-NC-SA 4.0 and it comes as PyTorch weights only. Nothing of it has run here.
 *   **V3.0 is not the default model.** Its measurement on the Raspberry Pi is a task of [v0.15.0](milestone_0_15_0.md).
 *   **No rule says what a station does with audio in which a person speaks.**
 *   **A recording does not say with which gain its samples were written,** and a microphone has no calibration on record. A sound level computed later from the archive needs both.
 
-**TO-BE:** the six phases below. They depend on little of each other:
+**TO-BE:** the seven phases below. They depend on little of each other:
 
 | Phase | Needs | Can start |
 | --- | --- | --- |
@@ -31,6 +32,7 @@
 | 4 V3.0 as the default | v0.15.0's measurement on native units | with v0.15.0 |
 | 5 Noise | Phases 2 and 4, the environmental data model of ADR-0053 | in winter, after those |
 | 6 Validation of the groups | recordings from the field | late winter 2027 (amphibians), early summer 2027 (grasshoppers and crickets) |
+| 7 Insects above BirdNET's range | a yes to fetching the weights; for its validation, recordings of summer 2027 | the trial at the desk, at any time |
 
 ---
 
@@ -71,6 +73,7 @@ Species and levels can be computed again from archived audio. An unknown referen
 ### Tasks
 
 - [ ] An ADR: what a station keeps, shows, plays, uploads and exports of such audio, and how speech is recognised. The [prior-art survey](../research/prior_art_2026_11.md) proposes a block that fails closed. The rule to record everything ([AGENTS.md](https://github.com/kyellsen/silvasonic/blob/main/AGENTS.md) §1) and this one pull in opposite directions; the ADR settles it
+- [ ] Whatever recognises speech is measured on a station's own recordings before the ADR relies on it: one that takes birdsong for speech would block good audio, one that misses distant speech protects nobody
 - [ ] Built as the ADR decides, with a test on recorded speech
 
 ---
@@ -112,20 +115,34 @@ The measurement and the change of the default are tasks of [v0.15.0](milestone_0
 
 ---
 
+## Phase 7: Insects above BirdNET's Range
+
+**Goal:** A station with an ultrasonic microphone reports the grasshoppers and crickets whose song BirdNET cannot hear, if a trial shows that the model holds on a station's recordings.
+
+EuroInsectNet is under CC BY-NC-SA 4.0. By [ADR-0046](../../adr/0046-permissive-analysis-models.md) such a model is an option the operator fetches, never a default and never part of a release.
+
+### Tasks
+
+- [ ] A trial at the desk: the weights converted to a runtime the station has, the 384 kHz stream brought to the model's 96 kHz, the cost on the Raspberry Pi 5 beside a running Recorder, and the result on recordings whose species are known
+- [ ] A decision from the trial: a worker as the operator's option, or nothing
+- [ ] If a worker: built on the pattern of the bat worker, its detections in the groups of Phase 1 and marked "unvalidated" until Phase 6 has checked them with recordings of summer 2027
+
+---
+
 ## Open: Kyell decides
 
 | Question | Recommended | Alternative |
 | --- | --- | --- |
-| Where Phase 6 stands to v1.0.0 | v1.0.0 shows these groups marked "unvalidated"; each validation is a release after its season | v1.0.0 after the summer of 2027 |
+| Where Phases 6 and 7 stand to v1.0.0 | v1.0.0 shows these groups marked "unvalidated", and each validation is a release after its season; the trial of Phase 7 runs before v1.0.0, and a worker follows only if the trial holds | v1.0.0 after the summer of 2027; or the worker of Phase 7 as a condition of v1.0.0 |
 | What a station does with audio that holds speech | decided with Phase 3's ADR | — |
 
 ---
 
 ## Out of Scope (Deferred)
 
-| Item                                                                             | Target Version         |
-| -------------------------------------------------------------------------------- | ---------------------- |
-| Bush-crickets that call in ultrasound: a model of their own on the 384 kHz stream | after v1.0.0, research |
-| Rain, wind and thunder recognised from the audio                                 | not planned            |
+| Item                                                                          | Target Version         |
+| ----------------------------------------------------------------------------- | ---------------------- |
+| A model of our own for insects, trained on permissively licensed recordings   | after v1.0.0, research |
+| Rain, wind and thunder recognised from the audio                              | not planned            |
 
-> **Note:** BirdNET hears up to 16 kHz. A search on 2026-12-10 found no free model for ultrasonic bush-crickets; the audio they are in is archived, so a later model can read the whole record.
+> **Note:** Every stream is archived in full, so a model that comes later can read the whole record.
