@@ -100,6 +100,13 @@ describe("microphone-form", () => {
       kind: "change",
       body: { enrollment_state: "ignored", profile_slug: null },
     });
+
+    // Changing profile on an active microphone guides the operator locally (API returns 409)
+    expect(changeOfMicrophone(MIC, { ...base, profile_slug: "audiomoth-48k" })).toEqual({
+      kind: "invalid",
+      issues: { profile_slug: "microphone_active" },
+    });
+    expect(microphoneIssueText("profile_slug", "microphone_active")).toContain("Switch");
   });
 
   it("maps 422 pointers and 409 conflict codes to localized messages", () => {
@@ -158,7 +165,7 @@ describe("microphone-form", () => {
     expect(microphoneConfirmKind(MIC, { enrollment_state: "ignored", profile_slug: null })).toBe(
       "unenroll",
     );
-    expect(microphoneConfirmKind(MIC, { profile_slug: "audiomoth-48k" })).toBe("change_profile");
+    expect(microphoneConfirmKind(MIC, { profile_slug: "audiomoth-48k" })).toBeNull();
 
     const disabledMic: Schemas["Microphone"] = { ...MIC, enabled: false };
     expect(microphoneConfirmKind(disabledMic, { enrollment_state: "pending" })).toBeNull();

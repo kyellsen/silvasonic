@@ -914,13 +914,13 @@ test("a microphone can be renamed, switched and enrolled when writes are enabled
   await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
   await expect(shown).toContainText("Pond East");
 
-  // Profile change on an active enrolled microphone asks first, then surfaces 409 calmly
+  // Switch off first, then a profile change hits the API and surfaces 409 calmly
+  await form.getByTestId("microphone-enabled").uncheck();
+  await form.getByTestId("microphone-save").click();
+  await page.getByTestId("confirm-action").click();
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
   await form.getByTestId("microphone-profile").selectOption("audiomoth-48k");
   await form.getByTestId("microphone-save").click();
-  const dialog = page.getByTestId("confirm");
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
-  await dialog.getByTestId("confirm-action").click();
   await expect(form.getByTestId("microphone-notice")).toContainText("first recording");
 
   expect(sent[0]).toEqual({
@@ -1051,27 +1051,20 @@ test("stopping or changing an active microphone asks for confirmation before pat
   await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
   expect(patches).toHaveLength(4);
 
-  // (b2) Changing the profile on an active enrolled microphone asks before sending PATCH.
+  // (b2) Changing the profile on an active microphone guides the operator locally (0 PATCHes).
   await form.getByTestId("microphone-profile").selectOption("audiomoth-48k");
   await form.getByTestId("microphone-save").click();
-  await expect(dialog).toBeVisible();
+  await expect(page.getByTestId("confirm")).toHaveCount(0);
+  await expect(form.getByTestId("microphone-profile")).toHaveAttribute("aria-invalid", "true");
+  await expect(form.getByTestId("microphone-profile-issue")).toContainText("Switch");
   expect(patches).toHaveLength(4);
-  await dialog.getByRole("button", { name: "Cancel" }).click();
-  await expect(dialog).toHaveCount(0);
-  expect(patches).toHaveLength(4);
-
-  await form.getByTestId("microphone-save").click();
-  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
-  await dialog.getByTestId("confirm-action").click();
-  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
-  expect(patches).toHaveLength(5);
-  expect(patches[4]).toEqual({ profile_slug: "audiomoth-48k" });
+  await form.getByTestId("microphone-profile").selectOption("ultramic-384k");
 
   // Renaming alone does not stop recording and must not prompt.
   await form.getByTestId("microphone-name").fill("Pond North");
   await form.getByTestId("microphone-save").click();
   await expect(page.getByTestId("confirm")).toHaveCount(0);
   await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
-  expect(patches).toHaveLength(6);
-  expect(patches[5]).toEqual({ name: "Pond North" });
+  expect(patches).toHaveLength(5);
+  expect(patches[4]).toEqual({ name: "Pond North" });
 });
