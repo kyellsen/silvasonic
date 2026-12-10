@@ -74,6 +74,35 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
     return rows
 
 
+def set_bats_settings(path: Path, value: dict[str, Any] | None) -> Rows:
+    """Replace or remove the ``bats`` settings row in ``path``; return the rows."""
+    connection = connect(path)
+    try:
+        if value is None:
+            connection.execute("DELETE FROM settings WHERE section = 'bats'")
+        else:
+            connection.execute(
+                "UPDATE settings SET value = ? WHERE section = 'bats'",
+                (json.dumps(value),),
+            )
+        connection.commit()
+        return table_rows(connection)
+    finally:
+        connection.close()
+
+
+def bats_settings_row(path: Path) -> tuple[dict[str, Any], int]:
+    """Return ``(parsed_value, revision)`` for the ``bats`` settings row."""
+    connection = connect(path)
+    try:
+        raw, revision = connection.execute(
+            "SELECT value, revision FROM settings WHERE section = 'bats'"
+        ).fetchone()
+        return json.loads(raw), int(revision)
+    finally:
+        connection.close()
+
+
 def set_thread_counts(path: Path, counts: dict[str, Any]) -> Rows:
     """Store ``thread_count`` per settings section as a station may have; return the rows."""
     connection = connect(path)
@@ -274,6 +303,161 @@ class TestUpgrade:
             assert table_rows(connection)["settings"] == before["settings"]
         finally:
             connection.close()
+
+    @pytest.mark.parametrize(
+        ("stored_threshold", "stored_min_freq", "expected_threshold", "expected_min_freq"),
+        [
+            pytest.param(16.0, 9000.0, 23.0, 15000.0, id="both-old-defaults-float"),
+            pytest.param(16, 9000, 23.0, 15000.0, id="both-old-defaults-int"),
+            pytest.param(16.0, 12000.0, 23.0, 12000.0, id="old-threshold-custom-min-freq"),
+            pytest.param(20.0, 9000.0, 20.0, 15000.0, id="custom-threshold-old-min-freq"),
+        ],
+    )
+    async def test_bats_old_trigger_defaults_are_migrated_independently(
+        self,
+        tmp_path: Path,
+        stored_threshold: float,
+        stored_min_freq: float,
+        expected_threshold: float,
+        expected_min_freq: float,
+    ) -> None:
+        """0003 updates each old default on its own and bumps revision exactly once."""
+        path = tmp_path / "silvasonic.db"
+        build(path, 2)
+        base_value, _ = bats_settings_row(path)
+        before = set_bats_settings(
+            path,
+            {
+                **base_value,
+                "trigger_threshold_db": stored_threshold,
+                "trigger_min_frequency_hz": stored_min_freq,
+            },
+        )
+        _, revision_before = bats_settings_row(path)
+
+        result = step.run(path, lock_timeout_s=5)
+        after_value, revision_after = bats_settings_row(path)
+
+        assert result.after >= 3
+        assert (result.before, result.after) == (2, SCHEMA_VERSION)
+        assert after_value["trigger_threshold_db"] == expected_threshold
+        assert after_value["trigger_min_frequency_hz"] == expected_min_freq
+        assert revision_after == revision_before + 1
+        assert await problems_at_head(path, expected_at_head(before, 2)) == []
+
+    @pytest.mark.parametrize(
+        ("stored_threshold", "stored_min_freq"),
+        [
+            pytest.param(18.0, 12000.0, id="custom-values"),
+            pytest.param(23.0, 15000.0, id="already-new-defaults"),
+            pytest.param("16.0", "9000.0", id="non-numeric-strings"),
+        ],
+    )
+    async def test_bats_custom_trigger_values_are_untouched(
+        self,
+        tmp_path: Path,
+        stored_threshold: Any,
+        stored_min_freq: Any,
+    ) -> None:
+        """0003 leaves operator values alone and does not bump revision."""
+        path = tmp_path / "silvasonic.db"
+        build(path, 2)
+        base_value, _ = bats_settings_row(path)
+        before = set_bats_settings(
+            path,
+            {
+                **base_value,
+                "trigger_threshold_db": stored_threshold,
+                "trigger_min_frequency_hz": stored_min_freq,
+            },
+        )
+        _, revision_before = bats_settings_row(path)
+
+        result = step.run(path, lock_timeout_s=5)
+        after_value, revision_after = bats_settings_row(path)
+
+        assert result.after >= 3
+        assert after_value["trigger_threshold_db"] == stored_threshold
+        assert after_value["trigger_min_frequency_hz"] == stored_min_freq
+        assert revision_after == revision_before
+        connection = connect(path)
+        try:
+            assert table_rows(connection)["settings"] == before["settings"]
+        finally:
+            connection.close()
+
+    async def test_bats_migration_does_not_insert_missing_key(self, tmp_path: Path) -> None:
+        """A partial bats row with only one old default keeps the other key absent."""
+        path = tmp_path / "silvasonic.db"
+        build(path, 2)
+        set_bats_settings(path, {"min_confidence": 0.6, "trigger_threshold_db": 16.0})
+        _, revision_before = bats_settings_row(path)
+
+        result = step.run(path, lock_timeout_s=5)
+        after_value, revision_after = bats_settings_row(path)
+
+        assert result.after >= 3
+        assert after_value == {"min_confidence": 0.6, "trigger_threshold_db": 23.0}
+        assert revision_after == revision_before + 1
+
+    async def test_bats_migration_is_idempotent_on_second_run(self, tmp_path: Path) -> None:
+        """Running the step again, or re-applying 0003 SQL, changes neither values nor revision."""
+        path = tmp_path / "silvasonic.db"
+        build(path, 2)
+        base_value, _ = bats_settings_row(path)
+        set_bats_settings(
+            path,
+            {
+                **base_value,
+                "trigger_threshold_db": 16.0,
+                "trigger_min_frequency_hz": 9000.0,
+            },
+        )
+
+        first = step.run(path, lock_timeout_s=5)
+        value_after_first, revision_after_first = bats_settings_row(path)
+
+        assert first.after >= 3
+        assert (first.before, first.after) == (2, SCHEMA_VERSION)
+        assert value_after_first["trigger_threshold_db"] == 23.0
+        assert value_after_first["trigger_min_frequency_hz"] == 15000.0
+
+        second = step.run(path, lock_timeout_s=5)
+        value_after_second, revision_after_second = bats_settings_row(path)
+        assert (second.before, second.after, second.backup) == (
+            SCHEMA_VERSION,
+            SCHEMA_VERSION,
+            None,
+        )
+        assert value_after_second == value_after_first
+        assert revision_after_second == revision_after_first
+
+        # Even if the 0003 SQL statements run again directly, the WHERE guard leaves the row alone.
+        migration_0003 = migrations()[2]
+        connection = connect(path)
+        try:
+            for statement in migration_0003.statements:
+                connection.execute(statement)
+            connection.commit()
+        finally:
+            connection.close()
+        value_after_reapply, revision_after_reapply = bats_settings_row(path)
+        assert value_after_reapply == value_after_first
+        assert revision_after_reapply == revision_after_first
+
+    async def test_bats_migration_succeeds_without_a_bats_settings_row(
+        self, tmp_path: Path
+    ) -> None:
+        """A station whose settings table has no ``bats`` row migrates without error."""
+        path = tmp_path / "silvasonic.db"
+        build(path, 2)
+        before = set_bats_settings(path, None)
+
+        result = step.run(path, lock_timeout_s=5)
+
+        assert result.after >= 3
+        assert (result.before, result.after) == (2, SCHEMA_VERSION)
+        assert await problems_at_head(path, expected_at_head(before, 2)) == []
 
     async def test_a_migration_the_rest_did_not_follow_is_reported(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
