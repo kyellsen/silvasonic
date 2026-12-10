@@ -16,6 +16,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { speciesPath } from "#lib/shell/nav.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import { beyondTop } from "./stats.ts";
 
 let {
@@ -44,6 +45,7 @@ let topItems = $derived(top.kind === "ok" ? top.data.items : []);
       {:else}
         <ol class="-mx-2 divide-y" data-testid="rarest-species">
           {#each rare as entry (entry.id)}
+            {@const name = speciesDisplayName(entry)}
             <li>
               <a
                 href={range.href(speciesPath(entry.id))}
@@ -59,7 +61,9 @@ let topItems = $derived(top.kind === "ok" ? top.data.items : []);
                   sign="size-5"
                 />
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-base">{entry.common_name}</span>
+                  <span class="block truncate text-base" class:italic={name.scientificOnly}>
+                    {name.primary}
+                  </span>
                   {#if entry.stats?.last_detected_at}
                     <span class="block text-xs text-muted-foreground">
                       {m.species_last()}: {formatDateTime(

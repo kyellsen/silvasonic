@@ -19,10 +19,12 @@ import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import DetectionReviewPanel from "#lib/review/DetectionReviewPanel.svelte";
+import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
 import { detectionCaption } from "#lib/shell/held.ts";
 import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
 let { detection }: { detection: Schemas["Detection"] } = $props();
@@ -31,6 +33,12 @@ let started = $derived(new Date(detection.started_at));
 let seconds = $derived((new Date(detection.ended_at).getTime() - started.getTime()) / 1000);
 let microphone = $derived(station.microphoneName(detection.microphone_id));
 let when = $derived(formatDateTimeFull(started, i18n.locale, range.zone));
+let name = $derived(
+  speciesDisplayName({
+    ...detection,
+    category: cachedSpeciesName(detection.species_id, i18n.locale)?.category,
+  }),
+);
 
 function play(): void {
   if (!detection.clip_url) return;
@@ -40,10 +48,10 @@ function play(): void {
 
 <div class="space-y-4" data-testid="detection-details">
   <div>
-    <h3 class="text-xl font-semibold">{detection.common_name}</h3>
-    <!-- A sound class that is no species (an engine, speech) has one name for both. -->
-    {#if detection.scientific_name !== detection.common_name}
-      <p class="text-muted-foreground italic">{detection.scientific_name}</p>
+    <h3 class="text-xl font-semibold" class:italic={name.scientificOnly}>{name.primary}</h3>
+    <!-- A class without a common name is set once as its scientific name. -->
+    {#if name.secondary}
+      <p class="text-muted-foreground italic">{name.secondary}</p>
     {/if}
   </div>
 

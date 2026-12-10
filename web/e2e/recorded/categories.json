@@ -1,0 +1,39 @@
+{
+  "items": [
+    {
+      "category": "bird",
+      "record_type": "species",
+      "detection_count": 154,
+      "species_count": 4,
+      "validation": "benchmarked"
+    },
+    {
+      "category": "amphibian",
+      "record_type": "species",
+      "detection_count": 4,
+      "species_count": 1,
+      "validation": "unvalidated"
+    },
+    {
+      "category": "insect",
+      "record_type": "species",
+      "detection_count": 3,
+      "species_count": 1,
+      "validation": "unvalidated"
+    },
+    {
+      "category": "human",
+      "record_type": "sound_class",
+      "detection_count": 7,
+      "species_count": 1,
+      "validation": "unvalidated"
+    },
+    {
+      "category": "environment",
+      "record_type": "sound_class",
+      "detection_count": 9,
+      "species_count": 2,
+      "validation": "unvalidated"
+    }
+  ]
+}

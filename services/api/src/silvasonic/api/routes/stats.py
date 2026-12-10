@@ -20,8 +20,9 @@ with ``422`` rather than approximated:
 The rollups count every detection with a species, including those rejected
 in review later.  The species of a detection is the analyzer's, not a
 review's correction.  A species count counts species (``record_type``
-``species``), not sound classes such as engines or speech; the detection
-counts include both.
+``species``), not sound classes such as engines or speech — except on
+``/stats/categories``, where a sound-class category's ``species_count``
+counts its distinct classes; the detection counts include both.
 
 Every rollup row names the model that produced it (ADR-0046), and the counts
 of two models are not added up unasked: two models of one analyzer (BirdNET
@@ -307,8 +308,6 @@ def category_stats(rows: Sequence[tuple[str, str, int]]) -> list[v1.CategoryStat
     counts: dict[str, int] = defaultdict(int)
     species: dict[str, set[str]] = defaultdict(set)
     for category, species_id, count in rows:
-        if count <= 0:
-            continue
         counts[category] += count
         species[category].add(species_id)
     ordered = sorted(
