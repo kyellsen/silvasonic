@@ -2992,33 +2992,113 @@ class TestNativeHandover:
             ("json_string", '"hello"'),
             ("json_null", "null"),
             ("json_number", "42"),
+            (
+                "non_dict_audio",
+                json.dumps(
+                    {
+                        "workspace_name": "ws",
+                        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                        "audio": "bad",
+                    }
+                ),
+            ),
+            (
+                "bad_sample_rate",
+                json.dumps(
+                    {
+                        "workspace_name": "ws",
+                        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                        "audio": {"sample_rate_hz": "384k"},
+                    }
+                ),
+            ),
+            (
+                "null_channels",
+                json.dumps(
+                    {
+                        "workspace_name": "ws",
+                        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                        "audio": {"channels": None},
+                    }
+                ),
+            ),
+            (
+                "negative_sample_rate",
+                json.dumps(
+                    {
+                        "workspace_name": "ws",
+                        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                        "audio": {"sample_rate_hz": -1000000},
+                    }
+                ),
+            ),
+            (
+                "non_dict_stream",
+                json.dumps(
+                    {
+                        "workspace_name": "ws",
+                        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                        "stream": "bad",
+                    }
+                ),
+            ),
         ],
     )
     def test_f5_invalid_or_non_object_config_exits_precondition_for_check_and_forward(
         self, tmp_path: Path, label: str, raw_text: str
     ) -> None:
-        """F-5: Invalid JSON or non-object --config ends check & forward with EXIT_PRECONDITION."""
+        """F-5 / Review F-4: Bad JSON, non-object, or bad audio/stream exits 3 without traceback."""
         h = _HandoverHarness(tmp_path / label)
         try:
             bad_cfg = tmp_path / f"bad-{label}.json"
             bad_cfg.write_text(raw_text, encoding="utf-8")
+            env = {**os.environ, "PATH": f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            base = [
+                sys.executable,
+                str(_HANDOVER_SCRIPT),
+                "--root",
+                str(h.root),
+                "--api-url",
+                h.api.url,
+                "--data-root",
+                h.data_root_host,
+                "--install-script",
+                str(_ROOT / "deploy" / "native" / "install.py"),
+                "--accept-script",
+                str(h.fake_accept),
+            ]
 
-            c_chk, out_chk = h.run(["check", "--microphone", h.mic_id, "--config", str(bad_cfg)])
-            assert c_chk == handover.EXIT_PRECONDITION, out_chk
+            proc_chk = subprocess.run(
+                [*base, "check", "--microphone", h.mic_id, "--config", str(bad_cfg)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            out_chk = json.loads(proc_chk.stdout)
+            assert proc_chk.returncode == handover.EXIT_PRECONDITION, (out_chk, proc_chk.stderr)
+            assert proc_chk.stderr == "", proc_chk.stderr
             assert out_chk["ok"] is False
             assert out_chk["failed_step"] == "preconditions"
 
-            c_fwd, out_fwd = h.run(
+            proc_fwd = subprocess.run(
                 [
+                    *base,
                     "forward",
                     str(h.tarball),
                     "--microphone",
                     h.mic_id,
                     "--config",
                     str(bad_cfg),
-                ]
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
             )
-            assert c_fwd == handover.EXIT_PRECONDITION, out_fwd
+            out_fwd = json.loads(proc_fwd.stdout)
+            assert proc_fwd.returncode == handover.EXIT_PRECONDITION, (out_fwd, proc_fwd.stderr)
+            assert proc_fwd.stderr == "", proc_fwd.stderr
             assert out_fwd["ok"] is False
             assert out_fwd["failed_step"] == "preconditions"
         finally:
