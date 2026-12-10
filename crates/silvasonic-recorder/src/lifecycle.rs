@@ -13,7 +13,8 @@ use crate::contracts::{
 };
 use crate::device::{resolve_device_selector, DeviceError};
 use crate::durable::{
-    fsync_path, generate_run_id, init_workspace, rescue_orphans_for_active_runs_stoppable,
+    fsync_path, generate_run_id, init_workspace, rescue_orphans_for_active_runs_with_failed,
+    FailedSyncSet,
 };
 use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
@@ -200,6 +201,7 @@ struct WorkspaceRuntime {
     _lock: WorkspaceLock,
     movers: WorkspaceMovers,
     rescue_bg: Arc<Mutex<Option<BgRescueTask>>>,
+    entry_recovery_started: Arc<AtomicBool>,
 }
 
 impl WorkspaceRuntime {
@@ -217,6 +219,10 @@ impl WorkspaceRuntime {
 
     fn has_running_rescue(&self) -> bool {
         !self.is_rescue_done()
+    }
+
+    fn has_started_entry_recovery(&self) -> bool {
+        self.entry_recovery_started.load(Ordering::Acquire) || self.has_running_rescue()
     }
 
     fn is_idle(&self) -> bool {
@@ -464,6 +470,7 @@ pub fn run_lifecycle_with_hooks(
 
     let mut active_ws: Option<WorkspaceRuntime> = None;
     let mut retained_ws: HashMap<PathBuf, WorkspaceRuntime> = HashMap::new();
+    let failed_syncs = FailedSyncSet::new();
     let shared_exit_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let mut pending_reload: Option<(String, Box<RecorderConfigDoc>)> = None;
     let mut last_standby_wd_ping = Instant::now();
@@ -637,7 +644,7 @@ pub fn run_lifecycle_with_hooks(
                         break EXIT_USAGE_OR_INSTALL;
                     }
                 };
-                let movers = match WorkspaceMovers::try_new() {
+                let movers = match WorkspaceMovers::try_new(Arc::clone(&failed_syncs)) {
                     Ok(m) => m,
                     Err(err) => {
                         drop(opened_capture);
@@ -652,6 +659,7 @@ pub fn run_lifecycle_with_hooks(
                     _lock: lock,
                     movers,
                     rescue_bg: Arc::new(Mutex::new(None)),
+                    entry_recovery_started: Arc::new(AtomicBool::new(false)),
                 });
             }
         }
@@ -774,19 +782,21 @@ pub fn run_lifecycle_with_hooks(
                 .ok()
         };
 
-        // R4 / F2 / D-1 / R11.5: Spawn ONE off-capture-path low-priority background thread
-        // AFTER capture starts writing frames and the first `WATCHDOG=1` ping is sent.
-        // Step A rescues `.buffer/` orphans (never touching `active_runs`, flushing rescue
-        // counters to `status.json` immediately); Step B completes the journal strictly after
-        // rescue finishes. On a same-workspace reload (D-1), neither runs.
-        let run_bg_rescue = !is_same_ws_reload && !active_ws.as_ref().unwrap().has_running_rescue();
+        // R4 / F2 / D-1 / R11.5 / L2: Spawn ONE off-capture-path low-priority background thread
+        // once per workspace entry AFTER capture writes its first frames and sends the first
+        // `WATCHDOG=1` ping. Same-workspace reloads and unplug/replug cycles in an already-entered
+        // workspace do not re-run orphan rescue or journal completion, and any `.buffer/` file
+        // whose `fsync` already failed in this process is skipped even across config remove/restore.
+        let run_bg_rescue = !active_ws.as_ref().unwrap().has_started_entry_recovery();
         let on_capture_started: Option<OnCaptureStarted> = if !run_bg_rescue {
             None
         } else {
             let ws_bg = session_cfg.workspace.clone();
             let seg_dur = session_cfg.segment_duration_s;
             let active_runs_bg = Arc::clone(active_ws.as_ref().unwrap().movers.active_runs());
+            let failed_syncs_bg = Arc::clone(&failed_syncs);
             let rescue_slot_bg = Arc::clone(&active_ws.as_ref().unwrap().rescue_bg);
+            let entry_started_bg = Arc::clone(&active_ws.as_ref().unwrap().entry_recovery_started);
             let counts_bg = journal_counts.clone();
             let rt_bg = opts.station_env.runtime_path.clone();
             let st_bg = Arc::clone(&status);
@@ -794,9 +804,12 @@ pub fn run_lifecycle_with_hooks(
             let res_bg = Arc::clone(&resources);
             Some(Box::new(move |current_run_id: &str| {
                 let mut slot = rescue_slot_bg.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().is_some_and(|t| !t.is_done()) {
+                if entry_started_bg.load(Ordering::Acquire)
+                    || slot.as_ref().is_some_and(|t| !t.is_done())
+                {
                     return;
                 }
+                entry_started_bg.store(true, Ordering::Release);
                 let stop_bg = Arc::new(AtomicBool::new(false));
                 let done_bg = Arc::new(AtomicBool::new(false));
                 let ws_j = ws_bg;
@@ -811,10 +824,11 @@ pub fn run_lifecycle_with_hooks(
                         unsafe {
                             let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                         }
-                        let rescue_outcome = rescue_orphans_for_active_runs_stoppable(
+                        let rescue_outcome = rescue_orphans_for_active_runs_with_failed(
                             &ws_j,
                             Some(&run_id_owned),
                             &active_runs_bg,
+                            &failed_syncs_bg,
                             Some(seg_dur),
                             Some(&stop_j),
                         );

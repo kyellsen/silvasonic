@@ -21,8 +21,8 @@ use crate::contracts::{
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{
     build_segment_filename, fsync_path, generate_run_id, set_target_xattr, ActiveRunGuard,
-    ActiveRunSet, DurableMover, MoverCallback, MoverEvent, MoverHandle, PromoteRequest, RenameFn,
-    SyncFn,
+    ActiveRunSet, DurableMover, FailedSyncSet, MoverCallback, MoverEvent, MoverHandle,
+    PromoteRequest, RenameFn, SyncFn,
 };
 use crate::ffi_flac::FlacEncoder;
 use crate::health::{sd_notify, watchdog_ping_interval_for};
@@ -806,6 +806,7 @@ impl SegmentJournalAccumulator {
 /// sessions across config reloads and device unplug/replugs (F1, F3, F8).
 pub(crate) struct WorkspaceMovers {
     active_runs: Arc<ActiveRunSet>,
+    failed_syncs: Arc<FailedSyncSet>,
     raw_mover: Option<DurableMover>,
     proc_mover: Option<DurableMover>,
     journal_writer: JournalWriter,
@@ -820,13 +821,15 @@ pub(crate) struct SessionMoverHandles {
     proc_mover: Option<MoverHandle>,
     journal_writer: JournalWriterHandle,
     active_runs: Arc<ActiveRunSet>,
+    failed_syncs: Arc<FailedSyncSet>,
     session_fatal_slot: SessionFatalSlot,
 }
 
 impl WorkspaceMovers {
-    pub(crate) fn try_new() -> std::io::Result<Self> {
+    pub(crate) fn try_new(failed_syncs: Arc<FailedSyncSet>) -> std::io::Result<Self> {
         Ok(Self {
             active_runs: ActiveRunSet::new(),
+            failed_syncs,
             raw_mover: None,
             proc_mover: None,
             journal_writer: JournalWriter::try_new()?,
@@ -877,6 +880,7 @@ impl WorkspaceMovers {
                 proc_mover,
                 journal_writer: self.journal_writer.handle(),
                 active_runs: Arc::clone(&self.active_runs),
+                failed_syncs: Arc::clone(&self.failed_syncs),
                 session_fatal_slot: Arc::clone(&slot),
             },
             slot,
@@ -1029,6 +1033,7 @@ impl StreamWriter {
         injected_fault: Option<WriterFaultKind>,
         sync_fn: SyncFn,
         shared_mover: Option<(MoverHandle, Arc<ActiveRunSet>)>,
+        failed_syncs: Option<Arc<FailedSyncSet>>,
         stats: Arc<RecordingStats>,
         status: Arc<StatusTracker>,
         journal_acc: Arc<Mutex<SegmentJournalAccumulator>>,
@@ -1065,7 +1070,17 @@ impl StreamWriter {
                         &session_fatal,
                     )
                 }
-                MoverEvent::SyncFailed { seq, .. } => {
+                MoverEvent::SyncFailed {
+                    seq,
+                    src,
+                    directory,
+                    ..
+                } => {
+                    if !directory {
+                        if let Some(ref failed) = failed_syncs {
+                            failed.record(src);
+                        }
+                    }
                     status.complete_segment_awaiting_promotion(&mover_run_id, seq);
                     status.inc_failed_syncs();
                     let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
@@ -2182,6 +2197,7 @@ fn run_writer_loop_with_opts(
         raw_shared,
         proc_shared,
         acc_active_runs,
+        failed_syncs,
         _session_run_guard,
     ) = if let Some(handles) = shared_movers {
         *handles
@@ -2201,6 +2217,7 @@ fn run_writer_loop_with_opts(
             raw_s,
             proc_s,
             Some(handles.active_runs),
+            Some(handles.failed_syncs),
             Some(guard),
         )
     } else {
@@ -2208,7 +2225,7 @@ fn run_writer_loop_with_opts(
             WriterError::internal(format!("failed to spawn journal writer thread: {e}"))
         })?;
         let handle = jw.handle();
-        (Some(jw), handle, None, None, None, None)
+        (Some(jw), handle, None, None, None, None, None)
     };
     let journal_acc = Arc::new(Mutex::new(SegmentJournalAccumulator::new(
         cfg.workspace.clone(),
@@ -2239,6 +2256,7 @@ fn run_writer_loop_with_opts(
             raw_fault,
             Arc::clone(&sync_fn),
             raw_shared,
+            failed_syncs.clone(),
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
@@ -2280,6 +2298,7 @@ fn run_writer_loop_with_opts(
             proc_fault,
             sync_fn,
             proc_shared,
+            failed_syncs,
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
