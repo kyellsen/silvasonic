@@ -1981,7 +1981,9 @@ class TestNativeInstaller:
         assert out2["ok"] is False
 
         # 3. Root-owned script 0644 in root-owned 0700 dir -> allowed.
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[])
         with monkeypatch.context() as mp:
+            mp.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
             mp.setattr(inst_mod.os, "geteuid", lambda: 0)
             ov3 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
             mp.setattr(inst_mod.os, "stat", _fake_stat(ov3))
