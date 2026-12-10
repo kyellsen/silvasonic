@@ -575,25 +575,86 @@ mod tests {
     }
 
     #[test]
-    fn defaults_enable_both_streams_allow_long_heartbeat_and_survive_invalid_json() {
+    fn defaults_enable_both_streams_allow_long_heartbeat_and_reject_invalid_config() {
         let defaults = RecorderConfig::default();
         assert!(defaults.raw_enabled);
         assert!(defaults.processed_enabled);
 
         // Long heartbeat interval (e.g. 3600s in health-reconciliation system test) is preserved
-        let env_map = |k: &str| -> Option<String> {
+        let valid_env = |k: &str| -> Option<String> {
             match k {
                 "SILVASONIC_HEARTBEAT_INTERVAL_S" => Some("3600".to_string()),
-                "SILVASONIC_RECORDER_CONFIG_JSON" => Some("{not-valid-json".to_string()),
                 _ => None,
             }
         };
         let args = vec!["silvasonic-recorder".to_string()];
-        let cfg = RecorderConfig::load_with_env(&args, env_map).expect("load");
+        let cfg = RecorderConfig::load_with_env(&args, valid_env).expect("load valid");
         assert_eq!(cfg.heartbeat_interval_s, 3600.0);
-        // Invalid JSON falls back cleanly to defaults without crashing
         assert!(cfg.raw_enabled);
         assert!(cfg.processed_enabled);
         assert_eq!(cfg.sample_rate_hz, 48_000);
+
+        // Invalid JSON MUST fail startup rather than silently recording at 48 kHz defaults (A1-F8)
+        let bad_json_env = |k: &str| -> Option<String> {
+            match k {
+                "SILVASONIC_RECORDER_CONFIG_JSON" => Some("{not-valid-json".to_string()),
+                _ => None,
+            }
+        };
+        let err = RecorderConfig::load_with_env(&args, bad_json_env)
+            .expect_err("invalid SILVASONIC_RECORDER_CONFIG_JSON must fail startup");
+        assert!(
+            err.contains("JSON") || err.contains("config"),
+            "expected clear JSON error, got: {err}"
+        );
+
+        // Unknown sample format MUST fail startup rather than silently defaulting to S16LE (A1-F8)
+        let bad_fmt_env = |k: &str| -> Option<String> {
+            match k {
+                "SILVASONIC_RECORDER_CONFIG_JSON" => Some(
+                    r#"{"audio":{"sample_rate_hz":384000,"channels":1,"sample_format":"FLOAT32"}}"#
+                        .to_string(),
+                ),
+                _ => None,
+            }
+        };
+        let fmt_err = RecorderConfig::load_with_env(&args, bad_fmt_env)
+            .expect_err("unknown sample_format must fail startup");
+        assert!(
+            fmt_err.contains("FLOAT32")
+                || fmt_err.contains("sample_format")
+                || fmt_err.contains("sample format"),
+            "expected clear sample format error, got: {fmt_err}"
+        );
+
+        // Unknown output format MUST fail startup rather than silently defaulting to flac
+        let bad_out_env = |k: &str| -> Option<String> {
+            match k {
+                "SILVASONIC_RECORDER_FORMAT" => Some("mp3".to_string()),
+                _ => None,
+            }
+        };
+        assert!(
+            RecorderConfig::load_with_env(&args, bad_out_env).is_err(),
+            "unknown output format must fail startup"
+        );
+
+        // Absurd/non-finite backoff values must be bounded safely (A1-F12)
+        for bad_backoff in ["1e308", "inf", "NaN", "-5"] {
+            let env = |k: &str| -> Option<String> {
+                if k == "SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S" {
+                    Some(bad_backoff.to_string())
+                } else {
+                    None
+                }
+            };
+            let bounded = RecorderConfig::load_with_env(&args, env).expect("bounded backoff");
+            assert!(
+                bounded.watchdog_base_backoff_s.is_finite()
+                    && (0.05..=300.0).contains(&bounded.watchdog_base_backoff_s),
+                "backoff for {bad_backoff:?} must be bounded to [0.05, 300], got {}",
+                bounded.watchdog_base_backoff_s
+            );
+        }
     }
 }
