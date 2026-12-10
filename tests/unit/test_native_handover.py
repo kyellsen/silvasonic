@@ -1849,6 +1849,7 @@ class TestNativeHandover:
 
             chowned: list[str] = []
             monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(handover, "_verify_root_only_writable", lambda *_a, **_kw: None)
             monkeypatch.setattr(
                 handover.os, "chown", lambda p, _u, _g: chowned.append(os.path.realpath(p))
             )
@@ -1884,6 +1885,7 @@ class TestNativeHandover:
 
             chowned: list[str] = []
             monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(handover, "_verify_root_only_writable", lambda *_a, **_kw: None)
             monkeypatch.setattr(
                 handover.os, "chown", lambda p, _u, _g: chowned.append(os.path.realpath(p))
             )
@@ -1921,6 +1923,7 @@ class TestNativeHandover:
 
             chowned1: list[str] = []
             monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(handover, "_verify_root_only_writable", lambda *_a, **_kw: None)
             monkeypatch.setattr(
                 handover.os, "chown", lambda p, _u, _g: chowned1.append(os.path.realpath(p))
             )

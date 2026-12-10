@@ -2118,8 +2118,70 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_STAGE_HINT = (
+    "stage accept_recorder.py in a root-owned directory first: "
+    "sudo install -d -m 0700 /root/silvasonic-stage1 && "
+    "sudo install -m 0644 accept_recorder.py /root/silvasonic-stage1/ && "
+    "sudo python3 -I /root/silvasonic-stage1/accept_recorder.py ..."
+)
+
+
+def _verify_root_only_writable(path: Path, *, label: str) -> None:
+    """When running as root, refuse if ``path`` or its directory is writable by non-root."""
+    if os.geteuid() != 0:
+        return
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot inspect {label} ({path}) when running as root: {exc}; {_STAGE_HINT}"
+        ) from exc
+    if stat.S_ISLNK(lst.st_mode) and lst.st_uid != 0:
+        raise RuntimeError(
+            f"refusing non-root symlink for {label} ({path}, uid={lst.st_uid}); {_STAGE_HINT}"
+        )
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot inspect {label} ({path}) when running as root: {exc}; {_STAGE_HINT}"
+        ) from exc
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        raise RuntimeError(
+            f"refusing {label} ({path}) writable by non-root "
+            f"(uid={st.st_uid}, mode={oct(st.st_mode & 0o7777)}); {_STAGE_HINT}"
+        )
+    dirs_to_check = [path.parent]
+    resolved_parent = path.resolve().parent
+    if resolved_parent != path.parent:
+        dirs_to_check.append(resolved_parent)
+    for directory in dirs_to_check:
+        try:
+            dir_st = os.stat(directory)
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot inspect directory for {label} ({directory}): {exc}; {_STAGE_HINT}"
+            ) from exc
+        if dir_st.st_uid != 0 or (dir_st.st_mode & 0o022) != 0:
+            raise RuntimeError(
+                f"refusing {label} in directory {directory} writable by non-root "
+                f"(uid={dir_st.st_uid}, mode={oct(dir_st.st_mode & 0o7777)}); {_STAGE_HINT}"
+            )
+
+
 def _run_main(args: argparse.Namespace) -> int:
     """Execute the acceptance CLI with validated arguments."""
+    try:
+        _verify_root_only_writable(Path(__file__), label="accept_recorder.py")
+        if args.config:
+            for cfg_path in args.config:
+                _verify_root_only_writable(cfg_path, label="--config")
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "error": str(exc), "checks": []}, indent=2))
+        return EXIT_FAIL
+
     if args.fault_usb_unbind is not None and os.geteuid() != 0:
         print(
             json.dumps(

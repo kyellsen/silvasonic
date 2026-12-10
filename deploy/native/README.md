@@ -124,7 +124,7 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
    python3 scripts/fetch_release.py <commit> --arch arm64
    ```
 
-2. **Copy the tarball, scripts, and hand-written config file to the station:**
+2. **Copy the tarball, scripts, and hand-written config file to the station, then stage them in a root-owned directory:**
 
    ```bash
    scp .tmp/releases/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
@@ -135,13 +135,25 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
        <station-user>@<station-host>:/tmp/
    ```
 
+   On the station, move the scripts and configuration into a `0700` root-owned directory before running anything as `root` (running as `root`, each tool refuses to execute if its file, `--install-script`, `--config`, or holding directory is writable by anyone other than `root`):
+
+   ```bash
+   sudo install -d -m 0700 /root/silvasonic-stage1
+   sudo install -m 0644 /tmp/install.py /root/silvasonic-stage1/install.py
+   sudo install -m 0644 /tmp/accept_recorder.py /root/silvasonic-stage1/accept_recorder.py
+   sudo install -m 0644 /tmp/handover.py /root/silvasonic-stage1/handover.py
+   sudo install -m 0644 /tmp/<instance-id>.json /root/silvasonic-stage1/<instance-id>.json
+   sudo install -m 0644 /tmp/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
+     /root/silvasonic-stage1/silvasonic-<version>+<sha>-linux-arm64.tar.zst
+   ```
+
 3. **On the station, check preconditions (changes nothing):**
 
    ```bash
-   sudo python3 /tmp/handover.py \
+   sudo python3 -I /root/silvasonic-stage1/handover.py \
      --api-url http://127.0.0.1:8000 \
      --data-root /home/<station-user>/silvasonic-data \
-     check --microphone <instance-id> --config /tmp/<instance-id>.json
+     check --microphone <instance-id> --config /root/silvasonic-stage1/<instance-id>.json
    ```
 
    If `check` exits `6` (`api_auth_required: true`), it still prints every check it could decide (`flac_support`, `free_space`, `station_env`, with `microphones_recording` marked undecided and naming the reason); switch `<instance-id>` off manually in the web app and pass `--microphone-is-off` to `forward` below. Read-only fallback queries against `silvasonic.db` always execute as the database file's owner via `runuser` (never as `root`).
@@ -149,12 +161,12 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
 4. **Switch one microphone forward to the native Recorder:**
 
    ```bash
-   sudo python3 /tmp/handover.py \
+   sudo python3 -I /root/silvasonic-stage1/handover.py \
      --api-url http://127.0.0.1:8000 \
      --data-root /home/<station-user>/silvasonic-data \
-     forward /tmp/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
+     forward /root/silvasonic-stage1/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
      --microphone <instance-id> \
-     --config /tmp/<instance-id>.json
+     --config /root/silvasonic-stage1/<instance-id>.json
    ```
 
    *(If Station API requires authentication, add `--microphone-is-off` after switching the microphone off in the web app.)*
@@ -164,13 +176,13 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
 5. **Run an extended soak check as the station user (optional):**
 
    ```bash
-   python3 /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
+   python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
    ```
 
 6. **Switch the microphone back to the container Recorder:**
 
    ```bash
-   sudo python3 /tmp/handover.py \
+   sudo python3 -I /root/silvasonic-stage1/handover.py \
      --api-url http://127.0.0.1:8000 \
      --data-root /home/<station-user>/silvasonic-data \
      back --microphone <instance-id>
@@ -179,7 +191,7 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
    *(If Station API requires authentication, `back` moves the config aside, stops the native unit, and instructs you to re-enable the microphone in the web app; afterwards run:)*
 
    ```bash
-   sudo python3 /tmp/handover.py \
+   sudo python3 -I /root/silvasonic-stage1/handover.py \
      --api-url http://127.0.0.1:8000 \
      --data-root /home/<station-user>/silvasonic-data \
      back --microphone <instance-id> --wait-recording
