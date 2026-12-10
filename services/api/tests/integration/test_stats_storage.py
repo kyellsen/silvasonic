@@ -651,7 +651,7 @@ class TestCategoryStats:
         [
             ({"from": "2026-11-10T00:30:00Z"}, "from", "not_on_hour"),
             ({"to": "2026-11-10T00:00:01Z"}, "to", "not_on_hour"),
-            ({"from": "2026-11-10T06:00:00Z", "to": "2026-11-09T06:00:00Z"}, "to", "out_of_range"),
+            ({"from": "2026-11-10T06:00:00Z", "to": "2026-11-09T06:00:00Z"}, "to", "invalid_range"),
         ],
     )
     async def test_invalid_window_matches_summary(
@@ -659,9 +659,11 @@ class TestCategoryStats:
     ) -> None:
         """Window checks reuse /stats/summary's rules."""
         response = await client.get(CATEGORIES, params=params)
-        assert response.status_code == 422
+        summary = await client.get(SUMMARY, params=params)
+        assert response.status_code == summary.status_code == 422
         assert response.json()["errors"][0]["pointer"] == pointer
         assert response.json()["errors"][0]["code"] == code
+        assert response.json()["errors"] == summary.json()["errors"]
 
 
 @pytest.mark.integration
