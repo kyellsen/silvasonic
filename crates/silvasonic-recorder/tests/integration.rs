@@ -15,7 +15,8 @@ use silvasonic_recorder::capture::{
     mock_sine_sample_i16, mock_sine_sample_i24, mock_sine_sample_i32,
 };
 use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
-use silvasonic_recorder::durable::{init_workspace, is_valid_segment_filename};
+use silvasonic_recorder::durable::{init_workspace, is_valid_segment_filename, rescue_orphans};
+use silvasonic_recorder::ffi_flac::FlacEncoder;
 use silvasonic_recorder::health::{spawn_health_server_bound, spawn_heartbeat_thread, HealthState};
 use silvasonic_recorder::pipeline::run_pipeline_once;
 use silvasonic_recorder::stats::RecordingStats;
@@ -845,4 +846,178 @@ fn mock_sine_and_mock_file_pace_in_real_time() {
             "mock '{label}' produced wrong segment count"
         );
     }
+}
+
+#[test]
+fn r1_killed_mid_segment_flac_is_rescued_and_decodes_cleanly() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    init_workspace(dir.path()).expect("init workspace");
+
+    let part = dir.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+    let mut enc = FlacEncoder::create(
+        &part,
+        48_000,
+        1,
+        16,
+        5,
+        480_000,
+        &[("SILVASONIC_STREAM", "raw")],
+    )
+    .expect("create flac encoder");
+    // Write 7 s of a 10 s segment, then simulate SIGKILL (no finish, no Drop, no xattr).
+    let samples: Vec<i32> = (0..7 * 48_000u64)
+        .map(|i| i32::from(mock_sine_sample_i16(i, 48_000)))
+        .collect();
+    enc.write_interleaved(&samples).expect("write samples");
+    std::mem::forget(enc);
+
+    assert!(
+        std::fs::metadata(&part).unwrap().len() > 100_000,
+        "partial FLAC should hold audio on disk before rescue"
+    );
+
+    rescue_orphans(dir.path());
+
+    let buf_left: Vec<_> = std::fs::read_dir(dir.path().join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        buf_left.is_empty(),
+        ".buffer/raw must be drained: {buf_left:?}"
+    );
+
+    let promoted: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(
+        promoted.len(),
+        1,
+        "killed mid-segment FLAC must be promoted into data/raw"
+    );
+    let rescued_path = &promoted[0];
+    let rescued_name = rescued_path.file_name().unwrap().to_string_lossy();
+    assert!(
+        is_valid_segment_filename(&rescued_name),
+        "rescued filename must match segment contract: {rescued_name}"
+    );
+    assert!(
+        rescued_name.contains("_10s_1a2b3c4d_00000000"),
+        "rescued filename must retain duration/run_id/seq: {rescued_name}"
+    );
+
+    // Must be finalized as a valid FLAC passing strict `flac -t` and clean `flac -d`.
+    verify_flac_with_cli(rescued_path);
+    let decoded = decode_flac_to_pcm_i16(rescued_path);
+    assert!(
+        decoded.len() > 6 * 48_000,
+        "rescued audio should retain >6s of frames, got {}",
+        decoded.len()
+    );
+    for (idx, &sample) in decoded.iter().enumerate() {
+        assert_eq!(
+            sample,
+            mock_sine_sample_i16(idx as u64, 48_000),
+            "decoded rescued sample mismatch at frame {idx}"
+        );
+    }
+}
+
+#[test]
+fn r1_partial_flac_without_derivable_name_is_kept_in_recovered_dir() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    init_workspace(dir.path()).expect("init workspace");
+
+    let write_unnameable = |workspace: &Path| {
+        let part = workspace.join(".buffer/raw/stray_audio.part.flac");
+        let mut enc =
+            FlacEncoder::create(&part, 48_000, 1, 16, 5, 0, &[]).expect("create unnameable flac");
+        let samples: Vec<i32> = (0..3 * 48_000u64)
+            .map(|i| i32::from(mock_sine_sample_i16(i, 48_000)))
+            .collect();
+        enc.write_interleaved(&samples).expect("write samples");
+        std::mem::forget(enc);
+    };
+
+    write_unnameable(dir.path());
+    rescue_orphans(dir.path());
+
+    assert_eq!(
+        std::fs::read_dir(dir.path().join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .count(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .count(),
+        0,
+        "unnameable orphan must not be promoted into data/raw"
+    );
+
+    let recovered_dir = dir.path().join("data/recovered");
+    let first_files: Vec<_> = std::fs::read_dir(&recovered_dir)
+        .expect("data/recovered must exist")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(first_files.len(), 1);
+    verify_flac_with_cli(&first_files[0]);
+    let pcm = decode_flac_to_pcm_i16(&first_files[0]);
+    assert!(pcm.len() > 2 * 48_000);
+    for (idx, &sample) in pcm.iter().enumerate() {
+        assert_eq!(sample, mock_sine_sample_i16(idx as u64, 48_000));
+    }
+
+    // A second unnameable file with the same original name gets its own unique name.
+    write_unnameable(dir.path());
+    rescue_orphans(dir.path());
+    let second_files: Vec<_> = std::fs::read_dir(&recovered_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(
+        second_files.len(),
+        2,
+        "second unnameable rescue must not overwrite first"
+    );
+    for p in &second_files {
+        verify_flac_with_cli(p);
+    }
+}
+
+#[test]
+fn r1_partial_file_without_xattr_survives_and_only_empty_is_deleted() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    init_workspace(dir.path()).expect("init workspace");
+
+    let non_empty = dir
+        .path()
+        .join(".buffer/processed/ab12cd34_00000005.part.flac");
+    let empty = dir
+        .path()
+        .join(".buffer/processed/ab12cd34_00000006.part.flac");
+    std::fs::write(&non_empty, b"truncated-header-bytes").unwrap();
+    std::fs::write(&empty, b"").unwrap();
+
+    rescue_orphans(dir.path());
+
+    assert!(!empty.exists(), "0-byte file must be removed");
+    assert!(!non_empty.exists(), "rescued file must leave .buffer");
+    let recovered_files: Vec<_> = std::fs::read_dir(dir.path().join("data/recovered"))
+        .expect("data/recovered must exist")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(recovered_files.len(), 1);
+    assert_eq!(
+        std::fs::read(&recovered_files[0]).unwrap(),
+        b"truncated-header-bytes"
+    );
 }

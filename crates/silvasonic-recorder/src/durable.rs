@@ -942,17 +942,18 @@ mod tests {
     }
 
     #[test]
-    fn rescue_orphans_validates_xattr_prevents_overwrite_and_cleans_unfinalized() {
+    fn rescue_orphans_validates_xattr_prevents_overwrite_and_preserves_non_empty() {
         let tmp = xattr_capable_tempdir();
         init_workspace(tmp.path()).unwrap();
         let buf_raw = tmp.path().join(".buffer/raw");
         let data_raw = tmp.path().join("data/raw");
+        let recovered = tmp.path().join("data/recovered");
 
-        // 1. Unfinalized part without xattr -> removed
+        // 1. Unfinalized part without xattr -> never deleted, preserved in data/recovered/
         let unfinished = buf_raw.join("1a2b3c4d_00000000.part.flac");
         fs::write(&unfinished, b"partial-bytes").unwrap();
 
-        // 2. Empty file -> removed
+        // 2. Empty file -> removed (only 0-byte files may be deleted)
         let empty = buf_raw.join("1a2b3c4d_00000001.part.flac");
         fs::write(&empty, b"").unwrap();
 
@@ -975,7 +976,8 @@ mod tests {
             assert!(set_target_xattr(&colliding, col_name));
         }
 
-        // 6. Malicious path-traversal xattr -> rejected & removed, nothing written outside data/
+        // 6. Malicious path-traversal xattr -> xattr rejected, nothing written outside data/,
+        //    and non-empty bytes are preserved safely in data/recovered/ rather than deleted.
         let evil = buf_raw.join("1a2b3c4d_00000004.part.flac");
         fs::write(&evil, b"evil").unwrap();
         if xattr_supported {
@@ -984,15 +986,31 @@ mod tests {
 
         rescue_orphans(tmp.path());
 
-        assert!(!unfinished.exists(), "unfinished orphan must be removed");
+        assert!(!unfinished.exists(), "unfinished orphan must leave .buffer");
         assert!(!empty.exists(), "empty orphan must be removed");
         assert!(existing_collision.is_file(), ".collision must be preserved");
-        assert!(!evil.exists(), "malicious xattr orphan must be removed");
+        assert!(!evil.exists(), "malicious xattr orphan must leave .buffer");
         assert!(!tmp.path().join("pwned.flac").exists());
         assert_eq!(
             fs::read(data_raw.join(col_name)).unwrap(),
             b"original-data",
             "existing file in data/ must NEVER be overwritten"
+        );
+
+        let recovered_contents: Vec<Vec<u8>> = fs::read_dir(&recovered)
+            .expect("data/recovered directory must exist for unnameable non-empty orphans")
+            .flatten()
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert!(
+            recovered_contents
+                .iter()
+                .any(|b| b.as_slice() == b"partial-bytes"),
+            "non-empty partial file without xattr must survive in data/recovered/"
+        );
+        assert!(
+            recovered_contents.iter().any(|b| b.as_slice() == b"evil"),
+            "non-empty orphan with rejected xattr must survive safely in data/recovered/"
         );
 
         if xattr_supported {
