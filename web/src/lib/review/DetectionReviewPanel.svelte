@@ -8,7 +8,7 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
 import Check from "@lucide/svelte/icons/check";
 import Undo from "@lucide/svelte/icons/undo";
 import X from "@lucide/svelte/icons/x";
-import { untrack } from "svelte";
+import { tick, untrack } from "svelte";
 import { api, call, isTransient, type Schemas } from "#lib/api/client.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
 import { Button } from "#lib/components/ui/button/index.ts";
@@ -44,6 +44,7 @@ let canReview = $derived(auth.can("operator") && (!auth.active || auth.session !
 
 let noteDraft = $state("");
 let correcting = $state(false);
+let correctPanelEl = $state<HTMLDivElement | null>(null);
 let pickedSpeciesId = $state("");
 let sending = $state(false);
 let notice = $state<Notice | null>(null);
@@ -161,6 +162,11 @@ function openCorrect(): void {
   notice = null;
   pickedSpeciesId = detection.review.corrected_species_id ?? "";
   correcting = !correcting;
+  if (correcting) {
+    void tick().then(() => {
+      correctPanelEl?.scrollIntoView({ block: "nearest" });
+    });
+  }
 }
 
 function submitCorrection(): void {
@@ -275,6 +281,7 @@ function reset(): void {
 
       {#if correcting}
         <div
+          bind:this={correctPanelEl}
           class="space-y-3 rounded-md border border-border bg-card p-3"
           data-testid="review-correct-panel"
         >

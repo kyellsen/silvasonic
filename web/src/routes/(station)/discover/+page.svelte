@@ -348,7 +348,7 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
 
 <form
   aria-label={m.discover_filters()}
-  class="mb-5 grid grid-cols-2 items-end gap-3 lg:grid-cols-5"
+  class="mb-5 grid grid-cols-2 items-end gap-3 lg:grid-cols-3"
   onsubmit={(event) => event.preventDefault()}
   data-testid="discover-filters"
 >
@@ -382,7 +382,7 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
     onchange={(value) => set({ sort: value as Sort })}
     testid="filter-sort"
   />
-  <div class="max-lg:col-span-2">
+  <div class="col-span-2">
     <ConfidenceSlider
       value={least}
       {floor}
