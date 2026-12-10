@@ -4,13 +4,16 @@ Runs the native Rust Recorder binary inside the Recorder container image
 (ADR-0051) with the synthetic source (``SILVASONIC_RECORDER_MOCK_SOURCE``) at
 the UltraMic's 384 kHz and 12 dB gain, and stops it with SIGTERM. Verifies:
 
-*   No sample is lost or doubled at a segment boundary in the raw stream:
-    the concatenated decoded PCM matches the exact deterministic 440 Hz sine.
+*   No sample is lost or doubled at a segment boundary in either stream:
+    the concatenated raw PCM matches the exact deterministic 440 Hz sine, and
+    the concatenated processed PCM matches an uncut +12 dB gain and libsoxr HQ
+    48 kHz resampling of the raw stream across every segment boundary.
 *   Every non-final segment holds the exact nominal frame count.
 *   The raw stream keeps 384 kHz, the processed stream is 48 kHz, both 16-bit
     mono lossless FLAC with finalised STREAMINFO headers.
 *   Both streams name each segment alike, the sequence has no hole, timestamps
-    advance by the segment length, and `.buffer/` is empty after SIGTERM.
+    advance by the segment length, `.buffer/` is empty after SIGTERM, and the
+    Rust JSON logs report zero errors and zero overruns.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
+import soxr
 
 from ._system_helpers import (
     PODMAN_CLI_TIMEOUT_S,
@@ -50,6 +54,9 @@ SEGMENT_S = 2
 GAIN_DB = 12.0
 SEGMENTS_BEFORE_STOP = 4
 RESAMPLER_TAIL_FRAMES = 256
+# Allowable per-sample difference against the uncut Python libsoxr HQ reference
+# (accounts only for tie-breaking between Rust `.round()` and NumPy `rint()`).
+PROCESSED_MAX_DIFF_LSB = 2
 
 _NAME = re.compile(
     r"^(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_(?P<dur>\d+)s_"
@@ -83,6 +90,30 @@ def _read_flac_i16(path: Path, expected_rate: int) -> np.ndarray:
     assert sr == expected_rate
     assert len(data) == info.frames
     return data
+
+
+def _render_processed_reference(raw_samples: np.ndarray) -> np.ndarray:
+    """Apply the profile gain and uncut libsoxr HQ resample to the raw stream."""
+    scale = np.float32((1.0 / 32768.0) * (10.0 ** (GAIN_DB / 20.0)))
+    scaled = raw_samples.astype(np.float32) * scale
+    resampled = soxr.resample(scaled, CAPTURE_RATE, PROCESSED_RATE, quality="HQ")
+    return np.clip(np.rint(resampled * 32768.0), -32768, 32767).astype(np.int16)
+
+
+def _assert_clean_rust_logs(logs: str) -> None:
+    """Verify the Rust recorder logged no errors, overruns, or XRUNs."""
+    for line in logs.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        entry = json.loads(stripped)
+        assert entry.get("level") != "error", f"Unexpected error log: {line}"
+        assert entry.get("event") not in {"ring.overrun", "capture.xrun"}, (
+            f"Unexpected overrun/XRUN event: {line}"
+        )
+        for counter in ("overruns", "total_overruns", "interval_overruns", "dropped_samples"):
+            if counter in entry:
+                assert entry[counter] == 0, f"Non-zero {counter} in log: {line}"
 
 
 def _exit_code(name: str) -> int:
@@ -152,6 +183,7 @@ class TestRecorderSegmentIntegrity:
         starts = [line for line in logs.splitlines() if "pipeline.starting" in line]
         assert len(starts) == 1, f"Pipeline started {len(starts)} times:\n{logs}"
         assert '"engine":"rust"' in starts[0] or '"engine": "rust"' in starts[0], starts[0]
+        _assert_clean_rust_logs(logs)
         for stream in ("raw", "processed"):
             left = list((workspace / ".buffer" / stream).glob("*"))
             assert left == [], f".buffer/{stream} not emptied at the stop: {left}"
@@ -188,9 +220,23 @@ class TestRecorderSegmentIntegrity:
             "raw FLAC stream differs from exact uncut source"
         )
 
-        # Processed length matches 1/8th of raw length within resampler filter tail.
+        # Processed stream must match an uncut +12 dB gain + libsoxr HQ 48 kHz
+        # reference across every segment boundary, ignoring only the filter tail.
         proc_joined = np.concatenate(proc_arrays)
         assert abs(len(proc_joined) - len(raw_joined) / 8) <= RESAMPLER_TAIL_FRAMES
+        uncut_processed = _render_processed_reference(raw_joined)
+        compared = min(len(proc_joined), len(uncut_processed)) - RESAMPLER_TAIL_FRAMES
+        assert compared > RESAMPLER_TAIL_FRAMES, (
+            f"processed stream too short to compare ({len(proc_joined)} frames)"
+        )
+        diff = np.abs(
+            proc_joined[RESAMPLER_TAIL_FRAMES:compared].astype(np.int32)
+            - uncut_processed[RESAMPLER_TAIL_FRAMES:compared].astype(np.int32)
+        )
+        assert int(diff.max()) <= PROCESSED_MAX_DIFF_LSB, (
+            f"processed FLAC stream differs from uncut gain+resample reference "
+            f"(max_diff={int(diff.max())} LSB, mean={float(diff.mean()):.4f})"
+        )
 
         # Names carry each segment's start: monotonic by exact segment length.
         stamps = [
@@ -199,7 +245,7 @@ class TestRecorderSegmentIntegrity:
             )
             for m in matches
         ]
-        assert stamps[0] >= started.replace(microsecond=0) - datetime.timedelta(seconds=2)
+        assert stamps[0] >= started.replace(microsecond=0) - datetime.timedelta(seconds=1)
         assert stamps[0] - started < datetime.timedelta(seconds=30)
         for earlier, later in itertools.pairwise(stamps):
             gap = (later - earlier).total_seconds()
