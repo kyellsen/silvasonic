@@ -14,7 +14,8 @@ Exit codes (also shown in ``--help``):
        or no previous release to roll back to).
     4  Verification error (corrupted tarball, manifest/checksum mismatch, wrong
        architecture, or binary ``--version`` failure / mismatch).
-    5  Rolling Recorder restart check failed (automatic rollback executed).
+    5  Rolling Recorder restart check failed (automatic rollback executed when a
+       previous release existed).
 """
 
 from __future__ import annotations
@@ -93,7 +94,7 @@ _HELP_EPILOG = """exit codes:
   2  CLI usage error
   3  precondition error (missing/root-owned data root, missing station.env, no previous release)
   4  verification error (corrupt tarball, manifest mismatch, arch mismatch, binary --version failed)
-  5  rolling Recorder restart check failed (rolled back automatically)
+  5  rolling Recorder restart check failed (rolled back if a previous release exists)
 """
 
 
@@ -329,6 +330,10 @@ def _read_and_verify_tarball(
         )
     if target_arch not in ("aarch64", "x86_64"):
         raise InstallerError(EXIT_VERIFICATION, f"unsupported target_arch: {target_arch!r}")
+    if "target_os" in manifest:
+        target_os = manifest["target_os"]
+        if not isinstance(target_os, str) or not target_os.strip():
+            raise InstallerError(EXIT_VERIFICATION, f"invalid manifest target_os: {target_os!r}")
 
     host_machine = platform.machine().lower()
     if host_machine in ("aarch64", "x86_64") and target_arch != host_machine:
@@ -788,6 +793,20 @@ def apply_host_files(
     state_payload = (
         json.dumps({"release": current_id, "files": sorted(desired)}, indent=2) + "\n"
     ).encode("utf-8")
+    tmpfiles_entries = sorted(rel for rel in desired if rel.startswith("etc/tmpfiles.d/"))
+    if changed:
+        if actions is not None:
+            actions.append("run systemctl daemon-reload")
+            actions.append("run udevadm control --reload")
+            for rel in tmpfiles_entries:
+                actions.append(f"run systemd-tmpfiles --create {root / rel}")
+
+        if not dry_run:
+            _run_tool(["systemctl", "daemon-reload"])
+            _run_tool(["udevadm", "control", "--reload"])
+            for rel in tmpfiles_entries:
+                _run_tool(["systemd-tmpfiles", "--create", str(root / rel)])
+
     state_path = root / _MANAGED_STATE_REL
     if not state_path.is_file() or state_path.read_bytes() != state_payload:
         if actions is not None:
@@ -795,23 +814,7 @@ def apply_host_files(
         if not dry_run:
             _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0)
 
-    if not changed:
-        return False
-
-    tmpfiles_entries = sorted(rel for rel in desired if rel.startswith("etc/tmpfiles.d/"))
-    if actions is not None:
-        actions.append("run systemctl daemon-reload")
-        actions.append("run udevadm control --reload")
-        for rel in tmpfiles_entries:
-            actions.append(f"run systemd-tmpfiles --create {root / rel}")
-
-    if not dry_run:
-        _run_tool(["systemctl", "daemon-reload"])
-        _run_tool(["udevadm", "control", "--reload"])
-        for rel in tmpfiles_entries:
-            _run_tool(["systemd-tmpfiles", "--create", str(root / rel)])
-
-    return True
+    return changed
 
 
 def _list_recorder_units(*, states: str = "active") -> list[str]:
@@ -976,7 +979,11 @@ def _verify_restarted_unit(
                             f"expected={release_id!r})"
                         )
                     else:
-                        return True, "ok"
+                        rec = doc.get("recorder")
+                        if isinstance(rec, dict) and rec.get("state") == "stopped":
+                            last_reason = f"recorder_stopped (reason={rec.get('reason')!r})"
+                        else:
+                            return True, "ok"
 
         if time.monotonic() >= deadline:
             return False, last_reason
@@ -1216,7 +1223,40 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             "actions": actions,
         }
 
-    apply_host_files(root, env, owner, dry_run=False, actions=actions)
+    try:
+        apply_host_files(root, env, owner, dry_run=False, actions=actions)
+    except InstallerError as exc:
+        rolled_back = False
+        rollback_error: str | None = None
+        if current_before is not None and current_before != release_id:
+            actions.append(f"rollback current -> releases/{current_before}")
+            _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}")
+            if previous_before is not None and previous_before != current_before:
+                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}")
+            else:
+                prev_link = root / _PREVIOUS_REL
+                if prev_link.exists() or prev_link.is_symlink():
+                    prev_link.unlink()
+            try:
+                apply_host_files(root, env, owner, dry_run=False, actions=actions)
+                rolled_back = True
+            except InstallerError as rb_exc:
+                rollback_error = str(rb_exc)
+        elif current_before is None:
+            cur_link = root / _CURRENT_REL
+            if cur_link.exists() or cur_link.is_symlink():
+                cur_link.unlink()
+        raise InstallerError(
+            exc.code,
+            str(exc),
+            extra={
+                **exc.extra,
+                "release_id": release_id,
+                "rolled_back": rolled_back,
+                **({"rollback_error": rollback_error} if rollback_error else {}),
+                "actions": actions,
+            },
+        ) from exc
 
     active_units = _list_active_recorder_units()
     attempted, failure = _restart_recorders_rolling(
