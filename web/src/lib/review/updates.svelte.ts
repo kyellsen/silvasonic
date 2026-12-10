@@ -2,6 +2,7 @@
 // server's exact answer after a review write, and caches resolved species names
 // (keyed by locale) so corrected detections display their human-readable name.
 import { api, call, type Schemas } from "#lib/api/client.ts";
+import { player } from "#lib/shell/player.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 
 export type DetectionListener = (detection: Schemas["Detection"]) => void;
@@ -16,9 +17,10 @@ export function subscribeDetectionUpdates(listener: DetectionListener): () => vo
   };
 }
 
-/** Publishes the server's returned detection to the inspector and all active lists. */
+/** Publishes the server's returned detection to the inspector, player bar, and all active lists. */
 export function publishDetectionUpdate(detection: Schemas["Detection"]): void {
   selection.updateDetection(detection);
+  player.updateDetection(detection);
   for (const listener of listeners) {
     listener(detection);
   }
