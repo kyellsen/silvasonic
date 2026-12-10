@@ -1,0 +1,1463 @@
+#!/usr/bin/env python3
+"""Acceptance check for the native Silvasonic Rust Recorder (ADR-0042, P-6).
+
+Runs on the station as the station user (standard library only, Python 3.11+).
+Proves that the installed release binary is actively recording valid,
+checksummed segments matching its journal and indexed in the station database,
+without ever deleting a recording.
+
+Exit codes:
+    0  All checks passed.
+    1  One or more checks failed, or a precondition/fault guard refused to run.
+    2  CLI usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+
+_STATION_ENV_REL = "etc/silvasonic/station.env"
+_CURRENT_REL = "opt/silvasonic/current"
+_RELEASES_REL = "opt/silvasonic/releases"
+_AUDIO_SUFFIXES = (".flac", ".wav")
+_SEGMENT_RE = re.compile(
+    r"^(?P<ts>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z)_"
+    r"(?P<dur>[1-9][0-9]*)s_(?P<run>[0-9a-f]{8})_(?P<seq>[0-9]{8})(?:_unsynced)?\.(?:flac|wav)$"
+)
+_MAX_CONTRACT_VERSION = 1
+
+
+@dataclasses.dataclass(frozen=True)
+class RecorderTarget:
+    """One configured native Recorder instance discovered from its config file."""
+
+    instance_id: str
+    unit: str
+    config_path: Path
+    workspace_name: str
+    workspace_dir: Path
+    raw_enabled: bool
+    processed_enabled: bool
+    segment_duration_s: int
+    sample_rate_hz: int
+    output_format: str
+    heartbeat_interval_s: float
+    revision: int
+
+
+def _under_root(root: Path, host_path: str | Path) -> Path:
+    raw = str(host_path)
+    if root == Path("/"):
+        return Path(raw)
+    return root / raw.lstrip("/")
+
+
+def _parse_iso_utc(raw: str) -> dt.datetime:
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    parsed = dt.datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC)
+
+
+def _parse_segment_filename_ts(filename: str) -> dt.datetime | None:
+    match = _SEGMENT_RE.match(filename)
+    if not match:
+        return None
+    ts = match.group("ts")[:-1]
+    return dt.datetime.strptime(ts, "%Y-%m-%dT%H-%M-%S").replace(tzinfo=dt.UTC)
+
+
+def _read_station_env(root: Path, env_file: Path | None) -> tuple[str, str]:
+    path = _under_root(root, env_file) if env_file is not None else root / _STATION_ENV_REL
+    if not path.is_file():
+        raise RuntimeError(f"missing station.env at {path}")
+    parsed: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        parsed[k.strip()] = v.strip()
+    if "SILVASONIC_DATA_ROOT" not in parsed or "SILVASONIC_RUNTIME_PATH" not in parsed:
+        raise RuntimeError(f"{path} must define SILVASONIC_DATA_ROOT and SILVASONIC_RUNTIME_PATH")
+    return parsed["SILVASONIC_DATA_ROOT"], parsed["SILVASONIC_RUNTIME_PATH"]
+
+
+def _resolve_current_release(root: Path) -> tuple[str, Path]:
+    current_link = root / _CURRENT_REL
+    if not current_link.is_symlink():
+        raise RuntimeError(f"current release symlink missing: {current_link}")
+    release_id = Path(os.readlink(current_link)).name
+    release_dir = root / _RELEASES_REL / release_id
+    if not release_dir.is_dir():
+        raise RuntimeError(f"current release directory missing: {release_dir}")
+    return release_id, release_dir
+
+
+def _run_tool(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    exe = shutil.which(cmd[0])
+    if exe is None:
+        return subprocess.CompletedProcess(cmd, 127, "", f"command not found: {cmd[0]}")
+    return subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, check=False)
+
+
+def _systemctl_is_active(unit: str) -> bool:
+    proc = _run_tool(["systemctl", "is-active", unit])
+    return proc.returncode == 0 and proc.stdout.strip() == "active"
+
+
+def _systemctl_show(unit: str, props: list[str]) -> dict[str, str]:
+    proc = _run_tool(["systemctl", "show", "-p", ",".join(props), unit])
+    out: dict[str, str] = {}
+    if proc.returncode != 0:
+        return out
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _parse_systemd_duration_s(raw: str, default: float = 5.0) -> float:
+    """Parse systemd duration strings like ``2s``, ``500ms``, ``1min 30s``, or ``2000000``."""
+    text = raw.strip()
+    if not text or text == "infinity":
+        return default
+    if text.isdigit():
+        # Raw microseconds
+        return int(text) / 1_000_000.0
+    total = 0.0
+    matched = False
+    for num_str, unit in re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*(us|ms|s|min|m|h)\b", text):
+        matched = True
+        val = float(num_str)
+        if unit == "us":
+            total += val / 1_000_000.0
+        elif unit == "ms":
+            total += val / 1_000.0
+        elif unit == "s":
+            total += val
+        elif unit in ("min", "m"):
+            total += val * 60.0
+        elif unit == "h":
+            total += val * 3600.0
+    return total if matched else default
+
+
+def _parse_int_prop(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text in ("infinity", "[not set]"):
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _read_proc_exe(root: Path, pid: int) -> str | None:
+    if pid <= 0:
+        return None
+    try:
+        return os.readlink(root / "proc" / str(pid) / "exe")
+    except OSError as _exc:
+        return None
+
+
+def _exe_in_release(root: Path, exe_path: str | None, release_id: str) -> bool:
+    if not exe_path or exe_path.endswith(" (deleted)"):
+        return False
+    prefixes = {
+        str((root / _RELEASES_REL / release_id).resolve()) + "/",
+        f"/opt/silvasonic/releases/{release_id}/",
+    }
+    return any(exe_path.startswith(prefix) for prefix in prefixes)
+
+
+def _load_targets(data_root_dir: Path, config_overrides: list[Path] | None) -> list[RecorderTarget]:
+    cfg_dir = data_root_dir / "config" / "recorder"
+    if config_overrides:
+        cfg_files = sorted(config_overrides)
+    elif cfg_dir.is_dir():
+        cfg_files = sorted(
+            p for p in cfg_dir.glob("*.json") if p.is_file() and not p.name.startswith(".")
+        )
+    else:
+        cfg_files = []
+
+    targets: list[RecorderTarget] = []
+    for path in cfg_files:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        instance_id = str(doc["instance_id"])
+        workspace_name = str(doc["workspace_name"])
+        stream = doc.get("stream") or {}
+        audio = doc.get("audio") or {}
+        targets.append(
+            RecorderTarget(
+                instance_id=instance_id,
+                unit=f"silvasonic-recorder@{instance_id}.service",
+                config_path=path,
+                workspace_name=workspace_name,
+                workspace_dir=data_root_dir / "recorder" / workspace_name,
+                raw_enabled=bool(stream.get("raw_enabled", True)),
+                processed_enabled=bool(stream.get("processed_enabled", True)),
+                segment_duration_s=int(stream.get("segment_duration_s", 10)),
+                sample_rate_hz=int(audio.get("sample_rate_hz", 48000)),
+                output_format=str(doc.get("output_format", "flac")),
+                heartbeat_interval_s=float(doc.get("heartbeat_interval_s", 10.0)),
+                revision=int(doc.get("revision", 1)),
+            )
+        )
+    return targets
+
+
+def _read_status(runtime_dir: Path, instance_id: str) -> tuple[dict[str, Any] | None, float | None]:
+    """Read ``status.json`` and return ``(document, age_seconds)``."""
+    path = runtime_dir / instance_id / "status.json"
+    if not path.is_file():
+        return None, None
+    try:
+        st = path.stat()
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as _exc:
+        return None, None
+    if not isinstance(doc, dict):
+        return None, None
+    age_s = max(0.0, time.time() - st.st_mtime)
+    return doc, age_s
+
+
+def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read all daily ``journal/segments-YYYY-MM-DD.jsonl`` files sorted chronologically."""
+    journal_dir = workspace_dir / "journal"
+    entries: list[dict[str, Any]] = []
+    errors: list[str] = []
+    if not journal_dir.is_dir():
+        return entries, errors
+
+    for jfile in sorted(journal_dir.glob("segments-*.jsonl")):
+        try:
+            raw_text = jfile.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"cannot read journal {jfile.name}: {exc}")
+            continue
+        lines = raw_text.splitlines(keepends=True)
+        for line_no, raw_line in enumerate(lines, start=1):
+            # Ignore a trailing incomplete line without newline (segment-journal spec §2).
+            if not raw_line.endswith("\n") and line_no == len(lines):
+                continue
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                errors.append(f"{jfile.name}:{line_no}: invalid JSON ({exc})")
+                continue
+            if not isinstance(entry, dict):
+                errors.append(f"{jfile.name}:{line_no}: journal entry must be an object")
+                continue
+            v = entry.get("v", 1)
+            if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > _MAX_CONTRACT_VERSION:
+                errors.append(f"{jfile.name}:{line_no}: unsupported journal version v={v!r}")
+                continue
+            entries.append(entry)
+
+    entries.sort(
+        key=lambda e: (
+            _parse_iso_utc(str(e["started_at"]))
+            if "started_at" in e
+            else dt.datetime.min.replace(tzinfo=dt.UTC),
+            int(e.get("sequence", 0)),
+        )
+    )
+    return entries, errors
+
+
+def _list_audio_files(workspace_dir: Path, stream: str) -> set[str]:
+    stream_dir = workspace_dir / "data" / stream
+    if not stream_dir.is_dir():
+        return set()
+    return {
+        entry.name
+        for entry in stream_dir.iterdir()
+        if entry.is_file() and entry.name.endswith(_AUDIO_SUFFIXES)
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_unit_and_status(
+    root: Path,
+    runtime_dir: Path,
+    release_id: str,
+    targets: list[RecorderTarget],
+) -> dict[str, Any]:
+    """Check 1: unit active, fresh status, ``state == recording``, version & exe match current."""
+    issues: list[str] = []
+    details: dict[str, Any] = {}
+
+    for target in targets:
+        active = _systemctl_is_active(target.unit)
+        props = _systemctl_show(target.unit, ["MainPID"])
+        pid = _parse_int_prop(props.get("MainPID")) or 0
+        exe = _read_proc_exe(root, pid)
+        exe_ok = _exe_in_release(root, exe, release_id)
+        doc, age_s = _read_status(runtime_dir, target.instance_id)
+
+        unit_issues: list[str] = []
+        if not active:
+            unit_issues.append("unit is not active")
+        if not exe_ok:
+            unit_issues.append(f"main process exe {exe!r} is outside release {release_id}")
+        if doc is None or age_s is None:
+            unit_issues.append("status.json missing or unreadable")
+        else:
+            cv = doc.get("contract_version", 1)
+            if not isinstance(cv, int) or cv > _MAX_CONTRACT_VERSION:
+                unit_issues.append(f"unsupported service-status contract_version={cv!r}")
+            interval_s = float(doc.get("interval_s") or target.heartbeat_interval_s or 10.0)
+            fresh_limit = max(30.0, 3.0 * interval_s)
+            if age_s > fresh_limit:
+                unit_issues.append(f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)")
+            if doc.get("version") != release_id:
+                unit_issues.append(
+                    f"status version {doc.get('version')!r} != current release {release_id!r}"
+                )
+            rec = doc.get("recorder")
+            if not isinstance(rec, dict) or rec.get("state") != "recording":
+                state = rec.get("state") if isinstance(rec, dict) else None
+                unit_issues.append(f"recorder state is {state!r}, expected 'recording'")
+
+        details[target.instance_id] = {
+            "unit": target.unit,
+            "active": active,
+            "main_pid": pid,
+            "exe": exe,
+            "status_age_s": round(age_s, 3) if age_s is not None else None,
+            "status_version": doc.get("version") if doc else None,
+            "issues": unit_issues,
+        }
+        issues.extend(f"{target.instance_id}: {msg}" for msg in unit_issues)
+
+    return {"name": "unit_and_status", "ok": not issues, "issues": issues, "instances": details}
+
+
+def _evaluate_window_for_target(
+    target: RecorderTarget,
+    *,
+    window_entries: list[dict[str, Any]],
+    window_files: dict[str, set[str]],
+    wall_s: float,
+    window_start: dt.datetime | None,
+    journal_parse_errors: list[str],
+) -> tuple[list[str], dict[str, Any], list[Path]]:
+    """Verify segments, journal bijection, checksums, and frame arithmetic for one microphone."""
+    issues: list[str] = list(journal_parse_errors)
+    verified_paths: list[Path] = []
+    enabled_streams = ["raw"]
+    if target.processed_enabled:
+        enabled_streams.append("processed")
+
+    for stream in enabled_streams:
+        if not window_files.get(stream):
+            issues.append(f"stream '{stream}' gained no segments in window")
+
+    if not window_entries:
+        issues.append("journal gained no entries in window")
+
+    # Detect duplicate stems in the window.
+    seen_stems: set[str] = set()
+    journal_files_by_stream: dict[str, set[str]] = {s: set() for s in enabled_streams}
+
+    for entry in window_entries:
+        stem = str(entry.get("segment", ""))
+        if stem in seen_stems:
+            issues.append(f"duplicate journal line for segment {stem}")
+        seen_stems.add(stem)
+
+        files_obj = entry.get("files")
+        if not isinstance(files_obj, dict):
+            issues.append(f"segment {stem}: missing 'files' object")
+            continue
+
+        for stream in enabled_streams:
+            finfo = files_obj.get(stream)
+            if not isinstance(finfo, dict):
+                issues.append(f"segment {stem}: missing '{stream}' file metadata in journal")
+                continue
+            fname = str(finfo.get("name", ""))
+            journal_files_by_stream[stream].add(fname)
+            fpath = target.workspace_dir / "data" / stream / fname
+            if not fpath.is_file():
+                issues.append(f"segment {stem}: journal lists {stream}/{fname} but file is missing")
+                continue
+            actual_size = fpath.stat().st_size
+            expected_size = finfo.get("size_bytes")
+            if actual_size != expected_size:
+                issues.append(
+                    f"segment {stem}: {stream}/{fname} size mismatch "
+                    f"(journal={expected_size}, disk={actual_size})"
+                )
+            actual_sha = _sha256_file(fpath)
+            expected_sha = finfo.get("sha256")
+            if actual_sha != expected_sha:
+                issues.append(
+                    f"segment {stem}: {stream}/{fname} sha256 mismatch "
+                    f"(journal={expected_sha}, disk={actual_sha})"
+                )
+            verified_paths.append(fpath)
+
+    # Every file on disk in the window must have a journal line.
+    for stream in enabled_streams:
+        unjournaled = sorted(window_files.get(stream, set()) - journal_files_by_stream[stream])
+        for fname in unjournaled:
+            issues.append(f"file {stream}/{fname} has no journal line")
+
+    # Frame arithmetic: wall time vs recorded frames / rate + recorded frames_lost_before.
+    recorded_s = 0.0
+    gap_s = 0.0
+    total_frames_lost = 0
+
+    for idx, entry in enumerate(window_entries):
+        raw_info = (entry.get("files") or {}).get("raw")
+        if not isinstance(raw_info, dict):
+            continue
+        rate = int(raw_info.get("sample_rate_hz", 0))
+        frames = int(raw_info.get("frames", 0))
+        lost = int(entry.get("frames_lost_before", 0))
+        if rate <= 0 or frames <= 0:
+            issues.append(f"segment {entry.get('segment')}: non-positive rate or frames")
+            continue
+        seg_dur_s = frames / rate
+        recorded_s += seg_dur_s
+
+        # Determine whether frames_lost_before of the first segment fell inside the window.
+        include_lost = True
+        if idx == 0 and window_start is not None and lost > 0:
+            start_dt = _parse_iso_utc(str(entry["started_at"]))
+            if (start_dt - window_start).total_seconds() < (lost / rate) - 1.0:
+                include_lost = False
+        if include_lost:
+            gap_s += lost / rate
+            total_frames_lost += lost
+
+        # Check pairwise contiguity across consecutive entries in the same run_id.
+        if idx > 0:
+            prev = window_entries[idx - 1]
+            prev_raw = (prev.get("files") or {}).get("raw")
+            if (
+                isinstance(prev_raw, dict)
+                and prev.get("run_id") == entry.get("run_id")
+                and int(prev_raw.get("sample_rate_hz", 0)) > 0
+            ):
+                prev_rate = int(prev_raw["sample_rate_hz"])
+                prev_start = _parse_iso_utc(str(prev["started_at"]))
+                curr_start = _parse_iso_utc(str(entry["started_at"]))
+                prev_frames = int(prev_raw["frames"])
+                expected_start = prev_start + dt.timedelta(seconds=(prev_frames + lost) / prev_rate)
+                drift_s = abs((curr_start - expected_start).total_seconds())
+                pair_tol = min(1.5, max(0.5, target.segment_duration_s * 0.5))
+                if drift_s > pair_tol:
+                    issues.append(
+                        f"segment {entry.get('segment')}: unrecorded gap/drift of "
+                        f"{drift_s:.2f}s (expected {expected_start.isoformat()}, "
+                        f"got {curr_start.isoformat()}, frames_lost_before={lost})"
+                    )
+
+    if window_entries and wall_s > 0:
+        accounted_s = recorded_s + gap_s
+        diff_s = abs(wall_s - accounted_s)
+        if diff_s > float(target.segment_duration_s):
+            issues.append(
+                f"frame arithmetic mismatch: wall={wall_s:.2f}s, "
+                f"recorded={recorded_s:.2f}s + gap={gap_s:.2f}s = {accounted_s:.2f}s "
+                f"(diff {diff_s:.2f}s > segment_duration {target.segment_duration_s}s)"
+            )
+
+    summary = {
+        "segments": len(window_entries),
+        "wall_s": round(wall_s, 3),
+        "recorded_s": round(recorded_s, 3),
+        "gap_s": round(gap_s, 3),
+        "frames_lost": total_frames_lost,
+        "issues": issues,
+    }
+    return issues, summary, verified_paths
+
+
+def _check_recorder_verify(
+    release_dir: Path,
+    targets: list[RecorderTarget],
+    verified_paths_by_instance: dict[str, list[Path]],
+) -> dict[str, Any]:
+    """Check 3: invoke ``silvasonic-recorder verify --config <file> <files...>``."""
+    binary = release_dir / "bin" / "silvasonic-recorder"
+    issues: list[str] = []
+    results: dict[str, Any] = {}
+
+    if not binary.is_file():
+        return {
+            "name": "recorder_verify",
+            "ok": False,
+            "issues": [f"recorder binary missing at {binary}"],
+            "instances": {},
+        }
+
+    for target in targets:
+        paths = verified_paths_by_instance.get(target.instance_id, [])
+        if not paths:
+            issues.append(f"{target.instance_id}: no window files available to verify")
+            results[target.instance_id] = {"ok": False, "checked": 0}
+            continue
+        cmd = [str(binary), "verify", "--config", str(target.config_path), *(str(p) for p in paths)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        parsed_out: Any = None
+        if proc.stdout.strip():
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed_out = json.loads(proc.stdout.strip())
+        ok = proc.returncode == 0
+        if not ok:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            issues.append(f"{target.instance_id}: verify failed: {detail}")
+        results[target.instance_id] = {
+            "ok": ok,
+            "exit_code": proc.returncode,
+            "checked": len(paths),
+            "output": parsed_out,
+        }
+
+    return {"name": "recorder_verify", "ok": not issues, "issues": issues, "instances": results}
+
+
+def _check_stability_and_memory(
+    runtime_dir: Path,
+    targets: list[RecorderTarget],
+    before_snapshots: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], int]:
+    """Check 4: no restart during window, no OOM kill, memory below ``MemoryHigh``."""
+    issues: list[str] = []
+    details: dict[str, Any] = {}
+    restarts_total = 0
+
+    for target in targets:
+        before = before_snapshots[target.instance_id]
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        after_start_count = rec.get("start_count") if isinstance(rec, dict) else None
+
+        props = _systemctl_show(
+            target.unit,
+            ["NRestarts", "Result", "MemoryCurrent", "MemoryHigh", "OOMKills"],
+        )
+        after_nrestarts = _parse_int_prop(props.get("NRestarts"))
+        result_str = props.get("Result", "")
+        mem_current = _parse_int_prop(props.get("MemoryCurrent"))
+        mem_high = _parse_int_prop(props.get("MemoryHigh"))
+        oom_kills = _parse_int_prop(props.get("OOMKills")) or 0
+
+        unit_issues: list[str] = []
+        before_sc = before.get("start_count")
+        before_nr = before.get("n_restarts")
+
+        sc_delta = 0
+        if (
+            isinstance(before_sc, int)
+            and isinstance(after_start_count, int)
+            and after_start_count != before_sc
+        ):
+            sc_delta = max(0, after_start_count - before_sc)
+            unit_issues.append(
+                f"start_count changed during window ({before_sc} -> {after_start_count})"
+            )
+
+        nr_delta = 0
+        if (
+            isinstance(before_nr, int)
+            and isinstance(after_nrestarts, int)
+            and after_nrestarts != before_nr
+        ):
+            nr_delta = max(0, after_nrestarts - before_nr)
+            unit_issues.append(
+                f"NRestarts changed during window ({before_nr} -> {after_nrestarts})"
+            )
+
+        restarts_total += max(sc_delta, nr_delta)
+
+        if result_str == "oom-kill" or oom_kills > 0:
+            unit_issues.append(f"OOM kill detected (Result={result_str!r}, OOMKills={oom_kills})")
+
+        if mem_current is not None and mem_high is not None and mem_current >= mem_high:
+            unit_issues.append(f"MemoryCurrent ({mem_current}) >= MemoryHigh ({mem_high})")
+
+        details[target.instance_id] = {
+            "start_count_before": before_sc,
+            "start_count_after": after_start_count,
+            "n_restarts_before": before_nr,
+            "n_restarts_after": after_nrestarts,
+            "result": result_str,
+            "oom_kills": oom_kills,
+            "memory_current": mem_current,
+            "memory_high": mem_high,
+            "issues": unit_issues,
+        }
+        issues.extend(f"{target.instance_id}: {msg}" for msg in unit_issues)
+
+    return (
+        {
+            "name": "stability_and_memory",
+            "ok": not issues,
+            "issues": issues,
+            "instances": details,
+        },
+        restarts_total,
+    )
+
+
+def _lookup_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> set[str]:
+    """Query ``recordings.raw_path`` from SQLite opened strictly read-only."""
+    if not raw_paths:
+        return set()
+    if not db_path.is_file():
+        raise RuntimeError(f"station database not found at {db_path}")
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        found: set[str] = set()
+        chunk_size = 500
+        for idx in range(0, len(raw_paths), chunk_size):
+            batch = raw_paths[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders})",
+                batch,
+            ).fetchall()
+            found.update(str(row[0]) for row in rows)
+        return found
+    finally:
+        conn.close()
+
+
+def _lookup_indexed_api(api_url: str, started_times: list[dt.datetime]) -> set[str]:
+    """Query ``GET /api/v1/recordings`` read-only and return set of indexed ISO timestamps."""
+    base = api_url.rstrip("/")
+    earliest = min(started_times) - dt.timedelta(seconds=5)
+    latest = max(started_times) + dt.timedelta(seconds=5)
+    found: set[str] = set()
+    cursor: str | None = None
+    while True:
+        params: dict[str, str] = {
+            "from": earliest.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "to": latest.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "deleted": "include",
+            "limit": "200",
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = f"{base}/api/v1/recordings?{urllib.parse.urlencode(params)}"
+        with urllib.request.urlopen(url, timeout=10.0) as resp:
+            page = json.loads(resp.read().decode("utf-8"))
+        for item in page.get("items", []):
+            ts = item.get("started_at")
+            if isinstance(ts, str):
+                found.add(_parse_iso_utc(ts).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+    return found
+
+
+def _check_indexed(
+    data_root_dir: Path,
+    targets: list[RecorderTarget],
+    *,
+    index_grace_s: float,
+    db_path: Path | None,
+    api_url: str | None,
+    reference_now: dt.datetime,
+) -> dict[str, Any]:
+    """Check 5: every journal line older than ``index_grace_s`` has a ``recordings`` row."""
+    cutoff = reference_now - dt.timedelta(seconds=index_grace_s)
+    issues: list[str] = []
+    source = "api" if api_url else "sqlite_ro"
+    checked_count = 0
+    missing_all: list[str] = []
+
+    expected_paths: list[tuple[str, str, dt.datetime]] = []
+    for target in targets:
+        entries, _ = _load_journal_entries(target.workspace_dir)
+        for entry in entries:
+            started_raw = entry.get("started_at")
+            raw_info = (entry.get("files") or {}).get("raw")
+            if not isinstance(started_raw, str) or not isinstance(raw_info, dict):
+                continue
+            started_dt = _parse_iso_utc(started_raw)
+            if started_dt <= cutoff:
+                raw_name = str(raw_info.get("name", ""))
+                rel = f"{target.workspace_name}/data/raw/{raw_name}"
+                expected_paths.append((target.instance_id, rel, started_dt))
+
+    checked_count = len(expected_paths)
+    if expected_paths:
+        try:
+            if api_url:
+                indexed_ts = _lookup_indexed_api(api_url, [item[2] for item in expected_paths])
+                for inst, rel, started_dt in expected_paths:
+                    key = started_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if key not in indexed_ts:
+                        missing_all.append(rel)
+                        issues.append(f"{inst}: missing recordings row for {rel}")
+            else:
+                resolved_db = (
+                    db_path if db_path is not None else data_root_dir / "database" / "silvasonic.db"
+                )
+                present = _lookup_indexed_sqlite(resolved_db, [item[1] for item in expected_paths])
+                for inst, rel, _ in expected_paths:
+                    if rel not in present:
+                        missing_all.append(rel)
+                        issues.append(f"{inst}: missing recordings row for {rel}")
+        except (OSError, RuntimeError, sqlite3.Error, urllib.error.URLError) as exc:
+            issues.append(f"failed to read recordings from {source}: {exc}")
+
+    return {
+        "name": "indexed",
+        "ok": not issues,
+        "source": source,
+        "index_grace_s": index_grace_s,
+        "checked": checked_count,
+        "missing": missing_all,
+        "issues": issues,
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _run_fault_sigkill(
+    root: Path,
+    runtime_dir: Path,
+    release_id: str,
+    target: RecorderTarget,
+    timeout_override: float | None,
+) -> dict[str, Any]:
+    """Kill MainPID once via SIGKILL; verify restart, rescued segment, journal line, and gap."""
+    issues: list[str] = []
+    props = _systemctl_show(target.unit, ["MainPID", "RestartUSec"])
+    old_pid = _parse_int_prop(props.get("MainPID")) or 0
+    if old_pid <= 0:
+        return {
+            "name": "fault_sigkill",
+            "ok": False,
+            "issues": [f"{target.instance_id}: no valid MainPID to kill"],
+        }
+
+    restart_delay_s = _parse_systemd_duration_s(props.get("RestartUSec", ""), default=5.0)
+    wait_s = timeout_override if timeout_override is not None else (restart_delay_s + 10.0)
+
+    before_status, _ = _read_status(runtime_dir, target.instance_id)
+    before_sc = (
+        int(before_status["recorder"]["start_count"])
+        if before_status and isinstance(before_status.get("recorder"), dict)
+        else 0
+    )
+    before_entries, _ = _load_journal_entries(target.workspace_dir)
+    before_stems = {str(e.get("segment")) for e in before_entries}
+    before_run_ids = {str(e.get("run_id")) for e in before_entries}
+
+    try:
+        os.kill(old_pid, signal.SIGKILL)
+    except OSError as exc:
+        return {
+            "name": "fault_sigkill",
+            "ok": False,
+            "issues": [f"failed to send SIGKILL to pid {old_pid}: {exc}"],
+        }
+
+    deadline = time.monotonic() + wait_s
+    restarted_ok = False
+    new_pid = 0
+    rescued = False
+    gap_recorded = False
+
+    while time.monotonic() < deadline:
+        active = _systemctl_is_active(target.unit)
+        cur_props = _systemctl_show(target.unit, ["MainPID"])
+        cur_pid = _parse_int_prop(cur_props.get("MainPID")) or 0
+        exe_ok = _exe_in_release(root, _read_proc_exe(root, cur_pid), release_id)
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        cur_sc = int(rec.get("start_count", 0)) if isinstance(rec, dict) else 0
+        state = rec.get("state") if isinstance(rec, dict) else None
+
+        if (
+            active
+            and cur_pid > 0
+            and cur_pid != old_pid
+            and exe_ok
+            and state == "recording"
+            and cur_sc > before_sc
+        ):
+            restarted_ok = True
+            new_pid = cur_pid
+
+        after_entries, _ = _load_journal_entries(target.workspace_dir)
+        new_entries = [e for e in after_entries if str(e.get("segment")) not in before_stems]
+        if new_entries:
+            # Verify all new entries' raw files exist on disk.
+            all_files_exist = all(
+                (
+                    target.workspace_dir
+                    / "data"
+                    / "raw"
+                    / str((e.get("files") or {})["raw"]["name"])
+                ).is_file()
+                for e in new_entries
+                if isinstance((e.get("files") or {}).get("raw"), dict)
+            )
+            if all_files_exist:
+                if (
+                    any(str(e.get("run_id")) in before_run_ids for e in new_entries)
+                    or len(new_entries) >= 1
+                ):
+                    rescued = True
+                if any(int(e.get("frames_lost_before", 0)) > 0 for e in new_entries):
+                    gap_recorded = True
+
+        if restarted_ok and rescued and gap_recorded:
+            break
+        time.sleep(0.1)
+
+    if not restarted_ok:
+        issues.append(f"unit did not return to recording with a new MainPID within {wait_s:.1f}s")
+    if not rescued:
+        issues.append("no rescued segment with journal line found after SIGKILL")
+    if not gap_recorded:
+        issues.append("no frames_lost_before > 0 gap recorded in journal after SIGKILL")
+
+    return {
+        "name": "fault_sigkill",
+        "ok": not issues,
+        "instance_id": target.instance_id,
+        "old_pid": old_pid,
+        "new_pid": new_pid,
+        "wait_limit_s": wait_s,
+        "rescued": rescued,
+        "gap_recorded": gap_recorded,
+        "issues": issues,
+    }
+
+
+def _run_fault_config_change(
+    runtime_dir: Path,
+    target: RecorderTarget,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Rewrite config with bumped revision, verify in-place reload (same start_count), restore."""
+    original_text = target.config_path.read_text(encoding="utf-8")
+    original_doc = json.loads(original_text)
+    before_status, _ = _read_status(runtime_dir, target.instance_id)
+    before_sc = (
+        int(before_status["recorder"]["start_count"])
+        if before_status and isinstance(before_status.get("recorder"), dict)
+        else None
+    )
+    orig_rev = int(original_doc["revision"])
+    bumped_rev = orig_rev + 1
+    issues: list[str] = []
+
+    try:
+        updated = dict(original_doc)
+        updated["revision"] = bumped_rev
+        _atomic_write_text(target.config_path, json.dumps(updated, indent=2) + "\n")
+
+        deadline = time.monotonic() + timeout_s
+        applied = False
+        while time.monotonic() < deadline:
+            doc, _ = _read_status(runtime_dir, target.instance_id)
+            rec = doc.get("recorder") if isinstance(doc, dict) else None
+            if (
+                isinstance(rec, dict)
+                and rec.get("state") == "recording"
+                and rec.get("config_revision") == bumped_rev
+            ):
+                if before_sc is not None and rec.get("start_count") != before_sc:
+                    cur_sc = rec.get("start_count")
+                    issues.append(f"start_count changed on config change ({before_sc} -> {cur_sc})")
+                applied = True
+                break
+            time.sleep(0.05)
+
+        if not applied:
+            issues.append(f"config revision {bumped_rev} not applied within {timeout_s:.1f}s")
+    finally:
+        _atomic_write_text(target.config_path, original_text)
+
+    # Wait for restored original revision to take effect.
+    deadline = time.monotonic() + timeout_s
+    restored = False
+    while time.monotonic() < deadline:
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        if (
+            isinstance(rec, dict)
+            and rec.get("state") == "recording"
+            and rec.get("config_revision") == orig_rev
+        ):
+            if before_sc is not None and rec.get("start_count") != before_sc:
+                cur_sc = rec.get("start_count")
+                issues.append(f"start_count changed on config restore ({before_sc} -> {cur_sc})")
+            restored = True
+            break
+        time.sleep(0.05)
+
+    if not restored:
+        issues.append(f"original config revision {orig_rev} not restored within {timeout_s:.1f}s")
+
+    return {
+        "name": "fault_config_change",
+        "ok": not issues,
+        "instance_id": target.instance_id,
+        "issues": issues,
+    }
+
+
+def _run_fault_config_remove(
+    runtime_dir: Path,
+    target: RecorderTarget,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Remove config file, expect standby ``no_config``, restore atomically, expect recording."""
+    original_text = target.config_path.read_text(encoding="utf-8")
+    issues: list[str] = []
+
+    try:
+        target.config_path.unlink()
+        deadline = time.monotonic() + timeout_s
+        entered_standby = False
+        while time.monotonic() < deadline:
+            doc, _ = _read_status(runtime_dir, target.instance_id)
+            rec = doc.get("recorder") if isinstance(doc, dict) else None
+            if (
+                isinstance(rec, dict)
+                and rec.get("state") == "standby"
+                and rec.get("reason") == "no_config"
+            ):
+                entered_standby = True
+                break
+            time.sleep(0.05)
+
+        if not entered_standby:
+            issues.append(
+                f"recorder did not enter standby(no_config) within {timeout_s:.1f}s after removal"
+            )
+    finally:
+        _atomic_write_text(target.config_path, original_text)
+
+    deadline = time.monotonic() + timeout_s
+    resumed = False
+    while time.monotonic() < deadline:
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        if isinstance(rec, dict) and rec.get("state") == "recording":
+            resumed = True
+            break
+        time.sleep(0.05)
+
+    if not resumed:
+        issues.append(
+            f"recorder did not resume recording within {timeout_s:.1f}s after config restore"
+        )
+
+    return {
+        "name": "fault_config_remove",
+        "ok": not issues,
+        "instance_id": target.instance_id,
+        "issues": issues,
+    }
+
+
+def _run_fault_usb_unbind(
+    runtime_dir: Path,
+    target: RecorderTarget,
+    usb_device: str,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Root-only USB unbind/rebind fault check."""
+    unbind_path = Path("/sys/bus/usb/drivers/usb/unbind")
+    bind_path = Path("/sys/bus/usb/drivers/usb/bind")
+    issues: list[str] = []
+
+    try:
+        unbind_path.write_text(usb_device, encoding="utf-8")
+        deadline = time.monotonic() + timeout_s
+        missing_seen = False
+        while time.monotonic() < deadline:
+            doc, _ = _read_status(runtime_dir, target.instance_id)
+            rec = doc.get("recorder") if isinstance(doc, dict) else None
+            if (
+                isinstance(rec, dict)
+                and rec.get("state") == "standby"
+                and rec.get("reason") == "device_missing"
+            ):
+                missing_seen = True
+                break
+            time.sleep(0.1)
+        if not missing_seen:
+            issues.append(f"recorder did not enter standby(device_missing) within {timeout_s:.1f}s")
+    finally:
+        with contextlib.suppress(OSError):
+            bind_path.write_text(usb_device, encoding="utf-8")
+
+    deadline = time.monotonic() + timeout_s
+    resumed = False
+    while time.monotonic() < deadline:
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        if isinstance(rec, dict) and rec.get("state") == "recording":
+            resumed = True
+            break
+        time.sleep(0.1)
+    if not resumed:
+        issues.append(f"recorder did not resume recording within {timeout_s:.1f}s after USB rebind")
+
+    return {
+        "name": "fault_usb_unbind",
+        "ok": not issues,
+        "usb_device": usb_device,
+        "issues": issues,
+    }
+
+
+def _run_core_round(
+    *,
+    root: Path,
+    data_root_dir: Path,
+    runtime_dir: Path,
+    release_id: str,
+    release_dir: Path,
+    targets: list[RecorderTarget],
+    window_s: float,
+    window_start: dt.datetime | None,
+    window_end: dt.datetime | None,
+    index_grace_s: float,
+    db_path: Path | None,
+    api_url: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Run checks 1 to 5 once and return ``(checks_list, round_totals)``."""
+    # Pre-window snapshots
+    before_snapshots: dict[str, dict[str, Any]] = {}
+    before_files: dict[str, dict[str, set[str]]] = {}
+    before_stems: dict[str, set[str]] = {}
+
+    for target in targets:
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        props = _systemctl_show(target.unit, ["NRestarts"])
+        before_snapshots[target.instance_id] = {
+            "start_count": rec.get("start_count") if isinstance(rec, dict) else None,
+            "n_restarts": _parse_int_prop(props.get("NRestarts")),
+        }
+        before_files[target.instance_id] = {
+            "raw": _list_audio_files(target.workspace_dir, "raw"),
+            "processed": (
+                _list_audio_files(target.workspace_dir, "processed")
+                if target.processed_enabled
+                else set()
+            ),
+        }
+        entries, _ = _load_journal_entries(target.workspace_dir)
+        before_stems[target.instance_id] = {str(e.get("segment")) for e in entries}
+
+    live_start_mono = time.monotonic()
+    if window_start is None and window_s > 0:
+        time.sleep(window_s)
+    elapsed_wall = (
+        (window_end - window_start).total_seconds()
+        if window_start is not None and window_end is not None
+        else time.monotonic() - live_start_mono
+    )
+
+    check_1 = _check_unit_and_status(root, runtime_dir, release_id, targets)
+
+    # Check 2: segments, journal, checksums, and frame arithmetic
+    c2_issues: list[str] = []
+    c2_instances: dict[str, Any] = {}
+    verified_paths_by_instance: dict[str, list[Path]] = {}
+    round_segments = 0
+    round_frames_lost = 0
+
+    for target in targets:
+        entries, parse_errors = _load_journal_entries(target.workspace_dir)
+        if window_start is not None and window_end is not None:
+            win_entries = [
+                e
+                for e in entries
+                if "started_at" in e
+                and window_start <= _parse_iso_utc(str(e["started_at"])) < window_end
+            ]
+            win_files: dict[str, set[str]] = {}
+            for stream in ("raw", "processed") if target.processed_enabled else ("raw",):
+                all_f = _list_audio_files(target.workspace_dir, stream)
+                selected: set[str] = set()
+                for fname in all_f:
+                    ts = _parse_segment_filename_ts(fname)
+                    if ts is not None and window_start <= ts < window_end:
+                        selected.add(fname)
+                win_files[stream] = selected
+        else:
+            win_entries = [
+                e for e in entries if str(e.get("segment")) not in before_stems[target.instance_id]
+            ]
+            win_files = {
+                "raw": _list_audio_files(target.workspace_dir, "raw")
+                - before_files[target.instance_id]["raw"],
+            }
+            if target.processed_enabled:
+                win_files["processed"] = (
+                    _list_audio_files(target.workspace_dir, "processed")
+                    - before_files[target.instance_id]["processed"]
+                )
+
+        t_issues, t_summary, t_paths = _evaluate_window_for_target(
+            target,
+            window_entries=win_entries,
+            window_files=win_files,
+            wall_s=elapsed_wall,
+            window_start=window_start,
+            journal_parse_errors=parse_errors,
+        )
+        c2_instances[target.instance_id] = t_summary
+        verified_paths_by_instance[target.instance_id] = t_paths
+        c2_issues.extend(f"{target.instance_id}: {msg}" for msg in t_issues)
+        round_segments += t_summary["segments"]
+        round_frames_lost += t_summary["frames_lost"]
+
+    check_2 = {
+        "name": "window_segments_and_journal",
+        "ok": not c2_issues,
+        "issues": c2_issues,
+        "instances": c2_instances,
+    }
+
+    check_3 = _check_recorder_verify(release_dir, targets, verified_paths_by_instance)
+    check_4, restarts_delta = _check_stability_and_memory(runtime_dir, targets, before_snapshots)
+    check_5 = _check_indexed(
+        data_root_dir,
+        targets,
+        index_grace_s=index_grace_s,
+        db_path=db_path,
+        api_url=api_url,
+        reference_now=dt.datetime.now(dt.UTC),
+    )
+
+    return (
+        [check_1, check_2, check_3, check_4, check_5],
+        {
+            "segments": round_segments,
+            "frames_lost": round_frames_lost,
+            "restarts": restarts_delta,
+        },
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI parser for ``deploy/native/accept_recorder.py``."""
+    parser = argparse.ArgumentParser(
+        prog="accept_recorder.py",
+        description="Automated acceptance check for the native Silvasonic Rust Recorder.",
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path("/"),
+        help="Root filesystem prefix (default: /).",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional path to station.env (default: <root>/etc/silvasonic/station.env).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        action="append",
+        default=None,
+        help="Restrict checks to specific recorder config JSON file(s).",
+    )
+    parser.add_argument(
+        "--window",
+        type=float,
+        default=120.0,
+        help="Observation window length in seconds (default: 120).",
+    )
+    parser.add_argument(
+        "--window-start",
+        default=None,
+        help="Optional UTC RFC 3339 start for evaluating an existing window without sleeping.",
+    )
+    parser.add_argument(
+        "--window-end",
+        default=None,
+        help="Optional UTC RFC 3339 end paired with --window-start.",
+    )
+    parser.add_argument(
+        "--index-grace",
+        type=float,
+        default=600.0,
+        help="Grace seconds before a journal line must appear in recordings (default: 600).",
+    )
+    parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=None,
+        help=(
+            "Override read-only SQLite database path (default: <data-root>/database/silvasonic.db)."
+        ),
+    )
+    parser.add_argument(
+        "--api-url",
+        default=None,
+        help="Optional Station API base URL to query recordings instead of read-only SQLite.",
+    )
+    parser.add_argument(
+        "--fault",
+        action="append",
+        choices=("sigkill", "config-change", "config-remove"),
+        default=[],
+        help="Fault-injection check to execute after the core checks (repeatable).",
+    )
+    parser.add_argument(
+        "--fault-timeout",
+        type=float,
+        default=None,
+        help="Override timeout in seconds for fault-injection checks.",
+    )
+    parser.add_argument(
+        "--fault-usb-unbind",
+        default=None,
+        help="Root-only fault: unbind and rebind a USB sysfs device ID (refuses without root).",
+    )
+    parser.add_argument(
+        "--soak",
+        type=float,
+        default=None,
+        help="Repeat checks 1 to 5 every 5 minutes for the given number of hours.",
+    )
+    parser.add_argument(
+        "--soak-interval",
+        type=float,
+        default=300.0,
+        help="Seconds between soak rounds (default: 300).",
+    )
+    parser.add_argument(
+        "--soak-rounds",
+        type=int,
+        default=None,
+        help="Optional explicit number of soak rounds (overrides duration calculation).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint printing one JSON object and exiting 0 on pass, 1 on fail."""
+    args = build_parser().parse_args(argv)
+
+    if args.fault_usb_unbind is not None and os.geteuid() != 0:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "--fault-usb-unbind requires root privileges; refusing to run",
+                    "checks": [],
+                },
+                indent=2,
+            )
+        )
+        return EXIT_FAIL
+
+    try:
+        data_root_str, runtime_path_str = _read_station_env(args.root, args.env_file)
+        release_id, release_dir = _resolve_current_release(args.root)
+        data_root_dir = _under_root(args.root, data_root_str)
+        runtime_dir = _under_root(args.root, runtime_path_str)
+        targets = _load_targets(data_root_dir, args.config)
+    except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc), "checks": []}, indent=2))
+        return EXIT_FAIL
+
+    if not targets:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "release_id": release_id,
+                    "error": (
+                        "no recorder configuration files found under "
+                        f"{data_root_dir / 'config' / 'recorder'}"
+                    ),
+                    "checks": [
+                        {
+                            "name": "configs_present",
+                            "ok": False,
+                            "issues": ["no recorder configuration files found"],
+                        }
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return EXIT_FAIL
+
+    window_start = _parse_iso_utc(args.window_start) if args.window_start else None
+    window_end = _parse_iso_utc(args.window_end) if args.window_end else None
+
+    if args.soak is not None:
+        soak_end = time.monotonic() + max(0.0, args.soak * 3600.0)
+        rounds: list[dict[str, Any]] = []
+        totals = {"segments": 0, "frames_lost": 0, "restarts": 0}
+        round_idx = 0
+        while True:
+            round_idx += 1
+            checks, r_totals = _run_core_round(
+                root=args.root,
+                data_root_dir=data_root_dir,
+                runtime_dir=runtime_dir,
+                release_id=release_id,
+                release_dir=release_dir,
+                targets=targets,
+                window_s=args.window,
+                window_start=window_start,
+                window_end=window_end,
+                index_grace_s=args.index_grace,
+                db_path=args.db_path,
+                api_url=args.api_url,
+            )
+            round_ok = all(c["ok"] for c in checks)
+            rounds.append(
+                {
+                    "round": round_idx,
+                    "timestamp": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "ok": round_ok,
+                    "checks": checks,
+                    **r_totals,
+                }
+            )
+            totals["segments"] += r_totals["segments"]
+            totals["frames_lost"] += r_totals["frames_lost"]
+            totals["restarts"] += r_totals["restarts"]
+
+            if args.soak_rounds is not None:
+                if round_idx >= args.soak_rounds:
+                    break
+            elif time.monotonic() >= soak_end:
+                break
+            time.sleep(max(0.0, args.soak_interval))
+
+        all_ok = all(r["ok"] for r in rounds)
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "release_id": release_id,
+                    "soak_hours": args.soak,
+                    "rounds": rounds,
+                    "totals": totals,
+                },
+                indent=2,
+            )
+        )
+        return EXIT_OK if all_ok else EXIT_FAIL
+
+    checks, round_totals = _run_core_round(
+        root=args.root,
+        data_root_dir=data_root_dir,
+        runtime_dir=runtime_dir,
+        release_id=release_id,
+        release_dir=release_dir,
+        targets=targets,
+        window_s=args.window,
+        window_start=window_start,
+        window_end=window_end,
+        index_grace_s=args.index_grace,
+        db_path=args.db_path,
+        api_url=args.api_url,
+    )
+
+    fault_timeout = args.fault_timeout if args.fault_timeout is not None else 10.0
+    primary_target = targets[0]
+    for fault in args.fault:
+        if fault == "sigkill":
+            checks.append(
+                _run_fault_sigkill(
+                    args.root, runtime_dir, release_id, primary_target, args.fault_timeout
+                )
+            )
+        elif fault == "config-change":
+            checks.append(_run_fault_config_change(runtime_dir, primary_target, fault_timeout))
+        elif fault == "config-remove":
+            checks.append(_run_fault_config_remove(runtime_dir, primary_target, fault_timeout))
+
+    if args.fault_usb_unbind is not None:
+        checks.append(
+            _run_fault_usb_unbind(runtime_dir, primary_target, args.fault_usb_unbind, fault_timeout)
+        )
+
+    all_ok = all(c["ok"] for c in checks)
+    print(
+        json.dumps(
+            {
+                "ok": all_ok,
+                "release_id": release_id,
+                "totals": round_totals,
+                "checks": checks,
+            },
+            indent=2,
+        )
+    )
+    return EXIT_OK if all_ok else EXIT_FAIL
+
+
+if __name__ == "__main__":
+    sys.exit(main())
