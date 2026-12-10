@@ -17,6 +17,8 @@ import importlib.util
 import json
 import os
 import platform
+import pwd
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -75,6 +77,47 @@ def _tree_digest(root: Path, *, ignore_rel_prefixes: tuple[str, ...] = ()) -> st
                 h.update(hashlib.sha256(p.read_bytes()).digest())
                 h.update(b"\n")
     return h.hexdigest()
+
+
+def _tree_snapshot_and_owners(
+    root: Path,
+    *,
+    ignore_rel_paths: frozenset[str] = frozenset(),
+) -> dict[str, tuple[str, int, int]]:
+    """Map relative paths under ``root`` to ``(digest_or_symlink, uid, gid)``."""
+    snap: dict[str, tuple[str, int, int]] = {}
+    if not root.exists():
+        return snap
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        for name in filenames:
+            p = Path(dirpath) / name
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            if rel in ignore_rel_paths:
+                continue
+            st = os.lstat(p)
+            if p.is_symlink():
+                snap[rel] = (f"SL:{os.readlink(p)}", st.st_uid, st.st_gid)
+            else:
+                snap[rel] = (hashlib.sha256(p.read_bytes()).hexdigest(), st.st_uid, st.st_gid)
+    return snap
+
+
+def _assert_tree_unchanged_except_wal(root: Path, data_root: Path, before: dict[str, Any]) -> None:
+    """Assert C-1 invariant: only WAL sidecars under data_root may appear, owned by DB owner."""
+    db_path = data_root / "database" / "silvasonic.db"
+    db_rel = db_path.relative_to(root).as_posix()
+    wal_ignored = frozenset({f"{db_rel}-wal", f"{db_rel}-shm"})
+    after = _tree_snapshot_and_owners(root, ignore_rel_paths=wal_ignored)
+    assert after == before
+    if db_path.is_file():
+        db_uid = db_path.stat().st_uid
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path.parent / f"{db_path.name}{suffix}"
+            if sidecar.exists():
+                assert sidecar.stat().st_uid == db_uid
 
 
 def _write_segment(
@@ -140,11 +183,13 @@ class _FakeStationApi:
         microphones: list[dict[str, Any]],
         warning_percent: float = 70.0,
         auth_required: bool = False,
+        fail_patch_status: int | None = None,
         on_toggle: Any = None,
     ) -> None:
         self.microphones = {m["id"]: dict(m) for m in microphones}
         self.warning_percent = warning_percent
         self.auth_required = auth_required
+        self.fail_patch_status = fail_patch_status
         self.on_toggle = on_toggle
         self.patch_calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
@@ -224,6 +269,12 @@ class _FakeStationApi:
                 if api.auth_required:
                     self._send_json(401, {"title": "Unauthorized", "status": 401})
                     return
+                if api.fail_patch_status is not None:
+                    self._send_json(
+                        api.fail_patch_status,
+                        {"title": "Injected PATCH error", "status": api.fail_patch_status},
+                    )
+                    return
                 if not self.path.startswith("/api/v1/microphones/"):
                     self._send_json(404, {"title": "Not Found"})
                     return
@@ -270,9 +321,13 @@ class _HandoverHarness:
         *,
         flac_support: dict[str, bool] | None = None,
         mic_recording_state: str = "recording",
-        warning_percent: float = 70.0,
+        warning_percent: float = 95.0,
+        sample_rate_hz: int = 48000,
+        processed_enabled: bool = False,
         auth_required: bool = False,
+        fail_patch_status: int | None = None,
         check_config_ok: bool = True,
+        extra_microphones: list[dict[str, Any]] | None = None,
         release_container_on_disable: bool = True,
         alsa_closes_on_disable: bool = True,
         native_reaches_recording: bool = True,
@@ -311,16 +366,30 @@ class _HandoverHarness:
             write_journal=False,
         )
 
-        # SQLite database with pre-existing container recording row.
+        # WAL-mode SQLite database matching station schema (recordings, settings, modules,
+        # microphone_profiles, microphones).
         self.db_path = self.data_root / "database" / "silvasonic.db"
         self.db_path.parent.mkdir(parents=True)
         conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             "CREATE TABLE recordings ("
             "id TEXT PRIMARY KEY, raw_path TEXT UNIQUE NOT NULL, deleted_at TEXT)"
         )
         conn.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute("CREATE TABLE modules (id TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
+        conn.execute(
+            "CREATE TABLE microphone_profiles ("
+            "slug TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, "
+            "config TEXT NOT NULL, built_in INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "CREATE TABLE microphones ("
+            "id TEXT PRIMARY KEY, hardware_id TEXT NOT NULL, name TEXT NOT NULL, "
+            "enrollment_state TEXT NOT NULL DEFAULT 'enrolled', "
+            "enabled INTEGER NOT NULL DEFAULT 1, "
+            "profile_slug TEXT REFERENCES microphone_profiles (slug))"
+        )
         conn.execute(
             "INSERT INTO recordings (id, raw_path, deleted_at) VALUES (?, ?, NULL)",
             ("pre-0", f"{self.workspace_name}/data/raw/{pre_seg['files']['raw']['name']}"),
@@ -331,6 +400,51 @@ class _HandoverHarness:
         )
         conn.execute("INSERT INTO modules (id, enabled) VALUES ('birdnet', 1)")
         conn.execute("INSERT INTO modules (id, enabled) VALUES ('bats', 0)")
+        default_profile_cfg = {
+            "audio": {
+                "sample_rate_hz": sample_rate_hz,
+                "channels": 1,
+                "sample_format": "S16LE",
+            },
+            "processing": {"gain_db": 0.0},
+            "stream": {
+                "raw_enabled": True,
+                "processed_enabled": processed_enabled,
+                "segment_duration_s": 10,
+            },
+        }
+        conn.execute(
+            "INSERT INTO microphone_profiles (slug, name, description, config, built_in) "
+            "VALUES (?, ?, ?, ?, 1)",
+            ("ultramic_384_evo", "UltraMic 384K EVO", None, json.dumps(default_profile_cfg)),
+        )
+        conn.execute(
+            "INSERT INTO microphones "
+            "(id, hardware_id, name, enrollment_state, enabled, profile_slug) "
+            "VALUES (?, ?, ?, 'enrolled', 1, 'ultramic_384_evo')",
+            (self.mic_uuid, self.mic_id, "UltraMic Desk"),
+        )
+        for idx, extra_mic in enumerate(extra_microphones or [], start=1):
+            prof_slug = str(extra_mic.get("profile_slug", "ultramic_384_evo"))
+            if "profile_config" in extra_mic:
+                conn.execute(
+                    "INSERT OR REPLACE INTO microphone_profiles "
+                    "(slug, name, description, config, built_in) VALUES (?, ?, NULL, ?, 0)",
+                    (prof_slug, prof_slug, json.dumps(extra_mic["profile_config"])),
+                )
+            conn.execute(
+                "INSERT INTO microphones "
+                "(id, hardware_id, name, enrollment_state, enabled, profile_slug) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(extra_mic.get("id", f"extra-mic-{idx}")),
+                    str(extra_mic["hardware_id"]),
+                    str(extra_mic.get("name", f"Extra Mic {idx}")),
+                    str(extra_mic.get("enrollment_state", "enrolled")),
+                    1 if extra_mic.get("enabled", True) else 0,
+                    prof_slug,
+                ),
+            )
         conn.commit()
         conn.close()
 
@@ -362,14 +476,14 @@ class _HandoverHarness:
                     "workspace_name": self.workspace_name,
                     "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
                     "audio": {
-                        "sample_rate_hz": 384000,
+                        "sample_rate_hz": sample_rate_hz,
                         "channels": 1,
                         "sample_format": "S16LE",
                     },
                     "processing": {"gain_db": 0.0},
                     "stream": {
                         "raw_enabled": True,
-                        "processed_enabled": True,
+                        "processed_enabled": processed_enabled,
                         "segment_duration_s": 10,
                     },
                     "output_format": "flac",
@@ -455,17 +569,18 @@ sys.exit(0 if ok else 1)
                     "profile_slug": "ultramic_384_evo",
                     "recording": {"state": mic_recording_state},
                     "capture": {
-                        "sample_rate_hz": 384000,
+                        "sample_rate_hz": sample_rate_hz,
                         "channels": 1,
                         "sample_format": "S16LE",
                         "segment_duration_s": 10,
                         "raw_enabled": True,
-                        "processed_enabled": True,
+                        "processed_enabled": processed_enabled,
                     },
                 }
             ],
             warning_percent=warning_percent,
             auth_required=auth_required,
+            fail_patch_status=fail_patch_status,
             on_toggle=self._on_api_toggle,
         )
 
@@ -925,15 +1040,17 @@ class TestNativeHandover:
         finally:
             h3.close()
 
-        # 4. API requires auth -> check refuses and names manual path without changing anything
+        # 4. API requires auth -> check exits 6 and still reports decidable checks without mutating
         h4 = _HandoverHarness(tmp_path / "auth-req", auth_required=True)
         try:
-            before = _tree_digest(h4.root)
+            db_rel = h4.db_path.relative_to(h4.root).as_posix()
+            wal_ignored = frozenset({f"{db_rel}-wal", f"{db_rel}-shm"})
+            before_snap = _tree_snapshot_and_owners(h4.root, ignore_rel_paths=wal_ignored)
             code, out = h4.run(["check", "--microphone", h4.mic_id, "--config", str(h4.config_src)])
-            assert code != 0
+            assert code == 6
             assert out["ok"] is False
             assert out.get("api_auth_required") is True
-            assert _tree_digest(h4.root) == before
+            _assert_tree_unchanged_except_wal(h4.root, h4.data_root, before_snap)
         finally:
             h4.close()
 
@@ -1533,3 +1650,441 @@ class TestNativeHandover:
             assert chmodded.get(recorder_dir) == 0o755
         finally:
             h.close()
+
+    def test_wal_check_and_dry_run_preserve_tree_and_root_delegates_db_reads_to_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. check (401 fallback) and --dry-run forward --microphone-is-off on a WAL DB leave
+        # tree digest and owners unchanged apart from WAL sidecars owned by DB owner.
+        h = _HandoverHarness(tmp_path / "wal-tree", auth_required=True)
+        try:
+            db_rel = h.db_path.relative_to(h.root).as_posix()
+            wal_ignored = frozenset({f"{db_rel}-wal", f"{db_rel}-shm"})
+            before = _tree_snapshot_and_owners(h.root, ignore_rel_paths=wal_ignored)
+
+            code_chk, out_chk = h.run(
+                ["check", "--microphone", h.mic_id, "--config", str(h.config_src)]
+            )
+            assert code_chk == 6
+            assert out_chk.get("api_auth_required") is True
+            _assert_tree_unchanged_except_wal(h.root, h.data_root, before)
+
+            code_dry, out_dry = h.run(
+                [
+                    "--dry-run",
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--microphone-is-off",
+                ]
+            )
+            assert code_dry == 0, out_dry
+            assert out_dry["dry_run"] is True
+            _assert_tree_unchanged_except_wal(h.root, h.data_root, before)
+        finally:
+            h.close()
+
+        # 2. With effective user faked to root, EVERY DB read goes through query_sqlite_ro's
+        # injected runner as the DB file's owner and NEVER calls sqlite3.connect in root!
+        h_root = _HandoverHarness(tmp_path / "wal-root", auth_required=True)
+        try:
+            db_uid = h_root.db_path.stat().st_uid
+            db_user = pwd.getpwuid(db_uid).pw_name
+            runner_calls: list[tuple[int, str, list[str]]] = []
+
+            def _fake_owner_runner(
+                uid: int,
+                user: str,
+                cmd: list[str],
+                stdin_data: str,
+            ) -> subprocess.CompletedProcess[str]:
+                runner_calls.append((uid, user, cmd))
+                return subprocess.run(
+                    cmd,
+                    input=stdin_data,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            def _forbid_root_connect(*_args: Any, **_kwargs: Any) -> Any:
+                raise AssertionError("root process must never call sqlite3.connect")
+
+            monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(handover.sqlite3, "connect", _forbid_root_connect)
+            monkeypatch.setattr(handover, "_sqlite_owner_runner", _fake_owner_runner)
+            monkeypatch.setenv(
+                "PATH", f"{h_root.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+            )
+
+            # Direct query_sqlite_ro seam check
+            res_direct = handover.query_sqlite_ro(
+                h_root.db_path,
+                [{"sql": "SELECT id FROM modules WHERE enabled != 0"}],
+                runner=_fake_owner_runner,
+            )
+            assert res_direct == [[["birdnet"]]]
+
+            # Full cmd_check (auth-required -> reads modules, settings, microphones from DB!)
+            parser = handover.build_parser()
+            chk_args = parser.parse_args(
+                [
+                    "--root",
+                    str(h_root.root),
+                    "--api-url",
+                    h_root.api.url,
+                    "--data-root",
+                    h_root.data_root_host,
+                    "check",
+                    "--microphone",
+                    h_root.mic_id,
+                    "--config",
+                    str(h_root.config_src),
+                ]
+            )
+            chk_code, chk_payload = handover.cmd_check(chk_args)
+            assert chk_code == handover.EXIT_AUTH_REQUIRED
+            assert chk_payload["api_auth_required"] is True
+
+            # Full --dry-run forward --microphone-is-off
+            dry_args = parser.parse_args(
+                [
+                    "--root",
+                    str(h_root.root),
+                    "--dry-run",
+                    "--api-url",
+                    h_root.api.url,
+                    "--data-root",
+                    h_root.data_root_host,
+                    "forward",
+                    str(h_root.tarball),
+                    "--microphone",
+                    h_root.mic_id,
+                    "--config",
+                    str(h_root.config_src),
+                    "--microphone-is-off",
+                ]
+            )
+            dry_code, dry_payload = handover.cmd_forward(dry_args)
+            assert dry_code == 0, dry_payload
+
+            # Indexed lookup under root also goes through the owner runner
+            found = handover._any_row_indexed_sqlite(h_root.db_path, ["nonexistent/a.flac"])
+            assert found is None
+
+            assert len(runner_calls) >= 5
+            assert all(uid == db_uid and user == db_user for uid, user, _ in runner_calls)
+        finally:
+            h_root.close()
+
+    @pytest.mark.parametrize("db_defect", ["missing", "corrupt"])
+    def test_unreadable_or_missing_db_refuses_flac_free_space_and_indexed_reads(
+        self, tmp_path: Path, db_defect: str
+    ) -> None:
+        h = _HandoverHarness(tmp_path / db_defect, auth_required=True)
+        try:
+            # Remove silvasonic-birdnet so silently defaulting to set() would pass falsely!
+            h.podman_state["containers"] = [
+                c for c in h.podman_state["containers"] if c["name"] != "silvasonic-birdnet"
+            ]
+            h._save_podman_state()
+
+            if db_defect == "missing":
+                h.db_path.unlink()
+            else:
+                h.db_path.write_bytes(b"not-a-valid-sqlite-database")
+
+            code, out = h.run(
+                [
+                    "--dry-run",
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--microphone-is-off",
+                ]
+            )
+            assert code == handover.EXIT_PRECONDITION
+            assert out["ok"] is False
+            checks = {c["name"]: c for c in out["preconditions"]}
+            assert checks["flac_support"]["ok"] is False
+            assert checks["flac_support"]["issues"]
+            assert checks["free_space"]["ok"] is False
+            assert checks["free_space"]["issues"]
+
+            # Direct helper contracts: a failed DB read raises instead of fabricating a fallback.
+            with pytest.raises(RuntimeError):
+                handover._read_warning_percent(h.data_root, None, allow_api=False)
+            with pytest.raises(RuntimeError):
+                handover._any_row_indexed_sqlite(h.db_path, ["ws/data/raw/seg.flac"])
+        finally:
+            h.close()
+
+    def test_free_space_under_microphone_is_off_counts_all_enabled_enrolled_mics_from_db(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h = _HandoverHarness(
+            tmp_path / "two-mics",
+            warning_percent=70.0,
+            sample_rate_hz=384000,
+            processed_enabled=True,
+            auth_required=True,
+            extra_microphones=[
+                {
+                    "id": "22222222-2222-7222-8222-222222222222",
+                    "hardware_id": "0869-0389-00000000BEEF",
+                    "name": "UltraMic Roof",
+                    "enrollment_state": "enrolled",
+                    "enabled": True,
+                    "profile_slug": "ultramic_384_evo",
+                }
+            ],
+        )
+        try:
+            one_mic_day = handover._wav_bytes_per_day(
+                sample_rate_hz=384000,
+                channels=1,
+                sample_format="S16LE",
+                processed_enabled=True,
+                segment_duration_s=10,
+            )
+            # Disk headroom below 70% threshold = 1.5x one mic's 1-day WAV (passes 1 mic, fails 2).
+            # writable = 10 * one_mic_day; 70% = 7.0 * one_mic_day; used = 5.5 * one_mic_day
+            # => headroom = 1.5 * one_mic_day!
+            writable = 10 * one_mic_day
+            used = int(5.5 * one_mic_day)
+            free = writable - used
+            monkeypatch.setattr(
+                handover.shutil,
+                "disk_usage",
+                lambda _p: shutil._ntuple_diskusage(writable, used, free),
+            )
+            monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            config_doc = json.loads(h.config_src.read_text(encoding="utf-8"))
+            all_ok, pre_data, _, _, _, _ = handover._run_preconditions(
+                root=h.root,
+                api_url=h.api.url,
+                data_root_arg=h.data_root_host,
+                runtime_path_arg="/run/silvasonic",
+                mic_id=h.mic_id,
+                config_doc=config_doc,
+                skip_api_mic_check=True,
+            )
+            checks = {c["name"]: c for c in pre_data["checks"]}
+            assert checks["free_space"]["one_day_wav_bytes"] == 2 * one_mic_day
+            assert checks["free_space"]["ok"] is False
+            assert all_ok is False
+
+            # If microphones table cannot be read under --microphone-is-off, free_space refuses.
+            conn = sqlite3.connect(h.db_path)
+            conn.execute("DROP TABLE microphones")
+            conn.commit()
+            conn.close()
+            all_ok2, pre_data2, _, _, _, _ = handover._run_preconditions(
+                root=h.root,
+                api_url=h.api.url,
+                data_root_arg=h.data_root_host,
+                runtime_path_arg="/run/silvasonic",
+                mic_id=h.mic_id,
+                config_doc=config_doc,
+                skip_api_mic_check=True,
+            )
+            checks2 = {c["name"]: c for c in pre_data2["checks"]}
+            assert checks2["free_space"]["ok"] is False
+            assert checks2["free_space"]["issues"]
+            assert all_ok2 is False
+        finally:
+            h.close()
+
+    def test_check_with_auth_required_exits_6_and_reports_decidable_checks(
+        self, tmp_path: Path
+    ) -> None:
+        h = _HandoverHarness(tmp_path, auth_required=True)
+        try:
+            code, out = h.run(["check", "--microphone", h.mic_id, "--config", str(h.config_src)])
+            assert code == handover.EXIT_AUTH_REQUIRED
+            assert out["ok"] is False
+            assert out.get("api_auth_required") is True
+            checks = {c["name"]: c for c in out.get("checks", [])}
+            assert "flac_support" in checks
+            assert checks["flac_support"]["ok"] is True
+            assert "free_space" in checks
+            assert "station_env" in checks
+            assert "microphones_recording" in checks
+            assert checks["microphones_recording"]["ok"] is False
+            assert checks["microphones_recording"]["undecided"] is True
+            assert checks["microphones_recording"].get("reason")
+        finally:
+            h.close()
+
+    def test_handover_status_validator_and_outermost_json_error_boundary(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        runtime_dir = tmp_path / "run"
+        inst_dir = runtime_dir / "mic-a"
+        inst_dir.mkdir(parents=True)
+        status_file = inst_dir / "status.json"
+
+        bad_payloads: list[Any] = [
+            [],
+            {"contract_version": True, "instance_id": "mic-a", "timestamp": time.time()},
+            {"contract_version": 0, "instance_id": "mic-a", "timestamp": time.time()},
+            {
+                "contract_version": 1,
+                "instance_id": "mic-a",
+                "timestamp": time.time(),
+                "interval_s": "bad",
+            },
+            {"contract_version": 1, "instance_id": "mic-a", "timestamp": "2026-12-10T10:00:00Z"},
+            {"contract_version": 1, "instance_id": "OTHER-MIC", "timestamp": time.time()},
+        ]
+        for bad in bad_payloads:
+            status_file.write_text(json.dumps(bad), encoding="utf-8")
+            doc, err = handover.read_and_validate_status(status_file, expected_instance_id="mic-a")
+            assert doc is None, f"expected rejection for {bad}"
+            assert err
+            assert handover._read_recorder_status(runtime_dir, "mic-a") is None
+
+        def _boom(_args: Any) -> tuple[int, dict[str, Any]]:
+            raise RuntimeError("synthetic handover crash")
+
+        monkeypatch.setattr(handover, "cmd_check", _boom)
+        code = handover.main(["--root", str(tmp_path), "check"])
+        captured = capsys.readouterr()
+
+        assert code == handover.EXIT_ERROR
+        assert "RuntimeError: synthetic handover crash" in captured.err
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert payload["error_type"] == "RuntimeError"
+        assert "synthetic handover crash" in payload["error"]
+        assert payload["exit_code"] == handover.EXIT_ERROR
+        assert "exit codes" in handover.build_parser().format_help().lower()
+
+    def test_forward_stops_at_failing_steps_2_4_6_and_8_without_running_later_steps(
+        self, tmp_path: Path
+    ) -> None:
+        # Step 2 fails (install fails on missing tarball) -> check_config and API PATCH never run.
+        h2 = _HandoverHarness(tmp_path / "fail-step2")
+        try:
+            code, out = h2.run(
+                [
+                    "forward",
+                    str(tmp_path / "does-not-exist.tar.zst"),
+                    "--microphone",
+                    h2.mic_id,
+                    "--config",
+                    str(h2.config_src),
+                ]
+            )
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "install"
+            assert out["steps_completed"] == ["preconditions"]
+            assert h2.api.patch_calls == []
+            assert not (h2.data_root / "config" / "recorder" / f"{h2.mic_id}.json").exists()
+        finally:
+            h2.close()
+
+        # Step 4 fails (API PATCH HTTP 500) -> config never placed, native unit never starts.
+        h4 = _HandoverHarness(tmp_path / "fail-step4", fail_patch_status=500)
+        try:
+            code, out = h4.run(
+                [
+                    "forward",
+                    str(h4.tarball),
+                    "--microphone",
+                    h4.mic_id,
+                    "--config",
+                    str(h4.config_src),
+                ]
+            )
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "disable_microphone"
+            assert out["steps_completed"] == ["preconditions", "install", "check_config"]
+            assert not (h4.data_root / "config" / "recorder" / f"{h4.mic_id}.json").exists()
+            sys_starts = [
+                c
+                for c in h4.read_calls()
+                if c["tool"] == "systemctl" and c["args"][:1] == ["start"]
+            ]
+            assert sys_starts == []
+        finally:
+            h4.close()
+
+        # Step 6 fails (config parent blocked by regular file) -> native unit never starts.
+        h6 = _HandoverHarness(tmp_path / "fail-step6")
+        try:
+            (h6.data_root / "config").write_text("blocker", encoding="utf-8")
+            code, out = h6.run(
+                [
+                    "forward",
+                    str(h6.tarball),
+                    "--microphone",
+                    h6.mic_id,
+                    "--config",
+                    str(h6.config_src),
+                ]
+            )
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "place_config"
+            assert out["steps_completed"] == [
+                "preconditions",
+                "install",
+                "check_config",
+                "disable_microphone",
+                "wait_device_free",
+            ]
+            sys_starts = [
+                c
+                for c in h6.read_calls()
+                if c["tool"] == "systemctl" and c["args"][:1] == ["start"]
+            ]
+            assert sys_starts == []
+        finally:
+            h6.close()
+
+        # Step 8 fails (acceptance check fails) -> Step 9 (verify_indexed / abort) never runs.
+        h8 = _HandoverHarness(tmp_path / "fail-step8", accept_ok=False)
+        try:
+            code, out = h8.run(
+                [
+                    "forward",
+                    str(h8.tarball),
+                    "--microphone",
+                    h8.mic_id,
+                    "--config",
+                    str(h8.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "5",
+                ]
+            )
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "acceptance"
+            assert out["steps_completed"] == [
+                "preconditions",
+                "install",
+                "check_config",
+                "disable_microphone",
+                "wait_device_free",
+                "place_config",
+                "start_native_unit",
+            ]
+            assert out.get("aborted_to_back") is not True
+            assert (h8.data_root / "config" / "recorder" / f"{h8.mic_id}.json").is_file()
+        finally:
+            h8.close()
