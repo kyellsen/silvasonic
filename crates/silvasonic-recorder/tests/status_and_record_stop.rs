@@ -508,6 +508,50 @@ fn finding8_record_stop_reports_early_startup_crash_after_clean_stop_and_on_firs
 }
 
 #[test]
+fn finding5_clear_recording_config_rejected_is_noop_in_standby_and_stopped() {
+    let tracker = StatusTracker::new("0869-0389-00000000F500".to_string(), 1);
+    let stats = RecordingStats::new(60.0, 60.0);
+
+    // 1. In Recording(ConfigRejected), clearing succeeds and restores healthy Recording.
+    tracker.set_recording(sample_cfg_meta(1));
+    assert!(tracker.set_recording_config_rejected("bad edit".to_string()));
+    assert!(tracker.clear_recording_config_rejected());
+    let doc1 = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
+    let rec1 = doc1.recorder.as_ref().unwrap();
+    assert_eq!(rec1.state, RecorderState::Recording);
+    assert_eq!(rec1.reason, None);
+    assert_eq!(rec1.detail, None);
+    assert!(
+        !tracker.clear_recording_config_rejected(),
+        "second clear in clean Recording must return false"
+    );
+
+    // 2. In Standby(DeviceMissing), both set_recording_config_rejected and clear_recording_config_rejected are no-ops.
+    tracker.set_standby(
+        RecorderStatusReason::DeviceMissing,
+        Some("unplugged".to_string()),
+        Some(sample_cfg_meta(1)),
+    );
+    assert!(!tracker.set_recording_config_rejected("late cfgwatch".to_string()));
+    assert!(!tracker.clear_recording_config_rejected());
+    let doc2 = tracker.build_status_doc(&stats, json!({}), 1_798_785_010.0, true, None);
+    let rec2 = doc2.recorder.as_ref().unwrap();
+    assert_eq!(rec2.state, RecorderState::Standby);
+    assert_eq!(rec2.reason, Some(RecorderStatusReason::DeviceMissing));
+    assert_eq!(rec2.detail.as_deref(), Some("unplugged"));
+
+    // 3. In Stopped(Signal), both are no-ops and must never clobber Stopped back to Recording.
+    tracker.set_stopped(RecorderStatusReason::Signal, Some("SIGTERM".to_string()));
+    assert!(!tracker.set_recording_config_rejected("late cfgwatch".to_string()));
+    assert!(!tracker.clear_recording_config_rejected());
+    let doc3 = tracker.build_status_doc(&stats, json!({}), 1_798_785_020.0, true, None);
+    let rec3 = doc3.recorder.as_ref().unwrap();
+    assert_eq!(rec3.state, RecorderState::Stopped);
+    assert_eq!(rec3.reason, Some(RecorderStatusReason::Signal));
+    assert_eq!(rec3.detail.as_deref(), Some("SIGTERM"));
+}
+
+#[test]
 fn r4_golden_status_files_match_rust_output_without_drift() {
     let examples_dir = repo_root().join("contracts/service-status/examples");
     let goldens = build_golden_status_docs();
