@@ -52,6 +52,23 @@ impl ActiveConfigMeta {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum AwaitingKey {
+    Ticket(u64),
+    Segment { run_id: String, seq: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct AwaitingEntry {
+    workspace: Option<PathBuf>,
+    enqueued_at: Instant,
+    pending_streams: u32,
+}
+
+fn awaiting_entry_matches_workspace(active: Option<&PathBuf>, entry: &AwaitingEntry) -> bool {
+    active.is_none() || entry.workspace.is_none() || entry.workspace.as_ref() == active
+}
+
 #[derive(Debug, Clone)]
 struct StatusInner {
     state: RecorderState,
@@ -65,7 +82,7 @@ struct StatusInner {
     ring_overruns: u64,
     dropped_gap_markers: u64,
     next_awaiting_ticket: u64,
-    awaiting_promotion: BTreeMap<u64, Instant>,
+    awaiting_promotion: BTreeMap<AwaitingKey, AwaitingEntry>,
     failed_syncs: u64,
     rescued_damaged_segments: u64,
     rescued_replaced_frames: u64,
@@ -247,7 +264,14 @@ impl StatusTracker {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ticket = g.next_awaiting_ticket;
         g.next_awaiting_ticket = g.next_awaiting_ticket.wrapping_add(1).max(1);
-        g.awaiting_promotion.insert(ticket, enqueued_at);
+        g.awaiting_promotion.insert(
+            AwaitingKey::Ticket(ticket),
+            AwaitingEntry {
+                workspace: None,
+                enqueued_at,
+                pending_streams: 1,
+            },
+        );
         ticket
     }
 
@@ -255,19 +279,78 @@ impl StatusTracker {
     /// or finished handling that segment (R9).
     pub fn complete_awaiting_promotion(&self, ticket: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.awaiting_promotion.remove(&ticket);
+        g.awaiting_promotion.remove(&AwaitingKey::Ticket(ticket));
     }
 
-    /// Clear all awaiting-promotion tickets (e.g. when entering a new workspace).
+    /// Record one enabled stream of closed segment `(run_id, seq)` handed to a mover (R9 / F7).
+    ///
+    /// Dual-stream segments (`raw` + `processed`) share a single `(run_id, seq)` entry so
+    /// `awaiting_promotion` counts distinct closed segments, not individual files, and keeps
+    /// the earliest enqueue instant until every enabled stream of that segment finishes.
+    pub fn register_segment_awaiting_promotion(
+        &self,
+        workspace: Option<PathBuf>,
+        run_id: &str,
+        seq: u64,
+    ) {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = AwaitingKey::Segment {
+            run_id: run_id.to_string(),
+            seq,
+        };
+        match g.awaiting_promotion.get_mut(&key) {
+            Some(entry) => {
+                entry.pending_streams = entry.pending_streams.saturating_add(1);
+                if entry.workspace.is_none() {
+                    entry.workspace = workspace;
+                }
+            }
+            None => {
+                g.awaiting_promotion.insert(
+                    key,
+                    AwaitingEntry {
+                        workspace,
+                        enqueued_at: now,
+                        pending_streams: 1,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Mark one enabled stream of closed segment `(run_id, seq)` finished in its mover (R9 / F7).
+    pub fn complete_segment_awaiting_promotion(&self, run_id: &str, seq: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = AwaitingKey::Segment {
+            run_id: run_id.to_string(),
+            seq,
+        };
+        let remove = match g.awaiting_promotion.get_mut(&key) {
+            Some(entry) => {
+                entry.pending_streams = entry.pending_streams.saturating_sub(1);
+                entry.pending_streams == 0
+            }
+            None => false,
+        };
+        if remove {
+            g.awaiting_promotion.remove(&key);
+        }
+    }
+
+    /// Clear unscoped awaiting-promotion tickets (e.g. legacy ticket callers).
     pub fn clear_awaiting_promotion(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.awaiting_promotion.clear();
+        g.awaiting_promotion.retain(|_, e| e.workspace.is_some());
     }
 
-    /// Current number of closed segments awaiting promotion into `data/` (R9).
+    /// Current number of closed segments awaiting promotion into `data/` in the active workspace (R9).
     pub fn awaiting_promotion_count(&self) -> u64 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.awaiting_promotion.len() as u64
+        g.awaiting_promotion
+            .values()
+            .filter(|e| awaiting_entry_matches_workspace(g.active_workspace.as_ref(), e))
+            .count() as u64
     }
 
     /// Increment the monotonic count of failed syncs since process start (R5 / R9).
@@ -361,11 +444,18 @@ impl StatusTracker {
                 (snap_now.saturating_duration_since(t).as_secs_f64() * 10.0).round() / 10.0
             })
         });
-        let awaiting_promotion = snap.awaiting_promotion.len() as u64;
-        let oldest_awaiting_promotion_s =
-            snap.awaiting_promotion.values().min().map(|t| {
-                (snap_now.saturating_duration_since(*t).as_secs_f64() * 10.0).round() / 10.0
-            });
+        let awaiting_promotion = snap
+            .awaiting_promotion
+            .values()
+            .filter(|e| awaiting_entry_matches_workspace(snap.active_workspace.as_ref(), e))
+            .count() as u64;
+        let oldest_awaiting_promotion_s = snap
+            .awaiting_promotion
+            .values()
+            .filter(|e| awaiting_entry_matches_workspace(snap.active_workspace.as_ref(), e))
+            .map(|e| e.enqueued_at)
+            .min()
+            .map(|t| (snap_now.saturating_duration_since(t).as_secs_f64() * 10.0).round() / 10.0);
 
         let segments_promoted = stats_snap.total_promoted;
         let overruns = stats_snap.total_overruns;
