@@ -275,27 +275,169 @@ pub fn get_target_xattr(path: &Path) -> Option<String> {
     }
 }
 
-enum MoveNoOverwrite {
-    Moved,
+enum LinkMoveOutcome {
+    /// Hard-linked `dst` to `src`; `src` still exists until caller removes it after dir sync.
+    Linked,
+    /// Fallback `fs::rename(src, dst)` when filesystem does not support hard links.
+    Renamed,
     AlreadyExists,
     Error(std::io::Error),
 }
 
-fn move_without_overwrite(src: &Path, dst: &Path) -> MoveNoOverwrite {
+fn link_or_move_without_overwrite(src: &Path, dst: &Path) -> LinkMoveOutcome {
     match fs::hard_link(src, dst) {
-        Ok(()) => {
-            let _ = fs::remove_file(src);
-            MoveNoOverwrite::Moved
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => MoveNoOverwrite::AlreadyExists,
+        Ok(()) => LinkMoveOutcome::Linked,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => LinkMoveOutcome::AlreadyExists,
         Err(_) => {
-            // Fallback for filesystems without hard links
             if dst.exists() {
-                return MoveNoOverwrite::AlreadyExists;
+                return LinkMoveOutcome::AlreadyExists;
             }
             match fs::rename(src, dst) {
-                Ok(()) => MoveNoOverwrite::Moved,
-                Err(e) => MoveNoOverwrite::Error(e),
+                Ok(()) => LinkMoveOutcome::Renamed,
+                Err(e) => LinkMoveOutcome::Error(e),
+            }
+        }
+    }
+}
+
+struct RescueSyncRequest {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+struct RescueSyncState {
+    pending: Option<RescueSyncRequest>,
+    result: Option<Result<(), String>>,
+    shutdown: bool,
+}
+
+/// Single-thread bounded-wait fsync helper scoped to one rescue / verification pass (M-3).
+/// Never spawns unbounded threads if storage stalls, and never deletes an orphan before
+/// its replacement copy and destination directory have finished syncing.
+struct RescueSyncer {
+    sync_fn: SyncFn,
+    timeout: Duration,
+    shared: Option<Arc<(Mutex<RescueSyncState>, Condvar)>>,
+    worker: Option<thread::JoinHandle<()>>,
+    wedged: bool,
+}
+
+impl RescueSyncer {
+    fn new(sync_fn: SyncFn, timeout: Duration) -> Self {
+        Self {
+            sync_fn,
+            timeout,
+            shared: None,
+            worker: None,
+            wedged: false,
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Arc<(Mutex<RescueSyncState>, Condvar)> {
+        if let Some(ref s) = self.shared {
+            return Arc::clone(s);
+        }
+        let shared = Arc::new((
+            Mutex::new(RescueSyncState {
+                pending: None,
+                result: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        let sync_fn = Arc::clone(&self.sync_fn);
+        let handle = thread::Builder::new()
+            .name("silva-rescue-sync".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    let req = {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.pending.is_none() && !g.shutdown {
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if g.pending.is_none() && g.shutdown {
+                            return;
+                        }
+                        g.pending.take()
+                    };
+                    if let Some(req) = req {
+                        let res = (sync_fn)(&req.path, req.is_dir);
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        g.result = Some(res);
+                        cv.notify_all();
+                    }
+                }
+            })
+            .ok();
+        self.shared = Some(Arc::clone(&shared));
+        self.worker = handle;
+        shared
+    }
+
+    fn sync(&mut self, path: &Path, is_dir: bool) -> Result<(), String> {
+        if self.wedged {
+            return Err(format!(
+                "fsync {} skipped: rescue sync helper still stalled",
+                path.display()
+            ));
+        }
+        if self.timeout.is_zero() {
+            return (self.sync_fn)(path, is_dir);
+        }
+        let shared = self.ensure_worker();
+        if self.worker.is_none() {
+            return (self.sync_fn)(path, is_dir);
+        }
+        let (lock, cv) = &*shared;
+        let deadline = Instant::now() + self.timeout;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.result = None;
+        g.pending = Some(RescueSyncRequest {
+            path: path.to_path_buf(),
+            is_dir,
+        });
+        cv.notify_all();
+        while g.result.is_none() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.wedged = true;
+                return Err(format!(
+                    "fsync {} timed out after {:.2}s",
+                    path.display(),
+                    self.timeout.as_secs_f64()
+                ));
+            }
+            let (ng, wait_res) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if wait_res.timed_out() && g.result.is_none() {
+                self.wedged = true;
+                return Err(format!(
+                    "fsync {} timed out after {:.2}s",
+                    path.display(),
+                    self.timeout.as_secs_f64()
+                ));
+            }
+        }
+        g.result
+            .take()
+            .unwrap_or_else(|| Err("rescue sync returned no result".to_string()))
+    }
+}
+
+impl Drop for RescueSyncer {
+    fn drop(&mut self) {
+        if let Some(ref shared) = self.shared {
+            let (lock, cv) = &**shared;
+            if let Ok(mut g) = lock.lock() {
+                g.shutdown = true;
+                cv.notify_all();
+            }
+        }
+        if !self.wedged {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
             }
         }
     }
@@ -481,15 +623,20 @@ fn sanitize_recovered_name(orig_name: &str, ext_override: Option<&str>) -> Strin
     }
 }
 
-/// Move `src` into `<workspace>/data/recovered/` under a guaranteed-unique name.
+/// Move `src` into `<workspace>/data/recovered/` under a guaranteed-unique name,
+/// syncing both destination file and `recovered_dir` before removing `src` (M-3).
 fn move_to_recovered(
     src: &Path,
     recovered_dir: &Path,
     stream: &str,
     orig_name: &str,
     ext_override: Option<&str>,
+    syncer: &mut RescueSyncer,
 ) -> Result<PathBuf, std::io::Error> {
     fs::create_dir_all(recovered_dir)?;
+    syncer
+        .sync(src, false)
+        .map_err(std::io::Error::other)?;
     let clean = sanitize_recovered_name(orig_name, ext_override);
     let stamp = format_segment_stamp(now_utc_parts().0);
     for attempt in 0..10_000u32 {
@@ -499,14 +646,24 @@ fn move_to_recovered(
             format!("{stamp}_{stream}_{attempt}_{clean}")
         };
         let dst = recovered_dir.join(&candidate);
-        match move_without_overwrite(src, &dst) {
-            MoveNoOverwrite::Moved => {
-                let _ = fsync_path(&dst, false);
-                let _ = fsync_path(recovered_dir, true);
+        match link_or_move_without_overwrite(src, &dst) {
+            LinkMoveOutcome::Linked => {
+                if let Err(err) = syncer.sync(recovered_dir, true) {
+                    let _ = fs::remove_file(&dst);
+                    return Err(std::io::Error::other(err));
+                }
+                let _ = fs::remove_file(src);
                 return Ok(dst);
             }
-            MoveNoOverwrite::AlreadyExists => continue,
-            MoveNoOverwrite::Error(err) => return Err(err),
+            LinkMoveOutcome::Renamed => {
+                if let Err(err) = syncer.sync(recovered_dir, true) {
+                    let _ = fs::rename(&dst, src);
+                    return Err(std::io::Error::other(err));
+                }
+                return Ok(dst);
+            }
+            LinkMoveOutcome::AlreadyExists => continue,
+            LinkMoveOutcome::Error(err) => return Err(err),
         }
     }
     Err(std::io::Error::new(
@@ -603,6 +760,7 @@ fn move_to_unique_collision(
     src: &Path,
     orig_path: &Path,
     file_name: &str,
+    syncer: &mut RescueSyncer,
 ) -> Result<PathBuf, std::io::Error> {
     for n in 0u32..10_000 {
         let candidate_name = if n == 0 {
@@ -611,10 +769,28 @@ fn move_to_unique_collision(
             format!("{file_name}.{n}.collision")
         };
         let candidate = orig_path.with_file_name(candidate_name);
-        match move_without_overwrite(src, &candidate) {
-            MoveNoOverwrite::Moved => return Ok(candidate),
-            MoveNoOverwrite::AlreadyExists => continue,
-            MoveNoOverwrite::Error(err) => return Err(err),
+        match link_or_move_without_overwrite(src, &candidate) {
+            LinkMoveOutcome::Linked => {
+                if let Some(dir) = candidate.parent() {
+                    if let Err(err) = syncer.sync(dir, true) {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(std::io::Error::other(err));
+                    }
+                }
+                let _ = fs::remove_file(src);
+                return Ok(candidate);
+            }
+            LinkMoveOutcome::Renamed => {
+                if let Some(dir) = candidate.parent() {
+                    if let Err(err) = syncer.sync(dir, true) {
+                        let _ = fs::rename(&candidate, src);
+                        return Err(std::io::Error::other(err));
+                    }
+                }
+                return Ok(candidate);
+            }
+            LinkMoveOutcome::AlreadyExists => continue,
+            LinkMoveOutcome::Error(err) => return Err(err),
         }
     }
     Err(std::io::Error::new(
@@ -681,12 +857,61 @@ fn promote_or_preserve_collision(
     remove_orig_on_success: bool,
     damage: Option<(FlacRescueDamage, u32)>,
     report: &mut RescueReport,
+    syncer: &mut RescueSyncer,
 ) {
+    // M-3: sync the replacement copy BEFORE linking it into `data/` or removing `orig_path`.
+    if let Err(err) = syncer.sync(src_to_move, false) {
+        if remove_orig_on_success && orig_path != src_to_move {
+            let _ = fs::remove_file(src_to_move);
+        }
+        report.record_io_error();
+        logging::warning(
+            "workspace.orphan_rescue_io_error",
+            &[
+                ("stream", json!(stream)),
+                ("filename", json!(file_name)),
+                ("error", json!(err)),
+            ],
+        );
+        return;
+    }
+
     let dst = data_dir.join(target_name);
-    match move_without_overwrite(src_to_move, &dst) {
-        MoveNoOverwrite::Moved => {
-            let _ = fsync_path(&dst, false);
-            let _ = fsync_path(data_dir, true);
+    match link_or_move_without_overwrite(src_to_move, &dst) {
+        outcome @ (LinkMoveOutcome::Linked | LinkMoveOutcome::Renamed) => {
+            // M-3: sync `data_dir` BEFORE removing the original orphan. If dir sync fails or
+            // times out, remove the copy so the orphan stays intact in `.buffer/` for retry.
+            if let Err(err) = syncer.sync(data_dir, true) {
+                match outcome {
+                    LinkMoveOutcome::Linked => {
+                        let _ = fs::remove_file(&dst);
+                        if remove_orig_on_success && orig_path != src_to_move {
+                            let _ = fs::remove_file(src_to_move);
+                        }
+                    }
+                    LinkMoveOutcome::Renamed => {
+                        if remove_orig_on_success && orig_path != src_to_move {
+                            let _ = fs::remove_file(&dst);
+                        } else {
+                            let _ = fs::rename(&dst, src_to_move);
+                        }
+                    }
+                    _ => {}
+                }
+                report.record_io_error();
+                logging::warning(
+                    "workspace.orphan_rescue_io_error",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(file_name)),
+                        ("error", json!(err)),
+                    ],
+                );
+                return;
+            }
+            if matches!(outcome, LinkMoveOutcome::Linked) {
+                let _ = fs::remove_file(src_to_move);
+            }
             if remove_orig_on_success && orig_path != src_to_move {
                 let _ = fs::remove_file(orig_path);
             }
@@ -724,8 +949,8 @@ fn promote_or_preserve_collision(
                 );
             }
         }
-        MoveNoOverwrite::AlreadyExists => {
-            match move_to_unique_collision(src_to_move, orig_path, file_name) {
+        LinkMoveOutcome::AlreadyExists => {
+            match move_to_unique_collision(src_to_move, orig_path, file_name, syncer) {
                 Ok(kept) => {
                     if remove_orig_on_success && orig_path != src_to_move {
                         let _ = fs::remove_file(orig_path);
@@ -748,6 +973,7 @@ fn promote_or_preserve_collision(
                     if remove_orig_on_success && orig_path != src_to_move {
                         let _ = fs::remove_file(src_to_move);
                     }
+                    report.record_io_error();
                     logging::warning(
                         "workspace.orphan_move_failed",
                         &[
@@ -759,10 +985,11 @@ fn promote_or_preserve_collision(
                 }
             }
         }
-        MoveNoOverwrite::Error(err) => {
+        LinkMoveOutcome::Error(err) => {
             if remove_orig_on_success && orig_path != src_to_move {
                 let _ = fs::remove_file(src_to_move);
             }
+            report.record_io_error();
             logging::warning(
                 "workspace.orphan_move_failed",
                 &[
@@ -811,6 +1038,7 @@ fn verify_pending_sync_markers(
     workspace: &Path,
     report: &mut RescueReport,
     open_reader: &ReaderOpener,
+    syncer: &mut RescueSyncer,
 ) {
     let recovered_dir = workspace.join("data").join("recovered");
     let pid = std::process::id();
@@ -904,8 +1132,9 @@ fn verify_pending_sync_markers(
                 let tmp_rescued = buf_dir.join(format!(".verify_{pid}_{idx}.flac.tmp"));
                 match verify_or_rescue_flac_with_opener(&dst, &tmp_rescued, 5, true, open_reader) {
                     Ok(FlacRescueResult::AlreadyValid { .. }) => {
-                        if let Err(err) =
-                            fsync_path(&dst, false).and_then(|()| fsync_path(&data_dir, true))
+                        if let Err(err) = syncer
+                            .sync(&dst, false)
+                            .and_then(|()| syncer.sync(&data_dir, true))
                         {
                             report.record_io_error();
                             logging::warning(
@@ -929,7 +1158,8 @@ fn verify_pending_sync_markers(
                         frames,
                         damage,
                     }) => {
-                        if let Err(err) = fsync_path(&tmp_rescued, false)
+                        if let Err(err) = syncer
+                            .sync(&tmp_rescued, false)
                             .and_then(|()| {
                                 fs::rename(&tmp_rescued, &dst).map_err(|e| {
                                     format!(
@@ -939,7 +1169,7 @@ fn verify_pending_sync_markers(
                                     )
                                 })
                             })
-                            .and_then(|()| fsync_path(&data_dir, true))
+                            .and_then(|()| syncer.sync(&data_dir, true))
                         {
                             let _ = fs::remove_file(&tmp_rescued);
                             report.record_io_error();
@@ -987,9 +1217,10 @@ fn verify_pending_sync_markers(
                             stream,
                             &final_name,
                             Some("flac"),
+                            syncer,
                         ) {
                             Ok(rec) => {
-                                let _ = fsync_path(&data_dir, true);
+                                let _ = syncer.sync(&data_dir, true);
                                 let _ = fs::remove_file(&marker_path);
                                 logging::warning(
                                     "workspace.pending_sync_recovered",
@@ -1029,8 +1260,9 @@ fn verify_pending_sync_markers(
             } else if final_name.ends_with(".wav") {
                 match verify_or_finalize_wav(&dst) {
                     Ok(Some((_sr, frames, was_repaired))) => {
-                        if let Err(err) =
-                            fsync_path(&dst, false).and_then(|()| fsync_path(&data_dir, true))
+                        if let Err(err) = syncer
+                            .sync(&dst, false)
+                            .and_then(|()| syncer.sync(&data_dir, true))
                         {
                             report.record_io_error();
                             logging::warning(
@@ -1067,9 +1299,10 @@ fn verify_pending_sync_markers(
                             stream,
                             &final_name,
                             Some("wav"),
+                            syncer,
                         ) {
                             Ok(rec) => {
-                                let _ = fsync_path(&data_dir, true);
+                                let _ = syncer.sync(&data_dir, true);
                                 let _ = fs::remove_file(&marker_path);
                                 logging::warning(
                                     "workspace.pending_sync_recovered",
@@ -1139,12 +1372,13 @@ fn rescue_orphans_with_hooks(
     configured_segment_duration_s: Option<u32>,
     open_reader: &ReaderOpener,
     host_clock_synced: &dyn Fn() -> bool,
-    _sync_fn: SyncFn,
-    _sync_timeout: Duration,
+    sync_fn: SyncFn,
+    sync_timeout: Duration,
 ) -> RescueReport {
     let mut report = RescueReport::default();
+    let mut syncer = RescueSyncer::new(sync_fn, sync_timeout);
     // Verify promoted files whose data sync had not finished before crash first (O(M), C-2).
-    verify_pending_sync_markers(workspace, &mut report, open_reader);
+    verify_pending_sync_markers(workspace, &mut report, open_reader, &mut syncer);
 
     let recovered_dir = workspace.join("data").join("recovered");
     let mut shared_stamps: HashMap<(String, u64), (i64, bool)> = HashMap::new();
@@ -1260,6 +1494,7 @@ fn rescue_orphans_with_hooks(
                                 false,
                                 None,
                                 &mut report,
+                                &mut syncer,
                             );
                         } else {
                             match move_to_recovered(
@@ -1268,6 +1503,7 @@ fn rescue_orphans_with_hooks(
                                 stream,
                                 &file_name,
                                 Some("flac"),
+                                &mut syncer,
                             ) {
                                 Ok(rec) => logging::warning(
                                     "workspace.orphan_recovered",
@@ -1277,14 +1513,17 @@ fn rescue_orphans_with_hooks(
                                         ("recovered", json!(rec.display().to_string())),
                                     ],
                                 ),
-                                Err(err) => logging::warning(
-                                    "workspace.orphan_move_failed",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(file_name)),
-                                        ("error", json!(err.to_string())),
-                                    ],
-                                ),
+                                Err(err) => {
+                                    report.record_io_error();
+                                    logging::warning(
+                                        "workspace.orphan_move_failed",
+                                        &[
+                                            ("stream", json!(stream)),
+                                            ("filename", json!(file_name)),
+                                            ("error", json!(err.to_string())),
+                                        ],
+                                    );
+                                }
                             }
                         }
                         continue;
@@ -1316,6 +1555,7 @@ fn rescue_orphans_with_hooks(
                                 true,
                                 Some((damage, info.sample_rate_hz)),
                                 &mut report,
+                                &mut syncer,
                             );
                         } else {
                             match move_to_recovered(
@@ -1324,6 +1564,7 @@ fn rescue_orphans_with_hooks(
                                 stream,
                                 &file_name,
                                 Some("flac"),
+                                &mut syncer,
                             ) {
                                 Ok(rec) => {
                                     let _ = fs::remove_file(&path);
@@ -1343,6 +1584,7 @@ fn rescue_orphans_with_hooks(
                                 }
                                 Err(err) => {
                                     let _ = fs::remove_file(&tmp_rescued);
+                                    report.record_io_error();
                                     logging::warning(
                                         "workspace.orphan_move_failed",
                                         &[
@@ -1401,6 +1643,7 @@ fn rescue_orphans_with_hooks(
                                 false,
                                 None,
                                 &mut report,
+                                &mut syncer,
                             );
                         } else {
                             match move_to_recovered(
@@ -1409,6 +1652,7 @@ fn rescue_orphans_with_hooks(
                                 stream,
                                 &file_name,
                                 Some("wav"),
+                                &mut syncer,
                             ) {
                                 Ok(rec) => logging::warning(
                                     "workspace.orphan_recovered",
@@ -1418,14 +1662,17 @@ fn rescue_orphans_with_hooks(
                                         ("recovered", json!(rec.display().to_string())),
                                     ],
                                 ),
-                                Err(err) => logging::warning(
-                                    "workspace.orphan_move_failed",
-                                    &[
-                                        ("stream", json!(stream)),
-                                        ("filename", json!(file_name)),
-                                        ("error", json!(err.to_string())),
-                                    ],
-                                ),
+                                Err(err) => {
+                                    report.record_io_error();
+                                    logging::warning(
+                                        "workspace.orphan_move_failed",
+                                        &[
+                                            ("stream", json!(stream)),
+                                            ("filename", json!(file_name)),
+                                            ("error", json!(err.to_string())),
+                                        ],
+                                    );
+                                }
                             }
                         }
                         continue;
@@ -1449,7 +1696,14 @@ fn rescue_orphans_with_hooks(
             }
 
             // Any non-empty file that could not be decoded/finalized or named is preserved in recovered/.
-            match move_to_recovered(&path, &recovered_dir, stream, &file_name, None) {
+            match move_to_recovered(
+                &path,
+                &recovered_dir,
+                stream,
+                &file_name,
+                None,
+                &mut syncer,
+            ) {
                 Ok(rec) => logging::warning(
                     "workspace.orphan_recovered",
                     &[
@@ -1458,14 +1712,17 @@ fn rescue_orphans_with_hooks(
                         ("recovered", json!(rec.display().to_string())),
                     ],
                 ),
-                Err(err) => logging::warning(
-                    "workspace.orphan_move_failed",
-                    &[
-                        ("stream", json!(stream)),
-                        ("filename", json!(file_name)),
-                        ("error", json!(err.to_string())),
-                    ],
-                ),
+                Err(err) => {
+                    report.record_io_error();
+                    logging::warning(
+                        "workspace.orphan_move_failed",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err.to_string())),
+                        ],
+                    );
+                }
             }
         }
     }
@@ -2400,6 +2657,7 @@ mod tests {
         let blocker_dir = buf_raw.join("1a2b3c4d_00000004.part.flac.collision");
         fs::create_dir_all(&blocker_dir).unwrap();
         let mut report = RescueReport::default();
+        let mut syncer = RescueSyncer::new(Arc::new(fsync_path), Duration::from_secs(2));
         promote_or_preserve_collision(
             &src_tmp,
             &orig,
@@ -2410,6 +2668,7 @@ mod tests {
             true,
             None,
             &mut report,
+            &mut syncer,
         );
         let fallback_collision = buf_raw.join("1a2b3c4d_00000004.part.flac.1.collision");
         assert!(
@@ -2435,6 +2694,7 @@ mod tests {
             true,
             None,
             &mut report,
+            &mut syncer,
         );
         assert!(
             orig_err.is_file(),
@@ -2481,6 +2741,7 @@ mod tests {
                 true,
                 None,
                 &mut report,
+                &mut syncer,
             );
             assert!(
                 orig_ro.is_file(),
