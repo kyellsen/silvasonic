@@ -1469,3 +1469,115 @@ fn finding3_ring_overruns_survive_in_process_config_reload() {
         Some(0)
     );
 }
+
+#[test]
+fn finding4_removing_config_releases_workspace_lock_for_another_microphone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id_a = "0869-0389-00000000F4AA";
+    let id_b = "0869-0389-00000000F4BB";
+    create_fake_usb_card(&sysfs, 0, "1-4.1", "0869", "0389", Some("00000000F4AA"));
+    create_fake_usb_card(&sysfs, 1, "1-4.2", "0869", "0389", Some("00000000F4BB"));
+
+    let cfg_a = data_root.join(format!("config/recorder/{id_a}.json"));
+    let cfg_b = data_root.join(format!("config/recorder/{id_b}.json"));
+    write_atomic_json(
+        &cfg_a,
+        &make_usb_config(id_a, 1, "handoff-ws", "00000000F4AA", 0.0, 10.0),
+    );
+    write_atomic_json(
+        &cfg_b,
+        &make_usb_config(id_b, 1, "handoff-ws", "00000000F4BB", 0.0, 10.0),
+    );
+
+    let mut proc_a = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id_a,
+                "--config",
+                cfg_a.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id_a, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+
+    // Remove Mic A's config: it must finalise, enter standby (no_config) without exiting,
+    // AND release `.recorder.lock` on `handoff-ws` so replacement Mic B can take over.
+    fs::remove_file(&cfg_a).unwrap();
+    wait_for_status(&runtime, id_a, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::NoConfig)
+        })
+    });
+    assert!(
+        proc_a.try_wait().is_none(),
+        "Mic A must stay alive in standby (no_config) after config removal"
+    );
+
+    let mut proc_b = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id_b,
+                "--config",
+                cfg_b.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let st_b = wait_for_status(&runtime, id_b, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+    assert!(
+        proc_b.try_wait().is_none(),
+        "Mic B must stay recording after workspace handoff: {st_b:?}"
+    );
+
+    proc_b.send_sigterm();
+    proc_a.send_sigterm();
+    assert_eq!(
+        proc_b
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        proc_a
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
