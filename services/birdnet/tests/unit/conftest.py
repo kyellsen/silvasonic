@@ -78,7 +78,7 @@ _STATEMENTS = (
 
 
 @pytest.fixture(autouse=True)
-def no_database() -> Iterator[None]:
+def no_database(monkeypatch: pytest.MonkeyPatch) -> None:
     """A unit test has no database: a session nobody faked cannot reach one.
 
     The worker's loop opens sessions for more than a test scripts: the
@@ -89,7 +89,7 @@ def no_database() -> Iterator[None]:
     fails as on a station whose database file is missing; the worker
     carries on as it is built to.  A test that needs an answer patches
     ``silvasonic.birdnet.service.get_session`` itself, which wins inside
-    its ``with`` block.
+    its ``with`` block or ``monkeypatch`` scope.
     """
 
     def unavailable(*_: object, **__: object) -> NoReturn:
@@ -103,15 +103,12 @@ def no_database() -> Iterator[None]:
             getattr(session, statement).side_effect = unavailable
         yield session
 
-    with (
-        patch("silvasonic.birdnet.service.get_session", new=session_without_database),
-        patch("silvasonic.core.database.session.get_session", new=session_without_database),
-    ):
-        yield
+    monkeypatch.setattr("silvasonic.birdnet.service.get_session", session_without_database)
+    monkeypatch.setattr("silvasonic.core.database.session.get_session", session_without_database)
 
 
 @pytest.fixture(autouse=True)
-def pull_session() -> Iterator[None]:
+def pull_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """The Worker Pull statements open their sessions as the service module does.
 
     Claim, finish, backlog count and the release of what another model gave
@@ -122,8 +119,7 @@ def pull_session() -> Iterator[None]:
     """
     from silvasonic.birdnet import service
 
-    with (
-        patch("silvasonic.core.database.pull.get_session", new=lambda: service.get_session()),
-        patch("silvasonic.core.database.pull.get_read_session", new=lambda: service.get_session()),
-    ):
-        yield
+    monkeypatch.setattr("silvasonic.core.database.pull.get_session", lambda: service.get_session())
+    monkeypatch.setattr(
+        "silvasonic.core.database.pull.get_read_session", lambda: service.get_session()
+    )
