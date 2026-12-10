@@ -4,6 +4,7 @@
 // bucket. A cell says its state by shape as well as colour: full, part
 // filled, outlined, flat. It is a thing: it opens in the inspector with its
 // numbers and *set as range*, which brings its recordings into the list.
+import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { moveMark } from "#lib/charts/marks.ts";
@@ -130,6 +131,13 @@ let canScrollRight = $state(false);
 /** The cell the Tab key reaches; the arrow keys move it. */
 let focused = $state(0);
 let reachable = $derived(Math.min(focused, Math.max(0, count - 1)));
+/** Range+shell key that already received its initial scroll; kept non-reactive. */
+let scrolledFor: string | null = null;
+let scrollKey = $derived(
+  asked && grid && grid.rows.length > 0
+    ? `${asked.window.from.toISOString()}/${asked.window.to.toISOString()}/${asked.bucket}/${!viewport.wide}`
+    : null,
+);
 
 function updateScrollCues(): void {
   if (!scroller) {
@@ -141,24 +149,38 @@ function updateScrollCues(): void {
   canScrollRight = scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1;
 }
 
-// For today's hourly grid, open scrolled to the current hour; other scrollable
-// ranges start at their newest end, as the list under them does.
+// Position the scroller once per time range (and shell mode): today's hourly
+// grid opens scrolled to the current hour; other scrollable ranges open at
+// their newest end. Background refreshes (30 s polls, 60 s clock ticks) must
+// preserve the user's manual scroll position.
 $effect(() => {
-  const shown = grid;
-  const currentAsk = asked;
+  const key = scrollKey;
   void gridMinWidth;
   void width;
-  if (!scroller || !shown || !currentAsk) return;
+  if (!key) {
+    scrolledFor = null;
+    updateScrollCues();
+    return;
+  }
+  if (!scroller || scroller.clientWidth === 0) return;
+  if (scrolledFor === key) {
+    updateScrollCues();
+    return;
+  }
+  const shown = untrack(() => grid);
+  const currentAsk = untrack(() => asked);
+  if (!shown || !currentAsk) return;
+  scrolledFor = key;
   const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  const nowMs = untrack(() => range.now.getTime());
   if (maxScroll === 0) {
     scroller.scrollLeft = 0;
   } else if (
     currentAsk.bucket === "hour" &&
     shown.starts.length > 0 &&
-    range.now.getTime() >= (shown.starts[0]?.getTime() ?? 0) &&
-    range.now.getTime() < currentAsk.window.to.getTime()
+    nowMs >= (shown.starts[0]?.getTime() ?? 0) &&
+    nowMs < currentAsk.window.to.getTime()
   ) {
-    const nowMs = range.now.getTime();
     let current = 0;
     for (let i = 0; i < shown.starts.length; i += 1) {
       if ((shown.starts[i]?.getTime() ?? 0) <= nowMs) current = i;
