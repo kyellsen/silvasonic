@@ -3,8 +3,16 @@
 // (PATCH /microphones/{microphone_id}). Fetches GET /microphones/{id} for its
 // ETag (If-Match) and GET /microphone-profiles for available profile choices.
 import { tick, untrack } from "svelte";
-import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
+import {
+  type ApiResult,
+  api,
+  call,
+  isSessionEnded,
+  isTransient,
+  type Schemas,
+} from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
@@ -40,6 +48,7 @@ const INPUT =
 interface Notice {
   text: string;
   tone: "done" | "calm" | "error";
+  sessionExpired?: boolean;
 }
 
 const read = new Query<Schemas["Microphone"]>();
@@ -194,6 +203,10 @@ async function sendPatch(body: Schemas["MicrophoneUpdate"]): Promise<void> {
     return;
   }
   const { problem } = result;
+  if (isSessionEnded(problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   if (problem.code === "precondition_failed" || problem.code === "precondition_required") {
     const typed = $state.snapshot(draft);
     const again = await loadMicrophone(id);
@@ -370,7 +383,9 @@ function discard(): void {
           </label>
         </fieldset>
 
-        {#if notice}
+        {#if notice?.sessionExpired}
+          <SessionExpiredNotice />
+        {:else if notice}
           <p
             class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
             role={notice.tone === "error" ? "alert" : "status"}

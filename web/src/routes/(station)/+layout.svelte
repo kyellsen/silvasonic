@@ -93,6 +93,7 @@ afterNavigate(({ from, to }) => {
   if (before !== undefined && before !== to?.url?.pathname) {
     selection.clear();
     panels.closeDrawer();
+    if (auth.expiredOnWrite) auth.expiredOnWrite = false;
   }
 });
 

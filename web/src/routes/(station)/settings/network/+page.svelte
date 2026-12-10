@@ -23,9 +23,17 @@ import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import Wifi from "@lucide/svelte/icons/wifi";
 import { Switch } from "bits-ui";
 import { onMount } from "svelte";
-import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
+import {
+  type ApiResult,
+  api,
+  call,
+  isSessionEnded,
+  isTransient,
+  type Schemas,
+} from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
@@ -85,8 +93,10 @@ let scanned = $state(false);
 let busy = $state(false);
 /** What the last change of the radio came to where it did not go through. */
 let radioNotice = $state<string | null>(null);
+let radioSessionExpired = $state(false);
 /** What the last change of a network came to where it did not go through. */
 let networksNotice = $state<string | null>(null);
+let networksSessionExpired = $state(false);
 let question = $state<Question | null>(null);
 let form = $state<Target | null>(null);
 /** Turned when a change of the radio did not go through, so its controls show the station's state again. */
@@ -175,6 +185,9 @@ function refusal(result: Exclude<ApiResult<unknown>, { kind: "ok" }>): string {
  * taken), else a refusal of the values.
  */
 function formRefusal(result: Exclude<ApiResult<unknown>, { kind: "ok" }>): Refusal {
+  if (result.kind === "problem" && isSessionEnded(result.problem)) {
+    return { text: m.auth_write_session_expired(), calm: false, sessionExpired: true };
+  }
   const calm =
     result.kind === "unreachable" ||
     ["conflict", "writes_disabled"].includes(result.problem.code) ||
@@ -190,6 +203,7 @@ async function setRadio(body: Schemas["WifiUpdate"], confirm = false): Promise<v
   if (busy) return;
   busy = true;
   radioNotice = null;
+  radioSessionExpired = false;
   const result = await call(
     api.PATCH("/network/wifi", {
       params: { query: confirm ? { confirm: true } : {} },
@@ -200,6 +214,9 @@ async function setRadio(body: Schemas["WifiUpdate"], confirm = false): Promise<v
   busy = false;
   if (result.kind === "ok") {
     readStatus();
+  } else if (result.kind === "problem" && isSessionEnded(result.problem)) {
+    radioSessionExpired = true;
+    radioKey++;
   } else if (cutsUplink(result) && !confirm) {
     question = {
       title: m.network_cut_title(),
@@ -278,11 +295,16 @@ function askConnect(network: Known): void {
 
 async function connect(network: Known): Promise<void> {
   networksNotice = null;
+  networksSessionExpired = false;
   const result = await call(
     api.POST("/network/wifi/networks/{network_id}/connect", {
       params: { path: { network_id: network.id } },
     }),
   );
+  if (result.kind === "problem" && isSessionEnded(result.problem)) {
+    networksSessionExpired = true;
+    return;
+  }
   if (result.kind !== "ok") networksNotice = refusal(result);
   readStatus();
 }
@@ -299,11 +321,16 @@ function askRemove(network: Known): void {
 
 async function remove(network: Known, confirm = false): Promise<void> {
   networksNotice = null;
+  networksSessionExpired = false;
   const result = await call(
     api.DELETE("/network/wifi/networks/{network_id}", {
       params: { path: { network_id: network.id }, query: confirm ? { confirm: true } : {} },
     }),
   );
+  if (result.kind === "problem" && isSessionEnded(result.problem)) {
+    networksSessionExpired = true;
+    return;
+  }
   if (cutsUplink(result) && !confirm) {
     question = {
       title: m.network_cut_title(),
@@ -331,6 +358,7 @@ async function move(items: Known[], index: number, by: -1 | 1): Promise<void> {
   if (!network || !neighbour || busy || trialRunning) return;
   busy = true;
   networksNotice = null;
+  networksSessionExpired = false;
   const order = [...items];
   order[index] = neighbour;
   order[index + by] = network;
@@ -343,6 +371,7 @@ async function move(items: Known[], index: number, by: -1 | 1): Promise<void> {
       : prioritiesFor(order)
           .map((priority, at): [Known, number] => [order[at] as Known, priority])
           .filter(([item, priority]) => item.priority !== priority);
+  let expired = false;
   for (const [item, priority] of changes) {
     const result = await call(
       api.PATCH("/network/wifi/networks/{network_id}", {
@@ -352,12 +381,17 @@ async function move(items: Known[], index: number, by: -1 | 1): Promise<void> {
       }),
     );
     if (result.kind !== "ok") {
-      networksNotice = refusal(result);
+      if (result.kind === "problem" && isSessionEnded(result.problem)) {
+        networksSessionExpired = true;
+        expired = true;
+      } else {
+        networksNotice = refusal(result);
+      }
       break;
     }
   }
   busy = false;
-  readKnown();
+  if (!expired) readKnown();
 }
 
 function since(value: string | null): string | null {
@@ -554,7 +588,9 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
                 },
               ]}
             />
-            {#if radioNotice}
+            {#if radioSessionExpired}
+              <SessionExpiredNotice />
+            {:else if radioNotice}
               <p class="text-sm text-muted-foreground" role="status" data-testid="network-radio-notice">{radioNotice}</p>
             {/if}
           </div>
@@ -650,7 +686,9 @@ const SMALL_BUTTON = buttonVariants({ variant: "outline" });
           {#if writable && trialRunning}
             <p class="mt-2 text-sm text-muted-foreground" data-testid="network-trial-wait">{m.network_trial_wait()}</p>
           {/if}
-          {#if networksNotice}
+          {#if networksSessionExpired}
+            <div class="mt-2"><SessionExpiredNotice /></div>
+          {:else if networksNotice}
             <p class="mt-2 text-sm text-muted-foreground" role="status" data-testid="network-notice">{networksNotice}</p>
           {/if}
           <div class="mt-4 flex flex-wrap gap-2">
