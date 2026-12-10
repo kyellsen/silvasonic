@@ -399,3 +399,9 @@ fn mel_stream_rolls_back_state_on_non_finite_output() {
     assert_eq!(mel2.n_frames(), frame_count(good_a.len()));
     assert_eq!(mel2, expected);
 }
+
+#[test]
+fn plain_floor_rejects_overflow_on_extreme_negative_power() {
+    let neg_extreme = MelSpectrogram::new(vec![-1e38_f32; 30 * N_MELS], 30, N_MELS).unwrap();
+    assert_eq!(plain_floor(&neg_extreme), Err(DspError::NonFiniteOutput));
+}
