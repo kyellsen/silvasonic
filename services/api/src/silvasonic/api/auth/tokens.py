@@ -8,10 +8,14 @@ always ``min(token.role, user.role)`` on every verification.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import errno
 import os
+import stat
 import tempfile
 import uuid
+import weakref
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +43,20 @@ log = structlog.get_logger()
 
 #: Station-owned token name issued for the local fleet-agent (ADR-0034 §5.2).
 FLEET_AGENT_TOKEN_NAME = "fleet-agent"
+
+#: Per-event-loop lock serializing concurrent ``issue_fleet_agent_token`` calls.
+_FLEET_TOKEN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _fleet_token_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _FLEET_TOKEN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _FLEET_TOKEN_LOCKS[loop] = lock
+    return lock
 
 
 def normalize_token_scopes(scopes: Sequence[str] | None) -> list[str] | None:
@@ -240,6 +258,22 @@ def _stage_secret_file(path: Path, secret: str) -> str:
     return tmp_name
 
 
+def _restore_secret_file(path: Path, data: bytes, *, mode: int) -> None:
+    """Best-effort rollback restore if SQLite ``COMMIT`` fails after ``os.replace``."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".token-restore.")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 async def issue_fleet_agent_token(
     writers: async_sessionmaker[AsyncSession],
     token_path: Path,
@@ -250,38 +284,64 @@ async def issue_fleet_agent_token(
 
     Stages the mode ``0600`` secret file beside *token_path* first so an
     unwritable runtime directory fails before any SQLite mutation, then replaces
-    any previous station-owned ``fleet-agent`` token in a single transaction and
-    atomically renames the staged file into place.  Returns the raw secret
-    (never logged).
+    the previous station-owned ``fleet-agent`` token and swaps the staged file
+    into place while holding both the per-loop lock and SQLite's write lock
+    before ``COMMIT``.  If ``os.replace`` fails, SQLite rolls back so any prior
+    token remains valid; if ``COMMIT`` fails after swap, the previous file is
+    restored.  Returns the raw secret (never logged).
     """
-    raw, prefix, token_hash = generate_api_token()
-    ts = now or datetime.now(UTC)
-    tmp_name = _stage_secret_file(token_path, raw)
-    try:
-        async with write(writers) as db:
-            await db.execute(
-                delete(ApiToken).where(
-                    ApiToken.owner_type == "station",
-                    ApiToken.name == FLEET_AGENT_TOKEN_NAME,
-                )
+    async with _fleet_token_lock():
+        if token_path.is_dir():
+            raise IsADirectoryError(
+                errno.EISDIR, "Fleet agent token path is a directory", str(token_path)
             )
-            db.add(
-                ApiToken(
-                    id=uuid7(),
-                    name=FLEET_AGENT_TOKEN_NAME,
-                    token_hash=token_hash,
-                    token_prefix=prefix,
-                    owner_type="station",
-                    user_id=None,
-                    role="viewer",
-                    scopes=["read"],
-                    created_at=ts,
+        raw, prefix, token_hash = generate_api_token()
+        ts = now or datetime.now(UTC)
+        tmp_name: str | None = _stage_secret_file(token_path, raw)
+        prior_bytes: bytes | None = None
+        prior_mode = 0o600
+        if token_path.is_file() and not token_path.is_symlink():
+            with contextlib.suppress(OSError):
+                prior_mode = stat.S_IMODE(token_path.stat().st_mode)
+                prior_bytes = token_path.read_bytes()
+        replaced_on_disk = False
+        try:
+            async with write(writers) as db:
+                await db.execute(
+                    delete(ApiToken).where(
+                        ApiToken.owner_type == "station",
+                        ApiToken.name == FLEET_AGENT_TOKEN_NAME,
+                    )
                 )
-            )
-        os.replace(tmp_name, token_path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+                db.add(
+                    ApiToken(
+                        id=uuid7(),
+                        name=FLEET_AGENT_TOKEN_NAME,
+                        token_hash=token_hash,
+                        token_prefix=prefix,
+                        owner_type="station",
+                        user_id=None,
+                        role="viewer",
+                        scopes=["read"],
+                        created_at=ts,
+                    )
+                )
+                await db.flush()
+                assert tmp_name is not None
+                os.replace(tmp_name, token_path)
+                tmp_name = None
+                replaced_on_disk = True
+        except BaseException:
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+            if replaced_on_disk:
+                if prior_bytes is not None:
+                    with contextlib.suppress(OSError):
+                        _restore_secret_file(token_path, prior_bytes, mode=prior_mode)
+                else:
+                    with contextlib.suppress(OSError):
+                        token_path.unlink(missing_ok=True)
+            raise
     log.info("api.fleet_agent_token_issued", prefix=prefix, path=str(token_path))
     return raw
