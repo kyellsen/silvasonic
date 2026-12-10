@@ -1898,4 +1898,40 @@ mod tests {
             promoted[0]
         );
     }
+
+    #[test]
+    fn rev3_f3_wav_orphan_preserves_original_mtime_before_in_place_finalize() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+
+        // Create an unfinalized 1 s 48 kHz mono S16 WAV (RIFF/data sizes = 0, no finish()),
+        // then backdate its mtime to 2026-01-01T12:00:00Z (1_767_268_800).
+        let part = buf_raw.join("1a2b3c4d_00000005.part.wav");
+        {
+            let mut wav =
+                crate::wav::WavWriter::create(&part, 48_000, 1, crate::config::SampleFormat::S16LE)
+                    .unwrap();
+            wav.write_interleaved(&vec![321i32; 48_000]).unwrap();
+            // Intentionally drop without finish() so header sizes remain 0 and need in-place patching.
+        }
+        let f = OpenOptions::new().write(true).open(&part).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_767_268_800))
+            .unwrap();
+        drop(f);
+
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        let promoted: Vec<String> = fs::read_dir(&data_raw)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(promoted.len(), 1, "expected 1 rescued wav: {promoted:?}");
+        assert_eq!(
+            promoted[0], "2026-01-01T11-59-59Z_10s_1a2b3c4d_00000005_unsynced.wav",
+            "in-place WAV header finalize must not clobber pre-rescue mtime"
+        );
+    }
 }
