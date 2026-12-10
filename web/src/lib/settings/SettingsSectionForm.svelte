@@ -99,8 +99,18 @@ let changed = $derived(
 );
 let readonlyInfo = $derived(base ? readOnlyRows(section, base, i18n.locale, zoneless) : []);
 
-function markTouched(key: string): void {
-  if (!touchedKeys.includes(key)) touchedKeys = [...touchedKeys, key];
+function updateTouched(spec: FieldSpec, value: string | boolean): void {
+  if (
+    repairing &&
+    spec.kind !== "boolean" &&
+    !spec.nullable &&
+    typeof value === "string" &&
+    value.trim() === ""
+  ) {
+    touchedKeys = touchedKeys.filter((k) => k !== spec.key);
+    return;
+  }
+  if (!touchedKeys.includes(spec.key)) touchedKeys = [...touchedKeys, spec.key];
 }
 
 function fieldId(key: string): string {
@@ -365,8 +375,9 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                     class="size-5 accent-primary"
                     checked={Boolean(draft[spec.key])}
                     onchange={(event) => {
-                      draft[spec.key] = event.currentTarget.checked;
-                      markTouched(spec.key);
+                      const next = event.currentTarget.checked;
+                      draft[spec.key] = next;
+                      updateTouched(spec, next);
                       clearIssue(spec.key);
                     }}
                     data-testid="settings-input-{section}-{spec.key}"
@@ -387,8 +398,9 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                   name={spec.key}
                   value={String(draft[spec.key] ?? "")}
                   onchange={(event) => {
-                    draft[spec.key] = event.currentTarget.value;
-                    markTouched(spec.key);
+                    const next = event.currentTarget.value;
+                    draft[spec.key] = next;
+                    updateTouched(spec, next);
                     clearIssue(spec.key);
                   }}
                   aria-invalid={isFieldInvalid(spec) ? "true" : undefined}
@@ -420,8 +432,9 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                   name={spec.key}
                   value={String(draft[spec.key] ?? "")}
                   oninput={(event) => {
-                    draft[spec.key] = event.currentTarget.value;
-                    markTouched(spec.key);
+                    const next = event.currentTarget.value;
+                    draft[spec.key] = next;
+                    updateTouched(spec, next);
                     clearIssue(spec.key);
                   }}
                   inputmode={inputModeFor(spec)}

@@ -386,19 +386,35 @@ export function patchOfSection(
   return { kind: "change", body };
 }
 
+function isEmptyNonNullable(spec: FieldSpec, value: string | boolean | undefined): boolean {
+  return (
+    spec.kind !== "boolean" && !spec.nullable && typeof value === "string" && value.trim() === ""
+  );
+}
+
 /**
  * Validates and builds a repair merge-patch for a section whose `GET` answered
  * `409 settings_invalid` (so no stored values are known). Only fields in
- * `touched` are validated and included in the patch body.
+ * `touched` are validated and included in the patch body; reverting a
+ * non-nullable field back to empty (`""` / "Keep stored value") treats it as
+ * untouched again.
  */
 export function repairPatchOfSection(
   section: WritableSection,
   draft: SectionDraft,
   touched: ReadonlySet<string>,
 ): SectionReading {
-  const parseKeys = new Set(touched);
+  const effectiveTouched = new Set<string>();
+  for (const spec of SECTION_FIELDS[section]) {
+    if (touched.has(spec.key) && !isEmptyNonNullable(spec, draft[spec.key])) {
+      effectiveTouched.add(spec.key);
+    }
+  }
+
+  const parseKeys = new Set(effectiveTouched);
   const windowTouched =
-    section === "sync" && (touched.has("window.start") || touched.has("window.end"));
+    section === "sync" &&
+    (effectiveTouched.has("window.start") || effectiveTouched.has("window.end"));
   if (windowTouched) {
     parseKeys.add("window.start");
     parseKeys.add("window.end");
@@ -462,7 +478,7 @@ export function repairPatchOfSection(
 
   const body: Record<string, unknown> = {};
   if (section === "sync") {
-    if (touched.has("bandwidth_limit_bytes_per_s")) {
+    if (effectiveTouched.has("bandwidth_limit_bytes_per_s")) {
       body.bandwidth_limit_bytes_per_s = parsed.bandwidth_limit_bytes_per_s;
     }
     if (windowTouched) {
@@ -474,14 +490,14 @@ export function repairPatchOfSection(
     const archivePatch: Record<string, unknown> = {};
     for (const sub of ["analysis_wait_h", "budget_bytes", "budget_start", "budget_end"] as const) {
       const fullKey = `archive.${sub}`;
-      if (touched.has(fullKey)) archivePatch[sub] = parsed[fullKey];
+      if (effectiveTouched.has(fullKey)) archivePatch[sub] = parsed[fullKey];
     }
     if (Object.keys(archivePatch).length > 0) body.archive = archivePatch;
     return { kind: "change", body };
   }
 
   for (const spec of SECTION_FIELDS[section]) {
-    if (touched.has(spec.key)) body[spec.key] = parsed[spec.key];
+    if (effectiveTouched.has(spec.key)) body[spec.key] = parsed[spec.key];
   }
   return { kind: "change", body };
 }
