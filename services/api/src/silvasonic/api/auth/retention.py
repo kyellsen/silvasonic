@@ -8,7 +8,7 @@ Retention bounds:
     oldest rows first (by ``occurred_at ASC, id ASC``).
 
 Every delete runs in short ``BEGIN IMMEDIATE`` batches (default 2,000 rows)
-with a short wall-clock pause (:data:`DEFAULT_PRUNE_BATCH_PAUSE_S`, 10 ms)
+with a short wall-clock pause (:data:`DEFAULT_PRUNE_BATCH_PAUSE_S`, 25 ms)
 between batches so SQLite's single write lock is held only for milliseconds and
 other OS-process writers (Indexer, Controller, analyzers) waiting in SQLite's
 busy handler acquire the lock cleanly (ADR-0037).
@@ -42,8 +42,9 @@ AUDIT_LOG_MAX_ROWS = 100_000
 DEFAULT_PRUNE_BATCH_SIZE = 2_000
 
 #: Wall-clock pause (seconds) between consecutive pruning batches so competing
-#: OS-process SQLite writers in busy-handler backoff acquire the lock promptly.
-DEFAULT_PRUNE_BATCH_PAUSE_S = 0.01
+#: OS-process SQLite writers in busy-handler backoff (1..25 ms steps) wake
+#: inside the unlocked window rather than escalating to 50/100 ms retries.
+DEFAULT_PRUNE_BATCH_PAUSE_S = 0.025
 
 
 @dataclass(frozen=True)
