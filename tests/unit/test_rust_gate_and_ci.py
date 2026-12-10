@@ -268,3 +268,37 @@ class TestCiWorkflowRustMatrix:
         ):
             text = (_ROOT / rel).read_text(encoding="utf-8")
             assert "exits non-zero within 1 s" not in text, rel
+
+    def test_recorder_readme_matches_unit_and_rust_config(self) -> None:
+        """Recorder README must match systemd DeviceAllow directives and Rust config.rs env vars."""
+        readme = (_ROOT / "services/recorder/README.md").read_text(encoding="utf-8")
+        config_rs = (_ROOT / "crates/silvasonic-recorder/src/config.rs").read_text(encoding="utf-8")
+        unit = (_ROOT / "deploy/recorder/silvasonic-recorder@.service").read_text(encoding="utf-8")
+
+        assert "DeviceAllow=char-alsa rw" in unit
+        assert "DeviceAllow=/dev/urandom r" in unit
+        assert "ALSA only" not in readme
+        assert "char-alsa" in readme
+        assert "/dev/urandom" in readme
+
+        # Every SILVASONIC_* variable listed in the README env table must be read by config.rs.
+        table_vars = [
+            line.split("|")[1].strip().strip("`")
+            for line in readme.splitlines()
+            if line.startswith("| `SILVASONIC_")
+        ]
+        assert table_vars, "expected SILVASONIC_* env vars in services/recorder/README.md table"
+        missing_in_rust = [var for var in table_vars if f'"{var}"' not in config_rs]
+        assert not missing_in_rust, (
+            f"README env table lists variables not read by Rust config.rs: {missing_in_rust}"
+        )
+
+    def test_ci_and_check_docstrings_have_no_stale_stage_counts(self) -> None:
+        """scripts/ci.py and scripts/check.py docstrings must not claim pre-Rust stage counts."""
+        import check
+        import ci
+
+        ci_doc = ci.__doc__ or ""
+        check_doc = check.main.__doc__ or ""
+        assert "17 stages" not in ci_doc
+        assert "stages 1-7" not in check_doc
