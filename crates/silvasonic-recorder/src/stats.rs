@@ -13,13 +13,11 @@ struct Inner {
     total_promoted: u64,
     total_bytes: u64,
     total_errors: u64,
-    total_not_durable: u64,
     total_overruns: u64,
 
     interval_promoted: u64,
     interval_bytes: u64,
     interval_errors: u64,
-    interval_not_durable: u64,
     interval_overruns: u64,
     interval_sync_max_s: f64,
     interval_size_min: Option<u64>,
@@ -60,7 +58,6 @@ impl RecordingStats {
         filename: &str,
         file_size_bytes: u64,
         sync_s: f64,
-        durable: bool,
     ) {
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let in_startup = uptime_s < self.startup_duration_s;
@@ -68,10 +65,6 @@ impl RecordingStats {
         let total = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.total_promoted += 1;
-            if !durable {
-                g.total_not_durable += 1;
-                g.interval_not_durable += 1;
-            }
             if sync_s > g.interval_sync_max_s {
                 g.interval_sync_max_s = sync_s;
             }
@@ -98,7 +91,6 @@ impl RecordingStats {
                     ("size_bytes", json!(file_size_bytes)),
                     ("total", json!(total)),
                     ("sync_s", json!((sync_s * 1000.0).round() / 1000.0)),
-                    ("durable", json!(durable)),
                 ],
             );
         } else {
@@ -174,13 +166,6 @@ impl RecordingStats {
             .total_overruns
     }
 
-    pub fn total_not_durable(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .total_not_durable
-    }
-
     pub fn short_segments_json(&self) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = Map::new();
@@ -245,8 +230,6 @@ impl RecordingStats {
                 g.total_errors,
                 g.stream_promoted.clone(),
                 g.interval_sync_max_s,
-                g.interval_not_durable,
-                g.total_not_durable,
                 g.interval_overruns,
                 g.total_overruns,
                 g.interval_short.clone(),
@@ -256,7 +239,6 @@ impl RecordingStats {
 
             g.interval_short.clear();
             g.interval_overruns = 0;
-            g.interval_not_durable = 0;
             g.interval_sync_max_s = 0.0;
             g.interval_promoted = 0;
             g.interval_bytes = 0;
@@ -281,8 +263,6 @@ impl RecordingStats {
             total_errors,
             streams,
             sync_max_s,
-            interval_not_durable,
-            total_not_durable,
             interval_overruns,
             total_overruns,
             interval_short,
@@ -314,8 +294,6 @@ impl RecordingStats {
                 ("uptime_s", json!(uptime_s)),
                 ("streams", json!(streams)),
                 ("sync_max_s", json!((sync_max_s * 1000.0).round() / 1000.0)),
-                ("interval_not_durable", json!(interval_not_durable)),
-                ("total_not_durable", json!(total_not_durable)),
                 ("interval_overruns", json!(interval_overruns)),
                 ("total_overruns", json!(total_overruns)),
                 ("interval_short_segments", json!(interval_short)),
@@ -334,7 +312,6 @@ impl RecordingStats {
                 ("total_promoted", json!(g.total_promoted)),
                 ("total_bytes", json!(g.total_bytes)),
                 ("total_errors", json!(g.total_errors)),
-                ("total_not_durable", json!(g.total_not_durable)),
                 ("total_overruns", json!(g.total_overruns)),
                 ("total_short_segments", json!(g.total_short)),
                 ("total_missing_s", json!(g.total_missing_s)),
@@ -356,7 +333,6 @@ impl RecordingStats {
 pub struct StatsSnapshot {
     pub total_promoted: u64,
     pub total_overruns: u64,
-    pub total_not_durable: u64,
     pub short_segments_json: Value,
 }
 
@@ -378,7 +354,6 @@ impl RecordingStats {
         StatsSnapshot {
             total_promoted: g.total_promoted,
             total_overruns: g.total_overruns,
-            total_not_durable: g.total_not_durable,
             short_segments_json: Value::Object(map),
         }
     }
@@ -394,8 +369,8 @@ mod tests {
         assert_eq!(stats.total_promoted(), 0);
         assert_eq!(stats.total_overruns(), 0);
 
-        stats.record_promotion("raw", "seg0.flac", 1000, 0.005, true);
-        stats.record_promotion("processed", "seg0.flac", 400, 0.010, false);
+        stats.record_promotion("raw", "seg0.flac", 1000, 0.005);
+        stats.record_promotion("processed", "seg0.flac", 400, 0.010);
         assert_eq!(stats.total_promoted(), 2);
 
         stats.record_overrun(0);
@@ -410,7 +385,7 @@ mod tests {
 
         stats.record_error("raw", "seg1.flac", "rename failed");
         std::thread::sleep(std::time::Duration::from_millis(15));
-        stats.record_promotion("raw", "seg2.flac", 2000, 0.002, true);
+        stats.record_promotion("raw", "seg2.flac", 2000, 0.002);
         assert_eq!(stats.total_promoted(), 3);
         stats.emit_final_summary();
     }

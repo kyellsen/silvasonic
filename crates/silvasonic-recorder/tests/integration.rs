@@ -3269,7 +3269,6 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             final_name: target.clone(),
             size_bytes: std::fs::metadata(&part).unwrap().len(),
             seq: 0,
-            awaiting_ticket: None,
         });
         assert!(mover.finish_and_wait_until(std::time::Instant::now() + Duration::from_secs(5)));
         assert!(std::fs::read_dir(ws.join("data/raw"))
@@ -3311,7 +3310,6 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
             final_name: target.clone(),
             size_bytes: std::fs::metadata(&part).unwrap().len(),
             seq: 0,
-            awaiting_ticket: None,
         });
         assert!(mover.finish_and_wait_until(std::time::Instant::now() + Duration::from_secs(5)));
         assert_eq!(file_syncs.load(Ordering::SeqCst), 1);

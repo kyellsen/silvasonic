@@ -53,9 +53,9 @@ impl ActiveConfigMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum AwaitingKey {
-    Ticket(u64),
-    Segment { run_id: String, seq: u64 },
+struct AwaitingSegmentKey {
+    run_id: String,
+    seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -81,8 +81,7 @@ struct StatusInner {
     ring_fill_pct: f64,
     ring_overruns: u64,
     dropped_gap_markers: u64,
-    next_awaiting_ticket: u64,
-    awaiting_promotion: BTreeMap<AwaitingKey, AwaitingEntry>,
+    awaiting_promotion: BTreeMap<AwaitingSegmentKey, AwaitingEntry>,
     failed_syncs: u64,
     rescued_damaged_segments: u64,
     rescued_replaced_frames: u64,
@@ -116,7 +115,6 @@ impl StatusTracker {
                 ring_fill_pct: 0.0,
                 ring_overruns: 0,
                 dropped_gap_markers: 0,
-                next_awaiting_ticket: 1,
                 awaiting_promotion: BTreeMap::new(),
                 failed_syncs: 0,
                 rescued_damaged_segments: 0,
@@ -254,34 +252,6 @@ impl StatusTracker {
         g.active_workspace.clone()
     }
 
-    /// Record a closed segment handed to a mover and awaiting promotion into `data/` (R9).
-    /// Returns a ticket id to pass to [`complete_awaiting_promotion`] once the mover finishes with it.
-    pub fn register_awaiting_promotion(&self) -> u64 {
-        self.register_awaiting_promotion_at(Instant::now())
-    }
-
-    pub fn register_awaiting_promotion_at(&self, enqueued_at: Instant) -> u64 {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ticket = g.next_awaiting_ticket;
-        g.next_awaiting_ticket = g.next_awaiting_ticket.wrapping_add(1).max(1);
-        g.awaiting_promotion.insert(
-            AwaitingKey::Ticket(ticket),
-            AwaitingEntry {
-                workspace: None,
-                enqueued_at,
-                pending_streams: 1,
-            },
-        );
-        ticket
-    }
-
-    /// Remove a previously registered awaiting-promotion ticket once the mover has promoted
-    /// or finished handling that segment (R9).
-    pub fn complete_awaiting_promotion(&self, ticket: u64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.awaiting_promotion.remove(&AwaitingKey::Ticket(ticket));
-    }
-
     /// Record one enabled stream of closed segment `(run_id, seq)` handed to a mover (R9 / F7).
     ///
     /// Dual-stream segments (`raw` + `processed`) share a single `(run_id, seq)` entry so
@@ -293,9 +263,18 @@ impl StatusTracker {
         run_id: &str,
         seq: u64,
     ) {
-        let now = Instant::now();
+        self.register_segment_awaiting_promotion_at(workspace, run_id, seq, Instant::now());
+    }
+
+    pub fn register_segment_awaiting_promotion_at(
+        &self,
+        workspace: Option<PathBuf>,
+        run_id: &str,
+        seq: u64,
+        enqueued_at: Instant,
+    ) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = AwaitingKey::Segment {
+        let key = AwaitingSegmentKey {
             run_id: run_id.to_string(),
             seq,
         };
@@ -311,7 +290,7 @@ impl StatusTracker {
                     key,
                     AwaitingEntry {
                         workspace,
-                        enqueued_at: now,
+                        enqueued_at,
                         pending_streams: 1,
                     },
                 );
@@ -322,7 +301,7 @@ impl StatusTracker {
     /// Mark one enabled stream of closed segment `(run_id, seq)` finished in its mover (R9 / F7).
     pub fn complete_segment_awaiting_promotion(&self, run_id: &str, seq: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let key = AwaitingKey::Segment {
+        let key = AwaitingSegmentKey {
             run_id: run_id.to_string(),
             seq,
         };
@@ -336,12 +315,6 @@ impl StatusTracker {
         if remove {
             g.awaiting_promotion.remove(&key);
         }
-    }
-
-    /// Clear unscoped awaiting-promotion tickets (e.g. legacy ticket callers).
-    pub fn clear_awaiting_promotion(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.awaiting_promotion.retain(|_, e| e.workspace.is_some());
     }
 
     /// Current number of closed segments awaiting promotion into `data/` in the active workspace (R9).
@@ -459,7 +432,6 @@ impl StatusTracker {
 
         let segments_promoted = stats_snap.total_promoted;
         let overruns = stats_snap.total_overruns;
-        let not_durable = stats_snap.total_not_durable;
         let short_segments = stats_snap.short_segments_json;
 
         let (healthy, live, component_details) = match snap.state {
@@ -515,7 +487,6 @@ impl StatusTracker {
         recording_meta.insert("ring_overruns".to_string(), json!(snap.ring_overruns));
         recording_meta.insert("ring_fill_pct".to_string(), json!(snap.ring_fill_pct));
         recording_meta.insert("short_segments".to_string(), short_segments);
-        recording_meta.insert("not_durable_promotions".to_string(), json!(not_durable));
         recording_meta.insert("awaiting_promotion".to_string(), json!(awaiting_promotion));
         recording_meta.insert(
             "oldest_awaiting_promotion_s".to_string(),
@@ -944,8 +915,8 @@ pub fn build_golden_status_docs() -> [(String, ServiceStatusDoc); 3] {
     // 1. Recording golden
     let t_rec = StatusTracker::new(instance_id.clone(), 1);
     let s_rec = RecordingStats::new(0.0, 3600.0);
-    s_rec.record_promotion("raw", "seg0.flac", 3_921_024, 0.012, true);
-    s_rec.record_promotion("processed", "seg0.flac", 412_000, 0.006, true);
+    s_rec.record_promotion("raw", "seg0.flac", 3_921_024, 0.012);
+    s_rec.record_promotion("processed", "seg0.flac", 412_000, 0.006);
     t_rec.set_recording(active_cfg.clone());
     t_rec.record_segment_promoted(Some("2027-01-01T06:29:50Z".to_string()));
     t_rec.set_ring_metrics(4.2, 0);
@@ -989,8 +960,8 @@ pub fn build_golden_status_docs() -> [(String, ServiceStatusDoc); 3] {
     // 3. Stopped golden (stall after recording)
     let t_stopped = StatusTracker::new(instance_id, 3);
     let s_stopped = RecordingStats::new(0.0, 3600.0);
-    s_stopped.record_promotion("raw", "seg0.flac", 3_921_024, 0.011, true);
-    s_stopped.record_promotion("processed", "seg0.flac", 412_000, 0.005, true);
+    s_stopped.record_promotion("raw", "seg0.flac", 3_921_024, 0.011);
+    s_stopped.record_promotion("processed", "seg0.flac", 412_000, 0.005);
     s_stopped.record_overrun(1);
     s_stopped.record_short("raw", 0.25);
     t_stopped.set_recording(active_cfg);

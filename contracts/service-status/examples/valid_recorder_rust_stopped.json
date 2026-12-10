@@ -26,7 +26,6 @@
       "failed_syncs": 0,
       "format": "flac",
       "last_promoted_age_s": 10.0,
-      "not_durable_promotions": 0,
       "oldest_awaiting_promotion_s": null,
       "overruns": 1,
       "processed_enabled": true,

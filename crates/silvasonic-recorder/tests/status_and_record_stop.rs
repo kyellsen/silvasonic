@@ -80,8 +80,8 @@ fn assert_status_invariants(doc: &silvasonic_recorder::contracts::ServiceStatusD
     let live = doc.health["live"].as_bool().unwrap();
     assert_eq!(live, rec.state != RecorderState::Stopped);
 
-    // Invariant 3: meta.recording.active == (state == recording), NO forbidden keys,
-    // and RecordingStats counters never tear across locks (not_durable <= segments_promoted,
+    // Invariant 3: meta.recording.active == (state == recording), NO forbidden or retired keys,
+    // and RecordingStats counters never tear across locks (overruns <= segments_promoted,
     // last_segment_at.is_some() ==> segments_promoted >= 1).
     let rec_meta = doc.meta["recording"].as_object().unwrap();
     assert_eq!(
@@ -89,11 +89,15 @@ fn assert_status_invariants(doc: &silvasonic_recorder::contracts::ServiceStatusD
         rec.state == RecorderState::Recording
     );
     let promoted = rec_meta["segments_promoted"].as_u64().unwrap();
-    let not_durable = rec_meta["not_durable_promotions"].as_u64().unwrap();
+    let overruns = rec_meta["overruns"].as_u64().unwrap();
     assert_eq!(promoted, rec.segments_promoted);
     assert!(
-        not_durable <= promoted,
-        "torn RecordingStats snapshot: not_durable_promotions ({not_durable}) > segments_promoted ({promoted})"
+        overruns <= promoted,
+        "torn RecordingStats snapshot: overruns ({overruns}) > segments_promoted ({promoted})"
+    );
+    assert!(
+        !rec_meta.contains_key("not_durable_promotions"),
+        "retired key not_durable_promotions must not appear in status.json"
     );
     if rec.last_segment_at.is_some() {
         assert!(
@@ -148,7 +152,7 @@ fn a4_concurrent_state_flipper_never_produces_mixed_status_document() {
     let done = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(std::sync::Barrier::new(3));
 
-    // Thread 1 (Mutator): rapidly flips StatusTracker state and records non-durable promotions
+    // Thread 1 (Mutator): rapidly flips StatusTracker state and records promotions + overruns
     // concurrently while Thread 2 builds snapshots (fixed iteration count, zero sleeps, A-4).
     let t_mut = Arc::clone(&tracker);
     let s_mut = Arc::clone(&stats);
@@ -161,7 +165,8 @@ fn a4_concurrent_state_flipper_never_produces_mixed_status_document() {
                 0 => t_mut.set_standby(RecorderStatusReason::NoConfig, None, None),
                 1 => {
                     t_mut.set_recording(sample_cfg_meta(3));
-                    s_mut.record_promotion("raw", "seg.flac", 1024, 0.01, false);
+                    s_mut.record_promotion("raw", "seg.flac", 1024, 0.01);
+                    s_mut.record_overrun(1);
                     t_mut.record_segment_promoted(Some("2027-01-01T06:30:00Z".to_string()));
                 }
                 2 => {
@@ -287,15 +292,15 @@ fn a3_process_counters_survive_in_process_reinitialization() {
     let stats = RecordingStats::new(60.0, 60.0);
 
     tracker.set_recording(sample_cfg_meta(1));
-    stats.record_promotion("raw", "seg0.flac", 10_000, 0.01, true);
-    stats.record_promotion("processed", "seg0.flac", 2_000, 0.01, false);
+    stats.record_promotion("raw", "seg0.flac", 10_000, 0.01);
+    stats.record_promotion("processed", "seg0.flac", 2_000, 0.01);
     stats.record_overrun(2);
     stats.record_short("raw", 0.25);
     tracker.record_segment_promoted(Some("2027-01-01T06:30:00Z".to_string()));
     tracker.add_frames_dropped(480);
     tracker.set_ring_metrics(12.5, 3);
     tracker.set_dropped_gap_markers(1);
-    let ticket = tracker.register_awaiting_promotion();
+    tracker.register_segment_awaiting_promotion(None, "aaaa0001", 0);
     tracker.inc_failed_syncs();
     tracker.record_rescue_report(&RescueReport {
         rescued_damaged_segments: 1,
@@ -328,7 +333,6 @@ fn a3_process_counters_survive_in_process_reinitialization() {
     assert_eq!(meta_rec["overruns"], 2);
     assert_eq!(meta_rec["ring_overruns"], 5);
     assert_eq!(meta_rec["dropped_gap_markers"], 2);
-    assert_eq!(meta_rec["not_durable_promotions"], 1);
     assert_eq!(meta_rec["awaiting_promotion"], 1);
     assert!(
         meta_rec["oldest_awaiting_promotion_s"].as_f64().is_some(),
@@ -346,7 +350,6 @@ fn a3_process_counters_survive_in_process_reinitialization() {
         "failed_syncs",
         "format",
         "last_promoted_age_s",
-        "not_durable_promotions",
         "oldest_awaiting_promotion_s",
         "overruns",
         "processed_enabled",
@@ -369,13 +372,13 @@ fn a3_process_counters_survive_in_process_reinitialization() {
         meta_rec.keys().map(String::as_str).collect();
     assert_eq!(
         actual_keys, expected_keys,
-        "meta.recording keys must match the exact Ruling S-1 R9 set (no retired marker keys)"
+        "meta.recording keys must match the exact Ruling S-1 R9 set (no retired marker/non-durable keys)"
     );
     assert_eq!(meta_rec["rescued_damaged_segments"], 1);
     assert_eq!(meta_rec["rescued_replaced_frames"], 1024);
     assert_eq!(meta_rec["short_segments"]["raw"]["count"], 1);
 
-    tracker.complete_awaiting_promotion(ticket);
+    tracker.complete_segment_awaiting_promotion("aaaa0001", 0);
     let doc2 = tracker.build_status_doc(&stats, json!({}), 1_798_785_105.0, true, None);
     let meta_rec2 = doc2.meta["recording"].as_object().unwrap();
     assert_eq!(meta_rec2["awaiting_promotion"], 0);
@@ -390,8 +393,18 @@ fn r9_status_reports_awaiting_promotion_age_and_failed_syncs_from_same_snapshot(
     let tracker = StatusTracker::new("0869-0389-00000000R900".to_string(), 1);
     let stats = RecordingStats::new(0.0, 3600.0);
     let now = Instant::now();
-    let t_old = tracker.register_awaiting_promotion_at(now - Duration::from_secs(12));
-    let t_new = tracker.register_awaiting_promotion_at(now - Duration::from_secs(3));
+    tracker.register_segment_awaiting_promotion_at(
+        None,
+        "aaaa0009",
+        0,
+        now - Duration::from_secs(12),
+    );
+    tracker.register_segment_awaiting_promotion_at(
+        None,
+        "aaaa0009",
+        1,
+        now - Duration::from_secs(3),
+    );
     tracker.inc_failed_syncs();
     tracker.inc_failed_syncs();
 
@@ -407,8 +420,8 @@ fn r9_status_reports_awaiting_promotion_age_and_failed_syncs_from_same_snapshot(
     );
     assert_eq!(rec["failed_syncs"], 2);
 
-    // Completing the oldest ticket shifts oldest_awaiting_promotion_s to the newer ticket (~3s).
-    tracker.complete_awaiting_promotion(t_old);
+    // Completing the oldest segment shifts oldest_awaiting_promotion_s to the newer segment (~3s).
+    tracker.complete_segment_awaiting_promotion("aaaa0009", 0);
     let doc2 = tracker.build_status_doc(&stats, json!({}), 1_798_785_201.0, true, None);
     let rec2 = doc2.meta["recording"].as_object().unwrap();
     assert_eq!(rec2["awaiting_promotion"], 1);
@@ -418,8 +431,8 @@ fn r9_status_reports_awaiting_promotion_age_and_failed_syncs_from_same_snapshot(
         "expected oldest_awaiting_promotion_s around 3s, got {next_oldest}"
     );
 
-    // Completing the last ticket returns awaiting_promotion=0 and oldest_awaiting_promotion_s=null.
-    tracker.complete_awaiting_promotion(t_new);
+    // Completing the last segment returns awaiting_promotion=0 and oldest_awaiting_promotion_s=null.
+    tracker.complete_segment_awaiting_promotion("aaaa0009", 1);
     let doc3 = tracker.build_status_doc(&stats, json!({}), 1_798_785_202.0, true, None);
     let rec3 = doc3.meta["recording"].as_object().unwrap();
     assert_eq!(rec3["awaiting_promotion"], 0);
@@ -478,7 +491,7 @@ fn record_stop_maps_every_systemd_result_and_preserves_same_start_stopped_status
     let sc1 = bump_start_count(runtime, id).unwrap();
     let tracker = StatusTracker::new(id.to_string(), sc1);
     let stats = RecordingStats::new(60.0, 60.0);
-    stats.record_promotion("raw", "seg0.flac", 1000, 0.01, true);
+    stats.record_promotion("raw", "seg0.flac", 1000, 0.01);
     tracker.set_recording(sample_cfg_meta(5));
     let rec_doc = tracker.build_status_doc(&stats, json!({}), 1_798_785_010.0, true, None);
     write_status_doc(runtime, &rec_doc).unwrap();

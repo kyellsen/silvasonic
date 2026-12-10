@@ -2625,7 +2625,7 @@ fn d1_in_process_reload_with_21000_journal_lines_opens_zero_journal_files() {
             capture_error_file: None,
             exit_deadline_ms: 5_000,
             oneshot_segments: None,
-            sync_check_delay_ms: 0,
+            ..Default::default()
         },
     };
 
@@ -2795,7 +2795,7 @@ fn r4_f3_journal_completion_thread_sets_absolute_nice_10() {
             capture_error_file: None,
             exit_deadline_ms: 5_000,
             oneshot_segments: None,
-            sync_check_delay_ms: 0,
+            ..Default::default()
         },
     };
 
@@ -2959,7 +2959,7 @@ fn r4_f7_first_watchdog_ping_strictly_precedes_first_journal_read_and_candidate_
             capture_error_file: None,
             exit_deadline_ms: 5_000,
             oneshot_segments: None,
-            sync_check_delay_ms: 0,
+            ..Default::default()
         },
     };
 
@@ -3582,7 +3582,7 @@ fn r11_5_reload_to_different_workspace_rescues_orphans_and_updates_status_while_
             capture_error_file: None,
             exit_deadline_ms: 5_000,
             oneshot_segments: None,
-            sync_check_delay_ms: 0,
+            ..Default::default()
         },
     };
 

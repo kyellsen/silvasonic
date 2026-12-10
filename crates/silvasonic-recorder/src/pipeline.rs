@@ -486,13 +486,11 @@ impl JournalWriter {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_idle(&self) -> bool {
         let g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         !g.worker_busy && g.queue.is_empty()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn begin_shutdown(&self) {
         let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         g.shutdown = true;
@@ -1060,7 +1058,7 @@ impl StreamWriter {
                     ..
                 } => {
                     status.complete_segment_awaiting_promotion(&mover_run_id, seq);
-                    stats.record_promotion(stream_name, &final_name, size_bytes, sync_s, true);
+                    stats.record_promotion(stream_name, &final_name, size_bytes, sync_s);
                     let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
                     acc.on_stream_resolved(
                         stream_name,
@@ -1472,7 +1470,6 @@ impl StreamWriter {
                 final_name: seg.final_name,
                 size_bytes,
                 seq: promoted_seq,
-                awaiting_ticket: None,
             },
             &self.run_id,
         );

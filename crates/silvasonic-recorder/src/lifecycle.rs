@@ -670,9 +670,6 @@ pub fn run_lifecycle_with_hooks(
             break EXIT_WRITE_FAILED;
         }
 
-        if !same_ws {
-            status.clear_awaiting_promotion();
-        }
         status.set_active_workspace(Some(session_cfg.workspace.clone()));
         if let Ok(mut rc) = resources.try_lock() {
             rc.set_storage_probe_path(session_cfg.workspace.clone());
