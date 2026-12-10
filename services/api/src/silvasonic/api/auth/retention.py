@@ -38,6 +38,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from silvasonic.api.auth.audit import audit_refusal_clause
 from silvasonic.api.auth.sessions import SESSION_IDLE_TTL
@@ -49,7 +50,7 @@ from silvasonic.core.database.models.auth import (
     TrustedDevice,
 )
 from silvasonic.core.database.session import READ_SNAPSHOT
-from sqlalchemy import Executable, delete, func, select
+from sqlalchemy import Executable, column, delete, literal, select, tuple_
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -191,42 +192,38 @@ async def _delete_in_batches(
 
 async def _prune_to_row_cap(
     writers: async_sessionmaker[AsyncSession],
-    count_stmt: Executable,
-    delete_stmt_factory: Callable[[int], Executable],
+    boundary_stmt: Executable,
+    delete_stmt_factory: Callable[[tuple[Any, Any]], Executable],
     *,
     max_rows: int,
     batch_size: int,
     batch_pause_s: float,
 ) -> int:
-    """Enforce a clock-independent row cap in short batches with a lock-free pre-check."""
+    """Enforce a clock-independent row cap anchored to a snapshot boundary row.
+
+    Reads the newest row to prune once under ``READ_SNAPSHOT`` outside the
+    write lock, then deletes only rows at or before that boundary in short
+    ``BEGIN IMMEDIATE`` batches.  Overlapping pruning runs therefore never
+    delete below *max_rows*, and no counting ``SELECT`` executes under the
+    write lock.
+    """
     _validate_batch_options(batch_size, batch_pause_s)
     _validate_max_rows(max_rows)
 
     async with writers() as read_db:
         await read_db.connection(execution_options={READ_SNAPSHOT: True})
-        current_count = int((await read_db.execute(count_stmt)).scalar_one())
+        boundary_row = (await read_db.execute(boundary_stmt)).first()
 
-    if current_count <= max_rows:
+    if boundary_row is None:
         return 0
 
-    remaining = current_count - max_rows
-    cap_deleted = 0
-    while remaining > 0:
-        take = min(batch_size, remaining)
-        async with write(writers) as db:
-            result = await db.execute(
-                delete_stmt_factory(take),
-                execution_options={"synchronize_session": False},
-            )
-            assert isinstance(result, CursorResult)
-            deleted = max(0, int(result.rowcount or 0))
-        cap_deleted += deleted
-        remaining -= deleted
-        if deleted < take or remaining <= 0:
-            break
-        await asyncio.sleep(batch_pause_s)
-
-    return cap_deleted
+    stmt = delete_stmt_factory((boundary_row[0], boundary_row[1]))
+    return await _delete_in_batches(
+        writers,
+        stmt,
+        batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
+    )
 
 
 async def prune_expired_sessions(
@@ -374,13 +371,24 @@ async def prune_audit_log_cap(
 
     refusal_deleted = await _prune_to_row_cap(
         writers,
-        select(func.count()).select_from(AuditLog).where(refusal),
-        lambda take: delete(AuditLog).where(
+        select(AuditLog.occurred_at, AuditLog.id)
+        .where(refusal)
+        .order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc())
+        .offset(max_refusal_rows)
+        .limit(1),
+        lambda boundary: delete(AuditLog).where(
             AuditLog.id.in_(
                 select(AuditLog.id)
-                .where(refusal)
+                .where(
+                    refusal,
+                    tuple_(AuditLog.occurred_at, AuditLog.id)
+                    <= tuple_(
+                        literal(boundary[0], type_=AuditLog.occurred_at.type),
+                        literal(boundary[1], type_=AuditLog.id.type),
+                    ),
+                )
                 .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
-                .limit(take)
+                .limit(batch_size)
             )
         ),
         max_rows=max_refusal_rows,
@@ -390,13 +398,24 @@ async def prune_audit_log_cap(
 
     non_refusal_deleted = await _prune_to_row_cap(
         writers,
-        select(func.count()).select_from(AuditLog).where(non_refusal),
-        lambda take: delete(AuditLog).where(
+        select(AuditLog.occurred_at, AuditLog.id)
+        .where(non_refusal)
+        .order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc())
+        .offset(max_rows)
+        .limit(1),
+        lambda boundary: delete(AuditLog).where(
             AuditLog.id.in_(
                 select(AuditLog.id)
-                .where(non_refusal)
+                .where(
+                    non_refusal,
+                    tuple_(AuditLog.occurred_at, AuditLog.id)
+                    <= tuple_(
+                        literal(boundary[0], type_=AuditLog.occurred_at.type),
+                        literal(boundary[1], type_=AuditLog.id.type),
+                    ),
+                )
                 .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
-                .limit(take)
+                .limit(batch_size)
             )
         ),
         max_rows=max_rows,
@@ -414,12 +433,25 @@ async def prune_throttle_cap(
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Enforce clock-independent row cap on ``auth_throttle`` (oldest ``updated_at ASC`` first)."""
+    rowid_col = column("rowid")
     return await _prune_to_row_cap(
         writers,
-        select(func.count()).select_from(AuthThrottle),
-        lambda take: delete(AuthThrottle).where(
+        select(AuthThrottle.updated_at, rowid_col)
+        .order_by(AuthThrottle.updated_at.desc(), rowid_col.desc())
+        .offset(max_rows)
+        .limit(1),
+        lambda boundary: delete(AuthThrottle).where(
             AuthThrottle.key_hash.in_(
-                select(AuthThrottle.key_hash).order_by(AuthThrottle.updated_at.asc()).limit(take)
+                select(AuthThrottle.key_hash)
+                .where(
+                    tuple_(AuthThrottle.updated_at, rowid_col)
+                    <= tuple_(
+                        literal(boundary[0], type_=AuthThrottle.updated_at.type),
+                        literal(boundary[1]),
+                    )
+                )
+                .order_by(AuthThrottle.updated_at.asc(), rowid_col.asc())
+                .limit(batch_size)
             )
         ),
         max_rows=max_rows,
@@ -436,14 +468,25 @@ async def prune_trusted_devices_cap(
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Enforce clock-independent cap on ``trusted_devices`` (oldest ``created_at ASC`` first)."""
+    rowid_col = column("rowid")
     return await _prune_to_row_cap(
         writers,
-        select(func.count()).select_from(TrustedDevice),
-        lambda take: delete(TrustedDevice).where(
+        select(TrustedDevice.created_at, rowid_col)
+        .order_by(TrustedDevice.created_at.desc(), rowid_col.desc())
+        .offset(max_rows)
+        .limit(1),
+        lambda boundary: delete(TrustedDevice).where(
             TrustedDevice.token_hash.in_(
                 select(TrustedDevice.token_hash)
-                .order_by(TrustedDevice.created_at.asc())
-                .limit(take)
+                .where(
+                    tuple_(TrustedDevice.created_at, rowid_col)
+                    <= tuple_(
+                        literal(boundary[0], type_=TrustedDevice.created_at.type),
+                        literal(boundary[1]),
+                    )
+                )
+                .order_by(TrustedDevice.created_at.asc(), rowid_col.asc())
+                .limit(batch_size)
             )
         ),
         max_rows=max_rows,
