@@ -5,6 +5,7 @@
 // The picture comes from the station's route of the species (a detection
 // names no picture); its author and licence are on the species' page, two
 // steps away: the row opens the inspector, its *Species* button the page.
+import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
 import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import { formatConfidence } from "#lib/format/number.ts";
@@ -13,10 +14,10 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import ReviewBadge from "#lib/review/ReviewBadge.svelte";
-import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
+import { cachedSpeciesName, resolveSpeciesName } from "#lib/review/updates.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
-import { speciesDisplayName } from "#lib/species/name.ts";
+import { needsCategoryForItalic, speciesDisplayName } from "#lib/species/name.ts";
 import { speciesPictureUrl } from "#lib/species/picture.svelte.ts";
 
 let {
@@ -54,6 +55,19 @@ let name = $derived(
     soundClass,
   }),
 );
+
+// When common and scientific names are equal and the row is not already marked
+// as a sound class, look up the species' category once so biological species
+// without a common name turn italic reactively while sound classes stay upright.
+$effect(() => {
+  if (soundClass || !needsCategoryForItalic(detection)) return;
+  const id = detection.species_id;
+  const locale = i18n.locale;
+  if (untrack(() => cachedSpeciesName(id, locale)?.category !== undefined)) return;
+  const controller = new AbortController();
+  void resolveSpeciesName(id, locale, controller.signal);
+  return () => controller.abort();
+});
 </script>
 
 <button

@@ -8,7 +8,12 @@ vi.mock("$app/state", () => ({
 
 import DetectionRow from "#lib/components/DetectionRow.svelte";
 import DetectionDetails from "#lib/inspector/DetectionDetails.svelte";
-import { rememberSpecies, resolveSpeciesName } from "./updates.svelte.ts";
+import {
+  cachedSpeciesName,
+  forgetSpeciesCache,
+  rememberSpecies,
+  resolveSpeciesName,
+} from "./updates.svelte.ts";
 
 function detectionOf(
   overrides: Pick<Schemas["Detection"], "species_id" | "common_name" | "scientific_name">,
@@ -38,6 +43,7 @@ function detectionOf(
 }
 
 afterEach(() => {
+  forgetSpeciesCache();
   vi.restoreAllMocks();
 });
 
@@ -147,5 +153,59 @@ describe("species name resolution and detection display", () => {
     });
     expect(spy).toHaveBeenCalledTimes(1);
     expect(fetchAborted).toBe(false);
+    expect(cachedSpeciesName("dedupe-engine", "en")?.category).toBe("environment");
+  });
+
+  it("aborts the underlying request only when every waiter aborts, and retries cleanly after", async () => {
+    let calls = 0;
+    let firstAborted = false;
+    const spy = vi.spyOn(api, "GET").mockImplementation(((
+      _path: unknown,
+      init?: { signal?: AbortSignal },
+    ) => {
+      calls += 1;
+      const attempt = calls;
+      const signal = init?.signal;
+      if (attempt === 1) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              firstAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      }
+      return Promise.resolve({
+        data: {
+          id: "gryllus-campestris",
+          common_name: "Gryllus campestris",
+          scientific_name: "Gryllus campestris",
+          category: "insect",
+        } as Schemas["Species"],
+        response: new Response(null, { status: 200 }),
+      });
+    }) as typeof api.GET);
+
+    const a = new AbortController();
+    const b = new AbortController();
+    const first = resolveSpeciesName("gryllus-campestris", "en", a.signal);
+    const second = resolveSpeciesName("gryllus-campestris", "en", b.signal);
+    a.abort();
+    expect(await first).toBeNull();
+    expect(firstAborted).toBe(false);
+    b.abort();
+    expect(await second).toBeNull();
+    expect(firstAborted).toBe(true);
+
+    // A later caller starts a fresh request and populates the cache.
+    const third = await resolveSpeciesName("gryllus-campestris", "en");
+    expect(third?.category).toBe("insect");
+    expect(spy).toHaveBeenCalledTimes(2);
+    // Subsequent lookup reads from cache without calling the API.
+    expect((await resolveSpeciesName("gryllus-campestris", "en"))?.category).toBe("insect");
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 });

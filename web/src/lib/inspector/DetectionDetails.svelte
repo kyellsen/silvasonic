@@ -7,6 +7,7 @@ import AudioLines from "@lucide/svelte/icons/audio-lines";
 import Bird from "@lucide/svelte/icons/bird";
 import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
+import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
@@ -19,12 +20,12 @@ import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import DetectionReviewPanel from "#lib/review/DetectionReviewPanel.svelte";
-import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
+import { cachedSpeciesName, resolveSpeciesName } from "#lib/review/updates.svelte.ts";
 import { detectionCaption } from "#lib/shell/held.ts";
 import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
-import { speciesDisplayName } from "#lib/species/name.ts";
+import { needsCategoryForItalic, speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
 let { detection }: { detection: Schemas["Detection"] } = $props();
@@ -39,6 +40,18 @@ let name = $derived(
     category: cachedSpeciesName(detection.species_id, i18n.locale)?.category,
   }),
 );
+
+// Resolve the species' category when common and scientific names are equal so
+// biological species without a common name italicize while sound classes stay upright.
+$effect(() => {
+  if (!needsCategoryForItalic(detection)) return;
+  const id = detection.species_id;
+  const locale = i18n.locale;
+  if (untrack(() => cachedSpeciesName(id, locale)?.category !== undefined)) return;
+  const controller = new AbortController();
+  void resolveSpeciesName(id, locale, controller.signal);
+  return () => controller.abort();
+});
 
 function play(): void {
   if (!detection.clip_url) return;

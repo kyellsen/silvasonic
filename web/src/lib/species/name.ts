@@ -3,7 +3,9 @@
 // with its scientific name as `common_name` (Station API, Localisation): it is
 // shown once, set italic as a scientific name, never repeated. A sound class
 // (such as Engine, Human voice, or Power tools) shares one name for both fields
-// too, and stays upright rather than italicized as Latin taxonomy.
+// too, and stays upright rather than italicized as Latin taxonomy. When a
+// detection arrives without a category, a one-name entry stays upright until
+// its category is resolved from the Station API as an animal species.
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 
 const ANIMAL_SET = new Set<string>(ANIMAL_CATEGORIES);
@@ -17,6 +19,16 @@ export interface SpeciesDisplayName {
   secondary: string | null;
 }
 
+/** Whether common and scientific names are equal (or common is blank), so category decides italics. */
+export function needsCategoryForItalic(entry: {
+  common_name: string;
+  scientific_name: string;
+}): boolean {
+  const common = entry.common_name.trim();
+  const scientific = entry.scientific_name.trim();
+  return common === "" || common === scientific;
+}
+
 /** Splits a class's `common_name` and `scientific_name` for display. */
 export function speciesDisplayName(entry: {
   common_name: string;
@@ -26,13 +38,15 @@ export function speciesDisplayName(entry: {
 }): SpeciesDisplayName {
   const common = entry.common_name.trim();
   const scientific = entry.scientific_name.trim();
-  const isSoundClass =
-    entry.soundClass === true ||
-    (entry.category !== null && entry.category !== undefined && !ANIMAL_SET.has(entry.category));
+  const isAnimalSpecies =
+    entry.soundClass !== true &&
+    entry.category !== null &&
+    entry.category !== undefined &&
+    ANIMAL_SET.has(entry.category);
   if (common === "" || common === scientific) {
     return {
       primary: scientific || common,
-      scientificOnly: !isSoundClass,
+      scientificOnly: isAnimalSpecies,
       secondary: null,
     };
   }
