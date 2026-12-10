@@ -169,6 +169,9 @@ fn golden_cases_mel_power_and_segments_match_python() {
         }
     }
 
+    println!(
+        "golden_spectrogram_max_errors: mel_rel={max_rel_err:.3e}, segment_abs={max_seg_err:.3e}"
+    );
     assert!(max_rel_err <= 1e-4, "max mel rel err {max_rel_err:.3e}");
     assert!(max_seg_err <= 1e-4, "max segment err {max_seg_err:.3e}");
 }
@@ -183,13 +186,19 @@ fn reference_flac_segment_matches_original_bsgbat_golden_json() {
     // Python's test_golden.py checks against librosa original with atol=1e-5.
     let atol = 1e-5_f64;
 
+    let mut max_bin_mean_err = 0.0_f64;
+    let mut max_frame_mean_err = 0.0_f64;
+    let mut max_cell_err = 0.0_f64;
+
     for (b, &expected) in golden.segment_bin_mean.iter().enumerate() {
         let mean: f64 = (0..WINDOW_FRAMES)
             .map(|f| f64::from(seg[f * N_MELS + b]))
             .sum::<f64>()
             / (WINDOW_FRAMES as f64);
+        let err = (mean - f64::from(expected)).abs();
+        max_bin_mean_err = max_bin_mean_err.max(err);
         assert!(
-            (mean - f64::from(expected)).abs() <= atol,
+            err <= atol,
             "reference bin mean[{b}]: got {mean}, expected {expected}"
         );
     }
@@ -199,19 +208,26 @@ fn reference_flac_segment_matches_original_bsgbat_golden_json() {
             .map(|b| f64::from(seg[f * N_MELS + b]))
             .sum::<f64>()
             / (N_MELS as f64);
+        let err = (mean - f64::from(expected)).abs();
+        max_frame_mean_err = max_frame_mean_err.max(err);
         assert!(
-            (mean - f64::from(expected)).abs() <= atol,
+            err <= atol,
             "reference frame mean[{f}]: got {mean}, expected {expected}"
         );
     }
 
     for &(f, b, expected) in &golden.segment_cells {
         let got = seg[f * N_MELS + b];
+        let err = (f64::from(got) - f64::from(expected)).abs();
+        max_cell_err = max_cell_err.max(err);
         assert!(
-            (f64::from(got) - f64::from(expected)).abs() <= atol,
+            err <= atol,
             "reference segment[{f}, {b}]: got {got}, expected {expected}"
         );
     }
+    println!(
+        "reference_bsgbat_segment_max_errors: bin_mean={max_bin_mean_err:.3e}, frame_mean={max_frame_mean_err:.3e}, cells={max_cell_err:.3e}"
+    );
 }
 
 #[test]
