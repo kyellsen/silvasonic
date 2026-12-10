@@ -15,8 +15,8 @@
 
 *   **Path:** `<data_root>/config/recorder/<instance_id>.json` (default `/var/lib/silvasonic/config/recorder/<hardware_id>.json`), mode `0644`, owner `silvasonic:silvasonic`.
 *   **Atomic write:** The Controller writes to a sibling temporary file, fsyncs, and renames onto `<instance_id>.json`, bumping `revision` on every material change.
-*   **Activation gate:** `silvasonic-recorder@<instance_id>.service` carries `ConditionPathExists=/var/lib/silvasonic/config/recorder/%i.json`. When a microphone is disabled or unenrolled, the Controller removes the file (or moves it aside) and stops the unit.
-*   **Immutability:** A running Recorder never modifies its config file and never reloads mid-run. When `revision` changes, the Controller restarts the unit cleanly.
+*   **Activation gate:** `silvasonic-recorder@<instance_id>.service` carries `ConditionPathExists=/var/lib/silvasonic/config/recorder/%i.json`. When a microphone is disabled or unenrolled, the Controller removes the file (or moves it aside) and `silvasonic-reconcile.service` stops the unit.
+*   **Immutability:** A running Recorder never modifies its config file and never reloads mid-run. When `revision` changes, `silvasonic-reconcile.service` (triggered by `silvasonic-reconcile.path`) restarts the unit cleanly.
 
 ## 3. Semantics of Key Fields
 
@@ -29,9 +29,12 @@ Full field types, defaults, and bounds live in the generated schema; this sectio
     *   `usb_serial`: matches sysfs USB vendor ID, product ID, and serial number (`alsa_subdevice` defaults to `0`).
     *   `usb_port`: matches sysfs USB vendor ID, product ID, and physical USB bus path (for microphones without a unique serial).
     *   `alsa`: explicit ALSA capture device string (for non-USB cards and loopback/CI test rigs).
-*   **`audio`, `processing`, `stream`**: Reuse the exact `AudioConfig`, `ProcessingConfig`, and `StreamConfig` sections of `RecorderRuntimeConfig` ([ADR-0016](../../adr/0016-hybrid-yaml-db-profiles.md)), with `stream.segment_duration_s` capped at `1..60` s so every segment leaves at least 30 s of stall/write headroom inside `silvasonic-recorder@.service`'s `WatchdogSec=90s`.
+*   **`audio`, `processing`, `stream`**: Reuse the exact `AudioConfig`, `ProcessingConfig`, and `StreamConfig` sections of `RecorderRuntimeConfig` ([ADR-0016](../../adr/0016-hybrid-yaml-db-profiles.md)) with their plain bounds — `segment_duration_s` is decoupled from the watchdog.
 *   **`output_format` & `flac_compression_level`**: Choose between `"wav"` (current baseline) and `"flac"` (Rust Recorder / ADR-0051 proposed FLAC-first storage).
-*   **Operational intervals & watchdog invariant (K-07)** (`heartbeat_interval_s`, `ring_buffer_s`, `watchdog_stall_timeout_s`, `log_startup_s`, `log_summary_interval_s`): Optional fields carrying the defaults previously passed via `SILVASONIC_RECORDER_*` environment variables. `watchdog_stall_timeout_s` is bounded to `30..90` s (never exceeding systemd's `WatchdogSec=90s` ceiling) and **must satisfy `watchdog_stall_timeout_s >= stream.segment_duration_s + 10.0`** (K-07; enforced by Pydantic's model validator and required in Rust consumers because JSON Schema cannot express cross-field arithmetic). Any future profile needing `segment_duration_s > 60` s requires a per-instance systemd drop-in raising `WatchdogSec`.
+*   **Runtime supervision & buffer settings** (`heartbeat_interval_s`, `ring_buffer_s`, `stall_timeout_s`):
+    *   `heartbeat_interval_s`: seconds between `status.json` updates (`1..60` s, default `10.0`).
+    *   `ring_buffer_s`: in-memory capture ring buffer depth (`5..60` s, default `25`) that bridges disk-writer lag without declaring a capture stall (writer lag is reported in `status.json`).
+    *   `stall_timeout_s`: seconds without incoming audio frames from the capture device after which the Recorder finalises the open segment and exits for a systemd restart (`5..30` s, default `10.0`). systemd is the sole supervisor (`WatchdogSec=60s` upper bound narrowed at startup via `WATCHDOG_USEC` to `2 * stall_timeout_s`; `WATCHDOG=1` is sent while audio frames arrive, independent of segment promotion). No restart, back-off, check-interval, or per-segment logging fields belong in `RecorderConfig`.
 
 ## 4. Compatibility
 
