@@ -50,6 +50,8 @@ class AuthState {
   expiredOnWrite = $state(false);
   /** Failure recorded when `GET /auth/session` cannot be resolved after bounded retries. */
   checkError = $state<AuthCheckFailure | null>(null);
+  /** Failure recorded when `POST /auth/logout` fails so the UI reports it instead of hiding the session. */
+  logoutError = $state<AuthCheckFailure | null>(null);
   #checking: Promise<void> | null = null;
   #run = 0;
 
@@ -169,6 +171,7 @@ class AuthState {
     this.#run += 1;
     this.session = next;
     this.checkError = null;
+    this.logoutError = null;
     this.status = "authenticated";
     this.expired = false;
     this.expiredOnWrite = false;
@@ -179,9 +182,15 @@ class AuthState {
     this.#run += 1;
     this.session = null;
     this.checkError = null;
+    this.logoutError = null;
     this.expired = markExpired;
     this.expiredOnWrite = false;
     this.status = isAuthActive(station.info.data) ? "unauthenticated" : "disabled";
+  }
+
+  /** Dismisses a previously reported sign-out failure notice. */
+  dismissLogoutError(): void {
+    this.logoutError = null;
   }
 
   /** Leaves the draft-preserving write-expired state and moves to `/login`. */
@@ -211,11 +220,23 @@ class AuthState {
     if (hadSession) this.expired = true;
   }
 
-  /** Ends the current session on the station and clears local state. */
-  async logout(): Promise<ApiResult<unknown>> {
+  /**
+   * Ends the current session on the station; keeps local state and reports
+   * failure when the request failed (unreachable or 5xx) so the UI never shows
+   * the login page as if the server cookie were gone.
+   */
+  async logout(): Promise<boolean> {
+    this.logoutError = null;
     const result = await call(api.POST("/auth/logout"));
-    this.clearSession(false);
-    return result;
+    if (result.kind === "ok" || (result.kind === "problem" && result.problem.status === 401)) {
+      this.clearSession(false);
+      return true;
+    }
+    this.logoutError =
+      result.kind === "unreachable"
+        ? { kind: "unreachable" }
+        : { kind: "problem", problem: result.problem };
+    return false;
   }
 }
 

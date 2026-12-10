@@ -170,6 +170,26 @@ function onkeydown(event: KeyboardEvent): void {
         <div
           class="mx-auto w-full max-w-[1280px] px-4 pt-4 pb-16 md:px-[22px] md:pt-5 xl:px-7 xl:pt-6"
         >
+          {#if auth.logoutError}
+            <div
+              class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-danger-soft px-3.5 py-2.5 text-sm text-danger-text"
+              role="alert"
+              data-testid="logout-error"
+            >
+              <p>
+                {m.auth_logout_failed()} {authErrorText(auth.logoutError)}
+              </p>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onclick={() => auth.dismissLogoutError()}
+                data-testid="logout-error-dismiss"
+              >
+                {m.action_close()}
+              </Button>
+            </div>
+          {/if}
           {@render children()}
         </div>
       </main>
