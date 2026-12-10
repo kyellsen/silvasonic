@@ -40,7 +40,7 @@ function makeSession(
     last_used_at: "2026-12-09T11:30:00Z",
     expires_at: "2026-12-23T09:00:00Z",
     current: true,
-    client: { user_agent: "Firefox 132 on Linux", ip: "192.168.178.42" },
+    client: { user_agent: "Firefox 132 on Linux", ip: "198.51.100.42" },
   };
 }
 
@@ -220,7 +220,7 @@ test("account security manages password, active sessions, and API tokens", async
   const other: Schemas["Session"] = {
     ...makeSession(ADMIN_USER, "00000000-0000-4000-8000-000000000101"),
     current: false,
-    client: { user_agent: "Safari on iOS", ip: "192.168.178.99" },
+    client: { user_agent: "Safari on iOS", ip: "198.51.100.99" },
   };
   let sessions: Schemas["Session"][] = [current, other];
   let tokens: Schemas["ApiToken"][] = [];
@@ -449,7 +449,7 @@ test("admin manages users and views filtered audit log", async ({ page }) => {
       action: "user.created",
       target: { type: "user", id: "00000000-0000-4000-8000-000000000012" },
       outcome: "success",
-      client_ip: "192.168.178.42",
+      client_ip: "198.51.100.42",
       changes: { role: "operator" },
     },
     {
@@ -459,7 +459,7 @@ test("admin manages users and views filtered audit log", async ({ page }) => {
       action: "auth.login_failed",
       target: null,
       outcome: "failed",
-      client_ip: "192.168.178.88",
+      client_ip: "198.51.100.88",
       changes: null,
     },
   ];
