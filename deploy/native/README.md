@@ -52,7 +52,7 @@ Every path is scoped under `--root` (default `/`), and `systemctl`, `udevadm`, `
 | `install.py uninstall` | Stops and disables Recorder units and removes host files `install` placed outside `/opt`; keeps `/opt/silvasonic/releases/` and all station data. |
 | `install.py prune --keep N` | Removes older releases while never removing `current` or `previous`. |
 
-Exit codes: `0` success, `1` operational error, `2` CLI usage, `3` precondition failure, `4` verification failure, `5` rolling restart failure (automatic rollback completed).
+Exit codes: `0` success, `1` operational error, `2` CLI usage, `3` precondition failure, `4` verification failure, `5` rolling restart check failed (automatic rollback executed when a previous release existed; `rolled_back: false` on a fresh install).
 
 ---
 
