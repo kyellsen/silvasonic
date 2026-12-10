@@ -26,7 +26,8 @@ const TEXT_EXTS = new Set([
 
 const PRIVATE_IPV4 =
   /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b/g;
-const PRIVATE_IPV6 = /\b(?:f[cd][0-9a-f]{2}:|fe80:)[0-9a-f:]*\b/gi;
+const PRIVATE_IPV6 =
+  /(?<![0-9a-f:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:)+[0-9a-f]{0,4}(?![0-9a-z:])/gi;
 
 function walk(dir: string): string[] {
   const out: string[] = [];
