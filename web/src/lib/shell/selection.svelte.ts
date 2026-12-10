@@ -72,6 +72,13 @@ class SelectionState {
     panels.showInspector();
   }
 
+  /** Replaces the currently selected detection with the server's answer without toggling it off. */
+  updateDetection(detection: Schemas["Detection"]): void {
+    if (this.current?.kind === "detection" && this.current.detection.id === detection.id) {
+      this.current = { kind: "detection", detection };
+    }
+  }
+
   clear(): void {
     this.current = null;
   }
