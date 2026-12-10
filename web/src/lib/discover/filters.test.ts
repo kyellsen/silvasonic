@@ -20,6 +20,7 @@ import {
   parseFilters,
   reviewStateParam,
   roundConfidence,
+  soundClassRedirectGroup,
   speciesCategories,
   tabSearch,
   withFilters,
@@ -316,6 +317,16 @@ describe("the group across the tabs (R2 & R3)", () => {
     expect(isSoundClassCategory("mammal", custom)).toBe(true);
     expect(isSoundClassCategory("human", FIVE_CATEGORIES)).toBe(true);
     expect(isSoundClassCategory("bird", FIVE_CATEGORIES)).toBe(false);
+  });
+
+  it("redirects legacy species links at group=all to their sound-class group", () => {
+    expect(soundClassRedirectGroup("all", "environment", FIVE_CATEGORIES)).toBe("environment");
+    expect(soundClassRedirectGroup("all", "human", FIVE_CATEGORIES)).toBe("human");
+    expect(soundClassRedirectGroup("all", "other", FIVE_CATEGORIES)).toBe("other");
+    expect(soundClassRedirectGroup("all", "bird", FIVE_CATEGORIES)).toBeNull();
+    expect(soundClassRedirectGroup("environment", "environment", FIVE_CATEGORIES)).toBeNull();
+    expect(soundClassRedirectGroup("all", "mollusk", FIVE_CATEGORIES)).toBeNull();
+    expect(soundClassRedirectGroup("all", null, FIVE_CATEGORIES)).toBeNull();
   });
 
   it("reads contract categories and legacy birds/bats, anything unknown as all", () => {

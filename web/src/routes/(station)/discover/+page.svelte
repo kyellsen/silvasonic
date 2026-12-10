@@ -41,6 +41,7 @@ import {
   SORT_PARAM,
   SORTS,
   type Sort,
+  soundClassRedirectGroup,
   speciesCategories,
   withFilters,
 } from "#lib/discover/filters.ts";
@@ -65,6 +66,7 @@ import {
 import {
   publishDetectionUpdate,
   rememberSpecies,
+  resolveSpeciesName,
   subscribeDetectionUpdates,
 } from "#lib/review/updates.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -215,6 +217,31 @@ $effect(() => {
   void key;
   void categoriesKey;
   untrack(load);
+});
+
+// Older links (`/discover?species=engine`) arrive at `group=all`, where animal
+// categories exclude sound classes. When the animal species list lacks the
+// requested id, resolve its category and open it under its own group.
+$effect(() => {
+  if (filters.group !== "all" || !filters.species) return;
+  if (species.state.kind !== "ok") return;
+  const targetId = filters.species;
+  if (species.state.data.items.some((item) => item.id === targetId)) return;
+  const locale = i18n.locale;
+  const knownCategories = discoverCategories.items;
+  const controller = new AbortController();
+  void resolveSpeciesName(targetId, locale, controller.signal).then((resolved) => {
+    if (controller.signal.aborted) return;
+    const targetGroup = soundClassRedirectGroup(
+      filters.group,
+      resolved?.category,
+      knownCategories,
+    );
+    if (targetGroup && filters.species === targetId) {
+      void goto(hrefOf({ group: targetGroup }), { replaceState: true, reset: false });
+    }
+  });
+  return () => controller.abort();
 });
 
 // Keep loaded rows synchronized with single or bulk review answers from the server.
