@@ -589,6 +589,11 @@ def main() -> None:
         sys.exit(2)
 
     suite = positional[0]
+    if cov and suite not in _COV_SUITES:
+        supported = ", ".join(_COV_SUITES.keys())
+        print_error(f"--cov is not supported for '{suite}' (supported: {supported})")
+        sys.exit(2)
+
     exit_code = _COV_SUITES[suite](cov=cov) if suite in _COV_SUITES else SUITES[suite]()
     sys.exit(exit_code)
 
