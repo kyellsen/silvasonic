@@ -4,24 +4,58 @@
 import { expect, type Page, test } from "@playwright/test";
 import { asked, categoryOf, onPhone, playBack, recorded, type Schemas } from "./api.ts";
 
+const ANIMALS = ["bird", "bat", "mammal", "amphibian", "reptile", "fish", "insect", "arachnid"];
 const season = recorded.detections.season.items;
+const animalSeason = season.filter((item) => ANIMALS.includes(categoryOf(item.species_id) ?? ""));
 const FILTERED_NONE = "No detection in this range matches the filters.";
+const UNVALIDATED_NOTE = "No accuracy is published for this group; treat a detection as a hint.";
 
 function rows(page: Page) {
   return page.getByTestId("discover-detections").getByRole("button");
 }
 
-test("the list holds the detections of the range, newest first", async ({ page }, testInfo) => {
+async function pickGroup(page: Page, phone: boolean, name: string | RegExp): Promise<void> {
+  if (phone) {
+    await page.getByTestId("discover-groups-trigger").click();
+    const menu = page.getByTestId("discover-groups-menu");
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitemradio", { name }).click();
+  } else {
+    await page.getByTestId("discover-groups").getByRole("link", { name }).click();
+  }
+}
+
+async function expectNoHorizontalOverflow(page: Page): Promise<void> {
+  const overflow = await page.evaluate(() => {
+    const doc = document.documentElement;
+    const main = document.querySelector("main");
+    return {
+      doc: doc.scrollWidth - doc.clientWidth,
+      main: main ? main.scrollWidth - main.clientWidth : 0,
+    };
+  });
+  expect(overflow.doc).toBeLessThanOrEqual(0);
+  expect(overflow.main).toBeLessThanOrEqual(0);
+}
+
+test("the list holds the animal detections of the range, newest first, without sound classes", async ({
+  page,
+}, testInfo) => {
   const phone = onPhone(testInfo.project.name);
   await playBack(page);
   await page.goto("/discover?range=season");
-  await expect(rows(page)).toHaveCount(season.length);
-  await expect(rows(page).first()).toContainText(season[0]?.common_name ?? "");
+  await expect(rows(page)).toHaveCount(animalSeason.length);
+  await expect(rows(page).first()).toContainText(animalSeason[0]?.common_name ?? "");
+  const list = page.getByTestId("discover-detections");
+  await expect(list).not.toContainText("Engine");
+  await expect(list).not.toContainText("Human voice");
+  await expect(list).not.toContainText("Power tools");
   if (phone) {
     // The page follows the time range: the chip under the title sets it.
     await expect(page.getByTestId("range-chip")).toContainText("Season");
+    await expectNoHorizontalOverflow(page);
   } else {
-    await expect(rows(page).first()).toContainText(season[0]?.scientific_name ?? "");
+    await expect(rows(page).first()).toContainText(animalSeason[0]?.scientific_name ?? "");
     await expect(
       page.getByTestId("range-control").getByRole("radio", { name: "Season" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -36,48 +70,308 @@ test("a row opens in the details with its clip", async ({ page }, testInfo) => {
   const shown = page
     .getByTestId(phone ? "inspector-sheet" : "inspector")
     .getByTestId("detection-details");
-  await expect(shown).toContainText(season[3]?.common_name ?? "");
+  await expect(shown).toContainText(animalSeason[3]?.common_name ?? "");
   await expect(shown.getByRole("button", { name: "Play clip" })).toBeVisible();
 });
 
-test("an animal group shows the detections of its species", async ({ page }) => {
+test("the group switch follows the station's categories, sets sound classes apart, and marks unvalidated groups", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
   const ofBirds = season.filter((item) => categoryOf(item.species_id) === "bird");
+  const ofAmphibians = season.filter((item) => categoryOf(item.species_id) === "amphibian");
+  const ofHuman = season.filter((item) => categoryOf(item.species_id) === "human");
   await playBack(page);
   await page.goto("/discover?range=season");
-  await expect(rows(page)).toHaveCount(season.length);
+  await expect(rows(page)).toHaveCount(animalSeason.length);
+  await expect(page.getByTestId("unvalidated-notice")).toHaveCount(0);
 
   const groups = page.getByTestId("discover-groups");
-  const species = asked(page, "/species", { category: "bird", sort: "name" });
-  const detections = asked(page, "/detections", { category: "bird" });
-  await groups.getByRole("link", { name: "Birds" }).click();
-  await expect(page).toHaveURL(/[?&]group=birds\b/);
+  if (phone) {
+    await expect(groups).toHaveAttribute("data-mode", "menu");
+    await expect(page.getByTestId("discover-groups-trigger")).toContainText("All");
+    await expect(
+      page.getByTestId("discover-groups-trigger").getByTestId("group-unvalidated"),
+    ).toHaveCount(0);
+    await expectNoHorizontalOverflow(page);
+    await page.getByTestId("discover-groups-trigger").click();
+  } else {
+    await expect(groups).toHaveAttribute("data-mode", "bar");
+  }
+
+  const scope = phone ? page.getByTestId("discover-groups-menu") : groups;
+  const speciesItems = scope.getByTestId("discover-groups-species").locator("[data-group]");
+  const soundClassItems = scope
+    .getByTestId("discover-groups-sound-classes")
+    .locator("[data-group]");
+  await expect(speciesItems).toHaveCount(4);
+  await expect(soundClassItems).toHaveCount(2);
+  const speciesOrder = await speciesItems.evaluateAll((elements) =>
+    elements.map((el) => el.getAttribute("data-group")),
+  );
+  const soundClassOrder = await soundClassItems.evaluateAll((elements) =>
+    elements.map((el) => el.getAttribute("data-group")),
+  );
+  expect(speciesOrder).toEqual(["all", "bird", "amphibian", "insect"]);
+  expect(soundClassOrder).toEqual(["human", "environment"]);
+  await expect(scope.getByTestId("discover-groups-separator")).toBeVisible();
+  await expect(scope.locator('[data-group="bat"]')).toHaveCount(0);
+
+  // Benchmarked birds and "all" carry no unvalidated mark; unvalidated groups do.
+  await expect(scope.locator('[data-group="all"]').getByTestId("group-unvalidated")).toHaveCount(0);
+  await expect(scope.locator('[data-group="bird"]').getByTestId("group-unvalidated")).toHaveCount(
+    0,
+  );
+  for (const unvalidated of ["amphibian", "insect", "human", "environment"]) {
+    await expect(
+      scope.locator(`[data-group="${unvalidated}"]`).getByTestId("group-unvalidated"),
+    ).toHaveText("Unvalidated");
+  }
+
+  if (phone) {
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("discover-groups-menu")).toHaveCount(0);
+  }
+
+  // Choosing amphibians narrows the list with category=amphibian and shows the notice.
+  const species = asked(page, "/species", { category: "amphibian", sort: "name" });
+  const detections = asked(page, "/detections", { category: "amphibian" });
+  await pickGroup(page, phone, "Amphibians");
+  await expect(page).toHaveURL(/[?&]group=amphibian\b/);
   // Species names come in the language of the interface, here the tests' English.
   expect((await species).headers()["accept-language"]).toBe("en");
   await detections;
-  await expect(groups.getByRole("link", { name: "Birds" })).toHaveAttribute("aria-current", "true");
+  await expect(rows(page)).toHaveCount(ofAmphibians.length);
+  await expect(rows(page).first()).toContainText("European Tree Frog");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
+  if (phone) {
+    await expect(page.getByTestId("discover-groups-trigger")).toContainText("Amphibians");
+    await expect(
+      page.getByTestId("discover-groups-trigger").getByTestId("group-unvalidated"),
+    ).toHaveText("Unvalidated");
+    await expectNoHorizontalOverflow(page);
+  } else {
+    await expect(groups.locator('[data-group="amphibian"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  }
+
+  // Sound classes live under their own entry.
+  const humanReq = asked(page, "/detections", { category: "human" });
+  await pickGroup(page, phone, "Human sounds");
+  await expect(page).toHaveURL(/[?&]group=human\b/);
+  await humanReq;
+  await expect(rows(page)).toHaveCount(ofHuman.length);
+  await expect(rows(page).first()).toContainText("Human voice");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
+
+  // Benchmarked birds show no unvalidated notice.
+  const birdsReq = asked(page, "/detections", { category: "bird" });
+  await pickGroup(page, phone, "Birds");
+  await expect(page).toHaveURL(/[?&]group=bird\b/);
+  await birdsReq;
   await expect(rows(page)).toHaveCount(ofBirds.length);
   await expect(rows(page).first()).toContainText(ofBirds[0]?.common_name ?? "");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveCount(0);
 
-  // No bat was detected: the page asks for bats and says there are none.
-  const bats = asked(page, "/detections", { category: "bat" });
-  await groups.getByRole("link", { name: "Bats" }).click();
-  await bats;
+  // An address with legacy group=birds still opens birds.
+  const legacyBirds = asked(page, "/detections", { category: "bird" });
+  await page.goto("/discover?range=season&group=birds");
+  await legacyBirds;
+  await expect(rows(page)).toHaveCount(ofBirds.length);
+  if (phone) {
+    await expect(page.getByTestId("discover-groups-trigger")).toContainText("Birds");
+  } else {
+    await expect(groups.locator('[data-group="bird"]')).toHaveAttribute("aria-current", "true");
+  }
+
+  // An unheard category named in the address is shown and selected with the empty state.
+  const batsReq = asked(page, "/detections", { category: "bat" });
+  await page.goto("/discover?range=season&group=bat");
+  await batsReq;
   await expect(page.getByTestId("discover-none")).toHaveText(FILTERED_NONE);
+  if (phone) {
+    await expect(page.getByTestId("discover-groups-trigger")).toContainText("Bats");
+  } else {
+    await expect(groups.locator('[data-group="bat"]')).toHaveAttribute("aria-current", "true");
+  }
 
   await page.getByRole("link", { name: "Reset filters" }).click();
   await expect(page).toHaveURL(/\/discover\?range=season$/);
-  await expect(rows(page)).toHaveCount(season.length);
+  await expect(rows(page)).toHaveCount(animalSeason.length);
+  if (!phone) {
+    await expect(groups.locator('[data-group="bat"]')).toHaveCount(0);
+  }
+});
+
+test("when /stats/categories is refused (422 mixed models), Discover still offers groups and notes the failure", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const ofBirds = season.filter((item) => categoryOf(item.species_id) === "bird");
+  await playBack(page);
+  await page.route("**/api/v1/stats/categories*", (route) =>
+    route.fulfill({
+      status: 422,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#invalid_parameter",
+        title: "Invalid parameter",
+        status: 422,
+        code: "invalid_parameter",
+        detail:
+          "These counts come from 2 models of birdnet (birdnet-2.4, birdnet-plus-3.0); they are not added up. Choose with model_id.",
+      }),
+    }),
+  );
+
+  await page.goto("/discover?range=season");
+  const notice = page.getByTestId("discover-groups-fallback");
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveAttribute("role", "status");
+  if (phone) {
+    await expect(page.getByTestId("discover-groups")).toHaveAttribute("data-mode", "menu");
+    await expectNoHorizontalOverflow(page);
+  }
+
+  const birdsReq = asked(page, "/detections", { category: "bird" });
+  await pickGroup(page, phone, "Birds");
+  await birdsReq;
+  await expect(page).toHaveURL(/[?&]group=bird\b/);
+  await expect(rows(page)).toHaveCount(ofBirds.length);
+
+  await page.goto("/discover/species/hyla-arborea?range=season");
+  await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+});
+
+test("a transient /stats/categories failure recovers on switching tab or time range", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let fail = true;
+  await playBack(page);
+  await page.route("**/api/v1/stats/categories*", (route) => {
+    if (!fail) return route.fallback();
+    return route.fulfill({
+      status: 500,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#internal_error",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+      }),
+    });
+  });
+
+  await page.goto("/discover?range=season");
+  await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+
+  // Recovery when switching Discover tabs without leaving the Discover layout.
+  fail = false;
+  const byTab = asked(page, "/stats/categories", {});
+  await page.getByTestId("discover-tabs").getByRole("link", { name: "Species" }).click();
+  await byTab;
+  await expect(page.getByTestId("discover-groups-fallback")).toHaveCount(0);
+  if (phone) {
+    await page.getByTestId("discover-groups-trigger").click();
+    const menu = page.getByTestId("discover-groups-menu");
+    await expect(menu.getByTestId("discover-groups-species").locator("[data-group]")).toHaveCount(
+      4,
+    );
+    await expect(menu.locator('[data-group="bat"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+  } else {
+    const groups = page.getByTestId("discover-groups");
+    await expect(groups.getByTestId("discover-groups-species").locator("[data-group]")).toHaveCount(
+      4,
+    );
+    await expect(groups.locator('[data-group="bat"]')).toHaveCount(0);
+  }
+
+  // Recovery when changing the time range.
+  fail = true;
+  await page.goto("/discover?range=season");
+  await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+  fail = false;
+  const byRange = asked(page, "/stats/categories", {});
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+  await byRange;
+  await expect(page.getByTestId("discover-groups-fallback")).toHaveCount(0);
+});
+
+test("a species without a common name is shown once in italics, and its page notes an unvalidated group", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/discover?range=season&group=insect");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
+
+  const row = rows(page).first();
+  await expect(rows(page)).toHaveCount(1);
+  const rowText = (await row.textContent()) ?? "";
+  expect(rowText.split("Gryllus campestris")).toHaveLength(2);
+  await expect(row.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
+
+  await row.click();
+  const details = page
+    .getByTestId(phone ? "inspector-sheet" : "inspector")
+    .getByTestId("detection-details");
+  const heading = details.locator("h3");
+  await expect(heading).toHaveText("Gryllus campestris");
+  await expect(heading).toHaveClass(/\bitalic\b/);
+  expect(((await details.textContent()) ?? "").split("Gryllus campestris")).toHaveLength(2);
+
+  await page.goto("/discover/species/gryllus-campestris?range=season");
+  const h1 = page.getByRole("heading", { level: 1 });
+  await expect(h1).toHaveText("Gryllus campestris");
+  await expect(h1).toHaveClass(/\bitalic\b/);
+  await expect(page.getByTestId("species-scientific")).toHaveCount(0);
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
+
+  // Sound classes share one name too, but are not Latin species names: upright, never italic.
+  await page.goto("/discover/species/engine?range=season");
+  const engineH1 = page.getByRole("heading", { level: 1 });
+  await expect(engineH1).toHaveText("Engine");
+  await expect(engineH1).not.toHaveClass(/\bitalic\b/);
+  await expect(page.getByTestId("species-scientific")).toHaveCount(0);
+
+  await page.goto("/discover?range=season&group=environment");
+  const engineRow = rows(page).filter({ hasText: "Engine" }).first();
+  await expect(engineRow).toBeVisible();
+  await expect(engineRow.locator(".italic", { hasText: "Engine" })).toHaveCount(0);
+});
+
+test("an older link to one sound class opens under its group and shows its detections", async ({
+  page,
+}) => {
+  const ofEngines = season.filter((item) => item.species_id === "engine");
+  await playBack(page);
+  await page.goto("/discover?range=season&species=engine");
+  await expect(page).toHaveURL(/[?&]group=environment\b/);
+  await expect(page).toHaveURL(/[?&]species=engine\b/);
+  await expect(rows(page)).toHaveCount(ofEngines.length);
+  await expect(rows(page).first()).toContainText("Engine");
+  await expect(page.getByTestId("filter-species")).toHaveValue("engine");
+  await expect(page.getByTestId("unvalidated-notice")).toHaveText(UNVALIDATED_NOTE);
 });
 
 test("the filters are in the address and in the request, and survive a reload", async ({
   page,
 }) => {
-  const microphone = season[0]?.microphone_id ?? "";
-  const sure = season.filter((item) => item.confidence >= 0.7);
-  const engines = sure.filter((item) => item.species_id === "engine");
+  const microphone = animalSeason[0]?.microphone_id ?? "";
+  const sure = animalSeason.filter((item) => item.confidence >= 0.7);
+  const blackbirds = sure.filter((item) => item.species_id === "turdus-merula");
   await playBack(page);
   await page.goto("/discover?range=season");
-  await expect(rows(page)).toHaveCount(season.length);
+  await expect(rows(page)).toHaveCount(animalSeason.length);
 
   // The slider starts at the lower least confidence of the analyzers (bats 0.5).
   await expect(page.getByTestId("filter-confidence")).toHaveAttribute("min", "0.5");
@@ -95,27 +389,27 @@ test("the filters are in the address and in the request, and survive a reload", 
   await page.getByTestId("filter-microphone").selectOption(microphone);
   await request;
 
-  request = asked(page, "/detections", { species_id: "engine", microphone_id: microphone });
-  await page.getByTestId("filter-species").selectOption("engine");
+  request = asked(page, "/detections", { species_id: "turdus-merula", microphone_id: microphone });
+  await page.getByTestId("filter-species").selectOption("turdus-merula");
   await request;
-  await expect(rows(page)).toHaveCount(engines.length);
+  await expect(rows(page)).toHaveCount(blackbirds.length);
 
-  request = asked(page, "/detections", { species_id: "engine", sort: "started_at" });
+  request = asked(page, "/detections", { species_id: "turdus-merula", sort: "started_at" });
   await page.getByTestId("filter-sort").selectOption("oldest");
   await request;
 
   await page.reload();
-  await expect(page.getByTestId("filter-species")).toHaveValue("engine");
+  await expect(page.getByTestId("filter-species")).toHaveValue("turdus-merula");
   await expect(page.getByTestId("filter-microphone")).toHaveValue(microphone);
   await expect(page.getByTestId("filter-confidence")).toHaveValue("0.7");
   await expect(page.getByTestId("filter-confidence-value")).toHaveText("70% and above");
   await expect(page.getByTestId("filter-sort")).toHaveValue("oldest");
-  await expect(rows(page)).toHaveCount(engines.length);
+  await expect(rows(page)).toHaveCount(blackbirds.length);
 
   // The order is no filter: resetting keeps it.
   await page.getByRole("link", { name: "Reset filters" }).click();
   await expect(page).toHaveURL(/\/discover\?range=season&sort=oldest$/);
-  await expect(rows(page).first()).toContainText(season.at(-1)?.common_name ?? "");
+  await expect(rows(page).first()).toContainText(animalSeason.at(-1)?.common_name ?? "");
 });
 
 test("the next detections are read on demand and added to the list", async ({ page }) => {
@@ -154,7 +448,7 @@ test("a drag of the confidence slider reads the list once, when it lets go", asy
     if (url.pathname === "/api/v1/detections") lists.push(url.search);
   });
   await page.goto("/discover?range=season");
-  await expect(rows(page)).toHaveCount(season.length);
+  await expect(rows(page)).toHaveCount(animalSeason.length);
   const slider = page.getByTestId("filter-confidence");
   await slider.scrollIntoViewIfNeeded();
   const box = await slider.boundingBox();
@@ -193,7 +487,7 @@ test("the least confidence is a slider from the station's floor, read once it re
     if (url.pathname === "/api/v1/detections") lists.push(url.search);
   });
   await page.goto("/discover?range=season");
-  await expect(rows(page)).toHaveCount(season.length);
+  await expect(rows(page)).toHaveCount(animalSeason.length);
   const slider = page.getByTestId("filter-confidence");
   const value = page.getByTestId("filter-confidence-value");
   // It starts at the analyzers' least confidence today.
@@ -211,7 +505,9 @@ test("the least confidence is a slider from the station's floor, read once it re
   await expect(value).toHaveText("80% and above");
   await request;
   await expect(page).toHaveURL(/[?&]confidence=0\.8\b/);
-  await expect(rows(page)).toHaveCount(season.filter((item) => item.confidence >= 0.8).length);
+  await expect(rows(page)).toHaveCount(
+    animalSeason.filter((item) => item.confidence >= 0.8).length,
+  );
   await expect(slider).toHaveValue("0.8");
   expect(lists.slice(before).at(-1)).toContain("min_confidence=0.8");
 
@@ -225,7 +521,7 @@ test("the least confidence is a slider from the station's floor, read once it re
   await all;
   await expect(value).toHaveText("All");
   await expect(page).not.toHaveURL(/confidence=/);
-  await expect(rows(page)).toHaveCount(season.length);
+  await expect(rows(page)).toHaveCount(animalSeason.length);
 
   // Birds start at BirdNET's least confidence, a link below it keeps its value:
   // older detections may lie there, from before the threshold was raised.

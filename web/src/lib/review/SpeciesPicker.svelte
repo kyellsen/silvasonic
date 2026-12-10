@@ -9,6 +9,7 @@ import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import {
   cachedSpeciesName,
   rememberSpecies,
@@ -118,6 +119,7 @@ function pick(species: Schemas["Species"]): void {
     id: species.id,
     common_name: species.common_name,
     scientific_name: species.scientific_name,
+    category: species.category,
   };
   rememberSpecies([entry], i18n.locale);
   selectedId = species.id;
@@ -163,6 +165,7 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 let listboxOpen = $derived(!error && items.length > 0);
+let selectedName = $derived(selectedSpecies ? speciesDisplayName(selectedSpecies) : null);
 let activeOptionId = $derived.by(() => {
   const active = activeIndex >= 0 ? items[activeIndex] : undefined;
   return active ? `species-opt-${active.id}` : undefined;
@@ -203,12 +206,15 @@ let activeOptionId = $derived.by(() => {
     >
       <div class="min-w-0 flex-1">
         <span class="block text-xs text-muted-foreground">{m.review_species_selected()}</span>
-        <span class="block truncate font-medium">
-          {selectedSpecies?.common_name ?? selectedId}
+        <span
+          class="block truncate font-medium"
+          class:italic={selectedName?.scientificOnly ?? false}
+        >
+          {selectedName ? selectedName.primary : selectedId}
         </span>
-        {#if selectedSpecies && selectedSpecies.scientific_name !== selectedSpecies.common_name}
+        {#if selectedName?.secondary}
           <span class="block truncate text-xs text-muted-foreground italic">
-            {selectedSpecies.scientific_name}
+            {selectedName.secondary}
           </span>
         {/if}
       </div>
@@ -245,6 +251,7 @@ let activeOptionId = $derived.by(() => {
       {#each items as species, index (species.id)}
         {@const chosen = selectedId === species.id}
         {@const highlighted = index === activeIndex}
+        {@const optionName = speciesDisplayName(species)}
         <button
           id="species-opt-{species.id}"
           type="button"
@@ -262,10 +269,12 @@ let activeOptionId = $derived.by(() => {
           data-species-id={species.id}
         >
           <span class="min-w-0 flex-1">
-            <span class="block truncate font-medium">{species.common_name}</span>
-            {#if species.scientific_name !== species.common_name}
+            <span class="block truncate font-medium" class:italic={optionName.scientificOnly}>
+              {optionName.primary}
+            </span>
+            {#if optionName.secondary}
               <span class="block truncate text-xs text-muted-foreground italic">
-                {species.scientific_name}
+                {optionName.secondary}
               </span>
             {/if}
           </span>

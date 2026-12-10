@@ -76,7 +76,7 @@
       "stats": {
         "detection_count": 22,
         "first_detected_at": "2026-05-06T08:42:41.500000Z",
-        "last_detected_at": "2026-05-06T11:35:29.002000Z",
+        "last_detected_at": "2026-05-06T12:04:12Z",
         "max_confidence": 0.9987215399742126,
         "first_ever_detected_at": "2026-05-06T08:42:41.500000Z"
       }
@@ -88,7 +88,7 @@
       "common_names": {
         "en": "Engine"
       },
-      "category": "other",
+      "category": "environment",
       "analyzers": [
         "birdnet"
       ],
@@ -109,13 +109,13 @@
       }
     },
     {
-      "id": "human-non-vocal",
-      "scientific_name": "Human non-vocal",
-      "common_name": "Human non-vocal",
+      "id": "human-voice",
+      "scientific_name": "Human voice",
+      "common_name": "Human voice",
       "common_names": {
-        "en": "Human non-vocal"
+        "en": "Human voice"
       },
-      "category": "other",
+      "category": "human",
       "analyzers": [
         "birdnet"
       ],
@@ -161,7 +161,59 @@
         "max_confidence": 0.824822723865509,
         "first_ever_detected_at": "2026-05-06T10:25:15Z"
       }
+    },
+    {
+      "id": "hyla-arborea",
+      "scientific_name": "Hyla arborea",
+      "common_name": "European Tree Frog",
+      "common_names": {
+        "en": "European Tree Frog"
+      },
+      "category": "amphibian",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": null,
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": null,
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 4,
+        "first_detected_at": "2026-05-06T11:20:00Z",
+        "last_detected_at": "2026-05-06T12:15:10Z",
+        "max_confidence": 0.8412,
+        "first_ever_detected_at": "2026-05-06T11:20:00Z"
+      }
+    },
+    {
+      "id": "gryllus-campestris",
+      "scientific_name": "Gryllus campestris",
+      "common_name": "Gryllus campestris",
+      "common_names": {},
+      "category": "insect",
+      "analyzers": [
+        "birdnet"
+      ],
+      "description": null,
+      "descriptions": {},
+      "description_attribution": null,
+      "image_url": null,
+      "image_attribution": null,
+      "reference_url": null,
+      "conservation_status": null,
+      "watched": false,
+      "stats": {
+        "detection_count": 3,
+        "first_detected_at": "2026-05-06T11:10:00Z",
+        "last_detected_at": "2026-05-06T12:10:05Z",
+        "max_confidence": 0.7915,
+        "first_ever_detected_at": "2026-05-06T11:10:00Z"
+      }
     }
   ],
-  "next_cursor": "WyItZGV0ZWN0aW9uX2NvdW50IixbNSwiYnViby1idWJvIl1d"
+  "next_cursor": "WyItZGV0ZWN0aW9uX2NvdW50IixbMywiZ3J5bGx1cy1jYW1wZXN0cmlzIl1d"
 }

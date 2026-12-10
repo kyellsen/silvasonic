@@ -12,7 +12,7 @@ import ipaddress
 import shutil
 import subprocess
 from collections.abc import Callable, Generator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pytest
 from silvasonic.test_utils.built_images import check_built_images
@@ -34,6 +34,13 @@ from ._seed import SeededStation, seed
 GATEWAY_ALIAS = "test-gateway"
 #: Seconds a diagnostic command may run before timing out on a failure path.
 _DIAGNOSTIC_TIMEOUT_S = 10
+#: Direct DNS query tools tried in order inside a container (bypassing ``/etc/hosts``).
+_DNS_LOOKUP_TOOLS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("nslookup", ("nslookup",)),
+    ("dig", ("dig", "+noall", "+answer", "+comments")),
+    ("drill", ("drill",)),
+    ("host", ("host",)),
+)
 
 
 def container_ip_on_network(container: DockerContainer, network: Network) -> str:
@@ -139,31 +146,95 @@ def _network_addresses(
     return "\n".join(lines)
 
 
-def _lookup_from_container(label: str, container: DockerContainer, hostname: str) -> str:
-    """Ask ``container`` to resolve ``hostname`` via ``getent hosts``, or return one-line error."""
+def _format_lookup_value(label: str, output: str) -> str:
+    """Format a lookup result under ``label`` without blank lines inside the block."""
+    lines = [line.rstrip() for line in output.splitlines() if line.strip()]
+    if len(lines) == 1:
+        return f"{label}: {lines[0].strip()}"
+    return f"{label}:\n" + "\n".join(lines)
+
+
+def _is_missing_command(result: subprocess.CompletedProcess[str]) -> bool:
+    """Return True when ``podman exec`` failed because the binary is absent in the container."""
+    if result.returncode == 127:
+        return True
+    combined = f"{result.stdout or ''} {result.stderr or ''}".lower()
+    return result.returncode in (125, 126) and (
+        ("executable file" in combined and "not found" in combined)
+        or "no such file or directory" in combined
+    )
+
+
+def _run_hosts_lookup(container_id: str, hostname: str) -> str:
+    """Read the container's ``getent hosts`` answer (reads ``/etc/hosts`` first)."""
+    label = "hosts entry (getent hosts)"
     try:
-        wrapped = container.get_wrapped_container()
-        container_id = getattr(wrapped, "id", None) or getattr(wrapped, "name", None)
-        if not container_id:
-            return f"[{label} lookup {hostname}] unavailable: container has no id"
         result = subprocess.run(
-            ["podman", "exec", str(container_id), "getent", "hosts", hostname],
+            ["podman", "exec", container_id, "getent", "hosts", hostname],
             capture_output=True,
             text=True,
             check=False,
             timeout=_DIAGNOSTIC_TIMEOUT_S,
         )
     except Exception as exc:
-        return f"[{label} lookup {hostname}] unavailable: {_one_line(str(exc))}"
+        return f"{label}: unavailable: {_one_line(str(exc))}"
     output = "\n".join(
         part.strip() for part in (result.stdout or "", result.stderr or "") if part.strip()
     )
     if result.returncode != 0:
         detail = _one_line(output) or "no output"
-        return f"[{label} lookup {hostname}] failed (exit {result.returncode}): {detail}"
+        return f"{label}: failed (exit {result.returncode}): {detail}"
     if not output:
-        return f"[{label} lookup {hostname}] unavailable: no output"
-    return f"[{label} lookup {hostname}]\n{output}"
+        return f"{label}: unavailable: no output"
+    return _format_lookup_value(label, output)
+
+
+def _run_dns_lookup(container_id: str, hostname: str) -> str:
+    """Query the network's name service directly with whichever DNS tool the image carries."""
+    for tool_name, tool_cmd in _DNS_LOOKUP_TOOLS:
+        label = f"network DNS ({tool_name})"
+        try:
+            result = subprocess.run(
+                ["podman", "exec", container_id, *tool_cmd, hostname],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_DIAGNOSTIC_TIMEOUT_S,
+            )
+        except Exception as exc:
+            return f"{label}: unavailable: {_one_line(str(exc))}"
+        if _is_missing_command(result):
+            continue
+        output = "\n".join(
+            part.strip() for part in (result.stdout or "", result.stderr or "") if part.strip()
+        )
+        if result.returncode != 0:
+            detail = _one_line(output) or "no output"
+            return f"{label}: failed (exit {result.returncode}): {detail}"
+        if not output:
+            return f"{label}: unavailable: no output"
+        return _format_lookup_value(label, output)
+    tried = ", ".join(name for name, _ in _DNS_LOOKUP_TOOLS)
+    return f"network DNS: unavailable (no DNS lookup tool in container; tried {tried})"
+
+
+def _lookup_from_container(label: str, container: DockerContainer, hostname: str) -> str:
+    """Report the container's ``getent hosts`` entry beside a direct network DNS query."""
+    try:
+        wrapped = container.get_wrapped_container()
+        container_id = getattr(wrapped, "id", None) or getattr(wrapped, "name", None)
+        if not container_id:
+            return f"[{label} lookup {hostname}] unavailable: container has no id"
+    except Exception as exc:
+        return f"[{label} lookup {hostname}] unavailable: {_one_line(str(exc))}"
+    cid = str(container_id)
+    return "\n".join(
+        (
+            f"[{label} lookup {hostname}]",
+            _run_hosts_lookup(cid, hostname),
+            _run_dns_lookup(cid, hostname),
+        )
+    )
 
 
 def stack_diagnostics(
@@ -196,7 +267,7 @@ class Stack:
     host_url: str
     station: SeededStation
     #: Fixed ``/etc/hosts`` entries for the browser container (gateway alias → live IP).
-    extra_hosts: Mapping[str, str] = field(default_factory=dict)
+    extra_hosts: Mapping[str, str]
     #: Snapshot of API/gateway logs and stack network diagnostics on failure.
     diagnostics: Callable[[], str] = lambda: ""
 

@@ -13,6 +13,7 @@ import { formatDateTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import { pictureToShow } from "#lib/species/picture.svelte.ts";
 
 let { species, href }: { species: Schemas["Species"]; href: string } = $props();
@@ -20,6 +21,7 @@ let { species, href }: { species: Schemas["Species"]; href: string } = $props();
 /** The credit shows only while the picture does. */
 let picture = $derived(pictureToShow(species.image_url));
 let last = $derived(species.stats?.last_detected_at ?? null);
+let name = $derived(speciesDisplayName(species));
 </script>
 
 <article
@@ -39,12 +41,16 @@ let last = $derived(species.stats?.last_detected_at ?? null);
     <h3 class="line-clamp-2 text-base leading-snug font-medium">
       <!-- The link covers the card; the picture credit sits above it. The
            card's ring shows when the link has the keyboard's focus. -->
-      <a {href} class="rounded-sm outline-none after:absolute after:inset-0 after:content-['']">
-        {species.common_name}
+      <a
+        {href}
+        class="rounded-sm outline-none after:absolute after:inset-0 after:content-['']"
+        class:italic={name.scientificOnly}
+      >
+        {name.primary}
       </a>
     </h3>
-    {#if species.scientific_name !== species.common_name}
-      <p class="truncate text-sm text-muted-foreground italic">{species.scientific_name}</p>
+    {#if name.secondary}
+      <p class="truncate text-sm text-muted-foreground italic">{name.secondary}</p>
     {/if}
     <p class="mt-auto pt-2 text-sm">
       {m.overview_detections()}:

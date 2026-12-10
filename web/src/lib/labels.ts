@@ -210,6 +210,35 @@ export function speciesCategoryLabel(category: string): string {
   return word(SPECIES_CATEGORY, category);
 }
 
+const SPECIES_GROUP: Words = {
+  bird: () => m.discover_group_bird(),
+  bat: () => m.discover_group_bat(),
+  mammal: () => m.discover_group_mammal(),
+  amphibian: () => m.discover_group_amphibian(),
+  reptile: () => m.discover_group_reptile(),
+  fish: () => m.discover_group_fish(),
+  insect: () => m.discover_group_insect(),
+  arachnid: () => m.discover_group_arachnid(),
+  human: () => m.discover_group_human(),
+  environment: () => m.discover_group_environment(),
+  other: () => m.discover_group_other(),
+} satisfies WordsFor<Schemas["SpeciesCategory"]>;
+
+/** Plural label of a species category for the group switch; an unknown open-enum value stays raw. */
+export function speciesGroupLabel(category: string): string {
+  return word(SPECIES_GROUP, category);
+}
+
+/** Whether a string is one of the contract's known `SpeciesCategory` values. */
+export function isSpeciesCategory(value: string): value is Schemas["SpeciesCategory"] {
+  return Object.hasOwn(SPECIES_CATEGORY, value);
+}
+
+/** Every species category declared by the contract, in contract order. */
+export const CONTRACT_CATEGORIES: readonly Schemas["SpeciesCategory"][] = Object.keys(
+  SPECIES_CATEGORY,
+) as Schemas["SpeciesCategory"][];
+
 /**
  * The categories that are animal species. An analyzer also reports sound
  * classes (`human`, `environment`, and what it files as `other`, such as an

@@ -15,16 +15,21 @@ import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import ConfidenceCard from "#lib/discover/ConfidenceCard.svelte";
+import { discoverCategories } from "#lib/discover/categories.svelte.ts";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import {
+  categoryValidation,
   type Group,
   groupLabel,
   groupOf,
+  isSoundClassCategory,
+  isUnvalidated,
   speciesCategories,
   withGroup,
 } from "#lib/discover/filters.ts";
 import HourProfileCard from "#lib/discover/HourProfileCard.svelte";
 import RarestSpecies from "#lib/discover/RarestSpecies.svelte";
+import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
@@ -50,6 +55,14 @@ const confidence = new Query<Schemas["DetectionConfidence"]>();
 const QUERIES = [summary, top, rarest, timeline, heatmap, confidence];
 
 let group = $derived(groupOf(page.url.searchParams));
+let categories = $derived(speciesCategories(group, discoverCategories.items));
+let categoriesKey = $derived(categories.join(","));
+let isSoundClass = $derived(
+  group !== "all" && isSoundClassCategory(group, discoverCategories.items),
+);
+let unvalidated = $derived(
+  isUnvalidated(categoryValidation(discoverCategories.items, group === "all" ? null : group)),
+);
 
 /**
  * Reads the cards: `anew` for another window or group, every card (a read
@@ -61,7 +74,7 @@ function load(how: "anew" | "again"): void {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
-  const category = speciesCategories(group);
+  const category = categories;
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
   }
@@ -116,7 +129,7 @@ const pace = new ReadPace();
 // same again once the pause of its bucket has passed (overview/refresh.ts)
 // and only while the page can be seen.
 $effect(() => {
-  const key = `${range.key}|${group}`;
+  const key = `${range.key}|${group}|${categoriesKey}`;
   const now = range.now.getTime();
   untrack(() => {
     const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
@@ -153,8 +166,10 @@ const SUB = "text-sm text-muted-foreground";
 
 <DiscoverHead {hrefOf} />
 
+<UnvalidatedNotice show={unvalidated} />
+
 <div class="space-y-7" data-testid="discover-statistics">
-  <div class="grid grid-cols-2 gap-3.5">
+  <div class="grid gap-3.5 {isSoundClass ? 'grid-cols-1' : 'grid-cols-2'}">
     <Tile label={m.overview_detections()} follows="range" testid="statistics-detections">
       <QueryView state={summary.state} lines={2}>
         {#snippet children(data)}
@@ -162,16 +177,18 @@ const SUB = "text-sm text-muted-foreground";
         {/snippet}
       </QueryView>
     </Tile>
-    <Tile label={m.overview_species()} follows="range" testid="statistics-species">
-      <QueryView state={summary.state} lines={2}>
-        {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
-          <p class={SUB}>
-            {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
-          </p>
-        {/snippet}
-      </QueryView>
-    </Tile>
+    {#if !isSoundClass}
+      <Tile label={m.overview_species()} follows="range" testid="statistics-species">
+        <QueryView state={summary.state} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
+            <p class={SUB}>
+              {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
+            </p>
+          {/snippet}
+        </QueryView>
+      </Tile>
+    {/if}
   </div>
   <div class="space-y-2">
     <div class="grid gap-3.5 lg:grid-cols-2">

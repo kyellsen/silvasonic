@@ -456,7 +456,7 @@ test.describe("phone layout invariants (de)", () => {
     ).toEqual([]);
   });
 
-  test("T-2: Discover head with a group selected keeps all links >= 44 x 44 px in de and en", async ({
+  test("T-2: Discover head with a group selected keeps the phone menu and wide links >= 44 x 44 px in de and en", async ({
     browser,
   }, testInfo) => {
     test.skip(!onPhone(testInfo.project.name), "coarse-pointer Discover group check");
@@ -487,24 +487,48 @@ test.describe("phone layout invariants (de)", () => {
           for (const hit of await auditTouchTargets(page)) {
             violations.push(`${locale} @ ${vp.width}x${vp.height}: ${hit}`);
           }
-          const groupLinks = await page.evaluate(() =>
-            [
-              ...document.querySelectorAll<HTMLAnchorElement>('[data-testid="discover-groups"] a'),
-            ].map((a) => {
-              const r = a.getBoundingClientRect();
-              return {
-                text: (a.textContent ?? "").trim(),
-                width: Math.round(r.width * 10) / 10,
-                height: Math.round(r.height * 10) / 10,
-              };
-            }),
-          );
-          expect(groupLinks.length).toBeGreaterThanOrEqual(3);
-          for (const link of groupLinks) {
-            if (link.width < MIN_HIT_PX || link.height < MIN_HIT_PX) {
-              violations.push(
-                `${locale} @ ${vp.width}x${vp.height} discover-groups "${link.text}": ${link.width}x${link.height}px`,
-              );
+          if (vp.width < 1024) {
+            await expect(page.getByTestId("discover-groups")).toHaveAttribute("data-mode", "menu");
+            const overflow = await page.evaluate(
+              () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            );
+            expect(overflow, `${locale} @ ${vp.width}px horizontal overflow`).toBeLessThanOrEqual(
+              0,
+            );
+            await page.getByTestId("discover-groups-trigger").click();
+            await expect(page.getByTestId("discover-groups-menu")).toBeVisible();
+            await settleLayout(page);
+            expect(
+              await page.getByTestId("discover-groups-menu").getByRole("menuitemradio").count(),
+            ).toBeGreaterThanOrEqual(6);
+            for (const hit of await auditTouchTargets(page)) {
+              violations.push(`${locale} @ ${vp.width}x${vp.height} (menu open): ${hit}`);
+            }
+            await page.keyboard.press("Escape");
+            await expect(page.getByTestId("discover-groups-menu")).toHaveCount(0);
+          } else {
+            await expect(page.getByTestId("discover-groups")).toHaveAttribute("data-mode", "bar");
+            const groupLinks = await page.evaluate(() =>
+              [
+                ...document.querySelectorAll<HTMLAnchorElement>(
+                  '[data-testid="discover-groups"] a',
+                ),
+              ].map((a) => {
+                const r = a.getBoundingClientRect();
+                return {
+                  text: (a.textContent ?? "").trim(),
+                  width: Math.round(r.width * 10) / 10,
+                  height: Math.round(r.height * 10) / 10,
+                };
+              }),
+            );
+            expect(groupLinks.length).toBeGreaterThanOrEqual(6);
+            for (const link of groupLinks) {
+              if (link.width < MIN_HIT_PX || link.height < MIN_HIT_PX) {
+                violations.push(
+                  `${locale} @ ${vp.width}x${vp.height} discover-groups "${link.text}": ${link.width}x${link.height}px`,
+                );
+              }
             }
           }
         }
