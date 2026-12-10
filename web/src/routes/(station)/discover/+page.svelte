@@ -232,11 +232,7 @@ $effect(() => {
   const controller = new AbortController();
   void resolveSpeciesName(targetId, locale, controller.signal).then((resolved) => {
     if (controller.signal.aborted) return;
-    const targetGroup = soundClassRedirectGroup(
-      filters.group,
-      resolved?.category,
-      knownCategories,
-    );
+    const targetGroup = soundClassRedirectGroup(filters.group, resolved?.category, knownCategories);
     if (targetGroup && filters.species === targetId) {
       void goto(hrefOf({ group: targetGroup }), { replaceState: true, reset: false });
     }
