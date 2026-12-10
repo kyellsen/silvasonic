@@ -1685,3 +1685,293 @@ fn finding6_capture_thread_panic_maps_to_exit_internal_13_and_stopped_crashed() 
         "exit 13 detail must explain the panic: {rec:?}"
     );
 }
+
+fn write_valid_part_flac(path: &Path) {
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let samples = vec![1200i32; 24_000];
+    let mut enc = FlacEncoder::create(
+        path,
+        48_000,
+        1,
+        16,
+        5,
+        24_000,
+        &[
+            ("SILVASONIC_STREAM", "raw"),
+            ("SILVASONIC_RUN_ID", "deadbeef"),
+            ("SILVASONIC_SEQ", "0"),
+            ("SILVASONIC_STARTED_AT", "2027-01-01T06-30-00.000000Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ],
+    )
+    .unwrap();
+    enc.write_interleaved(&samples).unwrap();
+    enc.finish().unwrap();
+}
+
+#[test]
+fn finding1_and_finding7_non_mock_no_config_and_failed_open_never_rescue_or_flap_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let notify_path = tmp.path().join("f1-nonmock.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
+
+    // Non-mock card99 present in fake sysfs (`hw:99,0` does not exist in real ALSA -> open fails).
+    let id = "0869-0389-00000000F199";
+    let serial = "00000000F199";
+    create_fake_usb_card(&sysfs, 99, "1-9.1", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/f1-nonmock-ws");
+    let live_part = ws.join(".buffer/raw/deadbeef_00000000.part.flac");
+    write_valid_part_flac(&live_part);
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let stdout_log = tmp.path().join("f1-nonmock.stdout");
+    let stdout_file = fs::File::create(&stdout_log).unwrap();
+
+    // Start in NON-MOCK mode with card present in sysfs and NO config file yet (Finding 7 part 2).
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "120")
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::NoConfig)
+        })
+    });
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        proc_guard.try_wait().is_none(),
+        "non-mock standby (no_config) with card present must stay alive without opening ALSA"
+    );
+    assert!(
+        live_part.is_file(),
+        "standby (no_config) must never touch .buffer/ files"
+    );
+    let _ = drain_notify_messages(&notify_sock);
+
+    // Now write a valid config targeting card99 (`hw:99,0`). ALSA open fails on every poll;
+    // the Recorder must NEVER steal `.buffer/raw/*.part.flac`, NEVER narrow WATCHDOG_USEC,
+    // NEVER flap `status.json` to `recording`, and NEVER log `pipeline.starting`.
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "f1-nonmock-ws", serial, 0.0, 5.0),
+    );
+
+    let mut saw_false_recording = false;
+    let mut saw_narrowed_wd = false;
+    let mut saw_standby_missing = false;
+    let deadline = Instant::now() + Duration::from_millis(750);
+    while Instant::now() < deadline {
+        if let Some(doc) = read_status(&runtime, id) {
+            if let Some(rec) = doc.recorder {
+                if rec.state == RecorderState::Recording {
+                    saw_false_recording = true;
+                }
+                if rec.state == RecorderState::Standby
+                    && rec.reason == Some(RecorderStatusReason::DeviceMissing)
+                {
+                    saw_standby_missing = true;
+                }
+            }
+        }
+        for msg in drain_notify_messages(&notify_sock) {
+            if msg.contains("WATCHDOG_USEC=10000000") {
+                saw_narrowed_wd = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    if proc_guard.try_wait().is_none() {
+        proc_guard.send_sigterm();
+    }
+    let exit_status = proc_guard
+        .wait_with_timeout(Duration::from_secs(5))
+        .expect("non-mock process must exit cleanly");
+    let code = exit_status.code();
+    assert!(
+        code == Some(0) || code == Some(11),
+        "failed ALSA open must either stay in standby(device_missing) until SIGTERM (0) or exit 11 on non-ENOENT sandbox errno, got {code:?}"
+    );
+    if code == Some(0) {
+        assert!(
+            saw_standby_missing,
+            "non-exiting failed ALSA open must report standby(device_missing)"
+        );
+    }
+
+    let stdout = fs::read_to_string(&stdout_log).unwrap();
+    assert!(
+        live_part.is_file(),
+        "Finding 1: pre-open failure MUST NOT steal live .buffer/raw/*.part.flac"
+    );
+    assert!(
+        !saw_false_recording,
+        "Finding 1: status.json must NEVER flap to state=recording before capture opens"
+    );
+    assert!(
+        !saw_narrowed_wd,
+        "Finding 1: WATCHDOG_USEC must NEVER narrow to 10s before capture opens"
+    );
+    assert!(
+        !stdout.contains("pipeline.starting"),
+        "Finding 1: pipeline.starting must NOT be logged when capture open fails:\n{stdout}"
+    );
+}
+
+#[test]
+fn finding1_device_busy_never_flaps_recording_or_steals_live_buffer_part() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let notify_path = tmp.path().join("f1-busy.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
+
+    let id = "0869-0389-00000000F1B5";
+    let serial = "00000000F1B5";
+    create_fake_usb_card(&sysfs, 0, "1-8.1", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/f1-busy-ws");
+    let live_part = ws.join(".buffer/raw/cafe0001_00000000.part.flac");
+    write_valid_part_flac(&live_part);
+
+    let busy_file = tmp.path().join("busy.flag");
+    fs::write(&busy_file, "busy").unwrap();
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "f1-busy-ws", serial, 0.0, 5.0),
+    );
+
+    let stdout_log = tmp.path().join("f1-busy.stdout");
+    let stdout_file = fs::File::create(&stdout_log).unwrap();
+
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "120")
+            .env("SILVASONIC_RECORDER_TEST_BUSY_FILE", &busy_file)
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::DeviceBusy)
+        })
+    });
+
+    // Sample across >= 4 poll intervals while busy.
+    let mut saw_false_recording = false;
+    let mut saw_narrowed_wd = false;
+    let deadline = Instant::now() + Duration::from_millis(650);
+    while Instant::now() < deadline {
+        if let Some(doc) = read_status(&runtime, id) {
+            if doc
+                .recorder
+                .is_some_and(|r| r.state == RecorderState::Recording)
+            {
+                saw_false_recording = true;
+            }
+        }
+        for msg in drain_notify_messages(&notify_sock) {
+            if msg.contains("WATCHDOG_USEC=10000000") {
+                saw_narrowed_wd = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        live_part.is_file(),
+        "Finding 1: DeviceBusy must NOT steal live .buffer/raw/*.part.flac"
+    );
+    assert!(
+        !saw_false_recording,
+        "Finding 1: DeviceBusy must NEVER flap status.json to recording"
+    );
+    assert!(
+        !saw_narrowed_wd,
+        "Finding 1: DeviceBusy must NEVER narrow WATCHDOG_USEC below 60s"
+    );
+
+    let stdout_while_busy = fs::read_to_string(&stdout_log).unwrap();
+    assert!(
+        !stdout_while_busy.contains("pipeline.starting"),
+        "Finding 1: pipeline.starting must NOT be logged while device is busy:\n{stdout_while_busy}"
+    );
+    let busy_events = stdout_while_busy
+        .lines()
+        .filter(|l| l.contains("\"device.busy\""))
+        .count();
+    assert_eq!(
+        busy_events, 1,
+        "Finding 1: device.busy must be logged once on transition (no per-poll spam):\n{stdout_while_busy}"
+    );
+
+    // Release busy flag: capture opens, orphan is now safely rescued, and recording starts.
+    fs::remove_file(&busy_file).unwrap();
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+    assert!(
+        !live_part.exists(),
+        "orphan in .buffer/raw/ must be rescued once capture device is exclusively opened"
+    );
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
