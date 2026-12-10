@@ -339,7 +339,7 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
         .flat_map(|line| line.split_whitespace())
         .collect();
     assert!(rw_tokens.contains(&"/run/silvasonic"));
-    assert!(rw_tokens.contains(&"/var/lib/silvasonic/recorder"));
+    assert!(rw_tokens.contains(&"-/var/lib/silvasonic/recorder"));
     assert!(
         rw_tokens.iter().all(|p| !p.contains("%i")),
         "ReadWritePaths must never include per-instance paths: {rw_tokens:?}"

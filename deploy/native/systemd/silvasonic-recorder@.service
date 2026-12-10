@@ -12,15 +12,17 @@
 # existing station user against an existing workspace:
 #   User=            (default: silvasonic)
 #   Group=           (default: silvasonic)
-#   ReadWritePaths=  (default: /run/silvasonic /var/lib/silvasonic/recorder)
+#   ReadWritePaths=  (default: /run/silvasonic -/var/lib/silvasonic/recorder; additive
+#                     list — clear first with an empty ReadWritePaths= line in a drop-in)
 #   ProtectHome=     (default: yes; relax only if SILVASONIC_DATA_ROOT is under /home)
 # This unit is valid standalone with the ADR-0042 defaults below.
 
 [Unit]
 Description=Silvasonic Bioacoustic Recorder (%i)
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
-After=local-fs.target sound.target time-sync.target
-Wants=time-sync.target
+# Never order After=time-sync.target: offline stations record immediately using
+# _unsynced filenames and re-anchor when NTP locks (issues/002-ntp-time-jump.md).
+After=local-fs.target sound.target
 # Never give up restarting a failed capture unit (ADR-0042, N-8).
 StartLimitIntervalSec=0
 
@@ -112,7 +114,10 @@ SystemCallFilter=@system-service @clock
 
 # Only pre-existing parent directories (never per-instance %i, which would fail
 # with 226/NAMESPACE before the Recorder creates /run/silvasonic/%i itself).
-ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder
+# '-' on the default data root prevents 226/NAMESPACE on Stage 1 stations that
+# store workspaces under a different path (drop-ins should also clear the list
+# with an empty `ReadWritePaths=` line before setting the Stage 1 paths).
+ReadWritePaths=/run/silvasonic -/var/lib/silvasonic/recorder
 
 StandardOutput=journal
 StandardError=journal
