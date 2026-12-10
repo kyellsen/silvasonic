@@ -3,6 +3,8 @@
 // three, most severe first then newest, with a link to all of them on
 // Station › Diagnostics. Hidden completely when no alert is open.
 import type { Schemas } from "#lib/api/client.ts";
+import type { Stale } from "#lib/api/query.svelte.ts";
+import StaleLine from "#lib/components/StaleLine.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -14,7 +16,8 @@ import { station } from "#lib/shell/station.svelte.ts";
 import { stationAlertHref } from "#lib/shell/station-alerts.ts";
 import { highestAlertSeverity, topOpenAlerts } from "./alerts.ts";
 
-let { alerts }: { alerts: readonly Schemas["Alert"][] } = $props();
+let { alerts, stale = null }: { alerts: readonly Schemas["Alert"][]; stale?: Stale | null } =
+  $props();
 
 const STRIP_SURFACE: Record<"critical" | "warning" | "info", string> = {
   critical: "bg-danger-soft/50 ring-destructive/50",
@@ -61,6 +64,9 @@ function severityLabel(severity: Schemas["Alert"]["severity"]): string {
         {m.overview_alerts_all({ count: String(alerts.length) })}
       </a>
     </div>
+    {#if stale}
+      <StaleLine {stale} />
+    {/if}
     <ul class="-mx-1.5 divide-y divide-foreground/10 text-sm" data-testid="overview-alerts-list">
       {#each shown as alert (alert.id)}
         {@const path = stationAlertHref(alert)}

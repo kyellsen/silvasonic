@@ -8,6 +8,7 @@ import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
+import StaleLine from "#lib/components/StaleLine.svelte";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import AlertsStrip from "#lib/overview/AlertsStrip.svelte";
@@ -255,7 +256,27 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
 {:else}
   <div class="space-y-4 sm:space-y-7">
     {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
-      <AlertsStrip alerts={alerts.state.data.items} />
+      <AlertsStrip alerts={alerts.state.data.items} stale={alerts.state.stale ?? null} />
+    {:else if alerts.state.kind === "ok" && alerts.state.stale}
+      <section
+        aria-labelledby="overview-alerts-stale-title"
+        data-testid="overview-alerts-stale"
+        class="rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 ring-warning/60 sm:p-4"
+      >
+        <div class="mb-1.5 flex items-center justify-between gap-2">
+          <h2 id="overview-alerts-stale-title" class="text-sm font-semibold sm:text-base">
+            {m.alerts_title()}
+          </h2>
+          <a
+            href={range.href("/station/diagnostics")}
+            class="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium underline-offset-4 hover:underline sm:text-sm"
+          >
+            {m.station_tab_diagnostics()}
+          </a>
+        </div>
+        <StaleLine stale={alerts.state.stale} />
+        <p class="text-xs text-muted-foreground sm:text-sm">{m.notifications_none()}</p>
+      </section>
     {:else if alerts.state.kind === "problem" || alerts.state.kind === "unreachable"}
       <section
         role="alert"
