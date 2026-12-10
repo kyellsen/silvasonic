@@ -200,6 +200,8 @@ async def _run_argon2[T](func: Callable[..., T], *args: object) -> T:
 
 def hash_password_sync(password: str) -> str:
     """Hash *password* with Argon2id synchronously (for CLI tools without an event loop)."""
+    if len(password) > PASSWORD_MAX_LENGTH:
+        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
     with _ARGON2_THREAD_LOCK:
         return _hasher().hash(password)
 
@@ -229,6 +231,8 @@ def _verify_dummy_password_sync(password: str) -> None:
 
 async def hash_password(password: str) -> str:
     """Hash *password* with Argon2id off the event loop behind a semaphore of 1."""
+    if len(password) > PASSWORD_MAX_LENGTH:
+        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
     return await _run_argon2(hash_password_sync, password)
 
 
