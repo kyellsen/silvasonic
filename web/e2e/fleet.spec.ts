@@ -418,3 +418,68 @@ test("the station detail page loads once without reactive request loops or effec
   expect(stationReads).toBeLessThanOrEqual(2);
   await expect(page.getByTestId("fleet-station-detail")).toHaveAttribute("data-state", "ok");
 });
+
+test("the station token panel follows every page before deciding whether tokens exist", async ({
+  page,
+}) => {
+  await playBack(page, fleet);
+  const otherStationId = "01a24799-0000-7000-8000-000000000099";
+  const makeOther = (pageIndex: number, count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `01a24799-000${pageIndex}-7000-8000-${String(idx + 1).padStart(12, "0")}`,
+      name: `Other token ${pageIndex}-${idx + 1}`,
+      token_prefix: `sft_o${pageIndex}${String(idx).padStart(2, "0")}`,
+      station_id: otherStationId,
+      created_at: clock.now,
+      last_used_at: null,
+    }));
+  const targetToken = {
+    id: "01a24799-9999-7000-8000-000000000001",
+    name: "Third page token",
+    token_prefix: "sft_pg3x",
+    station_id: healthy.id,
+    created_at: clock.now,
+    last_used_at: null,
+  };
+  const cursors: Array<string | null> = [];
+
+  await page.route(
+    (url) => url.pathname === "/api/v1/station-tokens",
+    async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor === null) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: makeOther(1, 100), next_cursor: "page-2" }),
+        });
+        return;
+      }
+      if (cursor === "page-2") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: makeOther(2, 100), next_cursor: "page-3" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [targetToken], next_cursor: null }),
+      });
+    },
+  );
+
+  await page.goto(`/stations/${healthy.id}`);
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-token-row").first()).toContainText("Third page token");
+  await expect(page.getByTestId("fleet-token-row").first()).toContainText("sft_pg3x");
+  await expect(page.getByTestId("fleet-tokens-none")).toHaveCount(0);
+  expect(cursors).toEqual([null, "page-2", "page-3"]);
+});
