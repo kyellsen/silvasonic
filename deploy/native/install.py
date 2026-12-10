@@ -1023,6 +1023,16 @@ def apply_host_files(
         if not dry_run:
             _ensure_data_root_dir_as_owner(data_root_dir, ["recorder"], owner, mode=0o755)
 
+    # Record the union of previously managed and desired files BEFORE the first write so that
+    # any rollback, retry, or uninstall knows every host file written even on partial failure.
+    state_path = root / _MANAGED_STATE_REL
+    union_managed = sorted(previous_managed | set(desired))
+    pre_state_payload = (
+        json.dumps({"release": current_id, "files": union_managed}, indent=2) + "\n"
+    ).encode("utf-8")
+    if not dry_run and (not state_path.is_file() or state_path.read_bytes() != pre_state_payload):
+        _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0)
+
     for rel_path in sorted(desired):
         dest = root / rel_path
         content = desired[rel_path]
@@ -1078,7 +1088,6 @@ def apply_host_files(
             for rel in tmpfiles_entries:
                 _run_tool(["systemd-tmpfiles", "--create", str(root / rel)])
 
-    state_path = root / _MANAGED_STATE_REL
     if not state_path.is_file() or state_path.read_bytes() != state_payload:
         if actions is not None:
             actions.append(f"write {state_path}")
@@ -1086,6 +1095,40 @@ def apply_host_files(
             _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0)
 
     return changed
+
+
+def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = None) -> list[str]:
+    """Remove every tracked host file outside ``/opt`` (used by fresh-install cleanup)."""
+    managed = _load_managed_host_files(root)
+    removed: list[str] = []
+    for rel in sorted(managed):
+        target = root / rel
+        if target.exists() or target.is_symlink():
+            if actions is not None:
+                actions.append(f"remove {target}")
+            removed.append(rel)
+            with contextlib.suppress(OSError):
+                target.unlink()
+    dropin_dir = root / _DROPIN_DIR_REL
+    if dropin_dir.is_dir():
+        with contextlib.suppress(OSError):
+            if not any(dropin_dir.iterdir()):
+                if actions is not None:
+                    actions.append(f"rmdir {dropin_dir}")
+                dropin_dir.rmdir()
+    state_path = root / _MANAGED_STATE_REL
+    if state_path.exists() or state_path.is_symlink():
+        if actions is not None:
+            actions.append(f"remove {state_path}")
+        with contextlib.suppress(OSError):
+            state_path.unlink()
+    if removed:
+        if actions is not None:
+            actions.append("run systemctl daemon-reload")
+            actions.append("run udevadm control --reload")
+        _run_tool(["systemctl", "daemon-reload"], check=False)
+        _run_tool(["udevadm", "control", "--reload"], check=False)
+    return removed
 
 
 def _list_recorder_units(*, states: str = "active") -> list[str]:
@@ -1599,6 +1642,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             cur_link = root / _CURRENT_REL
             if cur_link.exists() or cur_link.is_symlink():
                 cur_link.unlink()
+            _remove_all_managed_host_files(root, actions=actions)
         raise InstallerError(
             exc.code,
             str(exc),
