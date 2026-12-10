@@ -9,7 +9,9 @@
 #   2. the type-ignore rule of scripts/check.py
 #   3. the repo-wide unit suite on the clone's sources
 #   4. cargo fmt, clippy and test, when the package changed Rust
-#   5. the web gate, when the package changed web/
+#   5. the web gate and the recorded browser specs, when the package changed
+#      web/ (the browser run needs the user's Podman socket and is skipped
+#      without one)
 #
 # It is not `just check`: a just recipe in a clone sets the clone up (virtualenv,
 # git hooks), and the builder's next commit would run those hooks in its sandbox.
@@ -75,6 +77,16 @@ fi
 if touched '^web/'; then
   step "web dependencies" pnpm_install.txt pnpm --dir web install --frozen-lockfile --offline
   step "web gate" web_gate.txt "${heavy[@]}" pnpm --dir web run gate
+  socket=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock
+  if [ -S "$socket" ]; then
+    step "recorded browser run" browser.txt "${heavy[@]}" env \
+      DOCKER_HOST="unix://$socket" TESTCONTAINERS_RYUK_DISABLED=true \
+      PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$sources" \
+      "$venv/python" -m pytest tests/e2e/test_app_recorded.py -m e2e \
+      -p no:cacheprovider -q --basetemp="$scratch/pytest-e2e"
+  else
+    echo "gate: recorded browser run: skipped, no Podman socket at $socket"
+  fi
 fi
 
 if [ "${#failed[@]}" -gt 0 ]; then
