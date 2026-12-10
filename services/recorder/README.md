@@ -68,7 +68,7 @@ Every non-zero exit is a failure; valid configuration reloads and device disconn
 
 ### 1.4 `ExecStopPost=` (`record-stop`) Mapping
 
-`silvasonic-recorder record-stop --instance %i` reads `$SERVICE_RESULT`, `$EXIT_CODE`, and `$EXIT_STATUS` from systemd. If `<runtime>/<id>/status.json` already contains `recorder.state == "stopped"` for the current `start_count`, it exits `0` without overwriting it. Otherwise it writes `state: "stopped"` using:
+`silvasonic-recorder record-stop --instance %i` reads `$SERVICE_RESULT`, `$EXIT_CODE`, `$EXIT_STATUS`, and optional `$INVOCATION_ID` from systemd. If `<runtime>/<id>/status.json` already contains `recorder.state == "stopped"` for the current invocation and `start_count`, it exits `0` without overwriting it. Otherwise — including when a new invocation crashes before updating `start_count` — it records `state: "stopped"` using:
 
 | `$SERVICE_RESULT` | `$EXIT_STATUS` | Mapped `recorder.reason` |
 | --- | --- | --- |
@@ -86,17 +86,19 @@ Every non-zero exit is a failure; valid configuration reloads and device disconn
 
 *   **Capture Thread (`capture.rs`):** Direct ALSA capture (`alsa-rs`) with pre-allocated buffers, zero disk/stdout blocking on the audio hot path, XRUN recovery with monotonic frame-loss accounting, and sysfs presence checks.
 *   **Lock-Free Ring Buffer (`ring.rs`):** Pre-allocated `rtrb` SPSC ring (configurable `ring_buffer_s`, default `25 s`, range `5..=60 s`) paired with a 4096-slot `GapEvent` queue.
-*   **Writer & DSP Thread (`pipeline.rs`, `dsp.rs`, `ffi_soxr.rs`, `ffi_flac.rs`, `wav.rs`):** Writes native-rate `raw` (zero gain, optional channel selection) and optional 48 kHz 16-bit `processed` (`gain_db` + `libsoxr` `SOXR_HQ`) via direct `libFLAC` (`init_stream` over Rust `File`, writing exact `STREAMINFO.total_samples`, 128-bit MD5, and `SILVASONIC_*` Vorbis tags) or pure-Rust RIFF/WAVE. Exact gap cutting prevents silent splices.
-*   **Exclusive Workspace Lock & Post-Capture Sync Verification (`sync_check.rs`, `durable.rs`):** Holds an exclusive non-blocking `flock` on `<workspace>/.recorder.lock` across the entire session (including in-process config reloads). Orphan rescue runs only when no writer is active on the workspace; pre-existing `.buffer/pending_sync/` markers are verified one marker at a time on a low-priority (`nice +10`) background thread started *after* capture begins so sync recovery never delays audio capture.
-*   **Bounded Exit & systemd Watchdog:** `READY=1` is sent as soon as the first standby status is written. `WATCHDOG=1` ticks on the healthy main loop in `standby` (`WATCHDOG_USEC=60000000`) and *only* while audio frames advance while `recording` (`WATCHDOG_USEC = 2 * stall_timeout_s`). All exit paths enforce a single bounded deadline (`DEFAULT_EXIT_DEADLINE_MS = 35000`, fitting `TimeoutStopSec=45s`) with zero directory scans on exit.
+*   **Writer & DSP Thread (`pipeline.rs`, `dsp.rs`, `ffi_soxr.rs`, `ffi_flac.rs`, `wav.rs`):** Writes native-rate `raw` (zero gain, configured `audio.channels`) and optional 48 kHz 16-bit `processed` (`gain_db` + `libsoxr` `SOXR_HQ`) via direct `libFLAC` (`init_stream` over Rust `File`, writing exact `STREAMINFO.total_samples`, 128-bit MD5, and `SILVASONIC_*` Vorbis tags) or pure-Rust RIFF/WAVE. Exact gap cutting prevents silent splices.
+*   **Exclusive Instance & Workspace Locks + Post-Capture Sync Verification (`sync_check.rs`, `durable.rs`):** Holds an exclusive non-blocking `flock` on `<runtime>/<instance_id>/.instance.lock` before modifying runtime state and on `<workspace>/.recorder.lock` across the entire session (including in-process config reloads). Orphan rescue runs only when no writer is active on the workspace and skips segments with active `pending_sync` markers; pre-existing `.buffer/pending_sync/` markers are verified one marker at a time on a low-priority (`nice +10`) background thread started *after* capture begins (reconciling the segment journal after repair) so sync recovery never delays audio capture.
+*   **Bounded Exit & systemd Watchdog:** `READY=1` is sent as soon as the first standby status is written. `WATCHDOG=1` ticks on the healthy main loop in `standby` (`WATCHDOG_USEC=60000000`) and *only* while audio frames advance while `recording` (`WATCHDOG_USEC = 2 * stall_timeout_s`). Before draining on shutdown or stall, `STOPPING=1` is sent immediately; before draining on in-process reload, config removal, or unplug, `WATCHDOG_USEC=60000000` and `WATCHDOG=1` are restored immediately. All exit paths enforce a single bounded deadline (`DEFAULT_EXIT_DEADLINE_MS = 35000`, fitting `TimeoutStopSec=45s`) with zero directory scans on exit.
 *   **Structured Events:** Emits JSON lines to stdout/journald for lifecycle and fault events (never one log line per segment). Inter-run gaps between restarts are logged as `recorder.inter_run_gap` with `lost_s`.
 
 ### 1.6 Files Written
 
 ```text
 <SILVASONIC_RUNTIME_PATH>/<instance_id>/
+├── .instance.lock                      # exclusive flock held while this instance runs
 ├── status.json                         # atomic service-status document (RecorderStatus)
-└── start_count                         # atomic boot-scoped process start counter
+├── start_count                         # atomic boot-scoped process start counter
+└── invocation_id                       # last systemd $INVOCATION_ID written by this instance (when set)
 
 <SILVASONIC_DATA_ROOT>/recorder/<workspace_name>/
 ├── .recorder.lock                      # exclusive flock held while workspace is active
@@ -151,7 +153,7 @@ All native host deployment files live under [`deploy/native/`](../../deploy/nati
 
 ## 3. Environment Variables (**AS-IS**)
 
-Production units load `/etc/silvasonic/station.env` supplying only `SILVASONIC_DATA_ROOT` and `SILVASONIC_RUNTIME_PATH`. Every other variable is strictly for tests or local development; no environment variable duplicates a `recorder-config` field.
+Production units optionally load `/etc/silvasonic/station.env` (`EnvironmentFile=-/etc/silvasonic/station.env`) supplying only `SILVASONIC_DATA_ROOT` and `SILVASONIC_RUNTIME_PATH` (defaulting to `/var/lib/silvasonic` and `/run/silvasonic` when absent). Every other variable is strictly for tests or local development; no environment variable duplicates a `recorder-config` field.
 
 | Variable | Scope | Description | Default |
 | --- | --- | --- | --- |
@@ -169,6 +171,7 @@ Production units load `/etc/silvasonic/station.env` supplying only `SILVASONIC_D
 | `SILVASONIC_RECORDER_TEST_CAPTURE_ERROR_FILE` | Test only | Flag file injecting a fatal capture error to test exit `11`. | unset |
 | `SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS` | Test only | Override total exit stop deadline in milliseconds (`100..=120000`). | `35000` |
 | `SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS` | Test only | Stop cleanly after capturing N segments in automated tests. | unset |
+| `SILVASONIC_RECORDER_TEST_SYNC_CHECK_DELAY_MS` | Test only | Delay A-1 background pending-sync checker startup in milliseconds (`0..=60000`). | `0` |
 
 ---
 

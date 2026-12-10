@@ -4,11 +4,11 @@
 //! - Capture thread: direct ALSA (`alsa-rs`) or synthetic/file mock source pushing
 //!   interleaved samples into a pre-allocated wait-free `rtrb` ring buffer.
 //!   Zero heap allocation, zero disk/network I/O on the capture hot path.
-//! - Writer/DSP thread: drains the ring buffer, performs optional channel selection,
-//!   encodes sample-accurate `raw` segments directly via `libFLAC` (or WAV),
-//!   optionally applies gain + `libsoxr` 48 kHz resampling for `processed`,
-//!   promotes each finalized segment durably (`fsync` + atomic `rename`), and
-//!   appends one validated line to `journal/segments-YYYY-MM-DD.jsonl`.
+//! - Writer/DSP thread: drains the ring buffer, encodes sample-accurate `raw`
+//!   segments directly via `libFLAC` (or WAV), optionally applies gain + `libsoxr`
+//!   48 kHz resampling for `processed`, promotes each finalized segment durably
+//!   (`fsync` + atomic `rename`), and appends one validated line to
+//!   `journal/segments-YYYY-MM-DD.jsonl`.
 //! - Lifecycle & Status: polls one `recorder-config` file and sysfs device presence,
 //!   writes single-snapshot atomic `status.json` (`contracts/service-status`), and
 //!   reports liveness exclusively via `sd_notify` (zero network sockets).
