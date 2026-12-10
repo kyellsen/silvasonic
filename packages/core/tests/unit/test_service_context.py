@@ -788,3 +788,43 @@ class TestServiceContextNativeMode:
                 await ctx.teardown()
 
         assert len(ticks) >= 2
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_setup_does_not_block_on_hanging_redis_set(
+        self,
+        mock_get_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Initial heartbeat before READY=1 writes only status.json and never awaits Redis."""
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path))
+
+        hang = asyncio.Event()
+        hanging_redis = AsyncMock()
+
+        async def stall_set(*_args: Any, **_kwargs: Any) -> None:
+            await hang.wait()
+
+        hanging_redis.set = AsyncMock(side_effect=stall_set)
+        hanging_redis.aclose = AsyncMock()
+        mock_get_redis.return_value = hanging_redis
+
+        ctx = ServiceContext(
+            service_name="recorder",
+            service_port=9500,
+            instance_id="rec-01",
+            redis_url="redis://localhost:6379/0",
+            heartbeat_interval=10.0,
+        )
+        try:
+            await asyncio.wait_for(ctx.setup(), timeout=0.5)
+            assert (tmp_path / "rec-01" / "status.json").is_file()
+        finally:
+            hang.set()
+            await ctx.teardown()
