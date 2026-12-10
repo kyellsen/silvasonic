@@ -1975,3 +1975,372 @@ fn finding1_device_busy_never_flaps_recording_or_steals_live_buffer_part() {
         Some(0)
     );
 }
+
+fn d2_hostile_timestamps() -> Vec<String> {
+    let mut out = vec!["2027-01-01T06:30:0éZ".to_string()];
+    let base: Vec<char> = "2027-01-01T06:30:00Z".chars().collect();
+    for pos in 0..base.len() {
+        let mut mutated = base.clone();
+        mutated[pos] = 'é';
+        out.push(mutated.into_iter().collect());
+    }
+    let tz_base: Vec<char> = "2027-01-01T06:30:00+02:00".chars().collect();
+    for pos in 19..tz_base.len() {
+        let mut mutated = tz_base.clone();
+        mutated[pos] = 'é';
+        out.push(mutated.into_iter().collect());
+    }
+    out
+}
+
+#[test]
+fn d2_verify_cli_never_panics_on_hostile_journal_timestamps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("journal")).unwrap();
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    let jpath = ws.join("journal/segments-2027-01-01.jsonl");
+
+    let mut cases = d2_hostile_timestamps();
+    cases.push("not-json-at-all-{é".to_string());
+
+    for case in &cases {
+        let variants: Vec<String> = if case.starts_with("not-json") {
+            vec![case.clone()]
+        } else {
+            let bad_stem = format!("{}_1s_1a2b3c4d_00000000", case.replace(':', "-"));
+            vec![
+                serde_json::to_string(&json!({
+                    "v": 1,
+                    "segment": "2027-01-01T06-30-00Z_1s_1a2b3c4d_00000000",
+                    "run_id": "1a2b3c4d",
+                    "sequence": 0,
+                    "started_at": case,
+                    "clock_synced": true,
+                    "frames_lost_before": 0,
+                    "files": {
+                        "raw": {
+                            "name": "2027-01-01T06-30-00Z_1s_1a2b3c4d_00000000.flac",
+                            "sample_rate_hz": 48000,
+                            "channels": 1,
+                            "frames": 48000,
+                            "size_bytes": 1000,
+                            "sha256": "0".repeat(64)
+                        }
+                    }
+                }))
+                .unwrap(),
+                serde_json::to_string(&json!({
+                    "v": 1,
+                    "segment": bad_stem,
+                    "run_id": "1a2b3c4d",
+                    "sequence": 0,
+                    "started_at": "2027-01-01T06:30:00Z",
+                    "clock_synced": true,
+                    "frames_lost_before": 0,
+                    "files": {
+                        "raw": {
+                            "name": format!("{bad_stem}.flac"),
+                            "sample_rate_hz": 48000,
+                            "channels": 1,
+                            "frames": 48000,
+                            "size_bytes": 1000,
+                            "sha256": "0".repeat(64)
+                        }
+                    }
+                }))
+                .unwrap(),
+            ]
+        };
+
+        for line in variants {
+            fs::write(&jpath, format!("{line}\n")).unwrap();
+
+            let out = Command::new(bin_path())
+                .args(["verify", "--format", "flac", ws.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let code = out.status.code();
+            assert_ne!(
+                code,
+                Some(101),
+                "D-2: verify panicked on input '{case}': stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                code,
+                Some(1),
+                "D-2: verify must exit 1 on hostile journal input '{case}'"
+            );
+            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "D-2: verify stdout must be valid JSON for '{case}': {e}\nstdout={}",
+                    String::from_utf8_lossy(&out.stdout)
+                )
+            });
+            assert_eq!(parsed["ok"], json!(false));
+        }
+    }
+}
+
+#[test]
+fn d2_record_stop_cli_never_panics_on_hostile_status_timestamps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path().join("run");
+    let id = "0869-0389-00000000D2RS";
+    let status_dir = runtime.join(id);
+    fs::create_dir_all(&status_dir).unwrap();
+    let status_path = status_dir.join("status.json");
+
+    let mut cases = d2_hostile_timestamps();
+    cases.push("{corrupt-utf8-é".to_string());
+
+    for case in &cases {
+        let body = if case.starts_with("{corrupt") {
+            case.clone()
+        } else {
+            serde_json::to_string(&json!({
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": id,
+                "timestamp": 1_798_785_000.0,
+                "health": {"status": "ok", "live": true, "components": {}},
+                "activity": "recording",
+                "meta": {},
+                "recorder": {
+                    "state": "recording",
+                    "reason": null,
+                    "detail": null,
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 1,
+                    "config_revision": 1,
+                    "profile_slug": "test",
+                    "clock_synchronized": true,
+                    "last_segment_at": case,
+                    "level_dbfs": null
+                }
+            }))
+            .unwrap()
+        };
+        fs::write(&status_path, body).unwrap();
+        fs::write(status_dir.join("start_count"), "1\n").unwrap();
+
+        let out = Command::new(bin_path())
+            .args([
+                "record-stop",
+                "--instance",
+                id,
+                "--runtime-path",
+                runtime.to_str().unwrap(),
+            ])
+            .env("SERVICE_RESULT", "oom-kill")
+            .env("EXIT_CODE", "killed")
+            .env("EXIT_STATUS", "9")
+            .output()
+            .unwrap();
+        let code = out.status.code();
+        assert_ne!(
+            code,
+            Some(101),
+            "D-2: record-stop panicked on status input '{case}': stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            code,
+            Some(0),
+            "D-2: record-stop must recover cleanly (exit 0) on hostile status '{case}'"
+        );
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(&status_path).unwrap()).unwrap();
+        assert_eq!(written["recorder"]["state"], json!("stopped"));
+    }
+}
+
+#[test]
+fn d2_check_config_cli_never_panics_on_hostile_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("cfg.json");
+    let id = "0869-0389-00000000D2CC";
+
+    let mut cases = d2_hostile_timestamps();
+    cases.push("{corrupt-json-é".to_string());
+
+    for case in &cases {
+        let body = if case.starts_with("{corrupt") {
+            case.clone()
+        } else {
+            serde_json::to_string(&json!({
+                "contract_version": 1,
+                "revision": 1,
+                "instance_id": case,
+                "profile_slug": "test",
+                "workspace_name": "ws",
+                "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+                "audio": {"sample_rate_hz": 48000, "channels": 1, "sample_format": "S16LE"},
+                "processing": {"gain_db": 0.0},
+                "stream": {"raw_enabled": true, "processed_enabled": false, "segment_duration_s": 1},
+                "output_format": "flac"
+            }))
+            .unwrap()
+        };
+        fs::write(&cfg_path, body).unwrap();
+
+        let out = Command::new(bin_path())
+            .args(["check-config", "--instance", id, cfg_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let code = out.status.code();
+        assert_ne!(
+            code,
+            Some(101),
+            "D-2: check-config panicked on input '{case}': stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            code,
+            Some(1),
+            "D-2: check-config must exit 1 on hostile config '{case}'"
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "D-2: check-config stdout must be valid JSON for '{case}': {e}\nstdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(parsed["ok"], json!(false));
+    }
+}
+
+#[test]
+fn d2_run_start_never_panics_on_hostile_config_status_or_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000D2RN";
+    let serial = "00000000D2RN";
+    create_fake_usb_card(&sysfs, 0, "1-7.1", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/d2-run-ws");
+    fs::create_dir_all(ws.join("journal")).unwrap();
+    let mut jlines = String::new();
+    for ts in d2_hostile_timestamps() {
+        jlines.push_str(
+            &serde_json::to_string(&json!({
+                "v": 1,
+                "segment": "2027-01-01T06-30-00Z_1s_1a2b3c4d_00000000",
+                "run_id": "1a2b3c4d",
+                "sequence": 0,
+                "started_at": ts,
+                "clock_synced": true,
+                "frames_lost_before": 0,
+                "files": {
+                    "raw": {
+                        "name": "2027-01-01T06-30-00Z_1s_1a2b3c4d_00000000.flac",
+                        "sample_rate_hz": 48000,
+                        "channels": 1,
+                        "frames": 48000,
+                        "size_bytes": 1000,
+                        "sha256": "0".repeat(64)
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        jlines.push('\n');
+    }
+    fs::write(ws.join("journal/segments-2027-01-01.jsonl"), jlines).unwrap();
+
+    let status_dir = runtime.join(id);
+    fs::create_dir_all(&status_dir).unwrap();
+    fs::write(
+        status_dir.join("status.json"),
+        r#"{"contract_version":1,"service":"recorder","instance_id":"0869-0389-00000000D2RN","timestamp":1,"health":{},"activity":"recording","meta":{},"recorder":{"state":"recording","start_count":1,"frames_dropped":0,"segments_promoted":0,"last_segment_at":"2027-01-01T06:30:0éZ"}}"#,
+    )
+    .unwrap();
+
+    // Case 1: Hostile config file at startup -> enters standby(config_rejected), never panics.
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(&cfg_path, r#"{"instance_id":"2027-01-01T06:30:0éZ"}"#).unwrap();
+
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let status_file = status_dir.join("status.json");
+    let wait_raw_status = |guard: &mut ChildGuard, pred: &dyn Fn(&Value) -> bool, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(st) = guard.try_wait() {
+                panic!(
+                    "D-2: `run` exited prematurely while waiting for {label}: status={:?}",
+                    st.code()
+                );
+            }
+            if let Ok(raw) = fs::read_to_string(&status_file) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if pred(&val) {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "D-2: timed out waiting for {label}; last status={:?}",
+            fs::read_to_string(&status_file).ok()
+        );
+    };
+
+    wait_raw_status(
+        &mut proc_guard,
+        &|v| {
+            v["recorder"]["state"] == json!("standby")
+                && v["recorder"]["reason"] == json!("config_rejected")
+        },
+        "standby(config_rejected)",
+    );
+
+    // Case 2: Switch to valid config with the hostile journal still in workspace -> starts recording
+    // cleanly without panicking!
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "d2-run-ws", serial, 0.0, 10.0),
+    );
+    wait_raw_status(
+        &mut proc_guard,
+        &|v| {
+            v["recorder"]["state"] == json!("recording")
+                && v["recorder"]["segments_promoted"].as_u64().unwrap_or(0) >= 1
+        },
+        "recording with >=1 promoted segment",
+    );
+
+    proc_guard.send_sigterm();
+    let exit = proc_guard
+        .wait_with_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_ne!(exit.code(), Some(101), "D-2: run panicked on hostile input");
+    assert_eq!(exit.code(), Some(0));
+}
