@@ -29,6 +29,7 @@ from silvasonic.api.auth.setup import (
     normalize_setup_code,
     verify_setup_code,
 )
+from silvasonic.api.settings import ApiSettings
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database import migrate as migration_step
@@ -160,6 +161,20 @@ class TestSetupStateAndVerification:
 
         async with writers() as db:
             assert await is_setup_required(db) is False
+
+    async def test_empty_env_setup_code_path_reports_not_configured(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Empty SILVASONIC_API_SETUP_CODE_PATH reports NOT_CONFIGURED, not UNREADABLE (R2-F1)."""
+        _, _, writers = db_pair
+        monkeypatch.setenv("SILVASONIC_API_SETUP_CODE_PATH", "")
+        configured_path = ApiSettings().API_SETUP_CODE_PATH
+        async with writers() as db:
+            status = await get_setup_status(db, configured_path)
+        assert status.setup_required is True
+        assert status.code_state is SetupCodeState.NOT_CONFIGURED
 
 
 @pytest.mark.integration

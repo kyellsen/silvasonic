@@ -117,3 +117,35 @@ class TestSetupCodeGenerationAndFile:
         assert "\n" not in proc.stdout.strip()
         assert "auth.setup_code_created" not in proc.stdout
         assert stored not in proc.stderr
+
+    @pytest.mark.parametrize("raw_env", ["", "   "])
+    def test_empty_env_var_resolves_to_none_and_exits_usage(
+        self, monkeypatch: pytest.MonkeyPatch, raw_env: str
+    ) -> None:
+        """Empty/blank SILVASONIC_API_SETUP_CODE_PATH must be None, not Path('.') (R2-F1)."""
+        monkeypatch.setenv("SILVASONIC_API_SETUP_CODE_PATH", raw_env)
+        assert ApiSettings().API_SETUP_CODE_PATH is None
+        assert setup_code_cli.main([]) == setup_code_cli.EXIT_USAGE
+        assert setup_code_cli.main(["--if-missing"]) == setup_code_cli.EXIT_USAGE
+
+    def test_directory_target_is_rejected_not_treated_as_existing_code(
+        self, tmp_path: Path
+    ) -> None:
+        """Passing a directory path raises IsADirectoryError and never exits 0 on --if-missing."""
+        with pytest.raises(IsADirectoryError):
+            create_setup_code_file(tmp_path)
+        assert (
+            setup_code_cli.main(["--path", str(tmp_path), "--if-missing"])
+            == setup_code_cli.EXIT_FAILED
+        )
+        assert setup_code_cli.main(["--path", str(tmp_path)]) == setup_code_cli.EXIT_FAILED
+
+    @pytest.mark.parametrize("bad_arg", ["", "   "])
+    def test_empty_cli_path_flag_exits_with_usage_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_arg: str
+    ) -> None:
+        """Empty --path flag fails argparse with EXIT_USAGE instead of resolving to '.'."""
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit) as exc:
+            setup_code_cli.main(["--path", bad_arg, "--if-missing"])
+        assert exc.value.code == setup_code_cli.EXIT_USAGE
