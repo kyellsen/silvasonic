@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "silvasonic-dsp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure Rust signal processing kernels for Silvasonic (log-mel spectrogram and ultrasonic activity trigger)"
+license = "CC-BY-NC-SA-4.0"
+
+[dependencies]
+realfft = "3"
+
+[dev-dependencies]
+claxon = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
