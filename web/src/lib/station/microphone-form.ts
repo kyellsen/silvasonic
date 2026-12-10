@@ -28,7 +28,7 @@ export type MicrophoneReading =
   | { kind: "change"; body: Schemas["MicrophoneUpdate"] }
   | { kind: "invalid"; issues: MicrophoneIssues };
 
-export type MicrophoneConfirmKind = "disable" | "unenroll" | "change_profile";
+export type MicrophoneConfirmKind = "disable" | "unenroll";
 
 /**
  * Returns which recording-disrupting change `body` applies to an active
@@ -44,9 +44,6 @@ export function microphoneConfirmKind(
     return "unenroll";
   }
   if (body.enabled === false) return "disable";
-  if (body.profile_slug !== undefined && body.profile_slug !== (base.profile_slug ?? null)) {
-    return "change_profile";
-  }
   return null;
 }
 
@@ -103,6 +100,14 @@ export function changeOfMicrophone(
     issues.profile_slug = "profile_required";
   } else if (baseProfile !== null && nextProfile === null && draft.enrollment_state !== "ignored") {
     issues.profile_slug = "ignored_required";
+  } else if (
+    mic.enrollment_state === "enrolled" &&
+    mic.enabled &&
+    baseProfile !== null &&
+    nextProfile !== null &&
+    nextProfile !== baseProfile
+  ) {
+    issues.profile_slug = "microphone_active";
   } else if (nextProfile !== baseProfile) {
     body.profile_slug = nextProfile;
   }
@@ -141,6 +146,8 @@ export function microphoneIssueText(field: MicrophoneField, code: string): strin
       return m.settings_microphone_issue_profile_required();
     case "profile_slug:ignored_required":
       return m.settings_microphone_issue_ignored_required();
+    case "profile_slug:microphone_active":
+      return m.settings_microphone_error_microphone_active();
     case "profile_slug:unknown_profile":
       return m.settings_microphone_issue_unknown_profile();
     case "profile_slug:invalid_profile":
