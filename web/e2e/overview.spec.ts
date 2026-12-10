@@ -466,3 +466,87 @@ test("a season is read again every quarter of an hour, not every minute", async 
   await expect.poll(summary).toBe(2);
   await expect.poll(timeline).toBe(2);
 });
+
+test("operational health tiles come before range counts on every viewport", async ({
+  page,
+}, testInfo) => {
+  await playBack(page, reported);
+  await page.goto("/?range=season");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+
+  const ids = await page
+    .locator('[data-testid^="tile-"]')
+    .evaluateAll((nodes) =>
+      nodes
+        .map((node) => node.getAttribute("data-testid"))
+        .filter((id): id is string => id !== null && !id.endsWith("-label")),
+    );
+  expect(ids).toEqual([
+    "tile-recording",
+    "tile-storage",
+    "tile-upload",
+    "tile-detections",
+    "tile-species",
+    "tile-recorded",
+  ]);
+
+  const recordingBox = await page.getByTestId("tile-recording").boundingBox();
+  const storageBox = await page.getByTestId("tile-storage").boundingBox();
+  const uploadBox = await page.getByTestId("tile-upload").boundingBox();
+  const detectionsBox = await page.getByTestId("tile-detections").boundingBox();
+  expect(recordingBox).not.toBeNull();
+  expect(storageBox).not.toBeNull();
+  expect(uploadBox).not.toBeNull();
+  expect(detectionsBox).not.toBeNull();
+  if (!recordingBox || !storageBox || !uploadBox || !detectionsBox) return;
+
+  expect(recordingBox.y).toBeLessThan(detectionsBox.y);
+  expect(storageBox.y).toBeLessThan(detectionsBox.y);
+  expect(uploadBox.y).toBeLessThan(detectionsBox.y);
+
+  if (onPhone(testInfo.project.name)) {
+    const headBox = await page.getByTestId("phone-head").boundingBox();
+    const tabBox = await page.getByTestId("tab-bar").boundingBox();
+    expect(headBox).not.toBeNull();
+    expect(tabBox).not.toBeNull();
+    if (!headBox || !tabBox) return;
+
+    for (const box of [recordingBox, storageBox, uploadBox]) {
+      expect(box.y).toBeGreaterThanOrEqual(headBox.y + headBox.height - 1);
+      expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(412);
+    }
+  }
+});
+
+test("on a phone in German, all three operational tiles fit in the first viewport", async ({
+  page,
+}, testInfo) => {
+  test.skip(!onPhone(testInfo.project.name), "phone first-viewport check");
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+  await page.goto("/?range=season");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 von 2");
+  await expect(page.getByTestId("tile-storage")).toContainText("%");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+
+  const headBox = await page.getByTestId("phone-head").boundingBox();
+  const tabBox = await page.getByTestId("tab-bar").boundingBox();
+  expect(headBox).not.toBeNull();
+  expect(tabBox).not.toBeNull();
+  if (!headBox || !tabBox) return;
+
+  for (const testid of ["tile-recording", "tile-storage", "tile-upload"] as const) {
+    const box = await page.getByTestId(testid).boundingBox();
+    expect(box).not.toBeNull();
+    if (!box) continue;
+    expect(box.y).toBeGreaterThanOrEqual(headBox.y + headBox.height - 1);
+    expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(412);
+  }
+});
