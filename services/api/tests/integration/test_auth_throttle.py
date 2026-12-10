@@ -59,6 +59,7 @@ from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.auth import AuthThrottle, TrustedDevice
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.types import to_epoch_us
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -1190,3 +1191,77 @@ class TestAtomicThrottleConcurrencyAndBounds:
         )
         assert owner_lease.recorded_keys == (hash_token("account:owner"),)
         assert owner_lease.recorded_keys != sentinel_lease.recorded_keys
+
+    async def test_stale_throttle_row_is_indistinguishable_from_unused_name_under_overflow(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """A 20h-old stale row answers 429 identically to unused names when overflow is full."""
+        _, _, writers = db_pair
+        # Owner mistyped password 20 hours ago (stale row still on disk before 24 h prune).
+        await acquire_login_throttle(
+            writers, username="alice", user_id=None, client_ip=None, now=T0 - timedelta(hours=20)
+        )
+        # Fill 63 active accounts + 10 overflow failures at T0.
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+            await acquire_login_throttle(
+                writers, username=f"fill-{idx:03d}", user_id=None, client_ip=None, now=T0
+            )
+        for idx in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers, username=f"ov-{idx:03d}", user_id=None, client_ip=None, now=T0
+            )
+
+        # Every probed username — unused or with a 20h-old stale row — gets 429 (no oracle).
+        for probe in ("bob", "carol", "alice", "dave"):
+            with pytest.raises(ApiError) as exc_info:
+                await acquire_login_throttle(
+                    writers, username=probe, user_id=None, client_ip=None, now=T0
+                )
+            assert exc_info.value.status == 429
+
+    async def test_stale_rows_from_earlier_windows_cannot_push_active_accounts_past_64(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Re-hitting stale rows from earlier windows still keeps <= 64 active account rows."""
+        db_path, _, writers = db_pair
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+            await acquire_login_throttle(
+                writers,
+                username=f"win-a-{idx:03d}",
+                user_id=None,
+                client_ip=None,
+                now=T0 - timedelta(hours=2),
+            )
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+            await acquire_login_throttle(
+                writers,
+                username=f"win-b-{idx:03d}",
+                user_id=None,
+                client_ip=None,
+                now=T0 - timedelta(hours=1),
+            )
+
+        for prefix in ("win-a", "win-b"):
+            for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+                try:
+                    await acquire_login_throttle(
+                        writers,
+                        username=f"{prefix}-{idx:03d}",
+                        user_id=None,
+                        client_ip=None,
+                        now=T0,
+                    )
+                except ApiError as exc:
+                    assert exc.status == 429
+
+        con = sqlite3.connect(db_path)
+        try:
+            active_rows = con.execute(
+                "SELECT COUNT(*) FROM auth_throttle WHERE scope = 'account' AND updated_at >= ?",
+                (to_epoch_us(T0),),
+            ).fetchone()[0]
+        finally:
+            con.close()
+        assert active_rows <= NEW_ACCOUNT_KEY_BUDGET + 1, (
+            f"Stale rows pushed active account rows to {active_rows}"
+        )
