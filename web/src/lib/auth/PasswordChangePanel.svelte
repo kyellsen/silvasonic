@@ -3,13 +3,14 @@
 // Changing the password ends every other active session of the user (ADR-0034).
 import Eye from "@lucide/svelte/icons/eye";
 import EyeOff from "@lucide/svelte/icons/eye-off";
-import { api, call } from "#lib/api/client.ts";
+import { api, call, isSessionEnded } from "#lib/api/client.ts";
 import { problemErrors } from "#lib/api/problem.ts";
 import Panel from "#lib/components/Panel.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { PASSWORD_MIN_LENGTH, validatePassword } from "./roles.ts";
+import SessionExpiredNotice from "./SessionExpiredNotice.svelte";
 
 let { onchanged }: { onchanged?: () => void } = $props();
 
@@ -21,7 +22,9 @@ let newPassword = $state("");
 let confirmPassword = $state("");
 let showPassword = $state(false);
 let saving = $state(false);
-let notice = $state<{ text: string; tone: "done" | "error" } | null>(null);
+let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boolean } | null>(
+  null,
+);
 let fieldErrors = $state<Record<string, string>>({});
 
 async function submit(event: SubmitEvent): Promise<void> {
@@ -64,6 +67,10 @@ async function submit(event: SubmitEvent): Promise<void> {
     return;
   }
   const { problem } = result;
+  if (isSessionEnded(problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   if (problem.status === 422) {
     const mapped: Record<string, string> = {};
     for (const issue of problemErrors(problem)) {
@@ -150,7 +157,9 @@ async function submit(event: SubmitEvent): Promise<void> {
       {/if}
     </label>
 
-    {#if notice}
+    {#if notice?.sessionExpired}
+      <SessionExpiredNotice />
+    {:else if notice}
       <p
         class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
         role={notice.tone === "error" ? "alert" : "status"}
