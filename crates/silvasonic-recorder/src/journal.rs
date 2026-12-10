@@ -8,18 +8,28 @@ use crate::contracts::{
 use crate::ffi_flac::parse_flac_header;
 use crate::sha256::sha256_file;
 use crate::verify::probe_wav_strict;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-static JOURNAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static JOURNAL_WRITE_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
 static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn journal_lock() -> &'static Mutex<()> {
-    JOURNAL_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+fn journal_lock() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    JOURNAL_WRITE_LOCK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn workspace_epoch(epochs: &HashMap<PathBuf, u64>, workspace: &Path) -> u64 {
+    epochs.get(workspace).copied().unwrap_or(0)
+}
+
+fn bump_workspace_epoch(epochs: &mut HashMap<PathBuf, u64>, workspace: &Path) -> u64 {
+    let next = epochs.get(workspace).copied().unwrap_or(0).wrapping_add(1);
+    epochs.insert(workspace.to_path_buf(), next);
+    next
 }
 
 /// Deterministic I/O counters for journal and audio opens (D-1 test seam).
@@ -266,6 +276,33 @@ fn probe_promoted_file_counted(
     ))
 }
 
+/// Read all valid complete segment stems currently recorded in the single daily journal file
+/// `jpath`. Must be called under `JOURNAL_WRITE_LOCK`.
+fn read_daily_journal_segments(
+    jpath: &Path,
+    counts: Option<&JournalOpenCounts>,
+) -> Result<BTreeSet<String>, String> {
+    let mut stems = BTreeSet::new();
+    if !jpath.is_file() {
+        return Ok(stems);
+    }
+    if let Some(c) = counts {
+        c.journal_reads.fetch_add(1, Ordering::Relaxed);
+    }
+    let content =
+        fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
+    for line in complete_journal_lines(&content) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(existing) = parse_segment_journal_entry(trimmed) {
+            stems.insert(existing.segment);
+        }
+    }
+    Ok(stems)
+}
+
 /// Complete missing segment journal lines for **one run only**: the run named by the journal's
 /// last valid complete line (D-1).
 ///
@@ -297,8 +334,9 @@ pub fn complete_last_run_journal_counted(
     let mut report = JournalCompletionReport::default();
 
     // Step 1: Read ONLY the newest daily journal file to find the last valid prior-run line.
-    let last_prior = {
-        let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (mut last_seen_epoch, last_prior) = {
+        let epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = workspace_epoch(&epochs, workspace);
         if let Some(c) = counts {
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
         }
@@ -311,7 +349,7 @@ pub fn complete_last_run_journal_counted(
         }
         let content = fs::read_to_string(newest_journal)
             .map_err(|e| format!("read journal {}: {e}", newest_journal.display()))?;
-        complete_journal_lines(&content)
+        let found = complete_journal_lines(&content)
             .into_iter()
             .rev()
             .filter_map(|line| {
@@ -328,7 +366,8 @@ pub fn complete_last_run_journal_counted(
                     .and_then(|p| p.extension)?;
                 Some((entry.run_id, entry.sequence, last_ext))
             })
-            .next()
+            .next();
+        (epoch, found)
     };
 
     let Some((last_run_id, last_sequence, last_ext)) = last_prior else {
@@ -386,7 +425,11 @@ pub fn complete_last_run_journal_counted(
     candidates.sort_by_key(|(seq, _, _, _, _)| *seq);
 
     // Step 3: Open, probe, and hash ONLY the matching candidates (never holding `journal_lock`
-    // while hashing so live segment promotion is never blocked).
+    // while hashing so live segment promotion is never blocked). If a concurrent
+    // `reconcile_journal_for_segment` mutated a journal file since Step 1, cache the affected
+    // daily file's stems under `journal_lock` to guarantee zero duplicate lines (Finding 1).
+    let mut external_mutation_seen = false;
+    let mut known_by_file: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
     for (_, fname, raw_path, parsed, stem) in candidates {
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             break;
@@ -428,8 +471,40 @@ pub fn complete_last_run_journal_counted(
             },
         };
 
-        append_journal_entry(workspace, &entry)?;
-        report.added += 1;
+        let appended = {
+            let mut epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let cur_epoch = workspace_epoch(&epochs, workspace);
+            if cur_epoch != last_seen_epoch {
+                external_mutation_seen = true;
+                known_by_file.clear();
+                last_seen_epoch = cur_epoch;
+            }
+            let jpath = journal_file_for_started_at(workspace, &entry.started_at)?;
+            let already_present = if external_mutation_seen {
+                if !known_by_file.contains_key(&jpath) {
+                    let stems = read_daily_journal_segments(&jpath, counts)?;
+                    known_by_file.insert(jpath.clone(), stems);
+                }
+                known_by_file
+                    .get(&jpath)
+                    .is_some_and(|s| s.contains(&entry.segment))
+            } else {
+                false
+            };
+            if already_present {
+                false
+            } else {
+                append_journal_entry_unlocked(workspace, &entry)?;
+                if let Some(stems) = known_by_file.get_mut(&jpath) {
+                    stems.insert(entry.segment.clone());
+                }
+                last_seen_epoch = bump_workspace_epoch(&mut epochs, workspace);
+                true
+            }
+        };
+        if appended {
+            report.added += 1;
+        }
     }
 
     Ok(report)
@@ -441,7 +516,7 @@ pub fn complete_last_run_journal_counted(
 /// Opens at most the single daily journal file for `filename`'s UTC date (never scanning all
 /// daily journal files, D-1).
 pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result<(), String> {
-    let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
     let Ok(parsed) = parse_segment_filename(filename) else {
         return Ok(());
     };
@@ -538,6 +613,7 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
 
         if modified {
             atomic_rewrite_journal_file(&jpath, &out_lines)?;
+            bump_workspace_epoch(&mut epochs, workspace);
         }
     }
 
@@ -554,6 +630,7 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
                 files,
             };
             append_journal_entry_unlocked(workspace, &entry)?;
+            bump_workspace_epoch(&mut epochs, workspace);
         }
     }
 
