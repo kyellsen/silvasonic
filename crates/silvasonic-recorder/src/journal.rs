@@ -198,6 +198,20 @@ fn read_existing_journal_segments(workspace: &Path) -> Result<BTreeSet<String>, 
     Ok(existing)
 }
 
+fn choose_started_at_matching_stem(started_at_tag: Option<&str>, stem_started_at: &str) -> String {
+    if let (Some(tag), Ok(stem_ns)) = (
+        started_at_tag,
+        parse_rfc3339_utc_to_unix_ns(stem_started_at),
+    ) {
+        if let Ok(tag_ns) = parse_rfc3339_utc_to_unix_ns(tag) {
+            if tag_ns.div_euclid(1_000_000_000) == stem_ns.div_euclid(1_000_000_000) {
+                return tag.to_string();
+            }
+        }
+    }
+    stem_started_at.to_string()
+}
+
 fn probe_promoted_file(
     path: &Path,
     ext: OutputFormatKind,
@@ -321,10 +335,8 @@ pub fn backfill_missing_journal_entries(workspace: &Path) -> Result<JournalBackf
             None
         };
 
-        let started_at = match started_at_tag {
-            Some(ref tag) if parse_rfc3339_utc_to_unix_ns(tag).is_ok() => tag.clone(),
-            _ => parsed.started_at.clone(),
-        };
+        let started_at =
+            choose_started_at_matching_stem(started_at_tag.as_deref(), &parsed.started_at);
 
         let entry = SegmentJournalEntry {
             v: 1,
@@ -382,10 +394,8 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
         } else {
             None
         };
-        let started_at = match started_at_tag {
-            Some(ref tag) if parse_rfc3339_utc_to_unix_ns(tag).is_ok() => tag.clone(),
-            _ => parsed.started_at.clone(),
-        };
+        let started_at =
+            choose_started_at_matching_stem(started_at_tag.as_deref(), &parsed.started_at);
         Some((
             SegmentFiles {
                 raw: raw_entry,

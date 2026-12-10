@@ -555,7 +555,7 @@ fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
     )
     .unwrap();
 
-    let report_single = verify_paths(OutputFormatKind::Flac, &[ws_single.clone()]);
+    let report_single = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws_single));
     assert!(
         !report_single.ok,
         "D-3: verify must reject 1-segment journal with edited started_at: {report_single:#?}"
@@ -619,7 +619,7 @@ fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
     )
     .unwrap();
 
-    let report_pair = verify_paths(OutputFormatKind::Flac, &[ws_pair.clone()]);
+    let report_pair = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws_pair));
     assert!(
         !report_pair.ok,
         "D-3: verify must reject two uniformly shifted segments: {report_pair:#?}"

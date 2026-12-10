@@ -13,13 +13,26 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractError {
     pub message: String,
+    code: Option<&'static str>,
 }
 
 impl ContractError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             message: msg.into(),
+            code: None,
         }
+    }
+
+    pub fn with_code(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            code: Some(code),
+        }
+    }
+
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
     }
 }
 
@@ -783,7 +796,22 @@ pub fn validate_segment_journal_entry(entry: &SegmentJournalEntry) -> Result<(),
             entry.clock_synced, entry.segment
         )));
     }
-    parse_rfc3339_utc_to_unix_ns(&entry.started_at)?;
+    let started_ns = parse_rfc3339_utc_to_unix_ns(&entry.started_at)?;
+    let stem_ns = parse_rfc3339_utc_to_unix_ns(&parsed_stem.started_at)?;
+    let started_secs = started_ns.div_euclid(1_000_000_000);
+    let stem_secs = stem_ns.div_euclid(1_000_000_000);
+    if started_secs != stem_secs {
+        return Err(ContractError::with_code(
+            "started_at_mismatch",
+            format!(
+                "started_at '{}' (whole second {}) does not match segment '{}' timestamp '{}'",
+                entry.started_at,
+                format_unix_secs_rfc3339(started_secs as i64),
+                entry.segment,
+                parsed_stem.started_at
+            ),
+        ));
+    }
 
     validate_segment_file_entry(&entry.files.raw, &entry.segment)?;
     if let Some(proc_file) = &entry.files.processed {
