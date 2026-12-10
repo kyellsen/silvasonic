@@ -135,6 +135,16 @@ class TestAuthQueryPlans:
                 "ix_trusted_devices_created_at",
             ),
             (
+                "SELECT updated_at, rowid FROM auth_throttle "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1 OFFSET 5000",
+                "ix_auth_throttle_updated_at",
+            ),
+            (
+                "SELECT created_at, rowid FROM trusted_devices "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1 OFFSET 5000",
+                "ix_trusted_devices_created_at",
+            ),
+            (
                 "DELETE FROM auth_throttle WHERE scope = 'setup'",
                 "ix_auth_throttle_scope",
             ),

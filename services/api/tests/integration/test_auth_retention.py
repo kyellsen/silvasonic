@@ -17,7 +17,7 @@ import statistics
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -681,7 +681,7 @@ class TestRetentionBoundaries:
             @asynccontextmanager
             async def _barrier_write(
                 session_factory: async_sessionmaker[AsyncSession],
-            ) -> AsyncIterator[AsyncSession]:
+            ) -> AsyncGenerator[AsyncSession]:
                 task_id = id(asyncio.current_task())
                 if task_id not in arrived:
                     arrived.add(task_id)
