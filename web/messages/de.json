@@ -382,6 +382,8 @@
   "list_more": "Mehr anzeigen",
   "list_shown": "Angezeigt: {count}",
   "list_shown_all": "Alle angezeigt: {count}",
+  "list_shown_all_checked": "Alle angezeigt: {count} ({checked} geprüft)",
+  "list_shown_checked": "Angezeigt: {count} ({checked} geprüft)",
   "list_sort": "Reihenfolge",
   "list_sort_newest": "Neueste zuerst",
   "list_sort_oldest": "Älteste zuerst",
