@@ -442,7 +442,10 @@ class TestFetchRelease:
         calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
         assert not any(c[:2] == ["run", "download"] for c in calls)
 
-    @pytest.mark.parametrize("mutation", ["forbidden_kind", "missing_built_at", "empty_contracts"])
+    @pytest.mark.parametrize(
+        "mutation",
+        ["forbidden_kind", "missing_built_at", "empty_contracts", "empty_target_os"],
+    )
     def test_refuses_schema_invalid_manifest_kind_and_required_fields(
         self, tmp_path: Path, mutation: str
     ) -> None:
@@ -472,6 +475,8 @@ class TestFetchRelease:
             del manifest["built_at"]
         elif mutation == "empty_contracts":
             manifest["contracts"] = {}
+        elif mutation == "empty_target_os":
+            manifest["target_os"] = ""
 
         tar_buf = io.BytesIO()
         with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
@@ -511,3 +516,45 @@ class TestFetchRelease:
 
         help_text = fetch_release.build_parser().format_help()
         assert "exit codes" in help_text.lower()
+
+    def test_decompress_zstd_cli_fallback_when_stdlib_zstd_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_import = fetch_release.importlib.import_module
+
+        def _no_stdlib_zstd(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "compression.zstd":
+                raise ImportError("simulated Python 3.13 without compression.zstd")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(fetch_release.importlib, "import_module", _no_stdlib_zstd)
+
+        # 1. Missing zstd binary raises FetchReleaseError.
+        monkeypatch.setattr(fetch_release.shutil, "which", lambda _cmd: None)
+        with pytest.raises(fetch_release.FetchReleaseError, match="zstd"):
+            fetch_release._decompress_zstd(b"frame")
+
+        # 2. Working fake zstd CLI returns decoded stdout.
+        fake_zstd = tmp_path / "zstd"
+        fake_zstd.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "data = sys.stdin.buffer.read()\n"
+            "assert sys.argv[1:] == ['-dc']\n"
+            "sys.stdout.buffer.write(data.removeprefix(b'ZSTD:'))\n",
+            encoding="utf-8",
+        )
+        fake_zstd.chmod(0o755)
+        monkeypatch.setattr(fetch_release.shutil, "which", lambda _cmd: str(fake_zstd))
+        assert fetch_release._decompress_zstd(b"ZSTD:decoded") == b"decoded"
+
+        # 3. Failing zstd CLI raises FetchReleaseError.
+        bad_zstd = tmp_path / "zstd-fail"
+        bad_zstd.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stderr.write('corrupt frame\\n')\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        bad_zstd.chmod(0o755)
+        monkeypatch.setattr(fetch_release.shutil, "which", lambda _cmd: str(bad_zstd))
+        with pytest.raises(fetch_release.FetchReleaseError, match="corrupt frame"):
+            fetch_release._decompress_zstd(b"bad")
