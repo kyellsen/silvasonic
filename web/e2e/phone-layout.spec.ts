@@ -277,4 +277,76 @@ test.describe("phone layout invariants (de)", () => {
       expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
     }
   });
+
+  test("T-4: RecordingDetails action buttons stack in narrow containers with no text overflow", async ({
+    page,
+  }) => {
+    await playBack(page, {
+      ...reported,
+      "/stats/recordings/coverage": recorded.coverage.today,
+    });
+    await page.goto("/timeline");
+    await page.getByTestId("timeline-recordings").getByRole("button").first().click();
+    await expect(page.getByTestId("recording-details")).toBeVisible();
+    await settleLayout(page);
+
+    const check = await page.evaluate(() => {
+      const details = document.querySelector<HTMLElement>('[data-testid="recording-details"]');
+      if (!details) return null;
+      const detailsRect = details.getBoundingClientRect();
+      const buttons = [...details.querySelectorAll<HTMLElement>('[data-slot="button"]')].map(
+        (el) => {
+          const r = el.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const contentRect = range.getBoundingClientRect();
+          return {
+            text: (el.textContent ?? "").trim(),
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            left: Math.round(r.left),
+            top: Math.round(r.top),
+            bottom: Math.round(r.bottom),
+            right: Math.round(r.right),
+            contentLeft: Math.round(contentRect.left),
+            contentRight: Math.round(contentRect.right),
+          };
+        },
+      );
+      return {
+        containerWidth: Math.round(detailsRect.width),
+        containerRight: Math.round(detailsRect.right),
+        buttons,
+      };
+    });
+
+    expect(check).not.toBeNull();
+    if (!check) return;
+
+    expect(check.buttons.length).toBeGreaterThanOrEqual(2);
+    for (const btn of check.buttons) {
+      expect(
+        btn.scrollWidth,
+        `Button "${btn.text}" overflows horizontally (${btn.scrollWidth} > ${btn.clientWidth})`,
+      ).toBeLessThanOrEqual(btn.clientWidth + 1);
+      expect(
+        btn.contentLeft,
+        `Button "${btn.text}" content leaves left border (${btn.contentLeft} < ${btn.left})`,
+      ).toBeGreaterThanOrEqual(btn.left - 1);
+      expect(
+        btn.contentRight,
+        `Button "${btn.text}" content leaves right border (${btn.contentRight} > ${btn.right})`,
+      ).toBeLessThanOrEqual(btn.right + 1);
+      expect(btn.right).toBeLessThanOrEqual(check.containerRight + 1);
+    }
+    if (check.containerWidth < 384) {
+      const [first, second] = check.buttons;
+      if (first && second) {
+        expect(
+          second.top,
+          `Buttons should stack vertically inside ${check.containerWidth}px container`,
+        ).toBeGreaterThanOrEqual(first.bottom - 1);
+      }
+    }
+  });
 });
