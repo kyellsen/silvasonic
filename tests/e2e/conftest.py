@@ -24,6 +24,7 @@ from silvasonic.test_utils.stack import (
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.network import Network
 
+from ._browser import missing_prerequisite
 from ._seed import SeededStation, seed
 
 #: The gateway's name on the stack's network, the browser's base URL host.
@@ -65,6 +66,14 @@ class Stack:
 def _images_of_this_build() -> None:
     """Fail before the first test if the images to start are not this run's build."""
     check_built_images("E2E tests")
+
+
+@pytest.fixture(scope="session")
+def _browser_ready() -> None:
+    """Fail before starting containers if the browser run cannot happen here."""
+    missing = missing_prerequisite()
+    if missing is not None:
+        pytest.fail(f"E2E browser run impossible: {missing}")
 
 
 @pytest.fixture(scope="session")

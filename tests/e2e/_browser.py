@@ -1,15 +1,25 @@
 """The browser of the e2e tests: the pinned Playwright image the Web Gate uses.
 
 ``web/scripts/e2e-container.mjs`` pins the image by digest; it is read from
-there, so both runs use one image and a new pin reaches both.  The container
-joins the stack's network and runs ``web/playwright.stack.config.ts`` against
-the gateway; nothing is installed on the host.  ``web/`` is mounted
-read-only: ``node_modules`` comes from the Web Gate's ``pnpm install``, and
-Playwright writes its results into a directory of the test's own.
+there, so both runs use one image and a new pin reaches both.
+
+- ``run_playwright`` joins the stack's network and runs
+  ``web/playwright.stack.config.ts`` against the gateway with ``web/`` mounted
+  read-only.
+- ``run_recorded_playwright`` runs ``web/playwright.config.ts`` (all recorded
+  specs, desktop and phone) with ``network_mode="none"`` against ``vite
+  preview`` of ``web/build/``, building ``web/build/`` first when missing.
+
+Nothing is installed on the host: ``node_modules`` comes from the Web Gate's
+``pnpm install``, and Playwright writes its results into a directory of the
+test's own.
 """
 
 import json
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,8 +31,11 @@ from testcontainers.core.network import Network
 WEB = Path(__file__).resolve().parents[2] / "web"
 PINNING_SCRIPT = WEB / "scripts" / "e2e-container.mjs"
 CONFIG = "playwright.stack.config.ts"
-#: The browser container's memory limit; Chromium with two pages needs well under it.
+RECORDED_CONFIG = "playwright.config.ts"
+#: The browser container's memory limit; Chromium with four workers stays under it.
 MEMORY_LIMIT = "2g"
+#: Where Homebrew installs ``pnpm``/``node`` when PATH omits it (appended, never prepended).
+EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
 
 
 def playwright_image() -> str:
@@ -117,6 +130,95 @@ def run_playwright(
         .with_env("SILVASONIC_E2E_RESULTS", "/results")
         .with_network(network)
         .with_command(["node", "node_modules/@playwright/test/cli.js", "test", "--config", CONFIG])
+    )
+    browser.start()
+    try:
+        wrapped = browser.get_wrapped_container()
+        ended = wrapped.wait(timeout=timeout_s)
+        output = wrapped.logs().decode(errors="replace")
+        return BrowserRun(exit_code=int(ended["StatusCode"]), output=output)
+    finally:
+        browser.stop()
+
+
+def _find_tool(name: str) -> str | None:
+    """Locate ``name`` on PATH first, then in ``EXTRA_TOOL_DIRS`` without mutating PATH."""
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_TOOL_DIRS))
+
+
+def ensure_web_build(web_dir: Path = WEB) -> None:
+    """Build ``web/build/`` when the stage does not have a built app yet.
+
+    Uses ``pnpm run build`` with ``web_dir``'s already-installed ``node_modules``
+    (offline, no install step). Fails loudly when ``pnpm`` is missing or the
+    build fails.
+    """
+    if (web_dir / "build" / "index.html").is_file():
+        return
+    pnpm = _find_tool("pnpm")
+    if pnpm is None:
+        msg = "pnpm not found on PATH; cannot build web/build/ for recorded e2e specs"
+        raise RuntimeError(msg)
+    env = dict(os.environ)
+    tool_dir = str(Path(pnpm).parent)
+    path_parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+    if tool_dir not in path_parts:
+        env["PATH"] = os.pathsep.join([*path_parts, tool_dir]) if path_parts else tool_dir
+    built = subprocess.run(
+        [pnpm, "run", "build"],
+        cwd=web_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if built.returncode != 0:
+        output = f"{built.stdout}{built.stderr}".strip()
+        msg = f"pnpm run build failed (exit {built.returncode}):\n{output}"
+        raise RuntimeError(msg)
+    if not (web_dir / "build" / "index.html").is_file():
+        msg = f"pnpm run build succeeded, but {web_dir / 'build' / 'index.html'} is still missing"
+        raise RuntimeError(msg)
+
+
+def run_recorded_playwright(
+    results: Path,
+    timeout_s: float,
+    *,
+    web_dir: Path = WEB,
+) -> BrowserRun:
+    """Run all recorded specs (``web/playwright.config.ts``) in the Playwright image, offline.
+
+    ``vite preview`` serves ``web/build/`` on ``127.0.0.1`` inside a networkless
+    container (``network_mode="none"``). ``web_dir`` is mounted read-write so
+    Vite can write and unlink its transient ``node_modules/.vite-temp`` config
+    bundle (matching ``web/scripts/e2e-container.mjs``), while Playwright writes
+    failure traces and screenshots into ``results`` via ``SILVASONIC_E2E_RESULTS``.
+
+    Args:
+        results: Host directory for Playwright's traces and screenshots.
+        timeout_s: How long the run may take before it counts as hung.
+        web_dir: Path to ``web/`` (overridden in unit tests).
+    """
+    results.chmod(0o777)  # container root is the host user under rootless Podman
+    browser = (
+        DockerContainer(playwright_image())
+        .with_kwargs(
+            log_config={"type": "k8s-file"},
+            mem_limit=MEMORY_LIMIT,
+            shm_size="1g",
+            network_mode="none",
+            # The source tree keeps its SELinux labels; the container reads it unconfined.
+            security_opt=["label=disable"],
+            working_dir="/work",
+        )
+        .with_volume_mapping(str(web_dir), "/work", "rw")
+        .with_volume_mapping(str(results), "/results", "rw")
+        .with_env("CI", "1")
+        .with_env("SILVASONIC_E2E_RESULTS", "/results")
+        .with_command(
+            ["node", "node_modules/@playwright/test/cli.js", "test", "--config", RECORDED_CONFIG]
+        )
     )
     browser.start()
     try:

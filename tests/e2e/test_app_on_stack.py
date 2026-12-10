@@ -13,19 +13,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ._browser import missing_prerequisite, run_playwright
+from ._browser import run_playwright
 from .conftest import Stack
 
 #: How long the browser run may take; the session's stack is up by then.
 BROWSER_TIMEOUT_S = 480
-
-
-@pytest.fixture(scope="session")
-def _browser_ready() -> None:
-    """Fail before the stack starts if the browser run cannot happen here."""
-    missing = missing_prerequisite()
-    if missing is not None:
-        pytest.fail(f"E2E browser run impossible: {missing}")
 
 
 @pytest.mark.e2e
