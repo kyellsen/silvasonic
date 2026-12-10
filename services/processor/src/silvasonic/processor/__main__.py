@@ -342,7 +342,6 @@ class ProcessorService(SilvaService):
             self.health,
             self._recordings_dir,
             stats=upload_stats,
-            temp_dir=Path("/tmp/silvasonic-upload"),
         )
 
         # --- Phase 1: Reconciliation Audit (once on startup) ---
