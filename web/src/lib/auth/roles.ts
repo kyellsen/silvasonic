@@ -105,12 +105,16 @@ export function validatePassword(password: string): "required" | "too_short" | n
   return null;
 }
 
+const CONTROL_CHAR_RE = /\p{Cc}/u;
+
 /**
  * Restricts post-login redirect targets to safe same-origin relative paths
- * and avoids looping back to `/login` or `/setup`.
+ * and avoids looping back to `/login` or `/setup`. Refuses backslashes and
+ * control characters anywhere in the path.
  */
 export function sanitizeNextPath(next: string | null | undefined): string {
   if (!next?.startsWith("/") || next.startsWith("//")) return "/";
+  if (next.includes("\\") || CONTROL_CHAR_RE.test(next)) return "/";
   const pathOnly = next.split(/[?#]/, 1)[0] ?? "/";
   if (pathOnly === "/login" || pathOnly === "/setup") return "/";
   return next;

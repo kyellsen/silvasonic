@@ -5,11 +5,14 @@ tests hold what the fleet server relies on.
 """
 
 import contextlib
+import re
 import sqlite3
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from silvasonic.core.database import migrate as core_migrate
 from silvasonic.core.database import schema as station
 from silvasonic.core.database.schema import (
     STATION_APPLICATION_ID,
@@ -18,7 +21,15 @@ from silvasonic.core.database.schema import (
     MigrationError,
     SchemaVersionError,
 )
-from silvasonic.fleet.database import FLEET_APPLICATION_ID, ensure_schema, migrations
+from silvasonic.fleet import models
+from silvasonic.fleet.database import (
+    FLEET_APPLICATION_ID,
+    create_fleet_engine,
+    ensure_schema,
+    migrations,
+)
+from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @pytest.fixture
@@ -155,3 +166,241 @@ class TestIdentity:
             station.ensure_schema(connection)
         with pytest.raises(ForeignDatabaseError):
             station.migrate(connection)
+
+
+def _normalize_index_sql(sql: str) -> str:
+    """Normalize an index DDL string for comparing migrations against SQLAlchemy DDL."""
+    text = sql.replace('"', "")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    return text.lower()
+
+
+def _schema_signature(
+    connection: sqlite3.Connection,
+) -> tuple[dict[str, list[tuple[str, int, int]]], dict[str, tuple[str, int, str]]]:
+    """Extract tables (column name, notnull, pk in order) and explicit indexes."""
+    tables: dict[str, list[tuple[str, int, int]]] = {}
+    for (table,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+        "ORDER BY name"
+    ):
+        cols = [
+            (str(row[1]), int(row[3]), int(row[5]))
+            for row in connection.execute(f"PRAGMA table_info({table})")
+        ]
+        tables[str(table)] = cols
+
+    unique_flags: dict[str, int] = {}
+    for table in tables:
+        for row in connection.execute(f"PRAGMA index_list({table})"):
+            if str(row[3]) == "c":
+                unique_flags[str(row[1])] = int(row[2])
+
+    indexes: dict[str, tuple[str, int, str]] = {}
+    for name, tbl_name, sql in connection.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master "
+        "WHERE type = 'index' AND sql IS NOT NULL ORDER BY name"
+    ):
+        indexes[str(name)] = (
+            str(tbl_name),
+            unique_flags[str(name)],
+            _normalize_index_sql(str(sql)),
+        )
+    return tables, indexes
+
+
+def _seed_v1_rows(connection: sqlite3.Connection) -> tuple[uuid.UUID, uuid.UUID]:
+    """Insert one row into every v1 table; return ``(station_id, alert_id)``."""
+    station_id = uuid.UUID("0193a000-0000-7000-8000-000000000001")
+    token_id = uuid.UUID("0193a000-0000-7000-8000-000000000002")
+    sample_id = uuid.UUID("0193a000-0000-7000-8000-000000000003")
+    alert_id = uuid.UUID("0193a000-0000-7000-8000-000000000004")
+    t0_us = 1_798_785_002_000_000
+
+    connection.execute(
+        "INSERT INTO stations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (station_id.hex, "Garten Nord", t0_us, t0_us, t0_us, 0.25, "ok", '{"station":{}}'),
+    )
+    connection.execute(
+        "INSERT INTO station_tokens VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (token_id.hex, "Garten Nord", "a" * 64, "sft_abcd", station_id.hex, t0_us, t0_us),
+    )
+    connection.execute(
+        "INSERT INTO report_samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            station_id.hex,
+            sample_id.hex,
+            t0_us,
+            t0_us,
+            "ok",
+            0.25,
+            0,
+            2,
+            2,
+            1,
+            3600,
+            31.0,
+            9.0,
+            "idle",
+            4,
+            "0.10.0",
+        ),
+    )
+    connection.execute(
+        "INSERT INTO daily_counts VALUES (?, ?, ?, ?)",
+        (station_id.hex, t0_us, 42, 7),
+    )
+    connection.execute(
+        "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            alert_id.hex,
+            station_id.hex,
+            "station.silent",
+            "critical",
+            None,
+            None,
+            '{"last_report_at":"2027-01-01T06:30:02Z"}',
+            t0_us,
+            None,
+            t0_us,
+            None,
+        ),
+    )
+    return station_id, alert_id
+
+
+@pytest.mark.unit
+class TestMigrationsAndOrm:
+    async def test_upgrade_from_v1_with_data_matches_orm_tables_and_indexes(
+        self, tmp_path: Path
+    ) -> None:
+        """Apply 0001 to a real file, insert rows, upgrade through 0002+ and match the ORM."""
+        path = tmp_path / "fleet.db"
+        shipped = migrations()
+
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            ensure_schema(conn, shipped[:1])
+            assert _version(conn) == 1
+            station_id, alert_id = _seed_v1_rows(conn)
+
+            ensure_schema(conn, shipped[:2])
+            assert _version(conn) == 2
+            source_id = conn.execute(
+                "SELECT source_alert_id FROM alerts WHERE id = ?", (alert_id.hex,)
+            ).fetchone()[0]
+            assert source_id is None
+
+            if len(shipped) > 2:
+                ensure_schema(conn, shipped)
+                assert _version(conn) == len(shipped)
+                absent_since, push_held = conn.execute(
+                    "SELECT absent_since, push_held FROM alerts WHERE id = ?", (alert_id.hex,)
+                ).fetchone()
+                assert (absent_since, push_held) == (None, 0)
+
+            migrated_tables, migrated_indexes = _schema_signature(conn)
+
+        orm_engine = create_engine("sqlite:///:memory:")
+        try:
+            models.Base.metadata.create_all(orm_engine)
+            with orm_engine.connect() as sa_conn:
+                raw_conn = sa_conn.connection.dbapi_connection
+                assert isinstance(raw_conn, sqlite3.Connection)
+                orm_tables, orm_indexes = _schema_signature(raw_conn)
+        finally:
+            orm_engine.dispose()
+
+        assert migrated_tables == orm_tables
+        # ``alerts_active`` is a partial unique expression index enforced by SQLite and
+        # intentionally omitted from the ORM model (see ``NOT_IN_THE_MODELS`` in
+        # ``tests/unit/test_gate_orm_ddl.py``).
+        assert migrated_indexes.get("alerts_active") == (
+            "alerts",
+            1,
+            "create unique index alerts_active on alerts "
+            "(station_id, code, coalesce(subject_id, '')) where resolved_at is null",
+        )
+        assert "alerts_active" not in orm_indexes
+        assert {
+            name: spec for name, spec in migrated_indexes.items() if name != "alerts_active"
+        } == orm_indexes
+
+        async_engine = create_fleet_engine(path)
+        try:
+            sessions = async_sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
+            async with sessions() as session:
+                stations = (await session.execute(select(models.Station))).scalars().all()
+                tokens = (await session.execute(select(models.Token))).scalars().all()
+                samples = (await session.execute(select(models.Sample))).scalars().all()
+                counts = (await session.execute(select(models.DailyCount))).scalars().all()
+                alerts = (await session.execute(select(models.Alert))).scalars().all()
+        finally:
+            await async_engine.dispose()
+
+        assert [row.id for row in stations] == [station_id]
+        assert len(tokens) == 1
+        assert len(samples) == 1
+        assert [(row.detection_count, row.species_count) for row in counts] == [(42, 7)]
+        assert [(row.id, row.source_alert_id) for row in alerts] == [(alert_id, None)]
+
+
+@pytest.mark.unit
+class TestPreMigrationBackup:
+    def test_migrating_existing_database_writes_backup_beside_it(self, tmp_path: Path) -> None:
+        """Upgrading an existing fleet database writes a pre-migration backup beside it."""
+        path = tmp_path / "fleet.db"
+        backup = core_migrate.backup_path(path)
+        shipped = migrations()
+
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            ensure_schema(conn, shipped[:1])
+            assert not backup.exists(), "a new database has nothing to back up"
+            station_id, alert_id = _seed_v1_rows(conn)
+
+            ensure_schema(conn, shipped[:2])
+            assert _version(conn) == 2
+
+        assert backup.exists()
+        with contextlib.closing(sqlite3.connect(backup, isolation_level=None)) as saved:
+            assert _version(saved) == 1
+            assert saved.execute("PRAGMA application_id").fetchone()[0] == FLEET_APPLICATION_ID
+            columns = [row[1] for row in saved.execute("PRAGMA table_info(alerts)")]
+            assert "source_alert_id" not in columns
+            assert saved.execute("SELECT id FROM stations").fetchall() == [(station_id.hex,)]
+            assert saved.execute("SELECT id FROM alerts").fetchall() == [(alert_id.hex,)]
+
+    async def test_create_fleet_engine_writes_backup_before_migrating(self, tmp_path: Path) -> None:
+        """Opening an older database through the fleet engine writes the backup before migrating."""
+        path = tmp_path / "fleet.db"
+        backup = core_migrate.backup_path(path)
+        shipped = migrations()
+
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            conn.execute("PRAGMA journal_mode = WAL").fetchall()
+            ensure_schema(conn, shipped[:1])
+            station_id, _ = _seed_v1_rows(conn)
+
+        assert not backup.exists()
+        engine = create_fleet_engine(path)
+        try:
+            sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with sessions() as session:
+                rows = (await session.execute(select(models.Station))).scalars().all()
+        finally:
+            await engine.dispose()
+
+        assert [row.id for row in rows] == [station_id]
+        assert backup.exists()
+        with contextlib.closing(sqlite3.connect(backup, isolation_level=None)) as saved:
+            assert _version(saved) == 1
+            assert saved.execute("SELECT id FROM stations").fetchall() == [(station_id.hex,)]
+
+    def test_current_database_writes_no_backup(self, tmp_path: Path) -> None:
+        path = tmp_path / "fleet.db"
+        backup = core_migrate.backup_path(path)
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            ensure_schema(conn)
+            ensure_schema(conn)
+        assert not backup.exists()

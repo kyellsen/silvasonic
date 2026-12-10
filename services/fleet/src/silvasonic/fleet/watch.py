@@ -32,15 +32,18 @@ loop that may be closed by then.
 
 import asyncio
 import contextlib
+import itertools
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import structlog
 from silvasonic.core.database.types import UTCDateTime
+from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.fleet import models
-from silvasonic.fleet.alerting import judge
+from silvasonic.fleet.alerting import MAX_STATION_ALERTS_PER_HOUR, judge
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.judgement import SilenceRule
 from silvasonic.fleet.listening import Listening
@@ -48,7 +51,7 @@ from silvasonic.fleet.messages import Language, Message, Notice, message_for
 from silvasonic.fleet.notify import ChannelsRestingError, Notifier, NotifyError
 from silvasonic.fleet.reports import timezone_of
 from silvasonic.fleet.settings import FleetServerSettings
-from sqlalchemy import and_, delete, func, literal, or_, select, update
+from sqlalchemy import delete, func, literal, not_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
@@ -65,6 +68,9 @@ UNDELIVERED_AFTER_S = 900.0
 #: How often old history rows are deleted.
 PRUNE_EVERY = timedelta(days=1)
 
+#: Maximum alert ids bound in one ``UPDATE ... WHERE id IN (...)`` statement.
+MARK_HELD_BATCH_SIZE = 500
+
 type Sessions = async_sessionmaker[AsyncSession]
 
 
@@ -78,26 +84,117 @@ class Due:
     message: Message
 
 
+@dataclass(frozen=True)
+class HeldEpisode:
+    """Pushes held back for one station (and code, when per-code budget engaged)."""
+
+    station_id: uuid.UUID
+    code: str | None
+    reason: str
+    count: int
+
+    @property
+    def key(self) -> tuple[uuid.UUID, str]:
+        """Episode identity for once-per-episode logging."""
+        return (self.station_id, f"code:{self.code}" if self.code is not None else "station")
+
+
+@dataclass(frozen=True)
+class MessagePlan:
+    """Messages ready to send in one round, and what the push budgets held back."""
+
+    due: list[Due]
+    #: Alert rows whose ``push_held`` flag must be persisted as ``True``.
+    mark_held: list[uuid.UUID]
+    #: Active held episodes, keyed by :attr:`HeldEpisode.key`.
+    held: dict[tuple[uuid.UUID, str], HeldEpisode]
+
+
 async def due_messages(
-    session: AsyncSession, *, language: Language, public_url: str | None
-) -> list[Due]:
-    """The messages that are due, oldest alert first.
+    session: AsyncSession,
+    *,
+    now: datetime,
+    language: Language,
+    public_url: str | None,
+    code_budget: int,
+    station_budget: int = MAX_STATION_ALERTS_PER_HOUR,
+) -> MessagePlan:
+    """The messages that are due, oldest alert first, obeying per-code and per-station budgets.
 
     An alert that ended before the message of its raise could leave gets one
-    message, the one that says it is over: it carries both times.
+    message, the one that says it is over, unless its raise push was held by
+    the rate budget (in which case it is never pushed).  ``station.silent`` is
+    never held back.
     """
-    over = and_(models.Alert.resolved_at.is_not(None), models.Alert.resolve_notified_at.is_(None))
-    rows = await session.execute(
-        select(models.Alert, models.Station)
-        .join(models.Station, models.Station.id == models.Alert.station_id)
-        .where(or_(models.Alert.raise_notified_at.is_(None), over))
-        .order_by(models.Alert.raised_at, models.Alert.id)
+    since = now - timedelta(hours=1)
+    recent = await session.execute(
+        select(models.Alert.station_id, models.Alert.code, func.count())
+        .where(
+            models.Alert.raise_notified_at.is_not(None),
+            models.Alert.raise_notified_at >= since,
+            models.Alert.code != AlertCode.STATION_SILENT.value,
+        )
+        .group_by(models.Alert.station_id, models.Alert.code)
+    )
+    by_code: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
+    by_station: dict[uuid.UUID, int] = defaultdict(int)
+    for station_id, code, count in recent:
+        by_code[(station_id, code)] = int(count)
+        by_station[station_id] += int(count)
+
+    # Query active pending raises and resolved pending resolves separately so SQLite
+    # uses the partial indexes (alerts_pending_raise, alerts_pending_resolve) instead
+    # of scanning the full unpruned alerts history on every pass.
+    pending_raises = (
+        await session.execute(
+            select(models.Alert, models.Station)
+            .join(models.Station, models.Station.id == models.Alert.station_id)
+            .where(
+                models.Alert.resolved_at.is_(None),
+                models.Alert.raise_notified_at.is_(None),
+            )
+            .order_by(models.Alert.raised_at, models.Alert.id)
+        )
+    ).all()
+    pending_resolves = (
+        await session.execute(
+            select(models.Alert, models.Station)
+            .join(models.Station, models.Station.id == models.Alert.station_id)
+            .where(
+                models.Alert.resolved_at.is_not(None),
+                models.Alert.resolve_notified_at.is_(None),
+                not_(models.Alert.push_held),
+            )
+            .order_by(models.Alert.raised_at, models.Alert.id)
+        )
+    ).all()
+    rows = sorted(
+        [*pending_raises, *pending_resolves],
+        key=lambda pair: (pair[0].raised_at, pair[0].id),
     )
     due: list[Due] = []
+    mark_held: list[uuid.UUID] = []
+    held_counts: dict[tuple[uuid.UUID, str | None, str], int] = defaultdict(int)
+
     for alert, station in rows:
-        if alert.resolved_at is not None and alert.resolve_notified_at is not None:
-            # Over, and said so: the message of the raise is no longer worth sending.
-            continue
+        is_resolved = alert.resolved_at is not None
+        is_silent = alert.code == AlertCode.STATION_SILENT.value
+        needs_budget = not is_silent and not (is_resolved and alert.raise_notified_at is not None)
+        if needs_budget:
+            code_over = by_code[(alert.station_id, alert.code)] >= code_budget
+            station_over = by_station[alert.station_id] >= station_budget
+            if code_over or station_over:
+                if not alert.push_held:
+                    mark_held.append(alert.id)
+                if not is_resolved:
+                    if code_over:
+                        held_counts[(alert.station_id, alert.code, "code_budget")] += 1
+                    else:
+                        held_counts[(alert.station_id, None, "station_budget")] += 1
+                continue
+            by_code[(alert.station_id, alert.code)] += 1
+            by_station[alert.station_id] += 1
+
         notice = Notice(
             station_name=station.name,
             timezone=timezone_of(station.report),
@@ -107,15 +204,23 @@ async def due_messages(
             resolved_at=alert.resolved_at,
         )
         message = message_for(notice, language=language, public_url=public_url)
-        due.append(Due(alert.id, alert.resolved_at is not None, message))
-    return due
+        due.append(Due(alert.id, is_resolved, message))
+
+    held: dict[tuple[uuid.UUID, str], HeldEpisode] = {}
+    for (station_id, code, reason), count in held_counts.items():
+        episode = HeldEpisode(station_id=station_id, code=code, reason=reason, count=count)
+        held[episode.key] = episode
+    return MessagePlan(due=due, mark_held=mark_held, held=held)
 
 
 async def mark_sent(session: AsyncSession, due: Due, *, now: datetime) -> None:
     """Remember that the message of ``due`` left at ``now``; the caller commits."""
     # coalesce() does not pass the column's type on to the value beside it.
     left_at = literal(now, UTCDateTime())
-    values = {"raise_notified_at": func.coalesce(models.Alert.raise_notified_at, left_at)}
+    values: dict[str, object] = {
+        "raise_notified_at": func.coalesce(models.Alert.raise_notified_at, left_at),
+        "push_held": False,
+    }
     if due.resolved:
         values["resolve_notified_at"] = func.coalesce(models.Alert.resolve_notified_at, left_at)
     await session.execute(
@@ -124,15 +229,9 @@ async def mark_sent(session: AsyncSession, due: Due, *, now: datetime) -> None:
 
 
 async def prune_history(session: AsyncSession, *, now: datetime, history: timedelta) -> None:
-    """Delete history rows and resolved alerts older than ``history``; the caller commits."""
+    """Delete history rows older than ``history``; the caller commits."""
     cutoff = now - history
     await session.execute(delete(models.Sample).where(models.Sample.received_at < cutoff))
-    await session.execute(
-        delete(models.Alert).where(
-            models.Alert.resolved_at.is_not(None),
-            models.Alert.resolved_at < cutoff,
-        )
-    )
 
 
 class Watch:
@@ -167,6 +266,12 @@ class Watch:
         self._last_pass = time.monotonic()
         #: Server time at which the first message no channel took was due.
         self._undelivered_since: datetime | None = None
+        #: Stations currently in a ``fleet.stalls_held`` episode (logged once per episode).
+        self._stalls_held: set[uuid.UUID] = set()
+        #: Stations currently in a ``fleet.station_alert_rows_held`` episode.
+        self._station_rows_held: set[uuid.UUID] = set()
+        #: Active push-held episodes (logged once per episode).
+        self._pushes_held: set[tuple[uuid.UUID, str]] = set()
 
     async def run_once(self) -> None:
         """One pass and its round of messages, one after the other.
@@ -184,7 +289,13 @@ class Watch:
         )
         async with self._write_sessions() as session:
             changes = await judge(
-                session, now=now, rule=rule, stalled_after=self._settings.stalled_after
+                session,
+                now=now,
+                rule=rule,
+                stalled_after=self._settings.stalled_after,
+                resolve_hold=self._settings.alert_resolve_hold,
+                stalls_held=self._stalls_held,
+                station_rows_held=self._station_rows_held,
             )
             await session.commit()
         if changes:
@@ -202,11 +313,33 @@ class Watch:
 
     async def _send_due(self, now: datetime) -> None:
         async with self._read_sessions() as session:
-            due = await due_messages(
+            plan = await due_messages(
                 session,
+                now=now,
                 language=self._settings.LANGUAGE,
                 public_url=self._settings.PUBLIC_URL,
+                code_budget=self._settings.ALERT_CODE_BUDGET_PER_HOUR,
             )
+        if plan.mark_held:
+            async with self._write_sessions() as session:
+                for batch in itertools.batched(plan.mark_held, MARK_HELD_BATCH_SIZE, strict=False):
+                    await session.execute(
+                        update(models.Alert)
+                        .where(models.Alert.id.in_(batch))
+                        .values(push_held=True)
+                    )
+                await session.commit()
+        for key, episode in plan.held.items():
+            if key not in self._pushes_held:
+                logger.warning(
+                    "fleet.station_alerts_held",
+                    station_id=str(episode.station_id),
+                    code=episode.code,
+                    reason=episode.reason,
+                    held=episode.count,
+                )
+        self._pushes_held = set(plan.held)
+        due = plan.due
         waiting = 0
         error = ""
         for position, item in enumerate(due):

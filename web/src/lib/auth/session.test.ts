@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, type Schemas } from "#lib/api/client.ts";
+import { api, call, isWriteResponse, type Schemas } from "#lib/api/client.ts";
+import { Query } from "#lib/api/query.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { AUTH_CHECK_RETRY_DELAYS_MS, auth } from "./session.svelte.ts";
 
@@ -66,7 +67,9 @@ describe("auth session check recovery", () => {
     auth.session = null;
     auth.status = "unknown";
     auth.expired = false;
+    auth.expiredOnWrite = false;
     auth.checkError = null;
+    auth.logoutError = null;
   });
 
   afterEach(() => {
@@ -210,5 +213,150 @@ describe("auth session check recovery", () => {
     expect(calls).toBe(MAX_ATTEMPTS + 1);
     expect(auth.status).toBe("authenticated");
     expect(auth.checkError).toBeNull();
+  });
+
+  it("keeps the session mounted on write 401 until beginReauth(), while read 401 redirects", () => {
+    auth.setSession(SESSION);
+    expect(auth.status).toBe("authenticated");
+
+    auth.handleUnauthenticated(true);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.session?.id).toBe(SESSION.id);
+    expect(auth.expired).toBe(true);
+    expect(auth.expiredOnWrite).toBe(true);
+
+    // A later read 401 while the draft is still on screen must not unmount it.
+    auth.handleUnauthenticated(false);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.session?.id).toBe(SESSION.id);
+
+    auth.beginReauth();
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.session).toBeNull();
+    expect(auth.expired).toBe(true);
+    expect(auth.expiredOnWrite).toBe(false);
+
+    // Without a write-expired draft, a read 401 flips to unauthenticated immediately.
+    auth.setSession(SESSION);
+    auth.handleUnauthenticated(false);
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.session).toBeNull();
+    expect(auth.expired).toBe(true);
+    expect(auth.expiredOnWrite).toBe(false);
+  });
+
+  it("distinguishes write 401 from read 401 through the API client middleware", async () => {
+    const baseUrl = "http://station.test/api/v1";
+    const fetch = async () =>
+      new Response(
+        JSON.stringify({ title: "Unauthenticated", status: 401, code: "unauthenticated" }),
+        { status: 401, headers: { "Content-Type": "application/problem+json" } },
+      );
+
+    auth.setSession(SESSION);
+    const writeRes = await call(
+      api.PATCH("/station", {
+        params: { header: { "If-Match": '"1"' } },
+        body: { name: "Test" },
+        baseUrl,
+        fetch,
+      }),
+    );
+    expect(writeRes.kind).toBe("problem");
+    if (writeRes.kind === "problem") expect(isWriteResponse(writeRes.response)).toBe(true);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.expiredOnWrite).toBe(true);
+
+    auth.setSession(SESSION);
+    const readRes = await call(api.GET("/station", { baseUrl, fetch }));
+    expect(readRes.kind).toBe("problem");
+    if (readRes.kind === "problem") expect(isWriteResponse(readRes.response)).toBe(false);
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.expiredOnWrite).toBe(false);
+  });
+
+  it("keeps the session when logout fails with 5xx or unreachable, and clears it on success", async () => {
+    auth.setSession(SESSION);
+    vi.spyOn(api, "POST").mockResolvedValueOnce(problemResponse(500, "internal_error") as never);
+    expect(await auth.logout()).toBe(false);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.session?.id).toBe(SESSION.id);
+    expect(auth.logoutError?.kind).toBe("problem");
+
+    vi.spyOn(api, "POST").mockRejectedValueOnce(new TypeError("network down"));
+    expect(await auth.logout()).toBe(false);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.session?.id).toBe(SESSION.id);
+    expect(auth.logoutError).toEqual({ kind: "unreachable" });
+
+    vi.spyOn(api, "POST").mockResolvedValueOnce({
+      data: undefined,
+      error: undefined,
+      response: new Response(null, { status: 204 }),
+    } as never);
+    expect(await auth.logout()).toBe(true);
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.session).toBeNull();
+    expect(auth.logoutError).toBeNull();
+  });
+
+  it("pauses Query.refresh and preserves cached data on in-flight 401 while holding a write draft", async () => {
+    const query = new Query<{ name: string }>();
+    await query.load(async () => ({
+      kind: "ok",
+      data: { name: "Mic 1" },
+      response: new Response(null, { status: 200 }),
+    }));
+    expect(query.data).toEqual({ name: "Mic 1" });
+
+    // Start an in-flight refresh BEFORE the write 401 arrives.
+    let resolveInFlight!: (res: Awaited<ReturnType<typeof call<{ name: string }>>>) => void;
+    const inFlight = query.refresh(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    );
+
+    auth.setSession(SESSION);
+    auth.handleUnauthenticated(true);
+    expect(auth.expiredOnWrite).toBe(true);
+
+    // The in-flight refresh completes with 401: data must stay mounted instead of unmounting the form.
+    const unauthenticated = {
+      kind: "problem" as const,
+      problem: {
+        title: "Unauthenticated",
+        status: 401,
+        code: "unauthenticated",
+        detail: null,
+        request_id: null,
+        extra: {},
+      },
+      response: new Response(null, { status: 401 }),
+    };
+    resolveInFlight(unauthenticated);
+    await inFlight;
+    expect(query.state.kind).toBe("ok");
+    expect(query.data).toEqual({ name: "Mic 1" });
+
+    // Subsequent periodic refreshes are skipped while the write draft is held.
+    let refreshCalls = 0;
+    await query.refresh(async () => {
+      refreshCalls += 1;
+      return unauthenticated;
+    });
+    expect(refreshCalls).toBe(0);
+    expect(query.data).toEqual({ name: "Mic 1" });
+
+    // Once the user chooses to sign in, Query.refresh resumes normal 401 handling.
+    auth.beginReauth();
+    await query.refresh(async () => {
+      refreshCalls += 1;
+      return unauthenticated;
+    });
+    expect(refreshCalls).toBe(1);
+    expect(query.state.kind).toBe("problem");
+    expect(query.data).toBeNull();
   });
 });

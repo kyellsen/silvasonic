@@ -7,8 +7,16 @@
 // No map, no position of this device, no time zone from this browser: a
 // person types or picks every value.
 import { onMount } from "svelte";
-import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
+import {
+  type ApiResult,
+  api,
+  call,
+  isSessionEnded,
+  isTransient,
+  type Schemas,
+} from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -39,6 +47,7 @@ const INPUT =
 interface Notice {
   text: string;
   tone: "done" | "calm" | "error";
+  sessionExpired?: boolean;
 }
 
 const read = new Query<Schemas["Station"]>();
@@ -129,6 +138,10 @@ async function save(event: SubmitEvent): Promise<void> {
     return;
   }
   const { problem } = result;
+  if (isSessionEnded(problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   if (problem.code === "precondition_failed" || problem.code === "precondition_required") {
     // Changed elsewhere, or no version known: read the station again and keep what was typed here.
     const typed = $state.snapshot(draft);
@@ -267,7 +280,9 @@ function zoneName(zone: string): string {
           </label>
         </fieldset>
 
-        {#if notice}
+        {#if notice?.sessionExpired}
+          <SessionExpiredNotice />
+        {:else if notice}
           <p
             class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
             role={notice.tone === "error" ? "alert" : "status"}

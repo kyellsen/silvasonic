@@ -13,7 +13,7 @@ a field the Station API gains reaches the Console without a new server.
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from silvasonic.apikit.pagination import SortOrder, fetch_page
 from silvasonic.apikit.params import (
@@ -171,7 +171,9 @@ async def get_station(
 
 
 @router.delete("/stations/{station_id}", status_code=204, response_class=Response)
-async def delete_station(session: WriteSession, station_id: uuid.UUID) -> Response:
+async def delete_station(
+    request: Request, session: WriteSession, station_id: uuid.UUID
+) -> Response:
     """Forget a station: its reports, daily counts, alerts and tokens go with it.
 
     The tokens are deleted with the station, so its next report is refused
@@ -183,6 +185,7 @@ async def delete_station(session: WriteSession, station_id: uuid.UUID) -> Respon
     if deleted.first() is None:
         raise not_found("station", station_id)
     await session.commit()
+    request.app.state.alert_drops.forget(station_id)
     return Response(status_code=204)
 
 

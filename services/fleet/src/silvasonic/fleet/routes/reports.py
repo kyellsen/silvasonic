@@ -19,6 +19,7 @@ from silvasonic.core.schemas.fleet import (
     StationReport,
 )
 from silvasonic.fleet import models
+from silvasonic.fleet.alert_bounds import filter_report_alerts
 from silvasonic.fleet.deps import Now, Session, Settings, WriteSession
 from silvasonic.fleet.reports import (
     MIN_REPORT_INTERVAL,
@@ -310,6 +311,7 @@ async def _submit(
     try:
         body = await read_capped(request, MAX_REPORT_BYTES)
         report, document = parse_report(body)
+        document, dropped_reasons = filter_report_alerts(report, document)
         # The same token under the lock: it may have been revoked in between.
         token = await session.get(models.Token, token_id)
         if token is None:
@@ -321,6 +323,10 @@ async def _submit(
     finally:
         uploads.discard(token_id)
     if accepted:
+        if dropped_reasons:
+            request.app.state.alert_drops.record(
+                report.station.id, dropped_reasons, monotonic_now=started
+            )
         logger.debug("fleet.report_accepted", station_id=report.station.id, report_id=report.id)
         # The report may end a silence or a stall: judge now, not in half a minute.
         request.app.state.watch.wake()
