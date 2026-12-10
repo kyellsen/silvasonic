@@ -1150,3 +1150,43 @@ class TestAtomicThrottleConcurrencyAndBounds:
             writers, username="post-window-account", user_id=None, client_ip=None, now=later
         )
         assert fresh.recorded_keys == (hash_token("account:post-window-account"),)
+
+    async def test_overflow_sentinel_username_does_not_throttle_other_accounts(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """10 failures as '__overflow__' from one IP must not throttle another user/IP (M-1)."""
+        _, _, writers = db_pair
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers,
+                username="__overflow__",
+                user_id=None,
+                client_ip="192.0.2.1",
+                now=T0,
+            )
+
+        owner_lease = await acquire_login_throttle(
+            writers,
+            username="owner",
+            user_id=None,
+            client_ip="192.0.2.77",
+            now=T0,
+        )
+        assert owner_lease.recorded_keys[0] == hash_token("account:owner")
+
+    @pytest.mark.parametrize("sentinel", ["__overflow__", "__Overflow__ ", "  __OVERFLOW__  "])
+    async def test_overflow_sentinel_username_variants_do_not_activate_overflow_bucket(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        sentinel: str,
+    ) -> None:
+        """Signing in as '__overflow__' (any case/whitespace) must not move others to overflow."""
+        _, _, writers = db_pair
+        sentinel_lease = await acquire_login_throttle(
+            writers, username=sentinel, user_id=None, client_ip=None, now=T0
+        )
+        owner_lease = await acquire_login_throttle(
+            writers, username="owner", user_id=None, client_ip=None, now=T0
+        )
+        assert owner_lease.recorded_keys == (hash_token("account:owner"),)
+        assert owner_lease.recorded_keys != sentinel_lease.recorded_keys
