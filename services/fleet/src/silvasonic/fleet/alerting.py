@@ -19,7 +19,7 @@ staying absent for the configured resolve hold (:data:`DEFAULT_RESOLVE_HOLD`),
 and their resolved duration excludes the hold span.  What cannot be told is
 left alone (and clears any in-progress resolve hold): silence while the server
 has not listened for a whole period, a stall while ``microphones`` is missing
-(or ``alerts`` is missing for a station-opened stall), and forwarded station
+(or ``alerts`` is missing for a stall witnessed by the station), and forwarded station
 alerts while ``alerts`` is missing.
 
 An alert is a row from the moment it is raised, and the row stays when it
