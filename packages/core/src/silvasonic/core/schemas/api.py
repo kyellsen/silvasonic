@@ -870,7 +870,7 @@ class SetupAdmin(BaseModel):
 class SetupRequest(BaseModel):
     """Claim a fresh station and create its first administrator (``SetupRequest``)."""
 
-    setup_code: str
+    setup_code: str = Field(min_length=1, max_length=64)
     admin: SetupAdmin
     station: StationUpdate
 
@@ -878,9 +878,9 @@ class SetupRequest(BaseModel):
 class LoginRequest(BaseModel):
     """Start a session with username and password (``LoginRequest``)."""
 
-    username: str
-    password: str
-    totp_code: str | None = omitted()
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(max_length=256)
+    totp_code: str | None = Field(default=None, max_length=64, exclude_if=_is_none)
 
 
 class User(BaseModel):
@@ -941,7 +941,7 @@ class Session(BaseModel):
 class PasswordChange(BaseModel):
     """Change the signed-in user's password (``PasswordChange``)."""
 
-    current_password: str
+    current_password: str = Field(max_length=256)
     new_password: str = Field(min_length=12, max_length=256)
 
 
@@ -952,7 +952,7 @@ class ApiToken(BaseModel):
     name: str
     role: Role
     token_prefix: str
-    owner_id: uuid.UUID
+    owner_id: uuid.UUID | None = None
     #: ``None`` means full permissions of ``role``; ``["read"]`` restricts to read-only (B1-F12).
     scopes: list[TokenScope] | None = None
     created_at: AwareDatetime

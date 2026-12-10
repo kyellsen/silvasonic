@@ -38,7 +38,14 @@ export default defineConfig({
   server: {
     // The Station API: the `api` service of a running stack publishes port
     // 8000 on the loopback address. SILVASONIC_API_ORIGIN names another one.
-    proxy: { "/api": process.env.SILVASONIC_API_ORIGIN ?? "http://127.0.0.1:8000" },
+    // Keep `changeOrigin: false` so `Host` stays identical to the browser's
+    // `Origin` header and passes the API's CSRF Origin/Host check in `pnpm dev`.
+    proxy: {
+      "/api": {
+        target: process.env.SILVASONIC_API_ORIGIN ?? "http://127.0.0.1:8000",
+        changeOrigin: false,
+      },
+    },
   },
   preview: {
     // The browser tests answer /api themselves (e2e/api.ts); nothing is proxied.
