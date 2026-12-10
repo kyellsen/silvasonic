@@ -1092,14 +1092,39 @@ def _read_proc_exe(root: Path, pid: int) -> str | None:
 
 
 def _exe_in_release(root: Path, exe_path: str | None, release_id: str) -> bool:
-    """Return True iff ``exe_path`` lies inside ``releases/<release_id>/``."""
+    """Return True iff ``exe_path`` (resolved) lies inside ``releases/<release_id>/``."""
     if not exe_path or exe_path.endswith(" (deleted)"):
         return False
     expected_prefixes = {
         str((root / _RELEASES_REL / release_id).resolve()) + "/",
         f"/opt/silvasonic/releases/{release_id}/",
     }
-    return any(exe_path.startswith(prefix) for prefix in expected_prefixes)
+    candidates = [exe_path]
+    p = Path(exe_path)
+    if p.exists():
+        with contextlib.suppress(OSError):
+            candidates.append(str(p.resolve()))
+    return any(cand.startswith(prefix) for cand in candidates for prefix in expected_prefixes)
+
+
+def _unit_matches_release(root: Path, env: StationEnv, unit: str, release_id: str) -> bool:
+    """Return True iff active ``unit`` runs ``release_id`` with a healthy matching status.json."""
+    active_proc = _run_tool(["systemctl", "is-active", unit], check=False)
+    if active_proc.returncode != 0 or active_proc.stdout.strip() != "active":
+        return False
+    pid = _unit_main_pid(unit)
+    exe = _read_proc_exe(root, pid)
+    if not _exe_in_release(root, exe, release_id):
+        return False
+    instance_id = _instance_from_unit(unit)
+    status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
+    doc, _st, _err = read_and_validate_status(status_path, expected_instance_id=instance_id)
+    if doc is None:
+        return False
+    if doc.get("version") != release_id:
+        return False
+    rec = doc.get("recorder")
+    return not (isinstance(rec, dict) and rec.get("state") == "stopped")
 
 
 def _release_from_exe(root: Path, exe_path: str | None) -> str | None:
@@ -1388,9 +1413,63 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     previous_before = _read_symlink_release(root, _PREVIOUS_REL)
     release_dir = root / _RELEASES_REL / release_id
 
-    # Idempotency check: same release already active, verified on disk, and host files up to date.
+    # Convergence check: same release already at `current` and verified on disk.
+    # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
     if current_before == release_id and _release_dir_matches_manifest(release_dir, manifest):
         host_changed = apply_host_files(root, env, owner, dry_run=dry_run, actions=actions)
+        active_units = _list_active_recorder_units()
+        units_to_restart = [
+            unit for unit in active_units if not _unit_matches_release(root, env, unit, release_id)
+        ]
+        if units_to_restart:
+            attempted, failure = _restart_recorders_rolling(
+                root,
+                env,
+                units_to_restart,
+                release_id,
+                check_timeout_s=check_timeout_s,
+                dry_run=dry_run,
+                actions=actions,
+            )
+            if failure is not None and not dry_run:
+                failed_unit, failed_check = failure
+                rolled_back = False
+                rollback_info: dict[str, Any] | None = None
+                if previous_before is not None and previous_before != release_id:
+                    rollback_info = _execute_rollback(
+                        root,
+                        env,
+                        owner,
+                        target_units=active_units,
+                        check_timeout_s=check_timeout_s,
+                        dry_run=False,
+                        actions=actions,
+                        restore_previous_on_failure=True,
+                        previous_before=previous_before,
+                    )
+                    rolled_back = True
+                raise InstallerError(
+                    EXIT_ROLLBACK,
+                    f"recorder check failed for {failed_unit}: {failed_check}",
+                    extra={
+                        "release_id": release_id,
+                        "failed_unit": failed_unit,
+                        "failed_check": failed_check,
+                        "rolled_back": rolled_back,
+                        "rollback": rollback_info,
+                        "actions": actions,
+                    },
+                )
+            return {
+                "ok": True,
+                "command": "install",
+                "dry_run": dry_run,
+                "release_id": release_id,
+                "changed": True,
+                "already_current": False,
+                "restarted_units": attempted,
+                "actions": actions,
+            }
         return {
             "ok": True,
             "command": "install",
