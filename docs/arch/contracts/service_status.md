@@ -3,7 +3,7 @@
 > **Status:** Normative (**AS-IS** envelope & API reader; **TO-BE** typed `RecorderStatus`, `version`, and `stopped` semantics in Stage 1–2) · **Version:** `1.0.0`
 > **Source Model:** `silvasonic.core.schemas.status.HeartbeatPayload` (with nested `RecorderStatus`)
 > **JSON Schema:** [`contracts/service-status/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/service-status/schema.json)
-> **Authority:** [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-4, D-5, D-8, B-2, B-3, B-5)
+> **Authority:** [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-4, D-5, D-8, B-2, B-3, B-3a, B-5, B-5a)
 
 ## 1. Purpose
 
@@ -33,7 +33,7 @@ Top-level fields on `HeartbeatPayload`:
 *   **`contract_version`** (optional integer `>= 1`, default `1`): Contract major version (absent means `1`). Readers refuse only `contract_version > 1`.
 *   **`service`, `instance_id`, `timestamp`, `health`, `activity`, `meta`** (required): Base status envelope emitted by every station service.
 *   **`interval_s`** (optional float `> 0`, default `10.0` when absent/null): Expected seconds until the next status update.
-*   **`version`** (optional non-empty string, B-5): Installed release version from `manifest.json` (used by the installer's per-Recorder rolling verification and acceptance check, B-8). Optional for every service.
+*   **`version`** (optional non-empty string, B-5, B-5a): For the native Recorder, **one version source** compiled in at build time from `SILVASONIC_RELEASE_VERSION` (`<version>+<short_sha>`, matching `<manifest.version>+<manifest.commit[:8]>` and the release directory basename `/opt/silvasonic/releases/<version>+<sha>/`), or `<crate>-dev` otherwise (e.g. `"0.13.0-dev"`). `--version` and `status.json` `version` report this exact string; the installer refuses any binary naming another release and verifies `status.version == <manifest.version>+<manifest.commit[:8]>` during rolling restarts and acceptance (B-5a, B-8). Optional for every service.
 *   **`recorder`** (optional [`RecorderStatus`](#5-typed-recorderstatus-model-b-5)): Typed status block emitted by native Recorder instances. Keeping `recorder` as its own typed top-level field (rather than tightening `meta: dict[str, Any]`) exports `$defs.RecorderStatus` directly from Pydantic while keeping `HeartbeatPayload` 100 % backward-compatible with legacy Python Recorder `meta.recording` dicts during the Stage 1 transition.
 
 ## 5. Typed `RecorderStatus` Model (B-5)
@@ -42,7 +42,7 @@ Top-level fields on `HeartbeatPayload`:
 
 *   **`state`** (required): `"standby"`, `"recording"`, or `"stopped"`.
 *   **`reason`** (optional closed vocabulary): `"no_config"`, `"config_rejected"`, `"device_missing"`, `"device_busy"`, `"capture_failed"`, `"stall"`, `"config_changed"`, `"signal"`, `"crashed"`.
-    *   Writers **must** populate `reason` whenever `state` is `"standby"` (`no_config`, `config_rejected`, `device_missing`, `device_busy`) or `"stopped"` (`config_changed`, `signal`, `stall`, `capture_failed`, `crashed`), and when a running Recorder rejects an edited configuration file while continuing to record (`state: "recording"`, `reason: "config_rejected"`, B-3).
+    *   Writers **must** populate `reason` whenever `state` is `"standby"` (`no_config`, `config_rejected`, `device_missing`, `device_busy`) or `"stopped"` (`signal`, `stall`, `capture_failed`, `crashed`), and when a running Recorder rejects an edited configuration file while continuing to record (`state: "recording"`, `reason: "config_rejected"`, B-3). Under B-3a, valid configuration changes are taken over in the running process and the Recorder **never exits for a configuration change** (`config_changed` stays in the closed schema vocabulary for compatibility but is not emitted as a `stopped` reason).
 *   **`detail`** (optional free-text string): Human-readable explanation complementing `reason`.
 *   **`start_count`** (required integer `>= 1`): Starts of this Recorder instance since host boot, persisted in a counter file inside `<runtime_path>/<instance_id>/`.
 *   **`frames_dropped`** (required integer `>= 0`): Capture frames dropped since this Recorder process started.
