@@ -391,6 +391,7 @@ struct AlsaXrunClock {
     channels: usize,
     stream_origin: Instant,
     frames_since_origin: u64,
+    anchored: bool,
 }
 
 impl AlsaXrunClock {
@@ -404,6 +405,7 @@ impl AlsaXrunClock {
             channels,
             stream_origin: origin,
             frames_since_origin: 0,
+            anchored: false,
         }
     }
 
@@ -412,6 +414,18 @@ impl AlsaXrunClock {
     }
 
     fn note_frames_at(&mut self, frames: u64, now: Instant) {
+        if frames == 0 {
+            return;
+        }
+        // Anchor on the first non-zero audio packet after start or XRUN recovery so
+        // USB Audio Class startup latency (often 60-150 ms) never permanently disables
+        // the 5 s steady-stream crystal-drift re-anchor (rev2-F4).
+        if !self.anchored {
+            self.stream_origin = now;
+            self.frames_since_origin = 0;
+            self.anchored = true;
+            return;
+        }
         self.frames_since_origin = self.frames_since_origin.saturating_add(frames);
         let elapsed = now.duration_since(self.stream_origin);
         if elapsed >= XRUN_CLOCK_REANCHOR_INTERVAL {
@@ -432,6 +446,7 @@ impl AlsaXrunClock {
         let lost_frames = expected_frames.saturating_sub(self.frames_since_origin);
         self.stream_origin = now;
         self.frames_since_origin = 0;
+        self.anchored = false;
         lost_frames
     }
 
