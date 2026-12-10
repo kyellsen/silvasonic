@@ -71,7 +71,7 @@ class TestRustRecorderStatusMapping:
             clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is True
         )
 
-    def test_golden_stopped_stall_maps_to_failed_and_unsynced_clock(self) -> None:
+    def test_golden_stopped_stall_maps_to_failed_without_poisoning_clock(self) -> None:
         beat = _load_golden("valid_recorder_rust_stopped.json")
 
         activity = activity_from_beat(beat, last_segment_at=None)
@@ -81,8 +81,11 @@ class TestRustRecorderStatusMapping:
         assert activity.restart_count == 2  # start_count 3 -> 2 restarts
         assert activity.restart_limit is None
         assert activity.failure_reason == "stall"
+        assert beat.recorder is not None
+        assert beat.recorder.clock_synchronized is False
+        # Terminal stopped beats never expire, so they must not report live clock sync state.
         assert (
-            clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is False
+            clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is None
         )
 
     @pytest.mark.parametrize(
@@ -234,3 +237,69 @@ class TestStoppedStatusNeverGoesStale:
         )
         result = await source.read()
         assert stopped_beat.instance_id in result.by_instance
+
+    async def test_stopped_unsynced_recorder_does_not_poison_live_clock_synced(
+        self, tmp_path: Path
+    ) -> None:
+        """An aged terminal ``stopped`` beat must not poison ``clock_synced()`` (Finding 3)."""
+        stopped_beat = _load_golden("valid_recorder_rust_stopped.json")
+        assert stopped_beat.recorder is not None
+        assert stopped_beat.recorder.clock_synchronized is False
+        stopped_dir = tmp_path / stopped_beat.instance_id
+        stopped_dir.mkdir()
+        stopped_file = stopped_dir / STATUS_FILE
+        stopped_file.write_text(stopped_beat.model_dump_json(), encoding="utf-8")
+        os.utime(stopped_file, (1_000.0, 1_000.0))
+
+        # Live recording microphone reporting NTP clock_synchronized=True after NTP locks.
+        live_rec = _load_golden("valid_recorder_rust_recording.json").model_copy(
+            update={"instance_id": "19f7-0003-port1-3.2"}
+        )
+        assert live_rec.recorder is not None
+        assert live_rec.recorder.clock_synchronized is True
+        live_dir = tmp_path / live_rec.instance_id
+        live_dir.mkdir()
+        live_file = live_dir / STATUS_FILE
+        live_file.write_text(live_rec.model_dump_json(), encoding="utf-8")
+        os.utime(live_file, (1_600.0, 1_600.0))
+
+        source = FileStatusSource(
+            tmp_path, freshness=Freshness(monotonic=_Clock(700.0), wall=_Clock(1_602.0))
+        )
+        hbs = await source.read()
+        assert set(hbs.by_instance) == {stopped_beat.instance_id, live_rec.instance_id}
+        assert clock_synced(hbs) is True
+
+        # A stopped beat with clock_synchronized=True alone also must not claim live sync.
+        stopped_synced = stopped_beat.model_copy(
+            update={
+                "recorder": stopped_beat.recorder.model_copy(update={"clock_synchronized": True})
+            }
+        )
+        assert (
+            clock_synced(
+                Heartbeats(available=True, by_instance={stopped_synced.instance_id: stopped_synced})
+            )
+            is None
+        )
+
+        # A LIVE standby/recording beat with clock_synchronized=False MUST still report False.
+        live_unsynced = _load_golden("valid_recorder_rust_standby.json")
+        assert live_unsynced.recorder is not None
+        live_unsynced = live_unsynced.model_copy(
+            update={
+                "recorder": live_unsynced.recorder.model_copy(update={"clock_synchronized": False})
+            }
+        )
+        assert (
+            clock_synced(
+                Heartbeats(
+                    available=True,
+                    by_instance={
+                        live_rec.instance_id: live_rec,
+                        live_unsynced.instance_id: live_unsynced,
+                    },
+                )
+            )
+            is False
+        )
