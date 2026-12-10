@@ -1563,4 +1563,116 @@ mod tests {
         // After interval + capture advanced -> pings again
         assert!(should_ping_capture_watchdog(2, 1, Some(now), interval));
     }
+
+    #[test]
+    fn f1_stale_avail_does_not_drop_post_gap_audio_on_shutdown() {
+        use crate::capture::mock_sine_sample_i16;
+        use crate::wav::read_wav_file;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let sr = 384_000u32;
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            sample_rate_hz: sr,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 2, // 768_000 frames per segment
+            output_format: OutputFormat::Wav,
+            raw_enabled: true,
+            processed_enabled: true,
+            fast_mock: true,
+            ..Default::default()
+        };
+
+        let pre_frames = 24_000usize;
+        let lost_frames = 4_800u64;
+        let post_frames = 24_000usize;
+        let ring_cap = 96_000usize;
+
+        let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, ring_cap, 1);
+        let pre_samples: Vec<i16> = (0..pre_frames as u64)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+        let post_samples: Vec<i16> = (pre_frames as u64 + lost_frames
+            ..pre_frames as u64 + lost_frames + post_frames as u64)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let health = HealthState::new_from_config(&cfg);
+        let last_promo = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(CaptureCounters::default());
+
+        let cfg_w = cfg.clone();
+        let stats_w = Arc::clone(&stats);
+        let health_w = Arc::clone(&health);
+        let last_promo_w = Arc::clone(&last_promo);
+        let counters_w = Arc::clone(&counters);
+
+        let writer = thread::spawn(move || {
+            run_writer_loop(
+                &cfg_w,
+                cons,
+                "f1000001".to_string(),
+                1_765_310_400,
+                true,
+                Instant::now(),
+                &stats_w,
+                &health_w,
+                &last_promo_w,
+                &counters_w,
+                None,
+            )
+        });
+
+        // Push pre-gap audio and wait until the writer has drained the ring completely
+        // so its next loop iteration observes `avail_samples == 0`.
+        assert_eq!(prod.push_i16(&pre_samples), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while prod.slots() < ring_cap && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(prod.slots(), ring_cap, "writer did not drain pre-gap audio");
+        // Let the writer enter its idle loop with `avail_samples == 0`.
+        thread::sleep(Duration::from_millis(10));
+
+        // Emit XRUN and spin until the writer enters `flush_and_cut_at_gap`
+        // (which calls `stats.record_overrun(1)` before finishing segments + resetting libsoxr).
+        prod.record_xrun(lost_frames);
+        while stats.total_overruns() == 0 && Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        assert_eq!(stats.total_overruns(), 1);
+
+        // While `flush_and_cut_at_gap` is still running (with stale `avail_samples == 0`),
+        // push post-gap audio and close the producer (simulating SIGTERM / ENODEV shutdown).
+        assert_eq!(prod.push_i16(&post_samples), 0);
+        drop(prod);
+
+        writer
+            .join()
+            .expect("writer thread panicked")
+            .expect("writer exited with error");
+
+        let mut raw_files: Vec<_> = std::fs::read_dir(tmp.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        raw_files.sort();
+        assert_eq!(
+            raw_files.len(),
+            2,
+            "post-gap audio pushed before producer drop must be written as segment 2, got {raw_files:?}"
+        );
+        let seg0 = read_wav_file(&raw_files[0]).unwrap();
+        let seg1 = read_wav_file(&raw_files[1]).unwrap();
+        assert_eq!(seg0.samples.len(), pre_frames);
+        assert_eq!(seg1.samples.len(), post_frames);
+        for (i, &s) in seg1.samples.iter().enumerate() {
+            assert_eq!(s, i32::from(post_samples[i]));
+        }
+    }
 }
