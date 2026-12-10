@@ -14,6 +14,7 @@ Verifies that:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ from silvasonic.core.schemas.fleet import FLEET_PROTOCOL_VERSION, StationReport
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS_DIR = ROOT / "contracts"
 STATION_OPENAPI = ROOT / "docs" / "api" / "openapi.yaml"
+FLEET_OPENAPI = ROOT / "docs" / "api" / "fleet-openapi.yaml"
+FLEET_WEB_SCHEMA = ROOT / "web" / "src" / "lib" / "api" / "fleet-schema.d.ts"
 
 #: Minimum number of valid and invalid fixtures required per contract (ADR-0042).
 MIN_EXAMPLES_PER_POLARITY = 2
@@ -237,3 +240,66 @@ class TestFleetReportSharesStationApiStatus:
         assert "protocol_version" not in legacy
         parsed = StationReport.model_validate(legacy)
         assert parsed.protocol_version == FLEET_PROTOCOL_VERSION
+
+
+@pytest.mark.unit
+class TestFleetOpenApiWebTypesSync:
+    """Generated web TypeScript types stay aligned with docs/api/fleet-openapi.yaml (F1)."""
+
+    def test_optional_station_report_properties_omit_openapi_default(self) -> None:
+        fleet_openapi = yaml.safe_load(FLEET_OPENAPI.read_text(encoding="utf-8"))
+        report_schema = fleet_openapi["components"]["schemas"]["StationReport"]
+        openapi_props: dict[str, Any] = report_schema["properties"]
+        openapi_required = set(report_schema.get("required", ()))
+
+        # Optional properties in OpenAPI must not carry `default` because
+        # openapi-typescript@7.13.0 (defaultNonNullable: true) emits them as
+        # non-optional TypeScript fields, breaking callers such as web/e2e/fleet.ts.
+        for name, prop in openapi_props.items():
+            if name not in openapi_required:
+                assert "default" not in prop, (
+                    f"Optional StationReport.{name} in fleet-openapi.yaml must omit `default` "
+                    "so openapi-typescript keeps the generated TypeScript property optional"
+                )
+
+    def test_fleet_schema_d_ts_matches_station_report_properties(self) -> None:
+        fleet_openapi = yaml.safe_load(FLEET_OPENAPI.read_text(encoding="utf-8"))
+        report_schema = fleet_openapi["components"]["schemas"]["StationReport"]
+        openapi_props: dict[str, Any] = report_schema["properties"]
+        openapi_required = set(report_schema.get("required", ()))
+
+        ts_text = FLEET_WEB_SCHEMA.read_text(encoding="utf-8")
+        match = re.search(
+            r"(?ms)^ {8}StationReport: \{\n(?P<body>.*?)\n {8}\};",
+            ts_text,
+        )
+        assert match is not None, "StationReport interface block not found in fleet-schema.d.ts"
+        body = match.group("body")
+
+        ts_props: list[tuple[str, bool, str]] = []
+        for line in body.splitlines():
+            prop_match = re.match(r"^ {12}([a-z_]+)(\??):\s+(.+);$", line)
+            if prop_match is not None:
+                ts_props.append(
+                    (prop_match.group(1), prop_match.group(2) == "?", prop_match.group(3))
+                )
+
+        assert [name for name, _, _ in ts_props] == list(openapi_props), (
+            "StationReport properties in web/src/lib/api/fleet-schema.d.ts drifted from "
+            "docs/api/fleet-openapi.yaml"
+        )
+        for name, is_optional, _ts_type in ts_props:
+            assert is_optional == (name not in openapi_required), (
+                f"StationReport.{name} optionality mismatch in fleet-schema.d.ts"
+            )
+
+        proto_desc = openapi_props["protocol_version"]["description"]
+        expected_block = (
+            f"            /** @description {proto_desc} */\n            protocol_version?: number;"
+        )
+        assert expected_block in body
+
+    def test_contracts_readme_mentions_web_api_type_regeneration(self) -> None:
+        readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        assert "pnpm run gen:api" in readme
+        assert "web/src/lib/api/fleet-schema.d.ts" in readme
