@@ -4,14 +4,21 @@
 // desktop inspector column and the phone bottom sheet.
 import Check from "@lucide/svelte/icons/check";
 import Search from "@lucide/svelte/icons/search";
+import X from "@lucide/svelte/icons/x";
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { rememberSpecies } from "./updates.svelte.ts";
+import {
+  cachedSpeciesName,
+  rememberSpecies,
+  resolveSpeciesName,
+  type SpeciesName,
+} from "./updates.svelte.ts";
 
 const SEARCH_DEBOUNCE_MS = 200;
 const SPECIES_LIMIT = 50;
+const SPECIES_QUERY_MAX = 100;
 
 let {
   selectedId = $bindable(""),
@@ -33,6 +40,7 @@ let loading = $state(false);
 let error = $state<string | null>(null);
 let activeIndex = $state(-1);
 let listboxEl = $state<HTMLDivElement | null>(null);
+let selectedSpecies = $state<SpeciesName | null>(null);
 let controller: AbortController | null = null;
 
 async function fetchSpecies(search: string, locale: string): Promise<void> {
@@ -41,7 +49,7 @@ async function fetchSpecies(search: string, locale: string): Promise<void> {
   controller = current;
   loading = true;
   error = null;
-  const trimmed = search.trim();
+  const trimmed = search.trim().slice(0, SPECIES_QUERY_MAX);
   const result = await call(
     api.GET("/species", {
       params: {
@@ -83,8 +91,37 @@ $effect(() => {
   };
 });
 
+$effect(() => {
+  const id = selectedId;
+  const locale = i18n.locale;
+  if (!id) {
+    selectedSpecies = null;
+    return;
+  }
+  const cached = cachedSpeciesName(id, locale);
+  if (cached) {
+    selectedSpecies = cached;
+    return;
+  }
+  selectedSpecies = null;
+  const abort = new AbortController();
+  void resolveSpeciesName(id, locale, abort.signal).then((entry) => {
+    if (!abort.signal.aborted && selectedId === id && entry) {
+      selectedSpecies = entry;
+    }
+  });
+  return () => abort.abort();
+});
+
 function pick(species: Schemas["Species"]): void {
+  const entry: SpeciesName = {
+    id: species.id,
+    common_name: species.common_name,
+    scientific_name: species.scientific_name,
+  };
+  rememberSpecies([entry], i18n.locale);
   selectedId = species.id;
+  selectedSpecies = entry;
   onpick?.(species);
 }
 
@@ -143,6 +180,7 @@ let activeOptionId = $derived.by(() => {
       <input
         type="search"
         role="combobox"
+        maxlength={SPECIES_QUERY_MAX}
         aria-expanded={listboxOpen}
         aria-controls={listboxOpen ? listId : undefined}
         aria-activedescendant={listboxOpen ? activeOptionId : undefined}
@@ -157,6 +195,35 @@ let activeOptionId = $derived.by(() => {
       />
     </span>
   </label>
+
+  {#if selectedId}
+    <div
+      class="flex items-center justify-between gap-2 rounded-md border border-border bg-primary-soft px-3 py-2 text-sm text-primary-text"
+      data-testid="review-species-selected"
+    >
+      <div class="min-w-0 flex-1">
+        <span class="block text-xs text-muted-foreground">{m.review_species_selected()}</span>
+        <span class="block truncate font-medium">
+          {selectedSpecies?.common_name ?? selectedId}
+        </span>
+        {#if selectedSpecies && selectedSpecies.scientific_name !== selectedSpecies.common_name}
+          <span class="block truncate text-xs text-muted-foreground italic">
+            {selectedSpecies.scientific_name}
+          </span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        {disabled}
+        onclick={() => (selectedId = "")}
+        aria-label={m.review_species_clear()}
+        class="inline-flex size-9 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground disabled:opacity-50"
+        data-testid="review-species-clear"
+      >
+        <X class="size-4" aria-hidden="true" />
+      </button>
+    </div>
+  {/if}
 
   {#if loading && items.length === 0}
     <p class="text-xs text-muted-foreground" role="status">{m.review_species_loading()}</p>
