@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from silvasonic.api import recover_admin
+from silvasonic.api.auth import audit as auth_audit
 from silvasonic.api.auth.retention import (
     prune_audit_log,
     prune_auth_age_cutoffs,
@@ -23,11 +24,12 @@ from silvasonic.api.auth.retention import (
     prune_stale_throttle,
 )
 from silvasonic.api.auth.tokens import revoke_user_tokens
+from silvasonic.core.database.models.auth import AuditLog
 from silvasonic.core.database.schema import migrate
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
@@ -311,3 +313,67 @@ class TestAuthQueryPlans:
         assert callable(prune_expired_sessions)
         assert callable(prune_stale_throttle)
         assert callable(prune_audit_log)
+
+
+@pytest.mark.unit
+class TestAuditRefusalPredicate:
+    """Python and SQL refusal predicates share one vocabulary (Addendum #5 / L-4)."""
+
+    async def test_python_and_sql_refusal_predicates_share_single_suffix_vocabulary(
+        self, auth_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """is_refusal_audit_action() and audit_refusal_clause() agree and track suffixes."""
+        actions = [
+            "denied",
+            "auth.login_failed",
+            "setup.failed",
+            "auth.denied",
+            "user.created",
+            "auth.login",
+            "denied.extra",
+            "failed",
+            "token.rejected",
+        ]
+        now_us = to_epoch_us(datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC))
+        with closing(sqlite3.connect(auth_db)) as con:
+            con.executemany(
+                "INSERT INTO audit_log (id, occurred_at, actor_type, action, outcome) "
+                "VALUES (?, ?, 'system', ?, 'failed')",
+                ((uuid7().hex, now_us + idx, action) for idx, action in enumerate(actions)),
+            )
+            con.commit()
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{auth_db}")
+        try:
+            maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with maker() as db:
+                sql_default = set(
+                    (
+                        await db.execute(
+                            select(AuditLog.action).where(auth_audit.audit_refusal_clause())
+                        )
+                    ).scalars()
+                )
+            py_default = {a for a in actions if auth_audit.is_refusal_audit_action(a)}
+            assert sql_default == {"denied", "auth.login_failed", "setup.failed", "auth.denied"}
+            assert py_default == sql_default
+
+            # Adding a suffix in AUDIT_REFUSAL_SUFFIXES MUST update both Python and SQL.
+            monkeypatch.setattr(
+                auth_audit,
+                "AUDIT_REFUSAL_SUFFIXES",
+                (*auth_audit.AUDIT_REFUSAL_SUFFIXES, ".rejected"),
+            )
+            async with maker() as db:
+                sql_extended = set(
+                    (
+                        await db.execute(
+                            select(AuditLog.action).where(auth_audit.audit_refusal_clause())
+                        )
+                    ).scalars()
+                )
+            py_extended = {a for a in actions if auth_audit.is_refusal_audit_action(a)}
+            assert "token.rejected" in py_extended
+            assert sql_extended == py_extended
+        finally:
+            await engine.dispose()
