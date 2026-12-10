@@ -920,3 +920,76 @@ test("on a phone, the range chip of every tile stays on the same line as its lab
     }
   }
 });
+
+test("tile headings stay readable and range chips never overflow on custom ranges or 30d", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+
+  const cases: { route: string; testids: readonly string[]; untruncatedHeading: boolean }[] = [
+    {
+      route: "/?range=30d",
+      testids: ["tile-detections", "tile-species", "tile-recorded"],
+      untruncatedHeading: true,
+    },
+    {
+      route: "/?from=2026-11-01T06:00&to=2026-12-05T18:00",
+      testids: ["tile-detections", "tile-species", "tile-recorded"],
+      untruncatedHeading: phone,
+    },
+    {
+      route: "/?from=2026-12-05T23:00&to=2026-12-06T00:00",
+      testids: ["tile-detections", "tile-species", "tile-recorded"],
+      untruncatedHeading: phone,
+    },
+    {
+      route: "/discover/statistics?range=30d",
+      testids: ["statistics-detections", "statistics-species"],
+      untruncatedHeading: true,
+    },
+    {
+      route: "/discover/statistics?from=2026-11-01T06:00&to=2026-12-05T18:00",
+      testids: ["statistics-detections", "statistics-species"],
+      untruncatedHeading: phone,
+    },
+  ];
+
+  for (const { route, testids, untruncatedHeading } of cases) {
+    await page.goto(route);
+    for (const testid of testids) {
+      const tile = page.getByTestId(testid);
+      await expect(tile).toBeVisible();
+      const heading = tile.locator("h3");
+      const chip = tile.locator('[data-follows="range"]');
+      const [tileBox, headingBox, chipBox, headingOverflow] = await Promise.all([
+        tile.boundingBox(),
+        heading.boundingBox(),
+        chip.boundingBox(),
+        heading.evaluate((el) => el.scrollWidth - el.clientWidth),
+      ]);
+      expect(tileBox, `${route} ${testid} tile`).not.toBeNull();
+      expect(headingBox, `${route} ${testid} heading`).not.toBeNull();
+      expect(chipBox, `${route} ${testid} chip`).not.toBeNull();
+      if (!tileBox || !headingBox || !chipBox) continue;
+
+      expect(headingBox.width, `${route} ${testid} heading width`).toBeGreaterThan(30);
+      if (untruncatedHeading) {
+        expect(headingOverflow, `${route} ${testid} heading truncation`).toBeLessThanOrEqual(1);
+      }
+      expect(chipBox.y, `${route} ${testid} chip top`).toBeLessThan(
+        headingBox.y + headingBox.height,
+      );
+      expect(headingBox.y, `${route} ${testid} heading top`).toBeLessThan(
+        chipBox.y + chipBox.height,
+      );
+      expect(chipBox.x, `${route} ${testid} overlap`).toBeGreaterThanOrEqual(
+        headingBox.x + headingBox.width - 1,
+      );
+      expect(chipBox.x + chipBox.width, `${route} ${testid} right overflow`).toBeLessThanOrEqual(
+        tileBox.x + tileBox.width + 1,
+      );
+    }
+  }
+});
