@@ -1,8 +1,14 @@
 # silvasonic-network-helper
 
-> **Status:** Implemented (v0.11.0, ADR-0048) · **Tier:** Host daemon (systemd system unit) · **Instances:** Single · **Socket:** `/run/silvasonic/network-helper.sock`
+> **Status:** partial (v0.11.0, ADR-0048) · **Tier:** Host daemon (systemd system unit) · **Instances:** Single · **Socket:** `/run/silvasonic/network-helper.sock`
 
 **AS-IS:** A small host systemd daemon running as `root` that manages the station's Wi-Fi configuration through NetworkManager over D-Bus ([ADR-0048](../../docs/adr/0048-network-setup-wifi.md)). The Station API (`services/api`) is the sole client, connecting over a Unix domain socket verified with `SO_PEERCRED`.
+
+> **Current limitations (AS-IS):** This service is **partial** and opt-in (`silvasonic_network_helper: false` by default in `deploy/prototype/station.yml`):
+>
+> *   **Untested against a real NetworkManager:** The D-Bus backend has not yet run against a live NetworkManager daemon; `dbus_backend.py` currently has a D-Bus `Variant` marshalling bug on real D-Bus calls.
+> *   **API container cannot currently reach the socket:** There is a runtime mount mismatch between the host socket directory (`/run/silvasonic/network-helper.sock`) and the Station API container's mounted runtime path.
+
 **Target:** From v0.13.0, the helper becomes part of the host component (ADR-0042) and gains the recovery setup access point (ADR-0048 §2.5), keeping the same Unix socket interface.
 
 ---
