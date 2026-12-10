@@ -71,3 +71,77 @@ class TestApiSchemas:
             reviewed_by=uuid.UUID(int=1),
         )
         assert json.loads(review.model_dump_json())["reviewed_by"] == str(uuid.UUID(int=1))
+
+
+@pytest.mark.unit
+class TestAuthSchemas:
+    """Sign-in, user, session, token (B1-F12) and audit log schemas."""
+
+    def test_api_token_create_supports_optional_read_scope(self) -> None:
+        """Personal tokens accept full-role (None) or read-only (['read']) scope (B1-F12)."""
+        full = api.ApiTokenCreate(name="Automation", role="operator")
+        assert full.scopes is None
+
+        read_only = api.ApiTokenCreate(name="Monitoring", role="admin", scopes=["read"])
+        assert read_only.scopes == ["read"]
+
+    @pytest.mark.parametrize("bad_scopes", [[], ["write"], ["admin"], ["read", "write"]])
+    def test_api_token_create_rejects_invalid_scopes(self, bad_scopes: list[str]) -> None:
+        """Unknown or empty scope lists are rejected by ApiTokenCreate (B1-F12)."""
+        with pytest.raises(ValidationError):
+            api.ApiTokenCreate.model_validate(
+                {"name": "Bad Token", "role": "operator", "scopes": bad_scopes}
+            )
+
+    def test_api_token_and_created_expose_scopes(self) -> None:
+        """ApiToken and ApiTokenCreated carry the token's scope restriction."""
+        now = datetime(2026, 12, 10, 12, tzinfo=UTC)
+        created = api.ApiTokenCreated(
+            id=uuid.UUID(int=1),
+            name="Reader",
+            role="operator",
+            token_prefix="sst_abcd",
+            owner_id=uuid.UUID(int=2),
+            scopes=["read"],
+            created_at=now,
+            token="sst_" + "0" * 64,
+        )
+        dumped = json.loads(created.model_dump_json())
+        assert dumped["scopes"] == ["read"]
+        assert dumped["token"].startswith("sst_")
+
+    def test_setup_login_user_session_and_audit_schemas_round_trip(self) -> None:
+        """Core sign-in schemas validate and serialize UTC timestamps and roles."""
+        now = datetime(2026, 12, 10, 12, tzinfo=UTC)
+        setup = api.SetupRequest(
+            setup_code="ABCD-EFGH-JKLM-NPQR-STUV",
+            admin=api.SetupAdmin(username="admin", password="a-fake-test-password-123"),
+            station=api.StationUpdate(name="Meadow"),
+        )
+        assert setup.admin.username == "admin"
+
+        user = api.User(
+            id=uuid.UUID(int=1),
+            username="admin",
+            role="admin",
+            active=True,
+            created_at=now,
+        )
+        session = api.Session(
+            id=uuid.UUID(int=2),
+            user=user,
+            auth_method="password",
+            created_at=now,
+            expires_at=now,
+            current=True,
+        )
+        assert session.user.role == "admin"
+
+        entry = api.AuditEntry(
+            id=uuid.UUID(int=3),
+            time=now,
+            actor=api.AuditActor(type="user", id=str(user.id), name="admin"),
+            action="auth.login",
+            outcome="success",
+        )
+        assert entry.actor.type == "user"

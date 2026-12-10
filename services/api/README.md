@@ -81,6 +81,7 @@
 | `SILVASONIC_API_EXPORT_DEADLINE_S`               | Seconds one export may stream; a longer one is aborted         | `600.0`                        |
 | `SILVASONIC_NETWORK_HELPER_SOCKET`               | The network helper's socket (ADR-0048); without it `/network` answers `503 network_unavailable` | `/run/silvasonic/network-helper.sock` |
 | `SILVASONIC_API_CONTRACT_PATH`                   | The Station API contract (`openapi.yaml`); the image sets it   | `/app/docs/api/openapi.yaml`   |
+| `SILVASONIC_API_SETUP_CODE_PATH`                 | Setup code file (mode `0600`) for `setup_code` and `recover_admin`; no HTTP route reads it yet | unset (`None`)                 |
 | `${SILVASONIC_WORKSPACE_PATH}/database`          | Database directory (read-write mount: SQLite keeps its WAL there) | `/data/database`            |
 | `${SILVASONIC_WORKSPACE_PATH}/recorder:ro`       | Recorder workspace, read-only (Consumer Principle)             | `/data/recorder`               |
 | `${SILVASONIC_WORKSPACE_PATH}/birdnet:ro`        | BirdNET workspace, read-only: clips, species pictures          | `/data/birdnet`                |
@@ -97,6 +98,7 @@
 *   **Database:** `sqlalchemy` async with `aiosqlite`, through `silvasonic.core.database` (read-only engine).
 *   **Spectrograms:** `numpy` (short-time FFT); WAV read with the standard library's `wave`, PNG written with `zlib`.
 *   **Shapes:** the response models in `silvasonic.core.schemas.api` (AGENTS.md §8).
+*   **Password hashing:** `argon2-cffi` (Argon2id, RFC 9106 low-memory parameters, off the event loop behind a semaphore of 1) in `silvasonic.api.auth` (part 1 only; not wired into HTTP routes yet).
 *   **Contract tests:** `jsonschema` checks every implemented response against `docs/api/openapi.yaml`.
 
 ## 7. Out of Scope
@@ -150,10 +152,23 @@
     *   **On the station** nothing is measured yet. The API container runs with `cpus: 0.5` and 256 MB (`compose.yml`): half a core of a Raspberry Pi 5, whose core is itself slower than the workstation's, so expect an export to take four to six times as long — a full 250 000-row file about a minute, the count several seconds.
     *   **Spreadsheets.** The CSV is comma-separated UTF-8 without a byte order mark; Excel opens it correctly through its import (*Data › From Text/CSV*, UTF-8, comma), not by a double click on a German system.
 
+### Sign-in: data and functions (part 1) — AS-IS
+
+> [!NOTE]
+> **AS-IS:** **No HTTP route uses these tables or functions yet.** Every served route remains unauthenticated behind the Gateway's basic auth, `create_app()` wires no auth dependency or middleware, and `compose.yml` does not mount a setup code file yet. HTTP routes, role enforcement and the Gateway handover follow in part 2.
+
+*   **Schema v4 (`migrations/0004_auth.sql`):** extends `users` with `role`, `display_name`, `language`, `totp_enabled` and `last_login_at`, removes legacy non-Argon2id `users` rows (such as the v0.9.2 `AuthSeeder` bcrypt `admin` row) while preserving recordings and all other station tables, and adds `sessions`, `api_tokens`, `auth_throttle`, `audit_log` and `spent_setup_codes` with indexes for runtime lookups and retention pruning. Matching ORM models live in `silvasonic.core.database.models.auth` and Pydantic schemas in `silvasonic.core.schemas.api` (including optional `scopes: ["read"]` on `ApiTokenCreate` / `ApiToken`).
+*   **Password hashing (`silvasonic.api.auth.crypto`):** Argon2id via `argon2-cffi` pinned to RFC 9106 low-memory parameters (`time_cost=3`, `memory_cost=65536` [64 MiB], `parallelism=4`), executed on a dedicated single-thread executor behind a cancellation-safe concurrency limit of 1 (`asyncio.Semaphore(1)` held until the in-flight worker finishes + process-wide lock) so logins never stall the event loop, never occupy the default asyncio thread pool, and cap peak Argon2 memory within the API container's 256 MiB limit. Passwords are normalized with Unicode NFKC before length bounds, policy checks, hashing and verification; passwords longer than 256 normalized characters are refused before hashing, and only `$argon2id$` hashes are accepted. Static AST tests (`test_crypto_guard.py`) forbid non-vetted primitives across every auth module.
+*   **Setup code & atomic claim (`silvasonic.api.auth.setup`, `python -m silvasonic.api.setup_code`):** generates a 100-bit setup code (20 base-32 symbols in 4-char groups) written once with `O_CREAT | O_EXCL` and mode `0600` to `SILVASONIC_API_SETUP_CODE_PATH`, never overwritten and never logged; the CLI routes structured logs to `stderr` so `stdout` carries only the code. A station requires setup strictly when it has zero active administrators; a missing, unconfigured, unreadable or already-spent setup code file while setup is required surfaces as an explicit `SetupCodeState` and a client-safe `503 setup_code_unavailable` (file paths and exception classes go to server logs only), never a silent wrong code. Candidates longer than 64 characters are refused without normalising. `claim_station()` verifies the code in constant time, re-checks active admins, code file contents and `spent_setup_codes` inside one `BEGIN IMMEDIATE` transaction, records the SHA-256 of the accepted normalised code in `spent_setup_codes` atomically with the admin and initial session (so a spent file on a `:ro` mount cannot be replayed if the last admin is later lost), and deletes the spent code file best-effort after commit (`auth.setup_code_delete_failed` is logged on `EBUSY`/`EROFS`/`EACCES`/`EPERM`).
+*   **Sessions, tokens & password changes (`silvasonic.api.auth.sessions`, `tokens`, `policy`, `credentials`):** stores only SHA-256 hashes of 256-bit session identifiers (14-day idle / 30-day absolute lifetime) and `sst_` API tokens. `authorize_principal()` enforces role rank, `session_required`, and optional `["read"]` scope on personal and station tokens; demoting a user takes effect immediately via `min(token.role, user.role)`. `change_user_password()` and `reset_user_password()` update `users.password_hash` and revoke sessions and personal API tokens together in one `BEGIN IMMEDIATE` transaction.
+*   **Station-local recovery (`python -m silvasonic.api.recover_admin`):** operates directly on the local SQLite database file without network access, refusing to run if the write lock is not acquired within `--lock-timeout` (default 5 s). Supports two modes — `issue-setup-code` (when no active admin exists; automatically replaces a file whose code is recorded in `spent_setup_codes`, while requiring `--replace` for an unspent file) and `reset-password` (for a named admin, revoking all of their sessions and personal tokens) — prints what it did, and appends a redacted `audit_log` row.
+*   **Batched retention pruning (`silvasonic.api.auth.retention`):** prunes expired sessions (30 d absolute / 14 d idle), `auth_throttle` rows older than 24 h, and `audit_log` entries beyond 365 days or 100,000 rows (oldest first) in short `BEGIN IMMEDIATE` batches (2,000 rows) with a 25 ms pause between commits so competing OS-process station writers are not starved. The periodic caller is wired in part 2.
+
 ## 9. References
 
 *   [Station API contract](../../docs/api/index.md) · [`openapi.yaml`](../../docs/api/openapi.yaml)
 *   [ADR-0032](../../docs/adr/0032-api-first-station-contract.md) — API-First Station Contract
 *   [ADR-0033](../../docs/adr/0033-unified-naming-and-global-identifiers.md) — Unified Naming and Global Identifiers
+*   [ADR-0034](../../docs/adr/0034-authentication-and-authorization.md) — Authentication and Authorization
 *   [ADR-0037](../../docs/adr/0037-sqlite-station-database.md) — SQLite station database
 *   [Port Allocation](../../docs/arch/port_allocation.md)

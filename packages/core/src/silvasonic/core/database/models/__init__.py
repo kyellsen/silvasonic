@@ -1,4 +1,11 @@
 from silvasonic.core.database.models.analysis import AnalysisModel
+from silvasonic.core.database.models.auth import (
+    ApiToken,
+    AuditLog,
+    AuthSession,
+    AuthThrottle,
+    SpentSetupCode,
+)
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.profiles import MicrophoneProfile
@@ -15,6 +22,10 @@ from silvasonic.core.database.models.weather import WeatherObservation
 
 __all__ = [
     "AnalysisModel",
+    "ApiToken",
+    "AuditLog",
+    "AuthSession",
+    "AuthThrottle",
     "Base",
     "Detection",
     "DetectionRollup",
@@ -24,6 +35,7 @@ __all__ = [
     "Recording",
     "SettingsSection",
     "Species",
+    "SpentSetupCode",
     "Switch",
     "Upload",
     "User",
