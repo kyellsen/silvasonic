@@ -319,7 +319,8 @@ test("the all-time groups are not asked for again on tab, range or visibility ch
 }, testInfo) => {
   const phone = onPhone(testInfo.project.name);
   let categoryRequests = 0;
-  await playBack(page, {}, { ticking: true });
+  // Fixed clock so `lastOkAt` is pinned to `clock.now` without real-time drift.
+  await playBack(page);
   page.on("request", (request) => {
     if (new URL(request.url()).pathname === "/api/v1/stats/categories") categoryRequests += 1;
   });
@@ -350,8 +351,13 @@ test("the all-time groups are not asked for again on tab, range or visibility ch
   await expect(page.getByTestId("discover-none")).toBeVisible();
   expect(categoryRequests).toBe(1);
 
+  // Still fresh one second before the five-minute window closes.
+  await page.clock.setFixedTime(new Date(Date.parse(clock.now) + 5 * 60_000 - 1_000));
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  expect(categoryRequests).toBe(1);
+
   // Once five minutes pass on the faked clock, the next move asks again.
-  await page.clock.setSystemTime(new Date(Date.parse(clock.now) + 5 * 60_000));
+  await page.clock.setFixedTime(new Date(Date.parse(clock.now) + 5 * 60_000));
   const refreshed = asked(page, "/stats/categories", {});
   await tabs.getByRole("link", { name: "Species" }).click();
   await refreshed;
