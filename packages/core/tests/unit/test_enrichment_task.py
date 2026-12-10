@@ -537,6 +537,33 @@ class TestMultiAnalyzerPolling:
 
         enrichment_io.lookup.assert_awaited_once_with(pipistrelle, bats_dir, analyzer="bats")
 
+    async def test_unexpected_failure_waits_for_retry_interval_across_polls(
+        self, tmp_path: Path, enrichment_io: SimpleNamespace
+    ) -> None:
+        """A species whose lookup raises unexpectedly is not retried on every poll (L3)."""
+        birdnet_dir = tmp_path / "birdnet"
+        enrichment_io.seed.return_value = [BLACKBIRD]
+        enrichment_io.lookup.side_effect = RuntimeError("unexpected failure")
+
+        multi = EnrichmentTask.for_analyzers([("birdnet", birdnet_dir)], poll_interval_s=0.01)
+        with patch.object(enrichment_task, "FAILURE_PAUSE_S", 0.0):
+            try:
+                multi.start()
+                await asyncio.wait_for(
+                    _until(lambda: enrichment_io.seed.await_count >= 5),
+                    timeout=2.0,
+                )
+                assert enrichment_io.lookup.await_count == 1
+
+                # Once the retry interval has elapsed, a later poll retries it.
+                multi._not_before[("birdnet", BLACKBIRD)] = 0.0
+                await asyncio.wait_for(
+                    _until(lambda: enrichment_io.lookup.await_count >= 2),
+                    timeout=2.0,
+                )
+            finally:
+                await multi.stop()
+
     def test_invalid_constructor_arguments_raise_value_error(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="analyzer"):
             EnrichmentTask.for_analyzers([])
