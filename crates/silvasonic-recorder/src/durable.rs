@@ -1597,15 +1597,6 @@ pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
     })
 }
 
-/// Outcome of promoting one finalized buffered segment into `data/<stream>/`.
-#[derive(Debug, Clone)]
-pub struct PromoteOutcome {
-    pub final_path: PathBuf,
-    pub size_bytes: u64,
-    pub sync_s: f64,
-    pub durable: bool,
-}
-
 /// Injectable `fsync` hook `(path, is_directory) -> Result<(), String>`.
 pub type SyncFn = Arc<dyn Fn(&Path, bool) -> Result<(), String> + Send + Sync>;
 
@@ -1623,7 +1614,6 @@ pub struct PromoteRequest {
     pub final_name: String,
     pub size_bytes: u64,
     pub seq: u64,
-    pub awaiting_ticket: Option<u64>,
 }
 
 /// Ordered completion outcome emitted by a [`DurableMover`] worker thread.
@@ -1635,7 +1625,6 @@ pub enum MoverEvent {
         final_name: String,
         size_bytes: u64,
         sync_s: f64,
-        awaiting_ticket: Option<u64>,
     },
     SyncFailed {
         seq: u64,
@@ -1643,13 +1632,11 @@ pub enum MoverEvent {
         final_name: String,
         directory: bool,
         error: String,
-        awaiting_ticket: Option<u64>,
     },
     RenameFailed {
         seq: u64,
         final_name: String,
         error: String,
-        awaiting_ticket: Option<u64>,
     },
     Skipped {
         seq: u64,
@@ -2018,7 +2005,6 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
             final_name: req.final_name,
             directory: false,
             error: err,
-            awaiting_ticket: req.awaiting_ticket,
         };
     }
 
@@ -2037,7 +2023,6 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
             seq: req.seq,
             final_name: req.final_name,
             error: msg,
-            awaiting_ticket: req.awaiting_ticket,
         };
     }
 
@@ -2062,7 +2047,6 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
             final_name: req.final_name,
             directory: true,
             error: err,
-            awaiting_ticket: req.awaiting_ticket,
         };
     }
 
@@ -2072,64 +2056,7 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
         final_name: req.final_name,
         size_bytes: req.size_bytes,
         sync_s: started.elapsed().as_secs_f64(),
-        awaiting_ticket: req.awaiting_ticket,
     }
-}
-
-/// Convenience one-shot durable promotion wrapper (prefer a shared `DurableMover`
-/// per stream in long-running loops).
-pub fn promote_segment(
-    src: &Path,
-    data_dir: &Path,
-    final_name: &str,
-) -> Result<PromoteOutcome, String> {
-    let size_bytes = fs::metadata(src)
-        .map_err(|e| format!("stat {}: {e}", src.display()))?
-        .len();
-    let result_slot: Arc<Mutex<Option<Result<PromoteOutcome, String>>>> =
-        Arc::new(Mutex::new(None));
-    let slot_cb = Arc::clone(&result_slot);
-    let mut mover = DurableMover::try_with_hooks(
-        "oneshot",
-        Arc::new(fsync_path),
-        None,
-        Some(Arc::new(move |ev| {
-            let res = match ev {
-                MoverEvent::Promoted {
-                    final_path,
-                    size_bytes,
-                    sync_s,
-                    ..
-                } => Ok(PromoteOutcome {
-                    final_path,
-                    size_bytes,
-                    sync_s,
-                    durable: true,
-                }),
-                MoverEvent::SyncFailed { error, .. } | MoverEvent::RenameFailed { error, .. } => {
-                    Err(error)
-                }
-                MoverEvent::Skipped { .. } => Err("unexpected skip in oneshot promote".to_string()),
-            };
-            *slot_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-        })),
-    )
-    .map_err(|e| format!("failed to spawn mover thread: {e}"))?;
-    mover.enqueue(PromoteRequest {
-        src: src.to_path_buf(),
-        data_dir: data_dir.to_path_buf(),
-        final_name: final_name.to_string(),
-        size_bytes,
-        seq: 0,
-        awaiting_ticket: None,
-    });
-    let _ = mover.finish_and_wait_until(Instant::now() + Duration::from_secs(300));
-    let res = result_slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_else(|| Err("oneshot promote did not complete".to_string()));
-    res
 }
 
 /// Generate an 8-lowercase-hex-char run ID from `/dev/urandom` (fallback: pid+time).
@@ -2220,7 +2147,6 @@ mod tests {
             final_name: final_name.to_string(),
             size_bytes: 17,
             seq: 0,
-            awaiting_ticket: None,
         });
         assert!(mover.finish_and_wait_until(Instant::now() + Duration::from_secs(2)));
 
@@ -2402,7 +2328,6 @@ mod tests {
                 final_name: name,
                 size_bytes: payload.len() as u64,
                 seq,
-                awaiting_ticket: None,
             });
             assert!(
                 t0.elapsed() < Duration::from_millis(50),
@@ -3484,7 +3409,6 @@ mod tests {
             final_name: name1.to_string(),
             size_bytes: 15,
             seq: 0,
-            awaiting_ticket: None,
         });
 
         // Wait until sync_fn is entered and blocked.
@@ -3525,7 +3449,6 @@ mod tests {
             final_name: name2.to_string(),
             size_bytes: 15,
             seq: 1,
-            awaiting_ticket: None,
         });
         assert!(err_mover.finish_and_wait_until(Instant::now() + Duration::from_secs(2)));
         assert!(
