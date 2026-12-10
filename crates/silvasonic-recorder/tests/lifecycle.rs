@@ -3411,3 +3411,239 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
         "R7: verify must pass after restart rescue: {v:#?}"
     );
 }
+
+#[test]
+fn r11_5_reload_to_different_workspace_rescues_orphans_and_updates_status_while_same_ws_does_no_io()
+{
+    use silvasonic_recorder::config::{StationEnv, TestOverrides};
+    use silvasonic_recorder::contracts::{SegmentFileEntry, SegmentFiles, SegmentJournalEntry};
+    use silvasonic_recorder::durable::{init_workspace, set_target_xattr};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use silvasonic_recorder::journal::{append_journal_entry, JournalOpenCounts};
+    use silvasonic_recorder::lifecycle::{run_lifecycle_with_hooks, RunOptions};
+    use silvasonic_recorder::sha256::sha256_file;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000R115";
+    let serial = "00000000R115";
+    create_fake_usb_card(&sysfs, 0, "1-8.1", "0869", "0389", Some(serial));
+
+    // Pre-populate ws_b with:
+    //  - an already-journaled prior-run segment (bbbb0001 seq 0 on 2026-12-09)
+    //  - a damaged `.buffer/raw/` orphan (bbbb0001 seq 1) whose middle frame is zeroed,
+    //    so rescue repairs it, promotes it into data/raw/, and records rescued_damaged_segments=1.
+    let ws_b = data_root.join("recorder/r11-5-ws-b");
+    init_workspace(&ws_b).unwrap();
+    fs::create_dir_all(ws_b.join("journal")).unwrap();
+
+    let sr = 48_000u32;
+    let stem0 = "2026-12-09T10-00-00Z_1s_bbbb0001_00000000";
+    let p0 = ws_b.join(format!("data/raw/{stem0}.flac"));
+    {
+        let tags = [
+            ("SILVASONIC_STREAM", "raw"),
+            ("SILVASONIC_RUN_ID", "bbbb0001"),
+            ("SILVASONIC_SEQ", "0"),
+            ("SILVASONIC_STARTED_AT", "2026-12-09T10:00:00Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ];
+        let mut enc = FlacEncoder::create(&p0, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+        let samples: Vec<i32> = (0..sr as i32).map(|i| (i % 4000) - 2000).collect();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    }
+    append_journal_entry(
+        &ws_b,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "bbbb0001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T10:00:00Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: SegmentFileEntry {
+                    name: format!("{stem0}.flac"),
+                    sample_rate_hz: sr,
+                    channels: 1,
+                    frames: sr as u64,
+                    size_bytes: fs::metadata(&p0).unwrap().len(),
+                    sha256: sha256_file(&p0).unwrap(),
+                },
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let stem1 = "2026-12-09T10-00-01Z_1s_bbbb0001_00000001";
+    let target1 = format!("{stem1}.flac");
+    let orphan1 = ws_b.join(".buffer/raw/bbbb0001_00000001.part.flac");
+    {
+        let tags = [
+            ("SILVASONIC_STREAM", "raw"),
+            ("SILVASONIC_RUN_ID", "bbbb0001"),
+            ("SILVASONIC_SEQ", "1"),
+            ("SILVASONIC_STARTED_AT", "2026-12-09T10:00:01Z"),
+            ("SILVASONIC_CLOCK_SYNCED", "true"),
+        ];
+        let mut enc = FlacEncoder::create(&orphan1, sr, 1, 16, 5, sr as u64, &tags).unwrap();
+        // Rich non-constant signal so corrupting middle bytes guarantees frame CRC failure.
+        let samples: Vec<i32> = (0..sr as usize)
+            .map(|i| (((i * 73 + 19) % 19_997) as i32) - 9_998)
+            .collect();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    }
+    // Corrupt interior bytes of orphan1 so libFLAC detects interior damage and replaces frames.
+    let mut raw_bytes = fs::read(&orphan1).unwrap();
+    let mid = raw_bytes.len() / 2;
+    for b in &mut raw_bytes[mid..mid + 64] {
+        *b = 0xAA;
+    }
+    fs::write(&orphan1, &raw_bytes).unwrap();
+    let _ = set_target_xattr(&orphan1, &target1);
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg1 = make_usb_config(id, 1, "r11-5-ws-a", serial, 0.0, 10.0);
+    cfg1["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg1);
+
+    let counts = Arc::new(JournalOpenCounts::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        instance_id: id.to_string(),
+        config_path: cfg_path.clone(),
+        station_env: StationEnv {
+            data_root: data_root.clone(),
+            runtime_path: runtime.clone(),
+            development_mode: false,
+        },
+        test_opts: TestOverrides {
+            mock_source: true,
+            fast_mock: false,
+            mock_file: None,
+            inject_write_delay_ms: 0,
+            sysfs_root: Some(sysfs),
+            poll_interval_ms: 80,
+            busy_file: None,
+            stall_file: None,
+            capture_error_file: None,
+            exit_deadline_ms: 5_000,
+            oneshot_segments: None,
+            sync_check_delay_ms: 0,
+        },
+    };
+
+    let stop_bg = Arc::clone(&stop);
+    let counts_bg = Arc::clone(&counts);
+    let handle =
+        thread::spawn(move || run_lifecycle_with_hooks(opts, stop_bg, None, Some(counts_bg)));
+
+    // 1. Wait until rev 1 is recording in ws_a and has promoted >= 1 segment.
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(1)
+                && r.segments_promoted >= 1
+        })
+    });
+
+    // 2. Reload config to ws_b (rev 2): MUST treat ws_b as a workspace entry
+    //    (rescue ws_b orphans, update status rescue counts immediately, complete ws_b journal).
+    counts.reset();
+    let mut cfg2 = make_usb_config(id, 2, "r11-5-ws-b", serial, 0.0, 10.0);
+    cfg2["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg2);
+
+    let doc_rev2 = wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.config_revision == Some(2))
+    });
+
+    assert!(
+        ws_b.join("data/raw").join(&target1).is_file(),
+        "R11.5: reload switching to ws_b must rescue ws_b's .buffer/raw/ orphan into ws_b/data/raw/"
+    );
+    assert!(
+        !orphan1.exists(),
+        "R11.5: rescued orphan must leave ws_b/.buffer/raw/"
+    );
+    let doc_rev2_json = serde_json::to_value(&doc_rev2).unwrap();
+    assert_eq!(
+        doc_rev2_json["meta"]["recording"]["rescued_damaged_segments"], 1,
+        "R11.5: status.json must report ws_b's rescued_damaged_segments at once on reload: {doc_rev2_json}"
+    );
+    assert!(
+        doc_rev2_json["meta"]["recording"]["rescued_replaced_frames"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "R11.5: status.json must report ws_b's rescued_replaced_frames at once: {doc_rev2_json}"
+    );
+
+    // Wait for ws_b's off-capture-path journal completion + inter-run gap check to finish.
+    let ws_b_journal = ws_b.join("journal/segments-2026-12-09.jsonl");
+    let j_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < j_deadline {
+        let has_stem1 = fs::read_to_string(&ws_b_journal)
+            .map(|c| c.contains(stem1))
+            .unwrap_or(false);
+        if has_stem1 && counts.journal_reads() >= 2 && counts.dir_listings() >= 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let j_content = fs::read_to_string(&ws_b_journal).unwrap();
+    assert!(
+        j_content.contains(stem1),
+        "R11.5: entering ws_b via reload must complete ws_b's last-run journal for rescued orphan"
+    );
+
+    // 3. Reload AGAIN within the SAME workspace ws_b (rev 3): must perform ZERO journal reads
+    //    and ZERO directory listings (D-1 preserved).
+    let promoted_before_same_ws = read_status(&runtime, id)
+        .and_then(|d| d.recorder.map(|r| r.segments_promoted))
+        .unwrap_or(0);
+    counts.reset();
+    let mut cfg3 = make_usb_config(id, 3, "r11-5-ws-b", serial, 6.0, 10.0);
+    cfg3["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg3);
+
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(3)
+                && r.segments_promoted > promoted_before_same_ws
+        })
+    });
+
+    stop.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap(), 0);
+
+    assert_eq!(
+        counts.journal_reads(),
+        0,
+        "R11.5: same-workspace reload must read ZERO journal files"
+    );
+    assert_eq!(
+        counts.audio_opens(),
+        0,
+        "R11.5: same-workspace reload must open ZERO audio files"
+    );
+    assert_eq!(
+        counts.dir_listings(),
+        0,
+        "R11.5: same-workspace reload must perform ZERO directory listings"
+    );
+}
