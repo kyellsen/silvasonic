@@ -2977,3 +2977,43 @@ class TestNativeHandover:
             assert leftovers4 == [], f"staged file leaked after Step 4 failure: {leftovers4}"
         finally:
             h_fail4.close()
+
+    @pytest.mark.parametrize(
+        ("label", "raw_text"),
+        [
+            ("invalid_json", "{not-json"),
+            ("json_array", "[]"),
+            ("json_string", '"hello"'),
+            ("json_null", "null"),
+            ("json_number", "42"),
+        ],
+    )
+    def test_f5_invalid_or_non_object_config_exits_precondition_for_check_and_forward(
+        self, tmp_path: Path, label: str, raw_text: str
+    ) -> None:
+        """F-5: Invalid JSON or non-object --config ends check & forward with EXIT_PRECONDITION."""
+        h = _HandoverHarness(tmp_path / label)
+        try:
+            bad_cfg = tmp_path / f"bad-{label}.json"
+            bad_cfg.write_text(raw_text, encoding="utf-8")
+
+            c_chk, out_chk = h.run(["check", "--microphone", h.mic_id, "--config", str(bad_cfg)])
+            assert c_chk == handover.EXIT_PRECONDITION, out_chk
+            assert out_chk["ok"] is False
+            assert out_chk["failed_step"] == "preconditions"
+
+            c_fwd, out_fwd = h.run(
+                [
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(bad_cfg),
+                ]
+            )
+            assert c_fwd == handover.EXIT_PRECONDITION, out_fwd
+            assert out_fwd["ok"] is False
+            assert out_fwd["failed_step"] == "preconditions"
+        finally:
+            h.close()
