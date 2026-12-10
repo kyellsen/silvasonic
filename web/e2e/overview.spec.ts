@@ -459,6 +459,7 @@ test("a season is read again every quarter of an hour, not every minute", async 
   const timeline = counting(page, "/stats/detections/timeline");
   await page.goto("/?range=season");
   await expect.poll(summary).toBe(1);
+  await expect.poll(timeline).toBe(1);
   await page.clock.runFor(5 * 60_000);
   // Give a read the ticks might have started the time to show up.
   await page.waitForTimeout(300);
