@@ -20,6 +20,7 @@ import {
   zoneOf,
 } from "#lib/fleet/stations.ts";
 import TokensPanel from "#lib/fleet/TokensPanel.svelte";
+import { fetchAllStationTokens, TOKEN_PAGE_LIMIT } from "#lib/fleet/tokens.ts";
 import { fleetWords } from "#lib/fleet/words.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDuration } from "#lib/format/duration.ts";
@@ -40,7 +41,6 @@ import StorageCard from "#lib/station/StorageCard.svelte";
 import { page } from "$app/state";
 
 const ALERT_LIMIT = 100;
-const TOKEN_LIMIT = 100;
 
 let stationId = $derived(page.params.station_id ?? "");
 
@@ -53,11 +53,20 @@ let now = $state(new Date());
 let stationNotFound = $state(false);
 const words = fleetWords();
 
-function loadTokens(id: string): void {
+function loadTokens(id: string, how: "refresh" | "load" = "refresh"): void {
   if (!id) return;
-  void tokensQuery.refresh((signal) =>
-    call(fleetApi.GET("/station-tokens", { params: { query: { limit: TOKEN_LIMIT } }, signal })),
-  );
+  const request = (signal: AbortSignal) =>
+    fetchAllStationTokens(
+      (cursor, pageSignal) =>
+        call(
+          fleetApi.GET("/station-tokens", {
+            params: { query: { limit: TOKEN_PAGE_LIMIT, cursor } },
+            signal: pageSignal,
+          }),
+        ),
+      signal,
+    );
+  void (how === "load" ? tokensQuery.load(request) : tokensQuery.refresh(request));
 }
 
 function load(id: string): void {
@@ -432,7 +441,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           stationName={station.name}
           tokens={tokensQuery.state}
           {now}
-          onchange={() => loadTokens(station.id)}
+          onchange={() => loadTokens(station.id, "load")}
         />
       </div>
     {/snippet}
