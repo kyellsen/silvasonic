@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,22 @@ DEBIAN13_ALLOWED_NEEDED: frozenset[str] = frozenset(
         "ld-linux-x86-64.so.2",
     }
 )
+
+#: Required ``DT_NEEDED`` SONAMEs that ``silvasonic-recorder`` must link on Debian 13.
+DEBIAN13_REQUIRED_NEEDED: frozenset[str] = frozenset(
+    {
+        "libasound.so.2",
+        "libFLAC.so.14",
+        "libsoxr.so.0",
+        "libc.so.6",
+    }
+)
+
+_HELP_EPILOG = """exit codes:
+  0  success
+  1  build, verification, or unexpected internal error (JSON on stdout)
+  2  CLI usage error
+"""
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _SEMVER_BASE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
@@ -209,13 +226,20 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...]:
 def check_debian13_abi_outputs(readelf_d: str, readelf_v: str, ldd_out: str) -> list[str]:
     """Validate ``readelf -d -W``, ``readelf -V -W``, and ``ldd`` output against Debian 13."""
     errors: list[str] = []
+    needed = set(_NEEDED_RE.findall(readelf_d))
 
-    for soname in _NEEDED_RE.findall(readelf_d):
+    for soname in sorted(needed):
         if soname not in DEBIAN13_ALLOWED_NEEDED:
             errors.append(
                 f"unexpected DT_NEEDED library {soname!r} "
                 f"(allowed on Debian 13: {sorted(DEBIAN13_ALLOWED_NEEDED)})"
             )
+
+    for soname in sorted(DEBIAN13_REQUIRED_NEEDED - needed):
+        errors.append(
+            f"missing required DT_NEEDED library {soname!r} "
+            f"(required on Debian 13: {sorted(DEBIAN13_REQUIRED_NEEDED)})"
+        )
 
     for family, ver_str in _VER_NEED_RE.findall(readelf_v):
         if ver_str == "PRIVATE":
@@ -523,7 +547,9 @@ def _default_arch() -> str:
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for ``scripts/build_release.py``."""
     parser = argparse.ArgumentParser(
-        description="Build and pack a Silvasonic native Recorder release tarball (.tar.zst)."
+        description="Build and pack a Silvasonic native Recorder release tarball (.tar.zst).",
+        epilog=_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--arch",
@@ -632,7 +658,31 @@ def main(argv: list[str] | None = None) -> int:
             required_files=required,
         )
     except ReleaseBuildError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+        )
+        return 1
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+        )
         return 1
 
     print(

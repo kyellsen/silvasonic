@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,12 @@ _TARGET_TO_ARCH: dict[str, str] = {
     "aarch64": "arm64",
     "x86_64": "amd64",
 }
+
+_HELP_EPILOG = """exit codes:
+  0  success
+  1  fetch, verification, or unexpected internal error (JSON on stdout)
+  2  CLI usage error
+"""
 
 _ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
     {
@@ -398,7 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Download and verify a commit's Silvasonic release tarball from its green CI run."
-        )
+        ),
+        epilog=_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "commit",
@@ -441,7 +450,31 @@ def main(argv: list[str] | None = None) -> int:
             repo=args.repo,
         )
     except FetchReleaseError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+        )
+        return 1
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 1,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+        )
         return 1
 
     print(json.dumps(result, indent=2))
