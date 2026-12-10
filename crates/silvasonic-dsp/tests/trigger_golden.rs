@@ -13,6 +13,7 @@ fn golden_cases_trigger_levels_and_decisions_match_python() {
     let mut max_frame_db_err = 0.0_f64;
     let mut max_window_db_err = 0.0_f64;
     let mut max_periodicity_err = 0.0_f64;
+    let mut max_bg_rel_err = 0.0_f64;
 
     for case in &suite.cases {
         let samples = common::build_case_samples(&case.name);
@@ -75,6 +76,7 @@ fn golden_cases_trigger_levels_and_decisions_match_python() {
             assert_eq!(bg_held.len(), trig.background_held.len());
             for (b, (&got, &exp)) in bg_floor.iter().zip(&trig.background_floor).enumerate() {
                 let rel = (f64::from(got) - f64::from(exp)).abs() / f64::from(exp).max(1e-12);
+                max_bg_rel_err = max_bg_rel_err.max(rel);
                 assert!(
                     rel <= 1e-4,
                     "case {} bg_floor[{b}] rel err {rel:.3e} (got {got}, exp {exp})",
@@ -83,6 +85,7 @@ fn golden_cases_trigger_levels_and_decisions_match_python() {
             }
             for (b, (&got, &exp)) in bg_held.iter().zip(&trig.background_held).enumerate() {
                 let rel = (f64::from(got) - f64::from(exp)).abs() / f64::from(exp).max(1e-12);
+                max_bg_rel_err = max_bg_rel_err.max(rel);
                 assert!(
                     rel <= 1e-4,
                     "case {} bg_held[{b}] rel err {rel:.3e} (got {got}, exp {exp})",
@@ -126,6 +129,9 @@ fn golden_cases_trigger_levels_and_decisions_match_python() {
         }
     }
 
+    println!(
+        "golden_trigger_max_errors: frame_db={max_frame_db_err:.6}, window_db={max_window_db_err:.6}, bg_rel={max_bg_rel_err:.3e}, periodicity={max_periodicity_err:.3e}"
+    );
     assert!(max_frame_db_err <= 0.02);
     assert!(max_window_db_err <= 0.02);
     assert!(max_periodicity_err <= 1e-4);
