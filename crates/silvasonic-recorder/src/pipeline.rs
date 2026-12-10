@@ -2130,6 +2130,8 @@ mod tests {
         prod.push_i16(&vec![500i16; 12_000]); // 0.25 s buffered
         drop(prod);
         writer.join().unwrap().expect("writer exits cleanly");
+        let (post_join_s, post_join_us) = now_utc_parts();
+        let post_join = (post_join_s as f64) + f64::from(post_join_us) / 1_000_000.0;
 
         let raw_path = std::fs::read_dir(tmp.path().join("data/raw"))
             .unwrap()
@@ -2147,10 +2149,11 @@ mod tests {
             .and_then(|f| f.parse().ok())
             .expect("RFC3339 fractional microseconds");
         let started_s = started_whole_s + f64::from(frac_us) / 1_000_000.0;
-        let expected_s = arrival - 0.25;
+        let expected_low = arrival - 0.25 - 0.05;
+        let expected_high = post_join - 0.25 + 0.05;
         assert!(
-            (started_s - expected_s).abs() < 0.15 && started_s > pre_open + 0.7,
-            "first segment must anchor at arrival - 0.25s ({expected_s:.3}), not pre-open ({pre_open:.3}): got {started_str} ({started_s:.6})"
+            started_s >= expected_low && started_s <= expected_high && started_s > pre_open + 0.7,
+            "first segment must anchor within [{expected_low:.3}, {expected_high:.3}] (arrival - 0.25s), not pre-open ({pre_open:.3}): got {started_str} ({started_s:.6})"
         );
     }
 }

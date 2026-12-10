@@ -67,29 +67,31 @@ fn run_self_test() -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
 
     let res = run_pipeline_once(&cfg, &health, &stats, &stop);
-    let raw_files: Vec<_> = std::fs::read_dir(tmp.join("data/raw"))
+    let mut raw_names: Vec<String> = std::fs::read_dir(tmp.join("data/raw"))
         .map_err(|e| e.to_string())?
         .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    let proc_files: Vec<_> = std::fs::read_dir(tmp.join("data/processed"))
+    raw_names.sort();
+    let mut proc_names: Vec<String> = std::fs::read_dir(tmp.join("data/processed"))
         .map_err(|e| e.to_string())?
         .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    proc_names.sort();
     let _ = std::fs::remove_dir_all(&tmp);
 
     res?;
-    if raw_files.len() < 2 || proc_files.len() < 2 {
+    if raw_names.len() != 2 || raw_names != proc_names {
         return Err(format!(
-            "self-test expected >=2 raw and >=2 processed FLAC segments, got raw={} processed={}",
-            raw_files.len(),
-            proc_files.len()
+            "self-test expected 2 exact 1:1 paired FLAC segments, got raw={raw_names:?} processed={proc_names:?}"
         ));
     }
     logging::info(
         "recorder.self_test_passed",
         &[
-            ("raw_segments", json!(raw_files.len())),
-            ("processed_segments", json!(proc_files.len())),
+            ("raw_segments", json!(raw_names.len())),
+            ("processed_segments", json!(proc_names.len())),
         ],
     );
     Ok(())

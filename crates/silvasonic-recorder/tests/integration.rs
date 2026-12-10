@@ -1494,7 +1494,21 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
     let seg_s = 2u32;
     let seg_frames = u64::from(sr) * u64::from(seg_s); // 768_000
 
-    for offset in [0u64, 1, 4] {
+    // Deterministic exact counts and two-way pairing per XRUN offset (C-7):
+    // - offset 0: XRUN lands right on the seg 0/1 boundary -> 4 full paired segments (seq 0..3).
+    // - offset 1: 1 raw frame @ 384 kHz precedes the XRUN (seq 1); 8:1 decimation yields 0
+    //   processed frames for that 2.6 us stub, so raw has 5 segments (seq 0..4) and processed
+    //   has 4 (seq 0, 2, 3, 4), with seq 1 verified as the sole 1-frame raw-only stub.
+    // - offset 4: 4 raw frames @ 384 kHz precede the XRUN (seq 1); libsoxr 8:1 flush yields
+    //   1 processed frame (0.5 rounds to 1), so both streams have 5 paired segments (seq 0..4).
+    // - offset 8: 8 raw frames @ 384 kHz precede the XRUN (seq 1); exact 1 processed frame,
+    //   so both streams have 5 paired segments (seq 0..4).
+    for (offset, expected_raw, expected_proc, expected_raw_only_frames) in [
+        (0u64, 4usize, 4usize, None),
+        (1u64, 5usize, 4usize, Some(1usize)),
+        (4u64, 5usize, 5usize, None),
+        (8u64, 5usize, 5usize, None),
+    ] {
         let dir = tempfile::tempdir().expect("tempdir");
         init_workspace(dir.path()).expect("init workspace");
 
@@ -1545,9 +1559,15 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
             .collect();
         proc_files.sort();
 
-        assert!(
-            raw_files.len() >= 3 && proc_files.len() >= 2,
-            "offset={offset}: expected multiple segments, raw={raw_files:?} proc={proc_files:?}"
+        assert_eq!(
+            raw_files.len(),
+            expected_raw,
+            "offset={offset}: expected exact raw segment count {expected_raw}, got raw={raw_files:?} proc={proc_files:?}"
+        );
+        assert_eq!(
+            proc_files.len(),
+            expected_proc,
+            "offset={offset}: expected exact processed segment count {expected_proc}, got raw={raw_files:?} proc={proc_files:?}"
         );
 
         let raw_by_name: std::collections::BTreeMap<String, std::path::PathBuf> = raw_files
@@ -1569,8 +1589,8 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
             })
             .collect();
 
-        // Every processed segment must pair 1:1 with a raw segment of the exact same
-        // filename (same seq + timestamp) and matching duration (~8:1 ratio).
+        // Direction 1 (processed -> raw): every processed segment must pair 1:1 with a raw
+        // segment of the exact same filename (same seq + timestamp) and matching duration.
         for (name, proc_path) in &proc_by_name {
             let raw_path = raw_by_name.get(name).unwrap_or_else(|| {
                 panic!(
@@ -1590,6 +1610,48 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
                 "offset={offset}: mismatched duration for paired {name}: raw={raw_dur:.4}s ({raw_frames}f) vs proc={proc_dur:.4}s ({proc_frames}f)"
             );
         }
+
+        // Direction 2 (raw -> processed): every raw segment must have a matching processed
+        // partner, except a verified sub-decimation (< 8 raw frames) seq-1 stub when expected.
+        let raw_only: Vec<(&String, &std::path::PathBuf)> = raw_by_name
+            .iter()
+            .filter(|(name, _)| !proc_by_name.contains_key(*name))
+            .collect();
+        match expected_raw_only_frames {
+            None => assert!(
+                raw_only.is_empty(),
+                "offset={offset}: raw segments without processed partner: {raw_only:?}"
+            ),
+            Some(expected_stub_frames) => {
+                assert_eq!(
+                    raw_only.len(),
+                    1,
+                    "offset={offset}: expected exactly one sub-decimation seq-1 raw stub, got {raw_only:?}"
+                );
+                let (stub_name, stub_path) = raw_only[0];
+                assert!(
+                    stub_name.contains("_00000001"),
+                    "offset={offset}: only seq 1 may be a raw-only stub, got {stub_name}"
+                );
+                verify_flac_with_cli(stub_path);
+                let stub_frames = decode_flac_to_pcm_i16(stub_path).len();
+                assert_eq!(
+                    stub_frames, expected_stub_frames,
+                    "offset={offset}: raw-only stub {stub_name} must have exact {expected_stub_frames} frame(s), got {stub_frames}"
+                );
+            }
+        }
+
+        // Total raw frames across all segments must equal the exact non-lost capture total.
+        let total_raw_frames: usize = raw_files
+            .iter()
+            .map(|p| decode_flac_to_pcm_i16(p).len())
+            .sum();
+        assert_eq!(
+            total_raw_frames,
+            (4 * seg_frames - 48_000) as usize,
+            "offset={offset}: raw frames across segments must conserve exact capture total minus lost_frames"
+        );
 
         // The last promoted segment (strictly post-gap) must exist in both streams with the same name.
         let last_raw = raw_files
