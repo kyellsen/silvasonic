@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -215,5 +216,41 @@ class TestMultiAnalyzerEnrichmentOnRealSqlite:
             assert (bats_dir / "wiki/img/pipistrellus-pipistrellus.jpg").is_file()
         finally:
             wiki_enricher._next_attempt.clear()
+            reset_engine()
+            await engine.dispose()
+
+    async def test_labels_to_enrich_reads_snapshot_without_taking_write_lock(
+        self, tmp_path: Path
+    ) -> None:
+        """Polling labels_to_enrich() must not wait on or take SQLite's write lock (Finding 4)."""
+        db_path = tmp_path / "station.db"
+        engine = create_station_engine(db_path)
+        override_engine(engine)
+        try:
+            async with get_session() as session:
+                session.add(
+                    Species(
+                        id="turdus-merula",
+                        analyzer="birdnet",
+                        label_set="birdnet-v2.4",
+                        label="Turdus merula_Eurasian Blackbird",
+                        scientific_name="Turdus merula",
+                        common_names={"en": "Eurasian Blackbird"},
+                        descriptions={},
+                        category="bird",
+                    )
+                )
+                await session.commit()
+
+            # Hold the database write lock from another connection (e.g. a migration or writer).
+            holder = sqlite3.connect(db_path, isolation_level=None, timeout=0)
+            try:
+                holder.execute("BEGIN IMMEDIATE")
+                labels = await asyncio.wait_for(labels_to_enrich("birdnet"), timeout=1.0)
+                assert labels == ["Turdus merula_Eurasian Blackbird"]
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+        finally:
             reset_engine()
             await engine.dispose()
