@@ -2,6 +2,8 @@
 
 import asyncio
 import time
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -618,3 +620,89 @@ class TestServiceContextNativeMode:
                 await ctx.teardown()
 
         assert events[-1] == "STOPPING"
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_meta_provider_registered_after_setup_publishes_without_interval_delay(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Loop starts immediately (no initial_delay) so post-setup meta appears promptly (L1)."""
+        import json
+
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path))
+
+        ctx = ServiceContext(
+            service_name="controller",
+            service_port=9100,
+            instance_id="controller",
+            redis_url="",
+            heartbeat_interval=10.0,
+        )
+        await ctx.setup()
+        try:
+            ctx.set_meta_provider(lambda: {"host_resources": {"load": 0.2}})
+            status_file = tmp_path / "controller" / "status.json"
+            deadline = asyncio.get_running_loop().time() + 1.0
+            meta: dict[str, Any] = {}
+            while asyncio.get_running_loop().time() < deadline:
+                meta = json.loads(status_file.read_text(encoding="utf-8"))["meta"]
+                if "host_resources" in meta:
+                    break
+                await asyncio.sleep(0.01)
+            assert meta.get("host_resources") == {"load": 0.2}
+        finally:
+            await ctx.teardown()
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_warns_when_notify_socket_is_set_and_ready_fails(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Lost READY=1 while NOTIFY_SOCKET is set logs a warning instead of failing silently."""
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+
+        with (
+            patch("silvasonic.core.service_context.sd_notify.ready", return_value=False),
+            patch("silvasonic.core.service_context.logger") as mock_logger,
+        ):
+            ctx = ServiceContext(service_name="controller", service_port=9100, redis_url="")
+            await ctx.setup()
+            await ctx.teardown()
+
+        warned_events = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "sd_notify_ready_failed" in warned_events
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_no_warning_when_notify_socket_unset(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Unset NOTIFY_SOCKET is a normal no-op with no sd_notify warning."""
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+
+        with (
+            patch("silvasonic.core.service_context.sd_notify.ready", return_value=False),
+            patch("silvasonic.core.service_context.logger") as mock_logger,
+        ):
+            ctx = ServiceContext(service_name="controller", service_port=9100, redis_url="")
+            await ctx.setup()
+            await ctx.teardown()
+
+        warned_events = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "sd_notify_ready_failed" not in warned_events
