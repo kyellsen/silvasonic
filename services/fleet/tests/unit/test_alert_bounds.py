@@ -150,6 +150,22 @@ class TestAlertBoundViolation:
     def test_subject_length(self, subject: v1.ResourceRef, expected: str | None) -> None:
         assert alert_bound_violation(_alert(subject=subject)) == expected
 
+    @pytest.mark.parametrize(
+        ("alert", "expected"),
+        [
+            (_alert(params={"msg": "\ud800"}), "params_encoding"),
+            (_alert(params={"\ud800": "ok"}), "params_encoding"),
+            (_alert(subject=v1.ResourceRef(type="m\ud800", id="ok")), "subject_encoding"),
+            (_alert(subject=v1.ResourceRef(type="microphone", id="id\udfff")), "subject_encoding"),
+        ],
+        ids=["param_value", "param_key", "subject_type", "subject_id"],
+    )
+    def test_lone_utf16_surrogates_are_rejected_without_raising(
+        self, alert: v1.Alert, expected: str
+    ) -> None:
+        """Review Finding 2: lone UTF-16 surrogates return a violation instead of raising."""
+        assert alert_bound_violation(alert) == expected
+
 
 @pytest.mark.unit
 class TestAlertDropTracker:

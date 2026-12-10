@@ -1399,3 +1399,49 @@ class TestAlertIntakeBounds:
         drop_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_dropped"]
         assert len(drop_logs) == 2
         assert {entry["station_id"] for entry in drop_logs} == {example["station"]["id"], other_id}
+
+    async def test_lone_utf16_surrogate_in_alert_drops_only_that_item_and_accepts_report(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """Review Finding 2: lone UTF-16 surrogates drop only the offending alert item, not 500."""
+        valid_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "valid-beside-surrogate"))
+        report = build_report(
+            example,
+            clock(),
+            alerts=[
+                _alert_item(
+                    code="storage.critical",
+                    params={"used_percent": 95.0},
+                    alert_id=valid_id,
+                ),
+                _alert_item(code="sensor.bad_value", params={"msg": "SURROGATE_TOKEN"}),
+                _alert_item(code="sensor.bad_key", params={"SURROGATE_TOKEN": "ok"}),
+                _alert_item(
+                    code="sensor.bad_subject",
+                    subject={"type": "sensor", "id": "SURROGATE_TOKEN"},
+                ),
+            ],
+        )
+        raw_body = json.dumps(report).replace("SURROGATE_TOKEN", r"\ud800")
+
+        response = await client.post(
+            REPORTS,
+            content=raw_body.encode("utf-8"),
+            headers={**bearer(secret), "Content-Type": "application/json"},
+        )
+
+        assert response.status_code == 204, response.text
+        await watch.run_once()
+        station = await _station(sessions)
+        assert [item["id"] for item in station.report["alerts"]] == [valid_id]
+        assert app.state.alert_drops.count(station.id) == 3
+        async with sessions() as session:
+            stored_alerts = (await session.execute(select(models.Alert))).scalars().all()
+        assert [alert.code for alert in stored_alerts] == ["storage.critical"]
