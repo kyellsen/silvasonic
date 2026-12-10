@@ -314,12 +314,14 @@ test("a range with nothing in it says so", async ({ page }) => {
   await expect(page.getByTestId("latest-detections")).toHaveCount(0);
 });
 
-test("an unreachable station is told, with the page still there", async ({ page }) => {
+test("an unreachable station is told once, with the page still there", async ({ page }) => {
   await page.clock.setFixedTime(new Date("2026-12-05T18:50:00Z"));
   await page.route("**/api/v1/**", (route) => route.abort("connectionrefused"));
   await page.goto("/");
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(page.getByTestId("tile-detections")).toHaveCount(0);
 });
 
 test("a station without a time zone is shown in the device's, and the page says so", async ({
@@ -774,4 +776,43 @@ test("upload tile never says up to date while files wait in the queue", async ({
   await expect(tile).toContainText("Wartet");
   await expect(tile).toContainText("Letzter Erfolg:");
   await expect(tile).not.toContainText("Aktuell");
+});
+
+test("when only some overview requests fail, only the failing card says so", async ({ page }) => {
+  await playBack(page, reported);
+  await page.route("**/api/v1/storage", (route) => route.abort("connectionrefused"));
+  await page.goto("/");
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByTestId("tile-storage").getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.today.detection_count),
+  );
+});
+
+test("an unreachable overview recovers by itself when the station answers again", async ({
+  page,
+}) => {
+  let offline = true;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/?range=season");
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
 });
