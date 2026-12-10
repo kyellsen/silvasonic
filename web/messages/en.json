@@ -233,6 +233,7 @@
   "discover_group_human": "Human sounds",
   "discover_group_insect": "Insects",
   "discover_group_load_failed": "Could not load the station's groups; showing all groups without validation marks.",
+  "discover_group_load_refused": "The station refused the request for its groups; showing all groups without validation marks.",
   "discover_group_mammal": "Mammals",
   "discover_group_other": "Other sounds",
   "discover_group_reptile": "Reptiles",

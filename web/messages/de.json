@@ -233,6 +233,7 @@
   "discover_group_human": "Menschliche Geräusche",
   "discover_group_insect": "Insekten",
   "discover_group_load_failed": "Die Gruppen der Station konnten nicht geladen werden; es werden alle Gruppen ohne Validierungshinweis angezeigt.",
+  "discover_group_load_refused": "Die Station lehnt die Abfrage ihrer Gruppen ab; es werden alle Gruppen ohne Validierungshinweis angezeigt.",
   "discover_group_mammal": "Säugetiere",
   "discover_group_other": "Andere Geräusche",
   "discover_group_reptile": "Reptilien",
