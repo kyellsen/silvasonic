@@ -234,6 +234,11 @@ export function isSpeciesCategory(value: string): value is Schemas["SpeciesCateg
   return Object.hasOwn(SPECIES_CATEGORY, value);
 }
 
+/** Every species category declared by the contract, in contract order. */
+export const CONTRACT_CATEGORIES: readonly Schemas["SpeciesCategory"][] = Object.keys(
+  SPECIES_CATEGORY,
+) as Schemas["SpeciesCategory"][];
+
 /**
  * The categories that are animal species. An analyzer also reports sound
  * classes (`human`, `environment`, and what it files as `other`, such as an

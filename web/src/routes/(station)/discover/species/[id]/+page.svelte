@@ -25,6 +25,7 @@ import {
   NO_FILTERS,
   withFilters,
 } from "#lib/discover/filters.ts";
+import GroupsFallbackNotice from "#lib/discover/GroupsFallbackNotice.svelte";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { formatConfidence, formatNumber } from "#lib/format/number.ts";
 import { formatDateTime } from "#lib/format/time.ts";
@@ -151,6 +152,7 @@ function when(time: string | null | undefined): string | null {
       {/if}
     </PageHead>
 
+    <GroupsFallbackNotice />
     <UnvalidatedNotice show={unvalidated} />
 
     <div class="grid gap-3.5 lg:grid-cols-2">

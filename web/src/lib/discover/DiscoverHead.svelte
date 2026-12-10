@@ -18,6 +18,7 @@ import { goto } from "$app/navigation";
 import { page } from "$app/state";
 import { discoverCategories } from "./categories.svelte.ts";
 import { type Group, groupLabel, groupOf, groupSwitchEntries, tabSearch } from "./filters.ts";
+import GroupsFallbackNotice from "./GroupsFallbackNotice.svelte";
 
 let {
   hrefOf,
@@ -28,7 +29,9 @@ let {
 
 let group = $derived(groupOf(page.url.searchParams));
 let search = $derived(tabSearch(page.url.searchParams));
-let groups = $derived(groupSwitchEntries(discoverCategories.items, group));
+let groups = $derived(
+  groupSwitchEntries(discoverCategories.items, group, { fallback: discoverCategories.failed }),
+);
 let allEntries = $derived([...groups.species, ...groups.soundClasses]);
 let currentEntry = $derived(allEntries.find((entry) => entry.group === group) ?? allEntries[0]);
 let CurrentIcon = $derived(groupIcon(group));
@@ -252,6 +255,8 @@ function selectFromMenu(value: string): void {
     </nav>
   {/if}
 </div>
+
+<GroupsFallbackNotice />
 
 <nav
   aria-label={m.discover_views()}

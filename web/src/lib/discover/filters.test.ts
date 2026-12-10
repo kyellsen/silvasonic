@@ -258,6 +258,24 @@ describe("the group switch from /stats/categories (R1)", () => {
       expect(groupOf(withGroup(new URLSearchParams(), entry.group))).toBe(entry.group);
     }
   });
+
+  it("offers every contract category as fallback when /stats/categories failed, without validation marks", () => {
+    const emptyOk = groupSwitchEntries([], "all");
+    expect(emptyOk.species.map((entry) => entry.group)).toEqual(["all"]);
+    expect(emptyOk.soundClasses).toEqual([]);
+
+    const fallback = groupSwitchEntries([], "all", { fallback: true });
+    expect(fallback.species.map((entry) => entry.group)).toEqual(["all", ...ANIMAL_CATEGORIES]);
+    expect(fallback.soundClasses.map((entry) => entry.group)).toEqual([
+      "human",
+      "environment",
+      "other",
+    ]);
+    for (const entry of [...fallback.species, ...fallback.soundClasses]) {
+      expect(entry.unvalidated).toBe(false);
+      expect(groupOf(withGroup(new URLSearchParams(), entry.group))).toBe(entry.group);
+    }
+  });
 });
 
 describe("the group across the tabs (R2 & R3)", () => {
