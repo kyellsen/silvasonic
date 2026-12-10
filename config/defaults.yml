@@ -10,7 +10,7 @@
 # Changes in the Web-UI are persisted in the database and take effect
 # immediately (or after service restart, depending on the service).
 #
-# The section names (station, recording, auth, storage, sync, birdnet, bats) map to
+# The section names (station, recording, storage, sync, birdnet, bats) map to
 # rows of the settings table and are validated against Pydantic schemas
 # in packages/core/src/silvasonic/core/schemas/ (settings.py, bats.py).
 # Key names follow ADR-0033: a quantity carries its unit (_s, _percent, ...).
@@ -41,11 +41,6 @@ recording:
   auto_enrollment: true
   # Maximum number of microphones recording at the same time
   max_microphones: 5
-
-# --- Default Admin Credentials (section: "auth") ---
-auth:
-  default_username: "admin"
-  default_password: "1234"  # MUST be changed in production!
 
 # --- Storage Retention & Indexing (section: "storage", v0.5.0) ---
 storage:

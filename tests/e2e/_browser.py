@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,6 +117,8 @@ def run_playwright(
     seeded: dict[str, str],
     results: Path,
     timeout_s: float,
+    *,
+    extra_hosts: Mapping[str, str] | None = None,
 ) -> BrowserRun:
     """Run the stack's specs in the Playwright image on ``network``; wait for its end.
 
@@ -126,19 +129,24 @@ def run_playwright(
         seeded: The ids the seed wrote, handed to the specs as JSON.
         results: Host directory for Playwright's traces and screenshots.
         timeout_s: How long the run may take before it counts as hung.
+        extra_hosts: Optional fixed ``/etc/hosts`` entries (``--add-host``),
+            e.g. pinning the gateway alias to its live address on ``network``.
     """
     user, password = credentials
     results.chmod(0o777)  # container root is the host user under rootless Podman
+    kwargs: dict[str, object] = {
+        "log_config": {"type": "k8s-file"},
+        "mem_limit": MEMORY_LIMIT,
+        "shm_size": "1g",
+        # The source tree keeps its SELinux labels; the container reads it unconfined.
+        "security_opt": ["label=disable"],
+        "working_dir": "/work",
+    }
+    if extra_hosts:
+        kwargs["extra_hosts"] = dict(extra_hosts)
     browser = (
         DockerContainer(playwright_image())
-        .with_kwargs(
-            log_config={"type": "k8s-file"},
-            mem_limit=MEMORY_LIMIT,
-            shm_size="1g",
-            # The source tree keeps its SELinux labels; the container reads it unconfined.
-            security_opt=["label=disable"],
-            working_dir="/work",
-        )
+        .with_kwargs(**kwargs)
         .with_volume_mapping(str(WEB), "/work", "ro")
         .with_volume_mapping(str(results), "/results", "rw")
         .with_env("CI", "1")
