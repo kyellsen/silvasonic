@@ -102,3 +102,18 @@ export function isParaglideFresh(rootDir: string): boolean {
   const currentOutput = outputDigest(rootDir);
   return currentOutput !== null && stamp.output === currentOutput;
 }
+
+export function paraglideFreshForVitest(
+  rootDir: string,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (!env.VITEST) {
+    return false;
+  }
+  if (env.SILVASONIC_I18N_FRESH === "1") {
+    const stamp = join(rootDir, I18N_STAMP_REL);
+    const messagesJs = join(rootDir, paraglideOptions.outdir, "messages.js");
+    return existsSync(stamp) && existsSync(messagesJs);
+  }
+  return isParaglideFresh(rootDir);
+}
