@@ -1,4 +1,4 @@
-"""Statistics of the bat worker and its two-phase logging (ADR-0030)."""
+"""Statistics of the bat worker and its two-phase logging (ADR-0028)."""
 
 from __future__ import annotations
 
