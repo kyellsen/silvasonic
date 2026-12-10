@@ -139,6 +139,11 @@ class TestAuthQueryPlans:
                 "DELETE FROM auth_throttle WHERE scope = 'setup'",
                 "ix_auth_throttle_scope",
             ),
+            (
+                "SELECT COUNT(*) FROM auth_throttle WHERE scope = 'account' "
+                "AND updated_at > 100 AND updated_at <= 200 AND key_hash != 'a'",
+                "ix_auth_throttle_scope",
+            ),
         ],
     )
     def test_auth_query_uses_expected_index_without_temp_btree(

@@ -21,22 +21,24 @@ Security invariants (B1-F3, B1-F4, B1-F10, Q-7 #3, L-3):
     execute in **one** SQLite ``BEGIN IMMEDIATE`` transaction before Argon2id
     runs, so N concurrent guesses can never race past the per-window cap.
 *   **Rotating-username storage bound (B1-F4):** at most
-    :data:`NEW_ACCOUNT_KEY_BUDGET` (63) distinct new untrusted ``account`` rows
-    are created per 15-minute window; excess untrusted attempts fall back to one
-    shared overflow bucket (at most 64 rows total) returning ``429`` equally for
-    known and unknown usernames without an enumeration oracle, while verified
-    ``trusted_devices`` remain immune.
+    :data:`NEW_ACCOUNT_KEY_BUDGET` (63) distinct active untrusted ``account``
+    rows exist per 15-minute window (enforced directly in SQLite inside the
+    same ``BEGIN IMMEDIATE`` transaction so it survives process restarts and
+    automatically returns capacity when successful sign-ins delete their row);
+    excess untrusted attempts fall back to one shared overflow bucket (at most
+    64 active rows total) returning ``429`` equally for known and unknown
+    usernames without an enumeration oracle, while verified ``trusted_devices``
+    remain immune.  While the overflow bucket still holds active failures,
+    uncached usernames stay on the overflow bucket so no account can bypass the
+    10-guess per-window cap across a window boundary.
 """
 
 from __future__ import annotations
 
 import contextlib
-import threading
 import uuid
-from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 from silvasonic.api.auth.crypto import (
     constant_time_equal,
@@ -82,79 +84,12 @@ SETUP_SCOPE_KEY = "__setup__"
 SETUP_IP_LIMIT = 20
 SETUP_GLOBAL_LIMIT = 30
 
-#: Maximum distinct new untrusted ``account`` rows inserted per 15-minute window (B1-F4).
-#: Plus 1 shared overflow row = at most 64 rows in ``auth_throttle``.
+#: Maximum distinct active untrusted ``account`` rows per 15-minute window (B1-F4).
+#: Plus 1 shared overflow row = at most 64 active account rows in ``auth_throttle``.
 NEW_ACCOUNT_KEY_BUDGET = 63
 
 #: Failure cap on the shared rotating-username overflow bucket per 15-minute window.
 ACCOUNT_OVERFLOW_LIMIT = 10
-
-#: Maximum distinct engine/DB budget entries retained in-process.
-_MAX_TRACKED_BUDGETS = 128
-
-
-class _NewAccountKeyBudget:
-    """Rolling 15-minute budget bounding newly inserted untrusted ``account`` rows (B1-F4)."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._timestamps: deque[int] = deque()
-
-    def _evict_locked(self, now_s: int, window_s: int) -> None:
-        cutoff = now_s - window_s
-        future_cutoff = now_s + window_s
-        while self._timestamps and (
-            self._timestamps[0] <= cutoff or self._timestamps[0] > future_cutoff
-        ):
-            self._timestamps.popleft()
-
-    def has_capacity(self, now_s: int, window_s: int, limit: int) -> bool:
-        with self._lock:
-            self._evict_locked(now_s, window_s)
-            return len(self._timestamps) < limit
-
-    def record(self, now_s: int, window_s: int) -> None:
-        with self._lock:
-            self._evict_locked(now_s, window_s)
-            self._timestamps.append(now_s)
-
-    def undo_last(self, ts_s: int) -> None:
-        with self._lock:
-            if self._timestamps and self._timestamps[-1] == ts_s:
-                self._timestamps.pop()
-
-
-_BUDGETS_LOCK = threading.Lock()
-_ACCOUNT_BUDGETS: OrderedDict[object, _NewAccountKeyBudget] = OrderedDict()
-
-
-def _budget_key(writers: async_sessionmaker[AsyncSession]) -> object:
-    bind = writers.kw.get("bind")
-    url = getattr(bind, "url", None)
-    database = getattr(url, "database", None)
-    if isinstance(database, str) and database and database != ":memory:":
-        return str(Path(database).resolve())
-    return id(bind if bind is not None else writers)
-
-
-def _budget_for_writers(writers: async_sessionmaker[AsyncSession]) -> _NewAccountKeyBudget:
-    key = _budget_key(writers)
-    with _BUDGETS_LOCK:
-        budget = _ACCOUNT_BUDGETS.get(key)
-        if budget is None:
-            budget = _NewAccountKeyBudget()
-            _ACCOUNT_BUDGETS[key] = budget
-            while len(_ACCOUNT_BUDGETS) > _MAX_TRACKED_BUDGETS:
-                _ACCOUNT_BUDGETS.popitem(last=False)
-        else:
-            _ACCOUNT_BUDGETS.move_to_end(key)
-        return budget
-
-
-def reset_throttle_budgets() -> None:
-    """Clear in-process rotating-username throttle budgets (for tests)."""
-    with _BUDGETS_LOCK:
-        _ACCOUNT_BUDGETS.clear()
 
 
 @dataclass(frozen=True)
@@ -229,12 +164,12 @@ def _record_bucket_slot(
     scope: str,
     row: AuthThrottle | None,
     active: list[int],
-    now: datetime,
     now_s: int,
     window_s: int,
     limit: int,
 ) -> None:
     updated = [*active, now_s]
+    slot_dt = datetime.fromtimestamp(now_s, tz=UTC)
     locked_until = (
         datetime.fromtimestamp(updated[0] + window_s, tz=UTC) if len(updated) >= limit else None
     )
@@ -245,13 +180,36 @@ def _record_bucket_slot(
                 scope=scope,
                 failure_timestamps=updated,
                 locked_until=locked_until,
-                updated_at=now,
+                updated_at=slot_dt,
             )
         )
     else:
         row.failure_timestamps = updated
         row.locked_until = locked_until
-        row.updated_at = now
+        row.updated_at = slot_dt
+
+
+async def _count_active_account_rows(
+    db: AsyncSession,
+    *,
+    overflow_hash: str,
+    now_s: int,
+    window_s: int,
+) -> int:
+    """Count distinct non-overflow ``account`` rows active in the current sliding window."""
+    cutoff_dt = datetime.fromtimestamp(now_s - window_s, tz=UTC)
+    future_cutoff_dt = datetime.fromtimestamp(now_s + window_s, tz=UTC)
+    result = await db.execute(
+        select(func.count())
+        .select_from(AuthThrottle)
+        .where(
+            AuthThrottle.scope == "account",
+            AuthThrottle.updated_at > cutoff_dt,
+            AuthThrottle.updated_at <= future_cutoff_dt,
+            AuthThrottle.key_hash != overflow_hash,
+        )
+    )
+    return int(result.scalar_one())
 
 
 async def _get_valid_trusted_device(
@@ -415,110 +373,109 @@ async def acquire_login_throttle(
     """
     ts = now or datetime.now(UTC)
     now_s = int(ts.timestamp())
-    budget = _budget_for_writers(writers)
-    budget_recorded = False
 
-    try:
-        async with write(writers) as db:
-            if allow_device_exemption:
-                device_row = await _get_valid_trusted_device(db, device_cookie, user_id, now=ts)
-                if device_row is not None:
-                    token_hash = device_row.token_hash
-                    owner_id = device_row.user_id
-                    created_at = device_row.created_at
-                    expires_at = device_row.expires_at
-                    next_failures = device_row.failed_attempts + 1
-                    deleted = next_failures >= TRUSTED_DEVICE_MAX_FAILURES
-                    credential_digest: str | None = None
-                    if deleted:
-                        owner = await db.get(User, owner_id)
-                        if owner is not None:
-                            credential_digest = hash_token(owner.password_hash)
-                        await db.execute(
-                            delete(TrustedDevice).where(TrustedDevice.token_hash == token_hash),
-                            execution_options={"synchronize_session": False},
-                        )
-                    else:
-                        device_row.failed_attempts = next_failures
-                    return ThrottleLease(
-                        trusted_device_used=True,
-                        trusted_device_deleted=deleted,
-                        trusted_device_hash=token_hash,
-                        trusted_device_user_id=owner_id,
-                        trusted_device_created_at=created_at,
-                        trusted_device_expires_at=expires_at,
-                        trusted_device_credential_digest=credential_digest,
-                        recorded_keys=(),
-                        slot_ts_s=now_s,
+    async with write(writers) as db:
+        if allow_device_exemption:
+            device_row = await _get_valid_trusted_device(db, device_cookie, user_id, now=ts)
+            if device_row is not None:
+                token_hash = device_row.token_hash
+                owner_id = device_row.user_id
+                created_at = device_row.created_at
+                expires_at = device_row.expires_at
+                next_failures = device_row.failed_attempts + 1
+                deleted = next_failures >= TRUSTED_DEVICE_MAX_FAILURES
+                credential_digest: str | None = None
+                if deleted:
+                    owner = await db.get(User, owner_id)
+                    if owner is not None:
+                        credential_digest = hash_token(owner.password_hash)
+                    await db.execute(
+                        delete(TrustedDevice).where(TrustedDevice.token_hash == token_hash),
+                        execution_options={"synchronize_session": False},
                     )
+                else:
+                    device_row.failed_attempts = next_failures
+                return ThrottleLease(
+                    trusted_device_used=True,
+                    trusted_device_deleted=deleted,
+                    trusted_device_hash=token_hash,
+                    trusted_device_user_id=owner_id,
+                    trusted_device_created_at=created_at,
+                    trusted_device_expires_at=expires_at,
+                    trusted_device_credential_digest=credential_digest,
+                    recorded_keys=(),
+                    slot_ts_s=now_s,
+                )
 
-            # Untrusted path: determine account bucket (or shared overflow bucket).
-            acct_hash = _account_key_hash(username)
-            acct_row = await db.get(AuthThrottle, acct_hash)
-            is_new_acct = False
-            if acct_row is not None:
-                buckets: list[tuple[str, str, AuthThrottle | None, int]] = [
-                    (acct_hash, "account", acct_row, ACCOUNT_LIMIT)
-                ]
-            elif budget.has_capacity(now_s, _THROTTLE_WINDOW_S, NEW_ACCOUNT_KEY_BUDGET):
-                buckets = [(acct_hash, "account", None, ACCOUNT_LIMIT)]
-                is_new_acct = True
-            else:
-                overflow_hash = _account_overflow_key_hash()
-                overflow_row = await db.get(AuthThrottle, overflow_hash)
+        # Untrusted path: determine account bucket (or shared overflow bucket).
+        acct_hash = _account_key_hash(username)
+        acct_row = await db.get(AuthThrottle, acct_hash)
+        if acct_row is not None:
+            buckets: list[tuple[str, str, AuthThrottle | None, int]] = [
+                (acct_hash, "account", acct_row, ACCOUNT_LIMIT)
+            ]
+        else:
+            overflow_hash = _account_overflow_key_hash()
+            overflow_row = await db.get(AuthThrottle, overflow_hash)
+            overflow_active = _active_timestamps(
+                overflow_row, now_s=now_s, window_s=_THROTTLE_WINDOW_S
+            )
+            if overflow_active:
                 buckets = [(overflow_hash, "account", overflow_row, ACCOUNT_OVERFLOW_LIMIT)]
-
-            if client_ip is not None and client_ip.strip():
-                ip_hash = _ip_key_hash(client_ip)
-                ip_row = await db.get(AuthThrottle, ip_hash)
-                buckets.append((ip_hash, "ip", ip_row, IP_LIMIT))
-
-            # Check ALL buckets before mutating any row.
-            prepared: list[tuple[str, str, AuthThrottle | None, list[int], int]] = []
-            max_retry_after = 0
-            for key_hash, scope, row, limit in buckets:
-                active = _active_timestamps(row, now_s=now_s, window_s=_THROTTLE_WINDOW_S)
-                retry_after = _retry_after_if_throttled(
-                    active, now_s=now_s, window_s=_THROTTLE_WINDOW_S, limit=limit
-                )
-                if retry_after is not None:
-                    max_retry_after = max(max_retry_after, retry_after)
-                prepared.append((key_hash, scope, row, active, limit))
-
-            if max_retry_after > 0:
-                raise ApiError(
-                    429,
-                    "rate_limited",
-                    "Too many failed sign-in attempts; try again later.",
-                    headers={"Retry-After": str(max_retry_after)},
-                )
-
-            if is_new_acct:
-                budget.record(now_s, _THROTTLE_WINDOW_S)
-                budget_recorded = True
-
-            for key_hash, scope, row, active, limit in prepared:
-                _record_bucket_slot(
+            else:
+                active_account_rows = await _count_active_account_rows(
                     db,
-                    key_hash=key_hash,
-                    scope=scope,
-                    row=row,
-                    active=active,
-                    now=ts,
+                    overflow_hash=overflow_hash,
                     now_s=now_s,
                     window_s=_THROTTLE_WINDOW_S,
-                    limit=limit,
                 )
+                if active_account_rows < NEW_ACCOUNT_KEY_BUDGET:
+                    buckets = [(acct_hash, "account", None, ACCOUNT_LIMIT)]
+                else:
+                    buckets = [(overflow_hash, "account", overflow_row, ACCOUNT_OVERFLOW_LIMIT)]
 
-            return ThrottleLease(
-                trusted_device_used=False,
-                recorded_keys=tuple(key_hash for key_hash, _, _, _, _ in prepared),
-                slot_ts_s=now_s,
+        if client_ip is not None and client_ip.strip():
+            ip_hash = _ip_key_hash(client_ip)
+            ip_row = await db.get(AuthThrottle, ip_hash)
+            buckets.append((ip_hash, "ip", ip_row, IP_LIMIT))
+
+        # Check ALL buckets before mutating any row.
+        prepared: list[tuple[str, str, AuthThrottle | None, list[int], int]] = []
+        max_retry_after = 0
+        for key_hash, scope, row, limit in buckets:
+            active = _active_timestamps(row, now_s=now_s, window_s=_THROTTLE_WINDOW_S)
+            retry_after = _retry_after_if_throttled(
+                active, now_s=now_s, window_s=_THROTTLE_WINDOW_S, limit=limit
             )
-    except BaseException:
-        if budget_recorded:
-            budget.undo_last(now_s)
-        raise
+            if retry_after is not None:
+                max_retry_after = max(max_retry_after, retry_after)
+            prepared.append((key_hash, scope, row, active, limit))
+
+        if max_retry_after > 0:
+            raise ApiError(
+                429,
+                "rate_limited",
+                "Too many failed sign-in attempts; try again later.",
+                headers={"Retry-After": str(max_retry_after)},
+            )
+
+        for key_hash, scope, row, active, limit in prepared:
+            _record_bucket_slot(
+                db,
+                key_hash=key_hash,
+                scope=scope,
+                row=row,
+                active=active,
+                now_s=now_s,
+                window_s=_THROTTLE_WINDOW_S,
+                limit=limit,
+            )
+
+        return ThrottleLease(
+            trusted_device_used=False,
+            recorded_keys=tuple(key_hash for key_hash, _, _, _, _ in prepared),
+            slot_ts_s=now_s,
+        )
 
 
 async def acquire_setup_throttle(
@@ -568,7 +525,6 @@ async def acquire_setup_throttle(
                 scope=scope,
                 row=row,
                 active=active,
-                now=ts,
                 now_s=now_s,
                 window_s=_THROTTLE_WINDOW_S,
                 limit=limit,
