@@ -779,6 +779,229 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contracts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contracts/recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contracts/service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contracts/segment_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contracts/release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contracts/fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -2292,6 +2515,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0029-system-worker-orchestration/" class="md-nav__link">
         
   
@@ -2328,34 +2579,6 @@
     
   
     ADR-0030: Database Runtime Resilience
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../adr/0030-logging-cadence-and-stats/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    ADR-0030: Logging Cadence & Stats
   
 
     
@@ -2664,6 +2887,34 @@
     
   
     ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0042-native-units-rust-first/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
   
 
     
@@ -4365,7 +4616,7 @@
 <hr />
 <h2 id="target-architecture-to-be">Target Architecture (TO-BE)<a class="headerlink" href="#target-architecture-to-be" title="Permanent link">&para;</a></h2>
 <h3 id="prerequisite-container-free-station-v0130">Prerequisite: Container-Free Station (v0.13.0)<a class="headerlink" href="#prerequisite-container-free-station-v0130" title="Permanent link">&para;</a></h3>
-<p>Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside recording and uploads. The Lite Station therefore builds directly on the native systemd supervisor of <a href="../../development/milestones/milestone_0_13_0/">v0.13.0</a> (ADR-0042, to be written). The optional Rust Recorder (v0.13.0 Phase 4) will further reduce its memory footprint, though it is not a hard blocker if the Python Recorder stays within budget.</p>
+<p>Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside recording and uploads. The Lite Station therefore builds directly on the native systemd supervisor of <a href="../../development/milestones/milestone_0_13_0/">v0.13.0</a> (<a href="../../adr/0042-native-units-rust-first/">ADR-0042</a>). The Rust Recorder (v0.13.0 Stage 1) further reduces its memory footprint.</p>
 <h3 id="services-on-the-lite-node">Services on the Lite Node<a class="headerlink" href="#services-on-the-lite-node" title="Permanent link">&para;</a></h3>
 <table>
 <thead>

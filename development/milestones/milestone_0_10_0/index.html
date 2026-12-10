@@ -597,6 +597,229 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/segment_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -2110,6 +2333,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0029-system-worker-orchestration/" class="md-nav__link">
         
   
@@ -2146,34 +2397,6 @@
     
   
     ADR-0030: Database Runtime Resilience
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../adr/0030-logging-cadence-and-stats/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    ADR-0030: Logging Cadence & Stats
   
 
     
@@ -2482,6 +2705,34 @@
     
   
     ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0042-native-units-rust-first/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
   
 
     
@@ -4502,7 +4753,7 @@
 <h1 id="milestone-v0100-station-api">Milestone v0.10.0 — Station API<a class="headerlink" href="#milestone-v0100-station-api" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles</p>
-<p><strong>Status:</strong> 🔨 In Progress — the <code>api</code> service serves 45 of the contract's 94 operations, nine writes among them behind <code>SILVASONIC_API_WRITES_ENABLED</code>; the eight network operations (ADR-0048) answer <code>503</code> until the network helper exists; service control is done; authentication (ADR-0034) was accepted on 2026-12-09 and Phase 3 is open; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-06 after <code>PATCH /settings/{section}</code> was built; the counts include it, <code>PATCH /microphones/{microphone_id}</code>, <code>PATCH /station</code> and the network operations added that day</p>
+<p><strong>Status:</strong> 🔨 In Progress — the <code>api</code> service serves 46 of the contract's 94 operations, ten writes among them behind <code>SILVASONIC_API_WRITES_ENABLED</code>; the eight network operations (ADR-0048) answer <code>503</code> until the network helper exists; service control is done; authentication (ADR-0034) was accepted on 2026-12-09 and Phase 3 is open; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-10 after <code>PATCH /detections/{detection_id}</code> was built; the counts include it, <code>PATCH /settings/{section}</code>, <code>PATCH /microphones/{microphone_id}</code>, <code>PATCH /station</code> and the network operations</p>
 <p><strong>References:</strong> <a href="../../../adr/0032-api-first-station-contract/">ADR-0032</a>, <a href="../../../adr/0034-authentication-and-authorization/">ADR-0034</a>, <a href="../../../adr/0017-service-state-management/">ADR-0017</a>, <a href="../../../adr/0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../../../adr/0022-live-log-streaming/">ADR-0022</a>, <a href="../../../api/">Station API contract</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/api/">API Stories</a></p>
 </blockquote>
@@ -4540,7 +4791,7 @@
 <ul>
 <li>[x] Scaffold the service following the <a href="../../service_blueprint/">Service Blueprint</a> (630b1820)</li>
 <li>[ ] The OpenAPI document is the source of truth; contract tests check the service against it <em>(the document is kept by hand and comes first, ADR-0032 as amended on 2026-12-06. Contract tests cover the service: <code>test_contract_coverage.py</code> pins which operations it serves and their query parameters, <code>tests/integration/test_contract.py</code> validates responses against the document, <code>test_contract_settings_bounds.py</code> holds the settings schemas to the core models, and <code>test_contract_vocabulary.py</code> refuses stray keys, and <code>packages/core/tests/unit/test_api_contract_models.py</code> holds the station and fleet models to the documents field by field, today's differences listed as exceptions. Missing: closed schemas in the response check, and a gate step that refuses a change breaking compatibility with <code>main</code>)</em></li>
-<li>[ ] Endpoints for the stories in <a href="../../../user_stories/api/">API Stories</a> <em>(45 of 94 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus four writes, <code>PATCH /modules/{module_id}</code>, <code>PATCH /station</code> (name, location, time zone), <code>PATCH /microphones/{microphone_id}</code> (name, switch, enrolment, a profile that changes only before the first recording) and <code>PATCH /settings/{section}</code>, and the eight network operations of ADR-0048, five of them writes. Still missing: 28 core operations (setup, auth, users, the audit log, events, and the writes on profiles, recordings, detections and the sync target) and 21 planned ones; <code>services/api/tests/unit/test_contract_coverage.py</code> lists them)</em></li>
+<li>[ ] Endpoints for the stories in <a href="../../../user_stories/api/">API Stories</a> <em>(46 of 94 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus five writes, <code>PATCH /modules/{module_id}</code>, <code>PATCH /station</code> (name, location, time zone), <code>PATCH /microphones/{microphone_id}</code> (name, switch, enrolment, a profile that changes only before the first recording), <code>PATCH /settings/{section}</code> and <code>PATCH /detections/{detection_id}</code> (review), and the eight network operations of ADR-0048, five of them writes. Still missing: 27 core operations (setup, auth, users, the audit log, events, and the writes on profiles, recordings and the sync target) and 21 planned ones; <code>services/api/tests/unit/test_contract_coverage.py</code> lists them)</em></li>
 <li>[x] Gateway routes <code>/api/</code> to the service (2440ea8c)</li>
 </ul>
 <hr />
@@ -4593,7 +4844,7 @@
 <ul>
 <li>Phase 4, step 2 of the status stage of ADR-0041: the watchdog still reads Redis, which also carries the logs and the nudge.</li>
 <li>Closed schemas in the response check and the compatibility check against <code>main</code> (ADR-0032).</li>
-<li>The remaining core writes: <code>PATCH /settings/{section}</code>, <code>PATCH /microphones/{id}</code>, the profile writes, <code>DELETE /recordings/{id}</code>, <code>PATCH /detections/{id}</code> (review) and <code>/sync/target</code> with its test. <code>GET /events</code> and its stream.</li>
+<li>The remaining core writes: the profile writes, <code>DELETE /recordings/{id}</code> and <code>/sync/target</code> with its test. <code>GET /events</code> and its stream.</li>
 <li>The 21 planned operations.</li>
 </ul>
 <p>Service control (Phase 5), including the <code>modules</code> seed, is done.</p>

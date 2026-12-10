@@ -137,15 +137,15 @@
          <lastmod>2026-12-10</lastmod>
     </url>
     <url>
+         <loc>https://docs.silvasonic.de/adr/0028-logging-cadence-and-stats/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
          <loc>https://docs.silvasonic.de/adr/0029-system-worker-orchestration/</loc>
          <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://docs.silvasonic.de/adr/0030-database-resilience/</loc>
-         <lastmod>2026-12-10</lastmod>
-    </url>
-    <url>
-         <loc>https://docs.silvasonic.de/adr/0030-logging-cadence-and-stats/</loc>
          <lastmod>2026-12-10</lastmod>
     </url>
     <url>
@@ -190,6 +190,10 @@
     </url>
     <url>
          <loc>https://docs.silvasonic.de/adr/0041-service-status-and-logs-without-redis/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/adr/0042-native-units-rust-first/</loc>
          <lastmod>2026-12-10</lastmod>
     </url>
     <url>
@@ -266,6 +270,30 @@
     </url>
     <url>
          <loc>https://docs.silvasonic.de/arch/web_interface_shell/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/arch/contracts/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/arch/contracts/fleet_report/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/arch/contracts/recorder_config/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/arch/contracts/release_manifest/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/arch/contracts/segment_journal/</loc>
+         <lastmod>2026-12-10</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/arch/contracts/service_status/</loc>
          <lastmod>2026-12-10</lastmod>
     </url>
     <url>

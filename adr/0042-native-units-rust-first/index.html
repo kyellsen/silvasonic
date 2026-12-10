@@ -1,0 +1,5431 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/adr/0042-native-units-rust-first/">
+      
+      
+        <link rel="prev" href="../0041-service-status-and-logs-without-redis/">
+      
+      
+        <link rel="next" href="../0043-python-3-14/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>ADR-0042: Native systemd Units & Rust-First - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#adr-0042-native-systemd-units-and-rust-first-station-architecture" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              ADR-0042: Native systemd Units & Rust-First
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lite_station/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lite Station (Pi Zero 2 W)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/segment_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/db_viewer/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DB-Viewer Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-language-split-and-local-format-d-1-b-1-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Language Split and Local Format (D-1, B-1, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-native-systemd-system-units-d-2-b-6-b-9" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Native systemd System Units (D-2, B-6, B-9)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-recorder-lifecycle-independent-of-the-control-plane-d-3-b-3-b-4-b-5-b-6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 Recorder Lifecycle Independent of the Control Plane (D-3, B-3, B-4, B-5, B-6)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-filesystem-layout-and-network-exposure-d-4-b-7-b-8-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 Filesystem Layout and Network Exposure (D-4, B-7, B-8, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-reduced-controller-workers-journald-logging-d-5-b-6-b-9" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5 Reduced Controller, Workers &amp; Journald Logging (D-5, B-6, B-9)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#26-resource-limits-qos-under-systemd-d-6-b-9" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.6 Resource Limits &amp; QoS under systemd (D-6, B-9)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#27-single-source-tolerant-contracts-d-7-d-8-b-2-b-4-b-5-b-7-b-8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7 Single-Source Tolerant Contracts (D-7, D-8, B-2, B-4, B-5, B-7, B-8)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.8 Releases, Installer, and Acceptance (D-9, D-10, B-1, B-8, B-10, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#29-target-rollout-stages-d-11-b-10-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.9 Target Rollout Stages (D-11, B-10, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#210-unit-layout-table-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.10 Unit Layout Table (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#211-one-way-to-start-the-stack-process-harness-end-of-compose-b-11" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.11 One Way to Start the Stack — Process Harness &amp; End of Compose (B-11)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Consequences">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#relationship-to-other-adrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Relationship to Other ADRs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-open-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Open Points
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Open Points">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#decided-2026-12-10-chiefs-rulings-a-1a-8-b-1b-12-b-3ab-5ab-6ab-10a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decided 2026-12-10 (Chief's Rulings A-1–A-8, B-1–B-12 &amp; B-3a/B-5a/B-6a/B-10a)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#remaining-open-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remaining Open Points
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-context-problem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Context &amp; Problem
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-decision" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Decision
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Decision">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-language-split-and-local-format-d-1-b-1-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Language Split and Local Format (D-1, B-1, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-native-systemd-system-units-d-2-b-6-b-9" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Native systemd System Units (D-2, B-6, B-9)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-recorder-lifecycle-independent-of-the-control-plane-d-3-b-3-b-4-b-5-b-6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 Recorder Lifecycle Independent of the Control Plane (D-3, B-3, B-4, B-5, B-6)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-filesystem-layout-and-network-exposure-d-4-b-7-b-8-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 Filesystem Layout and Network Exposure (D-4, B-7, B-8, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#25-reduced-controller-workers-journald-logging-d-5-b-6-b-9" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5 Reduced Controller, Workers &amp; Journald Logging (D-5, B-6, B-9)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#26-resource-limits-qos-under-systemd-d-6-b-9" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.6 Resource Limits &amp; QoS under systemd (D-6, B-9)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#27-single-source-tolerant-contracts-d-7-d-8-b-2-b-4-b-5-b-7-b-8" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7 Single-Source Tolerant Contracts (D-7, D-8, B-2, B-4, B-5, B-7, B-8)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.8 Releases, Installer, and Acceptance (D-9, D-10, B-1, B-8, B-10, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#29-target-rollout-stages-d-11-b-10-b-12" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.9 Target Rollout Stages (D-11, B-10, B-12)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#210-unit-layout-table-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.10 Unit Layout Table (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#211-one-way-to-start-the-stack-process-harness-end-of-compose-b-11" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.11 One Way to Start the Stack — Process Harness &amp; End of Compose (B-11)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-options-considered" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Options Considered
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-consequences" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Consequences
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Consequences">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#relationship-to-other-adrs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Relationship to Other ADRs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-open-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Open Points
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Open Points">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#decided-2026-12-10-chiefs-rulings-a-1a-8-b-1b-12-b-3ab-5ab-6ab-10a" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decided 2026-12-10 (Chief's Rulings A-1–A-8, B-1–B-12 &amp; B-3a/B-5a/B-6a/B-10a)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#remaining-open-points" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remaining Open Points
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="adr-0042-native-systemd-units-and-rust-first-station-architecture">ADR-0042: Native systemd Units and Rust-First Station Architecture<a class="headerlink" href="#adr-0042-native-systemd-units-and-rust-first-station-architecture" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-10 • <strong>Decision:</strong> Made by the chief on the owner's direction (2026-12-10; refined by chief rulings B-1 to B-12 and B-3a/B-5a/B-6a/B-10a on 2026-12-10)
+<strong>Supersedes (for stations):</strong> <a href="../0004-use-podman/">ADR-0004</a>, <a href="../0006-bind-mounts-over-volumes/">ADR-0006</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>, <a href="../0014-dual-deployment-strategy/">ADR-0014</a>, <a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>, <a href="../0029-system-worker-orchestration/">ADR-0029</a>
+<strong>Amends:</strong> <a href="../0007-rootless-os-compliance/">ADR-0007</a>, <a href="../0011-audio-recording-strategy/">ADR-0011</a>, <a href="../0020-resource-limits-qos/">ADR-0020</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>, <a href="../0044-rollout-and-updates/">ADR-0044</a>, <a href="../0045-rust-signal-kernels/">ADR-0045</a>
+<strong>Carries forward:</strong> <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a></p>
+</blockquote>
+<h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
+<p><strong>AS-IS:</strong> A Silvasonic station runs on a Raspberry Pi 5 (Debian 13, <code>aarch64</code>) as a stack of rootless Podman containers managed by <code>podman-compose</code> (under a systemd user unit) and a privileged Python Controller speaking to the host Podman socket (<a href="../0004-use-podman/">ADR-0004</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>). Redis carries status heartbeats, live log streaming, and an unused reconcile nudge (<a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>), while status files under <code>$XDG_RUNTIME_DIR/silvasonic</code> have been introduced beside Redis for the Station API (<a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 1). Only the network helper already runs as a native systemd system unit (<a href="../0048-network-setup-wifi/">ADR-0048</a>).</p>
+<p>Running the station stack on real hardware surfaced structural defects that containers and rootless user units cannot fix cleanly:</p>
+<ol>
+<li><strong>No real kernel OOM protection or I/O priority for the Recorder.</strong> Rootless Podman lacks <code>CAP_SYS_RESOURCE</code> and silently clamps <code>oom_score_adj=-999</code> to the user session's floor (<code>200</code> under a user systemd session, <code>0</code> under SSH; <a href="../0020-resource-limits-qos/">ADR-0020 §2.3</a>). On Debian 13, the user slice (<code>user@1000.service</code>) delegates <code>cpu</code>, <code>memory</code>, and <code>pids</code> but <strong>not</strong> <code>io</code>, so <code>IOWeight</code> cannot be enforced for user-owned processes. Podman also dropped Tier 2 CPU quotas when sent without a period.</li>
+<li><strong>Recording startup depends on the control plane.</strong> After a power cut, no Recorder can start until <code>podman-compose</code> → <code>database-migrate</code> → Redis → Controller → SQLite → Podman socket all succeed. Any failure in the orchestration chain blocks audio capture.</li>
+<li><strong>Container assumptions collide with native operation.</strong> Every Tier 2 service binds port <code>9500</code> on <code>0.0.0.0</code>, which collides natively and exposes internal endpoints on the LAN. <code>/run/silvasonic</code> had competing <code>RuntimeDirectory=silvasonic</code> declarations across units. Container paths (<code>/data/...</code>, <code>/app/...</code>), container DNS hostnames (<code>api:8000</code>), and baked-in ML model layers inside OCI images add deployment weight (~13+ GB in the container image store).</li>
+<li><strong>Audio capture and ultrasonic DSP bottlenecks.</strong> Driving FFmpeg as a subprocess ties the most critical path to FFmpeg CLI flag drift across releases and adds subprocess supervision complexity. Ultrasonic bat triggering and signal processing in Python/NumPy consume multiple seconds of CPU per 10-second 384 kHz segment.</li>
+</ol>
+<p><strong>Direction (2026-12-10):</strong> The owner set a clear MVP direction: the product is built as an MVP and the measuring station serves as a test bench where planned rollout interruptions are accepted (while silent audio loss and unintended audio deletion remain defects); Rust is used where the admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> holds (plus the Recorder now and, later, the root network helper for security); the Rust Recorder without FFmpeg and a container-free station stack move forward now rather than after 2027-01-01; automated verification is mandatory at every layer; and cross-component interfaces are specified, versioned, and tolerant of additive evolution up front.</p>
+<hr />
+<h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
+<p><strong>TO-BE:</strong> <strong>We chose:</strong> Every service on a Silvasonic station runs as a <strong>native systemd system unit</strong> under an unprivileged system user <code>silvasonic</code> (with <strong>no root code of ours besides the station installer and, later, the network helper</strong>, plus the distribution's system Caddy unit), with <strong>no containers, no Podman, and no Redis on the station</strong>. The native Rust Recorder writes <strong>FLAC locally</strong> (both streams, one channel per capsule; B-1), waits on its own for its configuration file and capture device without any root reconciler (B-3, B-6), and reports a typed <code>RecorderStatus</code> with an explicit <code>stopped</code> end state (B-5). All cross-language interfaces are defined once as Pydantic models in <code>packages/core</code>, exported to JSON Schema under <code>contracts/</code>, tolerant of unknown fields within one major version (B-2), and tested against shared example and vector suites in both Python and Rust.</p>
+<p>The off-station <strong>fleet server</strong> (<code>services/fleet</code>) is unaffected by the container exit on stations and remains a container deployed as a Podman Quadlet on its host (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</p>
+<h3 id="21-language-split-and-local-format-d-1-b-1-b-12">2.1 Language Split and Local Format (D-1, B-1, B-12)<a class="headerlink" href="#21-language-split-and-local-format-d-1-b-1-b-12" title="Permanent link">&para;</a></h3>
+<p>The admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> remains in force: a component moves to Rust only where the rule is met (plus the Recorder now and the root network helper later strictly for the security reason of keeping an interpreter out of a root daemon). ADR-0045's earlier exclusions ("capture stays FFmpeg" and "all Rust lives in one crate / one wheel") are replaced by this ADR. This supersedes <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> for target capture (keeping Python+FFmpeg as fallback during the Stage 1 soak).</p>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>AS-IS</th>
+<th>TO-BE</th>
+<th>Stage</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Recorder</strong></td>
+<td>Python + FFmpeg in container</td>
+<td><strong>Rust</strong> standalone binary (no FFmpeg), native systemd template unit</td>
+<td>Stage 1 (soak) / Stage 2 (final layout)</td>
+</tr>
+<tr>
+<td><strong>Bat trigger &amp; ultrasonic DSP</strong></td>
+<td>Python / NumPy</td>
+<td><strong>Rust</strong> binary / crate in the same Cargo workspace (meets ADR-0045 admission rule)</td>
+<td>Stage 3 (next)</td>
+</tr>
+<tr>
+<td><strong>Processor</strong> (Indexer, Janitor, Uploader, Species Portraits)</td>
+<td>Python in container</td>
+<td><strong>Python</strong> native unit (also consolidates species portrait fetching); no planned Rust rewrite unless a block meets ADR-0045's admission rule</td>
+<td>Stage 2</td>
+</tr>
+<tr>
+<td><strong>Network helper</strong> (root daemon)</td>
+<td>Python native unit</td>
+<td>Python native unit first; <strong>Rust</strong> rewrite later <strong>only</strong> for the security reason (no interpreter running as root)</td>
+<td>Post-MVP</td>
+</tr>
+<tr>
+<td><strong>Controller</strong></td>
+<td>Python managing containers</td>
+<td><strong>Python</strong>, rebuilt once natively in Stage 2: enrollment, config/module-enable file rendering, model class selection, status health (never talks to systemd, never restarts anything)</td>
+<td>Stage 2</td>
+</tr>
+<tr>
+<td><strong>Station API</strong></td>
+<td>FastAPI in container</td>
+<td><strong>Python (FastAPI)</strong> native unit on loopback</td>
+<td>Stage 2</td>
+</tr>
+<tr>
+<td><strong>BirdNET worker</strong></td>
+<td>Python (LiteRT / ONNX Runtime) in container</td>
+<td><strong>Python</strong> native unit (inference runs in C++ runtimes)</td>
+<td>Stage 2</td>
+</tr>
+<tr>
+<td><strong>Fleet server</strong> (off-station)</td>
+<td>FastAPI container (Quadlet)</td>
+<td><strong>Python (FastAPI)</strong> container (unchanged, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>)</td>
+<td>Unchanged</td>
+</tr>
+<tr>
+<td><strong>Web interface</strong></td>
+<td>TypeScript / SvelteKit static build</td>
+<td><strong>TypeScript / SvelteKit</strong> static build served by system Caddy (<a href="../0036-svelte-spa-frontend/">ADR-0036</a>)</td>
+<td>Stage 2</td>
+</tr>
+<tr>
+<td><strong>Gateway</strong></td>
+<td>Caddy container</td>
+<td><strong>Caddy</strong> system package on host</td>
+<td>Stage 2</td>
+</tr>
+<tr>
+<td><strong>Redis</strong></td>
+<td>Redis container</td>
+<td><strong>Removed</strong> from stations (status files + journald)</td>
+<td>Stage 2</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Local audio format (B-1, decided 2026-12-10):</strong> The native Recorder writes <strong>FLAC locally</strong> for both streams, one channel per capsule. The storage decision of <strong>ADR-0051</strong> (<em>Native Rust Recorder Binary &amp; FLAC-First Storage</em>, authored on the Recorder's branch and not duplicated here) is <strong>accepted</strong>; its CPU figures remain marked as <strong>not reproduced until the Stage 1 soak on the measuring station has measured them</strong>. <a href="../0011-audio-recording-strategy/">ADR-0011</a> is amended accordingly: the dual-stream architecture stays, while local storage format moves to ADR-0051. <code>recorder-config.output_format</code> is required with no default (<code>"flac"</code> or <code>"wav"</code>). <strong>Rollout pre-flight guard:</strong> a rollout installing a native Recorder on a station <strong>aborts before changing anything</strong> if the station's other services (Indexer, Janitor, Station API media route, analysis workers) do not yet understand <code>.flac</code>.</p>
+<h3 id="22-native-systemd-system-units-d-2-b-6-b-9">2.2 Native systemd System Units (D-2, B-6, B-9)<a class="headerlink" href="#22-native-systemd-system-units-d-2-b-6-b-9" title="Permanent link">&para;</a></h3>
+<p>Every station service runs as a <strong>systemd system unit</strong> installed from the active release into <code>/etc/systemd/system/</code>, grouped under <code>silvasonic.target</code>:</p>
+<ul>
+<li><strong>Dedicated unprivileged user:</strong> Station services run as system user <code>silvasonic</code> (group <code>silvasonic</code>; supplementary group <code>audio</code> only on the Recorder and Controller; supplementary groups <code>systemd-journal</code> and <code>silvasonic-net</code> only on the Station API so only the API can read <code>silvasonic-*</code> journals and reach the network helper's socket).</li>
+<li><strong>No root code besides the installer and network helper (B-6, B-9):</strong> There is <strong>no</strong> root <code>reconcile</code> daemon, <strong>no</strong> <code>silvasonic-reconcile.path</code>, and <strong>no</strong> polkit rule. Only <code>silvasonic-network-helper.service</code> runs as <code>root</code> behind a group-restricted Unix socket (<code>/run/silvasonic/network-helper/network-helper.sock</code>, directory <code>root:silvasonic-net</code> <code>0750</code>, <code>SO_PEERCRED</code>, <a href="../0048-network-setup-wifi/">ADR-0048</a>), alongside the station installer during upgrades and the distribution's <code>caddy</code> system package unit.</li>
+<li><strong>Hardening:</strong> Every service unit applies systemd sandboxing (<code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>NoNewPrivileges=yes</code>, <code>PrivateTmp=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectControlGroups=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code> on every unit except <code>silvasonic-network-helper.service</code>, explicit <code>ReadWritePaths=</code> / <code>ReadOnlyPaths=</code>, <code>DevicePolicy=closed</code>, and <code>IPAddressDeny=any</code> on every unit that needs no network access).</li>
+<li><strong>Why system units:</strong> System units give the Recorder real kernel <code>OOMScoreAdjust=-999</code>, <code>CPUWeight=1000</code>, <code>IOWeight=1000</code>, and <code>Nice=-10</code> (impossible under rootless user units or rootless Podman), and <code>udev</code> activates system units directly on boot and USB hot-plug.</li>
+</ul>
+<h3 id="23-recorder-lifecycle-independent-of-the-control-plane-d-3-b-3-b-4-b-5-b-6">2.3 Recorder Lifecycle Independent of the Control Plane (D-3, B-3, B-4, B-5, B-6)<a class="headerlink" href="#23-recorder-lifecycle-independent-of-the-control-plane-d-3-b-3-b-4-b-5-b-6" title="Permanent link">&para;</a></h3>
+<p>Audio capture never depends on the Station API, the Controller, SQLite, the network, or any root reconciler:</p>
+<ol>
+<li><strong>Device identity &amp; udev activation (B-4, B-6):</strong> A <code>udev</code> rule matches plugged USB capture devices (<code>SUBSYSTEM=="sound"</code>, <code>KERNEL=="card*"</code>, <code>ENV{SOUND_INITIALIZED}=="1"</code>) and derives the opaque instance name (<code>instance_id</code>) using the exact same "USB identity → instance name" function as the Controller's <code>device_scanner</code>, bound by <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/examples/device_identity_vectors.json"><code>contracts/recorder-config/examples/device_identity_vectors.json</code></a> (<code>{vendor}-{product}-{serial}</code> when the full candidate <code>{vendor}-{product}-{serial}</code> matches <code>INSTANCE_ID_PATTERN</code>, or <code>{vendor}-{product}-port{bus_path}</code> when <code>serial</code> is absent/empty). A device whose candidate does <strong>not</strong> fit <code>INSTANCE_ID_PATTERN</code> gets <strong>no unit</strong> (refused with a message; fallback is a later compatible addition). For every matching device, <code>udev</code> starts <code>silvasonic-recorder@&lt;instance_id&gt;.service</code> via <code>SYSTEMD_WANTS=</code>.</li>
+<li><strong>Self-waiting unit with no <code>ConditionPathExists=</code> and no <code>BindsTo=</code> (B-6, B-6a):</strong> <code>silvasonic-recorder@&lt;instance_id&gt;.service</code> has <strong>no <code>ConditionPathExists=</code></strong>, <strong>no <code>BindsTo=</code></strong> on a device unit, <strong>no path unit</strong>, and <strong>no root <code>reconcile</code> service</strong>. The Recorder process waits on its own for two things — its configuration file <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> and its ALSA capture device (located solely via <code>config.device</code>, B-4) — and records while both are present. Without one of them it stays in <strong><code>standby</code></strong> and reports why (<code>no_config</code>, <code>config_rejected</code>, <code>device_missing</code>, <code>device_busy</code>; B-5). In <code>standby</code> without a configuration file (<code>no_config</code>), the Recorder <strong>never opens or probes the capture device</strong> (during Stage 1 a microphone may still belong to a container Recorder, B-6a). A device that is present but busy enters <code>standby</code> with <code>reason: "device_busy"</code> and is <strong>retried on a fixed interval</strong> (B-6a). The Recorder watches by itself when the file appears, changes, or disappears, and when the device disconnects or returns.</li>
+<li><strong>Bad configuration never ends a recording; valid changes apply in place (B-3, B-3a):</strong><ul>
+<li>A running Recorder validates a changed configuration file before acting on it. If the file is unreadable, fails schema validation, has a higher major <code>contract_version</code>, or has <code>instance_id != %i</code>, the Recorder <strong>keeps recording with its current configuration</strong> and reports <code>reason: "config_rejected"</code> with <code>detail</code> in <code>RecorderStatus</code>.</li>
+<li>If the changed file is valid and differs from the active config (<code>revision</code> / parameters changed), the Recorder takes it over <strong>in the running process</strong> — finalising the open segment and re-initialising on the same path as a device that went and returned (B-3a). The Recorder <strong>never exits for a configuration change</strong> (with <code>Restart=always</code> and growing delay, exiting would cost up to the delay cap after earlier restarts); every exit is a failure or the answer to a signal.</li>
+<li>A Recorder that starts and finds a file it cannot accept stays in <strong><code>standby</code></strong> with <code>reason: "config_rejected"</code> and <code>detail</code>; it does <strong>not</strong> exit.</li>
+<li>The Controller's <strong>only lever</strong> over a Recorder is the configuration file: written atomically to enable/reconfigure, removed to disable.</li>
+</ul>
+</li>
+<li><strong>Watchdog, exits, and restarts (A-1, B-3a, B-5, B-6, B-6a):</strong><ul>
+<li><code>WATCHDOG=1</code>: sent on a timer while healthy in <code>standby</code>, and <strong>only while audio frames arrive from the capture device</strong> while <code>recording</code> (independent of segment promotion; <code>WatchdogSec=60s</code> upper bound narrowed at start via <code>WATCHDOG_USEC</code> to <code>2 * stall_timeout_s</code>).</li>
+<li>Exits are only failures (<code>stall</code>, <code>capture_failed</code>, crash) or the answer to a signal (<code>SIGTERM</code>/<code>SIGINT</code>) — never a configuration change (B-3a). systemd restarts (<code>Restart=always</code>) with a delay that grows to a cap of <strong>at most <code>60s</code></strong> (<code>RestartSec=</code>, <code>RestartSteps=</code>, <code>RestartMaxDelaySec=60s</code>, B-6a) and <strong>never gives up</strong> (<code>StartLimitIntervalSec=0</code>).</li>
+<li>Before every orderly exit the Recorder writes <code>state: "stopped"</code> with <code>reason</code> into its status file. For an exit it could not report (e.g. <code>SIGKILL</code>, watchdog kill, OOM), <code>ExecStopPost=</code> invokes a subcommand of the Recorder binary reading <code>$SERVICE_RESULT</code>, <code>$EXIT_CODE</code>, and <code>$EXIT_STATUS</code> to write <code>state: "stopped"</code> (<code>reason: "crashed"</code> / <code>"signal"</code>). A status with <code>state: "stopped"</code> <strong>does not go stale</strong> (B-5).</li>
+<li><code>start_count</code> (starts of this Recorder instance since boot) is persisted in a counter file inside its runtime directory (<code>/run/silvasonic/&lt;instance_id&gt;/</code>).</li>
+</ul>
+</li>
+<li><strong>Zero control-plane dependencies:</strong> The Recorder has <strong>no database access, no network listener, and no Redis connection</strong>. If the Controller, Station API, Processor, or SQLite database is stopped, crashed, or migrating, every enrolled microphone keeps recording — and starts recording automatically on boot or USB replug.</li>
+</ol>
+<h3 id="24-filesystem-layout-and-network-exposure-d-4-b-7-b-8-b-12">2.4 Filesystem Layout and Network Exposure (D-4, B-7, B-8, B-12)<a class="headerlink" href="#24-filesystem-layout-and-network-exposure-d-4-b-7-b-8-b-12" title="Permanent link">&para;</a></h3>
+<p>Code, install-time configuration, persistent station data, and volatile runtime state live in four strictly separated roots (preserving the Two-Worlds principle of <a href="../0005-two-worlds-separation/">ADR-0005</a>):</p>
+<table>
+<thead>
+<tr>
+<th>Root</th>
+<th>Ownership &amp; Mode</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code></td>
+<td><code>root:root</code>, read-only to <code>silvasonic</code></td>
+<td>Immutable release directory (B-8): Rust binaries (<code>bin/</code>), CI-built target Python environment (<code>venv/</code>, built for <code>aarch64</code> Debian 13 at its final path — never built on a station), static web build (<code>web/</code>), systemd units / udev / tmpfiles / drop-ins (<code>deploy/</code>), SQL migrations, OpenAPI contract + defaults/profiles (<code>share/</code>), and <strong><code>manifest.json</code></strong> at the release root. Symlink <code>/opt/silvasonic/current</code> points atomically to the active release.</td>
+</tr>
+<tr>
+<td><code>/etc/silvasonic/station.env</code></td>
+<td><code>root:silvasonic</code>, <code>0640</code></td>
+<td>Install-time station settings only: <strong><code>SILVASONIC_DATA_ROOT</code></strong>, <strong><code>SILVASONIC_RUNTIME_PATH</code></strong> (B-12, default <code>/run/silvasonic</code>), and Gateway bind settings.</td>
+</tr>
+<tr>
+<td><code>/etc/silvasonic/fleet.env</code> <em>(optional)</em></td>
+<td><code>root:silvasonic</code>, <code>0640</code></td>
+<td>Optional fleet server endpoint configuration; its presence gates <code>silvasonic-fleet-agent.service</code> via <code>ConditionPathExists=/etc/silvasonic/fleet.env</code>. Secrets such as the fleet station token move to systemd <code>LoadCredential=</code> files readable only by their owning unit.</td>
+</tr>
+<tr>
+<td><code>/var/lib/silvasonic/</code> (<code>SILVASONIC_DATA_ROOT</code>)</td>
+<td><code>silvasonic:silvasonic</code> (except <code>network-helper/</code> <code>root:root</code> <code>0700</code>)</td>
+<td>Single configurable data root so mounting a dedicated partition requires zero code changes. Subdirectories: <code>config/</code> (<code>config/recorder/&lt;instance_id&gt;.json</code>, module enable marker files), <code>database/</code> (<code>silvasonic.db</code>, <code>-wal</code>, <code>-shm</code>, dated pre-migration backups), <code>recorder/&lt;workspace_name&gt;/{.buffer,data}/{raw,processed}/</code> plus <code>recorder/&lt;workspace_name&gt;/journal/segments-YYYY-MM-DD.jsonl</code> (B-7), <code>processor/</code>, <code>birdnet/</code>, <code>bats/</code>, <code>controller/</code>, <code>models/</code> (pinned ML weights and labels verified by SHA-256), <code>network-helper/</code>.</td>
+</tr>
+<tr>
+<td><code>/run/silvasonic/</code> (<code>SILVASONIC_RUNTIME_PATH</code>)</td>
+<td>Created by <strong>one</strong> <code>tmpfiles.d</code> config (<code>silvasonic:silvasonic</code>, <code>0755</code>, plus static singleton subdirs and <code>network-helper/</code> <code>root:silvasonic-net</code> <code>0750</code>)</td>
+<td>Volatile tmpfs runtime directory. <strong>No unit sets <code>RuntimeDirectory=silvasonic</code></strong> (eliminating the dual-owner race where stopping one unit could delete another unit's files or sockets). Holds <code>/run/silvasonic/&lt;service-id&gt;/status.json</code> (<a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>), each Recorder's boot-scoped <code>start_count</code> file, and <code>/run/silvasonic/network-helper/network-helper.sock</code> (<a href="../0048-network-setup-wifi/">ADR-0048</a>, accessible only to group <code>silvasonic-net</code>).</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Network exposure rule:</strong></p>
+<ul>
+<li><strong>No Silvasonic service binds <code>0.0.0.0</code>.</strong></li>
+<li>Recorder, Controller, Processor, BirdNET, Bats, and Fleet-Agent open <strong>no TCP listening port at all</strong>. Health is reported through <code>/run/silvasonic/&lt;service-id&gt;/status.json</code> plus systemd <code>sd_notify</code> (<code>READY=1</code>, <code>WATCHDOG=1</code>, <code>STOPPING=1</code>).</li>
+<li>The Station API listens strictly on loopback (<code>127.0.0.1:8000</code>).</li>
+<li>Only the Gateway (system-package Caddy) faces the network (port <code>80</code>, and <code>443</code> with v0.12.0 if <a href="../0035-https-and-certificates/">ADR-0035</a> is accepted by the owner), serving <code>/opt/silvasonic/current/web</code> and reverse-proxying <code>/api/*</code> to <code>127.0.0.1:8000</code>.</li>
+</ul>
+<h3 id="25-reduced-controller-workers-journald-logging-d-5-b-6-b-9">2.5 Reduced Controller, Workers &amp; Journald Logging (D-5, B-6, B-9)<a class="headerlink" href="#25-reduced-controller-workers-journald-logging-d-5-b-6-b-9" title="Permanent link">&para;</a></h3>
+<p>The Controller is rebuilt <strong>once, natively only, in Stage 2</strong> (B-10), shedding all container orchestration and all restart/backoff management:</p>
+<ul>
+<li><strong>Kept:</strong> ALSA/sysfs USB device scanning (<code>device_scanner</code>, sharing <code>device_identity_vectors.json</code> with udev), profile matching (<code>profile_matcher</code>), microphone enrollment and <code>microphones</code> repository (<code>workspace_name</code> allocation), database seeding (<code>defaults.yml</code>, profiles, modules, auth defaults), writing/removing atomic <code>recorder-config</code> files under <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> and module-enable files for workers under <code>&lt;data_root&gt;/config/</code>, choosing analysis models that fit the device class's fixed worker memory limit (<a href="../0020-resource-limits-qos/">ADR-0020</a>, <a href="../0046-permissive-analysis-models/">ADR-0046</a>), and reading <code>/run/silvasonic/*/status.json</code> for health monitoring. <strong>The Controller never talks to systemd or D-Bus, uses no polkit rule, restarts nothing, and counts no back-off.</strong></li>
+<li><strong>Analysis workers (B-9):</strong> <code>silvasonic-birdnet.service</code> and <code>silvasonic-bats.service</code> use <code>Restart=on-failure</code> with systemd's own growing delay (<code>RestartSteps=</code>, <code>RestartMaxDelaySec=</code>) and a start limit (<code>StartLimitBurst=</code>, <code>StartLimitIntervalSec=</code>). A module is enabled while a marker file written by the Controller exists; activating/deactivating the worker uses <strong>no root code of ours</strong> (open point in §5 between two candidates decided by a systemd 257 experiment at the start of Stage 2: worker idles without its file vs. path unit with <code>PathExists=</code>). A worker's memory limit is <strong>fixed per device class</strong> (from the device's RAM) and written <strong>once by the installer</strong> as a drop-in; the Controller only selects models that fit within that limit.</li>
+<li><strong>Removed:</strong> <code>podman_client</code>, <code>container_manager</code>, container <code>Tier2ServiceSpec</code> / <code>config_hash</code> logic, <code>nudge_subscriber</code>, and <code>log_forwarder</code>.</li>
+<li><strong>Logs via journald:</strong> Every station service writes structured JSON lines to stdout/stderr, collected by <code>systemd-journald</code> (the Recorder logs discrete lifecycle and fault events, never a line per segment). The Station API's <code>GET /logs</code> and <code>GET /logs/stream</code> routes read the journal filtered exclusively to <code>silvasonic-*.service</code> units. Redis leaves the station completely (completing <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 2 and amending <a href="../0022-live-log-streaming/">ADR-0022</a>).</li>
+</ul>
+<h3 id="26-resource-limits-qos-under-systemd-d-6-b-9">2.6 Resource Limits &amp; QoS under systemd (D-6, B-9)<a class="headerlink" href="#26-resource-limits-qos-under-systemd-d-6-b-9" title="Permanent link">&para;</a></h3>
+<p><a href="../0020-resource-limits-qos/">ADR-0020</a>'s 4 GB Pi 5 memory budget (2560 MiB cap across two Recorders, all infrastructure services, and both analysis workers) and OOM priority hierarchy move verbatim to systemd cgroup v2 unit directives:</p>
+<ul>
+<li><code>MemoryHigh</code> (soft throttle ceiling before hard OOM) and <code>MemoryMax</code> (hard cap; for analysis workers, fixed per device RAM class and written once by the installer as a drop-in per B-9).</li>
+<li><code>CPUWeight</code> (relative scheduling share under contention) and <code>CPUQuota</code> (upper bound on background/helper services).</li>
+<li><code>IOWeight</code> (block I/O priority — now enforceable because system units have <code>io</code> controller access).</li>
+<li><code>OOMScoreAdjust</code> (<code>-999</code> Recorder, <code>300</code> core infrastructure, <code>500</code> analysis workers, <code>900</code> network helper) and <code>Nice</code> (<code>-10</code> Recorder, <code>0</code> infrastructure, <code>+10</code> analysis workers).</li>
+</ul>
+<p>Removing Redis frees 128 MiB, accommodating <code>silvasonic-network-helper.service</code> (128 MiB) while holding the total default 4 GB Pi 5 shipped budget at <strong>2464 MiB ≤ 2560 MiB</strong> (see §2.10).</p>
+<h3 id="27-single-source-tolerant-contracts-d-7-d-8-b-2-b-4-b-5-b-7-b-8">2.7 Single-Source Tolerant Contracts (D-7, D-8, B-2, B-4, B-5, B-7, B-8)<a class="headerlink" href="#27-single-source-tolerant-contracts-d-7-d-8-b-2-b-4-b-5-b-7-b-8" title="Permanent link">&para;</a></h3>
+<p>To keep Python services, Rust binaries, and external tools (web app, fleet server) aligned without hand-maintained duplicate types:</p>
+<ul>
+<li><strong>Source of truth:</strong> Pydantic v2 models in <code>packages/core/src/silvasonic/core/schemas/</code> (<a href="https://github.com/kyellsen/silvasonic/blob/main/AGENTS.md">AGENTS.md §8</a>).</li>
+<li><strong>JSON Schema export:</strong> <code>scripts/export_contracts.py</code> deterministically exports Draft 2020-12 JSON Schema files to top-level <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/README.md"><code>contracts/</code></a>.</li>
+<li><strong>Tolerant reading &amp; versioning (B-2):</strong> Every document carries its major version (<code>contract_version</code>, <code>v</code>, or <code>protocol_version</code>; absent means <code>1</code>). Within one major version, readers in both Python and Rust ignore unknown fields at every level (<code>extra="forbid"</code> / <code>#[serde(deny_unknown_fields)]</code> are forbidden outside the closed <code>DeviceSelector</code> union). Readers refuse only a higher major version. Every contract ships top-level and nested unknown-field valid examples tested in both languages.</li>
+<li><strong>Drift gate &amp; shared fixtures/vectors:</strong> A unit test fails if any checked-in <code>schema.json</code> differs from <code>scripts/export_contracts.py</code>. Every contract ships <code>valid_*.json</code> and <code>invalid_*.json</code> fixtures (plus shared vector files for device identity and segment names) verified by both Python and Rust test suites.</li>
+</ul>
+<p>Five contracts are fixed now (prose specifications under <a href="../../arch/contracts/"><code>docs/arch/contracts/</code></a>):</p>
+<ol>
+<li><strong><code>recorder-config</code></strong> (<a href="../../arch/contracts/recorder_config/">spec</a>) — Standalone JSON config file written by the Controller and watched by the Recorder (<code>contract_version</code>, <code>revision</code>, <code>instance_id</code>, <code>profile_slug</code>, <code>workspace_name</code>, sole hardware selector <code>device</code>, standalone <code>audio</code>/<code>processing</code>/<code>stream</code> with no unused fields and no 60 s cap, required <code>output_format</code> with no default, <code>flac_compression_level</code>, <code>heartbeat_interval_s</code>, <code>ring_buffer_s</code>, <code>stall_timeout_s</code>), accompanied by <code>device_identity_vectors.json</code>.</li>
+<li><strong><code>service-status</code></strong> (<a href="../../arch/contracts/service_status/">spec</a>) — <code>/run/silvasonic/&lt;instance_id&gt;/status.json</code> (<code>HeartbeatPayload</code>) with <code>contract_version</code>, optional top-level <code>version</code> for every service (for the native Recorder, one version source compiled in at build time from <code>SILVASONIC_RELEASE_VERSION</code> as <code>&lt;version&gt;+&lt;short_sha&gt;</code>, or <code>&lt;crate&gt;-dev</code> otherwise, reported identically by <code>--version</code> and <code>status.json</code>, B-5a), and typed <code>recorder: RecorderStatus</code> (<code>state</code>, closed <code>reason</code>, optional <code>detail</code>, <code>start_count</code>, <code>frames_dropped</code>, <code>segments_promoted</code>, <code>config_revision</code>, <code>profile_slug</code>, <code>clock_synchronized</code>, optional <code>last_segment_at</code>/<code>level_dbfs</code>; no <code>watchdog_*</code>, no <code>oom_score_adj</code>). A status with <code>state: "stopped"</code> does not go stale.</li>
+<li><strong><code>segment-journal</code></strong> (<a href="../../arch/contracts/segment_journal/">spec</a>) — One daily UTC NDJSON file per microphone at <code>&lt;data_root&gt;/recorder/&lt;workspace_name&gt;/journal/segments-YYYY-MM-DD.jsonl</code> (not inside <code>data/&lt;stream&gt;/</code>), one line per promoted segment (<code>v</code>, <code>segment</code>, <code>run_id</code>, <code>sequence</code>, <code>started_at</code>, <code>clock_synced</code>, <code>frames_lost_before</code>, <code>files</code> map of <code>raw</code> and optional <code>processed</code> with exact <code>frames</code>, <code>size_bytes</code>, <code>sha256</code>; no <code>duration_s</code>, no float <code>gap_before_s</code>, no <code>fsync</code> per line), accompanied by <code>segment_name_vectors.json</code> encoding the ADR-0011 segment-name grammar.</li>
+<li><strong><code>release-manifest</code></strong> (<a href="../../arch/contracts/release_manifest/">spec</a>) — <code>manifest.json</code> at the root of <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code> (<code>contract_version</code>, <code>version</code> enforcing SemVer 2.0.0 without <code>+build</code> metadata so <code>+...</code> is rejected by schema and model, 40-char <code>commit</code> whose first 8 hex characters form the canonical release identifier <code>&lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> matching <code>SILVASONIC_RELEASE_VERSION</code> and the release directory basename, <code>built_at</code>, <code>target_arch</code>, <code>target_os</code>, optional <code>min_schema_version</code>, <code>contracts</code> map, <code>artifacts</code> with <code>size_bytes</code> and <code>sha256</code>, optional pinned <code>models</code>; no <code>polkit_rule</code>).</li>
+<li><strong><code>fleet-report</code></strong> (<a href="../../arch/contracts/fleet_report/">spec</a>) — <code>StationReport</code> sent outbound by <code>fleet-agent</code> to <code>POST /api/v1/reports</code>; reuses the exact Station API schemas, carries <code>protocol_version</code>, accepts <code>N</code> and <code>N - 1</code>, ignores unknown fields within a major version, and stays outbound-only.</li>
+</ol>
+<h3 id="28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12">2.8 Releases, Installer, and Acceptance (D-9, D-10, B-1, B-8, B-10, B-12)<a class="headerlink" href="#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12" title="Permanent link">&para;</a></h3>
+<p>The <strong>tarball release under <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code> with the atomic <code>/opt/silvasonic/current</code> symlink is the MVP's update path</strong>; the read-only A/B OS image of <a href="../0044-rollout-and-updates/">ADR-0044</a> is deferred until after the MVP (B-12).</p>
+<ul>
+<li><strong>Release build (B-8):</strong> CI builds one release tarball for the exact tested commit and target architecture (<code>aarch64</code> in Debian 13 userland, <code>x86_64</code>), containing:<ul>
+<li>Rust binaries dynamically linked against Debian 13's libraries (<code>bin/</code>).</li>
+<li>For Stage 2 full-stack releases, the <strong>Python virtual environment (<code>venv/</code>) built in CI for the target (<code>aarch64</code>, Debian 13 userland) at its final path and shipped inside the tarball</strong>. <strong>A station never runs <code>uv sync</code> or <code>pip</code>.</strong> Proving this pre-built target venv works cleanly is the first task of Stage 2's release package; Stage 1 ships one Rust binary and is unaffected.</li>
+<li>Static SvelteKit web build (<code>web/</code>), systemd unit / udev / tmpfiles / journald drop-in files (<code>deploy/</code>), SQL migrations, OpenAPI contract + defaults/profiles (<code>share/</code>), and <code>manifest.json</code> at the release root.</li>
+</ul>
+</li>
+<li><strong>Pre-flight FLAC check (B-1):</strong> Any rollout installing a native Recorder aborts <strong>before changing anything</strong> if the station's other services (Indexer, Janitor, Station API media route, analysis workers) do not understand <code>.flac</code>.</li>
+<li><strong>One shared apply function for <code>install</code> and <code>rollback</code> (B-8):</strong> Both <code>install</code> and <code>rollback</code> call the <strong>same function</strong> after setting <code>/opt/silvasonic/current</code>: apply the host files (systemd units, udev rule, tmpfiles entry, journald/worker/Caddy drop-ins) from the release <code>current</code> points to, run <code>systemctl daemon-reload</code>, <code>udevadm control --reload-rules</code>, and <code>systemd-tmpfiles --create</code>.</li>
+<li><strong>Install flow (A-4, B-5a, B-8):</strong><ol>
+<li>The station installer (running as <code>root</code>) unpacks the verified tarball into <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code>, validates <code>manifest.json</code> and every artifact's <code>size_bytes</code> + <code>sha256</code>, invokes <code>--version</code> on shipped binaries (in particular <code>bin/silvasonic-recorder</code>) and <strong>refuses any binary that names another release</strong> (anything other than the canonical release identifier <code>&lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> compiled in from <code>SILVASONIC_RELEASE_VERSION</code>, including <code>-dev</code> builds, B-5a), and fetches/verifies any missing pinned ML models into <code>&lt;data_root&gt;/models/</code>. The installer never touches audio data or modifies SQLite directly.</li>
+<li>When <code>min_schema_version</code> is present (Stage 2+), the installer records the previous <code>/opt/silvasonic/current</code> target and pre-migration SQLite <code>PRAGMA user_version</code>, then invokes the new release's migration <strong>strictly as <code>User=silvasonic</code></strong> via a systemd oneshot unit (<code>User=silvasonic</code>, <code>Group=silvasonic</code>, <code>EnvironmentFile=/etc/silvasonic/station.env</code>, passing <code>--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"</code> explicitly to <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/venv/bin/python -m silvasonic.core.database.migrate</code>). That step writes a consistent dated <code>VACUUM INTO</code> backup beside <code>silvasonic.db</code> (owned <code>silvasonic:silvasonic</code>) before applying pending SQL files (<a href="../0039-schema-migrations/">ADR-0039</a>); a non-zero exit aborts with the running release untouched.</li>
+<li>The installer atomically switches <code>/opt/silvasonic/current</code> to <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;</code>, invokes the shared host-file apply function (including writing the device-class worker memory drop-in once from the host's RAM, B-9), restarts <code>silvasonic-database-migrate.service</code> and <code>silvasonic.target</code> (propagating via <code>PartOf=silvasonic.target</code> to Tier 1 daemons), restarts active analysis workers, and reloads/restarts <code>caddy.service</code> when Gateway or web files changed.</li>
+<li><strong>Rolling Recorder restart — never two microphones down at once (B-5a, B-8):</strong> After <code>current</code> switches, the installer restarts active <code>silvasonic-recorder@*.service</code> instances <strong>one at a time</strong>, verifying each instance before moving to the next: its status file is fresh, its top-level <code>version</code> equals the canonical release identifier <code>&lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> (matching <code>SILVASONIC_RELEASE_VERSION</code>), and its main process executable runs from the new release directory.</li>
+<li><strong>Acceptance proves the new binary (B-5a, B-8):</strong> The strictly local automated acceptance check verifies that every active service runs from the new release directory, reports the canonical release identifier <code>&lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code>, promotes genuine audio segments from the new Recorder binary, and (in Stage 2+) passes local Station API health.</li>
+</ol>
+</li>
+<li><strong>Automatic rollback (A-4, B-8):</strong> On acceptance failure, the installer flips <code>/opt/silvasonic/current</code> back to the previous release and calls the <strong>same</strong> host-file apply function. If <code>PRAGMA user_version</code> increased during the upgrade, it stops all database-client units (<code>silvasonic.target</code>, <code>silvasonic-birdnet.service</code>, <code>silvasonic-bats.service</code>), <strong>sets the current database files (<code>silvasonic.db</code>, <code>-wal</code>, <code>-shm</code>) aside under a dated name (never deletes them)</strong>, and copies the dated pre-migration <code>VACUUM INTO</code> backup into place preserving <code>silvasonic:silvasonic</code> ownership and mode (<code>0644</code>). It then restarts <code>silvasonic-database-migrate.service</code>, <code>silvasonic.target</code>, active analysis workers, reloads/restarts <code>caddy.service</code> when Gateway or web files changed, and restarts active Recorders <strong>one at a time</strong> with the same per-instance check.</li>
+<li><strong>Measuring-station migration (D-10, B-10, B-10a):</strong><ul>
+<li><strong>Precondition (owned by the chief):</strong> the Python side that understands <code>.flac</code> (R1's branch) must be on <code>main</code> and rolled out to the measuring station <strong>before</strong> the Stage 1 hand-over; <code>deploy/native/handover.py check</code> refuses otherwise.</li>
+<li><strong>Stage 1 (soak with scripted hand-over, B-10, B-10a):</strong> Stage 1 does <strong>not</strong> touch the Controller, <code>compose.yml</code>, or the Python Recorder, and introduces no mode switch (package R2b is withdrawn). The hand-over is driven by a script <strong><code>deploy/native/handover.py</code></strong> with subcommands <code>check</code>, <code>forward</code>, and <code>back</code> (not an Ansible play); it takes <strong>no credentials</strong>, and where the Station API cannot be reached without authentication, the operator switches the microphone off/on in the web app. On <code>forward</code>, one microphone is switched off (the Controller stops its container Recorder), the Stage 1 binary release is installed, a <code>recorder-config</code> file is written from the microphone's profile and validated by the binary, and the native Recorder records into the existing workspace as the existing station user. During the soak the app shows that microphone as off while Indexer, analysis, and upload continue reading the workspace directory. The hand-over <strong>aborts after <code>600 s</code></strong> without a <code>recordings</code> row for a natively recorded segment. <strong>Way back (<code>handover.py back</code>):</strong> moves <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> aside under a dated name <strong>first</strong>, and <strong>then</strong> stops <code>silvasonic-recorder@&lt;instance_id&gt;.service</code> (a udev-started template instance cannot be disabled — the configuration file is the lever), before switching the microphone back on in the Station API or app. Stage 1 accepts the <strong>binary</strong>; Stage 2 repeats acceptance in the final <code>silvasonic</code> unit layout.</li>
+<li><strong>Stage 2 (cut-over):</strong> The existing workspace is moved once into <code>/var/lib/silvasonic/</code> and handed over to <code>silvasonic:silvasonic</code>; nothing is deleted, and the stopped container stack stays installed for one week as fallback. Rebooting, kernel command line edits, boot order changes, and network configuration remain owner-executed actions.</li>
+</ul>
+</li>
+</ul>
+<h3 id="29-target-rollout-stages-d-11-b-10-b-12">2.9 Target Rollout Stages (D-11, B-10, B-12)<a class="headerlink" href="#29-target-rollout-stages-d-11-b-10-b-12" title="Permanent link">&para;</a></h3>
+<p>Dates are targets, not commitments; details live in <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a> and <a href="../../development/milestones/milestone_0_13_0/">Milestone v0.13.0</a>.</p>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Scope</th>
+<th>Target Date</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Stage 0</strong></td>
+<td>Switch workflow, land surviving fixes (network helper off, bat trigger with migration, app fixes), lock tolerant contracts and architecture (this ADR)</td>
+<td>2026-12-11</td>
+</tr>
+<tr>
+<td><strong>Stage 1</strong></td>
+<td><strong>Binary soak with hand-over (B-10, B-10a):</strong> Rust Recorder without FFmpeg (FLAC local default per B-1, standby/config lifecycle per B-3/B-3a/B-6/B-6a, <code>RecorderStatus</code> &amp; <code>SILVASONIC_RELEASE_VERSION</code> per B-5/B-5a, per-segment journal per B-7), fault-injection tests, release tarball (<code>&lt;version&gt;+&lt;sha&gt;/manifest.json</code>), <code>deploy/native/handover.py</code> (<code>check</code>/<code>forward</code>/<code>back</code>, <code>600 s</code> abort) soak on the measuring station without touching Controller/compose/Python Recorder (R2b withdrawn; precondition: R1's <code>.flac</code> Python support on <code>main</code> and rolled out)</td>
+<td>2026-12-13</td>
+</tr>
+<tr>
+<td><strong>Stage 2</strong></td>
+<td>Container-free station stack: CI-built target Python venv proved first, Controller rebuilt once natively, all services as native systemd system units (<code>User=silvasonic</code>), Redis and Podman removed, process harness for system tests and deletion of station <code>compose.yml</code> (B-11), full release-bundle rollout and acceptance in final layout</td>
+<td>2026-12-18</td>
+</tr>
+<tr>
+<td><strong>Stage 3</strong> <em>(parallel from Stage 1)</em></td>
+<td>Authentication in small slices (<a href="../0034-authentication-and-authorization/">ADR-0034</a>), web app fixes and live events, bat trigger in Rust, negative test, bat module re-enabled</td>
+<td>2026-12-22</td>
+</tr>
+<tr>
+<td><strong>Stage 4</strong></td>
+<td>Fleet server operational with fixed alarms (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>), second station provisioned cleanly from the release bundle</td>
+<td>2026-12-28</td>
+</tr>
+<tr>
+<td><strong>Stage 5</strong></td>
+<td>Continuous soak run of both stations, final cleanup before 2027-01-01</td>
+<td>2026-12-31</td>
+</tr>
+<tr>
+<td><strong>Post-MVP</strong></td>
+<td>Revisit RAUC A/B OS updates (<a href="../0044-rollout-and-updates/">ADR-0044</a>) with operating experience, network helper in Rust (security only: no interpreter as root), any compute block that meets <a href="../0045-rust-signal-kernels/">ADR-0045</a>'s admission rule, fleet-triggered updates</td>
+<td>2027</td>
+</tr>
+</tbody>
+</table>
+<h3 id="210-unit-layout-table-to-be">2.10 Unit Layout Table (TO-BE)<a class="headerlink" href="#210-unit-layout-table-to-be" title="Permanent link">&para;</a></h3>
+<p>All units run as systemd <strong>system units</strong>. Unit files themselves are authored in Stage 1 and Stage 2. Every service besides <code>caddy.service</code> and <code>silvasonic-network-helper.service</code> uses the common baseline hardening block (<code>NoNewPrivileges=yes</code>, <code>PrivateTmp=yes</code>, <code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectControlGroups=yes</code>, <code>ProtectClock=yes</code>, <code>LockPersonality=yes</code>, <code>RestrictSUIDSGID=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>, <code>MemoryDenyWriteExecute=yes</code> except where JIT/ONNX/Python ctypes requires <code>no</code>, <code>CapabilityBoundingSet=</code>). Only <code>silvasonic-network-helper.service</code> reaches <code>/run/dbus/system_bus_socket</code>; every other unit sets <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>. <strong><code>silvasonic-processor.service</code> is the single unit that fetches species portraits over the internet</strong> — no other unit (neither BirdNET nor Bats) reaches the internet for species portraits.</p>
+<table>
+<thead>
+<tr>
+<th>Unit</th>
+<th>User / Group (+ Supp. Groups)</th>
+<th>Type &amp; Health / Watchdog</th>
+<th>Started By &amp; Ordering</th>
+<th>Reads / Writes</th>
+<th>Limits &amp; QoS (<code>MemHigh</code> / <code>MemMax</code> / <code>CPU</code> / <code>IO</code> / <code>OOM</code> / <code>Nice</code>)</th>
+<th>Network Reach &amp; Unit-Specific Hardening</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>silvasonic.target</code></strong></td>
+<td>—</td>
+<td>Target</td>
+<td><code>WantedBy=multi-user.target</code></td>
+<td>—</td>
+<td>—</td>
+<td><strong>Reaches: none (target).</strong> Aggregates enabled Tier 1 units (<code>Wants=</code> API, Controller, Processor, optional Fleet-Agent/Network-Helper; service members declare <code>PartOf=silvasonic.target</code> so <code>systemctl restart/stop silvasonic.target</code> propagates to running daemons). Never includes or blocks Recorders.</td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-database-migrate.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code></td>
+<td><code>Type=oneshot</code>, <code>RemainAfterExit=yes</code></td>
+<td><code>RequiredBy=</code> DB-client units; <code>Before=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service</code> (restarted explicitly after flipping <code>current</code> on rollout/rollback); <code>EnvironmentFile=/etc/silvasonic/station.env</code> with explicit <code>--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code></td>
+<td><code>192M</code> / <code>256M</code> / <code>CPUQuota=50%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
+<td><strong>Reaches: nothing</strong> (local SQLite only). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>ReadWritePaths=/var/lib/silvasonic/database</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-recorder@&lt;instance-id&gt;.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code> (<code>audio</code>)</td>
+<td><code>Type=notify</code>, <code>NotifyAccess=main</code>, <code>WatchdogSec=60s</code> upper bound (narrowed at start via <code>WATCHDOG_USEC</code> to <code>2 * stall_timeout_s</code>; <code>WATCHDOG=1</code> on timer in <code>standby</code>, only while audio frames arrive while <code>recording</code>), <code>Restart=always</code>, growing delay (<code>RestartSec=</code>, <code>RestartSteps=</code>, <code>RestartMaxDelaySec=60s</code>, cap <code>&lt;= 60s</code>, B-6a), <code>StartLimitIntervalSec=0</code> (never gives up), <code>TimeoutStopSec=25s</code>, <code>ExecStopPost=</code> Recorder subcommand writing <code>state: stopped</code> on unreportable exit; takes valid config changes over in place and never exits for config change (B-3a)</td>
+<td><strong>udev rule</strong> (<code>SYSTEMD_WANTS=</code>); <strong>no <code>ConditionPathExists=</code></strong>, <strong>no <code>BindsTo=</code></strong> on a device unit (waits on its own for config file and device, never opens/probes capture device in <code>standby</code>/<code>no_config</code>, retries <code>device_busy</code> on a fixed interval, B-6/B-6a); independent of <code>silvasonic.target</code> (restarted one at a time by installer on rollout/rollback, B-8)</td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/recorder</code>, <code>/run/silvasonic</code> (creates <code>%i/status.json</code> and boot <code>start_count</code> file on hot-plug) · <strong>Dev:</strong> <code>/dev/snd</code></td>
+<td><code>192M</code> / <code>256M</code> / <code>CPUWeight=1000</code> / <code>IOWeight=1000</code> / <code>OOM=-999</code> / <code>Nice=-10</code></td>
+<td><strong>Reaches: nothing</strong> (pure audio capture; no DB, no network). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>DeviceAllow=char-alsa rw</code>, <code>RestrictAddressFamilies=AF_UNIX</code> (for <code>sd_notify</code>), <code>MemoryDenyWriteExecute=yes</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-controller.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code> (<code>audio</code>)</td>
+<td><code>Type=notify</code>, <code>WatchdogSec=60s</code>, <code>Restart=on-failure</code>, <code>RestartSec=5s</code></td>
+<td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=silvasonic-database-migrate.service</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/proc/asound</code>, <code>/sys/class/sound</code>, <code>/run/silvasonic</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/config</code> (writes/removes recorder configs and worker enable files; never talks to systemd), <code>/var/lib/silvasonic/controller</code>, <code>/var/lib/silvasonic/recorder</code> (mkdir only), <code>/run/silvasonic/controller</code></td>
+<td><code>128M</code> / <code>160M</code> / <code>CPUWeight=100</code> / <code>CPUQuota=100%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
+<td><strong>Reaches: nothing</strong> (local USB/DB/files only; never talks to systemd or D-Bus, restarts nothing). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code> (for <code>sd_notify</code> only), <code>DevicePolicy=closed</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-processor.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code></td>
+<td><code>Type=notify</code>, <code>WatchdogSec=120s</code>, <code>Restart=on-failure</code>, <code>RestartSec=5s</code></td>
+<td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=silvasonic-database-migrate.service silvasonic-controller.service</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/recorder</code> (Janitor delete authority + journal cleanup), <code>/var/lib/silvasonic/processor</code>, <code>/var/lib/silvasonic/birdnet</code> (clip cleanup &amp; portrait cache), <code>/var/lib/silvasonic/bats</code> (clip cleanup &amp; portrait cache), <code>/run/silvasonic/processor</code></td>
+<td><code>160M</code> / <code>192M</code> / <code>CPUWeight=80</code> / <code>CPUQuota=100%</code> / <code>IOWeight=80</code> / <code>OOM=300</code> / <code>Nice=5</code></td>
+<td><strong>Reaches: internet (outbound only)</strong> — Cloud-Sync (<code>rclone</code>) and <strong>the sole unit that fetches species portraits</strong> (Wikipedia/Wikimedia Commons; no other unit reaches the internet for species portraits). No listening TCP port; <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>DevicePolicy=closed</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-api.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code> (<code>systemd-journal</code>, <code>silvasonic-net</code>)</td>
+<td><code>Type=notify</code>, <code>WatchdogSec=60s</code>, <code>Restart=on-failure</code>, <code>RestartSec=5s</code></td>
+<td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=silvasonic-database-migrate.service silvasonic-controller.service</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/recorder</code>, <code>/var/lib/silvasonic/birdnet</code>, <code>/var/lib/silvasonic/bats</code>, <code>/run/silvasonic</code>, journal (<code>silvasonic-*</code>) · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code> (WAL/writes when enabled), <code>/run/silvasonic/api</code></td>
+<td><code>192M</code> / <code>256M</code> / <code>CPUWeight=100</code> / <code>CPUQuota=50%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
+<td><strong>Reaches: local host only</strong> — binds <code>127.0.0.1:8000</code> behind Caddy and connects over <code>AF_UNIX</code> to <code>/run/silvasonic/network-helper/network-helper.sock</code> (only unit in group <code>silvasonic-net</code>). <code>IPAddressDeny=any</code>, <code>IPAddressAllow=localhost</code>, <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>DevicePolicy=closed</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-birdnet.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code></td>
+<td><code>Type=notify</code>, <code>WatchdogSec=180s</code>, <code>Restart=on-failure</code> with systemd growing delay (<code>RestartSteps=</code>, <code>RestartMaxDelaySec=</code>) and start limit (<code>StartLimitBurst=</code>, <code>StartLimitIntervalSec=</code>) (B-9)</td>
+<td>Enabled while Controller's module marker file exists (activation mechanism settled by Stage 2 systemd 257 experiment, §5; no root code); <code>After=silvasonic-database-migrate.service</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config</code>, <code>/var/lib/silvasonic/models</code>, <code>/var/lib/silvasonic/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/birdnet</code>, <code>/run/silvasonic/birdnet</code></td>
+<td>Fixed per device RAM class, written once by installer drop-in (4 GB Pi 5 default: <code>448M</code> / <code>512M</code>; Controller only selects models that fit, B-9) / <code>CPUWeight=50</code> / <code>CPUQuota=100%</code> / <code>IOWeight=50</code> / <code>OOM=500</code> / <code>Nice=10</code></td>
+<td><strong>Reaches: nothing</strong> (offline local inference only; does not fetch species portraits — handled by <code>silvasonic-processor.service</code>). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>MemoryDenyWriteExecute=no</code> (ONNX/LiteRT JIT)</td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-bats.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code></td>
+<td><code>Type=notify</code>, <code>WatchdogSec=180s</code>, <code>Restart=on-failure</code> with systemd growing delay (<code>RestartSteps=</code>, <code>RestartMaxDelaySec=</code>) and start limit (<code>StartLimitBurst=</code>, <code>StartLimitIntervalSec=</code>) (B-9)</td>
+<td>Enabled while Controller's module marker file exists (activation mechanism settled by Stage 2 systemd 257 experiment, §5; no root code); <code>After=silvasonic-database-migrate.service</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config</code>, <code>/var/lib/silvasonic/models</code>, <code>/var/lib/silvasonic/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/bats</code>, <code>/run/silvasonic/bats</code></td>
+<td>Fixed per device RAM class, written once by installer drop-in (4 GB Pi 5 default: <code>448M</code> / <code>512M</code>, B-9) / <code>CPUWeight=50</code> / <code>CPUQuota=100%</code> / <code>IOWeight=50</code> / <code>OOM=500</code> / <code>Nice=10</code></td>
+<td><strong>Reaches: nothing</strong> (offline local inference only; does not fetch species portraits — handled by <code>silvasonic-processor.service</code>). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>MemoryDenyWriteExecute=no</code> (ONNX Runtime), <code>Environment=OPENBLAS_NUM_THREADS=1</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-fleet-agent.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code></td>
+<td><code>Type=notify</code>, <code>WatchdogSec=120s</code>, <code>Restart=on-failure</code>, <code>RestartSec=10s</code></td>
+<td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code> (when fleet reporting is configured); <code>ConditionPathExists=/etc/silvasonic/fleet.env</code>; <code>After=silvasonic-api.service network-online.target</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/etc/silvasonic/fleet.env</code>, <code>LoadCredential=fleet-token</code> · <strong>RW:</strong> <code>/run/silvasonic/fleet-agent</code> (no DB, no recordings)</td>
+<td><code>96M</code> / <code>128M</code> / <code>CPUWeight=20</code> / <code>CPUQuota=10%</code> / <code>IOWeight=50</code> / <code>OOM=300</code> / <code>Nice=10</code></td>
+<td><strong>Reaches: local host + internet (outbound only)</strong> — polls local Station API (<code>127.0.0.1:8000</code>) and pushes status reports over outbound HTTPS to the configured fleet server. No listening port; <code>DevicePolicy=closed</code>, <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-network-helper.service</code></strong></td>
+<td><code>root:root</code></td>
+<td><code>Type=notify</code> (or <code>simple</code> until Rust rewrite), <code>Restart=on-failure</code>, <code>RestartSec=5s</code></td>
+<td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=NetworkManager.service dbus.service</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, system D-Bus · <strong>RW:</strong> <code>/var/lib/silvasonic/network-helper</code> (<code>0700</code>), <code>/run/silvasonic/network-helper</code> (creates and binds <code>network-helper.sock</code> <code>root:silvasonic-net</code>, <code>0660</code>, <code>SO_PEERCRED</code>)</td>
+<td><code>96M</code> / <code>128M</code> / <code>CPUWeight=20</code> / <code>CPUQuota=25%</code> / <code>IOWeight=50</code> / <code>OOM=900</code> / <code>Nice=10</code></td>
+<td><strong>Reaches: nothing (host link control only via netlink &amp; system D-Bus; no IP traffic).</strong> <code>IPAddressDeny=any</code>, <strong>no <code>RuntimeDirectory=silvasonic</code></strong> (owned by <code>tmpfiles.d</code>), <code>PrivateTmp=yes</code>, <code>ProtectHome=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectControlGroups=yes</code>, <code>RestrictRealtime=yes</code>, <code>NoNewPrivileges=yes</code>, <code>RestrictAddressFamilies=AF_UNIX AF_NETLINK</code></td>
+</tr>
+<tr>
+<td><strong><code>caddy.service</code> (drop-in)</strong></td>
+<td><code>caddy:caddy</code></td>
+<td><code>Type=notify</code>, system package unit</td>
+<td><code>WantedBy=multi-user.target</code>; <code>After=network-online.target silvasonic-api.service</code></td>
+<td><strong>R:</strong> <code>/etc/caddy/Caddyfile</code>, <code>/opt/silvasonic/current/web</code> (plus <code>EnvironmentFile=-/etc/silvasonic/station.env</code> read by systemd PID 1 as root for Gateway bind settings without adding <code>caddy</code> to group <code>silvasonic</code>) · <strong>RW:</strong> <code>/var/lib/caddy</code>, <code>/var/log/caddy</code></td>
+<td><code>48M</code> / <code>64M</code> / <code>CPUWeight=50</code> / <code>CPUQuota=50%</code> / <code>IOWeight=50</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
+<td><strong>Reaches: LAN/internet (inbound) + local host</strong> — <strong>only unit facing the network</strong> (<code>:80</code>, later <code>:443</code> if ADR-0035 is accepted), reverse-proxying <code>/api/*</code> → <code>127.0.0.1:8000</code>. <code>AmbientCapabilities=CAP_NET_BIND_SERVICE</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>, <code>ProtectHome=yes</code>, <code>ProtectSystem=strict</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>4 GB Pi 5 steady-state memory sum (two Recorders + all infrastructure + BirdNET + Bats):</strong>
+<code>64 (Caddy) + 160 (Controller) + 192 (Processor) + 256 (API) + 128 (Fleet-Agent) + 128 (Network-Helper) + 2 × 256 (Recorders) + 512 (BirdNET) + 512 (Bats) = 2464 MiB ≤ 2560 MiB</code> (<a href="../0020-resource-limits-qos/">ADR-0020 §2.1</a>). <code>silvasonic-database-migrate.service</code> (<code>256M</code>) is a short-lived oneshot unit.</p>
+<p><strong>Supporting host drop-ins shipped with each release (all applied by the single shared installer/rollback function, B-8):</strong>
+*   <code>tmpfiles.d/silvasonic.conf</code> — sole owner of <code>/run/silvasonic</code> (<code>d /run/silvasonic 0755 silvasonic silvasonic -</code>), pre-creates the static singleton status subdirectories (<code>d /run/silvasonic/controller</code>, <code>/run/silvasonic/processor</code>, <code>/run/silvasonic/api</code>, <code>/run/silvasonic/birdnet</code>, <code>/run/silvasonic/bats</code>, <code>/run/silvasonic/fleet-agent</code> <code>0755 silvasonic silvasonic -</code>) so per-service <code>ReadWritePaths=/run/silvasonic/&lt;svc&gt;</code> never fails with <code>226/NAMESPACE</code> on fresh tmpfs, and creates the group-isolated network helper socket directory (<code>d /run/silvasonic/network-helper 0750 root silvasonic-net -</code>); dynamic <code>silvasonic-recorder@.service</code> instances keep <code>ReadWritePaths=/run/silvasonic</code> so they can create <code>%i/</code> on hot-plug.
+*   <code>udev/90-silvasonic-recorder.rules</code> — matches plugged USB capture cards whose identity fits <code>INSTANCE_ID_PATTERN</code> (bound by <code>device_identity_vectors.json</code>) and pulls in <code>silvasonic-recorder@&lt;instance-id&gt;.service</code>.
+*   <code>journald.conf.d/50-silvasonic.conf</code> — installed by the release installer (and removed on uninstall) to bound <code>systemd-journald</code> disk usage and sync cadence on endurance SD cards.
+*   Per-device-RAM worker memory drop-ins for <code>silvasonic-birdnet.service</code> and <code>silvasonic-bats.service</code>, written once by the installer from the host's RAM class (B-9).</p>
+<h3 id="211-one-way-to-start-the-stack-process-harness-end-of-compose-b-11">2.11 One Way to Start the Stack — Process Harness &amp; End of Compose (B-11)<a class="headerlink" href="#211-one-way-to-start-the-stack-process-harness-end-of-compose-b-11" title="Permanent link">&para;</a></h3>
+<p><strong>Decision:</strong> There is only <strong>one</strong> way to run the station stack — the native programs themselves, with no permanent parallel container stack for development or testing:</p>
+<ul>
+<li><strong>Stage 2 introduces a native process harness:</strong> a pytest fixture that starts the exact same native station binaries and Python services against a temporary <code>SILVASONIC_DATA_ROOT</code> and <code>SILVASONIC_RUNTIME_PATH</code> and waits for their <code>status.json</code> files (without Podman, without Redis, and without root privileges).</li>
+<li><strong>System tests migrate one by one</strong> from <code>compose.yml</code> to the process harness during Stage 2.</li>
+<li><strong><code>compose.yml</code> and all container scaffolding (<code>Containerfile</code>s, compose profiles, container-only scripts) for station services are deleted at the end of Stage 2.</strong></li>
+<li>The off-station <strong>fleet server</strong> (<code>services/fleet</code>) stays a container (Podman Quadlet, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>) and keeps its own container build and deployment template.</li>
+</ul>
+<hr />
+<h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Stage 1 transition — binary soak with scripted hand-over (accepted for Stage 1 only, B-10, B-10a):</strong> Rather than building a temporary dual-mode Controller or mixing host and container units permanently, Stage 1 runs the new native Rust Recorder on one microphone of the measuring station via <code>deploy/native/handover.py</code> (<code>check</code>/<code>forward</code>/<code>back</code>, <code>600 s</code> abort, moving the config file aside under a dated name before stopping the unit on <code>back</code>) while leaving the existing Controller, <code>compose.yml</code>, and Python Recorder untouched (precondition: R1's <code>.flac</code> Python support on <code>main</code> and rolled out). Stage 1 accepts the Recorder binary; Stage 2 replaces the stack wholesale and repeats acceptance in the final <code>silvasonic</code> unit layout.</li>
+<li><strong>Rootless systemd user units (<code>systemctl --user</code>):</strong> Rejected. User managers cannot set negative <code>OOMScoreAdjust</code> (silently clamped to the session floor), Debian 13 does not delegate the <code>io</code> cgroup controller to <code>user@1000.service</code> so <code>IOWeight</code> is unavailable, <code>udev</code> cannot natively activate user template units without brittle hooks, and <code>$XDG_RUNTIME_DIR</code> depends on <code>user-runtime-dir@</code> rather than existing before user login at <code>/run/silvasonic</code>.</li>
+<li><strong>Root <code>reconcile</code> oneshot (<code>silvasonic-reconcile.path</code> / <code>.service</code>) for Recorder and worker lifecycle:</strong> Rejected (B-6, B-9). Adding custom root code to start/stop units widens the root attack surface unnecessarily. Having the Recorder wait on its own for its config file and device eliminates root lifecycle code for Recorders completely; worker activation uses systemd primitives without any root code of ours.</li>
+<li><strong>Keeping Podman containers (or Quadlets) for Python services while running only the Recorder natively:</strong> Rejected. Maintaining two runtime worlds on the same edge device preserves OCI image builds, ~13+ GB of container storage overhead on the station, UID-mapping ownership mismatches between native <code>silvasonic</code> and rootless containers, and container networking/mount plumbing — without delivering stronger isolation than systemd unit sandboxing inside a dedicated appliance OS. Containers stay only where they fit: the off-station fleet server (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</li>
+<li><strong>Rewriting the Station API or Processor in Rust now:</strong> Rejected (B-12). Both are I/O-bound (SQLite, HTTP, file/cloud operations), not compute-bound; moving a component to Rust requires meeting <a href="../0045-rust-signal-kernels/">ADR-0045</a>'s admission rule (or, for the network helper later, removing an interpreter from a root process).</li>
+<li><strong>Keeping Redis for status or live logs:</strong> Rejected. Carries forward <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>: status files already serve the API, and native system units write directly to <code>systemd-journald</code>, eliminating the broker and the Controller's log forwarder.</li>
+<li><strong>Having the Controller start Recorder units instead of udev:</strong> Rejected. Coupling Recorder startup to the Controller reintroduces the control-plane dependency that D-3 eliminates; with <code>udev</code> + self-waiting Recorders, every enrolled microphone records even when the Controller or SQLite is stopped.</li>
+<li><strong>Building Python virtual environments on stations (<code>uv sync</code> at install time):</strong> Rejected (B-8). Building environments on field devices requires network access or build toolchains on the station and creates install-time drift; CI builds the target <code>aarch64</code> Debian 13 venv once at its final path and ships it inside the release tarball.</li>
+</ul>
+<hr />
+<h2 id="4-consequences">4. Consequences<a class="headerlink" href="#4-consequences" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Positive:</strong><ul>
+<li><strong>True Data Capture Integrity:</strong> The Recorder receives real kernel <code>OOMScoreAdjust=-999</code>, <code>CPUWeight=1000</code>, <code>IOWeight=1000</code>, and <code>Nice=-10</code>, has no database or network listener, waits by itself for config and hardware, never stops recording because of a bad config edit (B-3), and restarts one microphone at a time during upgrades (B-8).</li>
+<li><strong>Minimal root footprint:</strong> Zero custom root code runs on the station outside the installer and, later, the network helper (B-6, B-9).</li>
+<li><strong>Eliminates Podman, <code>compose.yml</code>, and Redis on stations:</strong> Removes container runtime overhead, ~13+ GB of image layers on disk, port-9500 collisions, dual dev/prod startup paths (B-11), and the Redis broker.</li>
+<li><strong>Single release tarball &amp; rollback for MVP:</strong> CI builds and checksums one release directory (<code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/manifest.json</code>) per tested commit, with one shared apply function for install and rollback (B-8) and pre-built target Python venvs.</li>
+<li><strong>Zero drift and tolerant evolution across Python and Rust:</strong> Pydantic schemas in <code>packages/core</code> generate <code>contracts/&lt;name&gt;/schema.json</code>, verified in CI with shared valid, invalid, unknown-field, and vector fixtures (B-2, B-4, B-7).</li>
+</ul>
+</li>
+<li><strong>Negative:</strong><ul>
+<li><strong>Two toolchains in CI:</strong> CI must build and test both Python (pinned 3.14 target venv for <code>aarch64</code> Debian 13) and Rust (<code>aarch64</code> in Debian 13 + <code>x86_64</code>), plus cross-language contract checks.</li>
+<li><strong>Host dependency management:</strong> Host binaries/libraries (<code>caddy</code>, <code>rclone</code>, <code>libasound2t64</code>, <code>libflac14</code>, <code>libsoxr0</code>, plus <code>ffmpeg</code> only until Python Recorder/Processor FLAC migration completes) must be installed by host provisioning rather than hidden in Containerfiles.</li>
+<li><strong>Test harness transition:</strong> Integration and system tests that currently rely on <code>compose.yml</code> and a Redis testcontainer must migrate to the Stage 2 native process harness before station <code>compose.yml</code> is deleted (B-11).</li>
+<li><strong>One-time station migration:</strong> Moving the measuring station workspace into <code>/var/lib/silvasonic/</code> and switching ownership to <code>silvasonic:silvasonic</code> in Stage 2 requires a planned maintenance window (with the stopped container stack retained for one week as fallback).</li>
+</ul>
+</li>
+</ul>
+<h3 id="relationship-to-other-adrs">Relationship to Other ADRs<a class="headerlink" href="#relationship-to-other-adrs" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>ADR</th>
+<th>Effect</th>
+<th>Summary</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="../0004-use-podman/">ADR-0004</a></td>
+<td><strong>Superseded for stations</strong></td>
+<td>Stations run native systemd system units without Podman; Podman stays for the off-station fleet server (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</td>
+</tr>
+<tr>
+<td><a href="../0006-bind-mounts-over-volumes/">ADR-0006</a></td>
+<td><strong>Retired (obsolete)</strong></td>
+<td>Plain host directories for station state hold directly under <code>/var/lib/silvasonic/</code> without container bind mounts (<a href="../0005-two-worlds-separation/">ADR-0005</a>, B-12).</td>
+</tr>
+<tr>
+<td><a href="../0007-rootless-os-compliance/">ADR-0007</a></td>
+<td><strong>Amended</strong></td>
+<td>Unprivileged execution moves from rootless Podman to systemd system units as user <code>silvasonic</code> with systemd sandboxing.</td>
+</tr>
+<tr>
+<td><a href="../0011-audio-recording-strategy/">ADR-0011</a></td>
+<td><strong>Amended</strong></td>
+<td>Dual-stream architecture (<code>raw</code> + optional <code>processed</code>) and segment naming stay; local storage format moves to FLAC under ADR-0051 (B-1).</td>
+</tr>
+<tr>
+<td><a href="../0013-tier2-container-management/">ADR-0013</a></td>
+<td><strong>Superseded for stations</strong></td>
+<td>Controller no longer manages Tier 2 containers via <code>podman-py</code>; udev starts self-waiting Recorders and the Controller only writes config/module files (B-6, B-9).</td>
+</tr>
+<tr>
+<td><a href="../0014-dual-deployment-strategy/">ADR-0014</a></td>
+<td><strong>Retired (obsolete)</strong></td>
+<td>Native systemd units and the Stage 2 process harness replace Compose and Podman Quadlets on stations (B-11, B-12); Podman Quadlets remain only in <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a> for the fleet server.</td>
+</tr>
+<tr>
+<td><a href="../0019-unified-service-infrastructure/">ADR-0019</a></td>
+<td><strong>Superseded for stations</strong></td>
+<td>HTTP <code>:9500/healthy</code> and Redis heartbeats are replaced by <code>/run/silvasonic/&lt;id&gt;/status.json</code> + <code>sd_notify</code> watchdog; service resource telemetry continues via <code>service-status</code>.</td>
+</tr>
+<tr>
+<td><a href="../0020-resource-limits-qos/">ADR-0020</a></td>
+<td><strong>Amended</strong></td>
+<td>4 GB Pi 5 memory budget and OOM hierarchy stay, moving from Podman flags to systemd directives (<code>MemoryHigh</code>, <code>MemoryMax</code>, <code>CPUWeight</code>, <code>IOWeight</code>, <code>OOMScoreAdjust</code>, <code>Nice</code>) with installer-written per-RAM-class worker drop-ins (B-9).</td>
+</tr>
+<tr>
+<td><a href="../0022-live-log-streaming/">ADR-0022</a></td>
+<td><strong>Amended</strong></td>
+<td>Live logs come from <code>systemd-journald</code> filtered to <code>silvasonic-*</code> units instead of <code>podman logs</code> via Redis.</td>
+</tr>
+<tr>
+<td><a href="../0024-ffmpeg-audio-engine/">ADR-0024</a></td>
+<td><strong>Superseded for stations</strong></td>
+<td>Target Recorder capture leaves the FFmpeg subprocess for the standalone Rust binary; Python+FFmpeg stays untouched during the Stage 1 soak (B-10).</td>
+</tr>
+<tr>
+<td><a href="../0029-system-worker-orchestration/">ADR-0029</a></td>
+<td><strong>Superseded for stations</strong></td>
+<td>Analysis workers (<code>birdnet</code>, <code>bats</code>) run as native systemd units with systemd restart/backoff and installer-written RAM limits (B-9); worker pull semantics stay in <a href="../0018-worker-pull-orchestration/">ADR-0018</a>.</td>
+</tr>
+<tr>
+<td><a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a></td>
+<td><strong>Carried forward</strong></td>
+<td>Status files at <code>/run/silvasonic/&lt;id&gt;/status.json</code> are standardized as the <code>service-status</code> contract; stage 2 logs land on <code>systemd-journald</code> instead of <code>log.jsonl</code>.</td>
+</tr>
+<tr>
+<td><a href="../0044-rollout-and-updates/">ADR-0044</a></td>
+<td><strong>Amended</strong></td>
+<td>Read-only A/B OS image (RAUC) is deferred until after MVP to be decided again with operating experience; the <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code> tarball with <code>current</code> is the MVP update path (B-8, B-12).</td>
+</tr>
+<tr>
+<td><a href="../0045-rust-signal-kernels/">ADR-0045</a></td>
+<td><strong>Amended</strong></td>
+<td>The Rust admission rule stays in force; "capture stays FFmpeg" and "one crate, one wheel" are replaced by ADR-0042 (B-12).</td>
+</tr>
+<tr>
+<td><a href="../0048-network-setup-wifi/">ADR-0048</a></td>
+<td><strong>Carried forward</strong></td>
+<td>Network helper runs as a minimal root native systemd system unit behind <code>/run/silvasonic/network-helper/network-helper.sock</code> (<code>silvasonic-net</code>, A-3); Rust rewrite post-MVP strictly for security (B-12).</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="5-open-points">5. Open Points<a class="headerlink" href="#5-open-points" title="Permanent link">&para;</a></h2>
+<h3 id="decided-2026-12-10-chiefs-rulings-a-1a-8-b-1b-12-b-3ab-5ab-6ab-10a">Decided 2026-12-10 (Chief's Rulings A-1–A-8, B-1–B-12 &amp; B-3a/B-5a/B-6a/B-10a)<a class="headerlink" href="#decided-2026-12-10-chiefs-rulings-a-1a-8-b-1b-12-b-3ab-5ab-6ab-10a" title="Permanent link">&para;</a></h3>
+<ol>
+<li><strong>Local audio format (B-1):</strong> Native Recorder writes FLAC locally, both streams, one channel per capsule; ADR-0051's storage part is accepted (CPU figures remain unverified until the Stage 1 soak); <code>output_format</code> is required without default; rollouts abort pre-flight if other station services do not yet understand <code>.flac</code>.</li>
+<li><strong>Tolerant reading (B-2):</strong> Every contract carries a major version field and ignores unknown fields at every level within one major version (no <code>extra="forbid"</code> / <code>deny_unknown_fields</code> outside the closed <code>DeviceSelector</code> union).</li>
+<li><strong>Recorder lifecycle &amp; zero root reconciler (B-3, B-3a, B-4, B-6, B-6a):</strong> <code>udev</code> starts <code>silvasonic-recorder@&lt;instance_id&gt;</code> for valid USB identities matching <code>device_identity_vectors.json</code> (unmatched candidates get no unit); no <code>ConditionPathExists=</code>, no <code>BindsTo=</code>, no path unit, no root <code>reconcile</code>; Recorder waits by itself in <code>standby</code> (never opening or probing the capture device in <code>no_config</code>, retrying <code>device_busy</code> on a fixed interval), never stops recording on a bad config edit, takes valid config changes over in the running process and never exits for a config change, feeds <code>WATCHDOG=1</code> on timer in standby and on incoming frames while recording (A-1), and systemd restarts forever with growing delay capped at <code>&lt;= 60s</code>.</li>
+<li><strong>Typed <code>RecorderStatus</code>, end state &amp; single version source (B-5, B-5a):</strong> Named open model <code>RecorderStatus</code> (no <code>watchdog_*</code>, no <code>oom_score_adj</code>), closed <code>reason</code> vocabulary, boot-scoped <code>start_count</code>, optional top-level <code>version</code> compiled into the Recorder from <code>SILVASONIC_RELEASE_VERSION</code> (<code>&lt;version&gt;+&lt;short_sha&gt;</code> in release builds, <code>&lt;crate&gt;-dev</code> otherwise) and reported identically by <code>--version</code> and <code>status.json</code>; <code>state: "stopped"</code> never goes stale.</li>
+<li><strong>Per-segment journal (B-7):</strong> One daily UTC file per microphone at <code>&lt;data_root&gt;/recorder/&lt;workspace_name&gt;/journal/segments-YYYY-MM-DD.jsonl</code>, one line per segment (<code>v</code>, <code>segment</code>, <code>frames_lost_before</code>, <code>files</code> map, no <code>duration_s</code>, no float gap, no <code>fsync</code> per line), with ADR-0011 <code>segment_name_vectors.json</code>.</li>
+<li><strong>Release layout, installer &amp; CI Python venv (A-4, B-5a, B-8):</strong> <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/manifest.json</code>; installer refuses any binary whose <code>--version</code> names another release; one shared host-file apply function for install and rollback; Recorders restarted one at a time proving <code>status.version == &lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> + release path + fresh status; CI builds and ships the target Python venv (stations never run <code>uv sync</code> or <code>pip</code>); unprivileged <code>User=silvasonic</code> DB migrations with non-destructive rollback.</li>
+<li><strong>Workers, Stage 1 soak &amp; end of Compose (B-9, B-10, B-10a, B-11):</strong> Workers use systemd <code>Restart=on-failure</code> with growing delay and start limit plus installer-written per-RAM-class memory drop-ins; Stage 1 is a binary soak via <code>deploy/native/handover.py</code> (<code>check</code>/<code>forward</code>/<code>back</code>, no credentials / operator app fallback, <code>600 s</code> abort without a native <code>recordings</code> row, way back moves config file aside under a dated name before stopping the unit; precondition: R1's <code>.flac</code> Python support on <code>main</code> and rolled out; R2b withdrawn, Controller rebuilt once in Stage 2); Stage 2 moves system tests to a native process harness and deletes station <code>compose.yml</code> at the end of Stage 2.</li>
+<li><strong>Native library linking, journald drop-in &amp; D-Bus isolation (A-3, A-6):</strong> Rust Recorder links dynamically against Debian 13's <code>libasound2t64</code>, <code>libflac14</code>, and <code>libsoxr0</code> for the MVP, <strong>switching to static linking when the first station runs on another Linux distribution</strong> (A-6); <code>journald</code> retention ships as <code>/etc/systemd/journald.conf.d/50-silvasonic.conf</code>; network helper socket lives under <code>/run/silvasonic/network-helper/</code> (<code>root:silvasonic-net</code>, <code>0750</code>), and every other unit sets <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>.</li>
+</ol>
+<h3 id="remaining-open-points">Remaining Open Points<a class="headerlink" href="#remaining-open-points" title="Permanent link">&para;</a></h3>
+<p>Items to prove or settle during Stage 1/2/4 implementation:</p>
+<ol>
+<li><strong>Proving <code>ExecStopPost=</code> status reporting on systemd 257 (B-5).</strong><ul>
+<li><em>Requirement:</em> Verify on Debian 13 / systemd 257 that <code>ExecStopPost=</code> reliably receives <code>$SERVICE_RESULT</code>, <code>$EXIT_CODE</code>, and <code>$EXIT_STATUS</code> and writes <code>state: "stopped"</code> via the Recorder subcommand after <code>SIGKILL</code>, watchdog timeout, and OOM kill. If systemd 257 behaviour does not hold in any case, report the finding and propose an alternative before relying on it.</li>
+</ul>
+</li>
+<li><strong>Activating/deactivating Stage 2 analysis workers from a Controller marker file without root code (B-9).</strong><ul>
+<li><em>Candidates (to settle by an experiment on systemd 257 at the start of Stage 2):</em><ul>
+<li><em>(a) Worker idles without its file:</em> the unit stays started under <code>silvasonic.target</code> (or lightweight standby loop) and only claims recordings / loads ML weights while its Controller marker file exists.</li>
+<li><em>(b) Path unit with <code>PathExists=</code> / <code>PathChanged=</code>:</em> systemd's native <code>.path</code> unit starts the worker unit when the Controller creates the marker file, and the worker exits cleanly (<code>0</code>) when the marker file is removed.</li>
+</ul>
+</li>
+</ul>
+</li>
+<li><strong>Proving CI-built target Python virtual environments on <code>aarch64</code> Debian 13 (B-8).</strong><ul>
+<li><em>Requirement:</em> First task of Stage 2's release package — prove that a venv built in CI at <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/venv</code> (or relocatable at <code>/opt/silvasonic/current/venv</code>) runs all Python station services (including <code>onnxruntime</code> / <code>ai-edge-litert</code> / <code>dbus-fast</code>) cleanly on Raspberry Pi 5 Debian 13 without running <code>uv sync</code> or <code>pip</code> on the station.</li>
+</ul>
+</li>
+<li><strong>Reproducing ADR-0051 CPU figures during the Stage 1 soak (B-1).</strong><ul>
+<li><em>Requirement:</em> Measure real Raspberry Pi 5 CPU utilisation for dual-stream FLAC encoding during the Stage 1 soak on the measuring station; until measured, ADR-0051's CPU figures remain marked as unverified.</li>
+</ul>
+</li>
+<li><strong>How the Station API locates <code>openapi.yaml</code> (and how the Controller locates <code>config/</code> defaults/profiles) outside a Git checkout.</strong><ul>
+<li><em>Options:</em> (a) Ship <code>openapi.yaml</code> and <code>config/</code> under <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/share/</code> and pass <code>SILVASONIC_API_CONTRACT_PATH</code> and <code>SILVASONIC_CONFIG_DIR</code> explicitly in the systemd unit files; (b) package them as wheel data via <code>importlib.resources</code>.</li>
+<li><em>Recommendation:</em> Option (a) immediately for Stage 2 release bundles, optionally adding <code>importlib.resources</code> fallback later.</li>
+</ul>
+</li>
+<li><strong>Packaging and licensing alignment before Stage 1/2 release builds.</strong><ul>
+<li><em>Findings:</em> <code>dbus_fast</code> (required by <code>silvasonic-network-helper</code> at runtime) is absent from <code>pyproject.toml</code>/<code>uv.lock</code>; <code>silvasonic-bats</code> currently installs via <code>uv pip install -e</code> rather than <code>uv sync --frozen</code>; and the Rust Recorder crate prototype carried <code>license = "MIT"</code> instead of the repository licence (<code>CC BY-NC-SA 4.0</code>, <code>LICENCE</code>).</li>
+</ul>
+</li>
+<li><strong>Segment-journal Janitor pruning age.</strong><ul>
+<li><em>Options:</em> (a) The Processor Janitor removes a closed past-day <code>journal/segments-YYYY-MM-DD.jsonl</code> file once every segment referenced by that UTC day has been indexed and aged out, plus a 7-day forensic buffer; (b) fixed 30-day journal retention independent of audio segment retention.</li>
+<li><em>Recommendation:</em> Option (a).</li>
+</ul>
+</li>
+<li><strong>Fleet-Agent secret delivery and future Station API viewer token (<a href="../0034-authentication-and-authorization/">ADR-0034</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</strong><ul>
+<li><em>Recommendation:</em> Pass the station fleet token (<code>sft_...</code>) and future local API viewer token (<code>sst_...</code>) via systemd <code>LoadCredential=</code> files (<code>0600</code>, <code>root:root</code>), keeping secrets out of <code>/etc/silvasonic/station.env</code>.</li>
+</ul>
+</li>
+<li><strong>Service adoption of <code>fleet-report</code> <code>protocol_version</code> and Station API <code>RecorderStatus</code> mapping.</strong><ul>
+<li><em>Note:</em> Stage 4 adopts explicit <code>protocol_version: 1</code> emission in <code>services/fleet-agent</code> and <code>N</code>/<code>N - 1</code> enforcement in <code>services/fleet</code>. Stage 2 updates <code>services/api/src/silvasonic/api/activity.py</code> to read the typed <code>beat.recorder</code> (<code>RecorderStatus</code>) when present and fall back to legacy <code>meta["recording"]</code> (<code>watchdog_*</code>) otherwise (B-5), and settles how <code>standby</code> maps to <code>ActivityState</code> (which currently defines <code>recording</code>, <code>starting</code>, <code>stopped</code>, <code>failed</code>, <code>unknown</code> and has no <code>standby</code> value).</li>
+</ul>
+</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
