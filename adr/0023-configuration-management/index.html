@@ -4800,6 +4800,9 @@ If present during Controller startup, the ConfigSeeder performs a deep-merge of 
 </code></pre></div>
 <p><strong>Rationale:</strong> Credentials have a fundamentally different structure (username + bcrypt hash) and lifecycle (RBAC readiness for v1.9.0+) than settings sections. A separate table keeps the schema clean and enables future multi-user support without schema changes.</p>
 <p><strong>Seeding:</strong> A default admin account is seeded from the <code>auth</code> section of <code>config/defaults.yml</code> by the Controller on startup. The password is hashed with bcrypt before insertion. Production deployments must change the default password via the Web-Interface settings page.</p>
+<blockquote>
+<p><strong>Amended 2026-12-10 (<a href="../0034-authentication-and-authorization/">ADR-0034</a>):</strong> Default bcrypt admin seeding (<code>AuthSeeder</code> and the <code>auth</code> section of <code>config/defaults.yml</code>) was retired. Fresh stations start with an empty <code>users</code> table; the first administrator is created during first-boot setup (<code>POST /setup</code>) with an Argon2id password hash and the station's unique setup code.</p>
+</blockquote>
 <h3 id="25-pydantic-validation-schemassettingspy">2.5. Pydantic Validation — <code>schemas/settings.py</code><a class="headerlink" href="#25-pydantic-validation-schemassettingspy" title="Permanent link">&para;</a></h3>
 <p>All configuration blobs are parsed and validated via Pydantic <code>BaseModel</code> classes in <code>silvasonic.core.schemas.settings</code>. This ensures:</p>
 <ul>
