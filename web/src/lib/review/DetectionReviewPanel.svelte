@@ -376,16 +376,16 @@ function reset(): void {
           {m.review_saving()}
         </p>
       {/if}
-
-      {#if notice}
-        <p
-          class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
-          role={notice.tone === "error" ? "alert" : "status"}
-          data-testid="review-notice"
-        >
-          {notice.text}
-        </p>
-      {/if}
     </div>
+  {/if}
+
+  {#if notice}
+    <p
+      class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
+      role={notice.tone === "error" ? "alert" : "status"}
+      data-testid="review-notice"
+    >
+      {notice.text}
+    </p>
   {/if}
 </section>
