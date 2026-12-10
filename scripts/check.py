@@ -284,7 +284,7 @@ def main() -> None:
     """Run lock-check, ruff, the type-ignore scan, ty, and optionally test suites.
 
     Flags:
-        --static  Run only the fast static stages (stages 1-7; skips pytest).
+        --static  Run only the fast static stages (skips pytest and cargo test).
                   Used by the pre-commit hook so commits finish in ~2-5 s.
         --verify  Also run integration tests after unit tests (``just v``).
 

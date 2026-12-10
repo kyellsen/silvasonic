@@ -277,9 +277,10 @@ class TestCiWorkflowRustMatrix:
 
         assert "DeviceAllow=char-alsa rw" in unit
         assert "DeviceAllow=/dev/urandom r" in unit
-        assert "ALSA only" not in readme
-        assert "char-alsa" in readme
-        assert "/dev/urandom" in readme
+        priv_row = next(line for line in readme.splitlines() if "**Privileges**" in line)
+        assert "ALSA only" not in priv_row
+        assert "char-alsa" in priv_row
+        assert "/dev/urandom" in priv_row
 
         # Every SILVASONIC_* variable listed in the README env table must be read by config.rs.
         table_vars = [

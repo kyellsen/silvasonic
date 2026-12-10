@@ -8,7 +8,7 @@ Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 Usage:
     python3 scripts/ci.py
 
-Orchestrates 17 stages in order and prints a unified final summary
+Orchestrates all CI stages in order and prints a unified final summary
 with colored pass/fail indicators.
 
 Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
