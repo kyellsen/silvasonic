@@ -24,6 +24,145 @@ async function settleLayout(page: Page): Promise<void> {
   });
 }
 
+async function auditTouchTargets(page: Page, minPx = MIN_HIT_PX): Promise<string[]> {
+  return page.evaluate((threshold) => {
+    const selector =
+      'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="menuitemradio"]';
+    const findings: string[] = [];
+
+    for (const el of document.querySelectorAll(selector)) {
+      const style = getComputedStyle(el);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        Number.parseFloat(style.opacity) === 0
+      ) {
+        continue;
+      }
+      if (el.classList.contains("sr-only")) continue;
+
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 2 && rect.height <= 2) continue;
+
+      // Links inside running text are exempt.
+      if (el.tagName === "A" && style.display === "inline" && el.parentElement) {
+        const siblingText = [...el.parentElement.childNodes]
+          .filter((node) => node !== el && node.nodeType === Node.TEXT_NODE)
+          .map((node) => node.textContent ?? "")
+          .join("")
+          .trim();
+        if (siblingText.length > 0) continue;
+      }
+
+      let effW = rect.width;
+      let effH = rect.height;
+
+      // Include expanded hit area from ::before / ::after pseudo-elements.
+      for (const pseudo of ["::after", "::before"] as const) {
+        const ps = getComputedStyle(el, pseudo);
+        if (ps.content && ps.content !== "none" && ps.pointerEvents !== "none") {
+          const pw = Number.parseFloat(ps.width);
+          const ph = Number.parseFloat(ps.height);
+          if (!Number.isNaN(pw) && pw > effW) effW = pw;
+          if (!Number.isNaN(ph) && ph > effH) effH = ph;
+        }
+      }
+
+      // Checkboxes and radios wrapped in a visible <label> share the label's hit area.
+      if (
+        el instanceof HTMLInputElement &&
+        (el.type === "checkbox" || el.type === "radio") &&
+        el.labels
+      ) {
+        for (const label of el.labels) {
+          const lr = label.getBoundingClientRect();
+          if (lr.width > effW) effW = lr.width;
+          if (lr.height > effH) effH = lr.height;
+        }
+      }
+
+      if (effW < threshold || effH < threshold) {
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute("role");
+        const testid = el.getAttribute("data-testid");
+        const labelledBy = el.getAttribute("aria-labelledby");
+        const name = (
+          el.getAttribute("aria-label") ||
+          (labelledBy ? (document.getElementById(labelledBy)?.textContent ?? "") : "") ||
+          el.textContent ||
+          ""
+        )
+          .trim()
+          .replace(/\s+/g, " ")
+          .slice(0, 40);
+        const desc = `${tag}${role ? `[role=${role}]` : ""}${testid ? `[${testid}]` : ""} "${name}"`;
+        findings.push(`${desc}: ${Math.round(effW * 10) / 10}x${Math.round(effH * 10) / 10}px`);
+      }
+    }
+
+    return findings;
+  }, minPx);
+}
+
+async function checkStorageThresholds(page: Page): Promise<{ checked: number; issues: string[] }> {
+  return page.evaluate(() => {
+    const usage = document.querySelector('[data-testid="storage-usage"]');
+    if (!usage) return { checked: 0, issues: ["storage-usage missing"] };
+    const p = [...usage.querySelectorAll("p")].find(
+      (el) => /70\s*%/.test(el.textContent ?? "") && /90\s*%/.test(el.textContent ?? ""),
+    );
+    if (!p) return { checked: 0, issues: ["thresholds paragraph missing"] };
+
+    // Flatten text nodes so Range spans across inline children if present.
+    const textNodes: { node: Text; start: number; end: number }[] = [];
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let full = "";
+    let current = walker.nextNode();
+    while (current) {
+      const text = current.textContent ?? "";
+      textNodes.push({
+        node: current as Text,
+        start: full.length,
+        end: full.length + text.length,
+      });
+      full += text;
+      current = walker.nextNode();
+    }
+
+    function locate(offset: number): { node: Text; offset: number } | null {
+      for (const entry of textNodes) {
+        if (offset >= entry.start && offset <= entry.end) {
+          return { node: entry.node, offset: offset - entry.start };
+        }
+      }
+      return null;
+    }
+
+    const issues: string[] = [];
+    let checked = 0;
+    const pattern = /(?:Warnung|Kritisch|Notfall|Warning|Critical|Emergency)\s+\d+\s*%/g;
+    for (const match of full.matchAll(pattern)) {
+      const startIdx = match.index;
+      if (startIdx === undefined) continue;
+      const startPos = locate(startIdx);
+      const endPos = locate(startIdx + match[0].length);
+      if (!startPos || !endPos) continue;
+      checked += 1;
+      const r = document.createRange();
+      r.setStart(startPos.node, startPos.offset);
+      r.setEnd(endPos.node, endPos.offset);
+      const rects = [...r.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+      if (rects.length > 1) {
+        const tops = rects.map((rect) => Math.round(rect.top));
+        if (Math.max(...tops) - Math.min(...tops) > 4) {
+          issues.push(`"${match[0]}" wrapped across lines (tops=${tops.join(",")})`);
+        }
+      }
+    }
+    return { checked, issues };
+  });
+}
+
 test.describe("phone layout invariants (de)", () => {
   test.use({ locale: "de-DE" });
 
@@ -120,83 +259,7 @@ test.describe("phone layout invariants (de)", () => {
       await route.ready(page);
       await settleLayout(page);
 
-      const small = await page.evaluate((minPx) => {
-        const selector =
-          'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="menuitemradio"]';
-        const findings: string[] = [];
-
-        for (const el of document.querySelectorAll(selector)) {
-          const style = getComputedStyle(el);
-          if (
-            style.display === "none" ||
-            style.visibility === "hidden" ||
-            Number.parseFloat(style.opacity) === 0
-          ) {
-            continue;
-          }
-          if (el.classList.contains("sr-only")) continue;
-
-          const rect = el.getBoundingClientRect();
-          if (rect.width <= 2 && rect.height <= 2) continue;
-
-          // Links inside running text are exempt.
-          if (el.tagName === "A" && style.display === "inline" && el.parentElement) {
-            const siblingText = [...el.parentElement.childNodes]
-              .filter((node) => node !== el && node.nodeType === Node.TEXT_NODE)
-              .map((node) => node.textContent ?? "")
-              .join("")
-              .trim();
-            if (siblingText.length > 0) continue;
-          }
-
-          let effW = rect.width;
-          let effH = rect.height;
-
-          // Include expanded hit area from ::before / ::after pseudo-elements.
-          for (const pseudo of ["::after", "::before"] as const) {
-            const ps = getComputedStyle(el, pseudo);
-            if (ps.content && ps.content !== "none" && ps.pointerEvents !== "none") {
-              const pw = Number.parseFloat(ps.width);
-              const ph = Number.parseFloat(ps.height);
-              if (!Number.isNaN(pw) && pw > effW) effW = pw;
-              if (!Number.isNaN(ph) && ph > effH) effH = ph;
-            }
-          }
-
-          // Checkboxes and radios wrapped in a visible <label> share the label's hit area.
-          if (
-            el instanceof HTMLInputElement &&
-            (el.type === "checkbox" || el.type === "radio") &&
-            el.labels
-          ) {
-            for (const label of el.labels) {
-              const lr = label.getBoundingClientRect();
-              if (lr.width > effW) effW = lr.width;
-              if (lr.height > effH) effH = lr.height;
-            }
-          }
-
-          if (effW < minPx || effH < minPx) {
-            const tag = el.tagName.toLowerCase();
-            const role = el.getAttribute("role");
-            const testid = el.getAttribute("data-testid");
-            const labelledBy = el.getAttribute("aria-labelledby");
-            const name = (
-              el.getAttribute("aria-label") ||
-              (labelledBy ? (document.getElementById(labelledBy)?.textContent ?? "") : "") ||
-              el.textContent ||
-              ""
-            )
-              .trim()
-              .replace(/\s+/g, " ")
-              .slice(0, 40);
-            const desc = `${tag}${role ? `[role=${role}]` : ""}${testid ? `[${testid}]` : ""} "${name}"`;
-            findings.push(`${desc}: ${Math.round(effW * 10) / 10}x${Math.round(effH * 10) / 10}px`);
-          }
-        }
-
-        return findings;
-      }, MIN_HIT_PX);
+      const small = await auditTouchTargets(page);
 
       for (const item of small) {
         violations.push(`${route.name} (${route.url}) @ 412px: ${item}`);
@@ -736,14 +799,16 @@ test.describe("phone layout invariants (de)", () => {
     await expect(page.getByTestId("services")).toBeVisible();
     await settleLayout(page);
 
-    const clipped = await page.evaluate(() => {
+    const diag = await page.evaluate(() => {
       const services = document.querySelector('[data-testid="services"]');
-      if (!services) return ["services list missing"];
+      if (!services) return { checked: 0, issues: ["services list missing"] };
       const messages = [...services.querySelectorAll<HTMLElement>(".text-muted-foreground")];
       const issues: string[] = [];
+      let checked = 0;
       for (const el of messages) {
         const text = (el.textContent ?? "").trim();
         if (text.length < 30) continue;
+        checked += 1;
         const style = getComputedStyle(el);
         if (style.textOverflow === "ellipsis" || el.scrollWidth > el.clientWidth + 1) {
           issues.push(
@@ -751,10 +816,14 @@ test.describe("phone layout invariants (de)", () => {
           );
         }
       }
-      return issues;
+      return { checked, issues };
     });
 
-    expect(clipped, `Truncated diagnostics messages:\n${clipped.join("\n")}`).toEqual([]);
+    expect(
+      diag.checked,
+      "Fixture must render at least one >= 30-char service message",
+    ).toBeGreaterThan(0);
+    expect(diag.issues, `Truncated diagnostics messages:\n${diag.issues.join("\n")}`).toEqual([]);
   });
 
   test("T-6c: station tab bar cues horizontal scrolling and reveals the active tab on phones", async ({
@@ -828,62 +897,12 @@ test.describe("phone layout invariants (de)", () => {
       await page.setViewportSize({ width, height: 844 });
       await settleLayout(page);
 
-      const splits = await page.evaluate(() => {
-        const usage = document.querySelector('[data-testid="storage-usage"]');
-        if (!usage) return ["storage-usage missing"];
-        const p = [...usage.querySelectorAll("p")].find(
-          (el) => /70\s*%/.test(el.textContent ?? "") && /90\s*%/.test(el.textContent ?? ""),
-        );
-        if (!p) return ["thresholds paragraph missing"];
-
-        // Flatten text nodes so Range spans across inline children if present.
-        const textNodes: { node: Text; start: number; end: number }[] = [];
-        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
-        let full = "";
-        let current = walker.nextNode();
-        while (current) {
-          const text = current.textContent ?? "";
-          textNodes.push({
-            node: current as Text,
-            start: full.length,
-            end: full.length + text.length,
-          });
-          full += text;
-          current = walker.nextNode();
-        }
-
-        function locate(offset: number): { node: Text; offset: number } | null {
-          for (const entry of textNodes) {
-            if (offset >= entry.start && offset <= entry.end) {
-              return { node: entry.node, offset: offset - entry.start };
-            }
-          }
-          return null;
-        }
-
-        const issues: string[] = [];
-        const pattern = /(?:Warnung|Kritisch|Notfall|Warning|Critical|Emergency)\s+\d+\s*%/g;
-        for (const match of full.matchAll(pattern)) {
-          const startIdx = match.index;
-          if (startIdx === undefined) continue;
-          const startPos = locate(startIdx);
-          const endPos = locate(startIdx + match[0].length);
-          if (!startPos || !endPos) continue;
-          const r = document.createRange();
-          r.setStart(startPos.node, startPos.offset);
-          r.setEnd(endPos.node, endPos.offset);
-          const rects = [...r.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
-          if (rects.length > 1) {
-            const tops = rects.map((rect) => Math.round(rect.top));
-            if (Math.max(...tops) - Math.min(...tops) > 4) {
-              issues.push(`"${match[0]}" wrapped across lines (tops=${tops.join(",")})`);
-            }
-          }
-        }
-        return issues;
-      });
-
-      for (const s of splits) {
+      const res = await checkStorageThresholds(page);
+      expect(
+        res.checked,
+        `@ ${width}px must match all 3 storage threshold label/value pairs`,
+      ).toBeGreaterThanOrEqual(3);
+      for (const s of res.issues) {
         broken.push(`@ ${width}px: ${s}`);
       }
     }
@@ -896,9 +915,11 @@ test.describe("phone layout invariants (en dark)", () => {
   test.use({ locale: "en-US", colorScheme: "dark" });
 
   test("T-1..T-6 hold in English dark mode on changed views", async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
     const phone = onPhone(testInfo.project.name);
+    const touchViolations: string[] = [];
 
-    // T-4 & T-3 on /timeline
+    // T-2, T-3 & T-4 on /timeline
     await playBack(page, {
       ...reported,
       "/stats/recordings/coverage": recorded.coverage.today,
@@ -907,21 +928,66 @@ test.describe("phone layout invariants (en dark)", () => {
     await expect(page.getByTestId("coverage-grid")).toBeVisible();
     await settleLayout(page);
 
+    const isDark = await page.evaluate(
+      () =>
+        document.documentElement.classList.contains("dark") ||
+        matchMedia("(prefers-color-scheme: dark)").matches,
+    );
+    expect(isDark).toBe(true);
+
     if (phone) {
       const cov = await page.evaluate(() => {
         const grid = document.querySelector<HTMLElement>('[data-testid="coverage-grid"]');
         const scroller = grid?.parentElement;
         const row = grid?.querySelector('[data-testid="coverage-row"]');
         const buttons = [...(row?.querySelectorAll("button") ?? [])];
+        if (!grid || !scroller || buttons.length === 0) return null;
+        const scrollerRect = scroller.getBoundingClientRect();
+        // Clock is 2026-12-05T18:50:00Z = 19:50 Europe/Berlin -> hour index 19 (19:00-20:00).
+        const currentCell = buttons[19]?.getBoundingClientRect() ?? null;
+        const currentInView =
+          currentCell !== null &&
+          currentCell.left >= scrollerRect.left - 1 &&
+          currentCell.right <= scrollerRect.right + 1;
+        const hasCutCell = buttons.some((b) => {
+          const r = b.getBoundingClientRect();
+          return (
+            (r.left < scrollerRect.left - 1 && r.right > scrollerRect.left + 1) ||
+            (r.left < scrollerRect.right - 1 && r.right > scrollerRect.right + 1)
+          );
+        });
+        const hasFadeCue =
+          scroller.parentElement?.querySelector('[data-scroll-cue="visible"]') !== null;
+        const headingRect = row?.querySelector("p")?.getBoundingClientRect() ?? null;
+        const headingUnclipped =
+          headingRect !== null &&
+          headingRect.left >= scrollerRect.left - 1 &&
+          headingRect.right <= scrollerRect.right + 1;
         return {
           minWidth: Math.min(...buttons.map((b) => b.getBoundingClientRect().width)),
-          scrolls: (scroller?.scrollWidth ?? 0) > (scroller?.clientWidth ?? 0),
-          scrollLeft: scroller?.scrollLeft ?? 0,
+          minHeight: Math.min(...buttons.map((b) => b.getBoundingClientRect().height)),
+          scrolls: scroller.scrollWidth > scroller.clientWidth,
+          scrollLeft: scroller.scrollLeft,
+          currentInView,
+          hasCutCell,
+          hasFadeCue,
+          headingUnclipped,
         };
       });
-      expect(cov.minWidth).toBeGreaterThanOrEqual(28);
-      expect(cov.scrolls).toBe(true);
-      expect(cov.scrollLeft).toBeGreaterThan(0);
+      expect(cov).not.toBeNull();
+      if (cov) {
+        expect(cov.minWidth).toBeGreaterThanOrEqual(28);
+        expect(cov.minHeight).toBeGreaterThanOrEqual(MIN_HIT_PX);
+        expect(cov.scrolls).toBe(true);
+        expect(cov.scrollLeft).toBeGreaterThan(0);
+        expect(cov.currentInView).toBe(true);
+        expect(cov.hasCutCell || cov.hasFadeCue).toBe(true);
+        expect(cov.headingUnclipped).toBe(true);
+      }
+
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/timeline @ 412px: ${hit}`);
+      }
     }
 
     await page.getByTestId("timeline-recordings").getByRole("button").first().click();
@@ -942,9 +1008,24 @@ test.describe("phone layout invariants (en dark)", () => {
       expect(det.tops[1]).toBeGreaterThanOrEqual((det.bottoms[0] ?? 0) - 1);
     }
 
-    // T-6a on /discover/species
+    // T-2 on /discover (includes the short English "All" tab in DiscoverHead) & T-6a on /discover/species
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await playBack(page, reported);
+    if (phone) {
+      await page.setViewportSize({ width: 360, height: 844 });
+      await page.goto("/discover?range=season");
+      await expect(page.getByTestId("discover-export")).toBeVisible();
+      await settleLayout(page);
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/discover?range=season @ 360px: ${hit}`);
+      }
+      await page.setViewportSize({ width: 412, height: 915 });
+      await settleLayout(page);
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/discover?range=season @ 412px: ${hit}`);
+      }
+    }
+
     await page.goto("/discover/species?range=season");
     await expect(page.getByTestId("species-grid")).toBeVisible();
     await settleLayout(page);
@@ -965,13 +1046,15 @@ test.describe("phone layout invariants (en dark)", () => {
     });
     expect(selectOk).toBe(true);
 
-    // T-1, T-6b, T-6c, T-6d on /station, /station/diagnostics, /station/storage
+    // T-1, T-2, T-6b, T-6c, T-6d on /station, /station/modules, /station/diagnostics, /station/storage
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await playBack(page, {
       ...reported,
+      "/info": { ...recorded.info, writes_enabled: true },
       "/station": STATION_WITH_META,
       "/microphones": MICS_WITH_CAPTURE,
       "/alerts": ACTIVE_ALERTS,
+      "/modules": { items: [], next_cursor: null },
     });
     await page.route("**/api/v1/logs/stream*", () => undefined);
 
@@ -988,23 +1071,109 @@ test.describe("phone layout invariants (en dark)", () => {
         };
       });
       expect(ov).toEqual({ docOver: 0, mainOver: 0 });
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/station @ 360px: ${hit}`);
+      }
+
+      // T-6c: station tab bar cues horizontal scrolling and reveals active last tab in English.
+      const firstTabState = await page.evaluate(() => {
+        const nav = document.querySelector<HTMLElement>("main nav[aria-label]");
+        if (!nav) return null;
+        const cue = nav.parentElement?.querySelector('[data-scroll-cue="visible"]') ?? null;
+        return {
+          scrollWidth: nav.scrollWidth,
+          clientWidth: nav.clientWidth,
+          hasCue: cue !== null,
+        };
+      });
+      expect(firstTabState).not.toBeNull();
+      if (firstTabState) {
+        expect(firstTabState.scrollWidth).toBeGreaterThan(firstTabState.clientWidth);
+        expect(firstTabState.hasCue).toBe(true);
+      }
+
+      await page.goto("/station/modules");
+      await expect(page.getByTestId("modules-none")).toBeVisible();
+      await settleLayout(page);
+      const lastTabState = await page.evaluate(() => {
+        const nav = document.querySelector<HTMLElement>("main nav[aria-label]");
+        const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+        if (!nav || !active) return null;
+        const navRect = nav.getBoundingClientRect();
+        const tabRect = active.getBoundingClientRect();
+        const cue = nav.parentElement?.querySelector('[data-scroll-cue="visible"]') ?? null;
+        return {
+          navLeft: Math.round(navRect.left),
+          navRight: Math.round(navRect.right),
+          tabLeft: Math.round(tabRect.left),
+          tabRight: Math.round(tabRect.right),
+          hasCue: cue !== null,
+        };
+      });
+      expect(lastTabState).not.toBeNull();
+      if (lastTabState) {
+        expect(lastTabState.tabLeft).toBeGreaterThanOrEqual(lastTabState.navLeft - 1);
+        expect(lastTabState.tabRight).toBeLessThanOrEqual(lastTabState.navRight + 1);
+        expect(lastTabState.hasCue).toBe(true);
+      }
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/station/modules @ 360px: ${hit}`);
+      }
     }
 
     await page.goto("/station/diagnostics");
     await expect(page.getByTestId("services")).toBeVisible();
     await settleLayout(page);
-    const diagClipped = await page.evaluate(() => {
+    const diag = await page.evaluate(() => {
       const services = document.querySelector('[data-testid="services"]');
       const msgs = [...(services?.querySelectorAll<HTMLElement>(".text-muted-foreground") ?? [])];
-      return msgs.filter(
-        (el) =>
-          (el.textContent ?? "").trim().length >= 30 &&
-          (getComputedStyle(el).textOverflow === "ellipsis" || el.scrollWidth > el.clientWidth + 1),
-      ).length;
+      let checked = 0;
+      let clipped = 0;
+      for (const el of msgs) {
+        if ((el.textContent ?? "").trim().length < 30) continue;
+        checked += 1;
+        if (
+          getComputedStyle(el).textOverflow === "ellipsis" ||
+          el.scrollWidth > el.clientWidth + 1
+        ) {
+          clipped += 1;
+        }
+      }
+      return { checked, clipped };
     });
-    expect(diagClipped).toBe(0);
+    expect(diag.checked).toBeGreaterThan(0);
+    expect(diag.clipped).toBe(0);
+    if (phone) {
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/station/diagnostics @ 360px: ${hit}`);
+      }
 
-    // T-5 on /stations (phone)
+      // T-6d & T-2 on /station/storage across phone widths
+      await page.goto("/station/storage");
+      await expect(page.getByTestId("storage-usage")).toBeVisible();
+      for (const width of PHONE_WIDTHS) {
+        await page.setViewportSize({ width, height: 844 });
+        await settleLayout(page);
+        const res = await checkStorageThresholds(page);
+        expect(res.checked).toBeGreaterThanOrEqual(3);
+        expect(res.issues, `Storage threshold split @ ${width}px (en)`).toEqual([]);
+      }
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/station/storage @ 412px: ${hit}`);
+      }
+
+      // T-2 on /settings in English dark mode
+      await page.setViewportSize({ width: 360, height: 844 });
+      await page.goto("/settings");
+      await expect(page.getByTestId("station-form")).toBeVisible();
+      await expect(page.getByTestId("settings-edit-storage")).toBeVisible();
+      await settleLayout(page);
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/settings @ 360px: ${hit}`);
+      }
+    }
+
+    // T-2 & T-5 on /stations (phone)
     if (phone) {
       await page.unrouteAll({ behavior: "ignoreErrors" });
       await playBack(page, fleet);
@@ -1012,25 +1181,42 @@ test.describe("phone layout invariants (en dark)", () => {
       await page.goto("/stations");
       await expect(page.getByTestId("fleet-station")).toHaveCount(2);
       await settleLayout(page);
-      const crushed = await page.evaluate(() => {
+      const t5 = await page.evaluate(() => {
         const items = [
           ...document.querySelectorAll<HTMLLIElement>(
             '[data-testid="fleet-station-microphones"] li',
           ),
         ];
-        return items.filter((li) => {
+        let checked = 0;
+        let crushed = 0;
+        for (const li of items) {
           const rowRect = li.getBoundingClientRect();
           const nameEl = li.querySelector<HTMLElement>(".truncate");
           const statusEl = li.lastElementChild as HTMLElement | null;
-          if (!nameEl || !statusEl) return false;
+          if (!nameEl || !statusEl) continue;
+          checked += 1;
           const nameRect = nameEl.getBoundingClientRect();
           const statusRect = statusEl.getBoundingClientRect();
           const wrapped = statusRect.top >= nameRect.bottom - 1;
-          const share = rowRect.width > 0 ? (statusRect.left - rowRect.left) / rowRect.width : 0;
-          return !wrapped && share < 0.6;
-        }).length;
+          const gapPx = Number.parseFloat(getComputedStyle(li).columnGap) || 0;
+          const roomW = wrapped
+            ? rowRect.width - (nameRect.left - rowRect.left)
+            : Math.max(0, statusRect.left - nameRect.left - gapPx);
+          const share = rowRect.width > 0 ? roomW / rowRect.width : 0;
+          if (!wrapped && share < 0.6) crushed += 1;
+        }
+        return { checked, crushed };
       });
-      expect(crushed).toBe(0);
+      expect(t5.checked).toBeGreaterThan(0);
+      expect(t5.crushed).toBe(0);
+      for (const hit of await auditTouchTargets(page)) {
+        touchViolations.push(`/stations @ 360px: ${hit}`);
+      }
     }
+
+    expect(
+      touchViolations,
+      `English dark-mode touch-target violations:\n${touchViolations.join("\n")}`,
+    ).toEqual([]);
   });
 });
