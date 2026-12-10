@@ -1331,8 +1331,9 @@ fn r3_ring_overflow_cuts_segment_and_never_splices_audio() {
 #[test]
 fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
     // 384 kHz dual-stream (raw 384 kHz + processed 48 kHz), 2 s segments:
-    // Inject an XRUN at exact frame 1.5 * 384_000 = 576_000 losing 0.25 s (96_000 frames).
-    // Also inject an XRUN on an exact segment boundary to verify raw/processed stay 1:1 paired.
+    // Inject an XRUN at exact frame 1.5 * 384_000 = 576_000 losing 0.25 s (96_000 frames)
+    // and verify raw/processed cut at the gap and stay 1:1 paired (boundary-adjacent XRUNs
+    // are covered in `f3_boundary_adjacent_xruns_keep_raw_and_processed_paired`).
     let dir = tempfile::tempdir().expect("tempdir");
     init_workspace(dir.path()).expect("init workspace");
 
