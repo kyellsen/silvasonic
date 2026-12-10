@@ -8,14 +8,16 @@ Retention bounds:
     oldest rows first (by ``occurred_at ASC, id ASC``).
 
 Every delete runs in short ``BEGIN IMMEDIATE`` batches (default 2,000 rows)
-with an ``asyncio.sleep(0)`` yield between batches so SQLite's single write
-lock is held only for milliseconds and other writers (Indexer, Controller,
-analyzers) can interleave cleanly (ADR-0037).
+with a short wall-clock pause (:data:`DEFAULT_PRUNE_BATCH_PAUSE_S`, 10 ms)
+between batches so SQLite's single write lock is held only for milliseconds and
+other OS-process writers (Indexer, Controller, analyzers) waiting in SQLite's
+busy handler acquire the lock cleanly (ADR-0037).
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -39,6 +41,10 @@ AUDIT_LOG_MAX_ROWS = 100_000
 #: Rows deleted per short ``BEGIN IMMEDIATE`` transaction to cap write-lock hold time.
 DEFAULT_PRUNE_BATCH_SIZE = 2_000
 
+#: Wall-clock pause (seconds) between consecutive pruning batches so competing
+#: OS-process SQLite writers in busy-handler backoff acquire the lock promptly.
+DEFAULT_PRUNE_BATCH_PAUSE_S = 0.01
+
 
 @dataclass(frozen=True)
 class PruneResult:
@@ -60,9 +66,11 @@ class PruneResult:
         )
 
 
-def _validate_batch_size(batch_size: int) -> None:
+def _validate_batch_options(batch_size: int, batch_pause_s: float) -> None:
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
+    if not math.isfinite(batch_pause_s) or batch_pause_s < 0:
+        raise ValueError("batch_pause_s must be finite and non-negative")
 
 
 async def _delete_in_batches(
@@ -71,9 +79,10 @@ async def _delete_in_batches(
     params: dict[str, object],
     *,
     batch_size: int,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Execute a bounded ``DELETE`` statement in short transactions until exhausted."""
-    _validate_batch_size(batch_size)
+    _validate_batch_options(batch_size, batch_pause_s)
     stmt = text(sql)
     total = 0
     while True:
@@ -84,7 +93,7 @@ async def _delete_in_batches(
         total += deleted
         if deleted < batch_size:
             return total
-        await asyncio.sleep(0)
+        await asyncio.sleep(batch_pause_s)
 
 
 async def prune_expired_sessions(
@@ -92,6 +101,7 @@ async def prune_expired_sessions(
     *,
     now: datetime | None = None,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Delete sessions past absolute (30 d) or idle (14 d) expiry in batches."""
     ts = now or datetime.now(UTC)
@@ -106,6 +116,7 @@ async def prune_expired_sessions(
         ")",
         {"now_us": now_us},
         batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
     )
     deleted_idle = await _delete_in_batches(
         writers,
@@ -115,6 +126,7 @@ async def prune_expired_sessions(
         ")",
         {"idle_cutoff_us": idle_cutoff_us},
         batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
     )
     return deleted_abs + deleted_idle
 
@@ -125,6 +137,7 @@ async def prune_stale_throttle(
     now: datetime | None = None,
     max_age: timedelta = THROTTLE_RETENTION,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Delete ``auth_throttle`` rows older than *max_age* (24 h) in batches."""
     ts = now or datetime.now(UTC)
@@ -137,6 +150,7 @@ async def prune_stale_throttle(
         ")",
         {"cutoff_us": cutoff_us},
         batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
     )
 
 
@@ -147,12 +161,13 @@ async def prune_audit_log(
     max_age: timedelta = AUDIT_LOG_MAX_AGE,
     max_rows: int = AUDIT_LOG_MAX_ROWS,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> tuple[int, int]:
     """Prune ``audit_log`` by age (365 d) and row cap (100,000, oldest first) in batches.
 
     Returns ``(age_deleted, cap_deleted)``.
     """
-    _validate_batch_size(batch_size)
+    _validate_batch_options(batch_size, batch_pause_s)
     if max_rows < 0:
         raise ValueError("max_rows must be non-negative")
 
@@ -167,6 +182,7 @@ async def prune_audit_log(
         ")",
         {"cutoff_us": cutoff_us},
         batch_size=batch_size,
+        batch_pause_s=batch_pause_s,
     )
 
     # Lock-free pre-check: avoid taking any write lock when already within row cap.
@@ -199,7 +215,7 @@ async def prune_audit_log(
         cap_deleted += deleted
         if deleted == 0 or excess <= batch_size:
             break
-        await asyncio.sleep(0)
+        await asyncio.sleep(batch_pause_s)
 
     return age_deleted, cap_deleted
 
@@ -209,13 +225,18 @@ async def prune_auth_tables(
     *,
     now: datetime | None = None,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> PruneResult:
     """Run all auth retention pruners (sessions, throttle, audit log) and return counts."""
     ts = now or datetime.now(UTC)
-    sessions_deleted = await prune_expired_sessions(writers, now=ts, batch_size=batch_size)
-    throttle_deleted = await prune_stale_throttle(writers, now=ts, batch_size=batch_size)
+    sessions_deleted = await prune_expired_sessions(
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
+    )
+    throttle_deleted = await prune_stale_throttle(
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
+    )
     audit_age_deleted, audit_cap_deleted = await prune_audit_log(
-        writers, now=ts, batch_size=batch_size
+        writers, now=ts, batch_size=batch_size, batch_pause_s=batch_pause_s
     )
     return PruneResult(
         sessions_deleted=sessions_deleted,
