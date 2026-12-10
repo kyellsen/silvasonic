@@ -561,6 +561,246 @@ class TestStalledMicrophone:
         assert await _alerts(client, state="active") == []
 
 
+@pytest.mark.integration
+class TestRecordingStalledTwoWitnesses:
+    """Station recording.stalled and fleet judgement are one condition (F2 / A-2)."""
+
+    async def test_never_recorded_microphone_with_station_stall_alert_sends_one_urgent_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """Demonstrating test of F2: expected mic with last_segment_at=null + station alert."""
+        mics = copy.deepcopy(example["microphones"])
+        mics[0]["recording"]["last_segment_at"] = None
+        mics[0]["recording"]["state"] = "failed"
+        mic_id = mics[0]["id"]
+        mic_name = mics[0]["name"]
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mic_id},
+            params={"reason": "device_missing"},
+        )
+
+        station = await fleet.add("Garten Nord", microphones=mics, alerts=[station_stall])
+        await watch.run_once()
+
+        [raised] = outbox.take()
+        assert raised.urgent is True
+        assert raised.title == f"Garten Nord: {mic_name} records nothing"
+
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [alert] = response.json()["items"]
+        assert (alert["code"], alert["severity"], alert["state"]) == (
+            "recording.stalled",
+            "critical",
+            "active",
+        )
+        assert alert["subject"] == {"type": "microphone", "id": mic_id}
+
+        # Microphone starts recording and station clears alert: resolves after 600 s hold.
+        clock.advance(minutes=5)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(seconds=600)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        [resolved] = outbox.take()
+        assert resolved.urgent is False
+        assert resolved.title == f"Garten Nord: {mic_name} records again"
+        [done] = await _alerts(client)
+        assert (done["id"], done["state"], done["params"]["resolution"]) == (
+            alert["id"],
+            "resolved",
+            "recording",
+        )
+
+    async def test_fleet_sees_stall_first_then_station_reports_it_is_one_row_and_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """R2: fleet opens stall first, station joins later, resolves only when neither sees it."""
+        mic_id = example["microphones"][0]["id"]
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mic_id},
+            params={"reason": "failed"},
+        )
+
+        # t=0: fleet witness sees stall; station has no alert yet.
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        [initial_raise] = outbox.take()
+        assert initial_raise.urgent is True
+        [opened] = await _alerts(client)
+
+        # t=1m: station now also reports recording.stalled -> same row, no second message.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station,
+            microphones=_microphones(example, clock(), STALE + timedelta(minutes=1), FRESH),
+            alerts=[station_stall],
+        )
+        await watch.run_once()
+        assert outbox.take() == []
+        assert await _count(sessions, models.Alert) == 1
+
+        # t=2m..12m: fleet witness clears (fresh segment), station still reports it -> stays active.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station,
+            microphones=_microphones(example, clock(), FRESH, FRESH),
+            alerts=[station_stall],
+        )
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(
+            station,
+            microphones=_microphones(example, clock(), FRESH, FRESH),
+            alerts=[station_stall],
+        )
+        await watch.run_once()
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert (still["id"], still["state"]) == (opened["id"], "active")
+
+        # Station clears alert too -> neither witness sees it -> resolves after 600 s hold.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        clock.advance(seconds=599)
+        await watch.run_once()
+        assert outbox.take() == []
+        clock.advance(seconds=1)
+        await watch.run_once()
+
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+        assert await _count(sessions, models.Alert) == 1
+        [ended] = await _alerts(client)
+        assert (ended["id"], ended["state"]) == (opened["id"], "resolved")
+
+    async def test_station_sees_stall_first_then_fleet_sees_it_is_one_row_and_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """R2 reverse: station opens stall first, fleet joins at 15 min, one row and one message."""
+        mic_id = example["microphones"][0]["id"]
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mic_id},
+            params={"reason": "failed"},
+        )
+        last_seg_time = clock() - timedelta(minutes=1)
+
+        def mics_stuck() -> list[dict[str, Any]]:
+            mics = _microphones(example, clock(), FRESH, FRESH)
+            mics[0]["recording"]["last_segment_at"] = iso(last_seg_time)
+            mics[0]["recording"]["state"] = "failed"
+            return mics
+
+        # t=0: station reports recording.stalled immediately (segment only 1 min old).
+        station = await fleet.add("Garten Nord", microphones=mics_stuck(), alerts=[station_stall])
+        await watch.run_once()
+        [initial_raise] = outbox.take()
+        assert initial_raise.urgent is True
+        [opened] = await _alerts(client)
+
+        # t=10m, t=15m: segment crosses 15 min so fleet witness now also sees it -> still one row.
+        clock.advance(minutes=10)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[station_stall])
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[station_stall])
+        await watch.run_once()
+        assert outbox.take() == []
+        assert await _count(sessions, models.Alert) == 1
+
+        # Station clears alert while segment is still stale -> fleet witness keeps it active.
+        clock.advance(minutes=1)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[])
+        await watch.run_once()
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert (still["id"], still["state"]) == (opened["id"], "active")
+
+        # Mic writes a fresh segment too -> neither sees it -> resolves after 600 s hold.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+        assert await _count(sessions, models.Alert) == 1
+        [ended] = await _alerts(client)
+        assert (ended["id"], ended["state"]) == (opened["id"], "resolved")
+
+    async def test_station_opened_stall_survives_null_alerts(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """A transient alerts=null report does not resolve a station-opened recording.stalled."""
+        mics = copy.deepcopy(example["microphones"])
+        mics[0]["recording"]["last_segment_at"] = None
+        mics[0]["recording"]["state"] = "failed"
+        station_stall = _station_alert(
+            "recording.stalled", subject={"type": "microphone", "id": mics[0]["id"]}
+        )
+        station = await fleet.add("Garten Nord", microphones=mics, alerts=[station_stall])
+        await watch.run_once()
+        outbox.take()
+
+        clock.advance(minutes=1)
+        await fleet.report(station, microphones=mics, alerts=None)
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(station, microphones=mics, alerts=None)
+        await watch.run_once()
+
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert still["state"] == "active"
+
+
 def _station_alert(
     code: str = "storage.critical",
     *,
