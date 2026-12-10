@@ -455,6 +455,32 @@ test.describe("phone layout invariants (de)", () => {
     ).toBeGreaterThan(0);
   });
 
+  test("T-3: desktop long-range timeline renders no phone scroll-fade overlays", async ({
+    page,
+  }, testInfo) => {
+    test.skip(onPhone(testInfo.project.name), "desktop long-range timeline check");
+    await playBack(page, {
+      ...reported,
+      "/stats/recordings/coverage": recorded.coverage.season,
+    });
+    await page.goto("/timeline?range=season");
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+    await settleLayout(page);
+
+    const state = await page.evaluate(() => {
+      const grid = document.querySelector<HTMLElement>('[data-testid="coverage-grid"]');
+      const scroller = grid?.parentElement;
+      return {
+        scrollWidth: scroller?.scrollWidth ?? 0,
+        clientWidth: scroller?.clientWidth ?? 0,
+        cues: grid?.querySelectorAll('[data-scroll-cue="visible"]').length ?? -1,
+      };
+    });
+
+    expect(state.scrollWidth).toBeGreaterThan(state.clientWidth);
+    expect(state.cues).toBe(0);
+  });
+
   test("T-4: RecordingDetails action buttons stack in narrow containers with no text overflow", async ({
     page,
   }) => {
