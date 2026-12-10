@@ -248,7 +248,13 @@ let stateOptions = $derived(
         )}
         {#if visibleItems.length === 0}
           <p class="text-sm text-muted-foreground" data-testid="timeline-none">
-            {narrows(filters) ? m.timeline_none_filtered() : m.timeline_none()}
+            {#if shown.next !== null}
+              {m.timeline_none_filtered_more()}
+            {:else if narrows(filters)}
+              {m.timeline_none_filtered()}
+            {:else}
+              {m.timeline_none()}
+            {/if}
           </p>
         {:else}
           <ul
@@ -260,7 +266,14 @@ let stateOptions = $derived(
               <li><RecordingRow {recording} deletion={filters.state === "deleted"} /></li>
             {/each}
           </ul>
-          <ListFooter {listing} {shown} failed={m.timeline_more_failed()} />
+        {/if}
+        {#if visibleItems.length > 0 || shown.next !== null}
+          <ListFooter
+            {listing}
+            {shown}
+            visibleCount={visibleItems.length}
+            failed={m.timeline_more_failed()}
+          />
         {/if}
       {/snippet}
     </QueryView>
