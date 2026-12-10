@@ -725,9 +725,30 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
         fs::write(raw_dir.join(fname), b"older-run-stub").unwrap();
     }
 
-    // Older unjournaled file from the same run (seq 9 <= last_sequence 10: must NOT be opened).
+    // Already-journaled earlier file from the same run (seq 8: must NOT be reopened).
+    let stem8 = "2027-01-01T06-30-08Z_1s_abcd1234_00000008";
+    let p8 = raw_dir.join(format!("{stem8}.flac"));
+    write_valid_flac(&p8, 48_000, 1, 48_000, "2027-01-01T06:30:08Z");
+    let e8 = SegmentJournalEntry {
+        v: 1,
+        segment: stem8.to_string(),
+        run_id: "abcd1234".to_string(),
+        sequence: 8,
+        started_at: "2027-01-01T06:30:08Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p8, 48_000, 1, 48_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(&ws, &e8).unwrap();
+
+    // Middle hole from the same run (seq 9, e.g. rescued after a failed fsync under R5:
+    // MUST be completed even though seq 10 is already in the journal).
     let stem9 = "2027-01-01T06-30-09Z_1s_abcd1234_00000009";
-    fs::write(raw_dir.join(format!("{stem9}.flac")), b"older-seq-stub").unwrap();
+    let p9 = raw_dir.join(format!("{stem9}.flac"));
+    write_valid_flac(&p9, 48_000, 1, 48_000, "2027-01-01T06:30:09Z");
 
     // Journal's last line: run abcd1234 seq 10.
     let stem10 = "2027-01-01T06-30-10Z_1s_abcd1234_00000010";
@@ -748,8 +769,9 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
     };
     append_journal_entry(&ws, &e10).unwrap();
 
-    // 3 crash-orphaned candidates from run abcd1234 (seq 11..=13 > 10: ONLY these 3 may be opened).
-    for seq in 11..=13u64 {
+    // 2 trailing crash-orphaned candidates from run abcd1234 (seq 11..=12) + middle hole (seq 9)
+    // = exactly 3 candidates opened amid 5,000 older-run files + 2 already-journaled files.
+    for seq in 11..=12u64 {
         let stem = format!("2027-01-01T06-30-{seq:02}Z_1s_abcd1234_{seq:08}");
         let p = raw_dir.join(format!("{stem}.flac"));
         write_valid_flac(
@@ -765,7 +787,7 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
     let report = complete_last_run_journal_counted(&ws, None, None, Some(&counts)).unwrap();
     assert_eq!(
         report.added, 3,
-        "D-1: must add journal lines ONLY for last run's 3 candidates"
+        "D-1/R5: must add journal lines ONLY for last run's 3 unjournaled segments (seq 9, 11, 12)"
     );
     assert_eq!(
         counts.journal_reads(),
@@ -775,14 +797,14 @@ fn d1_last_run_completion_opens_only_candidates_amid_5000_older_files() {
     assert_eq!(
         counts.audio_opens(),
         3,
-        "D-1: with 5,000 older files + 3 candidates, exactly 3 audio files must be opened"
+        "D-1/R5: with 5,000 older files + 2 already-journaled + 3 missing, exactly 3 audio files must be opened"
     );
 
     let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
     assert!(v.ok && v.errors.is_empty(), "verify failed: {v:#?}");
-    assert_eq!(v.journal_entries_checked, 4);
-    assert_eq!(v.files_checked, 4);
-    assert_eq!(v.unjournaled_files, 5_001);
+    assert_eq!(v.journal_entries_checked, 5);
+    assert_eq!(v.files_checked, 5);
+    assert_eq!(v.unjournaled_files, 5_000);
 }
 
 #[test]
