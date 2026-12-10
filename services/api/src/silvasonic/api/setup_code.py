@@ -35,6 +35,12 @@ EXIT_USAGE = 2
 EXIT_EXISTS = 3
 
 
+def _non_empty_path(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m silvasonic.api.setup_code",
@@ -42,7 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--path",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help="Destination file path (defaults to SILVASONIC_API_SETUP_CODE_PATH).",
     )
