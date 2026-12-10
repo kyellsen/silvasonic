@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import math
 import os
 import sqlite3
 import sys
@@ -94,6 +95,8 @@ def _is_lock_error(error: sqlite3.Error) -> bool:
 
 
 def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+    if not math.isfinite(lock_timeout_s) or lock_timeout_s <= 0:
+        raise RecoveryError("Lock timeout must be a finite positive number.")
     if not database.is_file():
         raise RecoveryError(f"Station database file does not exist: {database}")
     conn = sqlite3.connect(database, isolation_level=None, timeout=lock_timeout_s)
@@ -115,8 +118,13 @@ def _begin_immediate(cursor: sqlite3.Cursor, database: Path, lock_timeout_s: flo
         raise RecoveryError(f"Could not start recovery transaction on {database}: {exc}") from exc
 
 
-def _replace_setup_code_file(path: Path) -> str:
-    """Atomically write a fresh 100-bit setup code to *path* with mode ``0600``."""
+def _stage_setup_code_file(path: Path) -> tuple[str, str]:
+    """Stage a fresh 100-bit setup code in a mode-``0600`` temp file beside *path*.
+
+    The caller moves the returned temp path into place with ``os.replace`` only
+    after the database transaction commits, leaving any existing file intact if
+    the audit insert or ``COMMIT`` fails.
+    """
     code = generate_setup_code()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code.")
@@ -126,12 +134,11 @@ def _replace_setup_code_file(path: Path) -> str:
             handle.write(code + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
-    return code
+    return code, tmp_name
 
 
 def recover_issue_setup_code(
@@ -149,6 +156,7 @@ def recover_issue_setup_code(
     ts = now or datetime.now(UTC)
     conn = _open_for_recovery(database, lock_timeout_s=lock_timeout_s)
     created_new_file = False
+    staged_tmp: str | None = None
     try:
         cursor = conn.cursor()
         try:
@@ -175,7 +183,7 @@ def recover_issue_setup_code(
 
             try:
                 if replace and existed_before:
-                    code = _replace_setup_code_file(setup_code_path)
+                    code, staged_tmp = _stage_setup_code_file(setup_code_path)
                 else:
                     code = create_setup_code_file(setup_code_path)
                     created_new_file = True
@@ -197,6 +205,14 @@ def recover_issue_setup_code(
                 occurred_at=ts,
             )
             cursor.execute("COMMIT")
+            if staged_tmp is not None:
+                try:
+                    os.replace(staged_tmp, setup_code_path)
+                except OSError as exc:
+                    raise RecoveryError(
+                        f"Failed to replace setup code file {setup_code_path}: {exc}"
+                    ) from exc
+                staged_tmp = None
             return RecoverySetupCodeResult(
                 setup_code_path=setup_code_path,
                 setup_code=code,
@@ -206,6 +222,9 @@ def recover_issue_setup_code(
         except BaseException:
             with contextlib.suppress(sqlite3.Error):
                 cursor.execute("ROLLBACK")
+            if staged_tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged_tmp)
             if created_new_file:
                 with contextlib.suppress(OSError):
                     setup_code_path.unlink(missing_ok=True)
@@ -326,8 +345,8 @@ def recover_reset_admin_password(
 
 def _positive_seconds(value: str) -> float:
     seconds = float(value)
-    if seconds <= 0:
-        raise argparse.ArgumentTypeError("lock timeout must be positive")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("lock timeout must be a finite positive number")
     return seconds
 
 
