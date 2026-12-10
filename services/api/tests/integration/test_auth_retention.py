@@ -9,7 +9,11 @@ single-transaction write-lock hold duration.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
+import statistics
+import subprocess
+import sys
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -270,18 +274,27 @@ class TestAuditPruning100kScale:
         finally:
             con.close()
 
-        # Instrument EVERY write transaction (BEGIN IMMEDIATE -> COMMIT/ROLLBACK) on engine.
+        # Instrument EVERY write transaction (BEGIN IMMEDIATE -> COMMIT/ROLLBACK) on engine,
+        # plus the unlocked gap between consecutive batches so external writers can interleave.
         write_tx_holds_ms: list[float] = []
+        inter_batch_gaps_ms: list[float] = []
         tx_start: dict[int, float] = {}
+        last_tx_end: float | None = None
 
         def on_begin(conn: Any) -> None:
             if not conn.get_execution_options().get(READ_SNAPSHOT):
-                tx_start[id(conn)] = time.perf_counter()
+                now_t = time.perf_counter()
+                tx_start[id(conn)] = now_t
+                if last_tx_end is not None:
+                    inter_batch_gaps_ms.append((now_t - last_tx_end) * 1000.0)
 
         def on_end(conn: Any) -> None:
+            nonlocal last_tx_end
             started = tx_start.pop(id(conn), None)
             if started is not None:
-                write_tx_holds_ms.append((time.perf_counter() - started) * 1000.0)
+                now_t = time.perf_counter()
+                write_tx_holds_ms.append((now_t - started) * 1000.0)
+                last_tx_end = now_t
 
         event.listen(engine.sync_engine, "begin", on_begin)
         event.listen(engine.sync_engine, "commit", on_end)
@@ -293,7 +306,6 @@ class TestAuditPruning100kScale:
         indexer_wait_ms: list[float] = []
 
         async def simulate_indexer(stop: asyncio.Event) -> None:
-            tick = 0
             while not stop.is_set():
                 t_req = time.perf_counter()
                 async with write(indexer_writers) as db:
@@ -301,9 +313,6 @@ class TestAuditPruning100kScale:
                         select(User).limit(1)  # takes BEGIN IMMEDIATE and releases immediately
                     )
                 indexer_wait_ms.append((time.perf_counter() - t_req) * 1000.0)
-                tick += 1
-                if tick >= 5:
-                    return
                 await asyncio.sleep(0.01)
 
         stop_indexer = asyncio.Event()
@@ -337,7 +346,16 @@ class TestAuditPruning100kScale:
             f"Single write transaction held SQLite lock for {max_hold_ms:.1f} ms "
             f"(bound {MAX_PRUNE_100K_LOCK_HOLD_MS:.1f} ms)"
         )
-        assert indexer_wait_ms and max(indexer_wait_ms) < MAX_PRUNE_100K_LOCK_HOLD_MS
+        # Batches must leave a real multi-millisecond unlocked gap (not microsecond sleep(0))
+        # so external OS writers in SQLite's busy-handler backoff acquire the lock promptly (R2-F6).
+        assert inter_batch_gaps_ms
+        median_gap_ms = statistics.median(inter_batch_gaps_ms)
+        assert median_gap_ms >= 3.0, (
+            f"Inter-batch unlocked gap was only {median_gap_ms:.2f} ms; external writers risk "
+            "starvation in SQLite's exponential busy handler"
+        )
+        assert len(indexer_wait_ms) >= 5
+        assert max(indexer_wait_ms) < MAX_PRUNE_100K_LOCK_HOLD_MS
 
         # Verify exact oldest 100,000 rows were removed and newest 100,000 remain.
         con = sqlite3.connect(db_path)
@@ -351,3 +369,90 @@ class TestAuditPruning100kScale:
         assert remaining_count == AUDIT_LOG_MAX_ROWS
         assert oldest_remaining_id == f"{expected_deleted:032x}"
         assert newest_remaining_id == f"{total_rows - 1:032x}"
+
+    async def test_external_process_writer_is_not_starved_during_100k_prune(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """A separate OS process writing every 5 ms is not starved across a 100k prune (R2-F6)."""
+        db_path, _, writers = db_pair
+        total_rows = 200_000
+        base_us = to_epoch_us(NOW - timedelta(days=10))
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.executemany(
+                "INSERT INTO audit_log "
+                "(id, occurred_at, actor_type, actor_id, actor_name, action, outcome) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    (
+                        f"{i:032x}",
+                        base_us + i * 1_000,
+                        "user",
+                        "019ad5c0-0000-7000-8000-000000000001",
+                        "alice",
+                        "auth.login",
+                        "success",
+                    )
+                    for i in range(total_rows)
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        ready_file = tmp_path / "writer.ready"
+        stop_file = tmp_path / "writer.stop"
+        helper_code = (
+            "import json, pathlib, sqlite3, sys, time\n"
+            "db_path, ready_p, stop_p = sys.argv[1], pathlib.Path(sys.argv[2]), "
+            "pathlib.Path(sys.argv[3])\n"
+            "con = sqlite3.connect(db_path, isolation_level=None, timeout=5.0)\n"
+            "con.execute('PRAGMA busy_timeout = 5000')\n"
+            "waits = []\n"
+            "ready_p.write_text('ok')\n"
+            "while not stop_p.exists():\n"
+            "    t0 = time.perf_counter()\n"
+            "    con.execute('BEGIN IMMEDIATE')\n"
+            "    con.execute('COMMIT')\n"
+            "    waits.append((time.perf_counter() - t0) * 1000.0)\n"
+            "    time.sleep(0.005)\n"
+            "con.close()\n"
+            "print(json.dumps(waits))\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", helper_code, str(db_path), str(ready_file), str(stop_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.perf_counter() + 5.0
+            while not ready_file.exists():
+                assert time.perf_counter() < deadline, "external writer failed to start"
+                await asyncio.sleep(0.01)
+
+            t0 = time.perf_counter()
+            age_del, cap_del = await prune_audit_log(
+                writers,
+                now=NOW,
+                max_rows=AUDIT_LOG_MAX_ROWS,
+                batch_size=DEFAULT_PRUNE_BATCH_SIZE,
+            )
+            elapsed_s = time.perf_counter() - t0
+        finally:
+            stop_file.write_text("stop")
+            stdout, stderr = proc.communicate(timeout=10)
+
+        assert proc.returncode == 0, stderr
+        assert age_del == 0
+        assert cap_del == total_rows - AUDIT_LOG_MAX_ROWS
+        assert elapsed_s < MAX_PRUNE_100K_TOTAL_S
+        waits_ms: list[float] = json.loads(stdout)
+        assert len(waits_ms) >= 10
+        assert max(waits_ms) < MAX_PRUNE_100K_LOCK_HOLD_MS, (
+            f"External OS writer waited {max(waits_ms):.1f} ms during 100k prune "
+            f"(bound {MAX_PRUNE_100K_LOCK_HOLD_MS:.1f} ms)"
+        )
