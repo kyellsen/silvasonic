@@ -526,10 +526,12 @@ class TestMigrationStep:
         from datetime import UTC, datetime
 
         frozen = datetime(2026, 12, 10, 18, 30, 0, tzinfo=UTC)
+        seen_tzs: list[Any] = []
 
         class _FrozenClock:
             @staticmethod
             def now(tz: Any = None) -> datetime:
+                seen_tzs.append(tz)
                 return frozen
 
         monkeypatch.setattr(step, "datetime", _FrozenClock)
@@ -541,6 +543,8 @@ class TestMigrationStep:
             path, lock_timeout_s=5, available=next_release(REBUILD_MODULES, INDEX_MODULES)
         )
 
+        assert seen_tzs
+        assert all(tz is UTC for tz in seen_tzs)
         assert first.backup == tmp_path / "silvasonic.db.pre-migration-20261210T183000Z"
         assert second.backup == tmp_path / "silvasonic.db.pre-migration-20261210T183000Z-1"
         assert _backups(path) == [first.backup, second.backup]
