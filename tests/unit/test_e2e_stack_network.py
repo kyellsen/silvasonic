@@ -662,6 +662,19 @@ class TestStackDiagnostics:
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout="10.89.0.3         api\n", stderr=""
                 )
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Server:\t\t10.89.0.1\n"
+                        "Address:\t10.89.0.1:53\n"
+                        "\n"
+                        "Name:\tapi\n"
+                        "Address: 10.89.0.3\n"
+                    ),
+                    stderr="",
+                )
             raise AssertionError(f"unexpected command: {cmd}")
 
         with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
@@ -670,7 +683,9 @@ class TestStackDiagnostics:
         assert calls == [
             ["podman", "network", "inspect", "stack-net-diag"],
             ["podman", "exec", "cid-gw", "getent", "hosts", "api"],
+            ["podman", "exec", "cid-gw", "nslookup", "api"],
         ]
+        assert len(report.split("\n\n")) == 5
         markers = [
             "[api status=running]",
             "[gateway status=running]",
@@ -686,7 +701,122 @@ class TestStackDiagnostics:
         assert "redis: 10.89.0.2" in report
         assert "api: 10.89.0.3" in report
         assert "gateway: 10.89.0.4" in report
-        assert "10.89.0.3         api" in report
+        assert "hosts entry (getent hosts): 10.89.0.3         api" in report
+        assert "network DNS (nslookup):" in report
+        assert "Address:\t10.89.0.1:53" in report
+        assert "Address: 10.89.0.3" in report
+
+    def test_gateway_lookup_falls_back_to_available_dns_tool(self) -> None:
+        network = _fake_network("stack-net-dig")
+        redis = _container_with_logs("redis", "stack-net-dig", "10.89.0.2", container_id="cid-r")
+        api = _container_with_logs("api", "stack-net-dig", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-dig", "10.89.0.4", container_id="cid-gw"
+        )
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    127,
+                    stdout="",
+                    stderr="Error: crun: executable file `nslookup` not found in $PATH",
+                )
+            if cmd == ["podman", "exec", "cid-gw", "dig", "+noall", "+answer", "+comments", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR\napi. 0 IN A 10.89.0.3\n"
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        assert "hosts entry (getent hosts): 10.89.0.3 api" in report
+        assert "network DNS (dig):" in report
+        assert "api. 0 IN A 10.89.0.3" in report
+
+    def test_gateway_lookup_reports_missing_dns_tool_without_failing(self) -> None:
+        network = _fake_network("stack-net-nodns")
+        redis = _container_with_logs("redis", "stack-net-nodns", "10.89.0.2", container_id="cid-r")
+        api = _container_with_logs("api", "stack-net-nodns", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-nodns", "10.89.0.4", container_id="cid-gw"
+        )
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            if cmd[:3] == ["podman", "exec", "cid-gw"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    127,
+                    stdout="",
+                    stderr=f"Error: executable file `{cmd[3]}` not found in $PATH",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        sections = report.split("\n\n")
+        assert len(sections) == 5
+        lookup_lines = sections[4].splitlines()
+        assert lookup_lines == [
+            "[gateway lookup api]",
+            "hosts entry (getent hosts): 10.89.0.3 api",
+            "network DNS: unavailable (no DNS lookup tool in container; "
+            "tried nslookup, dig, drill, host)",
+        ]
+
+    def test_gateway_lookup_shows_dead_dns_beside_pinned_hosts_entry(self) -> None:
+        network = _fake_network("stack-net-deaddns")
+        redis = _container_with_logs(
+            "redis", "stack-net-deaddns", "10.89.0.2", container_id="cid-r"
+        )
+        api = _container_with_logs("api", "stack-net-deaddns", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-deaddns", "10.89.0.4", container_id="cid-gw"
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr=";; connection timed out; no servers could be reached\n",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        assert len(calls) == 3
+        lookup_lines = report.split("\n\n")[4].splitlines()
+        assert lookup_lines == [
+            "[gateway lookup api]",
+            "hosts entry (getent hosts): 10.89.0.3 api",
+            "network DNS (nslookup): failed (exit 1): "
+            ";; connection timed out; no servers could be reached",
+        ]
 
     def test_unreadable_diagnostics_report_one_line_each_without_raising(self) -> None:
         network = _fake_network("stack-net-err")
@@ -738,8 +868,10 @@ class TestStackDiagnostics:
         def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["podman", "network", "inspect"]:
                 raise subprocess.TimeoutExpired(cmd, 10)
-            if cmd[:2] == ["podman", "exec"]:
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
                 return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                raise subprocess.TimeoutExpired(cmd, 10)
             raise AssertionError(f"unexpected command: {cmd}")
 
         with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
@@ -748,6 +880,11 @@ class TestStackDiagnostics:
         sections = report.split("\n\n")
         assert len(sections[2].splitlines()) == 1
         assert "timed out" in sections[2]
-        assert len(sections[4].splitlines()) == 1
-        assert "exit 2" in sections[4]
-        assert "no output" in sections[4]
+        lookup_lines = sections[4].splitlines()
+        assert len(lookup_lines) == 3
+        assert lookup_lines[0] == "[gateway lookup api]"
+        assert "hosts entry (getent hosts)" in lookup_lines[1]
+        assert "exit 2" in lookup_lines[1]
+        assert "no output" in lookup_lines[1]
+        assert "network DNS (nslookup)" in lookup_lines[2]
+        assert "timed out" in lookup_lines[2]
