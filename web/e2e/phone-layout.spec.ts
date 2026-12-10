@@ -272,7 +272,7 @@ test.describe("phone layout invariants (de)", () => {
     ).toEqual([]);
   });
 
-  test("T-2: wide coarse-pointer shell keeps RangeControl radios and PlayerBar seek slider >= 44 px", async ({
+  test("T-2: wide coarse-pointer shell keeps RangeControl, PlayerBar and CoverageCard targets >= 44 px", async ({
     page,
   }, testInfo) => {
     test.skip(!onPhone(testInfo.project.name), "coarse-pointer wide-shell check");
@@ -286,6 +286,7 @@ test.describe("phone layout invariants (de)", () => {
     );
     await page.goto("/timeline");
     await expect(page.getByTestId("range-control")).toBeVisible();
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
     await page.getByTestId("timeline-recordings").getByRole("button").first().click();
     await expect(page.getByTestId("recording-details")).toBeVisible();
     await page.getByTestId("recording-details").getByRole("button").first().click();
@@ -350,6 +351,44 @@ test.describe("phone layout invariants (de)", () => {
     }
     expect(check.sliderW).toBeGreaterThanOrEqual(MIN_HIT_PX);
     expect(check.sliderH).toBeGreaterThanOrEqual(MIN_HIT_PX);
+
+    // Audit every interactive control on the page (including all CoverageCard cells)
+    // across wide coarse-pointer tablet viewports for both today and season ranges.
+    const violations: string[] = [];
+    for (const vp of [
+      { width: 1280, height: 800 },
+      { width: 1024, height: 768 },
+    ]) {
+      await page.setViewportSize(vp);
+      await settleLayout(page);
+      for (const hit of await auditTouchTargets(page)) {
+        violations.push(`/timeline (today) @ ${vp.width}x${vp.height}: ${hit}`);
+      }
+    }
+
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await playBack(page, {
+      ...reported,
+      "/stats/recordings/coverage": recorded.coverage.season,
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/timeline?range=season");
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+    for (const vp of [
+      { width: 1280, height: 800 },
+      { width: 1024, height: 768 },
+    ]) {
+      await page.setViewportSize(vp);
+      await settleLayout(page);
+      for (const hit of await auditTouchTargets(page)) {
+        violations.push(`/timeline?range=season @ ${vp.width}x${vp.height}: ${hit}`);
+      }
+    }
+
+    expect(
+      violations,
+      `Wide coarse-pointer targets below 44 x 44 px (${violations.length}):\n${violations.slice(0, 10).join("\n")}`,
+    ).toEqual([]);
   });
 
   test("T-3: phone timeline hourly coverage scrolls inside its card with >= 28 px cells and opens on the current hour", async ({
