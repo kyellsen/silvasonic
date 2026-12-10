@@ -719,6 +719,47 @@ def _read_symlink_release(root: Path, rel_link: str) -> str | None:
     return Path(target).name
 
 
+def _check_installed_release_conflict(
+    root: Path,
+    release_id: str,
+    manifest: dict[str, Any],
+    incoming_manifest_bytes: bytes,
+) -> None:
+    """Refuse if ``release_id`` is already installed with a different manifest (O-5)."""
+    release_dir = root / _RELEASES_REL / release_id
+    if not release_dir.exists():
+        return
+    incoming_sha = hashlib.sha256(incoming_manifest_bytes).hexdigest()
+    mf_file = release_dir / "manifest.json"
+    if mf_file.is_file():
+        try:
+            installed_bytes = mf_file.read_bytes()
+            installed_sha = hashlib.sha256(installed_bytes).hexdigest()
+            installed_doc = json.loads(installed_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"release {release_id} is already installed with an unreadable manifest "
+                f"(incoming_manifest_sha256={incoming_sha}): {exc}; refusing to overwrite",
+            ) from exc
+        if installed_doc != manifest or installed_sha != incoming_sha:
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"release {release_id} is already installed with a different manifest "
+                f"(installed_manifest_sha256={installed_sha}, "
+                f"incoming_manifest_sha256={incoming_sha}); refusing to overwrite",
+            )
+        return
+    cur = _read_symlink_release(root, _CURRENT_REL)
+    prev = _read_symlink_release(root, _PREVIOUS_REL)
+    if release_id in (cur, prev):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"release {release_id} is referenced by current/previous without a valid manifest "
+            f"(incoming_manifest_sha256={incoming_sha}); refusing to replace in place",
+        )
+
+
 def _unpack_release(
     root: Path,
     release_id: str,
@@ -726,11 +767,19 @@ def _unpack_release(
     files: dict[str, bytes],
 ) -> Path:
     """Unpack verified release files into ``<root>/opt/silvasonic/releases/<release_id>/``."""
+    _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
     releases_root = root / _RELEASES_REL
     releases_root.mkdir(parents=True, exist_ok=True)
     final_dir = releases_root / release_id
     if _release_dir_matches_manifest(final_dir, manifest):
         return final_dir
+    cur = _read_symlink_release(root, _CURRENT_REL)
+    prev = _read_symlink_release(root, _PREVIOUS_REL)
+    if final_dir.exists() and release_id in (cur, prev):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"refusing to replace directory referenced by current/previous in place: {final_dir}",
+        )
 
     exec_paths = {
         entry["path"] for entry in manifest["artifacts"] if bool(entry.get("executable", False))
@@ -1412,6 +1461,9 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     current_before = _read_symlink_release(root, _CURRENT_REL)
     previous_before = _read_symlink_release(root, _PREVIOUS_REL)
     release_dir = root / _RELEASES_REL / release_id
+
+    # Refuse before unpacking if release_id is already installed with a different manifest.
+    _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
 
     # Convergence check: same release already at `current` and verified on disk.
     # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
