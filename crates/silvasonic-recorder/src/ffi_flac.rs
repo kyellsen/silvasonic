@@ -1676,35 +1676,38 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
             .has_unclassified_trailing_error()
     {
         if let Some(pos) = inspect_client.inner.assembler.last_good_frame_end_pos() {
-            if inspect_client
+            inspect_client
                 .source
                 .reader
                 .seek(SeekFrom::Start(pos))
-                .is_ok()
-            {
-                let mut prefix = [0u8; 2];
-                let mut read_n = 0usize;
-                while read_n < 2 {
-                    match inspect_client.source.reader.read(&mut prefix[read_n..]) {
-                        Ok(0) => break,
-                        Ok(n) => read_n += n,
-                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(err) => {
-                            return Err(format!(
-                                "FLAC inspect tail-check read I/O error for {}: {err}",
-                                src_path.display()
-                            ));
-                        }
+                .map_err(|err| {
+                    format!(
+                        "FLAC inspect tail-check seek I/O error for {}: {err}",
+                        src_path.display()
+                    )
+                })?;
+            let mut prefix = [0u8; 2];
+            let mut read_n = 0usize;
+            while read_n < 2 {
+                match inspect_client.source.reader.read(&mut prefix[read_n..]) {
+                    Ok(0) => break,
+                    Ok(n) => read_n += n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(format!(
+                            "FLAC inspect tail-check read I/O error for {}: {err}",
+                            src_path.display()
+                        ));
                     }
                 }
-                let valid_truncated_sync = match read_n {
-                    0 => true,
-                    1 => prefix[0] == 0xFF,
-                    _ => prefix[0] == 0xFF && (prefix[1] & 0xFE) == 0xF8,
-                };
-                if !valid_truncated_sync {
-                    inspect_client.inner.assembler.mark_trailing_corrupt();
-                }
+            }
+            let valid_truncated_sync = match read_n {
+                0 => true,
+                1 => prefix[0] == 0xFF,
+                _ => prefix[0] == 0xFF && (prefix[1] & 0xFE) == 0xF8,
+            };
+            if !valid_truncated_sync {
+                inspect_client.inner.assembler.mark_trailing_corrupt();
             }
         }
     }
@@ -2732,7 +2735,8 @@ mod tests {
                 if self.hit_eof && matches!(pos, SeekFrom::Start(off) if off < len) {
                     let idx = self.post_eof_start_seeks;
                     self.post_eof_start_seeks += 1;
-                    self.observed_seeks.store(self.post_eof_start_seeks, Ordering::SeqCst);
+                    self.observed_seeks
+                        .store(self.post_eof_start_seeks, Ordering::SeqCst);
                     if self.fail_on_seek_idx == Some(idx) {
                         self.failed_tail_seek.store(true, Ordering::SeqCst);
                         return Err(std::io::Error::from_raw_os_error(libc::EIO));
@@ -2787,8 +2791,9 @@ mod tests {
                 failed_tail_seek: Arc::clone(&dummy_flag),
             }))
         };
-        let probe_res = verify_or_rescue_flac_with_opener(&src, &dst_probe, 5, false, &probe_opener)
-            .expect("baseline probe must succeed");
+        let probe_res =
+            verify_or_rescue_flac_with_opener(&src, &dst_probe, 5, false, &probe_opener)
+                .expect("baseline probe must succeed");
         assert!(matches!(probe_res, FlacRescueResult::Reencoded { .. }));
         let total_pass1_seeks = pass1_seeks.load(Ordering::SeqCst);
         assert!(
