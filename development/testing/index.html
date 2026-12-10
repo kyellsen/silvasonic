@@ -5665,9 +5665,11 @@ no ID: they warn and give the images' age.</p>
 Playwright browser image) are pulled by <code>scripts/pull_images.py</code> (standard
 library only). It discovers every reference from its single source rather than
 repeating tags, skips images already in the local store, and pulls missing
-ones concurrently with up to three attempts each. Both pull steps of
-<code>.github/workflows/ci.yml</code> call it (<code>--no-browser</code> before <code>just setup</code>, and
-the Playwright image afterwards).</p>
+ones concurrently with up to three attempts each. Each attempt has a time
+limit (default 600 s; killed and retried on timeout) and prints a progress
+line every 30 s while it runs. Both pull steps of <code>.github/workflows/ci.yml</code>
+call it (<code>--no-browser</code> before <code>just setup</code>, and the Playwright image
+afterwards).</p>
 <p><strong>Recorder Image Tests</strong> proves the Recorder's FFmpeg statements with the
 FFmpeg a station records with (§4). It builds the <code>test</code> target of
 <code>services/recorder/Containerfile</code>, which shares its base (system, FFmpeg,
@@ -5690,7 +5692,13 @@ network and writes two fixed host entries (<code>extra_hosts</code>): <code>api<
 gateway container and <code>test-gateway</code> in the browser container, keeping the
 Caddyfile and base URL unchanged. This avoids per-request lookups against the
 test network's container DNS, which timed out under the load of four browser
-workers.</p>
+workers. When Playwright exits non-zero, its 480 s wait raises, or a host-side
+HTTP check fails before the browser starts, the failure text carries the stack
+diagnostics: API and gateway log tails, <code>podman network inspect</code>, each stack
+container's live address, and from the gateway container both the container's
+<code>/etc/hosts</code> entry (<code>getent hosts api</code>) and one direct query against the
+network's name service using whichever DNS tool the image carries (or a note
+when none is present).</p>
 <hr />
 <h2 id="7-test-infrastructure">7. Test Infrastructure<a class="headerlink" href="#7-test-infrastructure" title="Permanent link">&para;</a></h2>
 <table>
