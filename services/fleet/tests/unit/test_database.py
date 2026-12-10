@@ -295,6 +295,10 @@ class TestMigrationsAndOrm:
             if len(shipped) > 2:
                 ensure_schema(conn, shipped)
                 assert _version(conn) == len(shipped)
+                absent_since, push_held = conn.execute(
+                    "SELECT absent_since, push_held FROM alerts WHERE id = ?", (alert_id.hex,)
+                ).fetchone()
+                assert (absent_since, push_held) == (None, 0)
 
             migrated_tables, migrated_indexes = _schema_signature(conn)
 

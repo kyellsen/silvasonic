@@ -59,9 +59,12 @@ STATION_ALERT_KEY = "station_alert"
 #: Stalls one station may raise within an hour; more wait for the next hour.
 MAX_STALLS_PER_HOUR = 12
 
-#: Station-reported critical alerts judged per report and raised per station per hour.
+#: Station-reported critical alerts judged per report and raise pushes per station per hour.
 JUDGED_STATION_ALERTS = 32
 MAX_STATION_ALERTS_PER_HOUR = 32
+
+#: Default hold time before an alert opened from a station's report resolves.
+DEFAULT_RESOLVE_HOLD = timedelta(seconds=600)
 
 #: ``params.resolution``: why an alert ended.
 REPORTED = "reported"
@@ -274,7 +277,13 @@ def resolution_of(
 
 
 async def judge(
-    session: AsyncSession, *, now: datetime, rule: SilenceRule, stalled_after: timedelta
+    session: AsyncSession,
+    *,
+    now: datetime,
+    rule: SilenceRule,
+    stalled_after: timedelta,
+    resolve_hold: timedelta = DEFAULT_RESOLVE_HOLD,
+    stalls_held: set[uuid.UUID] | None = None,
 ) -> Changes:
     """One pass over every station: raise what is wrong, resolve what is over.
 
@@ -283,8 +292,14 @@ async def judge(
         now: The server's clock; the time an alert is raised or resolved at.
         rule: When a station counts as silent at ``now``.
         stalled_after: The period after which a microphone counts as stalled.
+        resolve_hold: How long a condition opened from a station's report must
+            stay absent before its alert resolves.
+        stalls_held: Station ids currently in a ``fleet.stalls_held`` episode;
+            updated in place so the warning logs once per held episode.
     """
     stations = (await session.execute(select(models.Station))).scalars().all()
+    if stalls_held is not None:
+        stalls_held.intersection_update({station.id for station in stations})
     active = (
         (await session.execute(select(models.Alert).where(models.Alert.resolved_at.is_(None))))
         .scalars()
@@ -308,40 +323,40 @@ async def judge(
     )
     stalls: dict[uuid.UUID, int] = {station_id: count for station_id, count in recent_stalls}
 
-    recent_station = await session.execute(
-        select(models.Alert.station_id, func.count())
-        .where(
-            models.Alert.source_alert_id.is_not(None),
-            models.Alert.raised_at >= since,
-        )
-        .group_by(models.Alert.station_id)
-    )
-    station_alerts_count: dict[uuid.UUID, int] = {
-        station_id: count for station_id, count in recent_station
-    }
-
     raised = resolved = 0
     for station in stations:
         raised_before = current.get(station.id, {})
         try:
-            ending, starting = _changes_of(
+            ending, starting, absent_updates, held_stalls = _changes_of(
                 station,
                 raised_before,
                 now=now,
                 rule=rule,
                 stalled_after=stalled_after,
+                resolve_hold=resolve_hold,
                 stall_budget=MAX_STALLS_PER_HOUR - stalls.get(station.id, 0),
-                station_alert_budget=MAX_STATION_ALERTS_PER_HOUR
-                - station_alerts_count.get(station.id, 0),
             )
         except Exception:
             # One station's stored state must not stop the judging of the others.
             logger.exception("fleet.station_unjudged", station_id=str(station.id))
             continue
+        if held_stalls:
+            if stalls_held is None or station.id not in stalls_held:
+                logger.warning("fleet.stalls_held", station_id=str(station.id), held=held_stalls)
+                if stalls_held is not None:
+                    stalls_held.add(station.id)
+        elif stalls_held is not None:
+            stalls_held.discard(station.id)
+        for alert, absent_at in absent_updates:
+            alert.absent_since = absent_at
         for alert, params in ending:
             alert.resolved_at = now
+            alert.absent_since = None
             alert.params = {**alert.params, **params}
             resolved += 1
+        if ending and starting:
+            # Ensure resolved rows flush before any replacement active row is inserted.
+            await session.flush()
         for condition in starting:
             code_value = (
                 condition.code.value if isinstance(condition.code, AlertCode) else condition.code
@@ -375,10 +390,15 @@ def _changes_of(
     now: datetime,
     rule: SilenceRule,
     stalled_after: timedelta,
+    resolve_hold: timedelta,
     stall_budget: int,
-    station_alert_budget: int,
-) -> tuple[list[tuple[models.Alert, dict[str, Any]]], list[Condition]]:
-    """The alerts of one station that end, with their resolution, and the conditions to raise.
+) -> tuple[
+    list[tuple[models.Alert, dict[str, Any]]],
+    list[Condition],
+    list[tuple[models.Alert, datetime | None]],
+    int,
+]:
+    """The alerts of one station that end, conditions to raise, hold updates, and held stalls.
 
     Nothing is changed here, so a station whose state cannot be judged
     leaves its alerts as they were.
@@ -387,14 +407,31 @@ def _changes_of(
     verdict = verdict_of(station, report, rule=rule, stalled_after=stalled_after)
     wanted = {condition.key: condition for condition in verdict.conditions}
     ending: list[tuple[models.Alert, dict[str, Any]]] = []
+    absent_updates: list[tuple[models.Alert, datetime | None]] = []
     for key, alert in raised_before.items():
         if key in wanted:
+            if alert.absent_since is not None:
+                absent_updates.append((alert, None))
             continue
         if alert.source_alert_id is not None:
-            if verdict.station_alerts_unknown:
-                continue
-        elif alert.code in verdict.unknown:
+            is_unknown = verdict.station_alerts_unknown
+        else:
+            is_unknown = alert.code in verdict.unknown
+        if is_unknown:
+            if alert.absent_since is not None:
+                absent_updates.append((alert, None))
             continue
+        if alert.code != AlertCode.STATION_SILENT.value and resolve_hold > timedelta(0):
+            # A backward wall-clock step resets the hold instead of extending it indefinitely.
+            since_absent = (
+                alert.absent_since
+                if alert.absent_since is not None and alert.absent_since <= now
+                else now
+            )
+            if now - since_absent < resolve_hold:
+                if alert.absent_since != since_absent:
+                    absent_updates.append((alert, since_absent))
+                continue
         ending.append((alert, resolution_of(alert, station, report, now=now)))
 
     ending_ids = {alert.id for alert, _ in ending}
@@ -406,7 +443,6 @@ def _changes_of(
 
     starting: list[Condition] = []
     held_stalls = 0
-    held_station = 0
     for key, condition in sorted(wanted.items()):
         if key in raised_before:
             continue
@@ -421,15 +457,6 @@ def _changes_of(
                 held_stalls += 1
                 continue
             stall_budget -= 1
-        elif condition.source_alert_id is not None:
-            if station_alert_budget <= 0:
-                held_station += 1
-                continue
-            station_alert_budget -= 1
         still_active_tuples.add(tuple_key)
         starting.append(condition)
-    if held_stalls:
-        logger.warning("fleet.stalls_held", station_id=str(station.id), held=held_stalls)
-    if held_station:
-        logger.warning("fleet.station_alerts_held", station_id=str(station.id), held=held_station)
-    return ending, starting
+    return ending, starting, absent_updates, held_stalls
