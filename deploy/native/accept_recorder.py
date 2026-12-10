@@ -1202,16 +1202,19 @@ def _run_core_round(
     before_stems: dict[str, set[str]] = {}
 
     for target in targets:
+        # Snapshot in reverse write order (journal -> processed -> raw) before
+        # `systemctl show` so a healthy segment promoted mid-snapshot cannot
+        # enter `before_stems` while missing from `before_files`.
+        entries, _ = _load_journal_entries(target.workspace_dir)
+        before_stems[target.instance_id] = {str(e.get("segment")) for e in entries}
         before_files[target.instance_id] = {
-            "raw": _list_audio_files(target.workspace_dir, "raw"),
             "processed": (
                 _list_audio_files(target.workspace_dir, "processed")
                 if target.processed_enabled
                 else set()
             ),
+            "raw": _list_audio_files(target.workspace_dir, "raw"),
         }
-        entries, _ = _load_journal_entries(target.workspace_dir)
-        before_stems[target.instance_id] = {str(e.get("segment")) for e in entries}
         doc, _ = _read_status(runtime_dir, target.instance_id)
         rec = doc.get("recorder") if isinstance(doc, dict) else None
         props = _systemctl_show(target.unit, ["NRestarts"])
@@ -1242,14 +1245,7 @@ def _run_core_round(
     round_frames_lost = 0
 
     for target in targets:
-        entries, parse_errors = _load_journal_entries(target.workspace_dir)
         if window_start is not None and window_end is not None:
-            win_entries = [
-                e
-                for e in entries
-                if "started_at" in e
-                and window_start <= _parse_iso_utc(str(e["started_at"])) < window_end
-            ]
             win_files: dict[str, set[str]] = {}
             for stream in ("raw", "processed") if target.processed_enabled else ("raw",):
                 all_f = _list_audio_files(target.workspace_dir, stream)
@@ -1259,19 +1255,39 @@ def _run_core_round(
                     if ts is not None and window_start <= ts < window_end:
                         selected.add(fname)
                 win_files[stream] = selected
-        else:
+            entries, parse_errors = _load_journal_entries(target.workspace_dir)
             win_entries = [
-                e for e in entries if str(e.get("segment")) not in before_stems[target.instance_id]
+                e
+                for e in entries
+                if "started_at" in e
+                and window_start <= _parse_iso_utc(str(e["started_at"])) < window_end
             ]
+        else:
+            # Snapshot in write order (raw -> processed -> journal) so a healthy
+            # segment promoted while journal files are read cannot appear in
+            # `win_files` without its matching journal entry.
+            after_raw = _list_audio_files(target.workspace_dir, "raw")
+            after_processed = (
+                _list_audio_files(target.workspace_dir, "processed")
+                if target.processed_enabled
+                else set()
+            )
+            entries, parse_errors = _load_journal_entries(target.workspace_dir)
+            before_stem_set = before_stems[target.instance_id]
+            win_entries = [e for e in entries if str(e.get("segment")) not in before_stem_set]
             win_files = {
-                "raw": _list_audio_files(target.workspace_dir, "raw")
-                - before_files[target.instance_id]["raw"],
+                "raw": {
+                    fname
+                    for fname in (after_raw - before_files[target.instance_id]["raw"])
+                    if Path(fname).stem not in before_stem_set
+                },
             }
             if target.processed_enabled:
-                win_files["processed"] = (
-                    _list_audio_files(target.workspace_dir, "processed")
-                    - before_files[target.instance_id]["processed"]
-                )
+                win_files["processed"] = {
+                    fname
+                    for fname in (after_processed - before_files[target.instance_id]["processed"])
+                    if Path(fname).stem not in before_stem_set
+                }
 
         t_issues, t_summary, t_paths = _evaluate_window_for_target(
             target,
