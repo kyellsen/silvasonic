@@ -155,3 +155,34 @@ class TestSetupCodeGenerationAndFile:
         assert len(normalize_setup_code("A" * 64)) == 64
         with pytest.raises(ValueError, match="64"):
             normalize_setup_code("A" * 65)
+
+    def test_dangling_and_regular_symlinks_fail_instead_of_exiting_0_on_if_missing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A symlink (dangling or pointing at a file) is never treated as a ready regular file."""
+        dangling = tmp_path / "dangling.code"
+        dangling.symlink_to(tmp_path / "does-not-exist.code")
+
+        with pytest.raises(OSError) as exc:
+            create_setup_code_file(dangling)
+        assert not isinstance(exc.value, SetupCodeExistsError)
+
+        capsys.readouterr()
+        assert (
+            setup_code_cli.main(["--path", str(dangling), "--if-missing"])
+            == setup_code_cli.EXIT_FAILED
+        )
+        assert "symlink" in capsys.readouterr().err.lower()
+        assert setup_code_cli.main(["--path", str(dangling)]) == setup_code_cli.EXIT_FAILED
+
+        real_file = tmp_path / "real.code"
+        real_file.write_text("ABCD-EFGH-JKLM-NPQR-STUV\n", encoding="utf-8")
+        link_to_file = tmp_path / "link.code"
+        link_to_file.symlink_to(real_file)
+
+        capsys.readouterr()
+        assert (
+            setup_code_cli.main(["--path", str(link_to_file), "--if-missing"])
+            == setup_code_cli.EXIT_FAILED
+        )
+        assert "symlink" in capsys.readouterr().err.lower()
