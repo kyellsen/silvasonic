@@ -27,7 +27,6 @@ import asyncio
 import contextlib
 import json
 import os
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -48,7 +47,11 @@ from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._hw_helpers import find_recorder_binary, has_usb_audio_device
+from ._hw_helpers import (
+    has_usb_audio_device,
+    require_recorder_binary,
+    verify_flac_integrity,
+)
 from ._system_helpers import (
     PODMAN_CLI_TIMEOUT_S,
     PROCESSOR_IMAGE,
@@ -95,14 +98,8 @@ def _inspect_audio_segment(path: Path) -> tuple[int, int, str]:
     """Return ``(sample_rate, channels, format_name)`` via libsndfile and verify FLAC integrity."""
     info = sf.info(str(path))
     assert info.frames > 0, f"Audio segment {path.name} has 0 frames"
-    if path.suffix.lower() == ".flac" and shutil.which("flac"):
-        verify = subprocess.run(
-            ["flac", "-t", "-s", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert verify.returncode == 0, f"flac -t failed on {path.name}: {verify.stderr}"
+    if path.suffix.lower() == ".flac":
+        verify_flac_integrity(path)
     return info.samplerate, info.channels, info.format
 
 
@@ -159,12 +156,7 @@ class TestDeviceValidation:
 
     def test_rust_recorder_opens_device(self, primary_device: DeviceInfo, tmp_path: Path) -> None:
         """Native Rust ``silvasonic-recorder`` opens the ALSA device and writes 1 FLAC segment."""
-        recorder_bin = find_recorder_binary()
-        if recorder_bin is None:
-            pytest.skip(
-                "Native silvasonic-recorder binary not built "
-                "(build with `cargo build -p silvasonic-recorder`)"
-            )
+        recorder_bin = require_recorder_binary()
         mic = require_primary_mic()
         alsa_device = primary_device.alsa_device
         workspace = tmp_path / "open_check"
@@ -237,17 +229,12 @@ class TestRealAudioCapture:
         """Native Rust Recorder with real USB mic produces valid dual-stream FLAC files.
 
         Verifies:
-        1. Exact 1 raw and 1 processed FLAC file created via ``--oneshot-segments 1``.
+        1. At least 1 raw and 1 processed FLAC file created via ``--oneshot-segments 1``.
         2. Raw FLAC matches native sample rate and configured output channels (e.g. RØDE 2→1 mono).
         3. Processed FLAC has 48 kHz rate and passes ``flac -t``.
         4. ``.buffer/`` is empty after clean exit.
         """
-        recorder_bin = find_recorder_binary()
-        if recorder_bin is None:
-            pytest.skip(
-                "Native silvasonic-recorder binary not built "
-                "(build with `cargo build -p silvasonic-recorder`)"
-            )
+        recorder_bin = require_recorder_binary()
         mic = require_primary_mic()
         workspace = tmp_path / "capture_test"
         workspace.mkdir(parents=True, exist_ok=True)

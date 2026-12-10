@@ -63,7 +63,7 @@ async def encode_wav_to_flac(wav_path: Path, output_dir: Path) -> Path:
 
     Args:
         wav_path: Path to the original WAV file.
-        output_dir: Directory to place the resulting FLAC file (typically RAM tmpfs).
+        output_dir: Directory to place the resulting FLAC file (local temporary directory).
 
     Returns:
         Path to the completed FLAC file.

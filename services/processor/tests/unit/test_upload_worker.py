@@ -277,6 +277,7 @@ async def test_missing_file_skipped(
     missing_wav = tmp_path / "missing.wav"
     p1 = _pending(1, missing_wav)
     mock_find.return_value = [p1]
+    mock_rclone_cls.return_value = AsyncMock()
 
     conf = {
         "access_key_id": "d",

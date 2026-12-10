@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -41,6 +40,8 @@ from ._hw_helpers import (
     get_usb_devices,
     has_usb_audio_device,
     mic_connected,
+    require_recorder_binary,
+    verify_flac_integrity,
 )
 from .conftest import (
     PRIMARY_MIC as _PRIMARY_MIC,
@@ -518,12 +519,7 @@ class TestRecorderLiveHotPlug:
     def test_rust_recorder_recovers_across_usb_unplug_and_replug(self, tmp_path: Path) -> None:
         """Run native Rust Recorder across physical UNPLUG + RE-PLUG and clean SIGTERM."""
         assert PRIMARY_MIC is not None
-        recorder_bin = find_recorder_binary()
-        if recorder_bin is None:
-            pytest.skip(
-                "Native silvasonic-recorder binary not built "
-                "(build with `cargo build -p silvasonic-recorder`)"
-            )
+        recorder_bin = require_recorder_binary()
 
         found_before = _assert_detected(PRIMARY_MIC)
         device_before = found_before[0]
@@ -639,14 +635,7 @@ class TestRecorderLiveHotPlug:
             assert all_flacs
             for flac_path in all_flacs:
                 assert sf.info(str(flac_path)).frames > 0
-                if shutil.which("flac"):
-                    chk = subprocess.run(
-                        ["flac", "-t", "-s", str(flac_path)],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    assert chk.returncode == 0, f"flac -t failed on {flac_path.name}: {chk.stderr}"
+                verify_flac_integrity(flac_path)
         finally:
             if proc.poll() is None:
                 proc.terminate()

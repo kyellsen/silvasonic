@@ -73,7 +73,7 @@ class TestHardwareTestContract:
         ):
             try:
                 with pytest.raises(pytest.fail.Exception):
-                    mod.TestLiveRecorderHotPlug().test_rust_recorder_recovers_across_usb_unplug_and_replug(
+                    mod.TestRecorderLiveHotPlug().test_rust_recorder_recovers_across_usb_unplug_and_replug(
                         tmp_path
                     )
             except pytest.skip.Exception as exc:

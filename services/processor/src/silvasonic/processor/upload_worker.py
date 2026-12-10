@@ -92,9 +92,9 @@ class UploadWorker:
             health_monitor: Receives the worker's health.
             recordings_dir: Root of the Recorder workspace.
             stats: Upload statistics and their logging.
-            temp_dir: Where a FLAC file waits for its upload; the Processor's
-                own workspace, never the Recorder's.  Defaults to the system's
-                temporary directory.
+            temp_dir: Scratch directory for encoding legacy WAV files to FLAC
+                before upload; defaults to ``<system temp>/silvasonic-upload``.
+                Source FLAC recordings are uploaded directly without copying.
         """
         self.session_factory = session_factory
         self.health = health_monitor
@@ -254,7 +254,7 @@ class UploadWorker:
         )
 
         # 1. Pass through files already recorded as FLAC (ADR-0051);
-        #    encode legacy WAV files into temp_dir (RAM tmpfs) in-process.
+        #    encode legacy WAV files into temp_dir (local temp directory) in-process.
         already_flac = choice.path.suffix.lower() == ".flac"
         if already_flac:
             flac_path = choice.path
@@ -284,6 +284,13 @@ class UploadWorker:
                 return False, None
 
         # 2. Upload
+        # Capture file size before uploading so a failed attempt is still audited
+        # even if the Janitor unlinks the source FLAC during the transfer.
+        try:
+            pre_upload_size = flac_path.stat().st_size
+        except OSError:
+            pre_upload_size = 0
+
         try:
             result = await rclone.upload_file(flac_path, remote_path)
             self.stats.record_attempt(
@@ -294,7 +301,13 @@ class UploadWorker:
                 result.duration_s,
             )
             # 3. Audit Logging
-            size = result.bytes_transferred if result.success else flac_path.stat().st_size
+            if result.success:
+                size = result.bytes_transferred
+            else:
+                try:
+                    size = flac_path.stat().st_size
+                except OSError:
+                    size = pre_upload_size
             upload_id = await log_upload_attempt(
                 session,
                 item.recording_id,
@@ -369,10 +382,7 @@ class UploadWorker:
 
             refused_in_a_row = 0
             self._refusals = []
-            managed_rclone = isinstance(RcloneClient, type) and isinstance(rclone, RcloneClient)
-            try:
-                if managed_rclone:
-                    await rclone.__aenter__()
+            async with rclone:
                 for item in pending:
                     if self._shutdown_event.is_set():
                         break
@@ -424,9 +434,6 @@ class UploadWorker:
                         if done and not choices:
                             self.stats.released_count += 1
                         await session.commit()
-            finally:
-                if managed_rclone:
-                    rclone.close()
 
             return True
 
