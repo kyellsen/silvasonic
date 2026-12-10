@@ -25,6 +25,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import errno
+import fcntl
 import grp
 import hashlib
 import importlib
@@ -42,6 +43,7 @@ import sys
 import tarfile
 import time
 import traceback
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +90,7 @@ _STATION_ENV_REL = "etc/silvasonic/station.env"
 _RELEASES_REL = "opt/silvasonic/releases"
 _CURRENT_REL = "opt/silvasonic/current"
 _PREVIOUS_REL = "opt/silvasonic/previous"
+_LOCK_REL = "run/silvasonic-install.lock"
 _RECORDER_UNIT_GLOB = "silvasonic-recorder@*.service"
 
 _HELP_EPILOG = """exit codes:
@@ -108,6 +111,66 @@ class InstallerError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.extra: dict[str, Any] = extra or {}
+
+
+@contextlib.contextmanager
+def _acquire_install_lock(root: Path) -> Generator[Path]:
+    """Hold one exclusive non-blocking lock outside the data root for the whole run."""
+    lock_path = root / _LOCK_REL
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink installer lock: {lock_path}")
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION, f"cannot open installer lock file {lock_path}: {exc}"
+        ) from exc
+
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InstallerError(
+                EXIT_PRECONDITION, f"installer lock path is not a regular file: {lock_path}"
+            )
+        if os.geteuid() == 0:
+            if st.st_uid != 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError as exc:
+            holder = "unknown"
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                raw = os.read(fd, 64).decode("utf-8", "replace").strip()
+                if raw:
+                    holder = raw
+            except OSError:
+                pass
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"another installer process holds {lock_path} (pid {holder})",
+                extra={"lock_file": str(lock_path), "holder_pid": holder},
+            ) from exc
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        os.fsync(fd)
+        yield lock_path
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.fsync(fd)
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1507,11 +1570,58 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     dry_run: bool = args.dry_run
     tarball_path: Path = args.tarball
     check_timeout_s: float = args.check_timeout
-    actions: list[str] = []
 
+    if dry_run:
+        return _cmd_install_unlocked(
+            root,
+            tarball_path=tarball_path,
+            check_timeout_s=check_timeout_s,
+            dry_run=True,
+        )
+
+    lock_path = root / _LOCK_REL
+    if lock_path.exists() or lock_path.is_symlink():
+        with _acquire_install_lock(root):
+            return _cmd_install_unlocked(
+                root,
+                tarball_path=tarball_path,
+                check_timeout_s=check_timeout_s,
+                dry_run=False,
+            )
+
+    # First run on a clean root: verify tarball in memory before creating the lock file
+    # so invalid tarballs leave zero bytes written under --root.
     env = read_station_env(root)
     owner = resolve_data_root_owner(root, env.data_root)
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
+    _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+
+    with _acquire_install_lock(root):
+        return _cmd_install_unlocked(
+            root,
+            tarball_path=tarball_path,
+            check_timeout_s=check_timeout_s,
+            dry_run=False,
+            preloaded=(env, owner, manifest, files, release_id),
+        )
+
+
+def _cmd_install_unlocked(
+    root: Path,
+    *,
+    tarball_path: Path,
+    check_timeout_s: float,
+    dry_run: bool,
+    preloaded: tuple[StationEnv, OwnerInfo, dict[str, Any], dict[str, bytes], str] | None = None,
+) -> dict[str, Any]:
+    actions: list[str] = []
+
+    if preloaded is not None:
+        env, owner, manifest, files, release_id = preloaded
+    else:
+        env = read_station_env(root)
+        owner = resolve_data_root_owner(root, env.data_root)
+        manifest, files, release_id = _read_and_verify_tarball(tarball_path)
 
     current_before = _read_symlink_release(root, _CURRENT_REL)
     previous_before = _read_symlink_release(root, _PREVIOUS_REL)
@@ -1725,89 +1835,97 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
     """Roll ``current`` back to ``previous``, reapply host files, and restart Recorders."""
     root: Path = args.root
     dry_run: bool = args.dry_run
-    env = read_station_env(root)
-    owner = resolve_data_root_owner(root, env.data_root)
-    actions: list[str] = []
-    info = _execute_rollback(
-        root,
-        env,
-        owner,
-        target_units=None,
-        check_timeout_s=args.check_timeout,
-        dry_run=dry_run,
-        actions=actions,
+    lock_cm: contextlib.AbstractContextManager[Any] = (
+        contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
     )
-    return {
-        "ok": True,
-        "command": "rollback",
-        "dry_run": dry_run,
-        **info,
-        "actions": actions,
-    }
+    with lock_cm:
+        env = read_station_env(root)
+        owner = resolve_data_root_owner(root, env.data_root)
+        actions: list[str] = []
+        info = _execute_rollback(
+            root,
+            env,
+            owner,
+            target_units=None,
+            check_timeout_s=args.check_timeout,
+            dry_run=dry_run,
+            actions=actions,
+        )
+        return {
+            "ok": True,
+            "command": "rollback",
+            "dry_run": dry_run,
+            **info,
+            "actions": actions,
+        }
 
 
 def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
     """Stop/disable units and remove host files outside ``/opt``; keep releases and data."""
     root: Path = args.root
     dry_run: bool = args.dry_run
-    actions: list[str] = []
+    lock_cm: contextlib.AbstractContextManager[Any] = (
+        contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
+    )
+    with lock_cm:
+        actions: list[str] = []
 
-    active_units = _list_recorder_units(states="active,activating,reloading")
-    for unit in active_units:
-        actions.append(f"run systemctl stop {unit}")
-        if not dry_run:
-            _run_tool(["systemctl", "stop", unit], check=False)
-
-    managed = _load_managed_host_files(root)
-    unit_names = [
-        Path(rel).name
-        for rel in managed
-        if rel.startswith("etc/systemd/system/") and not rel.endswith(".conf")
-    ]
-    for unit_name in unit_names:
-        actions.append(f"run systemctl disable {unit_name}")
-        if not dry_run:
-            _run_tool(["systemctl", "disable", unit_name], check=False)
-
-    removed: list[str] = []
-    for rel in sorted(managed):
-        target = root / rel
-        if target.exists() or target.is_symlink():
-            actions.append(f"remove {target}")
-            removed.append(rel)
+        active_units = _list_recorder_units(states="active,activating,reloading")
+        for unit in active_units:
+            actions.append(f"run systemctl stop {unit}")
             if not dry_run:
-                target.unlink()
+                _run_tool(["systemctl", "stop", unit], check=False)
 
-    dropin_dir = root / _DROPIN_DIR_REL
-    if dropin_dir.is_dir():
-        actions.append(f"rmdir {dropin_dir}")
-        if not dry_run:
-            with contextlib.suppress(OSError):
-                dropin_dir.rmdir()
+        managed = _load_managed_host_files(root)
+        unit_names = [
+            Path(rel).name
+            for rel in managed
+            if rel.startswith("etc/systemd/system/") and not rel.endswith(".conf")
+        ]
+        for unit_name in unit_names:
+            actions.append(f"run systemctl disable {unit_name}")
+            if not dry_run:
+                _run_tool(["systemctl", "disable", unit_name], check=False)
 
-    state_path = root / _MANAGED_STATE_REL
-    if state_path.exists():
-        actions.append(f"remove {state_path}")
-        if not dry_run:
-            state_path.unlink()
+        removed: list[str] = []
+        for rel in sorted(managed):
+            target = root / rel
+            if target.exists() or target.is_symlink():
+                actions.append(f"remove {target}")
+                removed.append(rel)
+                if not dry_run:
+                    target.unlink()
 
-    if removed or active_units:
-        actions.append("run systemctl daemon-reload")
-        actions.append("run udevadm control --reload")
-        if not dry_run:
-            _run_tool(["systemctl", "daemon-reload"], check=False)
-            _run_tool(["udevadm", "control", "--reload"], check=False)
+        dropin_dir = root / _DROPIN_DIR_REL
+        if dropin_dir.is_dir():
+            actions.append(f"rmdir {dropin_dir}")
+            if not dry_run:
+                with contextlib.suppress(OSError):
+                    dropin_dir.rmdir()
 
-    return {
-        "ok": True,
-        "command": "uninstall",
-        "dry_run": dry_run,
-        "stopped_units": active_units,
-        "removed_host_files": removed,
-        "releases_kept": True,
-        "data_kept": True,
-        "actions": actions,
-    }
+        state_path = root / _MANAGED_STATE_REL
+        if state_path.exists():
+            actions.append(f"remove {state_path}")
+            if not dry_run:
+                state_path.unlink()
+
+        if removed or active_units:
+            actions.append("run systemctl daemon-reload")
+            actions.append("run udevadm control --reload")
+            if not dry_run:
+                _run_tool(["systemctl", "daemon-reload"], check=False)
+                _run_tool(["udevadm", "control", "--reload"], check=False)
+
+        return {
+            "ok": True,
+            "command": "uninstall",
+            "dry_run": dry_run,
+            "stopped_units": active_units,
+            "removed_host_files": removed,
+            "releases_kept": True,
+            "data_kept": True,
+            "actions": actions,
+        }
 
 
 def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
@@ -1878,57 +1996,61 @@ def cmd_prune(args: argparse.Namespace) -> dict[str, Any]:
     if keep < 1:
         raise InstallerError(EXIT_USAGE, "--keep must be >= 1")
 
-    releases_root = root / _RELEASES_REL
-    protected = {
-        rid
-        for rid in (
-            _read_symlink_release(root, _CURRENT_REL),
-            _read_symlink_release(root, _PREVIOUS_REL),
-        )
-        if rid is not None
-    }
-    actions: list[str] = []
-    if not releases_root.is_dir():
+    lock_cm: contextlib.AbstractContextManager[Any] = (
+        contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
+    )
+    with lock_cm:
+        releases_root = root / _RELEASES_REL
+        protected = {
+            rid
+            for rid in (
+                _read_symlink_release(root, _CURRENT_REL),
+                _read_symlink_release(root, _PREVIOUS_REL),
+            )
+            if rid is not None
+        }
+        actions: list[str] = []
+        if not releases_root.is_dir():
+            return {
+                "ok": True,
+                "command": "prune",
+                "dry_run": dry_run,
+                "removed": [],
+                "kept": [],
+                "actions": actions,
+            }
+
+        candidates: list[tuple[float, str, Path]] = []
+        for entry in releases_root.iterdir():
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            candidates.append((entry.stat().st_mtime, entry.name, entry))
+        # Newest first
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        kept_by_count = {name for _, name, _ in candidates[:keep]}
+        keep_set = kept_by_count | protected
+
+        removed: list[str] = []
+        kept: list[str] = []
+        for _, name, path in candidates:
+            if name in keep_set:
+                kept.append(name)
+            else:
+                actions.append(f"rmtree {path}")
+                removed.append(name)
+                if not dry_run:
+                    shutil.rmtree(path)
+
         return {
             "ok": True,
             "command": "prune",
             "dry_run": dry_run,
-            "removed": [],
-            "kept": [],
+            "kept": sorted(kept),
+            "removed": sorted(removed),
+            "protected": sorted(protected),
             "actions": actions,
         }
-
-    candidates: list[tuple[float, str, Path]] = []
-    for entry in releases_root.iterdir():
-        if not entry.is_dir() or entry.name.startswith("."):
-            continue
-        candidates.append((entry.stat().st_mtime, entry.name, entry))
-    # Newest first
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-    kept_by_count = {name for _, name, _ in candidates[:keep]}
-    keep_set = kept_by_count | protected
-
-    removed: list[str] = []
-    kept: list[str] = []
-    for _, name, path in candidates:
-        if name in keep_set:
-            kept.append(name)
-        else:
-            actions.append(f"rmtree {path}")
-            removed.append(name)
-            if not dry_run:
-                shutil.rmtree(path)
-
-    return {
-        "ok": True,
-        "command": "prune",
-        "dry_run": dry_run,
-        "kept": sorted(kept),
-        "removed": sorted(removed),
-        "protected": sorted(protected),
-        "actions": actions,
-    }
 
 
 def build_parser() -> argparse.ArgumentParser:
