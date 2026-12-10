@@ -31,7 +31,9 @@ class _Clock:
 
 
 def _load_golden(name: str) -> HeartbeatPayload:
-    return HeartbeatPayload.model_validate_json((STATUS_EXAMPLES / name).read_text(encoding="utf-8"))
+    return HeartbeatPayload.model_validate_json(
+        (STATUS_EXAMPLES / name).read_text(encoding="utf-8")
+    )
 
 
 @pytest.mark.unit
@@ -51,7 +53,9 @@ class TestRustRecorderStatusMapping:
         assert "restart_limit" not in activity.model_dump(mode="json")
         assert activity.failure_reason is None
         assert activity.last_segment_at == last_seg
-        assert clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is True
+        assert (
+            clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is True
+        )
 
     def test_golden_standby_device_missing_maps_to_failed(self) -> None:
         beat = _load_golden("valid_recorder_rust_standby.json")
@@ -63,7 +67,9 @@ class TestRustRecorderStatusMapping:
         assert activity.restart_count == 1  # start_count 2 -> 1 restart
         assert activity.restart_limit is None
         assert activity.failure_reason == "device_missing"
-        assert clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is True
+        assert (
+            clock_synced(Heartbeats(available=True, by_instance={beat.instance_id: beat})) is True
+        )
 
     def test_golden_stopped_stall_maps_to_failed_and_unsynced_clock(self) -> None:
         beat = _load_golden("valid_recorder_rust_stopped.json")
@@ -95,7 +101,11 @@ class TestRustRecorderStatusMapping:
             service="recorder",
             instance_id="0869-0389-00000000CAFE",
             timestamp=1_798_785_000.0,
-            health={"status": "ok" if reason == "no_config" else "error", "live": True, "components": {}},
+            health={
+                "status": "ok" if reason == "no_config" else "error",
+                "live": True,
+                "components": {},
+            },
             activity="standby",
             meta={},
             recorder=RecorderStatus(
