@@ -693,8 +693,10 @@ pub fn run_lifecycle_with_hooks(
                         let h = thread::Builder::new()
                             .name("silva-journal-chk".to_string())
                             .spawn(move || {
+                                // Lower priority of this background thread to absolute nice +10
+                                // (matching silva-sync-chk, independent of systemd Nice=-10).
                                 unsafe {
-                                    libc::nice(10);
+                                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                                 }
                                 if let Err(err) = complete_last_run_journal_counted(
                                     &ws_j,
