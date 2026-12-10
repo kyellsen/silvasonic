@@ -35,7 +35,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 
 DEFAULT_MEMORY_MAX = "8G"
@@ -338,13 +338,20 @@ def _report(stage: str, returncode: int, reason: str) -> None:
         print(f"\033[91m❌ {stage} was ended by a signal (exit {returncode}).\033[0m")
 
 
-def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.CompletedProcess[bytes]:
+def run_capped(
+    cmd: list[str],
+    *,
+    stage: str,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """Run ``cmd`` for ``stage``, capped where possible, and end all it started.
 
     Args:
         cmd: The command, e.g. a pytest invocation.
         stage: A label such as ``Unit Tests``; it names the scope.
         cwd: The working directory.
+        env: Optional environment mapping for the child process.
 
     Returns:
         The completed process; its return code is the command's.
@@ -358,7 +365,10 @@ def run_capped(cmd: list[str], *, stage: str, cwd: Path) -> subprocess.Completed
         # In a scope the stage stays in the terminal's process group and gets
         # Ctrl-C itself; without one it leads a group of its own.
         try:
-            proc = subprocess.Popen(argv, cwd=cwd, start_new_session=not capped)
+            if env is None:
+                proc = subprocess.Popen(argv, cwd=cwd, start_new_session=not capped)
+            else:
+                proc = subprocess.Popen(argv, cwd=cwd, env=dict(env), start_new_session=not capped)
         except BaseException:
             # Nothing started; a signal held meanwhile ends the script, not the error.
             gate.release()
