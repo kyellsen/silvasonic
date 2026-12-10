@@ -1365,3 +1365,61 @@ test("a failed GET /alerts refresh shows the age of what is still displayed when
   await expect(strip).toBeVisible();
   await expect(strip.getByTestId("query-stale")).toHaveCount(0);
 });
+
+test("transient 503 database_busy and calm problems on GET /alerts render as calm status, not role=alert", async ({
+  page,
+}) => {
+  let busyAttempts = 0;
+  await playBack(page, reported);
+  await page.route("**/api/v1/alerts*", async (route) => {
+    busyAttempts += 1;
+    // Respond with 503 database_busy for the first attempts, then recover.
+    if (busyAttempts <= 2) {
+      await route.fulfill({
+        status: 503,
+        headers: { "Retry-After": "1" },
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#database_busy",
+          title: "Database busy",
+          status: 503,
+          code: "database_busy",
+          detail: "SQLite busy",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("query-busy")).toBeVisible();
+  await expect(page.getByTestId("query-busy")).toHaveAttribute("role", "status");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  // Recovers automatically once Retry-After fires and clears the busy notice.
+  await expect(page.getByTestId("query-busy")).toHaveCount(0, { timeout: 5_000 });
+
+  // Calm schema mismatch renders role="status" (query-calm), not role="alert".
+  await page.unroute("**/api/v1/alerts*");
+  await page.route("**/api/v1/alerts*", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#database_schema_mismatch",
+        title: "Database schema mismatch",
+        status: 503,
+        code: "database_schema_mismatch",
+        detail: "migration required",
+      }),
+    }),
+  );
+  await page.reload();
+  await expect(page.getByTestId("query-calm")).toBeVisible();
+  await expect(page.getByTestId("query-calm")).toHaveAttribute("role", "status");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
