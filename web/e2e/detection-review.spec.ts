@@ -764,3 +764,133 @@ test("switching detections while a review PATCH is in flight keeps the newly sel
   await expect(details.getByTestId("review-notice")).toHaveCount(0);
   await expect(details.getByTestId("review-note")).toHaveValue("");
 });
+
+test("typing in SpeciesPicker while a species search is in flight does not flash an unreachable alert", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await setupReviewApi(page, { writesEnabled: true });
+
+  let notifyInitialStarted: (() => void) | null = null;
+  const initialStarted = new Promise<void>((resolve) => {
+    notifyInitialStarted = resolve;
+  });
+
+  await page.route("**/api/v1/species?*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("detected") !== "false") {
+      await route.fallback();
+      return;
+    }
+    const q = url.searchParams.get("q")?.toLowerCase() ?? "";
+    if (q === "") {
+      notifyInitialStarted?.();
+      notifyInitialStarted = null;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    const items = recorded.species.season.items
+      .filter(
+        (item) =>
+          q === "" ||
+          item.common_name.toLowerCase().includes(q) ||
+          item.scientific_name.toLowerCase().includes(q),
+      )
+      .sort((a, b) => a.common_name.localeCompare(b.common_name, "en"));
+    await route.fulfill({ status: 200, json: { items, next_cursor: null } });
+  });
+
+  await page.goto("/discover?range=season");
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __pickerAlerts: string[] }).__pickerAlerts = seen;
+    const observer = new MutationObserver(() => {
+      const picker = document.querySelector('[data-testid="species-picker"]');
+      if (!picker) return;
+      for (const alert of picker.querySelectorAll('[role="alert"]')) {
+        const text = alert.textContent?.trim() ?? "";
+        if (text && !seen.includes(text)) seen.push(text);
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await rows.first().click();
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-correct").click();
+  await initialStarted;
+
+  // Type while the initial /species request is still in flight; aborting it must not flash an alert.
+  await details.getByTestId("review-species-search").fill("black");
+  await expect(details.getByRole("option")).toHaveCount(2);
+
+  const alerts = await page.evaluate(
+    () => (window as unknown as { __pickerAlerts: string[] }).__pickerAlerts,
+  );
+  expect(alerts).toEqual([]);
+});
+
+test("SpeciesPicker keeps ARIA attributes accurate when empty and scrolls keyboard highlight into view", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await setupReviewApi(page, { writesEnabled: true });
+
+  const template = recorded.species.season.items[0];
+  if (!template) throw new Error("expected recorded species");
+  const manySpecies: Schemas["Species"][] = Array.from({ length: 15 }, (_, index) => ({
+    ...template,
+    id: `species-${String(index + 1).padStart(2, "0")}`,
+    common_name: `Test Bird ${String(index + 1).padStart(2, "0")}`,
+    scientific_name: `Avis testus ${String(index + 1).padStart(2, "0")}`,
+  }));
+
+  await page.route("**/api/v1/species?*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("detected") !== "false") {
+      await route.fallback();
+      return;
+    }
+    const q = url.searchParams.get("q")?.toLowerCase() ?? "";
+    const items = manySpecies.filter(
+      (item) =>
+        q === "" ||
+        item.common_name.toLowerCase().includes(q) ||
+        item.scientific_name.toLowerCase().includes(q),
+    );
+    await route.fulfill({ status: 200, json: { items, next_cursor: null } });
+  });
+
+  await page.goto("/discover?range=season");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await rows.first().click();
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-correct").click();
+
+  const search = details.getByTestId("review-species-search");
+  const options = details.getByRole("option");
+  await expect(options).toHaveCount(15);
+  await expect(search).toHaveAttribute("aria-expanded", "true");
+  await expect(search).toHaveAttribute("aria-controls", "review-species-listbox");
+
+  // Move keyboard highlight to the last item; the scroll box must keep it in view.
+  await search.focus();
+  for (let step = 0; step < 14; step += 1) {
+    await search.press("ArrowDown");
+  }
+  const inView = await details.getByTestId("review-species-options").evaluate((listbox) => {
+    const items = listbox.querySelectorAll('[data-testid="review-species-option"]');
+    const last = items.item(items.length - 1);
+    if (!last) return false;
+    const box = listbox.getBoundingClientRect();
+    const item = last.getBoundingClientRect();
+    return item.top >= box.top - 1 && item.bottom <= box.bottom + 1;
+  });
+  expect(inView).toBe(true);
+
+  // Empty search results unmount the listbox: aria-expanded becomes false with no dangling aria-controls.
+  await search.fill("no-matching-species");
+  await expect(details.getByTestId("review-species-none")).toBeVisible();
+  await expect(search).toHaveAttribute("aria-expanded", "false");
+  await expect(search).not.toHaveAttribute("aria-controls", /.+/);
+});
