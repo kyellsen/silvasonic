@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import secrets
 import sqlite3
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,6 +37,7 @@ from silvasonic.api.auth.crypto import generate_device_id, hash_password, hash_t
 from silvasonic.api.auth.throttle import (
     ACCOUNT_LIMIT,
     IP_LIMIT,
+    NEW_ACCOUNT_KEY_BUDGET,
     SETUP_GLOBAL_LIMIT,
     SETUP_IP_LIMIT,
     THROTTLE_WINDOW,
@@ -767,3 +770,168 @@ class TestAtomicThrottleConcurrencyAndBounds:
                 r.scope for r in (await db.execute(select(AuthThrottle))).scalars().all()
             ]
         assert "account" in remaining_scopes
+
+    async def test_overflow_to_new_row_transition_caps_account_at_10_guesses_per_window(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Guesses via overflow cannot be doubled by a new account row 11 s later (L-2)."""
+        _, _, writers = db_pair
+
+        # 1. Fill all 63 rotating-username budget slots at T0.
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+            await acquire_login_throttle(
+                writers,
+                username=f"noise-a-{idx:03d}",
+                user_id=None,
+                client_ip=None,
+                now=T0,
+            )
+
+        # At T0 + 14m50s, 10 guesses for victim land in the shared overflow bucket.
+        t_before = T0 + THROTTLE_WINDOW - timedelta(seconds=10)
+        guesses = 0
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers, username="victim", user_id=None, client_ip=None, now=t_before
+            )
+            guesses += 1
+
+        # 11 seconds later (T0 + 15m01s), T0's 63 noise rows have aged out, but victim already
+        # spent 10 guesses inside the last 15 minutes and MUST still be rate-limited!
+        t_after = T0 + THROTTLE_WINDOW + timedelta(seconds=1)
+        for _ in range(ACCOUNT_LIMIT):
+            try:
+                await acquire_login_throttle(
+                    writers, username="victim", user_id=None, client_ip=None, now=t_after
+                )
+                guesses += 1
+            except ApiError as exc:
+                assert exc.status == 429
+                break
+        assert guesses == ACCOUNT_LIMIT
+
+        # 2. Partial-overflow variant: 6 guesses via overflow + attempts 11 s later <= 10 total.
+        t1 = T0 + timedelta(hours=1)
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+            await acquire_login_throttle(
+                writers,
+                username=f"noise-b-{idx:03d}",
+                user_id=None,
+                client_ip=None,
+                now=t1,
+            )
+        t1_before = t1 + THROTTLE_WINDOW - timedelta(seconds=10)
+        partial_guesses = 0
+        for _ in range(6):
+            await acquire_login_throttle(
+                writers, username="victim-partial", user_id=None, client_ip=None, now=t1_before
+            )
+            partial_guesses += 1
+        t1_after = t1 + THROTTLE_WINDOW + timedelta(seconds=1)
+        for _ in range(ACCOUNT_LIMIT):
+            try:
+                await acquire_login_throttle(
+                    writers,
+                    username="victim-partial",
+                    user_id=None,
+                    client_ip=None,
+                    now=t1_after,
+                )
+                partial_guesses += 1
+            except ApiError as exc:
+                assert exc.status == 429
+                break
+        assert partial_guesses == ACCOUNT_LIMIT
+
+    async def test_successful_signins_never_exhaust_new_account_budget(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+    ) -> None:
+        """Successful sign-ins return budget slots so normal logins never hit overflow (L-3)."""
+        db_path, _, writers = db_pair
+
+        # 73 sequential successful sign-ins for distinct accounts leave 0 rows and no overflow.
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET + 10):
+            lease = await acquire_login_throttle(
+                writers,
+                username=f"good-user-{idx:03d}",
+                user_id=None,
+                client_ip=None,
+                now=T0,
+            )
+            await release_throttle_lease(writers, lease, now=T0)
+
+        con = sqlite3.connect(db_path)
+        try:
+            assert con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0] == 0
+        finally:
+            con.close()
+
+        # Next distinct user gets its OWN account row, not the shared overflow bucket.
+        fresh_lease = await acquire_login_throttle(
+            writers, username="fresh-user-after-successes", user_id=None, client_ip=None, now=T0
+        )
+        assert fresh_lease.recorded_keys == (hash_token("account:fresh-user-after-successes"),)
+
+    async def test_process_restart_cannot_double_rotating_username_row_cap(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """A fresh process inherits the active 15-min rotating-username bound from SQLite (L-3)."""
+        restart_db = tmp_path / "restart_throttle.db"
+        helper_code = (
+            "import asyncio, sys\n"
+            "from datetime import UTC, datetime\n"
+            "from pathlib import Path\n"
+            "from sqlalchemy.ext.asyncio import async_sessionmaker\n"
+            "from silvasonic.api.auth.throttle import (\n"
+            "    NEW_ACCOUNT_KEY_BUDGET, acquire_login_throttle,\n"
+            ")\n"
+            "from silvasonic.core.database.session import create_station_engine\n"
+            "async def main() -> None:\n"
+            "    engine = create_station_engine(Path(sys.argv[1]))\n"
+            "    writers = async_sessionmaker(engine, expire_on_commit=False)\n"
+            "    t0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)\n"
+            "    try:\n"
+            "        for idx in range(NEW_ACCOUNT_KEY_BUDGET):\n"
+            "            await acquire_login_throttle(\n"
+            "                writers, username=f'pre-restart-{idx:03d}', now=t0\n"
+            "            )\n"
+            "    finally:\n"
+            "        await engine.dispose()\n"
+            "asyncio.run(main())\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", helper_code, str(restart_db)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        # Parent process has fresh in-process state (simulating API restart).
+        restart_engine = create_station_engine(restart_db)
+        restart_writers = async_sessionmaker(restart_engine, expire_on_commit=False)
+        try:
+            for idx in range(100):
+                try:
+                    await acquire_login_throttle(
+                        restart_writers,
+                        username=f"post-restart-{idx:03d}",
+                        user_id=None,
+                        client_ip=None,
+                        now=T0 + timedelta(seconds=10),
+                    )
+                except ApiError as exc:
+                    assert exc.status == 429
+        finally:
+            await restart_engine.dispose()
+
+        con = sqlite3.connect(restart_db)
+        try:
+            row_count = con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0]
+        finally:
+            con.close()
+        assert row_count <= NEW_ACCOUNT_KEY_BUDGET + 1, (
+            f"Process restart doubled auth_throttle rows to {row_count}"
+        )
