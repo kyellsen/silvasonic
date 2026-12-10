@@ -64,6 +64,31 @@ def notify_socket() -> Iterator[tuple[socket.socket, str]]:
             yield server, sock_path
 
 
+def _listening_tcp_ports_proc() -> set[int]:
+    """Return all TCP ports currently in LISTEN (0A) state from ``/proc/net/tcp*``."""
+    ports: set[int] = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if not table.is_file():
+            continue
+        for line in table.read_text(encoding="utf-8").splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 4 and fields[3] == "0A":
+                ports.add(int(fields[1].rsplit(":", 1)[1], 16))
+    return ports
+
+
+def _process_listening_sockets() -> set[tuple[str, int]] | None:
+    """Return this process's listening inet sockets, or ``None`` if restricted by procfs."""
+    try:
+        return {
+            (conn.laddr.ip, conn.laddr.port)
+            for conn in psutil.Process(os.getpid()).net_connections(kind="inet")
+            if conn.status == psutil.CONN_LISTEN
+        }
+    except psutil.AccessDenied:
+        return None
+
+
 @pytest.mark.integration
 class TestNativeServiceContext:
     """End-to-end native runtime guarantees with zero containers and zero Redis."""
@@ -77,12 +102,7 @@ class TestNativeServiceContext:
         monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
         monkeypatch.delenv("WATCHDOG_USEC", raising=False)
 
-        proc = psutil.Process(os.getpid())
-        before = {
-            (conn.laddr.ip, conn.laddr.port)
-            for conn in proc.net_connections(kind="inet")
-            if conn.status == psutil.CONN_LISTEN
-        }
+        before_proc = _process_listening_sockets()
 
         async with ServiceContext(
             service_name="controller",
@@ -91,17 +111,38 @@ class TestNativeServiceContext:
             redis_url="",
             heartbeat_interval=5.0,
         ) as ctx:
-            during = {
-                (conn.laddr.ip, conn.laddr.port)
-                for conn in proc.net_connections(kind="inet")
-                if conn.status == psutil.CONN_LISTEN
-            }
-            assert during - before == set()
+            during_proc = _process_listening_sockets()
+            if before_proc is not None and during_proc is not None:
+                assert during_proc - before_proc == set()
+            assert port not in _listening_tcp_ports_proc()
             assert ctx._health_server is None
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
                 client.settimeout(0.5)
                 with pytest.raises(OSError):
                     client.connect(("127.0.0.1", port))
+            # Binding the exact port succeeds while the service runs, proving it is unbound.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_unbound:
+                verify_unbound.bind(("0.0.0.0", port))
+
+    async def test_health_http_enabled_by_default_binds_health_port(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Positive control for E-5: default behavior still listens on service_port."""
+        port = _free_tcp_port()
+        monkeypatch.delenv("SILVASONIC_HEALTH_HTTP_ENABLED", raising=False)
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path))
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        monkeypatch.delenv("WATCHDOG_USEC", raising=False)
+
+        async with ServiceContext(
+            service_name="controller",
+            service_port=port,
+            instance_id="controller",
+            redis_url="",
+            heartbeat_interval=5.0,
+        ) as ctx:
+            assert ctx._health_server is not None
+            assert port in _listening_tcp_ports_proc()
 
     async def test_status_file_with_version_and_zero_redis_attempts_explicit_empty_url(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

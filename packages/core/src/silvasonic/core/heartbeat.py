@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -34,6 +35,9 @@ from silvasonic.core.schemas.status import (
 )
 
 logger = structlog.get_logger()
+
+#: Environment variable naming the deployed release identifier (ADR-0042, B-5a).
+RELEASE_VERSION_ENV = "SILVASONIC_RELEASE_VERSION"
 
 # The payload and its timing live in ``silvasonic.core.schemas.status``, the
 # one schema of writers and readers; they stay importable from here.
@@ -81,6 +85,7 @@ class HeartbeatPublisher:
         channel: str = "silvasonic:status",
         interval: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         status_file: StatusFileWriter | None = None,
+        version: str | None = None,
     ) -> None:
         """Initialize the heartbeat publisher."""
         self._redis = redis
@@ -89,6 +94,7 @@ class HeartbeatPublisher:
         self._instance_id = instance_id
         self._channel = channel
         self._interval = interval
+        self._version = version.strip() if version is not None else None
         self._task: asyncio.Task[None] | None = None
         self._health_fn: StatusProvider | None = None
         self._meta_fn: StatusProvider | None = None
@@ -141,6 +147,11 @@ class HeartbeatPublisher:
             except Exception:
                 logger.debug("meta_provider_failed", exc_info=True)
 
+        version = self._version
+        if version is None:
+            raw_version = os.environ.get(RELEASE_VERSION_ENV, "").strip()
+            version = raw_version or None
+
         return HeartbeatPayload(
             service=self._service_name,
             instance_id=self._instance_id,
@@ -149,6 +160,7 @@ class HeartbeatPublisher:
             activity=self._activity,
             meta=meta,
             interval_s=self._interval,
+            version=version,
         )
 
     async def publish_once(self, resources: dict[str, Any]) -> None:
@@ -160,7 +172,7 @@ class HeartbeatPublisher:
         2. ``PUBLISH silvasonic:status <payload>``
         """
         payload = self._build_payload(resources)
-        json_payload = json.dumps(payload.model_dump())
+        json_payload = json.dumps(payload.model_dump(exclude_none=True))
         if self._status_file is not None:
             # The writer logs its own OS errors; anything else must not cost
             # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
@@ -178,8 +190,17 @@ class HeartbeatPublisher:
         except Exception as exc:
             logger.warning("heartbeat_publish_failed", error=str(exc))
 
-    async def _loop(self, resource_collector: ResourceCollectorProtocol) -> None:
+    async def _loop(
+        self,
+        resource_collector: ResourceCollectorProtocol,
+        *,
+        initial_delay: float = 0.0,
+    ) -> None:
         """Internal heartbeat loop."""
+        if initial_delay > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=initial_delay)
+            self._wake.clear()
         while True:
             try:
                 resources = resource_collector.collect()
@@ -192,16 +213,26 @@ class HeartbeatPublisher:
                 await asyncio.wait_for(self._wake.wait(), timeout=self._interval)
             self._wake.clear()
 
-    def start(self, resource_collector: ResourceCollectorProtocol) -> asyncio.Task[None]:
+    def start(
+        self,
+        resource_collector: ResourceCollectorProtocol,
+        *,
+        initial_delay: float = 0.0,
+    ) -> asyncio.Task[None]:
         """Start the heartbeat loop as a background async task.
 
         Args:
             resource_collector: A ``ResourceCollector`` instance.
+            initial_delay: Optional seconds to wait before the first loop
+                iteration (used when the caller already published an initial
+                heartbeat synchronously before starting the loop).
 
         Returns:
             The background asyncio.Task.
         """
-        self._task = asyncio.create_task(self._loop(resource_collector))
+        self._task = asyncio.create_task(
+            self._loop(resource_collector, initial_delay=initial_delay)
+        )
         return self._task
 
     async def stop(self) -> None:
