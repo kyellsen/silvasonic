@@ -3157,6 +3157,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0053: Environmental Data Model and Sources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -3758,6 +3786,34 @@
     
   
     Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/milestones/milestone_1_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.2.0
   
 
     
@@ -4604,39 +4660,47 @@
 
 <h1 id="weather">Weather<a class="headerlink" href="#weather" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> planned - Not implemented · <strong>Tier:</strong> 2 · <strong>Instances:</strong> Single</p>
+<p><strong>Status:</strong> planned - Not implemented · <strong>Tier:</strong> 2 · <strong>Instances:</strong> Single (a job a timer starts, no long-running process)</p>
 <p>[!WARNING]
 <strong>Docs-as-Code Trap:</strong>
 This is a temporary <strong>Planning Document</strong>. When the service is implemented, do <strong>NOT</strong> copy this file into the source code as its <code>README.md</code>!
-Instead, strictly follow the rules in <code>docs/STRUCTURE.md</code> for Service READMEs (no paraphrased endpoints, no DB tables). Once implemented, this file must be replaced by an abstract link-stub.</p>
+Instead, strictly follow the format in <code>../../services/_template_readme.md</code> and the rules in <code>docs/STRUCTURE.md</code>. Once implemented, this file must be replaced by an abstract link-stub.</p>
 </blockquote>
-<p><strong>TO-BE:</strong> Environmental data service that downloads weather observations from external APIs and local sensors, stores them in the database, and enables correlation of acoustic activity with environmental conditions.</p>
+<p><strong>TO-BE:</strong> A job that fetches the measurements of the nearest weather stations for the station's coordinate and stores them in the station's database, so that acoustic activity can be read against the conditions it happened in.</p>
+<p>The decisions behind this page are in <a href="../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a>, which is <em>Proposed</em>: the data model, the write contract, the sources, the language and the runtime. The tasks are in <a href="../../development/milestones/milestone_1_2_0/">Milestone v1.2.0</a>. This page says what the service is and where its edges are; it repeats neither.</p>
 <hr />
 <h2 id="1-the-problem-the-gap">1. The Problem / The Gap<a class="headerlink" href="#1-the-problem-the-gap" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>No Environmental Context:</strong> Without weather data, acoustic recordings exist in isolation. It is impossible to correlate species activity with temperature, humidity, wind speed, or barometric pressure.</li>
-<li><strong>Manual Data Integration:</strong> Researchers must manually download weather data from third-party sources and align timestamps — a tedious and error-prone process.</li>
+<li><strong>Recordings without their conditions.</strong> Whether bats fly depends on temperature, wind and rain. A night without detections means one thing in calm weather and another in a storm, and nothing on the station says which it was.</li>
+<li><strong>Rain and wind are noise.</strong> They mask calls and cause false detections. Without the conditions, a detection during a downpour counts like any other.</li>
+<li><strong>Aligning by hand.</strong> Today a researcher downloads the data of a weather service and aligns its timestamps with the detections, with every time-zone mistake that invites.</li>
 </ul>
 <h2 id="2-user-benefit">2. User Benefit<a class="headerlink" href="#2-user-benefit" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Automated Enrichment:</strong> Weather data is automatically fetched and stored alongside recordings, enabling queries like "Show all BirdNET detections during rain events."</li>
-<li><strong>Behavioral Insights:</strong> Correlate dawn chorus timing with sunrise, bat activity with moonphase, or silence periods with approaching storms.</li>
+<li><strong>Detections with their weather:</strong> "the bat passes of this month against the temperature at dusk", "every detection made during rain".</li>
+<li><strong>The conditions at the station now</strong> on the dashboard, with the source of each value and its age.</li>
+<li><strong>A year that was recorded before weather was switched on</strong> gets its weather afterwards, because a weather service's measurements can be fetched again at any time.</li>
+<li><strong>Measured values, with their origin:</strong> the weather station, its distance and the attribution its licence asks for.</li>
 </ul>
 <h2 id="3-core-responsibilities">3. Core Responsibilities<a class="headerlink" href="#3-core-responsibilities" title="Permanent link">&para;</a></h2>
+<p>The service owns the fetch from weather services. It does not own the data model, the write path or the API: those are core's and the API service's, and every other origin of environmental values uses them too (<a href="../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> §2.3, §2.4).</p>
 <h3 id="inputs">Inputs<a class="headerlink" href="#inputs" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>External APIs:</strong> Periodic polling of weather data providers (e.g., OpenMeteo, DWD Open Data) for the station's geographic coordinates.</li>
-<li><strong>Local Sensors (Future):</strong> Reads from BME680 (temperature, humidity, pressure, VOC) or SPS30 (particulate matter) via I²C/SPI if hardware is connected (see <a href="#">Future Ideas</a>).</li>
+<li><strong>The station's coordinate</strong> from the <code>station</code> settings. Without one the job does nothing and says so in its status.</li>
+<li><strong>The module switch <code>weather</code></strong> and the <code>weather</code> settings section: which provider, which datasets.</li>
+<li><strong>A weather service's open data over HTTPS.</strong> First the DWD's 10-minute station measurements, through the library wetterdienst.</li>
+<li><strong>The newest value already stored</strong>, read from the database. It is the only memory the job has.</li>
 </ul>
 <h3 id="processing">Processing<a class="headerlink" href="#processing" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Data Normalization:</strong> Converts provider-specific formats to the canonical <code>weather_observations</code> table schema.</li>
-<li><strong>Deduplication:</strong> Ensures no duplicate observations for the same timestamp and source.</li>
+<li><strong>Choose the sources:</strong> for each dataset the nearest weather station whose record covers the window.</li>
+<li><strong>Fetch the window:</strong> each hour the values since the last stored one, each day the last days again (the service replaces unchecked values by checked ones), after a time offline everything since the last stored value. One command fetches any window.</li>
+<li><strong>Map to the catalogue:</strong> each parameter of the provider becomes a quantity of the catalogue in its storage unit, with its interval, its aggregation and its height. A parameter without a mapping stops the run instead of being stored under a guess.</li>
 </ul>
 <h3 id="outputs">Outputs<a class="headerlink" href="#outputs" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Database Rows:</strong> INSERTs into the <code>weather_observations</code> table (keyed by observation time and source).</li>
-<li><strong>Redis Heartbeats:</strong> Via <code>SilvaService</code> base class (ADR-0019).</li>
+<li><strong>Batches of observations</strong>, handed to core's writer with the record of the fetch. The job writes no table itself.</li>
+<li><strong>A status file</strong>, like every service (<a href="../../adr/0041-service-status-and-logs-without-redis/">ADR-0041</a>): last run, last value, the sources in use, the last error.</li>
 </ul>
 <h2 id="4-operational-constraints-rules">4. Operational Constraints &amp; Rules<a class="headerlink" href="#4-operational-constraints-rules" title="Permanent link">&para;</a></h2>
 <table>
@@ -4649,105 +4713,76 @@ Instead, strictly follow the rules in <code>docs/STRUCTURE.md</code> for Service
 <tbody>
 <tr>
 <td><strong>Immutable</strong></td>
-<td>Yes — config at startup, restart to reconfigure (ADR-0019)</td>
+<td>Yes — each run reads the settings at its start (<a href="../../adr/0019-unified-service-infrastructure/">ADR-0019</a>)</td>
 </tr>
 <tr>
 <td><strong>DB Access</strong></td>
-<td>Yes — writes <code>weather_observations</code> table, reads <code>settings</code></td>
+<td>Yes — reads <code>settings</code>, writes observations through core's writer only</td>
 </tr>
 <tr>
 <td><strong>Concurrency</strong></td>
-<td>Async event loop, periodic fetch (e.g., every 5–15 min)</td>
+<td>One run at a time; a run that is still going when the next is due is not started twice</td>
 </tr>
 <tr>
 <td><strong>State</strong></td>
-<td>Stateless — last-fetched timestamp derived from DB</td>
+<td>Stateless — what to fetch next follows from the database</td>
 </tr>
 <tr>
 <td><strong>Privileges</strong></td>
-<td>Rootless (ADR-0007)</td>
+<td>Rootless, no hardware (<a href="../../adr/0007-rootless-os-compliance/">ADR-0007</a>)</td>
 </tr>
 <tr>
 <td><strong>Resources</strong></td>
-<td>Low — infrequent HTTP requests, minimal CPU</td>
+<td>Seconds of work an hour; about 170 MB at its peak while the library is loaded (measured on a laptop, not yet on the reference station)</td>
 </tr>
 <tr>
 <td><strong>QoS Priority</strong></td>
-<td><code>oom_score_adj=500</code> — expendable analysis service</td>
+<td>Expendable, in the order of an analysis worker; the limit and the value live with the other limits (<a href="../../adr/0020-resource-limits-qos/">ADR-0020</a>)</td>
 </tr>
 </tbody>
 </table>
+<ul>
+<li><strong>Recording comes first.</strong> The job never runs in the Recorder, holds no database lock longer than one short write, and a weather service that does not answer costs one run.</li>
+<li><strong>No network, no weather.</strong> A station without a connection stores nothing and catches up when it has one.</li>
+<li><strong>Nothing is written to the storage medium but the database.</strong> The library's file cache is kept off it; a station may run from an SD card.</li>
+</ul>
 <h2 id="5-configuration-environment">5. Configuration &amp; Environment<a class="headerlink" href="#5-configuration-environment" title="Permanent link">&para;</a></h2>
-<table>
-<thead>
-<tr>
-<th>Variable / Mount</th>
-<th>Description</th>
-<th>Default / Example</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>SILVASONIC_WEATHER_PORT</code></td>
-<td>Internal health endpoint</td>
-<td><code>9500</code></td>
-</tr>
-<tr>
-<td><code>SILVASONIC_WEATHER_PROVIDER</code></td>
-<td>API provider</td>
-<td><code>openmeteo</code></td>
-</tr>
-<tr>
-<td><code>SILVASONIC_WEATHER_LATITUDE</code></td>
-<td>Station latitude</td>
-<td><code>51.9607</code></td>
-</tr>
-<tr>
-<td><code>SILVASONIC_WEATHER_LONGITUDE</code></td>
-<td>Station longitude</td>
-<td><code>7.6261</code></td>
-</tr>
-<tr>
-<td><code>SILVASONIC_WEATHER_POLL_INTERVAL</code></td>
-<td>Seconds between fetches</td>
-<td><code>900</code> (15 min)</td>
-</tr>
-<tr>
-<td><code>SILVASONIC_WEATHER_VARIABLES</code></td>
-<td>OpenMeteo Hourly Vars</td>
-<td><code>temperature_2m,relative_humidity_2m,surface_pressure,wind_speed_10m,precipitation</code></td>
-</tr>
-</tbody>
-</table>
+<p>The job needs no infrastructure variable of its own that is known today. It has no port: a job has no health endpoint, its status file says how it is. It reads the database and the workspace as every service with database access does.</p>
+<p>Which provider it asks, which datasets it fetches and how often are application settings, not environment variables, and the station's coordinate is the <code>station</code> section's. The variable for the library's cache directory is named when the job is built.</p>
 <h2 id="6-technology-stack">6. Technology Stack<a class="headerlink" href="#6-technology-stack" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>HTTP Client:</strong> <code>httpx</code> (async)</li>
-<li><strong>Data Provider:</strong> OpenMeteo Free API (no API key required)</li>
-<li><strong>Database:</strong> <code>sqlalchemy</code> (2.0+ async), <code>aiosqlite</code></li>
-<li><strong>Future Sensors:</strong> <code>smbus2</code> or <code>adafruit-circuitpython-bme680</code> for I²C sensors</li>
+<li><strong>Weather services:</strong> <a href="https://github.com/earthobservations/wetterdienst">wetterdienst</a> (MIT), pinned exactly and held by a test; its frames are Polars.</li>
+<li><strong>Where no weather service is in reach:</strong> Open-Meteo over <code>httpx</code>, as modelled values, off unless chosen.</li>
+<li><strong>Database:</strong> <code>sqlalchemy</code> (async) and <code>aiosqlite</code>, through core.</li>
+<li><strong>Language:</strong> Python (<a href="../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> §2.6).</li>
 </ul>
 <h2 id="7-open-questions-future-ideas">7. Open Questions &amp; Future Ideas<a class="headerlink" href="#7-open-questions-future-ideas" title="Permanent link">&para;</a></h2>
 <ul>
-<li>Multiple weather providers for fallback / cross-validation.</li>
-<li>Local sensor support: BME680 for hyperlocal microclimate data (see <a href="#">Future Ideas</a>).</li>
-<li>Lightning detection: AS3935 sensor for storm proximity correlation.</li>
-<li>Astronomy data: Moon phase and sun position from Suncalc for nocturnal activity analysis.</li>
+<li>The questions Kyell decides are listed in <a href="../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> §4.</li>
+<li><strong>A reader for sensors at the station</strong> (temperature, humidity, pressure, later light and particulate matter) is a part of its own. It posts to the Station API's write operation and is no part of this job. Whether it is Python or Rust is decided when it is built.</li>
+<li><strong>An own weather station that pushes</strong> in its vendor's format gets a translator in front of the same operation, Ecowitt's upload format first.</li>
+<li><strong>Current values across Europe</strong> from EUMETNET's MeteoGate, which serves the last 24 hours of many countries' stations.</li>
+<li><strong>Sun and moon</strong> (twilight, moon phase and altitude) are computed from the coordinate and the time. They need no fetch and no table, and are no part of this service.</li>
 </ul>
 <h2 id="8-out-of-scope">8. Out of Scope<a class="headerlink" href="#8-out-of-scope" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Does NOT</strong> analyze audio (the job of BirdNET and Bats).</li>
-<li><strong>Does NOT</strong> record audio (Recorder's job).</li>
-<li><strong>Does NOT</strong> provide a UI (Web-Interface's job).</li>
-<li><strong>Does NOT</strong> perform weather forecasting — only stores observations.</li>
+<li><strong>Does NOT</strong> read sensors or take local measurements (the Station API's write operation and the sensor reader).</li>
+<li><strong>Does NOT</strong> serve data to a client (the API service).</li>
+<li><strong>Does NOT</strong> show anything (the web interface).</li>
+<li><strong>Does NOT</strong> store forecasts — measurements, and modelled values of the present where no measurement is in reach.</li>
+<li><strong>Does NOT</strong> analyse audio for rain or wind (a worker of its own, if it is built).</li>
+<li><strong>Does NOT</strong> upload what it fetched: a server that knows the station's coordinate fetches it itself.</li>
 </ul>
 <h2 id="9-references">9. References<a class="headerlink" href="#9-references" title="Permanent link">&para;</a></h2>
 <ul>
-<li><a href="https://github.com/kyellsen/silvasonic/blob/main/packages/core/src/silvasonic/core/database/schema.sql">Database Schema (DDL)</a> — authoritative definition of the <code>weather_observations</code> table hypertable schema.</li>
-<li><a href="../../adr/0019-unified-service-infrastructure/">ADR-0019</a> — Immutable Container, SilvaService</li>
-<li><a href="../../adr/0020-resource-limits-qos/">ADR-0020</a> — QoS priority for analysis services</li>
-<li><a href="#">Future Features &amp; Ideas</a> — Sensor recommendations</li>
-<li><a href="../../glossary/">Glossary: Weather Observation</a></li>
-<li><a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a> — milestone (v1.2.0)</li>
+<li><a href="../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> — the data model, the sources, language and runtime (proposed)</li>
+<li><a href="../../development/milestones/milestone_1_2_0/">Milestone v1.2.0</a> — phases and tasks</li>
+<li><a href="../../adr/0020-resource-limits-qos/">ADR-0020</a> — limits and the order under memory pressure</li>
+<li><a href="../../adr/0041-service-status-and-logs-without-redis/">ADR-0041</a> — status files</li>
+<li><a href="../../adr/0045-rust-signal-kernels/">ADR-0045</a> — which block is written in which language</li>
+<li><a href="../../development/research/prior_art_2026_11/">Prior-art survey, §4.7</a> — weather sources and sensor drivers as of November 2026</li>
+<li><a href="../../glossary/">Glossary</a> — Weather, Weather Observation, Module</li>
+<li><a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a> — milestone v1.2.0</li>
 </ul>
 
 
