@@ -28,6 +28,28 @@ export type MicrophoneReading =
   | { kind: "change"; body: Schemas["MicrophoneUpdate"] }
   | { kind: "invalid"; issues: MicrophoneIssues };
 
+export type MicrophoneConfirmKind = "disable" | "unenroll" | "change_profile";
+
+/**
+ * Returns which recording-disrupting change `body` applies to an active
+ * (enrolled and enabled) microphone, or `null` when saving does not stop or
+ * restart capture.
+ */
+export function microphoneConfirmKind(
+  base: Schemas["Microphone"],
+  body: Schemas["MicrophoneUpdate"],
+): MicrophoneConfirmKind | null {
+  if (base.enrollment_state !== "enrolled" || !base.enabled) return null;
+  if (body.enrollment_state !== undefined && body.enrollment_state !== "enrolled") {
+    return "unenroll";
+  }
+  if (body.enabled === false) return "disable";
+  if (body.profile_slug !== undefined && body.profile_slug !== (base.profile_slug ?? null)) {
+    return "change_profile";
+  }
+  return null;
+}
+
 /** Builds a draft from the API microphone resource. */
 export function draftOfMicrophone(mic: Schemas["Microphone"]): MicrophoneDraft {
   return {

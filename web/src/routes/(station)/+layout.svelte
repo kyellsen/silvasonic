@@ -8,10 +8,10 @@
 import LoaderCircle from "@lucide/svelte/icons/loader-circle";
 import X from "@lucide/svelte/icons/x";
 import { onMount, type Snippet, untrack } from "svelte";
-import { auth } from "#lib/auth/session.svelte.ts";
+import { type AuthCheckFailure, auth } from "#lib/auth/session.svelte.ts";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { setPageZone } from "#lib/components/zone.ts";
-import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
 import InspectorContent from "#lib/inspector/InspectorContent.svelte";
 import { inspectorTitle } from "#lib/inspector/title.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -40,6 +40,16 @@ let entry = $derived(entryOf(page.url.pathname));
 let area = $derived(entry?.area ?? "silvasonic");
 let title = $derived(entry ? `${entry.label()} · Silvasonic` : "Silvasonic");
 let shellReady = $derived(!auth.setupRequired && (!auth.active || auth.status === "authenticated"));
+let authCheckFailed = $derived(
+  auth.active && (auth.status === "error" || auth.status === "disabled"),
+);
+
+function authErrorText(failure: AuthCheckFailure | null): string {
+  if (failure?.kind === "unreachable") return m.state_unreachable();
+  if (failure?.kind === "problem") return problemText(failure.problem);
+  if (failure?.kind === "unavailable") return m.auth_check_unavailable();
+  return m.auth_check_failed_text();
+}
 
 // Times below are told in the range's zone, the station's (range.svelte.ts).
 setPageZone(() => range.zone);
@@ -116,13 +126,30 @@ function onkeydown(event: KeyboardEvent): void {
 
 {#key i18n.locale}
   {#if !shellReady}
-    <main
-      class="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-muted-foreground"
-      data-testid="auth-loading"
-    >
-      <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-      <p role="status">{m.state_loading()}</p>
-    </main>
+    {#if authCheckFailed}
+      <main
+        class="flex min-h-[60vh] flex-col items-center justify-center gap-4 px-4 text-center"
+        data-testid="auth-error"
+      >
+        <div class="max-w-md space-y-2">
+          <h1 class="text-lg font-semibold text-foreground">{m.auth_check_failed_title()}</h1>
+          <p class="text-sm text-muted-foreground" role="alert">
+            {authErrorText(auth.checkError)}
+          </p>
+        </div>
+        <Button variant="outline" onclick={() => void auth.retry()} data-testid="auth-retry">
+          {m.auth_check_retry()}
+        </Button>
+      </main>
+    {:else}
+      <main
+        class="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-muted-foreground"
+        data-testid="auth-loading"
+      >
+        <LoaderCircle class="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+        <p role="status">{m.state_loading()}</p>
+      </main>
+    {/if}
   {:else}
     <div
       class="flex h-dvh flex-col overflow-hidden"

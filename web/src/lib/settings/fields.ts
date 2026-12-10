@@ -61,13 +61,27 @@ function own<T>(table: Record<string, T>, key: string): T | undefined {
   return Object.hasOwn(table, key) ? table[key] : undefined;
 }
 
-const WORDS: Record<string, () => string> = {
-  oldest_first: () => m.settings_order_oldest_first(),
-  newest_first: () => m.settings_order_newest_first(),
-  // BirdNET's models by the key of its `model` setting (core BirdnetModelKey);
-  // a model a later release offers is shown by its key.
+export type BirdnetModel = Schemas["BirdnetSettings"]["model"];
+export type ProcessingOrder = Schemas["BirdnetSettings"]["processing_order"];
+
+/** Exhaustive labels for every `BirdnetSettings.model` in the OpenAPI contract. */
+export const BIRDNET_MODEL_LABELS: Record<BirdnetModel, () => string> = {
+  auto: () => m.settings_model_auto(),
   "birdnet-2.4": () => m.settings_model_birdnet_2_4(),
   "birdnet-plus-3.0-10k-bnl": () => m.settings_model_birdnet_plus_3_0_10k_bnl(),
+  "birdnet-plus-3.0-12k": () => m.settings_model_birdnet_plus_3_0_12k(),
+  "birdnet-plus-3.0-12k-fp16": () => m.settings_model_birdnet_plus_3_0_12k_fp16(),
+};
+
+/** Exhaustive labels for every `processing_order` in the OpenAPI contract. */
+export const PROCESSING_ORDER_LABELS: Record<ProcessingOrder, () => string> = {
+  oldest_first: () => m.settings_order_oldest_first(),
+  newest_first: () => m.settings_order_newest_first(),
+};
+
+const WORDS: Record<string, () => string> = {
+  ...PROCESSING_ORDER_LABELS,
+  ...BIRDNET_MODEL_LABELS,
 };
 
 /** What `null` means for a field, where the station gives it a meaning. */

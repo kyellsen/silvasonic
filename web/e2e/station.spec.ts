@@ -914,9 +914,13 @@ test("a microphone can be renamed, switched and enrolled when writes are enabled
   await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
   await expect(shown).toContainText("Pond East");
 
-  // Profile change refused with 409 profile_assigned is shown calmly
+  // Profile change on an active enrolled microphone asks first, then surfaces 409 calmly
   await form.getByTestId("microphone-profile").selectOption("audiomoth-48k");
   await form.getByTestId("microphone-save").click();
+  const dialog = page.getByTestId("confirm");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
+  await dialog.getByTestId("confirm-action").click();
   await expect(form.getByTestId("microphone-notice")).toContainText("first recording");
 
   expect(sent[0]).toEqual({
