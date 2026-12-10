@@ -151,3 +151,11 @@ class TestAuditRedaction:
             },
         }
         assert sanitize_changes(None) is None
+        assert sanitize_changes({"tokens_revoked": 3, "password_reset": True}) == {
+            "tokens_revoked": 3,
+            "password_reset": True,
+        }
+        # String values under allowlisted counter names are still redacted defensively.
+        assert sanitize_changes({"tokens_revoked": "sst_leaked"}) == {
+            "tokens_revoked": "[redacted]",
+        }
