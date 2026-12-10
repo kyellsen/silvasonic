@@ -76,6 +76,28 @@ class SetupCodeState(StrEnum):
     SPENT = "spent"
 
 
+#: Fixed client-facing detail messages per unavailable state (C-4).
+#: Server file paths and exception classes go to structured logs only.
+_PUBLIC_STATE_DETAILS: dict[SetupCodeState, str] = {
+    SetupCodeState.NOT_CONFIGURED: (
+        "Station setup code is unavailable (not_configured). "
+        "Configure a setup code file before claiming this station."
+    ),
+    SetupCodeState.MISSING: (
+        "Station setup code is unavailable (missing). "
+        "Provision a setup code file before claiming this station."
+    ),
+    SetupCodeState.UNREADABLE: (
+        "Station setup code is unavailable (unreadable). "
+        "Check setup code file permissions and contents."
+    ),
+    SetupCodeState.SPENT: (
+        "Station setup code is unavailable (spent). "
+        "Issue a fresh setup code with the station-local recovery command."
+    ),
+}
+
+
 @dataclass(frozen=True)
 class SetupStatus:
     """Whether the station still needs setup and whether its setup code file is usable."""
@@ -142,43 +164,46 @@ def create_setup_code_file(path: Path) -> str:
 def _inspect_setup_code_file(path: Path | None) -> tuple[SetupCodeState, str | None, str | None]:
     """Read *path* and classify its state without ever logging its contents.
 
-    Returns ``(code_state, normalized_code_or_none, diagnostic_detail_or_none)``.
+    Returns ``(code_state, normalized_code_or_none, internal_error_for_log_or_none)``.
+    The third item is for server logs only and must never be surfaced to clients (C-4).
     """
     if path is None:
-        return (
-            SetupCodeState.NOT_CONFIGURED,
-            None,
-            "SILVASONIC_API_SETUP_CODE_PATH is not configured.",
-        )
+        return SetupCodeState.NOT_CONFIGURED, None, None
     try:
         with path.open("r", encoding="utf-8") as handle:
             raw = handle.read(SETUP_CODE_MAX_LENGTH + 1)
-    except FileNotFoundError:
-        return (
-            SetupCodeState.MISSING,
-            None,
-            f"Setup code file does not exist at {path}.",
-        )
+    except FileNotFoundError as exc:
+        return SetupCodeState.MISSING, None, exc.__class__.__name__
     except (OSError, UnicodeDecodeError) as exc:
-        return (
-            SetupCodeState.UNREADABLE,
-            None,
-            f"Setup code file at {path} is unreadable: {exc.__class__.__name__}.",
-        )
+        return SetupCodeState.UNREADABLE, None, exc.__class__.__name__
     if len(raw) > SETUP_CODE_MAX_LENGTH:
-        return (
-            SetupCodeState.UNREADABLE,
-            None,
-            f"Setup code file at {path} exceeds maximum length.",
-        )
+        return SetupCodeState.UNREADABLE, None, "file_too_large"
     normalized = normalize_setup_code(raw)
     if not normalized:
-        return (
-            SetupCodeState.UNREADABLE,
-            None,
-            f"Setup code file at {path} is empty.",
-        )
+        return SetupCodeState.UNREADABLE, None, "empty_file"
     return SetupCodeState.READY, normalized, None
+
+
+def _log_setup_code_unavailable(
+    state: SetupCodeState,
+    setup_code_path: Path | None,
+    internal_error: str | None,
+) -> None:
+    """Log full server-side diagnostics (path + exception class) without leaking the code."""
+    fields: dict[str, object] = {
+        "reason": state.value,
+        "path": str(setup_code_path) if setup_code_path is not None else None,
+    }
+    if internal_error is not None:
+        fields["error"] = internal_error
+    log.warning("auth.setup_code_unavailable", **fields)
+
+
+def _public_unavailable_detail(state: SetupCodeState) -> str:
+    return _PUBLIC_STATE_DETAILS.get(
+        state,
+        f"Station setup code is unavailable ({state.value}).",
+    )
 
 
 async def active_admin_count(db: AsyncSession) -> int:
@@ -208,43 +233,40 @@ async def get_setup_status(db: AsyncSession, setup_code_path: Path | None) -> Se
     if not await is_setup_required(db):
         return SetupStatus(setup_required=False, code_state=SetupCodeState.NOT_NEEDED)
 
-    state, expected, detail = _inspect_setup_code_file(setup_code_path)
+    state, expected, internal_error = _inspect_setup_code_file(setup_code_path)
     if (
         state is SetupCodeState.READY
         and expected is not None
         and await _is_code_spent(db, expected)
     ):
         state = SetupCodeState.SPENT
-        detail = "Setup code has already been used; issue a fresh recovery setup code."
+        internal_error = None
     if state is not SetupCodeState.READY:
-        log.warning(
-            "auth.setup_code_unavailable",
-            reason=state.value,
-            path=str(setup_code_path) if setup_code_path is not None else None,
+        _log_setup_code_unavailable(state, setup_code_path, internal_error)
+        return SetupStatus(
+            setup_required=True,
+            code_state=state,
+            detail=_public_unavailable_detail(state),
         )
-    return SetupStatus(setup_required=True, code_state=state, detail=detail)
+    return SetupStatus(setup_required=True, code_state=state, detail=None)
 
 
 async def _require_usable_setup_code(db: AsyncSession, setup_code_path: Path | None) -> str:
     """Return the normalized unspent setup code from *setup_code_path* or raise ``503`` + log."""
-    state, expected, detail = _inspect_setup_code_file(setup_code_path)
+    state, expected, internal_error = _inspect_setup_code_file(setup_code_path)
     if (
         state is SetupCodeState.READY
         and expected is not None
         and await _is_code_spent(db, expected)
     ):
         state = SetupCodeState.SPENT
-        detail = "Setup code has already been used; issue a fresh recovery setup code."
+        internal_error = None
     if state is not SetupCodeState.READY or expected is None or setup_code_path is None:
-        log.warning(
-            "auth.setup_code_unavailable",
-            reason=state.value,
-            path=str(setup_code_path) if setup_code_path is not None else None,
-        )
+        _log_setup_code_unavailable(state, setup_code_path, internal_error)
         raise ApiError(
             503,
             "setup_code_unavailable",
-            detail or "Station setup code file is missing or unreadable.",
+            _public_unavailable_detail(state),
         )
     return expected
 
@@ -403,16 +425,16 @@ async def claim_station(
         if await active_admin_count(db) > 0:
             raise ApiError(409, "setup_completed", "This station has already been set up.")
 
-        state_now, expected_now, detail_now = _inspect_setup_code_file(setup_code_path)
+        state_now, expected_now, internal_error_now = _inspect_setup_code_file(setup_code_path)
         if (
             state_now is SetupCodeState.READY
             and expected_now is not None
             and await _is_code_spent(db, expected_now)
         ):
             state_now = SetupCodeState.SPENT
-            detail_now = "Setup code has already been used; issue a fresh recovery setup code."
+            internal_error_now = None
         if state_now is not SetupCodeState.READY or expected_now is None:
-            unavailable = (state_now, detail_now)
+            unavailable = (state_now, internal_error_now)
         elif not constant_time_equal(candidate, expected_now):
             rotated_mismatch = True
             record_audit(
@@ -483,16 +505,12 @@ async def claim_station(
             )
 
     if unavailable is not None:
-        state_now, detail_now = unavailable
-        log.warning(
-            "auth.setup_code_unavailable",
-            reason=state_now.value,
-            path=str(setup_code_path),
-        )
+        state_now, internal_error_now = unavailable
+        _log_setup_code_unavailable(state_now, setup_code_path, internal_error_now)
         raise ApiError(
             503,
             "setup_code_unavailable",
-            detail_now or "Station setup code file is missing or unreadable.",
+            _public_unavailable_detail(state_now),
         )
     if rotated_mismatch:
         log.warning("auth.setup_failed", reason="invalid_setup_code")
