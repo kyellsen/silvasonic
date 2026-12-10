@@ -245,6 +245,67 @@ test("when /stats/categories is refused (422 mixed models), Discover still offer
   await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
 });
 
+test("a transient /stats/categories failure recovers on switching tab or time range", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let fail = true;
+  await playBack(page);
+  await page.route("**/api/v1/stats/categories*", (route) => {
+    if (!fail) return route.fallback();
+    return route.fulfill({
+      status: 500,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#internal_error",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+      }),
+    });
+  });
+
+  await page.goto("/discover?range=season");
+  await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+
+  // Recovery when switching Discover tabs without leaving the Discover layout.
+  fail = false;
+  const byTab = asked(page, "/stats/categories", {});
+  await page.getByTestId("discover-tabs").getByRole("link", { name: "Species" }).click();
+  await byTab;
+  await expect(page.getByTestId("discover-groups-fallback")).toHaveCount(0);
+  if (phone) {
+    await page.getByTestId("discover-groups-trigger").click();
+    const menu = page.getByTestId("discover-groups-menu");
+    await expect(menu.getByTestId("discover-groups-species").locator("[data-group]")).toHaveCount(
+      4,
+    );
+    await expect(menu.locator('[data-group="bat"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+  } else {
+    const groups = page.getByTestId("discover-groups");
+    await expect(groups.getByTestId("discover-groups-species").locator("[data-group]")).toHaveCount(
+      4,
+    );
+    await expect(groups.locator('[data-group="bat"]')).toHaveCount(0);
+  }
+
+  // Recovery when changing the time range.
+  fail = true;
+  await page.goto("/discover?range=season");
+  await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+  fail = false;
+  const byRange = asked(page, "/stats/categories", {});
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+  await byRange;
+  await expect(page.getByTestId("discover-groups-fallback")).toHaveCount(0);
+});
+
 test("a species without a common name is shown once in italics, and its page notes an unvalidated group", async ({
   page,
 }, testInfo) => {
