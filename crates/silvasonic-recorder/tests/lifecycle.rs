@@ -2946,3 +2946,144 @@ fn r4_f3_journal_completion_thread_sets_absolute_nice_10() {
         "Finding 3: silva-journal-chk must set absolute nice +10 via setpriority, not relative nice(10); observed nices > 5: {seen_nices:?}"
     );
 }
+
+#[test]
+fn r4_f7_first_watchdog_ping_strictly_precedes_first_journal_read_and_candidate_open() {
+    use silvasonic_recorder::config::{StationEnv, TestOverrides};
+    use silvasonic_recorder::contracts::{SegmentFileEntry, SegmentFiles, SegmentJournalEntry};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use silvasonic_recorder::journal::{append_journal_entry, JournalOpenCounts};
+    use silvasonic_recorder::lifecycle::{run_lifecycle_with_hooks, RunOptions};
+    use silvasonic_recorder::sha256::sha256_file;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F7WD";
+    let serial = "00000000F7WD";
+    create_fake_usb_card(&sysfs, 0, "1-7.6", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/f7-order-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    fs::create_dir_all(ws.join("journal")).unwrap();
+
+    let write_flac = |path: &Path, ts: &str| {
+        let tags = [("SILVASONIC_STARTED_AT", ts)];
+        let mut enc = FlacEncoder::create(path, 48_000, 1, 16, 5, 48_000, &tags).unwrap();
+        let samples = vec![77i32; 48_000];
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    };
+
+    // Seed a past-day journal ending at f7f70001 seq 0 and 2 crash-orphaned candidates seq 1..=2.
+    let stem0 = "2026-12-09T23-59-57Z_1s_f7f70001_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    write_flac(&p0, "2026-12-09T23:59:57Z");
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "f7f70001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T23:59:57Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: SegmentFileEntry {
+                    name: format!("{stem0}.flac"),
+                    sample_rate_hz: 48_000,
+                    channels: 1,
+                    frames: 48_000,
+                    size_bytes: fs::metadata(&p0).unwrap().len(),
+                    sha256: sha256_file(&p0).unwrap(),
+                },
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let stem1 = "2026-12-09T23-59-58Z_1s_f7f70001_00000001";
+    let stem2 = "2026-12-09T23-59-59Z_1s_f7f70001_00000002";
+    write_flac(
+        &ws.join(format!("data/raw/{stem1}.flac")),
+        "2026-12-09T23:59:58Z",
+    );
+    write_flac(
+        &ws.join(format!("data/raw/{stem2}.flac")),
+        "2026-12-09T23:59:59Z",
+    );
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, "f7-order-ws", serial, 0.0, 10.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let counts = Arc::new(JournalOpenCounts::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        instance_id: id.to_string(),
+        config_path: cfg_path,
+        station_env: StationEnv {
+            data_root,
+            runtime_path: runtime.clone(),
+            development_mode: false,
+        },
+        test_opts: TestOverrides {
+            mock_source: true,
+            fast_mock: false,
+            mock_file: None,
+            inject_write_delay_ms: 0,
+            sysfs_root: Some(sysfs),
+            poll_interval_ms: 100,
+            busy_file: None,
+            stall_file: None,
+            capture_error_file: None,
+            exit_deadline_ms: 5_000,
+            oneshot_segments: None,
+            sync_check_delay_ms: 0,
+        },
+    };
+
+    let stop_bg = Arc::clone(&stop);
+    let counts_bg = Arc::clone(&counts);
+    let handle =
+        thread::spawn(move || run_lifecycle_with_hooks(opts, stop_bg, None, Some(counts_bg)));
+
+    let jpath = ws.join("journal/segments-2026-12-09.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(&jpath) {
+            if content.contains(stem1) && content.contains(stem2) {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    stop.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap(), 0);
+
+    let wd_seq = counts.first_watchdog_ping_seq();
+    let jread_seq = counts.first_journal_read_seq();
+    let audio_seq = counts.first_audio_open_seq();
+    assert!(wd_seq > 0, "expected at least one WATCHDOG=1 ping");
+    assert!(jread_seq > 0, "expected startup journal read");
+    assert!(audio_seq > 0, "expected candidate audio open");
+    assert!(
+        wd_seq < jread_seq,
+        "Finding 7 / D-1: first WATCHDOG=1 (seq={wd_seq}) must strictly precede first journal read (seq={jread_seq})"
+    );
+    assert!(
+        wd_seq < audio_seq,
+        "Finding 7 / D-1: first WATCHDOG=1 (seq={wd_seq}) must strictly precede first candidate audio open (seq={audio_seq})"
+    );
+    assert_eq!(counts.audio_opens(), 2);
+}

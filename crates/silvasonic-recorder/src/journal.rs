@@ -32,12 +32,17 @@ fn bump_workspace_epoch(epochs: &mut HashMap<PathBuf, u64>, workspace: &Path) ->
     next
 }
 
-/// Deterministic I/O counters for journal and audio opens (D-1 test seam).
+/// Deterministic I/O counters and causal event sequence numbers for journal/audio opens
+/// and `WATCHDOG=1` pings (D-1 / Finding 7 test seam).
 #[derive(Debug, Default)]
 pub struct JournalOpenCounts {
     pub journal_reads: AtomicUsize,
     pub audio_opens: AtomicUsize,
     pub dir_listings: AtomicUsize,
+    event_seq: AtomicUsize,
+    first_watchdog_ping_seq: AtomicUsize,
+    first_journal_read_seq: AtomicUsize,
+    first_audio_open_seq: AtomicUsize,
 }
 
 impl JournalOpenCounts {
@@ -45,6 +50,39 @@ impl JournalOpenCounts {
         self.journal_reads.store(0, Ordering::Relaxed);
         self.audio_opens.store(0, Ordering::Relaxed);
         self.dir_listings.store(0, Ordering::Relaxed);
+        self.event_seq.store(0, Ordering::Relaxed);
+        self.first_watchdog_ping_seq.store(0, Ordering::Relaxed);
+        self.first_journal_read_seq.store(0, Ordering::Relaxed);
+        self.first_audio_open_seq.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_watchdog_ping(&self) {
+        let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.first_watchdog_ping_seq.compare_exchange(
+            0,
+            seq,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub fn record_journal_read(&self) {
+        let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.first_journal_read_seq.compare_exchange(
+            0,
+            seq,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.journal_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_audio_open(&self) {
+        let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ =
+            self.first_audio_open_seq
+                .compare_exchange(0, seq, Ordering::AcqRel, Ordering::Acquire);
+        self.audio_opens.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn journal_reads(&self) -> usize {
@@ -57,6 +95,18 @@ impl JournalOpenCounts {
 
     pub fn dir_listings(&self) -> usize {
         self.dir_listings.load(Ordering::Relaxed)
+    }
+
+    pub fn first_watchdog_ping_seq(&self) -> usize {
+        self.first_watchdog_ping_seq.load(Ordering::Acquire)
+    }
+
+    pub fn first_journal_read_seq(&self) -> usize {
+        self.first_journal_read_seq.load(Ordering::Acquire)
+    }
+
+    pub fn first_audio_open_seq(&self) -> usize {
+        self.first_audio_open_seq.load(Ordering::Acquire)
     }
 }
 
@@ -225,7 +275,7 @@ fn probe_promoted_file_counted(
     counts: Option<&JournalOpenCounts>,
 ) -> Result<(SegmentFileEntry, Option<String>), String> {
     if let Some(c) = counts {
-        c.audio_opens.fetch_add(1, Ordering::Relaxed);
+        c.record_audio_open();
     }
     let name = path
         .file_name()
@@ -287,7 +337,7 @@ fn read_daily_journal_segments(
         return Ok(stems);
     }
     if let Some(c) = counts {
-        c.journal_reads.fetch_add(1, Ordering::Relaxed);
+        c.record_journal_read();
     }
     let content =
         fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
@@ -313,7 +363,7 @@ fn scan_last_prior_run(
     counts: Option<&JournalOpenCounts>,
 ) -> Result<(Option<PriorRunTail>, bool), String> {
     if let Some(c) = counts {
-        c.journal_reads.fetch_add(1, Ordering::Relaxed);
+        c.record_journal_read();
     }
     let content =
         fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
@@ -687,7 +737,7 @@ pub fn detect_inter_run_gap_counted(
     let files = list_journal_files(workspace).ok()?;
     let newest = files.last()?;
     if let Some(c) = counts {
-        c.journal_reads.fetch_add(1, Ordering::Relaxed);
+        c.record_journal_read();
     }
     let content = fs::read_to_string(newest).ok()?;
 
