@@ -2,19 +2,20 @@
 // with the same options as the Vite plugin (paraglide.config.ts).
 //
 // It compiles only when something it reads has changed: the compile takes
-// about 3.5 s and `check` runs it before every svelte-check. What it reads is
-// hashed (the message files, the inlang project settings, the compiler
+// about 3.5 s and `check` / `gate` runs it before svelte-check. What it reads
+// is hashed (the message files, the inlang project settings, the compiler
 // options, this script and the pinned compiler's version) and the hash is
-// kept beside the output; a missing output or another hash compiles again.
+// kept under `.svelte-kit/` (outside `src/lib/paraglide/` so Vite/Paraglide
+// cleanups never wipe it); a missing output or another hash compiles again.
 // `--force` compiles regardless.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { compile } from "@inlang/paraglide-js";
 import { paraglideOptions } from "../paraglide.config.ts";
 
 const OUTPUT = paraglideOptions.outdir;
-const STAMP = join(OUTPUT, ".compiled-from");
+const STAMP = join(".svelte-kit", "paraglide-compiled-from");
 
 function inputs() {
   const messages = readdirSync("messages")
@@ -50,5 +51,6 @@ if (compiled === wanted && !process.argv.includes("--force")) {
   console.log("messages unchanged since the last compile");
 } else {
   await compile(paraglideOptions);
+  mkdirSync(dirname(STAMP), { recursive: true });
   writeFileSync(STAMP, `${wanted}\n`);
 }
