@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pull_images
 import pytest
+import yaml
 from silvasonic.test_utils.containers import REDIS_IMAGE
 
 from tests.e2e._browser import playwright_image
@@ -438,3 +439,25 @@ class TestPipelineImageDiscovery:
         with pytest.raises(SystemExit) as exc_info:
             pull_images.main(["   "])
         assert exc_info.value.code == 2
+
+
+@pytest.mark.unit
+class TestCiWorkflowPullSteps:
+    """Both pull steps of ``.github/workflows/ci.yml`` delegate to ``scripts/pull_images.py``."""
+
+    def test_pull_steps_use_pull_images_without_background_waits(self) -> None:
+        workflow_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        workflow = yaml.safe_load(workflow_text)
+        steps = {
+            step["name"]: step["run"] for step in workflow["jobs"]["ci"]["steps"] if "run" in step
+        }
+
+        pre_pull = steps["Pre-pull Test Container Images"]
+        browser_pull = steps["Pull the e2e browser image"]
+
+        assert "scripts/pull_images.py" in pre_pull
+        assert "--no-browser" in pre_pull
+        assert "scripts/pull_images.py" in browser_pull
+        assert "tests/e2e/_browser.py" in browser_pull
+        assert "podman pull" not in workflow_text
+        assert not re.search(r"^\s*wait\s*$", workflow_text, re.MULTILINE)
