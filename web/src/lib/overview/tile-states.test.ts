@@ -134,7 +134,8 @@ describe("uploadTileState", () => {
     );
   });
 
-  it("is unknown for unknown open-enum states and non-ok or stale queries", () => {
+  it("is unknown for unknown open-enum states, missing count on set idle target, and non-ok or stale queries", () => {
+    expect(uploadTileState({ kind: "ok", data: syncOf("idle", null, "set") })).toBe("unknown");
     expect(uploadTileState({ kind: "ok", data: syncOf("throttled", 5, "set") })).toBe("unknown");
     expect(uploadTileState({ kind: "loading" })).toBe("unknown");
     expect(uploadTileState({ kind: "unavailable" })).toBe("unknown");
