@@ -1,0 +1,403 @@
+"""Unit tests for ``scripts/fetch_release.py`` (WP-R2c P-8, R5).
+
+Exercises ``fetch_release.py`` against a fake ``gh`` executable on ``PATH``:
+- downloads a green CI run's release artefact into the target directory and
+  verifies the embedded ``manifest.json`` and every artefact checksum;
+- supports selecting a single architecture (``--arch arm64``) or all;
+- refuses runs that are not green (failed, in-progress, cancelled, or absent)
+  without invoking ``gh run download``;
+- refuses a tarball whose manifest is corrupted or belongs to another commit,
+  leaving the destination directory clean.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS = _ROOT / "scripts"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+import build_release  # noqa: E402
+import fetch_release  # noqa: E402
+
+
+def _make_valid_tarball(
+    tmp_path: Path,
+    *,
+    commit: str,
+    arch: str = "arm64",
+    version: str = "0.13.0",
+    tamper_binary: bool = False,
+) -> Path:
+    """Create a real release ``.tar.zst`` (optionally corrupted) for fake ``gh``."""
+    repo = tmp_path / f"repo-{arch}-{commit[:8]}-{tamper_binary}"
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "pyproject.toml").write_text(
+        f'[project]\nname = "silvasonic"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    for name in ("recorder-config", "service-status", "segment-journal", "release-manifest"):
+        cdir = repo / "contracts" / name
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "schema.json").write_text(
+            json.dumps({"x-contract-name": name, "x-contract-version": "1.0.0"}),
+            encoding="utf-8",
+        )
+    native = repo / "deploy" / "native"
+    (native / "systemd").mkdir(parents=True, exist_ok=True)
+    (native / "udev").mkdir(parents=True, exist_ok=True)
+    (native / "tmpfiles").mkdir(parents=True, exist_ok=True)
+    for script in ("install.py", "accept_recorder.py", "handover.py"):
+        p = native / script
+        p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        p.chmod(0o755)
+    (native / "systemd" / "silvasonic-recorder@.service").write_text("[Unit]\n", encoding="utf-8")
+    (native / "systemd" / "silvasonic-capture.slice").write_text("[Slice]\n", encoding="utf-8")
+    (native / "udev" / "90-silvasonic-recorder.rules").write_text("# udev\n", encoding="utf-8")
+    (native / "tmpfiles" / "silvasonic.conf").write_text(
+        "d /run/silvasonic 0755 silvasonic silvasonic -\n", encoding="utf-8"
+    )
+    binary = repo / "recorder-bin"
+    binary.write_bytes(b"\x7fELFfake-binary")
+    binary.chmod(0o755)
+
+    out_dir = tmp_path / f"built-{arch}-{commit[:8]}-{tamper_binary}"
+    res = build_release.package_release(
+        repo_root=repo,
+        binary_path=binary,
+        arch=arch,
+        commit=commit,
+        output_dir=out_dir,
+        built_at="2026-12-10T14:00:00Z",
+    )
+    if not tamper_binary:
+        return res.tarball_path
+
+    # Rewrite tarball with corrupted binary bytes but original manifest digest.
+    raw = build_release._compress_zstd  # sanity check compressor helper exists
+    assert callable(raw)
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        bad_bytes = b"\x7fELFcorrupted"
+        manifest = {
+            "contract_version": 1,
+            "version": version,
+            "commit": commit,
+            "built_at": "2026-12-10T14:00:00Z",
+            "target_arch": build_release.ARCH_TO_TARGET[arch],
+            "target_os": "debian-13",
+            "contracts": {"release-manifest": "1.0.0"},
+            "artifacts": [
+                {
+                    "path": "bin/silvasonic-recorder",
+                    "kind": "binary",
+                    "size_bytes": len(bad_bytes),
+                    "sha256": hashlib.sha256(b"different").hexdigest(),
+                    "executable": True,
+                }
+            ],
+        }
+        for name, data in (
+            ("bin/silvasonic-recorder", bad_bytes),
+            ("manifest.json", json.dumps(manifest).encode("utf-8")),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+    res.tarball_path.write_bytes(build_release._compress_zstd(tar_buf.getvalue()))
+    return res.tarball_path
+
+
+def _install_fake_gh(
+    tmp_path: Path,
+    *,
+    runs: list[dict[str, Any]],
+    artifacts_by_name: dict[str, Path],
+) -> tuple[Path, Path]:
+    """Create a fake ``gh`` binary on a temp bin dir and return ``(bin_dir, log_file)``."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    log_file = tmp_path / "gh-calls.jsonl"
+    state_file = tmp_path / "gh-state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "runs": runs,
+                "artifacts": {k: str(v) for k, v in artifacts_by_name.items()},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    gh_script = bin_dir / "gh"
+    gh_script.write_text(
+        f"""#!{sys.executable}
+import fnmatch
+import json
+import shutil
+import sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["run", "list"]:
+    print(json.dumps(state["runs"]))
+    sys.exit(0)
+
+if args[:2] == ["run", "download"]:
+    out_dir = Path(".")
+    name = None
+    pattern = None
+    i = 3
+    while i < len(args):
+        if args[i] in ("-D", "--dir"):
+            out_dir = Path(args[i + 1])
+            i += 2
+        elif args[i] in ("-n", "--name"):
+            name = args[i + 1]
+            i += 2
+        elif args[i] in ("-p", "--pattern"):
+            pattern = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+    matched = []
+    for art_name, src in state["artifacts"].items():
+        if name is not None and art_name == name:
+            matched.append((art_name, Path(src)))
+        elif pattern is not None and fnmatch.fnmatch(art_name, pattern):
+            matched.append((art_name, Path(src)))
+    if not matched:
+        print("no matching artifact", file=sys.stderr)
+        sys.exit(1)
+    for art_name, src in matched:
+        if pattern is not None:
+            dest_dir = out_dir / art_name
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest_dir / src.name)
+        else:
+            shutil.copy2(src, out_dir / src.name)
+    sys.exit(0)
+
+print(f"unsupported fake gh args: {{args}}", file=sys.stderr)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    gh_script.chmod(gh_script.stat().st_mode | stat.S_IEXEC)
+    return bin_dir, log_file
+
+
+def _run_fetch(
+    bin_dir: Path, argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, dict[str, Any]]:
+    """Run ``fetch_release.main`` with fake ``gh`` first on ``PATH``."""
+    old_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{old_path}")
+    proc = subprocess.run(
+        [sys.executable, str(_SCRIPTS / "fetch_release.py"), *argv],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{old_path}"},
+        check=False,
+    )
+    raw = proc.stdout.strip() or proc.stderr.strip()
+    return proc.returncode, json.loads(raw)
+
+
+@pytest.mark.unit
+class TestFetchRelease:
+    """``scripts/fetch_release.py`` downloads and verifies green CI artefacts via ``gh``."""
+
+    def test_fetches_and_verifies_green_ci_run_all_arches(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        arm_tb = _make_valid_tarball(tmp_path, commit=commit, arch="arm64")
+        amd_tb = _make_valid_tarball(tmp_path, commit=commit, arch="amd64")
+        bin_dir, log_file = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 1001,
+                    "headSha": commit,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:05:00Z",
+                    "url": "https://github.com/example/repo/actions/runs/1001",
+                }
+            ],
+            artifacts_by_name={
+                f"silvasonic-release-{commit}-arm64": arm_tb,
+                f"silvasonic-release-{commit}-amd64": amd_tb,
+            },
+        )
+        dest = tmp_path / "releases"
+
+        code, payload = _run_fetch(bin_dir, [commit[:8], "--output-dir", str(dest)], monkeypatch)
+
+        assert code == 0
+        assert payload["ok"] is True
+        assert payload["commit"] == commit
+        assert payload["run_id"] == 1001
+        assert len(payload["files"]) == 2
+        assert (dest / arm_tb.name).is_file()
+        assert (dest / amd_tb.name).is_file()
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        assert any(c[:2] == ["run", "download"] for c in calls)
+
+    def test_fetches_single_architecture_when_requested(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commit = "abcdef0123456789abcdef0123456789abcdef01"
+        arm_tb = _make_valid_tarball(tmp_path, commit=commit, arch="arm64")
+        bin_dir, _ = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 2002,
+                    "headSha": commit,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:10:00Z",
+                    "url": "https://github.com/example/repo/actions/runs/2002",
+                }
+            ],
+            artifacts_by_name={f"silvasonic-release-{commit}-arm64": arm_tb},
+        )
+        dest = tmp_path / "releases"
+
+        code, payload = _run_fetch(
+            bin_dir,
+            [commit, "--arch", "arm64", "--output-dir", str(dest)],
+            monkeypatch,
+        )
+
+        assert code == 0
+        assert payload["ok"] is True
+        assert [Path(f["path"]).name for f in payload["files"]] == [arm_tb.name]
+        assert (dest / arm_tb.name).is_file()
+
+    @pytest.mark.parametrize(
+        ("status", "conclusion"),
+        [
+            ("completed", "failure"),
+            ("completed", "cancelled"),
+            ("in_progress", ""),
+            ("queued", None),
+        ],
+    )
+    def test_refuses_non_green_ci_run_without_downloading(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+        conclusion: str | None,
+    ) -> None:
+        commit = "1111111122222222333333334444444455555555"
+        arm_tb = _make_valid_tarball(tmp_path, commit=commit, arch="arm64")
+        bin_dir, log_file = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 3003,
+                    "headSha": commit,
+                    "status": status,
+                    "conclusion": conclusion,
+                    "createdAt": "2026-12-10T14:12:00Z",
+                }
+            ],
+            artifacts_by_name={f"silvasonic-release-{commit}-arm64": arm_tb},
+        )
+        dest = tmp_path / "releases"
+
+        code, payload = _run_fetch(bin_dir, [commit, "--output-dir", str(dest)], monkeypatch)
+
+        assert code != 0
+        assert payload["ok"] is False
+        assert not dest.exists() or not list(dest.glob("*.tar.zst"))
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        assert not any(c[:2] == ["run", "download"] for c in calls)
+
+    def test_refuses_corrupted_tarball_and_leaves_output_dir_clean(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commit = "2222222233333333444444445555555566666666"
+        bad_tb = _make_valid_tarball(tmp_path, commit=commit, arch="arm64", tamper_binary=True)
+        bin_dir, _ = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 4004,
+                    "headSha": commit,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:15:00Z",
+                }
+            ],
+            artifacts_by_name={f"silvasonic-release-{commit}-arm64": bad_tb},
+        )
+        dest = tmp_path / "releases"
+
+        code, payload = _run_fetch(
+            bin_dir,
+            [commit, "--arch", "arm64", "--output-dir", str(dest)],
+            monkeypatch,
+        )
+
+        assert code != 0
+        assert payload["ok"] is False
+        assert "sha256" in payload["error"].lower()
+        assert not (dest.exists() and list(dest.glob("*.tar.zst")))
+
+    def test_refuses_tarball_whose_manifest_commit_mismatches_requested_commit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        requested = "3333333344444444555555556666666677777777"
+        other = "9999999988888888777777776666666655555555"
+        wrong_tb = _make_valid_tarball(tmp_path, commit=other, arch="arm64")
+        bin_dir, _ = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 5005,
+                    "headSha": requested,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:16:00Z",
+                }
+            ],
+            artifacts_by_name={f"silvasonic-release-{requested}-arm64": wrong_tb},
+        )
+        dest = tmp_path / "releases"
+
+        code, payload = _run_fetch(
+            bin_dir,
+            [requested, "--arch", "arm64", "--output-dir", str(dest)],
+            monkeypatch,
+        )
+
+        assert code != 0
+        assert payload["ok"] is False
+        assert "commit" in payload["error"].lower()
+        assert not (dest.exists() and list(dest.glob("*.tar.zst")))
+        assert hasattr(fetch_release, "main")
