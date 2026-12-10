@@ -1928,3 +1928,64 @@ class TestNativeInstaller:
         assert (victim.stat().st_mode & 0o777) == 0o700
         assert victim.stat().st_uid == before_victim.st_uid
         assert list(victim.iterdir()) == []
+
+    def test_o2_root_refuses_non_root_writable_script_or_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """O-2: install.py run as root refuses if its file or directory is writable by non-root."""
+        spec = importlib.util.spec_from_file_location("silvasonic_install_o2", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        root, _ = _setup_station_root(tmp_path)
+        script_path = os.path.normpath(str(Path(inst_mod.__file__).resolve()))
+        script_dir = os.path.normpath(str(Path(inst_mod.__file__).resolve().parent))
+        real_stat = os.stat
+
+        def _fake_stat(overrides: dict[str, tuple[int, int]]) -> Any:
+            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                res = real_stat(p, *args, **kwargs)
+                if not isinstance(p, int):
+                    key = os.path.normpath(os.fspath(p))
+                    if key in overrides:
+                        uid, mode = overrides[key]
+                        lst = list(res)
+                        lst[stat.ST_UID] = uid
+                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                        return os.stat_result(lst)
+                return res
+
+            return _inner
+
+        # 1. Script owned by non-root (real uid 1000) while running as root -> refused (exit 3).
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            code1 = inst_mod.main(["--root", str(root), "status"])
+        out1 = json.loads(capsys.readouterr().out)
+        assert code1 == inst_mod.EXIT_PRECONDITION
+        assert out1["ok"] is False
+        assert "sudo install -d -m 0700" in out1["error"]
+
+        # 2. Root-owned script in world-writable 01777 dir (like /tmp) -> refused (exit 3).
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            ov = {script_path: (0, 0o644), script_dir: (0, 0o1777)}
+            mp.setattr(inst_mod.os, "stat", _fake_stat(ov))
+            mp.setattr(inst_mod.os, "lstat", _fake_stat(ov))
+            code2 = inst_mod.main(["--root", str(root), "status"])
+        out2 = json.loads(capsys.readouterr().out)
+        assert code2 == inst_mod.EXIT_PRECONDITION
+        assert out2["ok"] is False
+
+        # 3. Root-owned script 0644 in root-owned 0700 dir -> allowed.
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            ov3 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
+            mp.setattr(inst_mod.os, "stat", _fake_stat(ov3))
+            mp.setattr(inst_mod.os, "lstat", _fake_stat(ov3))
+            code3 = inst_mod.main(["--root", str(root), "status"])
+        out3 = json.loads(capsys.readouterr().out)
+        assert code3 == 0, out3
+        assert out3["ok"] is True
