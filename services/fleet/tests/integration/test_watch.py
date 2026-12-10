@@ -431,6 +431,8 @@ class TestStalledMicrophone:
         await fleet.report(station)
 
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
         await watch.run_once()
 
         [message] = outbox.take()
@@ -459,6 +461,8 @@ class TestStalledMicrophone:
         clock.advance(minutes=1)
         await fleet.report(station, microphones=_microphones(example, clock(), FRESH, STALE))
 
+        await watch.run_once()
+        clock.advance(seconds=600)
         await watch.run_once()
 
         first, second = example["microphones"]
@@ -490,6 +494,8 @@ class TestStalledMicrophone:
         microphones[0]["enabled"] = False
         await fleet.report(station, microphones=microphones)
 
+        await watch.run_once()
+        clock.advance(seconds=600)
         await watch.run_once()
 
         [message] = outbox.take()
@@ -541,6 +547,8 @@ class TestStalledMicrophone:
         clock.advance(minutes=30)
         await fleet.report(station)
 
+        await watch.run_once()
+        clock.advance(seconds=600)
         await watch.run_once()
 
         name = example["microphones"][0]["name"]
@@ -612,6 +620,8 @@ class TestStationCriticalAlerts:
         clock.advance(minutes=10)
         await fleet.report(station, alerts=[])
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
         await watch.run_once()
 
         resolved_messages = outbox.take()
@@ -663,6 +673,8 @@ class TestStationCriticalAlerts:
         clock.advance(minutes=5)
         await fleet.report(station, alerts=[])
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
 
         [resolved] = outbox.take()
         assert resolved.title == "Garten Nord: future.sensor_overheat is over"
@@ -706,6 +718,8 @@ class TestStationCriticalAlerts:
         await watch.run_once()
         clock.advance(minutes=5)
         await fleet.report(station, alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=600)
         await watch.run_once()
         clock.advance(minutes=5)
         await fleet.report(station, alerts=[alert])
@@ -859,12 +873,17 @@ class TestAlertDamping:
             assert [msg.title for msg in other_code_msgs] == ["Garten Nord: storage.critical"]
 
             # Health stays 200 while a push is held by budget (channels are healthy).
-            clock.advance(minutes=20)
+            clock.advance(minutes=10)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            clock.advance(minutes=10)
+            await fleet.report(station, alerts=[*overheats, storage])
             await watch.run_once()
             assert (await client.get(HEALTH)).status_code == 200
 
             # Once the hour rolls over and budget allows, the held 5th alert is pushed once.
             clock.advance(minutes=45)
+            await fleet.report(station, alerts=[*overheats, storage])
             await watch.run_once()
             released = outbox.take()
             assert len(released) == 1
@@ -873,11 +892,72 @@ class TestAlertDamping:
 
             # Subsequent passes do not re-push it.
             clock.advance(minutes=5)
+            await fleet.report(station, alerts=[*overheats, storage])
             await watch.run_once()
             assert outbox.take() == []
 
         held_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
         assert len(held_logs) == 1
+
+    async def test_per_station_budget_stores_extra_alerts_and_holds_only_their_push(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Per-station budget (32/h): 33rd alert of a new code is stored, pushed next hour."""
+        wave1 = [
+            _station_alert(f"wave1.c{i}", alert_id=str(uuid.UUID(int=200 + i))) for i in range(16)
+        ]
+        wave2 = [
+            _station_alert(f"wave2.c{i}", alert_id=str(uuid.UUID(int=300 + i))) for i in range(17)
+        ]
+
+        with capture_logs() as logs:
+            station = await fleet.add("Garten Nord", alerts=wave1)
+            await watch.run_once()
+            assert len(outbox.take()) == 16
+
+            # Let wave1 resolve so wave2 fits within the 32-per-report limit cleanly.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[])
+            await watch.run_once()
+            clock.advance(seconds=600)
+            await fleet.report(station, alerts=[])
+            await watch.run_once()
+            assert len(outbox.take()) == 16  # 16 resolve messages
+
+            # Wave2 raises 17 distinct codes: first 16 push (32 total raises/h), 17th is held.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=wave2)
+            await watch.run_once()
+            assert len(outbox.take()) == 16
+            active_codes = {item["code"] for item in await _alerts(client, state="active")}
+            assert "wave2.c16" in active_codes
+
+            # Another pass while still over budget emits no duplicate held warning.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=wave2)
+            await watch.run_once()
+            assert outbox.take() == []
+
+            # Advance past 1 hour from wave1 (reporting every 10 min to stay online).
+            for _ in range(5):
+                clock.advance(minutes=10)
+                await fleet.report(station, alerts=wave2)
+                await watch.run_once()
+            released = outbox.take()
+            assert [msg.title for msg in released] == ["Garten Nord: wave2.c16"]
+
+        station_held_logs = [
+            entry
+            for entry in logs
+            if entry["event"] == "fleet.station_alerts_held"
+            and entry.get("reason") == "station_budget"
+        ]
+        assert len(station_held_logs) == 1
 
     async def test_held_alert_that_resolves_before_budget_allows_is_never_pushed(
         self,
@@ -907,11 +987,13 @@ class TestAlertDamping:
         await fleet.report(station, alerts=faults[:4])
         await watch.run_once()
         clock.advance(seconds=600)
+        await fleet.report(station, alerts=faults[:4])
         await watch.run_once()
         assert outbox.take() == []
 
         # Budget opens an hour later: the already-resolved held alert is never pushed.
         clock.advance(hours=1)
+        await fleet.report(station, alerts=faults[:4])
         await watch.run_once()
         assert outbox.take() == []
         assert (await client.get(HEALTH)).status_code == 200
@@ -1419,14 +1501,19 @@ class TestOneStationCannotSilenceTheFleet:
 
         with capture_logs() as logs:
             await watch.run_once()
-        first_hour = len(outbox.take())
+        first_hour_rows = await _count(sessions, models.Alert)
+        first_hour_pushes = len(outbox.take())
         clock.advance(hours=1, minutes=1)
         await fleet.report(station, microphones=microphones())
         await watch.run_once()
+        second_hour_rows = await _count(sessions, models.Alert)
+        second_hour_pushes = len(outbox.take())
 
-        assert first_hour == limit
-        assert "fleet.stalls_held" in [entry["event"] for entry in logs]
-        assert len(outbox.take()) == 2
+        assert first_hour_rows == limit
+        assert first_hour_pushes == 4
+        assert [entry["event"] for entry in logs].count("fleet.stalls_held") == 1
+        assert second_hour_rows == limit + 2
+        assert second_hour_pushes == 4
 
     async def test_a_message_every_channel_refuses_holds_up_no_other(
         self,

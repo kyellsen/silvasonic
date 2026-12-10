@@ -98,6 +98,15 @@ class FleetServerSettings(BaseSettings):
     #: Seconds without a segment, by the station's clock, until a microphone is stalled.
     STALLED_AFTER_S: float = Field(default=900, gt=0)
 
+    #: Seconds a condition opened from a station's report must be absent before
+    #: its alert resolves (ADR-0047 §2.6).  ``0`` resolves immediately.
+    ALERT_RESOLVE_HOLD_S: float = Field(default=600, ge=0)
+
+    #: Raise messages allowed per station and alert code within an hour
+    #: (ADR-0047 §2.6).  Alerts over budget are still stored and shown; only
+    #: their push is held until the budget allows, if still active.
+    ALERT_CODE_BUDGET_PER_HOUR: int = Field(default=4, ge=1)
+
     #: Days the row of numbers of a report is kept.
     HISTORY_DAYS: int = Field(default=90, ge=1)
 
@@ -143,3 +152,8 @@ class FleetServerSettings(BaseSettings):
     def stalled_after(self) -> timedelta:
         """``STALLED_AFTER_S`` as a duration."""
         return timedelta(seconds=self.STALLED_AFTER_S)
+
+    @property
+    def alert_resolve_hold(self) -> timedelta:
+        """``ALERT_RESOLVE_HOLD_S`` as a duration."""
+        return timedelta(seconds=self.ALERT_RESOLVE_HOLD_S)

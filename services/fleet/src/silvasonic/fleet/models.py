@@ -146,3 +146,10 @@ class Alert(Base):
     #: The station's own ``Alert.id`` (UUIDv5) for a station-reported alert;
     #: ``None`` for alerts the fleet server judges itself.
     source_alert_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    #: Server time at which an active report-backed condition was first seen absent;
+    #: ``None`` while present or unknown.
+    absent_since: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    #: Whether the raise push was held by a rate budget; never pushed if resolved while held.
+    push_held: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0"), nullable=False
+    )

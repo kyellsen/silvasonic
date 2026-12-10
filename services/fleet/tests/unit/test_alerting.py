@@ -350,3 +350,24 @@ class TestChanges:
         assert not Changes()
         assert Changes(raised=1)
         assert Changes(resolved=1)
+
+
+@pytest.mark.unit
+class TestDampingSettings:
+    def test_defaults_and_bounds(self) -> None:
+        from pydantic import ValidationError
+        from silvasonic.fleet.settings import FleetServerSettings
+
+        defaults = FleetServerSettings()
+        assert defaults.ALERT_RESOLVE_HOLD_S == 600
+        assert defaults.alert_resolve_hold == timedelta(seconds=600)
+        assert defaults.ALERT_CODE_BUDGET_PER_HOUR == 4
+
+        immediate = FleetServerSettings(ALERT_RESOLVE_HOLD_S=0, ALERT_CODE_BUDGET_PER_HOUR=1)
+        assert immediate.alert_resolve_hold == timedelta(0)
+        assert immediate.ALERT_CODE_BUDGET_PER_HOUR == 1
+
+        with pytest.raises(ValidationError):
+            FleetServerSettings(ALERT_RESOLVE_HOLD_S=-1)
+        with pytest.raises(ValidationError):
+            FleetServerSettings(ALERT_CODE_BUDGET_PER_HOUR=0)
