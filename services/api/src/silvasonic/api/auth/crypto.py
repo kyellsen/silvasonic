@@ -298,7 +298,7 @@ def validate_password_policy(
             ],
         )
     normalized = password.strip().lower()
-    if normalized in COMMON_PASSWORDS or len(set(password)) <= 1:
+    if normalized in COMMON_PASSWORDS or len(set(normalized)) <= 1:
         raise ApiError(
             422,
             "validation_failed",
