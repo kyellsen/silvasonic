@@ -17,11 +17,8 @@ import pytest
 from silvasonic.api import recover_admin
 from silvasonic.api.auth import audit as auth_audit
 from silvasonic.api.auth.retention import (
-    prune_audit_log,
     prune_auth_age_cutoffs,
     prune_auth_row_caps,
-    prune_expired_sessions,
-    prune_stale_throttle,
 )
 from silvasonic.api.auth.tokens import revoke_user_tokens
 from silvasonic.core.database.models.auth import AuditLog
@@ -308,11 +305,6 @@ class TestAuthQueryPlans:
             plan = _plan(auth_db, sql, params)
             assert expected_index in plan, f"Expected {expected_index} in plan for {sql}:\n{plan}"
             assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE for {sql}:\n{plan}"
-
-        # Keep existing single-helper imports exercised so ruff stays clean.
-        assert callable(prune_expired_sessions)
-        assert callable(prune_stale_throttle)
-        assert callable(prune_audit_log)
 
 
 @pytest.mark.unit
