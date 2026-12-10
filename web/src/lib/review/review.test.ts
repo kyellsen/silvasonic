@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
+import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
+import type { Schemas } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import ReviewBadge from "./ReviewBadge.svelte";
 import {
   buildReviewPatch,
   bulkFailureText,
@@ -137,6 +140,54 @@ describe("bulkFailureText", () => {
       expect(
         bulkFailureText({ done: 2, total: 4, remaining: 2, reason: "Datenbank beschäftigt." }),
       ).toBe("Nach 2 von 4 angehalten: Datenbank beschäftigt. Die übrigen 2 blieben unverändert.");
+    } finally {
+      i18n.locale = previous;
+    }
+  });
+});
+
+describe("ReviewBadge", () => {
+  function badgeHtml(
+    state: string,
+    correctedSpeciesId: string | null = null,
+    showUnreviewed = false,
+  ): string {
+    const review: Schemas["DetectionReview"] = {
+      state: state as Schemas["ReviewState"],
+      corrected_species_id: correctedSpeciesId,
+      note: null,
+      reviewed_at: null,
+      reviewed_by: null,
+    };
+    return render(ReviewBadge, { props: { review, showUnreviewed } }).body;
+  }
+
+  it("renders localized labels for known states and distinguishes corrected rejections", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(badgeHtml("confirmed")).toContain(">Confirmed</span>");
+      expect(badgeHtml("rejected")).toContain(">Rejected</span>");
+      expect(badgeHtml("rejected", "turdus-merula")).toContain(">Corrected</span>");
+      expect(badgeHtml("unreviewed")).not.toContain('data-testid="review-badge"');
+      expect(badgeHtml("unreviewed", null, true)).toContain(">Not reviewed</span>");
+    } finally {
+      i18n.locale = previous;
+    }
+  });
+
+  it("falls back to the raw value for unknown future ReviewState enum values", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      const enBody = badgeHtml("uncertain");
+      expect(enBody).toContain(">uncertain</span>");
+      expect(enBody).not.toContain("Not reviewed");
+
+      i18n.locale = "de";
+      const deBody = badgeHtml("uncertain");
+      expect(deBody).toContain(">uncertain</span>");
+      expect(deBody).not.toContain("Ungeprüft");
     } finally {
       i18n.locale = previous;
     }
