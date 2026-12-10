@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1020,4 +1021,211 @@ fn r1_partial_file_without_xattr_survives_and_only_empty_is_deleted() {
         std::fs::read(&recovered_files[0]).unwrap(),
         b"truncated-header-bytes"
     );
+}
+
+#[test]
+fn r2_writer_rename_failure_ends_fast_with_real_error_on_both_streams() {
+    for (label, raw_enabled, processed_enabled, broken_dir) in [
+        ("raw", true, false, "data/raw"),
+        ("processed", true, true, "data/processed"),
+    ] {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        init_workspace(dir.path()).expect("init workspace");
+        std::fs::remove_dir(dir.path().join(broken_dir)).unwrap();
+        std::fs::write(dir.path().join(broken_dir), b"not a directory").unwrap();
+
+        let cfg = RecorderConfig {
+            workspace: dir.path().to_path_buf(),
+            mock_source: true,
+            fast_mock: false,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            sample_format: SampleFormat::S16LE,
+            raw_enabled,
+            processed_enabled,
+            segment_duration_s: 1,
+            output_format: OutputFormat::Flac,
+            watchdog_stall_timeout_s: 15.0,
+            watchdog_check_interval_s: 0.1,
+            redis_url: None,
+            ..Default::default()
+        };
+        let health = HealthState::new_from_config(&cfg);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let t0 = std::time::Instant::now();
+        let err = run_pipeline_once(&cfg, &health, &stats, &stop)
+            .expect_err(&format!("{label}: rename failure must fail the run"));
+        let elapsed = t0.elapsed().as_secs_f64();
+
+        assert!(
+            elapsed < 2.5,
+            "{label}: dead writer must stop run within 1s of failure (took {elapsed:.2}s, err={err})"
+        );
+        assert!(
+            !err.contains("pipeline stalled"),
+            "{label}: real rename error must not be masked by stall timeout: {err}"
+        );
+        assert!(
+            err.contains("rename") || err.contains("Not a directory"),
+            "{label}: expected real rename error, got: {err}"
+        );
+        assert!(
+            !health.is_healthy(),
+            "{label}: health must be unhealthy after writer failure"
+        );
+    }
+}
+
+#[test]
+fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let mut cmd = Command::new(bin_path());
+    cmd.args(["--fast-mock"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
+        .env("SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S", "20")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":384000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        );
+    // Apply a 16 KiB RLIMIT_FSIZE to the child process (requires no root).
+    // SAFETY: `setrlimit` is async-signal-safe and operates only on the child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: 16_384,
+                rlim_max: 16_384,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let t0 = std::time::Instant::now();
+    let output = cmd.output().expect("spawn child under RLIMIT_FSIZE");
+    let elapsed = t0.elapsed().as_secs_f64();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        elapsed < 2.0,
+        "RLIMIT_FSIZE failure must end within 1s (took {elapsed:.2}s)\nstdout:\n{stdout}"
+    );
+    assert!(
+        !output.status.success(),
+        "process must exit non-zero on RLIMIT_FSIZE\nstdout:\n{stdout}"
+    );
+    assert!(
+        output.status.code().is_some(),
+        "process must handle EFBIG cleanly instead of dying to unhandled SIGXFSZ: {:?}\nstdout:\n{stdout}",
+        output.status
+    );
+    assert!(
+        !stdout.contains("pipeline stalled"),
+        "real write error must not be masked by stall timeout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("\"level\":\"error\"")
+            && (stdout.contains("FLAC")
+                || stdout.contains("File too large")
+                || stdout.contains("write")),
+        "stdout JSON log must record the real writer error:\n{stdout}"
+    );
+}
+
+#[test]
+fn r2_health_and_status_turn_unhealthy_after_segment_plus_ten_seconds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir(&rt_dir).expect("create runtime root");
+
+    let cfg = RecorderConfig {
+        segment_duration_s: 1, // freshness limit = 1 + 10 = 11.0 s
+        ..Default::default()
+    };
+    let health = HealthState::new_from_config(&cfg);
+    health.set_pipeline_status(true, "recording");
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (port, srv) =
+        spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
+            .expect("bind health server");
+    let hb = spawn_heartbeat_thread(
+        "mic-stale-01".to_string(),
+        dir.path().to_path_buf(),
+        Some(rt_dir.clone()),
+        None,
+        0.5,
+        Arc::clone(&health),
+        Arc::clone(&stats),
+        Arc::clone(&stop),
+    );
+
+    assert!(
+        health.is_healthy(),
+        "initially healthy within first segment window"
+    );
+
+    // Wait past segment_duration_s (1s) + 10s = 11s without any promotion.
+    thread::sleep(Duration::from_millis(11_600));
+
+    assert!(
+        !health.is_healthy(),
+        "health must turn unhealthy once no segment promoted for > segment + 10s"
+    );
+    assert!(
+        !health.is_active(),
+        "active must turn false once promotion is stale"
+    );
+
+    // Check GET /healthy returns 503 and names the age of the last promoted segment
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect /healthy");
+    stream
+        .write_all(b"GET /healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 503"),
+        "expected 503 Service Unavailable, got: {resp}"
+    );
+    let body = resp.split("\r\n\r\n").nth(1).unwrap();
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["status"], "error");
+    assert_eq!(v["components"]["pipeline"]["healthy"], false);
+    let details = v["components"]["pipeline"]["details"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        details.contains("promoted") && details.contains("11."),
+        "health details must report age of last promoted segment, got: {details:?}"
+    );
+
+    // Wait one heartbeat cycle for status.json to reflect unhealthy state
+    thread::sleep(Duration::from_millis(700));
+    let status_path = rt_dir.join("mic-stale-01").join("status.json");
+    let status_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
+    assert_eq!(status_val["health"]["status"], "error");
+    assert_eq!(status_val["meta"]["recording"]["active"], false);
+    let age = status_val["meta"]["recording"]["last_promoted_age_s"]
+        .as_f64()
+        .expect("status.json must include meta.recording.last_promoted_age_s");
+    assert!(
+        age >= 11.0,
+        "expected last_promoted_age_s >= 11.0, got {age}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = hb.join();
 }
