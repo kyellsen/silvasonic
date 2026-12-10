@@ -817,6 +817,77 @@ test("an unreachable overview recovers by itself when the station answers again"
   );
 });
 
+test("navigating to overview while offline shows one unreachable notice even after live status succeeded earlier", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/discover");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+
+  offline = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+});
+
+test("changing time range on overview while offline shows one unreachable notice and recovers", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+
+  offline = true;
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+});
+
 test("on a phone, the range chip of every tile stays on the same line as its label", async ({
   page,
 }, testInfo) => {
