@@ -177,8 +177,8 @@ Production units optionally load `/etc/silvasonic/station.env` (`EnvironmentFile
 | `SILVASONIC_RECORDER_TEST_CAPTURE_ERROR_FILE` | Test only | Flag file injecting a fatal capture error to test exit `11`. | unset |
 | `SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS` | Test only | Override total exit stop deadline in milliseconds (`100..=120000`). | `35000` |
 | `SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS` | Test only | Stop cleanly after capturing N segments in automated tests. | unset |
-| `SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE` | Test only | Hold file `fsync` while this path exists to test blocked-sync `SIGTERM` exit and restart rescue. | unset |
-| `SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE` | Test only | Path written when `SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE` blocks inside file `fsync`. | unset |
+
+Additional test-only hooks read directly by `durable::fsync_path` (`SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE` and `SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE`) allow binary tests to hold file `fsync` deterministically without changing `config.rs`.
 
 ---
 
