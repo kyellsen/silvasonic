@@ -3177,3 +3177,126 @@ class TestNativeInstaller:
         calls3 = _read_calls(log3)
         assert any(c["tool"] == "systemctl" and c["args"] == ["daemon-reload"] for c in calls3)
         assert any(c["tool"] == "systemd-tmpfiles" for c in calls3)
+
+    def test_r6_f4_install_upgrade_list_units_failure_leaves_v1_intact(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-6 F-4: failed systemctl list-units during upgrade keeps current and /etc on v1."""
+        # 1. list-units failing immediately must fail before mutating current or /etc/.
+        sub1 = tmp_path / "fail-immediate"
+        sub1.mkdir()
+        root1, _ = _setup_station_root(sub1)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir1, _, _ = _install_fake_tools(sub1, root=root1, active_units=units)
+        assert (
+            _run_installer(
+                bin_dir1,
+                [
+                    "--root",
+                    str(root1),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            sub1 / "v1",
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            udev_content="# udev v1\n",
+        )
+        v2_tb, _ = _build_test_tarball(
+            sub1 / "v2",
+            version="0.13.1",
+            commit="2222222222222222222222222222222222222222",
+            udev_content="# udev v2\n",
+        )
+        assert (
+            _run_installer(
+                bin_dir1, ["--root", str(root1), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+
+        sc1_real = bin_dir1 / "systemctl.real"
+        (bin_dir1 / "systemctl").rename(sc1_real)
+        sc1 = bin_dir1 / "systemctl"
+        sc1.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "if sys.argv[1:2] == ['list-units']:\n"
+            "    sys.stderr.write('Failed to connect to bus\\n')\n"
+            "    sys.exit(1)\n"
+            f"rc = subprocess.run([{str(sc1_real)!r}, *sys.argv[1:]], check=False).returncode\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        sc1.chmod(0o755)
+
+        c1, out1 = _run_installer(
+            bin_dir1, ["--root", str(root1), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert c1 == 1, out1
+        assert (root1 / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert not (root1 / "opt" / "silvasonic" / "previous").exists()
+        udev1 = root1 / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules"
+        assert udev1.read_text(encoding="utf-8") == "# udev v1\n"
+
+        # 2. list-units succeeding pre-switch but failing right after daemon-reload rolls back v2.
+        sub2 = tmp_path / "fail-after-apply"
+        sub2.mkdir()
+        root2, _ = _setup_station_root(sub2)
+        bin_dir2, _, _ = _install_fake_tools(sub2, root=root2, active_units=units)
+        assert (
+            _run_installer(
+                bin_dir2,
+                [
+                    "--root",
+                    str(root2),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir2, ["--root", str(root2), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+        reloaded_flag = sub2 / "saw-v2-reload"
+        sc2_real = bin_dir2 / "systemctl.real"
+        (bin_dir2 / "systemctl").rename(sc2_real)
+        sc2 = bin_dir2 / "systemctl"
+        sc2.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"flag = Path({str(reloaded_flag)!r})\n"
+            "if sys.argv[1:] == ['daemon-reload']:\n"
+            "    flag.write_text('1', encoding='utf-8')\n"
+            "if sys.argv[1:2] == ['list-units'] and flag.exists():\n"
+            "    sys.stderr.write('transient bus error after apply\\n')\n"
+            "    sys.exit(1)\n"
+            f"rc = subprocess.run([{str(sc2_real)!r}, *sys.argv[1:]], check=False).returncode\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        sc2.chmod(0o755)
+
+        c2, out2 = _run_installer(
+            bin_dir2, ["--root", str(root2), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert c2 == 1, out2
+        assert out2.get("rolled_back") is True, out2
+        assert (root2 / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        udev2 = root2 / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules"
+        assert udev2.read_text(encoding="utf-8") == "# udev v1\n"
