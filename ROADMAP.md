@@ -1,6 +1,6 @@
 # Silvasonic — Roadmap
 
-> **Status:** v0.9.2 — Pictures and Names ✅ · in progress: v0.10.0 — Station API
+> **Status:** v0.9.3 — Review and Groups ✅ · in progress: v0.10.0 — Station API
 
 ---
 
@@ -23,7 +23,8 @@
 | **v0.8.1** | Field Hardening — analysis gaps closed, true segment start times, clock-sync marker, flat Indexer cost, heartbeat grace period, OOM order under rootless Podman, internal ports off the network, per-installation Gateway login. Shipped inside v0.9.0, without a tag of its own | ✅ Done        |
 | **v0.9.0** | Station Data Foundation — one name per concept and global identifiers (ADR-0033), SQLite station database (ADR-0037), versioned schema migrations from this release on (ADR-0039), the model of every detection on record (ADR-0046)                                      | ✅ Done        |
 | **v0.9.1** | Station Fixes — what the first station runs of v0.9.0 showed: limits for every service in one place with a budget test (ADR-0020), service status files beside Redis (ADR-0041, first step), Recorder and Controller follow-ups, no schema change                         | ✅ Done        |
-| **v0.9.2** | Pictures and Names — species pictures from the addresses Wikipedia names today and in every list of the app, BirdNET V2.4's common names in 37 languages, a confidence slider, `web-mock` retired, no schema change                                                       | ✅ Current     |
+| **v0.9.2** | Pictures and Names — species pictures from the addresses Wikipedia names today and in every list of the app, BirdNET V2.4's common names in 37 languages, a confidence slider, `web-mock` retired, no schema change                                                       | ✅ Done        |
+| **v0.9.3** | Review and Groups — interim release of what `main` gained since v0.9.2: detections reviewed in the app, animal groups and sound classes in Discover, fleet alerts, BirdNET+ V3.0 in the image, the sign-in core without enforcement, schema version 4                     | ✅ Current     |
 | v0.10.0    | Station API — one versioned HTTP API as the only way clients read or change a station (ADR-0032), sessions, tokens and three extensible roles (`viewer`, `operator`, `admin`) with Arbosphere-aligned hardening (ADR-0034), service status without Redis (ADR-0041, first stage), the network operations (ADR-0048)                                                                                 | 🔨 In Progress |
 | v0.11.0    | Web-Interface — Svelte single-page app on the Station API (ADR-0036): dashboard, recordings, detections, settings with Wi-Fi (ADR-0048), users/roles, update controls (ADR-0044), service control. Replaces `web-mock`                                                                                                                   | 🧩 Begun       |
 | *(next free)* | Fleet Stage 1 — stations report their status, a fleet server on `brain` shows them in the Console (tailnet only) and raises an alarm via `ntfy` + e-mail on silence, stall or station critical alerts (ADR-0047). Takes its number when released                                                                                         | 🧩 Begun       |
@@ -125,6 +126,7 @@ For concrete, phase-level implementation tasks see:
 - **[Milestone v0.9.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_0.md)** — Station Data Foundation (naming, SQLite, migrations)
 - **[Milestone v0.9.1](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_1.md)** — Station Fixes (limits, status files, Recorder and Controller follow-ups)
 - **[Milestone v0.9.2](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_2.md)** — Pictures and Names (species pictures, common names, `web-mock` retired)
+- **[Milestone v0.9.3](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_3.md)** — Review and Groups (interim release: detection review, groups in Discover, fleet alerts, sign-in core)
 - **[Milestone v0.10.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md)** — Station API (contract, authentication, three extensible roles)
 - **[Milestone v0.11.0](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_11_0.md)** — Web-Interface (Svelte single-page app)
 - **[Milestone Fleet Stage 1](https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md)** — Status reports, fleet server on `brain`, Console (ADR-0047)
