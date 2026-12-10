@@ -657,7 +657,9 @@ class TestClientsThatHoldTheServer:
         self,
         client: httpx.AsyncClient,
         sessions: Sessions,
+        clock: FakeClock,
         secret: str,
+        example: dict[str, Any],
         contract: Contract,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -673,6 +675,12 @@ class TestClientsThatHoldTheServer:
         assert response.json()["code"] == "request_timeout"
         contract.assert_conforms(response)
         assert await _count(sessions, models.Station) == 0
+
+        clock.advance(seconds=11)
+        again = await client.post(
+            REPORTS, json=build_report(example, clock()), headers=bearer(secret)
+        )
+        assert again.status_code == 204, "a timed-out upload frees its token"
 
     async def test_a_body_that_trickles_is_refused_when_its_time_is_up(
         self, client: httpx.AsyncClient, secret: str, monkeypatch: pytest.MonkeyPatch
@@ -723,7 +731,9 @@ class TestClientsThatHoldTheServer:
     ) -> None:
         """One token cannot hold every connection with slow uploads (review B1).
 
-        The upload runs in real time: five seconds hold on a loaded runner.
+        The five-second read timeout is an upper bound for a loaded runner;
+        the test releases the stalled body via an event once the concurrent
+        checks finish.
         """
         monkeypatch.setattr(reports_route, "READ_TIMEOUT_S", 5.0)
         async with sessions() as session:
