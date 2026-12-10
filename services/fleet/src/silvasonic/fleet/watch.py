@@ -32,6 +32,7 @@ loop that may be closed by then.
 
 import asyncio
 import contextlib
+import itertools
 import time
 import uuid
 from collections import defaultdict
@@ -50,7 +51,7 @@ from silvasonic.fleet.messages import Language, Message, Notice, message_for
 from silvasonic.fleet.notify import ChannelsRestingError, Notifier, NotifyError
 from silvasonic.fleet.reports import timezone_of
 from silvasonic.fleet.settings import FleetServerSettings
-from sqlalchemy import and_, delete, func, literal, or_, select, update
+from sqlalchemy import delete, func, literal, not_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
@@ -66,6 +67,9 @@ UNDELIVERED_AFTER_S = 900.0
 
 #: How often old history rows are deleted.
 PRUNE_EVERY = timedelta(days=1)
+
+#: Maximum alert ids bound in one ``UPDATE ... WHERE id IN (...)`` statement.
+MARK_HELD_BATCH_SIZE = 500
 
 type Sessions = async_sessionmaker[AsyncSession]
 
@@ -126,6 +130,7 @@ async def due_messages(
     recent = await session.execute(
         select(models.Alert.station_id, models.Alert.code, func.count())
         .where(
+            models.Alert.raise_notified_at.is_not(None),
             models.Alert.raise_notified_at >= since,
             models.Alert.code != AlertCode.STATION_SILENT.value,
         )
@@ -137,24 +142,35 @@ async def due_messages(
         by_code[(station_id, code)] = int(count)
         by_station[station_id] += int(count)
 
-    over = and_(
-        models.Alert.resolved_at.is_not(None),
-        models.Alert.resolve_notified_at.is_(None),
-        or_(models.Alert.raise_notified_at.is_not(None), models.Alert.push_held.is_(False)),
-    )
-    rows = await session.execute(
-        select(models.Alert, models.Station)
-        .join(models.Station, models.Station.id == models.Alert.station_id)
-        .where(
-            or_(
-                and_(
-                    models.Alert.resolved_at.is_(None),
-                    models.Alert.raise_notified_at.is_(None),
-                ),
-                over,
+    # Query active pending raises and resolved pending resolves separately so SQLite
+    # uses the partial indexes (alerts_pending_raise, alerts_pending_resolve) instead
+    # of scanning the full unpruned alerts history on every pass.
+    pending_raises = (
+        await session.execute(
+            select(models.Alert, models.Station)
+            .join(models.Station, models.Station.id == models.Alert.station_id)
+            .where(
+                models.Alert.resolved_at.is_(None),
+                models.Alert.raise_notified_at.is_(None),
             )
+            .order_by(models.Alert.raised_at, models.Alert.id)
         )
-        .order_by(models.Alert.raised_at, models.Alert.id)
+    ).all()
+    pending_resolves = (
+        await session.execute(
+            select(models.Alert, models.Station)
+            .join(models.Station, models.Station.id == models.Alert.station_id)
+            .where(
+                models.Alert.resolved_at.is_not(None),
+                models.Alert.resolve_notified_at.is_(None),
+                not_(models.Alert.push_held),
+            )
+            .order_by(models.Alert.raised_at, models.Alert.id)
+        )
+    ).all()
+    rows = sorted(
+        [*pending_raises, *pending_resolves],
+        key=lambda pair: (pair[0].raised_at, pair[0].id),
     )
     due: list[Due] = []
     mark_held: list[uuid.UUID] = []
@@ -252,6 +268,8 @@ class Watch:
         self._undelivered_since: datetime | None = None
         #: Stations currently in a ``fleet.stalls_held`` episode (logged once per episode).
         self._stalls_held: set[uuid.UUID] = set()
+        #: Stations currently in a ``fleet.station_alert_rows_held`` episode.
+        self._station_rows_held: set[uuid.UUID] = set()
         #: Active push-held episodes (logged once per episode).
         self._pushes_held: set[tuple[uuid.UUID, str]] = set()
 
@@ -277,6 +295,7 @@ class Watch:
                 stalled_after=self._settings.stalled_after,
                 resolve_hold=self._settings.alert_resolve_hold,
                 stalls_held=self._stalls_held,
+                station_rows_held=self._station_rows_held,
             )
             await session.commit()
         if changes:
@@ -303,11 +322,12 @@ class Watch:
             )
         if plan.mark_held:
             async with self._write_sessions() as session:
-                await session.execute(
-                    update(models.Alert)
-                    .where(models.Alert.id.in_(plan.mark_held))
-                    .values(push_held=True)
-                )
+                for batch in itertools.batched(plan.mark_held, MARK_HELD_BATCH_SIZE, strict=False):
+                    await session.execute(
+                        update(models.Alert)
+                        .where(models.Alert.id.in_(batch))
+                        .values(push_held=True)
+                    )
                 await session.commit()
         for key, episode in plan.held.items():
             if key not in self._pushes_held:
