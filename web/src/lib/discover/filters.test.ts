@@ -260,6 +260,13 @@ describe("the group across the tabs (R2 & R3)", () => {
     const custom: Schemas["CategoryStats"][] = [
       ...FIVE_CATEGORIES,
       {
+        category: "mammal",
+        record_type: "sound_class",
+        detection_count: 3,
+        species_count: 1,
+        validation: "unvalidated",
+      },
+      {
         category: "mollusk" as Schemas["SpeciesCategory"],
         record_type: "species",
         detection_count: 2,
@@ -267,8 +274,11 @@ describe("the group across the tabs (R2 & R3)", () => {
         validation: "unvalidated",
       },
     ];
-    expect(animalCategories(custom)).toContain("mollusk");
-    expect(animalCategories(custom)).not.toContain("human");
+    const animals = animalCategories(custom);
+    expect(animals).toContain("mollusk");
+    expect(animals).not.toContain("mammal");
+    expect(animals).not.toContain("human");
+    expect(isSoundClassCategory("mammal", custom)).toBe(true);
     expect(isSoundClassCategory("human", FIVE_CATEGORIES)).toBe(true);
     expect(isSoundClassCategory("bird", FIVE_CATEGORIES)).toBe(false);
   });
