@@ -1507,3 +1507,43 @@ class TestCandidatesAndHosts:
             GREENFINCH_960,
             GREENFINCH_THUMB.split("?", 1)[0],
         ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestDirectDbLookupWithoutSpeciesIdOf:
+    """Processor enriches species across analyzers without cross-service species_id_of imports."""
+
+    async def test_lookup_by_analyzer_and_label_without_species_id_of(self, tmp_path: Path) -> None:
+        db = FakeDatabase(_species_row("turdus-merula", scientific_name="Turdus merula"))
+        fetch, patches = _patched(db, summary=_summary)
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = await enrich_if_needed(BLACKBIRD, tmp_path, analyzer="birdnet")
+
+        (select_params,) = db.selects
+        assert sorted(select_params.values()) == [BLACKBIRD, "birdnet"]
+        assert fetch.await_count == 2
+        assert result.image_path == "wiki/img/turdus-merula.jpg"
+        assert result.settled is True
+
+    async def test_lookup_by_explicit_species_id_without_species_id_of(
+        self, tmp_path: Path
+    ) -> None:
+        pipistrelle = "Pipistrellus pipistrellus"
+        db = FakeDatabase(
+            _species_row("pipistrellus-pipistrellus", scientific_name=pipistrelle, category="bat")
+        )
+        fetch, patches = _patched(db, summary=_summary)
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = await enrich_if_needed(
+                pipistrelle,
+                tmp_path,
+                analyzer="bats",
+                species_id="pipistrellus-pipistrellus",
+            )
+
+        (select_params,) = db.selects
+        assert sorted(select_params.values()) == ["bats", "pipistrellus-pipistrellus"]
+        assert fetch.await_count == 2
+        assert result.image_path == "wiki/img/pipistrellus-pipistrellus.jpg"
+        assert result.settled is True
