@@ -117,6 +117,7 @@ test("only what changed is sent, against the version read", async ({ page }) => 
   await expect(form.getByTestId("station-latitude")).toHaveValue("48.137");
   await expect(form.getByTestId("station-longitude")).toHaveValue("11.575");
   await form.getByTestId("station-save").click();
+  await expect.poll(() => sent.length).toBe(2);
   await expect(form.getByTestId("station-notice")).toHaveText("Saved.");
 
   expect(sent).toEqual([
