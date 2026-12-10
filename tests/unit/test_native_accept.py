@@ -1350,3 +1350,84 @@ class TestNativeAcceptRecorder:
         # Also assert default config-fault timeout constant matches R2a's 5 s bound.
         spec = _ACCEPT_SCRIPT.read_text(encoding="utf-8")
         assert "DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0" in spec
+
+    @pytest.mark.parametrize("boundary", ["start", "end"])
+    def test_live_window_boundary_promotion_between_reads_does_not_false_fail(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+    ) -> None:
+        env = _FakeStationEnv(tmp_path / boundary)
+        spec = importlib.util.spec_from_file_location("silvasonic_native_accept_b", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        targets = accept_mod._load_targets(env.data_root, None)
+
+        in_post_phase = [False]
+        promoted_boundary = [False]
+        real_list_audio = accept_mod._list_audio_files
+        real_load_journal = accept_mod._load_journal_entries
+
+        def _maybe_promote_on_first_read(phase: str) -> None:
+            if promoted_boundary[0]:
+                return
+            if boundary == "start" and phase == "pre":
+                promoted_boundary[0] = True
+                # Healthy segment promoted atomically (files + journal) mid-pre-window snapshot.
+                _write_segment(env.workspace, start=now - dt.timedelta(seconds=2), seq=0)
+            elif boundary == "end" and phase == "post":
+                promoted_boundary[0] = True
+                # Healthy segment promoted atomically (files + journal) mid-post-window snapshot.
+                _write_segment(env.workspace, start=now + dt.timedelta(seconds=10), seq=1)
+
+        def _hook_list_audio(ws: Path, stream: str) -> set[str]:
+            res = real_list_audio(ws, stream)
+            _maybe_promote_on_first_read("post" if in_post_phase[0] else "pre")
+            return res
+
+        def _hook_load_journal(ws: Path) -> tuple[list[dict[str, Any]], list[str]]:
+            res = real_load_journal(ws)
+            _maybe_promote_on_first_read("post" if in_post_phase[0] else "pre")
+            return res
+
+        def _fake_sleep(_secs: float) -> None:
+            # Normal segment promoted during the observation window itself.
+            _write_segment(
+                env.workspace,
+                start=now if boundary == "end" else now + dt.timedelta(seconds=8),
+                seq=1 if boundary == "start" else 0,
+            )
+            in_post_phase[0] = True
+
+        monkeypatch.setattr(accept_mod, "_list_audio_files", _hook_list_audio)
+        monkeypatch.setattr(accept_mod, "_load_journal_entries", _hook_load_journal)
+        monkeypatch.setattr(
+            accept_mod,
+            "time",
+            types.SimpleNamespace(
+                monotonic=lambda: 1010.0 if in_post_phase[0] else 1000.0,
+                sleep=_fake_sleep,
+                time=time.time,
+            ),
+        )
+
+        checks, _, _ = accept_mod._run_core_round(
+            root=env.root,
+            data_root_dir=env.data_root,
+            runtime_dir=env.root / "run" / "silvasonic",
+            release_id=env.release_id,
+            release_dir=env.release_dir,
+            targets=targets,
+            window_s=10.0,
+            window_start=None,
+            window_end=None,
+            index_grace_s=999999999.0,
+            db_path=env.db_path,
+            api_url=None,
+        )
+        assert promoted_boundary[0] is True
+        c2 = next(c for c in checks if c["name"] == "window_segments_and_journal")
+        assert c2["ok"] is True, c2["issues"]
