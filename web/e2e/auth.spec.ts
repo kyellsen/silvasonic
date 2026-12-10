@@ -372,10 +372,10 @@ test("account security manages password, active sessions, and API tokens", async
   await page.getByTestId("token-name-input").fill("Backup script");
   await page.getByTestId("token-readonly-checkbox").uncheck();
   await page.getByTestId("token-create-submit").click();
-  expect(createBodies).toHaveLength(2);
-  expect(createBodies[1]?.scopes ?? null).toBeNull();
   const fullRow = page.locator('[data-token-id="00000000-0000-4000-8000-000000000202"]');
   await expect(fullRow).toBeVisible();
+  expect(createBodies).toHaveLength(2);
+  expect(createBodies[1]?.scopes ?? null).toBeNull();
   await expect(fullRow.getByTestId("token-readonly-badge")).toHaveCount(0);
 });
 

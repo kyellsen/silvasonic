@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -34,6 +35,9 @@ from silvasonic.core.schemas.status import (
 )
 
 logger = structlog.get_logger()
+
+#: Environment variable naming the deployed release identifier (ADR-0042, B-5a).
+RELEASE_VERSION_ENV = "SILVASONIC_RELEASE_VERSION"
 
 # The payload and its timing live in ``silvasonic.core.schemas.status``, the
 # one schema of writers and readers; they stay importable from here.
@@ -81,6 +85,7 @@ class HeartbeatPublisher:
         channel: str = "silvasonic:status",
         interval: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         status_file: StatusFileWriter | None = None,
+        version: str | None = None,
     ) -> None:
         """Initialize the heartbeat publisher."""
         self._redis = redis
@@ -89,6 +94,7 @@ class HeartbeatPublisher:
         self._instance_id = instance_id
         self._channel = channel
         self._interval = interval
+        self._version = version.strip() if version is not None else None
         self._task: asyncio.Task[None] | None = None
         self._health_fn: StatusProvider | None = None
         self._meta_fn: StatusProvider | None = None
@@ -141,6 +147,11 @@ class HeartbeatPublisher:
             except Exception:
                 logger.debug("meta_provider_failed", exc_info=True)
 
+        version = self._version
+        if version is None:
+            raw_version = os.environ.get(RELEASE_VERSION_ENV, "").strip()
+            version = raw_version or None
+
         return HeartbeatPayload(
             service=self._service_name,
             instance_id=self._instance_id,
@@ -149,7 +160,32 @@ class HeartbeatPublisher:
             activity=self._activity,
             meta=meta,
             interval_s=self._interval,
+            version=version,
         )
+
+    def _write_status_file(self, json_payload: str) -> None:
+        """Write *json_payload* atomically to the local status file, best-effort."""
+        if self._status_file is None:
+            return
+        # The writer logs its own OS errors; anything else must not cost
+        # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
+        try:
+            self._status_file.write(json_payload)
+        except Exception as exc:
+            logger.warning("status_file_write_error", error=str(exc))
+
+    def write_status_file_once(self, resources: dict[str, Any]) -> None:
+        """Write a single heartbeat payload to the local status file only.
+
+        Performs no Redis I/O so ``ServiceContext.setup()`` can ensure
+        ``status.json`` exists before signalling ``READY=1`` without blocking
+        service startup on a slow or hanging Redis connection.
+        """
+        if self._status_file is None:
+            return
+        payload = self._build_payload(resources)
+        json_payload = json.dumps(payload.model_dump(exclude_none=True))
+        self._write_status_file(json_payload)
 
     async def publish_once(self, resources: dict[str, Any]) -> None:
         """Publish a single heartbeat. Best-effort, fire-and-forget.
@@ -160,14 +196,8 @@ class HeartbeatPublisher:
         2. ``PUBLISH silvasonic:status <payload>``
         """
         payload = self._build_payload(resources)
-        json_payload = json.dumps(payload.model_dump())
-        if self._status_file is not None:
-            # The writer logs its own OS errors; anything else must not cost
-            # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
-            try:
-                self._status_file.write(json_payload)
-            except Exception as exc:
-                logger.warning("status_file_write_error", error=str(exc))
+        json_payload = json.dumps(payload.model_dump(exclude_none=True))
+        self._write_status_file(json_payload)
         if self._redis is None:
             return
         key = f"silvasonic:status:{self._instance_id}"

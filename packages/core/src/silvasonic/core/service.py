@@ -48,7 +48,7 @@ from typing import Any
 import structlog
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.heartbeat import DEFAULT_HEARTBEAT_INTERVAL_S
-from silvasonic.core.service_context import ServiceContext
+from silvasonic.core.service_context import _UNSET, ServiceContext, _UnsetType
 
 logger = structlog.get_logger()
 
@@ -84,7 +84,7 @@ class SilvaService:
         self,
         instance_id: str = "default",
         workspace_path: str | Path | None = None,
-        redis_url: str = "redis://localhost:6379/0",
+        redis_url: str | _UnsetType | None = _UNSET,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL_S,
     ) -> None:
         """Initialize the service."""
@@ -257,10 +257,10 @@ class SilvaService:
 
     async def _setup(self) -> None:
         """Initialize all infrastructure via ServiceContext, then load config."""
-        await self._ctx.setup()
-
-        # Register meta provider after setup (heartbeat exists only after setup)
+        # Register meta provider before setup so the initial status file
+        # written before sd_notify READY=1 already carries service metadata.
         self._ctx.set_meta_provider(self.get_extra_meta)
+        await self._ctx.setup()
 
         # DB config loading — best-effort
         try:

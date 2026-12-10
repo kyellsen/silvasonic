@@ -75,7 +75,7 @@ def ensure_schema(
     A file that is current takes no lock: every new connection passes here,
     the read-only ones included, and none of them may wait for a writer.
     Its identity is checked all the same.  Before applying pending migrations
-    to an existing file, a backup is written beside it via
+    to an existing file, a dated backup is written beside it via
     :func:`silvasonic.core.database.migrate.write_backup`.
 
     Args:

@@ -88,7 +88,7 @@ class TestForeignFiles:
             connection.close()
         assert schema_version(path) == version
         assert _application_id(path) == 0
-        assert not step.backup_path(path).exists()
+        assert list(tmp_path.glob(f"{path.name}.pre-migration-*")) == []
         line = capsys.readouterr().out
         assert '"event": "migrate.database_foreign"' in line
         assert "not built from the v0.9.0 baseline" in line

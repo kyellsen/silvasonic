@@ -12,7 +12,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from silvasonic.core.database import migrate as core_migrate
 from silvasonic.core.database import schema as station
 from silvasonic.core.database.schema import (
     STATION_APPLICATION_ID,
@@ -346,23 +345,43 @@ class TestMigrationsAndOrm:
         assert [(row.id, row.source_alert_id) for row in alerts] == [(alert_id, None)]
 
 
+def _fleet_backups(path: Path) -> list[Path]:
+    """Completed dated pre-migration backups beside *path*, sorted by name."""
+    return sorted(
+        candidate
+        for candidate in path.parent.glob(f"{path.name}.pre-migration-*")
+        if not candidate.name.endswith(".partial")
+    )
+
+
 @pytest.mark.unit
 class TestPreMigrationBackup:
-    def test_migrating_existing_database_writes_backup_beside_it(self, tmp_path: Path) -> None:
-        """Upgrading an existing fleet database writes a pre-migration backup beside it."""
+    def test_migrating_existing_database_writes_dated_backups_beside_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Upgrading an existing fleet database writes a dated pre-migration backup beside it."""
         path = tmp_path / "fleet.db"
-        backup = core_migrate.backup_path(path)
         shipped = migrations()
 
         with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
             ensure_schema(conn, shipped[:1])
-            assert not backup.exists(), "a new database has nothing to back up"
+            assert _fleet_backups(path) == [], "a new database has nothing to back up"
             station_id, alert_id = _seed_v1_rows(conn)
 
             ensure_schema(conn, shipped[:2])
             assert _version(conn) == 2
 
-        assert backup.exists()
+            first_backups = _fleet_backups(path)
+            assert len(first_backups) == 1
+            backup = first_backups[0]
+
+            if len(shipped) > 2:
+                ensure_schema(conn, shipped)
+                assert _version(conn) == len(shipped)
+                second_backups = _fleet_backups(path)
+                assert len(second_backups) == 2
+                assert second_backups[0] == backup
+
         with contextlib.closing(sqlite3.connect(backup, isolation_level=None)) as saved:
             assert _version(saved) == 1
             assert saved.execute("PRAGMA application_id").fetchone()[0] == FLEET_APPLICATION_ID
@@ -372,9 +391,8 @@ class TestPreMigrationBackup:
             assert saved.execute("SELECT id FROM alerts").fetchall() == [(alert_id.hex,)]
 
     async def test_create_fleet_engine_writes_backup_before_migrating(self, tmp_path: Path) -> None:
-        """Opening an older database through the fleet engine writes the backup before migrating."""
+        """Opening an older database through the fleet engine writes a dated backup first."""
         path = tmp_path / "fleet.db"
-        backup = core_migrate.backup_path(path)
         shipped = migrations()
 
         with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
@@ -382,7 +400,7 @@ class TestPreMigrationBackup:
             ensure_schema(conn, shipped[:1])
             station_id, _ = _seed_v1_rows(conn)
 
-        assert not backup.exists()
+        assert _fleet_backups(path) == []
         engine = create_fleet_engine(path)
         try:
             sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -392,15 +410,14 @@ class TestPreMigrationBackup:
             await engine.dispose()
 
         assert [row.id for row in rows] == [station_id]
-        assert backup.exists()
+        [backup] = _fleet_backups(path)
         with contextlib.closing(sqlite3.connect(backup, isolation_level=None)) as saved:
             assert _version(saved) == 1
             assert saved.execute("SELECT id FROM stations").fetchall() == [(station_id.hex,)]
 
     def test_current_database_writes_no_backup(self, tmp_path: Path) -> None:
         path = tmp_path / "fleet.db"
-        backup = core_migrate.backup_path(path)
         with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
             ensure_schema(conn)
             ensure_schema(conn)
-        assert not backup.exists()
+        assert _fleet_backups(path) == []
