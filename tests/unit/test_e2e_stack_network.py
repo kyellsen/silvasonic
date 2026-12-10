@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from silvasonic.test_utils import stack as stack_helpers
 
-from tests.e2e import _browser
+from tests.e2e import _browser, test_app_on_stack
 from tests.e2e import conftest as e2e_conftest
 
 
@@ -53,6 +55,53 @@ def _fake_network(name: str = "stack-net-1", network_id: str | None = "net-id-1"
     network.name = name
     network._network = SimpleNamespace(id=network_id) if network_id is not None else None
     return network
+
+
+def _fake_stack_http_handler(
+    seeded: e2e_conftest.SeededStation,
+) -> Callable[[httpx.Request], httpx.Response]:
+    """Answer the host-side HTTP checks in ``test_app_on_stack.py`` without a network."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/station":
+            return httpx.Response(200, json={"status": "ok"})
+        if path == f"/api/v1/recordings/{seeded.recording}/audio":
+            return httpx.Response(
+                206,
+                content=b"\x00" * 1024,
+                headers={"content-range": "bytes 0-1023/4096"},
+            )
+        if path == f"/api/v1/recordings/{seeded.recording}/spectrogram":
+            return httpx.Response(200, content=b"\x89PNG", headers={"content-type": "image/png"})
+        if path == f"/api/v1/detections/{seeded.detection}/clip":
+            return httpx.Response(200, content=b"RIFF")
+        if path == f"/api/v1/recordings/{seeded.missing_recording}":
+            return httpx.Response(
+                200,
+                json={
+                    "raw": {"available": False},
+                    "processed": {"available": False},
+                    "deletion_reason": "missing",
+                },
+            )
+        if path == f"/api/v1/recordings/{seeded.missing_recording}/audio":
+            return httpx.Response(410, json={"code": "media_unavailable"})
+        return httpx.Response(404, text=f"unexpected path: {path}")
+
+    return handle
+
+
+def _mock_httpx_client(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> Callable[..., httpx.Client]:
+    """Return a factory matching ``httpx.Client(...)`` backed by ``httpx.MockTransport``."""
+    real_client = httpx.Client
+
+    def factory(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    return factory
 
 
 @pytest.mark.unit
@@ -249,6 +298,20 @@ class TestStackExtraHosts:
         ]
         container.stop.assert_called_once()
 
+    def test_stack_requires_extra_hosts(self) -> None:
+        stack_cls: Any = e2e_conftest.Stack
+        with pytest.raises(TypeError, match="extra_hosts"):
+            stack_cls(
+                network=_fake_network(),
+                base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+                host_url="http://127.0.0.1:18080",
+                station=e2e_conftest.SeededStation(
+                    recording="rec-1",
+                    detection="det-1",
+                    missing_recording="rec-2",
+                ),
+            )
+
     def test_stack_fixture_wires_live_api_and_gateway_ips_into_extra_hosts(
         self, tmp_path: Path
     ) -> None:
@@ -269,14 +332,17 @@ class TestStackExtraHosts:
                 },
             )
         )
+        api_container.get_logs.return_value = (b"api-ready\n", b"")
         gateway_container = _fake_container(
             _FakeWrapped(
                 name="gateway",
+                container_id="cid-gw-live",
                 reloaded_attrs={
                     "NetworkSettings": {"Networks": {"stack-net-live": {"IPAddress": "10.89.0.4"}}}
                 },
             )
         )
+        gateway_container.get_logs.return_value = (b"gateway-ready\n", b"")
         gateway_container.get_container_host_ip.return_value = "127.0.0.1"
         gateway_container.get_exposed_port.return_value = "18080"
 
@@ -311,6 +377,13 @@ class TestStackExtraHosts:
         async def fake_seed(_db: Path, _ws: Path) -> object:
             return SimpleNamespace(recording="rec-1")
 
+        def fake_diag_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd[:2] == ["podman", "exec"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
         stack_fn = e2e_conftest.stack._fixture_function
         with (
             patch.object(e2e_conftest, "seed", side_effect=fake_seed),
@@ -318,9 +391,11 @@ class TestStackExtraHosts:
             patch.object(e2e_conftest, "redis_on", side_effect=fake_redis),
             patch.object(e2e_conftest, "api_on", side_effect=fake_api),
             patch.object(e2e_conftest, "gateway_on", side_effect=fake_gateway),
+            patch.object(e2e_conftest.subprocess, "run", side_effect=fake_diag_run),
         ):
             gen = stack_fn(tmp_factory)
             built = next(gen)
+            diag_report = built.diagnostics()
             with pytest.raises(StopIteration):
                 next(gen)
 
@@ -331,6 +406,212 @@ class TestStackExtraHosts:
         }
         assert built.base_url == f"http://{e2e_conftest.GATEWAY_ALIAS}"
         assert built.extra_hosts == {e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"}
+        assert "[gateway lookup api]" in diag_report
+        assert "10.89.0.3" in diag_report
+
+    def test_app_on_stack_passes_stack_extra_hosts_to_run_playwright(self, tmp_path: Path) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-body"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: "[gateway lookup api]\n10.89.0.3 api",
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+        passing = _browser.BrowserRun(exit_code=0, output="ok\n")
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(_fake_stack_http_handler(seeded)),
+            ),
+            patch.object(
+                test_app_on_stack,
+                "run_playwright",
+                return_value=passing,
+            ) as mock_run,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        mock_run.assert_called_once_with(
+            fake_stack.network,
+            fake_stack.base_url,
+            ("smoke", "pw"),
+            seeded.as_env(),
+            results_dir,
+            test_app_on_stack.BROWSER_TIMEOUT_S,
+            extra_hosts=fake_stack.extra_hosts,
+        )
+        assert not results_dir.exists()
+
+    def test_app_on_stack_includes_diagnostics_when_browser_wait_raises(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        diag_text = "[gateway lookup api]\nhosts entry (getent hosts): 10.89.0.3 api"
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-hang"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: diag_text,
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.side_effect = TimeoutError("read timed out waiting for container")
+        wrapped.logs.return_value = b"running web/e2e-stack/live.spec.ts\n"
+
+        container = MagicMock()
+        for method in (
+            "with_kwargs",
+            "with_volume_mapping",
+            "with_env",
+            "with_network",
+            "with_command",
+        ):
+            getattr(container, method).return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(_fake_stack_http_handler(seeded)),
+            ),
+            patch.object(_browser, "DockerContainer", return_value=container),
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        failure_text = str(exc_info.value)
+        assert diag_text in failure_text
+        assert "read timed out waiting for container" in failure_text
+        assert "running web/e2e-stack/live.spec.ts" in failure_text
+        wrapped.wait.assert_called_once_with(timeout=test_app_on_stack.BROWSER_TIMEOUT_S)
+        container.stop.assert_called_once()
+        assert results_dir.exists()
+
+    def test_app_on_stack_includes_diagnostics_when_wait_raises_and_logs_fail(
+        self, tmp_path: Path
+    ) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        diag_text = "[gateway lookup api]\nhosts entry (getent hosts): 10.89.0.3 api"
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-hang-nologs"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: diag_text,
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+
+        wrapped = MagicMock()
+        wrapped.wait.side_effect = TimeoutError("wait timed out")
+        wrapped.logs.side_effect = RuntimeError("socket closed")
+
+        container = MagicMock()
+        for method in (
+            "with_kwargs",
+            "with_volume_mapping",
+            "with_env",
+            "with_network",
+            "with_command",
+        ):
+            getattr(container, method).return_value = container
+        container.get_wrapped_container.return_value = wrapped
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(_fake_stack_http_handler(seeded)),
+            ),
+            patch.object(_browser, "DockerContainer", return_value=container),
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        failure_text = str(exc_info.value)
+        assert diag_text in failure_text
+        assert "wait timed out" in failure_text
+        container.stop.assert_called_once()
+        assert results_dir.exists()
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["timeout", "bad-gateway"],
+    )
+    def test_app_on_stack_includes_diagnostics_when_host_http_check_raises(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        seeded = e2e_conftest.SeededStation(
+            recording="rec-1",
+            detection="det-1",
+            missing_recording="rec-missing",
+        )
+        diag_text = "[gateway lookup api]\nhosts entry (getent hosts): 10.89.0.3 api"
+        fake_stack = e2e_conftest.Stack(
+            network=_fake_network("stack-net-http"),
+            base_url=f"http://{e2e_conftest.GATEWAY_ALIAS}",
+            host_url="http://127.0.0.1:18080",
+            station=seeded,
+            extra_hosts={e2e_conftest.GATEWAY_ALIAS: "10.89.0.4"},
+            diagnostics=lambda: diag_text,
+        )
+        results_dir = tmp_path / "results"
+        results_dir.mkdir()
+
+        def failing_handler(request: httpx.Request) -> httpx.Response:
+            if mode == "timeout":
+                raise httpx.ReadTimeout("gateway read timeout", request=request)
+            return httpx.Response(502, text="bad gateway")
+
+        with (
+            patch.object(
+                test_app_on_stack.httpx,
+                "Client",
+                side_effect=_mock_httpx_client(failing_handler),
+            ),
+            patch.object(test_app_on_stack, "run_playwright") as mock_run,
+            pytest.raises(AssertionError) as exc_info,
+        ):
+            test_app_on_stack.test_station_app_on_the_stack(
+                None, fake_stack, ("smoke", "pw"), results_dir
+            )
+
+        failure_text = str(exc_info.value)
+        assert diag_text in failure_text
+        if mode == "timeout":
+            assert "gateway read timeout" in failure_text
+        mock_run.assert_not_called()
+        assert results_dir.exists()
 
 
 def _container_with_logs(
@@ -381,6 +662,19 @@ class TestStackDiagnostics:
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout="10.89.0.3         api\n", stderr=""
                 )
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        "Server:\t\t10.89.0.1\n"
+                        "Address:\t10.89.0.1:53\n"
+                        "\n"
+                        "Name:\tapi\n"
+                        "Address: 10.89.0.3\n"
+                    ),
+                    stderr="",
+                )
             raise AssertionError(f"unexpected command: {cmd}")
 
         with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
@@ -389,7 +683,9 @@ class TestStackDiagnostics:
         assert calls == [
             ["podman", "network", "inspect", "stack-net-diag"],
             ["podman", "exec", "cid-gw", "getent", "hosts", "api"],
+            ["podman", "exec", "cid-gw", "nslookup", "api"],
         ]
+        assert len(report.split("\n\n")) == 5
         markers = [
             "[api status=running]",
             "[gateway status=running]",
@@ -405,7 +701,122 @@ class TestStackDiagnostics:
         assert "redis: 10.89.0.2" in report
         assert "api: 10.89.0.3" in report
         assert "gateway: 10.89.0.4" in report
-        assert "10.89.0.3         api" in report
+        assert "hosts entry (getent hosts): 10.89.0.3         api" in report
+        assert "network DNS (nslookup):" in report
+        assert "Address:\t10.89.0.1:53" in report
+        assert "Address: 10.89.0.3" in report
+
+    def test_gateway_lookup_falls_back_to_available_dns_tool(self) -> None:
+        network = _fake_network("stack-net-dig")
+        redis = _container_with_logs("redis", "stack-net-dig", "10.89.0.2", container_id="cid-r")
+        api = _container_with_logs("api", "stack-net-dig", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-dig", "10.89.0.4", container_id="cid-gw"
+        )
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    127,
+                    stdout="",
+                    stderr="Error: crun: executable file `nslookup` not found in $PATH",
+                )
+            if cmd == ["podman", "exec", "cid-gw", "dig", "+noall", "+answer", "+comments", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=(
+                        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR\napi. 0 IN A 10.89.0.3\n"
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        assert "hosts entry (getent hosts): 10.89.0.3 api" in report
+        assert "network DNS (dig):" in report
+        assert "api. 0 IN A 10.89.0.3" in report
+
+    def test_gateway_lookup_reports_missing_dns_tool_without_failing(self) -> None:
+        network = _fake_network("stack-net-nodns")
+        redis = _container_with_logs("redis", "stack-net-nodns", "10.89.0.2", container_id="cid-r")
+        api = _container_with_logs("api", "stack-net-nodns", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-nodns", "10.89.0.4", container_id="cid-gw"
+        )
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            if cmd[:3] == ["podman", "exec", "cid-gw"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    127,
+                    stdout="",
+                    stderr=f"Error: executable file `{cmd[3]}` not found in $PATH",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        sections = report.split("\n\n")
+        assert len(sections) == 5
+        lookup_lines = sections[4].splitlines()
+        assert lookup_lines == [
+            "[gateway lookup api]",
+            "hosts entry (getent hosts): 10.89.0.3 api",
+            "network DNS: unavailable (no DNS lookup tool in container; "
+            "tried nslookup, dig, drill, host)",
+        ]
+
+    def test_gateway_lookup_shows_dead_dns_beside_pinned_hosts_entry(self) -> None:
+        network = _fake_network("stack-net-deaddns")
+        redis = _container_with_logs(
+            "redis", "stack-net-deaddns", "10.89.0.2", container_id="cid-r"
+        )
+        api = _container_with_logs("api", "stack-net-deaddns", "10.89.0.3", container_id="cid-a")
+        gateway = _container_with_logs(
+            "gateway", "stack-net-deaddns", "10.89.0.4", container_id="cid-gw"
+        )
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["podman", "network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="10.89.0.3 api\n", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout="",
+                    stderr=";; connection timed out; no servers could be reached\n",
+                )
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
+            report = e2e_conftest.stack_diagnostics(network, redis=redis, api=api, gateway=gateway)
+
+        assert len(calls) == 3
+        lookup_lines = report.split("\n\n")[4].splitlines()
+        assert lookup_lines == [
+            "[gateway lookup api]",
+            "hosts entry (getent hosts): 10.89.0.3 api",
+            "network DNS (nslookup): failed (exit 1): "
+            ";; connection timed out; no servers could be reached",
+        ]
 
     def test_unreadable_diagnostics_report_one_line_each_without_raising(self) -> None:
         network = _fake_network("stack-net-err")
@@ -457,8 +868,10 @@ class TestStackDiagnostics:
         def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if cmd[:3] == ["podman", "network", "inspect"]:
                 raise subprocess.TimeoutExpired(cmd, 10)
-            if cmd[:2] == ["podman", "exec"]:
+            if cmd == ["podman", "exec", "cid-gw", "getent", "hosts", "api"]:
                 return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="")
+            if cmd == ["podman", "exec", "cid-gw", "nslookup", "api"]:
+                raise subprocess.TimeoutExpired(cmd, 10)
             raise AssertionError(f"unexpected command: {cmd}")
 
         with patch.object(e2e_conftest.subprocess, "run", side_effect=fake_run):
@@ -467,6 +880,11 @@ class TestStackDiagnostics:
         sections = report.split("\n\n")
         assert len(sections[2].splitlines()) == 1
         assert "timed out" in sections[2]
-        assert len(sections[4].splitlines()) == 1
-        assert "exit 2" in sections[4]
-        assert "no output" in sections[4]
+        lookup_lines = sections[4].splitlines()
+        assert len(lookup_lines) == 3
+        assert lookup_lines[0] == "[gateway lookup api]"
+        assert "hosts entry (getent hosts)" in lookup_lines[1]
+        assert "exit 2" in lookup_lines[1]
+        assert "no output" in lookup_lines[1]
+        assert "network DNS (nslookup)" in lookup_lines[2]
+        assert "timed out" in lookup_lines[2]

@@ -11,7 +11,8 @@ pipeline needs from its single source of truth:
   (omitted with ``--no-browser``).
 
 Images already present in the local Podman store are skipped. Missing images
-are pulled concurrently with bounded retries and configurable pauses.
+are pulled concurrently with bounded retries, per-attempt timeouts, periodic
+progress lines and configurable pauses.
 """
 
 from __future__ import annotations
@@ -49,6 +50,8 @@ PLAYWRIGHT_PIN_SCRIPT = "web/scripts/e2e-container.mjs"
 DEFAULT_ATTEMPTS = 3
 DEFAULT_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0)
 DEFAULT_WORKERS = 4
+DEFAULT_TIMEOUT_S = 600
+DEFAULT_HEARTBEAT_S = 30
 
 _ARG_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _PLAYWRIGHT_VERSION_RE = re.compile(r'const VERSION = "([^"]+)";')
@@ -332,6 +335,46 @@ def _format_error(stdout: str | None, stderr: str | None) -> str:
     return " | ".join(non_empty) if non_empty else "no output"
 
 
+def _format_seconds(seconds: float) -> str:
+    rounded = int(seconds)
+    return str(rounded) if seconds == rounded else f"{seconds:g}"
+
+
+def _run_pull_attempt(
+    image: str,
+    *,
+    attempt: int,
+    attempts: int,
+    timeout_s: float,
+    heartbeat_s: float,
+    emit: Callable[[str], None],
+) -> subprocess.CompletedProcess[str]:
+    stop_heartbeat = threading.Event()
+    heartbeat_thread: threading.Thread | None = None
+    if heartbeat_s > 0:
+
+        def _heartbeat() -> None:
+            started = time.monotonic()
+            while not stop_heartbeat.wait(heartbeat_s):
+                elapsed = int(time.monotonic() - started)
+                emit(f"… {image} (still pulling, attempt {attempt}/{attempts}, {elapsed} s)")
+
+        heartbeat_thread = threading.Thread(target=_heartbeat, daemon=True)
+        heartbeat_thread.start()
+    try:
+        return subprocess.run(
+            ["podman", "pull", image],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    finally:
+        stop_heartbeat.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join()
+
+
 def image_exists(image: str) -> bool:
     """Return True if ``image`` is already present in the local Podman store."""
     result = subprocess.run(
@@ -348,12 +391,20 @@ def pull_image(
     *,
     attempts: int = DEFAULT_ATTEMPTS,
     retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    heartbeat_s: float = DEFAULT_HEARTBEAT_S,
     sleep: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = _default_emit,
 ) -> PullResult:
-    """Ensure ``image`` is in the local Podman store, retrying failed pulls."""
+    """Ensure ``image`` is in the local Podman store, retrying failed or stalled pulls."""
     if attempts < 1:
         msg = f"attempts must be >= 1, got {attempts}"
+        raise ValueError(msg)
+    if timeout_s <= 0:
+        msg = f"timeout_s must be > 0, got {timeout_s}"
+        raise ValueError(msg)
+    if heartbeat_s < 0:
+        msg = f"heartbeat_s must be >= 0, got {heartbeat_s}"
         raise ValueError(msg)
     if image_exists(image):
         emit(f"✓ {image} (already in store)")
@@ -361,25 +412,34 @@ def pull_image(
 
     errors: list[str] = []
     for attempt in range(1, attempts + 1):
-        result = subprocess.run(
-            ["podman", "pull", image],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode == 0:
-            note = f" (attempt {attempt}/{attempts})" if attempt > 1 else ""
-            emit(f"✓ {image}{note}")
-            return PullResult(
-                image=image,
-                ok=True,
-                skipped=False,
-                attempts=attempt,
-                errors=tuple(errors),
+        try:
+            result = _run_pull_attempt(
+                image,
+                attempt=attempt,
+                attempts=attempts,
+                timeout_s=timeout_s,
+                heartbeat_s=heartbeat_s,
+                emit=emit,
             )
-        detail = _format_error(result.stdout, result.stderr)
-        errors.append(detail)
-        emit(f"✗ {image} (attempt {attempt}/{attempts}, exit {result.returncode}): {detail}")
+        except subprocess.TimeoutExpired as exc:
+            limit = exc.timeout if isinstance(exc.timeout, int | float) else timeout_s
+            detail = f"timed out after {_format_seconds(limit)} s"
+            errors.append(detail)
+            emit(f"✗ {image} (attempt {attempt}/{attempts}): {detail}")
+        else:
+            if result.returncode == 0:
+                note = f" (attempt {attempt}/{attempts})" if attempt > 1 else ""
+                emit(f"✓ {image}{note}")
+                return PullResult(
+                    image=image,
+                    ok=True,
+                    skipped=False,
+                    attempts=attempt,
+                    errors=tuple(errors),
+                )
+            detail = _format_error(result.stdout, result.stderr)
+            errors.append(detail)
+            emit(f"✗ {image} (attempt {attempt}/{attempts}, exit {result.returncode}): {detail}")
         if attempt < attempts and retry_delays:
             delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
             if delay > 0:
@@ -400,6 +460,8 @@ def pull_images(
     attempts: int = DEFAULT_ATTEMPTS,
     retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
     workers: int = DEFAULT_WORKERS,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    heartbeat_s: float = DEFAULT_HEARTBEAT_S,
     sleep: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = _default_emit,
 ) -> list[PullResult]:
@@ -409,6 +471,12 @@ def pull_images(
         raise ValueError(msg)
     if workers < 1:
         msg = f"workers must be >= 1, got {workers}"
+        raise ValueError(msg)
+    if timeout_s <= 0:
+        msg = f"timeout_s must be > 0, got {timeout_s}"
+        raise ValueError(msg)
+    if heartbeat_s < 0:
+        msg = f"heartbeat_s must be >= 0, got {heartbeat_s}"
         raise ValueError(msg)
 
     unique = list(dict.fromkeys(images))
@@ -429,6 +497,8 @@ def pull_images(
                 image,
                 attempts=attempts,
                 retry_delays=retry_delays,
+                timeout_s=timeout_s,
+                heartbeat_s=heartbeat_s,
                 sleep=sleep,
                 emit=locked_emit,
             ): image
@@ -495,6 +565,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WORKERS,
         help=f"Maximum concurrent pulls (default: {DEFAULT_WORKERS}).",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+        help=f"Per-attempt pull timeout in seconds (default: {DEFAULT_TIMEOUT_S}).",
+    )
+    parser.add_argument(
+        "--heartbeat",
+        type=float,
+        default=DEFAULT_HEARTBEAT_S,
+        help=(
+            "Seconds between progress lines while an attempt runs; "
+            f"0 disables (default: {DEFAULT_HEARTBEAT_S})."
+        ),
+    )
     return parser
 
 
@@ -512,6 +597,10 @@ def main(
         parser.error("--attempts must be >= 1")
     if args.workers < 1:
         parser.error("--workers must be >= 1")
+    if args.timeout <= 0:
+        parser.error("--timeout must be > 0")
+    if args.heartbeat < 0:
+        parser.error("--heartbeat must be >= 0")
     if args.no_browser and args.images:
         parser.error("--no-browser cannot be combined with explicit image arguments")
 
@@ -533,6 +622,8 @@ def main(
         attempts=args.attempts,
         retry_delays=args.retry_delays,
         workers=args.workers,
+        timeout_s=args.timeout,
+        heartbeat_s=args.heartbeat,
         sleep=sleep,
     )
     failed = [result for result in results if not result.ok]
