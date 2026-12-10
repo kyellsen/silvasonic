@@ -94,6 +94,9 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`) into Unix seconds.
 pub fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
+    if !s.is_ascii() {
+        return None;
+    }
     let core = s.strip_suffix('Z')?;
     let base = core.split('.').next()?;
     let b = base.as_bytes();
