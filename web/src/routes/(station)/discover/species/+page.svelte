@@ -156,7 +156,7 @@ let orderOptions = $derived(
       data-testid="species-search"
     />
   </label>
-  <div class="col-span-2 lg:col-span-1">
+  <div class="col-span-2 min-w-0">
     <SelectField
       label={m.list_sort()}
       value={choice.order}

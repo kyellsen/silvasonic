@@ -1,0 +1,28 @@
+# Work packages for headless builders, run with the house tool `workpack`:
+# a clone, a build by one model, the gate below, a blind review by a model of
+# another family, bounded fix rounds. `workpack run <id>` in this checkout.
+#
+# Briefs are session scratch (they quote station notes that have no place in a
+# public repository), so they live in the git-ignored .tmp/.
+briefs = ".tmp/work"
+base = "origin/main"
+fix_rounds = 2
+# The gate runs in the package's clone, on the commit, before a review is spent.
+# SILVASONIC_HEAVY names this workstation's wrapper that keeps heavy runs of
+# parallel sessions in turn; the script ignores it where it does not exist.
+gate = "env SILVASONIC_HEAVY=/var/tmp/silvasonic-heavy bash scripts/workpack_gate.sh"
+# Homebrew holds cargo, pnpm and the pkg-config files of ALSA, FLAC and soxr.
+read = ["/home/linuxbrew"]
+
+[builder]
+harness = "agy"
+model = "gemini-4-neon-xhigh"
+
+[[reviewer]]
+harness = "claude"
+model = "opus"
+effort = "high"
+
+[[reviewer]] # asked only when the one above leaves no review
+harness = "agy"
+model = "gemini-4-neon-xhigh"
