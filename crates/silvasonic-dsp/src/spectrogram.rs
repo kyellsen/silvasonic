@@ -601,19 +601,20 @@ pub fn segment(mel: &MelSpectrogram, start: usize) -> Result<Vec<f32>, DspError>
     let pad_log = LOG_FLOOR.log10();
     let mut log_mel = vec![pad_log; WINDOW_FRAMES * N_MELS];
     let avail = mel.n_frames().saturating_sub(start).min(WINDOW_FRAMES);
-    let src_data = mel.as_slice();
-    let src_start = start.saturating_mul(N_MELS);
-    let count = avail * N_MELS;
-
-    for (dst, &v) in log_mel[..count]
-        .iter_mut()
-        .zip(&src_data[src_start..src_start + count])
-    {
-        let shifted = v + LOG_FLOOR;
-        if !shifted.is_finite() || shifted <= 0.0 {
-            return Err(DspError::NonFiniteOutput);
+    if avail > 0 {
+        let src_data = mel.as_slice();
+        let src_start = start * N_MELS;
+        let count = avail * N_MELS;
+        for (dst, &v) in log_mel[..count]
+            .iter_mut()
+            .zip(&src_data[src_start..src_start + count])
+        {
+            let shifted = v + LOG_FLOOR;
+            if !shifted.is_finite() || shifted <= 0.0 {
+                return Err(DspError::NonFiniteOutput);
+            }
+            *dst = shifted.log10();
         }
-        *dst = shifted.log10();
     }
 
     normalize(&log_mel, WINDOW_FRAMES, N_MELS)
