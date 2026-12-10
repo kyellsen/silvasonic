@@ -94,6 +94,7 @@ pub struct HealthState {
     promotion_stale_limit_ms: AtomicU64,
     ring_fill_x10: AtomicU64,
     ring_overruns: AtomicU64,
+    dropped_gap_markers: AtomicU64,
     watchdog_restarts: AtomicU32,
     watchdog_giving_up: AtomicBool,
     watchdog_last_failure: Mutex<Option<String>>,
@@ -148,6 +149,7 @@ impl HealthState {
             promotion_stale_limit_ms: AtomicU64::new(stale_limit_ms),
             ring_fill_x10: AtomicU64::new(0),
             ring_overruns: AtomicU64::new(0),
+            dropped_gap_markers: AtomicU64::new(0),
             watchdog_restarts: AtomicU32::new(0),
             watchdog_giving_up: AtomicBool::new(false),
             watchdog_last_failure: Mutex::new(None),
@@ -306,6 +308,10 @@ impl HealthState {
         self.ring_overruns.store(dropped_samples, Ordering::Relaxed);
     }
 
+    pub fn set_dropped_gap_markers(&self, dropped: u64) {
+        self.dropped_gap_markers.store(dropped, Ordering::Relaxed);
+    }
+
     /// Accumulate damaged-rescue statistics from startup or restart orphan rescue (C-1).
     pub fn record_rescue_report(&self, report: &RescueReport) {
         self.rescued_damaged_segments
@@ -421,6 +427,10 @@ impl HealthState {
         recording_meta.insert("oom_score_adj".to_string(), json!(read_oom_score_adj()));
         recording_meta.insert("overruns".to_string(), json!(stats.total_overruns()));
         recording_meta.insert("ring_overruns".to_string(), json!(ring_overruns));
+        recording_meta.insert(
+            "dropped_gap_markers".to_string(),
+            json!(self.dropped_gap_markers.load(Ordering::Relaxed)),
+        );
         recording_meta.insert("ring_fill_pct".to_string(), json!(fill_pct));
         recording_meta.insert("short_segments".to_string(), stats.short_segments_json());
         let rescued_damaged_segments = self.rescued_damaged_segments.load(Ordering::Relaxed);
@@ -1416,11 +1426,18 @@ mod tests {
     fn c4_heartbeat_reports_dropped_gap_markers_counter() {
         let health = HealthState::new(OutputFormat::Flac);
         let stats = RecordingStats::new(300.0, 300.0);
-        let beat = health.heartbeat_json("mic-c4", 10.0, &stats, json!({}));
+        let beat0 = health.heartbeat_json("mic-c4", 10.0, &stats, json!({}));
         assert_eq!(
-            beat["meta"]["recording"]["dropped_gap_markers"].as_u64(),
+            beat0["meta"]["recording"]["dropped_gap_markers"].as_u64(),
             Some(0),
-            "heartbeat status must expose dropped_gap_markers counter: {beat}"
+            "heartbeat status must expose dropped_gap_markers counter: {beat0}"
+        );
+        health.set_dropped_gap_markers(7);
+        let beat7 = health.heartbeat_json("mic-c4", 10.0, &stats, json!({}));
+        assert_eq!(
+            beat7["meta"]["recording"]["dropped_gap_markers"].as_u64(),
+            Some(7),
+            "heartbeat status must reflect updated dropped_gap_markers count: {beat7}"
         );
     }
 }

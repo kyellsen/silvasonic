@@ -1068,6 +1068,7 @@ fn run_writer_loop(
             pending_gaps.push_back(gap);
         }
         health.set_ring_metrics(consumer.fill_percent(), consumer.dropped_samples());
+        health.set_dropped_gap_markers(consumer.dropped_gap_markers());
 
         let mut handled_gap = false;
         while let Some(&front) = pending_gaps.front() {
@@ -1113,6 +1114,7 @@ fn run_writer_loop(
                 while let Some(gap) = consumer.pop_gap() {
                     pending_gaps.push_back(gap);
                 }
+                health.set_dropped_gap_markers(consumer.dropped_gap_markers());
                 while let Some(gap) = pending_gaps.pop_front() {
                     flush_and_cut_at_gap(
                         gap,
