@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from silvasonic.api.auth.credentials import change_user_password
 from silvasonic.api.auth.crypto import generate_device_id, hash_password, hash_token
 from silvasonic.api.auth.throttle import (
     ACCOUNT_LIMIT,
@@ -81,8 +82,10 @@ async def _add_user(
     *,
     username: str,
     role: str = "admin",
+    password: str | None = None,
 ) -> User:
-    pw_hash = await hash_password(f"pw-{secrets.token_hex(12)}")
+    raw_password = password if password is not None else f"pw-{secrets.token_hex(12)}"
+    pw_hash = await hash_password(raw_password)
     user = User(
         username=username,
         password_hash=pw_hash,
@@ -398,6 +401,197 @@ class TestTrustedDeviceThrottleRules:
 
         assert len(trusted_leases) == TRUSTED_DEVICE_MAX_FAILURES == 10
         assert len(rejected) == 10
+        async with writers() as db:
+            assert await db.get(TrustedDevice, hash_token(alice_cookie)) is None
+
+    async def test_unjudged_503_rollback_preserves_device_trust_and_caps_stolen_cookie_guesses(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Unjudged attempts (e.g. 503 auth_busy) undo only their own reservation (M-1)."""
+        from silvasonic.api.auth.throttle import rollback_unjudged_throttle_lease
+
+        _, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+        async with write(writers) as db:
+            _, owner_cookie = await issue_trusted_device(db, alice.id, now=T0)
+            _, stolen_cookie = await issue_trusted_device(
+                db, alice.id, now=T0 + timedelta(seconds=1)
+            )
+
+        # Saturate alice's account bucket so losing device trust would mean immediate 429.
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers, username="alice", user_id=alice.id, client_ip=None, now=T0
+            )
+
+        # 1. Owner retries 10 times while Argon2 queue answers 503 auth_busy -> device stays intact.
+        for idx in range(TRUSTED_DEVICE_MAX_FAILURES):
+            lease = await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=owner_cookie,
+                client_ip=None,
+                now=T0 + timedelta(seconds=idx),
+            )
+            assert lease.trusted_device_used is True
+            await rollback_unjudged_throttle_lease(
+                writers, lease, now=T0 + timedelta(seconds=idx)
+            )
+
+        async with writers() as db:
+            owner_row = await db.get(TrustedDevice, hash_token(owner_cookie))
+            assert owner_row is not None
+            assert owner_row.failed_attempts == 0
+
+        # 2. Stolen cookie: 8 judged failures + 1 unjudged 503 rolled back -> count stays 8, not 0!
+        judged_guesses = 0
+        for _ in range(8):
+            lease = await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=stolen_cookie,
+                client_ip=None,
+                now=T0,
+            )
+            assert lease.trusted_device_used is True
+            judged_guesses += 1
+
+        unjudged_9th = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=stolen_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert unjudged_9th.trusted_device_used is True
+        await rollback_unjudged_throttle_lease(writers, unjudged_9th, now=T0)
+        async with writers() as db:
+            stolen_row = await db.get(TrustedDevice, hash_token(stolen_cookie))
+            assert stolen_row is not None
+            assert stolen_row.failed_attempts == 8
+
+        # 9th judged failure -> failed_attempts == 9.
+        lease_9 = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=stolen_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert lease_9.trusted_device_used is True
+        judged_guesses += 1
+
+        # 10th attempt deletes row, hits 503, rolls back -> restored with failed_attempts == 9!
+        unjudged_10th = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=stolen_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert unjudged_10th.trusted_device_used is True
+        assert unjudged_10th.trusted_device_deleted is True
+        await rollback_unjudged_throttle_lease(writers, unjudged_10th, now=T0)
+        async with writers() as db:
+            restored_row = await db.get(TrustedDevice, hash_token(stolen_cookie))
+            assert restored_row is not None
+            assert restored_row.failed_attempts == TRUSTED_DEVICE_MAX_FAILURES - 1
+
+        # 10th judged failure deletes row for good; 11th hits 429 (max 10 judged guesses total).
+        tenth_judged = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=stolen_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert tenth_judged.trusted_device_deleted is True
+        judged_guesses += 1
+        assert judged_guesses == TRUSTED_DEVICE_MAX_FAILURES
+
+        with pytest.raises(ApiError) as after_ten:
+            await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=stolen_cookie,
+                client_ip=None,
+                now=T0,
+            )
+        assert after_ten.value.status == 429
+
+        # 3. Untrusted 503 rollback removes only its own slot, preserving earlier failures.
+        for _ in range(3):
+            await acquire_login_throttle(
+                writers, username="carol", user_id=None, client_ip=None, now=T0
+            )
+        untrusted_503 = await acquire_login_throttle(
+            writers, username="carol", user_id=None, client_ip=None, now=T0 + timedelta(seconds=1)
+        )
+        await rollback_unjudged_throttle_lease(
+            writers, untrusted_503, now=T0 + timedelta(seconds=1)
+        )
+        async with writers() as db:
+            carol_rows = (
+                (await db.execute(select(AuthThrottle).where(AuthThrottle.scope == "account")))
+                .scalars()
+                .all()
+            )
+            carol_row = next(
+                r for r in carol_rows if r.key_hash == hash_token("account:carol")
+            )
+            assert len(carol_row.failure_timestamps) == 3
+
+    async def test_10th_attempt_success_cannot_revive_device_revoked_by_password_change(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """A password change racing with the 10th attempt must keep the device revoked (L-1)."""
+        _, _, writers = db_pair
+        initial_pw = f"init-{secrets.token_hex(12)}"
+        rotated_pw = f"next-{secrets.token_hex(12)}"
+        alice = await _add_user(writers, username="alice", password=initial_pw)
+        async with write(writers) as db:
+            _, alice_cookie = await issue_trusted_device(db, alice.id, now=T0)
+
+        for _ in range(TRUSTED_DEVICE_MAX_FAILURES - 1):
+            await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=alice_cookie,
+                client_ip=None,
+                now=T0,
+            )
+
+        # 10th attempt acquires lease and deletes the row while password verification runs.
+        tenth = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=alice_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert tenth.trusted_device_deleted is True
+
+        # Concurrently, password change revokes all sessions, tokens, and trusted devices.
+        await change_user_password(
+            writers,
+            user_id=alice.id,
+            current_password=initial_pw,
+            new_password=rotated_pw,
+            now=T0,
+        )
+
+        # The in-flight 10th attempt (checked against the old hash) now finishes and releases:
+        # it MUST NOT revive the revoked device row!
+        await release_throttle_lease(writers, tenth, now=T0)
         async with writers() as db:
             assert await db.get(TrustedDevice, hash_token(alice_cookie)) is None
 
