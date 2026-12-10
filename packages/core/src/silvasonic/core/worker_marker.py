@@ -86,3 +86,38 @@ async def wait_for_marker(
             return True
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+
+
+async def wait_for_marker_removal(
+    path: Path,
+    shutdown_event: asyncio.Event,
+    *,
+    poll_interval_s: float = MARKER_POLL_INTERVAL_S,
+    on_tick: Callable[[], None] | None = None,
+) -> bool:
+    """Wait until *path* disappears or *shutdown_event* is set.
+
+    Calls *on_tick* (e.g. ``health.touch``) on every poll cycle so a worker
+    running ``ready_model()`` keeps its liveness watchdog fresh while the
+    marker remains present.
+
+    Args:
+        path: Marker file path to watch.
+        shutdown_event: Event signalling service shutdown.
+        poll_interval_s: Seconds between existence checks.
+        on_tick: Optional zero-argument callback invoked on each cycle.
+
+    Returns:
+        ``True`` if the marker disappeared while shutdown was not requested,
+        ``False`` if *shutdown_event* was set first.
+    """
+    interval = max(poll_interval_s, 0.0)
+    while True:
+        if on_tick is not None:
+            on_tick()
+        if shutdown_event.is_set():
+            return False
+        if not is_marker_present(path):
+            return True
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(shutdown_event.wait(), timeout=interval)

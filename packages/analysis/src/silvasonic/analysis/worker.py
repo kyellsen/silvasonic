@@ -44,7 +44,12 @@ from silvasonic.core.database.pull import (
 )
 from silvasonic.core.schemas.analysis import AnalysisState
 from silvasonic.core.service import SilvaService
-from silvasonic.core.worker_marker import is_marker_present, marker_path, wait_for_marker
+from silvasonic.core.worker_marker import (
+    is_marker_present,
+    marker_path,
+    wait_for_marker,
+    wait_for_marker_removal,
+)
 from sqlalchemy import ColumnElement
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -259,6 +264,55 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
                     await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
                 continue
 
+    async def _ready_model_while_marked(self, marker: Path) -> tuple[ModelT | None, bool]:
+        """Run ``ready_model()`` while *marker* stays present.
+
+        Races :meth:`ready_model` against :func:`wait_for_marker_removal` so a
+        worker held unhealthy or retrying model load returns to ``idle`` when
+        the Controller removes the activation marker (Ruling E-1).  Touching
+        liveness on every marker poll tick also keeps ``health.is_live()`` true
+        during slow asynchronous model loads.
+
+        Returns:
+            ``(model, marker_removed)`` where *marker_removed* is ``True`` if
+            the marker vanished before activation completed.
+        """
+        ready_task = asyncio.create_task(self.ready_model())
+        watch_task = asyncio.create_task(
+            wait_for_marker_removal(
+                marker,
+                self._shutdown_event,
+                poll_interval_s=self.env_settings.MARKER_POLL_INTERVAL_S,
+                on_tick=self.health.touch,
+            )
+        )
+        try:
+            done, _pending = await asyncio.wait(
+                {ready_task, watch_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if ready_task in done:
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
+                model = ready_task.result()
+                if not is_marker_present(marker) and not self._shutdown_event.is_set():
+                    return None, True
+                return model, False
+
+            marker_removed = watch_task.result()
+            ready_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ready_task
+            return None, marker_removed
+        except BaseException:
+            for task in (watch_task, ready_task):
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
+
     async def run(self) -> None:
         """Ready the model, then analyse recordings until shutdown.
 
@@ -292,16 +346,17 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
                     break
 
             log.info(f"{self.analyzer}.marker_present", path=str(marker))
-            model = await self.ready_model()
-            if model is None:
-                break
-            await self.on_ready(model)
-            if self._ctx.heartbeat is not None:
-                self._ctx.heartbeat.set_activity("running")
+            model, marker_removed = await self._ready_model_while_marked(marker)
+            if not marker_removed:
+                if model is None:
+                    break
+                await self.on_ready(model)
+                if self._ctx.heartbeat is not None:
+                    self._ctx.heartbeat.set_activity("running")
 
-            await self._poll_loop(model, marker=marker)
-            if self._shutdown_event.is_set():
-                break
+                await self._poll_loop(model, marker=marker)
+                if self._shutdown_event.is_set():
+                    break
 
             log.info(f"{self.analyzer}.marker_removed", path=str(marker))
             model = None
