@@ -1618,7 +1618,7 @@ class TestNativeHandover:
             h.close()
 
         # 2. Deadline anchors to first native segment (not restarting clock after Step 8).
-        h2 = _HandoverHarness(tmp_path / "anchor", index_native_segment=False, accept_sleep_s=0.6)
+        h2 = _HandoverHarness(tmp_path / "anchor", index_native_segment=False, accept_sleep_s=1.0)
         try:
             code2, out2 = h2.run(
                 [
@@ -1631,7 +1631,7 @@ class TestNativeHandover:
                     "--accept-window",
                     "0",
                     "--abort-after",
-                    "0.65",
+                    "1.05",
                 ]
             )
             assert code2 == 4
@@ -1642,11 +1642,11 @@ class TestNativeHandover:
             assert len(disabled_files) == 1
             abort_ts = disabled_files[0].stat().st_ctime
             step7_to_abort_s = abort_ts - start_ts
-            # Step 8 took 0.6s after Step 7 wrote the native segment; Step 9 aborts
-            # ~0.05-0.15s later (after 0.55s, well under 1.10s; restarting a fresh 0.65s timer
-            # after Step 8 would exceed 1.25s!).
-            assert 0.55 <= step7_to_abort_s < 1.10, (
-                f"Step 9 abort timing off (expected 0.55..1.10s): {step7_to_abort_s:.2f}s"
+            # Step 8 took 1.0s after Step 7 wrote the native segment; anchored Step 9 aborts
+            # shortly after Step 8 (~1.1-1.4s), whereas restarting a fresh 1.05s timer after
+            # Step 8 would exceed 2.1s.
+            assert 0.95 <= step7_to_abort_s < 1.85, (
+                f"Step 9 abort timing off (expected 0.95..1.85s): {step7_to_abort_s:.2f}s"
             )
         finally:
             h2.close()
@@ -1859,7 +1859,7 @@ class TestNativeHandover:
             out = json.loads(capsys.readouterr().out)
             assert code != 0, out
             assert out["ok"] is False
-            assert out["failed_step"] == "place_config"
+            assert out["failed_step"] == "check_config"
             assert "symlink" in out["error"].lower()
             assert "config" in out["error"]
             assert chowned == []
@@ -1895,7 +1895,7 @@ class TestNativeHandover:
             out = json.loads(capsys.readouterr().out)
             assert code != 0, out
             assert out["ok"] is False
-            assert out["failed_step"] == "place_config"
+            assert out["failed_step"] == "check_config"
             assert "symlink" in out["error"].lower()
             assert "recorder" in out["error"]
             assert chowned == []
@@ -1971,7 +1971,7 @@ class TestNativeHandover:
                 out2 = json.loads(capsys.readouterr().out)
             assert code2 != 0, out2
             assert out2["ok"] is False
-            assert out2["failed_step"] == "place_config"
+            assert out2["failed_step"] == "check_config"
             assert "symlink" in out2["error"].lower()
             assert chowned2 == []
             assert victim2.read_text(encoding="utf-8") == "root:SECRET-HASH:2\n"
@@ -2436,10 +2436,10 @@ class TestNativeHandover:
         finally:
             h5.close()
 
-        # Step 6 fails (config parent blocked by regular file) -> native unit never starts.
+        # Step 6 fails (final config target blocked by a directory) -> native unit never starts.
         h6 = _HandoverHarness(tmp_path / "fail-step6")
         try:
-            (h6.data_root / "config").write_text("blocker", encoding="utf-8")
+            (h6.data_root / "config" / "recorder" / f"{h6.mic_id}.json").mkdir(parents=True)
             code, out = h6.run(
                 [
                     "forward",
