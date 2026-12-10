@@ -4,8 +4,11 @@
 // and heat map from the rollups. Every card follows the time range or says
 // *Now*. Everything is read through /api/v1 and nothing else (ADR-0032).
 import CloudOff from "@lucide/svelte/icons/cloud-off";
+import Hourglass from "@lucide/svelte/icons/hourglass";
+import Info from "@lucide/svelte/icons/info";
+import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { untrack } from "svelte";
-import { api, call, type Schemas } from "#lib/api/client.ts";
+import { api, call, isCalm, isTransient, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
 import StaleLine from "#lib/components/StaleLine.svelte";
@@ -277,14 +280,63 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
         <StaleLine stale={alerts.state.stale} />
         <p class="text-xs text-muted-foreground sm:text-sm">{m.notifications_none()}</p>
       </section>
+    {:else if alerts.state.kind === "problem" && isTransient(alerts.state.problem)}
+      <section
+        role="status"
+        data-testid="query-busy"
+        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 ring-foreground/10 sm:p-4"
+      >
+        <div class="flex min-w-0 items-start gap-2.5">
+          <Hourglass class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <div class="min-w-0">
+            <h2 class="text-sm font-semibold sm:text-base">{m.alerts_title()}</h2>
+            <p class="text-xs text-muted-foreground sm:text-sm">{m.state_busy()}</p>
+          </div>
+        </div>
+        <a
+          href={range.href("/station/diagnostics")}
+          class="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium underline-offset-4 hover:underline sm:text-sm"
+        >
+          {m.station_tab_diagnostics()}
+        </a>
+      </section>
+    {:else if alerts.state.kind === "problem" && isCalm(alerts.state.problem)}
+      <section
+        role="status"
+        data-testid="query-calm"
+        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 ring-foreground/10 sm:p-4"
+      >
+        <div class="flex min-w-0 items-start gap-2.5">
+          <Info class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <div class="min-w-0">
+            <h2 class="text-sm font-semibold sm:text-base">{m.alerts_title()}</h2>
+            <p class="text-xs text-muted-foreground sm:text-sm">
+              {problemText(alerts.state.problem)}
+            </p>
+          </div>
+        </div>
+        <a
+          href={range.href("/station/diagnostics")}
+          class="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium underline-offset-4 hover:underline sm:text-sm"
+        >
+          {m.station_tab_diagnostics()}
+        </a>
+      </section>
     {:else if alerts.state.kind === "problem" || alerts.state.kind === "unreachable"}
       <section
         role="alert"
         data-testid="overview-alerts-error"
-        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 ring-warning/60 sm:p-4"
+        class="flex items-start justify-between gap-3 rounded-xl bg-card px-3.5 py-2.5 text-card-foreground ring-1 sm:p-4 {alerts
+          .state.kind === 'unreachable'
+          ? 'ring-warning/60'
+          : 'ring-destructive/50'}"
       >
         <div class="flex min-w-0 items-start gap-2.5">
-          <CloudOff class="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden="true" />
+          {#if alerts.state.kind === "unreachable"}
+            <CloudOff class="mt-0.5 size-4 shrink-0 text-warning-text" aria-hidden="true" />
+          {:else}
+            <TriangleAlert class="mt-0.5 size-4 shrink-0 text-danger-text" aria-hidden="true" />
+          {/if}
           <div class="min-w-0">
             <h2 class="text-sm font-semibold sm:text-base">{m.alerts_title()}</h2>
             <p class="text-xs text-muted-foreground sm:text-sm">
