@@ -1436,6 +1436,134 @@ fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
     }
 }
 
+#[test]
+fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
+    // Regression test for rev1-F3: XRUNs at `segment_frames`, `segment_frames + 1`,
+    // and `segment_frames + 4` on a 384 kHz dual-stream (8:1 libsoxr decimation)
+    // pipeline must never desynchronise post-gap raw and processed sequence numbers.
+    let sr = 384_000u32;
+    let seg_s = 2u32;
+    let seg_frames = u64::from(sr) * u64::from(seg_s); // 768_000
+
+    for offset in [0u64, 1, 4] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_workspace(dir.path()).expect("init workspace");
+
+        let cfg = RecorderConfig {
+            workspace: dir.path().to_path_buf(),
+            mock_source: true,
+            fast_mock: true,
+            sample_rate_hz: sr,
+            capture_channels: 1,
+            output_channels: 1,
+            sample_format: SampleFormat::S16LE,
+            gain_db: 6.0,
+            raw_enabled: true,
+            processed_enabled: true,
+            segment_duration_s: seg_s,
+            output_format: OutputFormat::Flac,
+            oneshot_segments: Some(4),
+            redis_url: None,
+            ..Default::default()
+        };
+
+        let health = HealthState::new_from_config(&cfg);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        run_pipeline_once_with_hooks(
+            &cfg,
+            &health,
+            &stats,
+            &stop,
+            None,
+            &[InjectedXrun {
+                at_frame: seg_frames + offset,
+                lost_frames: 48_000, // 0.125 s lost
+            }],
+        )
+        .expect("pipeline with boundary-adjacent XRUN");
+
+        let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        raw_files.sort();
+        let mut proc_files: Vec<_> = std::fs::read_dir(dir.path().join("data/processed"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        proc_files.sort();
+
+        assert!(
+            raw_files.len() >= 3 && proc_files.len() >= 2,
+            "offset={offset}: expected multiple segments, raw={raw_files:?} proc={proc_files:?}"
+        );
+
+        let raw_by_name: std::collections::BTreeMap<String, std::path::PathBuf> = raw_files
+            .iter()
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    p.clone(),
+                )
+            })
+            .collect();
+        let proc_by_name: std::collections::BTreeMap<String, std::path::PathBuf> = proc_files
+            .iter()
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    p.clone(),
+                )
+            })
+            .collect();
+
+        // Every processed segment must pair 1:1 with a raw segment of the exact same
+        // filename (same seq + timestamp) and matching duration (~8:1 ratio).
+        for (name, proc_path) in &proc_by_name {
+            let raw_path = raw_by_name.get(name).unwrap_or_else(|| {
+                panic!(
+                    "offset={offset}: processed {name} has no matching raw file; raw={:?} proc={:?}",
+                    raw_by_name.keys().collect::<Vec<_>>(),
+                    proc_by_name.keys().collect::<Vec<_>>()
+                )
+            });
+            verify_flac_with_cli(raw_path);
+            verify_flac_with_cli(proc_path);
+            let raw_frames = decode_flac_to_pcm_i16(raw_path).len();
+            let proc_frames = decode_flac_to_pcm_i16(proc_path).len();
+            let raw_dur = (raw_frames as f64) / f64::from(sr);
+            let proc_dur = (proc_frames as f64) / 48_000.0;
+            assert!(
+                (raw_dur - proc_dur).abs() < 0.05,
+                "offset={offset}: mismatched duration for paired {name}: raw={raw_dur:.4}s ({raw_frames}f) vs proc={proc_dur:.4}s ({proc_frames}f)"
+            );
+        }
+
+        // The last promoted segment (strictly post-gap) must exist in both streams with the same name.
+        let last_raw = raw_files
+            .last()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let last_proc = proc_files
+            .last()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            last_raw, last_proc,
+            "offset={offset}: post-gap tail filenames diverged: raw={last_raw} vs proc={last_proc}"
+        );
+    }
+}
+
 fn parse_unit_directives(content: &str) -> std::collections::HashMap<String, Vec<String>> {
     let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for raw_line in content.lines() {
