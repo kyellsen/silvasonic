@@ -145,9 +145,14 @@ impl HealthState {
     pub fn set_pipeline_status(&self, healthy: bool, details: &str) {
         if healthy {
             let now = self.elapsed_ms();
-            self.pipeline_started_ms.store(now, Ordering::Relaxed);
-            self.last_promoted_ms
-                .store(NO_TIMESTAMP_MS, Ordering::Relaxed);
+            // Anchor the initial freshness grace window once on first start; never reset
+            // `pipeline_started_ms` or `last_promoted_ms` across watchdog restarts (rev1-F4).
+            let _ = self.pipeline_started_ms.compare_exchange(
+                NO_TIMESTAMP_MS,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
         self.healthy.store(healthy, Ordering::Relaxed);
         self.active.store(healthy, Ordering::Relaxed);
@@ -1104,8 +1109,10 @@ mod tests {
         // Case 1: Never promoted yet — once stale past segment_duration_s + 10 s,
         // a watchdog restart calling `set_pipeline_status(true, "recording")` must
         // NOT wipe the freshness window or report healthy until a segment is promoted.
-        let mut cfg = RecorderConfig::default();
-        cfg.segment_duration_s = 1; // limit = 11_000 ms
+        let cfg = RecorderConfig {
+            segment_duration_s: 1, // limit = 11_000 ms
+            ..Default::default()
+        };
         let health = HealthState::new_from_config(&cfg);
         let limit_ms = 11_000u64;
 
