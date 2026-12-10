@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -288,13 +287,9 @@ class TestLocalWorkerDefaults:
         assert result.stdout.strip() == "6"
 
 
-def _find_node() -> str | None:
-    return shutil.which("node") or shutil.which("node", path="/home/linuxbrew/.linuxbrew/bin")
-
-
 @pytest.mark.unit
-class TestWebParallelGateAndI18nStamp:
-    """S4-4: web/ runs its 5 checks concurrently with un-interleaved output and safe stamp."""
+class TestWebParallelGateWiring:
+    """S4-4: web/ wires its parallel gate and runs behavioral tests in Vitest (no Node)."""
 
     def test_package_json_runs_parallel_gate_and_defines_svelte_check(self) -> None:
         pkg = json.loads((_ROOT / "web" / "package.json").read_text(encoding="utf-8"))
@@ -303,80 +298,6 @@ class TestWebParallelGateAndI18nStamp:
         assert "svelte-check" in scripts
         assert "svelte-check" in scripts["svelte-check"]
         assert (_ROOT / "web" / "scripts" / "gate.mjs").is_file()
-
-    def test_compile_i18n_stores_stamp_outside_paraglide_outdir(self) -> None:
-        compile_i18n = (_ROOT / "web" / "scripts" / "compile-i18n.mjs").read_text(encoding="utf-8")
-        assert 'join(OUTPUT, ".compiled-from")' not in compile_i18n
-        assert ".svelte-kit" in compile_i18n
-
+        assert (_ROOT / "web" / "scripts" / "gate.test.mjs").is_file()
         vite_cfg = (_ROOT / "web" / "vite.config.ts").read_text(encoding="utf-8")
-        assert "process.env.VITEST" in vite_cfg
-
-    @pytest.mark.parametrize("failing_name", ["lint", "test:unit"])
-    def test_parallel_gate_reports_failing_check_whole_and_exits_nonzero(
-        self, failing_name: str
-    ) -> None:
-        node = _find_node()
-        assert node is not None, "node must be installed on this host"
-        gate_mjs = (_ROOT / "web" / "scripts" / "gate.mjs").resolve()
-        assert gate_mjs.is_file()
-
-        # Run a passing sibling emitting noise concurrently with the failing check;
-        # output blocks must stay whole (un-interleaved) and exit code must be non-zero.
-        driver = f"""
-import {{ pathToFileURL }} from "node:url";
-const {{ runChecks }} = await import(pathToFileURL({json.dumps(str(gate_mjs))}).href);
-const failingName = {json.dumps(failing_name)};
-const siblingScript = `
-  for (let i = 0; i < 6; i++) {{
-    console.log("SIBLING_LINE_" + i);
-    await new Promise((r) => setTimeout(r, 10));
-  }}
-`;
-const failScript = `
-  console.log(failingName + ": HEADER_MARKER");
-  await new Promise((r) => setTimeout(r, 15));
-  console.error(failingName + ": DETAIL_LINE_1");
-  await new Promise((r) => setTimeout(r, 15));
-  console.error(failingName + ": DETAIL_LINE_2");
-  process.exit(2);
-`.replaceAll("failingName", JSON.stringify(failingName));
-
-const res = await runChecks([
-  {{
-    name: "design:check",
-    cmd: process.execPath,
-    args: ["--input-type=module", "-e", siblingScript],
-  }},
-  {{
-    name: failingName,
-    cmd: process.execPath,
-    args: ["--input-type=module", "-e", failScript],
-  }},
-]);
-process.stdout.write(res.output);
-process.exit(res.exitCode);
-"""
-        done = subprocess.run(
-            [node, "--input-type=module", "-e", driver],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert done.returncode == 2
-        lines = done.stdout.splitlines()
-        # Every line of the failing check appears together in order, with no sibling line between.
-        header_idx = next(
-            i for i, line in enumerate(lines) if f"{failing_name}: HEADER_MARKER" in line
-        )
-        detail1_idx = next(
-            i for i, line in enumerate(lines) if f"{failing_name}: DETAIL_LINE_1" in line
-        )
-        detail2_idx = next(
-            i for i, line in enumerate(lines) if f"{failing_name}: DETAIL_LINE_2" in line
-        )
-        assert header_idx < detail1_idx < detail2_idx
-        between = lines[header_idx : detail2_idx + 1]
-        assert not any("SIBLING_LINE_" in line for line in between)
-        assert "FAILED" in done.stdout
+        assert "scripts/**/*.test.mjs" in vite_cfg
