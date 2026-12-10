@@ -27,7 +27,7 @@ async function settleLayout(page: Page): Promise<void> {
 async function auditTouchTargets(page: Page, minPx = MIN_HIT_PX): Promise<string[]> {
   return page.evaluate((threshold) => {
     const selector =
-      'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="menuitemradio"]';
+      'button, a[href], summary, input:not([type="hidden"]), select, textarea, [role="button"], [role="switch"], [role="tab"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
     const findings: string[] = [];
 
     for (const el of document.querySelectorAll(selector)) {
@@ -270,14 +270,64 @@ test.describe("phone layout invariants (de)", () => {
     for (const route of ALL_ROUTES) {
       await page.unrouteAll({ behavior: "ignoreErrors" });
       await route.setup(page);
+      await page.setViewportSize({ width: 360, height: 844 });
       await page.goto(route.url);
       await route.ready(page);
-      await settleLayout(page);
 
-      const small = await auditTouchTargets(page);
+      for (const width of [360, 412] as const) {
+        await page.setViewportSize({ width, height: 915 });
+        await settleLayout(page);
 
-      for (const item of small) {
-        violations.push(`${route.name} (${route.url}) @ 412px: ${item}`);
+        const small = await auditTouchTargets(page);
+        for (const item of small) {
+          violations.push(`${route.name} (${route.url}) @ ${width}px: ${item}`);
+        }
+      }
+
+      // Real pointer hit-testing for pseudo-element expanded hit boxes.
+      if (route.name === "station-modules") {
+        const switchHits = await page.evaluate(() => {
+          const switches = [...document.querySelectorAll<HTMLElement>('[role="switch"]')];
+          return switches.map((el) => {
+            el.scrollIntoView({ block: "center" });
+            const r = el.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const top = document.elementFromPoint(cx, cy - 20);
+            const bottom = document.elementFromPoint(cx, cy + 20);
+            return (top === el || el.contains(top)) && (bottom === el || el.contains(bottom));
+          });
+        });
+        expect(switchHits.length).toBeGreaterThan(0);
+        expect(
+          switchHits.every(Boolean),
+          "Switch ::after hit box must span +-20 px vertically",
+        ).toBe(true);
+      }
+      if (route.name === "console-stations") {
+        const headerHits = await page.evaluate(() => {
+          const cards = [
+            ...document.querySelectorAll<HTMLElement>('[data-testid="fleet-station"]'),
+          ];
+          return cards.map((card) => {
+            const header = card.querySelector<HTMLElement>("header");
+            const link = header?.querySelector<HTMLAnchorElement>("h2 a");
+            if (!header || !link) return false;
+            header.scrollIntoView({ block: "center" });
+            const r = header.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const top = document.elementFromPoint(cx, r.top + 4);
+            const bottom = document.elementFromPoint(cx, r.bottom - 4);
+            return (
+              (top === link || link.contains(top)) && (bottom === link || link.contains(bottom))
+            );
+          });
+        });
+        expect(headerHits.length).toBeGreaterThan(0);
+        expect(
+          headerHits.every(Boolean),
+          "StationCard header ::after hit box must cover top and bottom edges of header",
+        ).toBe(true);
       }
     }
 
@@ -1445,6 +1495,42 @@ test.describe("phone layout invariants (en dark)", () => {
     expect(
       touchViolations,
       `English dark-mode touch-target violations:\n${touchViolations.join("\n")}`,
+    ).toEqual([]);
+  });
+
+  test("T-1: no route overflows horizontally at 360 px in English dark mode", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone viewport check");
+    test.setTimeout(90_000);
+
+    const violations: string[] = [];
+    for (const route of ALL_ROUTES) {
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+      await route.setup(page);
+      await page.setViewportSize({ width: 360, height: 844 });
+      await page.goto(route.url);
+      await route.ready(page);
+      await settleLayout(page);
+
+      const report = await page.evaluate(() => {
+        const doc = document.documentElement;
+        const main = document.querySelector("main");
+        return {
+          docOverflow: doc.scrollWidth - doc.clientWidth,
+          mainOverflow: main ? main.scrollWidth - main.clientWidth : 0,
+        };
+      });
+      if (report.docOverflow > 0 || report.mainOverflow > 0) {
+        violations.push(
+          `${route.name} (${route.url}) @ 360px en dark: doc+${report.docOverflow}px, main+${report.mainOverflow}px`,
+        );
+      }
+    }
+
+    expect(
+      violations,
+      `English dark-mode horizontal overflow detected:\n${violations.join("\n")}`,
     ).toEqual([]);
   });
 });
