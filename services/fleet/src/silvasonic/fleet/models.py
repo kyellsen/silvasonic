@@ -18,6 +18,7 @@ class Station(Base):
     """A station that has reported, with its last report as received."""
 
     __tablename__ = "stations"
+    __table_args__ = (Index("stations_name", text("name COLLATE NOCASE"), "id"),)
 
     #: The station's own identifier (``Station.id`` of its API).
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
@@ -40,6 +41,7 @@ class Token(Base):
     """A credential one station reports with; the secret is stored as a hash."""
 
     __tablename__ = "station_tokens"
+    __table_args__ = (Index("station_tokens_station", "station_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     name: Mapped[str] = mapped_column(Text, nullable=False)
@@ -58,6 +60,10 @@ class Sample(Base):
     """The numbers kept of one report; ``id`` is the report's own."""
 
     __tablename__ = "report_samples"
+    __table_args__ = (
+        Index("report_samples_station_received", "station_id", "received_at"),
+        Index("report_samples_received", "received_at"),
+    )
 
     station_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("stations.id", ondelete="CASCADE"), primary_key=True
@@ -99,11 +105,25 @@ class Alert(Base):
     __tablename__ = "alerts"
     __table_args__ = (
         Index(
+            "alerts_active",
+            "station_id",
+            "code",
+            text("coalesce(subject_id, '')"),
+            unique=True,
+            sqlite_where=text("resolved_at IS NULL"),
+        ),
+        Index("alerts_raised", "raised_at", "id"),
+        Index(
             "alerts_active_source",
             "station_id",
             "source_alert_id",
             unique=True,
             sqlite_where=text("resolved_at IS NULL AND source_alert_id IS NOT NULL"),
+        ),
+        Index(
+            "alerts_resolved",
+            "resolved_at",
+            sqlite_where=text("resolved_at IS NOT NULL"),
         ),
     )
 
