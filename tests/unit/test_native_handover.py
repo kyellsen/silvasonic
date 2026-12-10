@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +29,14 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS = _ROOT / "scripts"
-_HANDOVER_SCRIPT = _ROOT / "deploy" / "native" / "handover.py"
-if str(_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS))
+_NATIVE = _ROOT / "deploy" / "native"
+_HANDOVER_SCRIPT = _NATIVE / "handover.py"
+for _p in (_SCRIPTS, _NATIVE):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import build_release  # noqa: E402
+import handover  # noqa: E402
 
 
 def _host_arch_token() -> str:
@@ -264,6 +268,12 @@ class _HandoverHarness:
         index_native_segment: bool = True,
         accept_ok: bool = True,
         init_station_env: bool = False,
+        accept_sleep_s: float = 0.0,
+        async_back_segment_delay_s: float = 0.0,
+        native_start_time: dt.datetime | None = None,
+        back_container_start_time: dt.datetime | None = None,
+        final_native_segment_on_stop: dt.datetime | None = None,
+        promote_container_seg_on_disable: dt.datetime | None = None,
     ) -> None:
         self.tmp_path = tmp_path
         self.root = tmp_path / "root"
@@ -370,10 +380,12 @@ class _HandoverHarness:
         self.accept_calls_file = tmp_path / "accept-calls.jsonl"
         self.fake_accept.write_text(
             f"""#!{sys.executable}
-import json, sys
+import json, sys, time
 from pathlib import Path
 with Path({str(self.accept_calls_file)!r}).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
+if {accept_sleep_s!r} > 0:
+    time.sleep({accept_sleep_s!r})
 ok = {accept_ok!r}
 checks = [{{"name": "unit_and_status", "ok": ok}}, {{"name": "fault_sigkill", "ok": ok}}]
 print(json.dumps({{"ok": ok, "checks": checks}}))
@@ -413,6 +425,12 @@ sys.exit(0 if ok else 1)
         self.alsa_closes_on_disable = alsa_closes_on_disable
         self.native_reaches_recording = native_reaches_recording
         self.index_native_segment = index_native_segment
+        self.async_back_segment_delay_s = async_back_segment_delay_s
+        self.native_start_time = native_start_time
+        self.back_container_start_time = back_container_start_time
+        self.final_native_segment_on_stop = final_native_segment_on_stop
+        self.promote_container_seg_on_disable = promote_container_seg_on_disable
+        self._bg_threads: list[threading.Thread] = []
 
         # Start local Station API server
         self.api = _FakeStationApi(
@@ -450,6 +468,16 @@ sys.exit(0 if ok else 1)
 
     def _on_api_toggle(self, hardware_id: str, enabled: bool) -> None:
         if not enabled:
+            if self.promote_container_seg_on_disable is not None:
+                _write_segment(
+                    self.workspace,
+                    start=self.promote_container_seg_on_disable,
+                    duration_s=10,
+                    run_id="aaaa0001",
+                    seq=1,
+                    ext="wav",
+                    write_journal=False,
+                )
             if self.release_container_on_disable:
                 self.podman_state["containers"] = [
                     c for c in self.podman_state["containers"] if c.get("device_id") != hardware_id
@@ -469,15 +497,31 @@ sys.exit(0 if ok else 1)
                 )
                 self._save_podman_state()
             self.alsa_status_file.write_text("state: RUNNING\n", encoding="utf-8")
-            _write_segment(
-                self.workspace,
-                start=dt.datetime.now(dt.UTC).replace(microsecond=0),
-                duration_s=10,
-                run_id="bbbb0002",
-                seq=0,
-                ext="wav",
-                write_journal=False,
-            )
+
+            def _emit_container_wav() -> None:
+                if self.async_back_segment_delay_s > 0:
+                    time.sleep(self.async_back_segment_delay_s)
+                seg_start = (
+                    self.back_container_start_time
+                    if self.back_container_start_time is not None
+                    else dt.datetime.now(dt.UTC).replace(microsecond=0)
+                )
+                _write_segment(
+                    self.workspace,
+                    start=seg_start,
+                    duration_s=10,
+                    run_id="bbbb0002",
+                    seq=0,
+                    ext="wav",
+                    write_journal=False,
+                )
+
+            if self.async_back_segment_delay_s > 0:
+                t = threading.Thread(target=_emit_container_wav, daemon=True)
+                t.start()
+                self._bg_threads.append(t)
+            else:
+                _emit_container_wav()
 
     def _build_tarball(self, *, check_config_ok: bool) -> Path:
         repo = self.tmp_path / "pkg-src"
@@ -549,6 +593,17 @@ sys.exit(0)
             p.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
             p.chmod(p.stat().st_mode | stat.S_IEXEC)
 
+        native_start_iso = (
+            self.native_start_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if self.native_start_time
+            else None
+        )
+        final_stop_iso = (
+            self.final_native_segment_on_stop.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if self.final_native_segment_on_stop
+            else None
+        )
+
         # Fake systemctl: on `start`, simulates native Recorder starting, writing status.json,
         # promoting a native .flac segment + journal line, and (optionally) indexing it in SQLite.
         _write(
@@ -570,10 +625,12 @@ release_id = {self.release_id!r}
 ws_name = {self.workspace_name!r}
 reaches_rec = {self.native_reaches_recording!r}
 do_index = {self.index_native_segment!r}
+native_start_iso = {native_start_iso!r}
+final_stop_iso = {final_stop_iso!r}
 
 args = sys.argv[1:]
 with log_file.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"tool": "systemctl", "args": args}}) + "\\n")
+    fh.write(json.dumps({{"tool": "systemctl", "args": args, "ts": time.time()}}) + "\\n")
 
 if args and args[0] == "list-units":
     sys.exit(0)
@@ -607,7 +664,11 @@ if args and args[0] == "start":
         encoding="utf-8",
     )
     if reaches_rec:
-        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        now = (
+            dt.datetime.strptime(native_start_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+            if native_start_iso
+            else dt.datetime.now(dt.UTC).replace(microsecond=0)
+        )
         stem = f"{{now.strftime('%Y-%m-%dT%H-%M-%SZ')}}_10s_c0ffee01_00000000"
         fname = f"{{stem}}.flac"
         raw_b = f"native-raw-{{stem}}".encode()
@@ -657,6 +718,44 @@ if args and args[0] == "start":
 if args and args[0] == "stop":
     unit = args[-1]
     inst = unit.removeprefix("silvasonic-recorder@").removesuffix(".service")
+    if final_stop_iso:
+        fdt = dt.datetime.strptime(final_stop_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+        fstem = f"{{fdt.strftime('%Y-%m-%dT%H-%M-%SZ')}}_10s_c0ffee01_00000001"
+        ffname = f"{{fstem}}.flac"
+        fraw = f"native-final-raw-{{fstem}}".encode()
+        fproc = f"native-final-proc-{{fstem}}".encode()
+        (ws / "data" / "raw" / ffname).write_bytes(fraw)
+        (ws / "data" / "processed" / ffname).write_bytes(fproc)
+        fentry = {{
+            "v": 1,
+            "segment": fstem,
+            "run_id": "c0ffee01",
+            "sequence": 1,
+            "started_at": fdt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "clock_synced": True,
+            "frames_lost_before": 0,
+            "files": {{
+                "raw": {{
+                    "name": ffname,
+                    "sample_rate_hz": 384000,
+                    "channels": 1,
+                    "frames": 3840000,
+                    "size_bytes": len(fraw),
+                    "sha256": hashlib.sha256(fraw).hexdigest(),
+                }},
+                "processed": {{
+                    "name": ffname,
+                    "sample_rate_hz": 48000,
+                    "channels": 1,
+                    "frames": 480000,
+                    "size_bytes": len(fproc),
+                    "sha256": hashlib.sha256(fproc).hexdigest(),
+                }},
+            }},
+        }}
+        fjfile = ws / "journal" / f"segments-{{fdt.strftime('%Y-%m-%d')}}.jsonl"
+        with fjfile.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(fentry, separators=(",", ":")) + "\\n")
     status_file = root / "run" / "silvasonic" / inst / "status.json"
     if status_file.is_file():
         doc = json.loads(status_file.read_text(encoding="utf-8"))
@@ -873,17 +972,20 @@ class TestNativeHandover:
             assert podman_calls
             assert all(args[0] in ("ps", "exec") for args in podman_calls)
 
-            # Snapshot existing recordings and journal before `back`.
-            existing_raw_before = {
-                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in (h.workspace / "data" / "raw").iterdir()
-                if p.is_file()
-            }
-            existing_journal_before = {
-                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in (h.workspace / "journal").iterdir()
-                if p.is_file()
-            }
+            # Snapshot EVERY pre-existing file under data_root before `back`
+            # (data/raw, data/processed, journal, database/silvasonic.db, etc.; config aside).
+            pre_back_files: dict[str, str] = {}
+            for dirpath, _dirnames, filenames in os.walk(h.data_root, followlinks=False):
+                for fname in filenames:
+                    fpath = Path(dirpath) / fname
+                    rel = fpath.relative_to(h.data_root).as_posix()
+                    if rel.startswith("config/recorder/"):
+                        continue
+                    pre_back_files[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            assert any(rel.startswith("database/") for rel in pre_back_files)
+            assert any("/data/processed/" in rel for rel in pre_back_files)
+            assert any("/data/raw/" in rel for rel in pre_back_files)
+            assert any("/journal/" in rel for rel in pre_back_files)
 
             back_code, back_out = h.run(["back", "--microphone", h.mic_id, "--wait-timeout", "5"])
             assert back_code == 0
@@ -894,17 +996,11 @@ class TestNativeHandover:
             assert not (cfg_dir / f"{h.mic_id}.json").exists()
             disabled_files = list(cfg_dir.glob(f"{h.mic_id}.json.disabled-*"))
             assert len(disabled_files) == 1
-            # Every existing recording and journal file stayed bit-identical!
-            for fname, digest in existing_raw_before.items():
-                assert (
-                    hashlib.sha256((h.workspace / "data" / "raw" / fname).read_bytes()).hexdigest()
-                    == digest
-                )
-            for fname, digest in existing_journal_before.items():
-                assert (
-                    hashlib.sha256((h.workspace / "journal" / fname).read_bytes()).hexdigest()
-                    == digest
-                )
+            # Every pre-existing file across the entire data_root stayed bit-identical!
+            for rel, digest in pre_back_files.items():
+                target = h.data_root / rel
+                assert target.is_file(), f"pre-existing file disappeared during back: {rel}"
+                assert hashlib.sha256(target.read_bytes()).hexdigest() == digest, rel
         finally:
             h.close()
 
@@ -1075,3 +1171,200 @@ class TestNativeHandover:
             assert h.api.patch_calls == []
         finally:
             h.close()
+
+    def test_forward_measures_true_switch_gap_ignoring_pre_stop_container_segments(
+        self, tmp_path: Path
+    ) -> None:
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        # Initial container segment ends at now - 40s; while Steps 2-4 run, container promotes
+        # another 10 s segment ending at now - 25s; then native Recorder starts at `now` (25 s gap).
+        pre_stop_seg_start = now - dt.timedelta(seconds=35)
+        h = _HandoverHarness(
+            tmp_path,
+            promote_container_seg_on_disable=pre_stop_seg_start,
+            native_start_time=now,
+        )
+        try:
+            code, out = h.run(
+                [
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "5",
+                ]
+            )
+            assert code == 0
+            assert out["ok"] is True
+            assert out["switch_gap_s"] is not None
+            assert abs(out["switch_gap_s"] - 25.0) < 1.0, out
+        finally:
+            h.close()
+
+    def test_back_waits_for_first_container_segment_and_ignores_final_native_segment(
+        self, tmp_path: Path
+    ) -> None:
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        native_first = now - dt.timedelta(seconds=35)
+        native_final = now - dt.timedelta(seconds=25)  # ends at now - 15s
+        container_first = now  # 15 s gap after native_final ends!
+        h = _HandoverHarness(
+            tmp_path,
+            native_start_time=native_first,
+            final_native_segment_on_stop=native_final,
+            back_container_start_time=container_first,
+            async_back_segment_delay_s=0.35,
+        )
+        try:
+            fwd_code, _ = h.run(
+                [
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "5",
+                ]
+            )
+            assert fwd_code == 0
+
+            b_code, b_out = h.run(["back", "--microphone", h.mic_id, "--wait-timeout", "5"])
+            for t in h._bg_threads:
+                t.join(timeout=2.0)
+            assert b_code == 0
+            assert b_out["ok"] is True
+            assert b_out["switch_gap_s"] is not None
+            assert abs(b_out["switch_gap_s"] - 15.0) < 1.0, b_out
+        finally:
+            h.close()
+
+    def test_abort_ignores_stale_prior_native_journal_and_anchors_deadline_to_first_segment(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Stale indexed native journal entry from an earlier soak must NOT satisfy Step 9.
+        h = _HandoverHarness(tmp_path / "stale", index_native_segment=False)
+        try:
+            old_dt = dt.datetime(2026, 12, 9, 10, 0, 0, tzinfo=dt.UTC)
+            old_entry = _write_segment(
+                h.workspace, start=old_dt, duration_s=10, run_id="dead0001", seq=0, ext="flac"
+            )
+            conn = sqlite3.connect(h.db_path)
+            old_raw_rel = f"{h.workspace_name}/data/raw/{old_entry['files']['raw']['name']}"
+            conn.execute(
+                "INSERT INTO recordings (id, raw_path, deleted_at) VALUES (?, ?, NULL)",
+                ("old-native-0", old_raw_rel),
+            )
+            conn.commit()
+            conn.close()
+
+            code, out = h.run(
+                [
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "0.4",
+                ]
+            )
+            assert code == 4
+            assert out["ok"] is False
+            assert out["aborted_to_back"] is True
+        finally:
+            h.close()
+
+        # 2. Deadline anchors to first native segment (not restarting clock after Step 8).
+        h2 = _HandoverHarness(tmp_path / "anchor", index_native_segment=False, accept_sleep_s=0.6)
+        try:
+            code2, out2 = h2.run(
+                [
+                    "forward",
+                    str(h2.tarball),
+                    "--microphone",
+                    h2.mic_id,
+                    "--config",
+                    str(h2.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "0.65",
+                ]
+            )
+            assert code2 == 4
+            assert out2["aborted_to_back"] is True
+            sys_calls = [c for c in h2.read_calls() if c["tool"] == "systemctl"]
+            start_ts = next(c["ts"] for c in sys_calls if c["args"][0] == "start")
+            stop_ts = next(c["ts"] for c in sys_calls if c["args"][0] == "stop")
+            step7_to_abort_s = stop_ts - start_ts
+            # Step 8 already took 0.6s after Step 7 wrote the native segment; Step 9 should wait
+            # ~0.05s (not another full 0.65s -> step7_to_abort_s would exceed 1.25s!).
+            assert step7_to_abort_s < 1.10, (
+                f"Step 9 restarted abort timer after Step 8: {step7_to_abort_s:.2f}s"
+            )
+        finally:
+            h2.close()
+
+    def test_any_row_indexed_sqlite_batches_over_32766_paths(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "big.db"
+        target_path = "ws/data/raw/seg_35000.flac"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE recordings ("
+            "id TEXT PRIMARY KEY, raw_path TEXT UNIQUE NOT NULL, deleted_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO recordings (id, raw_path, deleted_at) VALUES ('r-last', ?, NULL)",
+            (target_path,),
+        )
+        conn.commit()
+        conn.close()
+
+        paths = [f"ws/data/raw/seg_{i:05d}.flac" for i in range(35000)]
+        paths.append(target_path)
+        found = handover._any_row_indexed_sqlite(db_path, paths)
+        assert found == target_path
+
+    def test_usb_alsa_status_resolves_non_zero_pcm_capture_device(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        usb_dev = root / "sys" / "devices" / "usb1" / "1-1"
+        usb_if = usb_dev / "1-1:1.0"
+        usb_if.mkdir(parents=True)
+        (usb_dev / "idVendor").write_text("0869\n", encoding="utf-8")
+        (usb_dev / "idProduct").write_text("0389\n", encoding="utf-8")
+        (usb_dev / "serial").write_text("00000000CAFE\n", encoding="utf-8")
+
+        card_dir = root / "sys" / "class" / "sound" / "card2"
+        card_dir.mkdir(parents=True)
+        (card_dir / "device").symlink_to(usb_if)
+
+        # Capture PCM device is pcm1c (no pcm0c exists on this USB sound card!).
+        status_file = root / "proc" / "asound" / "card2" / "pcm1c" / "sub0" / "status"
+        status_file.parent.mkdir(parents=True)
+        status_file.write_text("state: RUNNING\n", encoding="utf-8")
+
+        dev_cfg = {
+            "kind": "usb_serial",
+            "usb_vendor_id": "0869",
+            "usb_product_id": "0389",
+            "usb_serial": "00000000CAFE",
+            "alsa_subdevice": 0,
+        }
+        closed_busy, _ = handover._alsa_device_is_closed(root, dev_cfg)
+        assert closed_busy is False
+
+        status_file.write_text("closed\n", encoding="utf-8")
+        closed_ok, msg = handover._alsa_device_is_closed(root, dev_cfg)
+        assert closed_ok is True, msg
