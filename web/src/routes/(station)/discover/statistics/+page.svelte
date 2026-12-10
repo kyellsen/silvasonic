@@ -22,6 +22,7 @@ import {
   type Group,
   groupLabel,
   groupOf,
+  isSoundClassCategory,
   isUnvalidated,
   speciesCategories,
   withGroup,
@@ -56,6 +57,9 @@ const QUERIES = [summary, top, rarest, timeline, heatmap, confidence];
 let group = $derived(groupOf(page.url.searchParams));
 let categories = $derived(speciesCategories(group, discoverCategories.items));
 let categoriesKey = $derived(categories.join(","));
+let isSoundClass = $derived(
+  group !== "all" && isSoundClassCategory(group, discoverCategories.items),
+);
 let unvalidated = $derived(
   isUnvalidated(categoryValidation(discoverCategories.items, group === "all" ? null : group)),
 );
@@ -165,7 +169,7 @@ const SUB = "text-sm text-muted-foreground";
 <UnvalidatedNotice show={unvalidated} />
 
 <div class="space-y-7" data-testid="discover-statistics">
-  <div class="grid grid-cols-2 gap-3.5">
+  <div class="grid gap-3.5 {isSoundClass ? 'grid-cols-1' : 'grid-cols-2'}">
     <Tile label={m.overview_detections()} follows="range" testid="statistics-detections">
       <QueryView state={summary.state} lines={2}>
         {#snippet children(data)}
@@ -173,16 +177,18 @@ const SUB = "text-sm text-muted-foreground";
         {/snippet}
       </QueryView>
     </Tile>
-    <Tile label={m.overview_species()} follows="range" testid="statistics-species">
-      <QueryView state={summary.state} lines={2}>
-        {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
-          <p class={SUB}>
-            {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
-          </p>
-        {/snippet}
-      </QueryView>
-    </Tile>
+    {#if !isSoundClass}
+      <Tile label={m.overview_species()} follows="range" testid="statistics-species">
+        <QueryView state={summary.state} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
+            <p class={SUB}>
+              {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
+            </p>
+          {/snippet}
+        </QueryView>
+      </Tile>
+    {/if}
   </div>
   <div class="space-y-2">
     <div class="grid gap-3.5 lg:grid-cols-2">
