@@ -173,14 +173,16 @@ async def update_station(
     """Rename the station or change its location or time zone."""
     if if_match is None or not if_match.strip():
         raise precondition_required()
-    validated = validate_station_update(update)
+    checked = validate_station_update(update)
     now = datetime.now(UTC)
     async with write(writers) as writer:
         row = await writer.get(SettingsSection, "station")
-        _identity(row)
+        stored = _identity(row)
         assert row is not None  # _identity refused a missing row
         require_match(if_match, _etag(row))
-        stored, changes = await apply_station_update(writer, validated, row=row)
+        stored, changes = await apply_station_update(
+            writer, checked, row=row, stored=stored, validated=True
+        )
     old = stored.model_dump()
     for field, value in sorted(changes.items()):
         audit("station", str(stored.id), field, old[field], value, now)

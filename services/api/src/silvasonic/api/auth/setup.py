@@ -489,6 +489,7 @@ async def claim_station(
                 await apply_station_update(
                     db,
                     validated_station,
+                    validated=True,
                     create_if_missing=True,
                     now=ts,
                     pointer_prefix="/station",
