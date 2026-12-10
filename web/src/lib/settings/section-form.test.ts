@@ -290,4 +290,42 @@ describe("section-form", () => {
       expect(enumOptionLabel(model)).not.toBe(model);
     }
   });
+
+  it("validates only user-changed fields against patch bounds when stored values lie outside them", () => {
+    const outOfPatchStorage = {
+      ...STORAGE,
+      warning_percent: 40, // stored 1-100, patch 50-93
+      detection_max_age_days: 14, // stored 1-29, patch 0 or 30-36500
+    };
+    const storageDraft = draftOfSection("storage", outOfPatchStorage);
+
+    // Changing only emergency_percent succeeds without failing on untouched fields.
+    expect(
+      patchOfSection("storage", outOfPatchStorage, { ...storageDraft, emergency_percent: "92" }),
+    ).toEqual({
+      kind: "change",
+      body: { emergency_percent: 92 },
+    });
+
+    // Changing the out-of-bounds field itself to another out-of-bounds value is still rejected.
+    expect(
+      patchOfSection("storage", outOfPatchStorage, { ...storageDraft, warning_percent: "45" }),
+    ).toEqual({
+      kind: "invalid",
+      issues: { warning_percent: "out_of_range" },
+    });
+
+    // An untouched stored empty window (allowed in stored SyncSettings) does not block editing bandwidth.
+    const emptyWindowSync = { ...SYNC, window: { start: "22:00", end: "22:00" } };
+    const syncDraft = draftOfSection("sync", emptyWindowSync);
+    expect(
+      patchOfSection("sync", emptyWindowSync, {
+        ...syncDraft,
+        bandwidth_limit_bytes_per_s: "",
+      }),
+    ).toEqual({
+      kind: "change",
+      body: { bandwidth_limit_bytes_per_s: null },
+    });
+  });
 });
