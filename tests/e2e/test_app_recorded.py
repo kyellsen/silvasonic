@@ -4,8 +4,8 @@ The specs live with the app (``web/e2e/``, ``web/playwright.config.ts``),
 playing recorded API answers back to ``vite preview`` of ``web/build/`` in both
 the ``desktop`` and ``phone`` projects.  This test joins the ``e2e`` stage
 beside ``test_app_on_stack.py`` and runs inside the pinned Playwright image
-without network (``network_mode="none"``), building ``web/build/`` first if the
-stage does not have it yet.
+without network (``network_mode="none"``), building ``web/build/`` first when
+missing or older than its source inputs.
 """
 
 import shutil
