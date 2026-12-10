@@ -27,6 +27,7 @@ import getpass
 import math
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import uuid
@@ -160,6 +161,35 @@ def _stage_setup_code_file(path: Path) -> tuple[str, str]:
     return code, tmp_name
 
 
+def _restore_setup_code_file(
+    path: Path,
+    *,
+    backup_bytes: bytes | None,
+    backup_mode: int,
+    backup_symlink: str | None,
+) -> None:
+    """Best-effort rollback restore if SQLite ``COMMIT`` fails after ``os.replace``."""
+    if backup_symlink is not None:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        os.symlink(backup_symlink, path)
+        return
+    if backup_bytes is None:
+        return
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code-restore.")
+    try:
+        os.fchmod(fd, backup_mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(backup_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 def recover_issue_setup_code(
     database: Path,
     setup_code_path: Path,
@@ -172,10 +202,17 @@ def recover_issue_setup_code(
 
     Never overwrites an existing code file unless *replace* is explicitly ``True``.
     """
+    if setup_code_path.is_dir():
+        raise RecoveryError(f"Setup code path is a directory: {setup_code_path}")
+
     ts = now or datetime.now(UTC)
     conn = _open_for_recovery(database, lock_timeout_s=lock_timeout_s)
     created_new_file = False
+    replaced_on_disk = False
     staged_tmp: str | None = None
+    backup_symlink: str | None = None
+    backup_bytes: bytes | None = None
+    backup_mode = 0o600
     try:
         cursor = conn.cursor()
         try:
@@ -193,7 +230,7 @@ def recover_issue_setup_code(
                     "use `reset-password` instead."
                 )
 
-            existed_before = setup_code_path.exists()
+            existed_before = os.path.lexists(setup_code_path)
             if existed_before and not replace:
                 raise RecoveryError(
                     f"Setup code file already exists at {setup_code_path}; "
@@ -213,19 +250,19 @@ def recover_issue_setup_code(
                 occurred_at=ts,
             )
 
-            try:
-                if replace and existed_before:
-                    code, staged_tmp = _stage_setup_code_file(setup_code_path)
+            if replace and existed_before:
+                if setup_code_path.is_symlink():
+                    backup_symlink = os.readlink(setup_code_path)
                 else:
-                    code = create_setup_code_file(setup_code_path)
-                    created_new_file = True
-            except (SetupCodeExistsError, OSError) as exc:
-                raise RecoveryError(
-                    f"Failed to write setup code file {setup_code_path}: {exc}"
-                ) from exc
-
-            cursor.execute("COMMIT")
-            if staged_tmp is not None:
+                    with contextlib.suppress(OSError):
+                        backup_mode = stat.S_IMODE(setup_code_path.stat().st_mode)
+                        backup_bytes = setup_code_path.read_bytes()
+                try:
+                    code, staged_tmp = _stage_setup_code_file(setup_code_path)
+                except OSError as exc:
+                    raise RecoveryError(
+                        f"Failed to write setup code file {setup_code_path}: {exc}"
+                    ) from exc
                 try:
                     os.replace(staged_tmp, setup_code_path)
                 except OSError as exc:
@@ -233,6 +270,17 @@ def recover_issue_setup_code(
                         f"Failed to replace setup code file {setup_code_path}: {exc}"
                     ) from exc
                 staged_tmp = None
+                replaced_on_disk = True
+            else:
+                try:
+                    code = create_setup_code_file(setup_code_path)
+                    created_new_file = True
+                except (SetupCodeExistsError, OSError) as exc:
+                    raise RecoveryError(
+                        f"Failed to write setup code file {setup_code_path}: {exc}"
+                    ) from exc
+
+            cursor.execute("COMMIT")
             return RecoverySetupCodeResult(
                 setup_code_path=setup_code_path,
                 setup_code=code,
@@ -245,6 +293,14 @@ def recover_issue_setup_code(
             if staged_tmp is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(staged_tmp)
+            if replaced_on_disk:
+                with contextlib.suppress(OSError):
+                    _restore_setup_code_file(
+                        setup_code_path,
+                        backup_bytes=backup_bytes,
+                        backup_mode=backup_mode,
+                        backup_symlink=backup_symlink,
+                    )
             if created_new_file:
                 with contextlib.suppress(OSError):
                     setup_code_path.unlink(missing_ok=True)
