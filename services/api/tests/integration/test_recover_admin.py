@@ -418,6 +418,120 @@ class TestRecoverAdminResetPassword:
             == recover_admin.EXIT_OK
         )
 
+    @pytest.mark.parametrize(
+        ("step_name", "trigger_sql", "expected_msg"),
+        [
+            (
+                "sessions_delete",
+                "CREATE TRIGGER fail_reset BEFORE DELETE ON sessions "
+                "BEGIN SELECT RAISE(ABORT, 'injected sessions failure'); END",
+                "injected sessions failure",
+            ),
+            (
+                "tokens_update",
+                "CREATE TRIGGER fail_reset BEFORE UPDATE ON api_tokens "
+                "BEGIN SELECT RAISE(ABORT, 'injected tokens failure'); END",
+                "injected tokens failure",
+            ),
+            (
+                "audit_insert",
+                "CREATE TRIGGER fail_reset BEFORE INSERT ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+                "injected audit failure",
+            ),
+        ],
+    )
+    async def test_reset_password_rolls_back_all_writes_on_failure_at_each_step(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        step_name: str,
+        trigger_sql: str,
+        expected_msg: str,
+    ) -> None:
+        """All four reset-password writes share one BEGIN IMMEDIATE transaction (M-1)."""
+        db_path, _, writers = db_pair
+        old_password = "old-alice-pass-1234"
+        new_password = "new-recovered-admin-pass-2026"
+        admin = await _add_user(writers, username="alice", password=old_password)
+        original_hash = admin.password_hash
+
+        async with write(writers) as db:
+            _, alice_session = create_session(db, admin, now=T0)
+            _, alice_token = create_personal_token(db, admin, name="cli", role="admin", now=T0)
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(trigger_sql)
+            con.commit()
+        finally:
+            con.close()
+
+        tx_events: list[str] = []
+        real_open = recover_admin._open_for_recovery
+
+        def _tracing_open(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+            conn = real_open(database, lock_timeout_s=lock_timeout_s)
+
+            def _trace(sql: str) -> None:
+                upper = sql.strip().upper()
+                if upper in {"BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"}:
+                    tx_events.append(upper)
+
+            conn.set_trace_callback(_trace)
+            return conn
+
+        monkeypatch.setattr(recover_admin, "_open_for_recovery", _tracing_open)
+        monkeypatch.setattr("sys.stdin", io.StringIO(new_password + "\n"))
+
+        try:
+            rc = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "alice",
+                    "--password-stdin",
+                ]
+            )
+        finally:
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("DROP TRIGGER IF EXISTS fail_reset")
+                con.commit()
+            finally:
+                con.close()
+
+        assert rc == recover_admin.EXIT_FAILED, step_name
+        assert expected_msg in capsys.readouterr().err
+
+        async with writers() as db:
+            refreshed = await db.get(User, admin.id)
+            assert refreshed is not None
+            assert refreshed.password_hash == original_hash
+            assert await verify_password(refreshed.password_hash, old_password) is True
+            assert await verify_password(refreshed.password_hash, new_password) is False
+            assert (await verify_session(db, alice_session, now=T0)).username == "alice"
+            assert (await verify_api_token(db, alice_token, now=T0)).username == "alice"
+
+        con = sqlite3.connect(db_path)
+        try:
+            assert con.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+            assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+            assert (
+                con.execute("SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL").fetchone()[
+                    0
+                ]
+                == 1
+            )
+        finally:
+            con.close()
+
+        assert tx_events.count("BEGIN IMMEDIATE") == 1, tx_events
+        assert tx_events.count("COMMIT") == 0, tx_events
+
 
 @pytest.mark.integration
 class TestRecoverAdminLockAndSchemaGuards:
