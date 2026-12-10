@@ -20,6 +20,7 @@ hands it the files of this package, the fleet's own refusal and its own
 opens the other's file.
 """
 
+import json
 from collections.abc import Sequence
 from functools import cache
 from importlib.resources import files
@@ -167,6 +168,11 @@ def _begin_read(connection: Connection) -> None:
     connection.exec_driver_sql("BEGIN")
 
 
+def _compact_json(value: Any) -> str:
+    """Serialise JSON columns compactly and ASCII-escaped, matching alert intake bounds."""
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
 def create_fleet_engine(
     path: Path | str, *, read_only: bool = False, echo: bool = False
 ) -> AsyncEngine:
@@ -183,6 +189,7 @@ def create_fleet_engine(
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{path}",
         echo=echo,
+        json_serializer=_compact_json,
         connect_args={"timeout": BUSY_TIMEOUT_MS / 1000},
     )
     sync_engine = engine.sync_engine

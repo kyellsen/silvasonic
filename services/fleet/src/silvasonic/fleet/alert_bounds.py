@@ -42,7 +42,7 @@ MAX_ALERT_PARAM_KEY_CHARS = 64
 #: Maximum characters of any string value in ``params``.
 MAX_ALERT_PARAM_STR_CHARS = 256
 
-#: Maximum UTF-8 byte length of compact-serialised ``params`` (2 KiB).
+#: Maximum byte length of compact ASCII-escaped JSON ``params`` (2 KiB), matching SQLite storage.
 MAX_ALERT_PARAMS_BYTES = 2048
 
 #: Maximum characters of ``subject.type`` and ``subject.id`` when present.
@@ -99,7 +99,7 @@ def alert_bound_violation(alert: v1.Alert) -> str | None:
                 return "params_encoding"
             continue
         return "params_value_type"
-    encoded = json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(params, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_ALERT_PARAMS_BYTES:
         return "params_size"
     return None
