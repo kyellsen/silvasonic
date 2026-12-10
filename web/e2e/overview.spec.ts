@@ -1654,3 +1654,86 @@ test("transient 503 database_busy and calm problems on GET /alerts render as cal
   await expect(page.getByTestId("query-calm")).toHaveAttribute("role", "status");
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
+
+test("sound classes in latest detections stay upright before and after visiting Discover", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let releaseGryllus = () => {};
+  const holdGryllus = new Promise<void>((resolve) => {
+    releaseGryllus = resolve;
+  });
+  await playBack(page);
+  await page.route("**/api/v1/species/gryllus-campestris", async (route) => {
+    await holdGryllus;
+    await route.fallback();
+  });
+  await page.goto("/?range=season");
+  const latest = page.getByTestId("latest-detections");
+  const rows = latest.getByRole("button");
+  await expect(rows.first()).toBeVisible();
+
+  // Before /species/gryllus-campestris answers and before any Discover visit,
+  // sound classes are upright (never italicized as Latin scientific names).
+  const soundNames = ["Engine", "Human voice", "Power tools"];
+  const initialItalic = await latest.locator(".italic").allTextContents();
+  for (const name of soundNames) {
+    expect(initialItalic.map((text) => text.trim())).not.toContain(name);
+  }
+
+  // Once the API answers with category="insect", the already-drawn row turns italic reactively.
+  releaseGryllus();
+  await expect(latest.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
+  const resolvedItalic = await latest.locator(".italic").allTextContents();
+  for (const name of soundNames) {
+    expect(resolvedItalic.map((text) => text.trim())).not.toContain(name);
+  }
+
+  // After visiting Discover and returning to Overview, sound classes stay upright.
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: "Discover" }).click();
+  await expect(page).toHaveURL(/\/discover\?/);
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(latest.getByRole("button").first()).toBeVisible();
+  await expect(latest.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
+  const afterItalic = await latest.locator(".italic").allTextContents();
+  for (const name of soundNames) {
+    expect(afterItalic.map((text) => text.trim())).not.toContain(name);
+  }
+});
+
+test("inspector details opened from Overview keep sound classes upright and italicize scientific-only species", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/?range=season");
+  const latest = page.getByTestId("latest-detections");
+  const soundRow = latest
+    .getByRole("button")
+    .filter({ hasText: /Engine|Human voice|Power tools/ })
+    .first();
+  await soundRow.click();
+  const sheet = details(page, phone).getByTestId("detection-details");
+  const heading = sheet.locator("h3");
+  await expect(heading).toBeVisible();
+  await expect(heading).not.toHaveClass(/\bitalic\b/);
+
+  if (phone) {
+    await details(page, true).getByRole("button", { name: "Close" }).click();
+    await expect(details(page, true)).toHaveCount(0);
+  }
+
+  await latest.getByRole("button").filter({ hasText: "Engine" }).first().click();
+  await expect(heading).toHaveText("Engine");
+  await expect(heading).not.toHaveClass(/\bitalic\b/);
+
+  if (phone) {
+    await details(page, true).getByRole("button", { name: "Close" }).click();
+    await expect(details(page, true)).toHaveCount(0);
+  }
+
+  await latest.getByRole("button").filter({ hasText: "Gryllus campestris" }).first().click();
+  await expect(heading).toHaveText("Gryllus campestris");
+  await expect(heading).toHaveClass(/\bitalic\b/);
+});

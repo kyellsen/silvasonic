@@ -15,11 +15,12 @@ describe("speciesDisplayName", () => {
     });
   });
 
-  it("shows a class without a common name once, set as a scientific name", () => {
+  it("shows a biological species without a common name once, set as a scientific name", () => {
     expect(
       speciesDisplayName({
         common_name: "Gryllus campestris",
         scientific_name: "Gryllus campestris",
+        category: "insect",
       }),
     ).toEqual({
       primary: "Gryllus campestris",
@@ -33,6 +34,7 @@ describe("speciesDisplayName", () => {
       speciesDisplayName({
         common_name: "   ",
         scientific_name: "Hyla arborea",
+        category: "amphibian",
       }),
     ).toEqual({
       primary: "Hyla arborea",
@@ -43,10 +45,35 @@ describe("speciesDisplayName", () => {
       speciesDisplayName({
         common_name: " Gryllus assimilis ",
         scientific_name: "Gryllus assimilis",
+        category: "insect",
       }),
     ).toEqual({
       primary: "Gryllus assimilis",
       scientificOnly: true,
+      secondary: null,
+    });
+  });
+
+  it("keeps a one-name entry upright while its category is unknown", () => {
+    expect(
+      speciesDisplayName({
+        common_name: "Engine",
+        scientific_name: "Engine",
+      }),
+    ).toEqual({
+      primary: "Engine",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(
+      speciesDisplayName({
+        common_name: "Power tools",
+        scientific_name: "Power tools",
+        category: null,
+      }),
+    ).toEqual({
+      primary: "Power tools",
+      scientificOnly: false,
       secondary: null,
     });
   });
