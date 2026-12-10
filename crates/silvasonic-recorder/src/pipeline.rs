@@ -1010,6 +1010,15 @@ fn run_writer_loop(
                 epoch,
             )?;
         }
+        // Keep raw and processed sequence numbers aligned after any gap (rev1-F3):
+        // if a gap arrives 1..7 raw frames after a segment boundary, `raw_writer` may
+        // have promoted a sub-frame segment while `processed_writer` produced 0 frames
+        // for that sequence index.
+        if let (Some(rw), Some(pw)) = (raw_writer.as_mut(), processed_writer.as_mut()) {
+            let next_seq = rw.seq.max(pw.seq);
+            rw.seq = next_seq;
+            pw.seq = next_seq;
+        }
         *raw_gap = true;
         *proc_gap = true;
         consumer.ack_gap_processed(gap.lost_samples);
