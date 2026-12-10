@@ -938,3 +938,136 @@ test("microphone edit controls stay hidden while writes are disabled", async ({
   await expect(shown).toBeVisible();
   await expect(shown.getByTestId("microphone-form")).toHaveCount(0);
 });
+
+test("stopping or changing an active microphone asks for confirmation before patching", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const [first] = recorded.microphones.items;
+  if (!first) throw new Error("the recording holds no microphone");
+
+  let current: Schemas["Microphone"] = {
+    ...first,
+    name: "Meadow",
+    enabled: true,
+    enrollment_state: "enrolled",
+    profile_slug: "ultramic-384k",
+    recording: { state: "recording" },
+  };
+  let revision = 1;
+  const patches: Array<Record<string, unknown>> = [];
+
+  await playBack(page, {
+    "/info": { ...recorded.info, writes_enabled: true },
+    "/microphones": { ...recorded.microphones, items: [current] },
+    "/microphone-profiles": {
+      items: [
+        {
+          slug: "ultramic-384k",
+          name: "UltraMic 384K",
+          audio: { sample_rate_hz: 384000, channels: 1, sample_format: "S16LE" },
+        },
+        {
+          slug: "audiomoth-48k",
+          name: "AudioMoth 48K",
+          audio: { sample_rate_hz: 48000, channels: 1, sample_format: "S16LE" },
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+
+  await page.route(`**/api/v1/microphones/${first.id}`, async (route) => {
+    const req = route.request();
+    if (req.method() === "PATCH") {
+      const body = req.postDataJSON() as Record<string, unknown>;
+      patches.push(body);
+      current = { ...current, ...body } as Schemas["Microphone"];
+      revision += 1;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: `"m${revision}"` },
+      body: JSON.stringify(current),
+    });
+  });
+
+  await page.goto("/station");
+  await page.getByTestId("microphone-card").first().click();
+  const form = details(page, phone)
+    .getByTestId("microphone-details")
+    .getByTestId("microphone-form");
+  await expect(form).toBeVisible();
+
+  // (a) Unchecking enabled asks before sending PATCH; Cancel sends nothing, Confirm sends PATCH.
+  await form.getByTestId("microphone-enabled").uncheck();
+  await form.getByTestId("microphone-save").click();
+  const dialog = page.getByTestId("confirm");
+  await expect(dialog).toBeVisible();
+  expect(patches).toHaveLength(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(patches).toHaveLength(0);
+
+  await form.getByTestId("microphone-save").click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
+  await dialog.getByTestId("confirm-action").click();
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  expect(patches).toEqual([{ enabled: false }]);
+
+  // Re-enabling does not stop recording and needs no confirmation.
+  await form.getByTestId("microphone-enabled").check();
+  await form.getByTestId("microphone-save").click();
+  await expect(page.getByTestId("confirm")).toHaveCount(0);
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  expect(patches).toHaveLength(2);
+
+  // (b1) Switching enrolment away from enrolled asks before sending PATCH.
+  await form.getByTestId("microphone-enrollment").selectOption("pending");
+  await form.getByTestId("microphone-save").click();
+  await expect(dialog).toBeVisible();
+  expect(patches).toHaveLength(2);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(patches).toHaveLength(2);
+
+  await form.getByTestId("microphone-save").click();
+  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
+  await dialog.getByTestId("confirm-action").click();
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  expect(patches).toHaveLength(3);
+  expect(patches[2]).toEqual({ enrollment_state: "pending" });
+
+  // Re-enrol so the microphone is active again.
+  await form.getByTestId("microphone-enrollment").selectOption("enrolled");
+  await form.getByTestId("microphone-save").click();
+  await expect(page.getByTestId("confirm")).toHaveCount(0);
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  expect(patches).toHaveLength(4);
+
+  // (b2) Changing the profile on an active enrolled microphone asks before sending PATCH.
+  await form.getByTestId("microphone-profile").selectOption("audiomoth-48k");
+  await form.getByTestId("microphone-save").click();
+  await expect(dialog).toBeVisible();
+  expect(patches).toHaveLength(4);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(patches).toHaveLength(4);
+
+  await form.getByTestId("microphone-save").click();
+  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
+  await dialog.getByTestId("confirm-action").click();
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  expect(patches).toHaveLength(5);
+  expect(patches[4]).toEqual({ profile_slug: "audiomoth-48k" });
+
+  // Renaming alone does not stop recording and must not prompt.
+  await form.getByTestId("microphone-name").fill("Pond North");
+  await form.getByTestId("microphone-save").click();
+  await expect(page.getByTestId("confirm")).toHaveCount(0);
+  await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
+  expect(patches).toHaveLength(6);
+  expect(patches[5]).toEqual({ name: "Pond North" });
+});
