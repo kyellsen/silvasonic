@@ -28,6 +28,16 @@ const ALSA_WAIT_TIMEOUT_MS: u32 = 250;
 pub struct CaptureCounters {
     pub overruns: AtomicU64,
     pub captured_frames: AtomicU64,
+    /// Monotonically incremented on every capture-loop iteration to prove capture
+    /// liveness for the systemd watchdog independent of segment promotion (A1-F7).
+    pub heartbeat_seq: AtomicU64,
+}
+
+impl CaptureCounters {
+    #[inline]
+    pub fn tick_heartbeat(&self) {
+        self.heartbeat_seq.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Deterministic XRUN injection point for mock-source gap tests (A1-F3/F4).
@@ -254,6 +264,7 @@ fn run_mock_sine(
 
         frame_idx += remaining as u64;
         counters.captured_frames.store(frame_idx, Ordering::Relaxed);
+        counters.tick_heartbeat();
 
         if !cfg.fast_mock {
             let target = Duration::from_secs_f64((frame_idx as f64) / f64::from(sr));
@@ -264,6 +275,7 @@ fn run_mock_sine(
                 }
                 let sleep_for = (target - elapsed).min(Duration::from_millis(20));
                 thread::sleep(sleep_for);
+                counters.tick_heartbeat();
             }
         }
     }
@@ -333,6 +345,7 @@ fn run_mock_file(
         producer.push_i32(&buf_i32[..remaining * target_ch]);
         frame_idx += remaining as u64;
         counters.captured_frames.store(frame_idx, Ordering::Relaxed);
+        counters.tick_heartbeat();
 
         if !cfg.fast_mock {
             let target = Duration::from_secs_f64((frame_idx as f64) / f64::from(sr));
@@ -342,6 +355,7 @@ fn run_mock_file(
                     break;
                 }
                 thread::sleep((target - elapsed).min(Duration::from_millis(20)));
+                counters.tick_heartbeat();
             }
         }
     }
@@ -424,6 +438,7 @@ fn wait_alsa_ready(
     xrun_clock: &mut AlsaXrunClock,
 ) -> Result<bool, String> {
     while !stop.load(Ordering::Relaxed) {
+        counters.tick_heartbeat();
         match pcm.wait(Some(ALSA_WAIT_TIMEOUT_MS)) {
             Ok(true) => return Ok(true),
             Ok(false) => continue,
@@ -534,6 +549,7 @@ fn run_alsa_capture(
                     xrun_clock.note_frames(n as u64);
                     frame_idx += n as u64;
                     counters.captured_frames.store(frame_idx, Ordering::Relaxed);
+                    counters.tick_heartbeat();
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -562,6 +578,7 @@ fn run_alsa_capture(
                     xrun_clock.note_frames(n as u64);
                     frame_idx += n as u64;
                     counters.captured_frames.store(frame_idx, Ordering::Relaxed);
+                    counters.tick_heartbeat();
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -606,6 +623,7 @@ fn run_alsa_capture(
                     xrun_clock.note_frames(n as u64);
                     frame_idx += n as u64;
                     counters.captured_frames.store(frame_idx, Ordering::Relaxed);
+                    counters.tick_heartbeat();
                 }
                 Ok(_) => {}
                 Err(err) => {

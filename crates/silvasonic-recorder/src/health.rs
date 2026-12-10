@@ -440,6 +440,20 @@ pub fn sd_notify(state: &str) {
     }
 }
 
+/// Recommended `WATCHDOG=1` ping interval derived from systemd's `WATCHDOG_USEC`
+/// (`WATCHDOG_USEC / 3`, bounded to `[200ms, 10s]`; defaults to `500ms` when unset).
+pub fn sd_watchdog_ping_interval() -> Duration {
+    match env::var("WATCHDOG_USEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&us| us > 0)
+    {
+        Some(usec) => Duration::from_micros(usec / 3)
+            .clamp(Duration::from_millis(200), Duration::from_secs(10)),
+        None => Duration::from_millis(500),
+    }
+}
+
 /// Compute Redis heartbeat TTL in seconds, matching `HeartbeatPayload.stale_after_s`.
 pub fn heartbeat_ttl_s(interval_s: f64) -> u32 {
     ((interval_s * HEARTBEAT_TTL_MULTIPLIER).ceil() as u32).max(HEARTBEAT_TTL_MIN_S)
@@ -621,18 +635,23 @@ pub fn spawn_health_server_bound(
     Ok((bound_port, handle))
 }
 
-/// Spawn the lightweight HTTP `/healthy` server thread on `0.0.0.0:<port>`.
+/// Spawn the lightweight HTTP `/healthy` server thread on `<host>:<port>`.
 pub fn spawn_health_server(
+    host: &str,
     port: u16,
     health: Arc<HealthState>,
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
-    match spawn_health_server_bound("0.0.0.0", port, health, stop) {
+    match spawn_health_server_bound(host, port, health, stop) {
         Ok((_, handle)) => handle,
         Err(err) => {
             logging::warning(
                 "health.bind_failed",
-                &[("port", json!(port)), ("error", json!(err))],
+                &[
+                    ("host", json!(host)),
+                    ("port", json!(port)),
+                    ("error", json!(err)),
+                ],
             );
             thread::spawn(|| {})
         }
