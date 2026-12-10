@@ -26,6 +26,13 @@ nav:
       - "Lite Station (Pi Zero 2 W)": arch/lite_station.md
       - "Lifecycle & Configuration": arch/lifecycle-configuration.md
       - Station API: api/index.md
+      - Data Contracts:
+          - Overview: arch/contracts/index.md
+          - Recorder Config: arch/contracts/recorder_config.md
+          - Service Status: arch/contracts/service_status.md
+          - Segment Journal: arch/contracts/segment_journal.md
+          - Release Manifest: arch/contracts/release_manifest.md
+          - Fleet Report: arch/contracts/fleet_report.md
   - Services:
       - Controller Service: services/controller.md
       - Database Service: services/database.md
@@ -77,9 +84,9 @@ nav:
       - "ADR-0025: Recordings Standard Table": adr/0025-recordings-standard-table.md
       - "ADR-0026: TimescaleDB Edge Analytics": adr/0026-timescaledb-edge-analytics.md
       - "ADR-0027: BirdNET Inference Engine": adr/0027-birdnet-inference-engine.md
+      - "ADR-0028: Logging Cadence & Stats": adr/0028-logging-cadence-and-stats.md
       - "ADR-0029: System Worker Orchestration": adr/0029-system-worker-orchestration.md
       - "ADR-0030: Database Runtime Resilience": adr/0030-database-resilience.md
-      - "ADR-0030: Logging Cadence & Stats": adr/0030-logging-cadence-and-stats.md
       - "ADR-0031: Runtime Tuning Snapshot Refresh": adr/0031-runtime-tuning-snapshot-refresh.md
       - "ADR-0032: API-First Station Contract": adr/0032-api-first-station-contract.md
       - "ADR-0033: Unified Naming and Global Identifiers": adr/0033-unified-naming-and-global-identifiers.md
@@ -91,6 +98,7 @@ nav:
       - "ADR-0039: Schema Migrations": adr/0039-schema-migrations.md
       - "ADR-0040: Storage": adr/0040-storage-classes.md
       - "ADR-0041: Status and Logs without Redis": adr/0041-service-status-and-logs-without-redis.md
+      - "ADR-0042: Native systemd Units & Rust-First": adr/0042-native-units-rust-first.md
       - "ADR-0043: Python 3.14": adr/0043-python-3-14.md
       - "ADR-0044: Rollout, A/B OS Images and Pull Updates": adr/0044-rollout-and-updates.md
       - "ADR-0045: Rust Signal Kernels": adr/0045-rust-signal-kernels.md

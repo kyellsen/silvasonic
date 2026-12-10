@@ -1,7 +1,9 @@
 # ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates
 
-> **Status:** Accepted • **Date:** 2026-12-09 (accepted by Kyell on 2026-12-09; one-level RAUC bundle is the baseline, to be revisited only if the reboot recording-gap measurement in v0.13.0 Phase 1 turns out unexpectedly large)
-> **Related:** [ADR-0011](0011-audio-recording-strategy.md), [ADR-0037](0037-sqlite-station-database.md), [ADR-0038](0038-connection-classes-and-upload-path.md), [ADR-0039](0039-schema-migrations.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
+> **Status:** Deferred until after MVP (amended 2026-12-10 by [ADR-0042](0042-native-units-rust-first.md), B-12) • **Date:** 2026-12-09
+>
+> **Amended 2026-12-10 ([ADR-0042](0042-native-units-rust-first.md), B-12):** Read-only A/B OS images (RAUC + Pi 5 `tryboot`) are deferred until after the MVP to be decided again with operating experience; for the MVP, the `/opt/silvasonic/releases/<version>+<sha>/` release tarball switched via `/opt/silvasonic/current` is the station update path ([ADR-0042 §2.8](0042-native-units-rust-first.md#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12)).
+> **Related:** [ADR-0011](0011-audio-recording-strategy.md), [ADR-0037](0037-sqlite-station-database.md), [ADR-0038](0038-connection-classes-and-upload-path.md), [ADR-0039](0039-schema-migrations.md), [ADR-0042](0042-native-units-rust-first.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
 
 ## 1. Context & Problem
 
@@ -29,7 +31,7 @@ Every Raspberry Pi 5 station image — on an endurance SD card (reference defaul
 | `data` | Remainder of medium: single writable data root | Read-write |
 
 *   **Strict code/state separation:** every mutable file lives under the single data root on `data` — SQLite station database, audio workspace, station UUID/keys, configuration and setup code, NetworkManager Wi-Fi profiles and country ([ADR-0048](0048-network-setup-wifi.md)), Tailscale state ([ADR-0035](0035-https-and-certificates.md)), downloaded ML models ([ADR-0046](0046-permissive-analysis-models.md)) and the update audit log. No service writes into its installation directory.
-*   **Drawn forward before 2027-01-01:** the partition layout (`boot` + `slot-a` + `slot-b` + `data`) is established before continuous operation begins (v0.13.0 Phase 1), so stations running through 2027 can adopt the first A/B image without repartitioning or wiping `data`.
+*   **MVP update path (2026-12-10, B-12):** The `/opt/silvasonic/releases/<version>+<sha>/` tarball with `/opt/silvasonic/current` and automatic rollback ([ADR-0042 §2.8](0042-native-units-rust-first.md#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12)) is the MVP's update path; this A/B partition layout is deferred until after the MVP to be decided again with operating experience.
 *   **General Linux installations ([ADR-0049 §2.4](0049-reference-hardware-media-and-platforms.md)):** Debian, Ubuntu, Mint and Fedora hosts on `x86_64` and `arm64` install the pinned virtual environment and native systemd units without A/B slots; the A/B appliance image targets the Raspberry Pi 5 reference hardware.
 
 ### 2.2 Update Mechanism: One-Level RAUC Bundle + Pi 5 `tryboot`

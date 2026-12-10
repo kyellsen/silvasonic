@@ -185,7 +185,7 @@ BirdNET uses the Snapshot Refresh pattern to dynamically react to configuration 
 
 ### Two-Phase Logging
 
-BirdNET uses the Two-Phase Logging pattern (ADR-0030):
+BirdNET uses the Two-Phase Logging pattern (ADR-0028):
 - **Startup Phase:** Verbose per-recording log output for debugging.
 - **Steady State:** Periodic summary logs with delta counters (analyzed, detections, errors) to prevent log spam.
 

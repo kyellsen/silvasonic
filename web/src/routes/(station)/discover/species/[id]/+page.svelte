@@ -26,6 +26,7 @@ import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
 import { page } from "$app/state";
 
 /** Detections per request; *Show more* reads the next ones. */
@@ -84,6 +85,13 @@ $effect(() => {
   void range.key;
   untrack(loadRange);
 });
+
+// Keep loaded detections synchronized with review answers from the inspector.
+$effect(() =>
+  subscribeDetectionUpdates((updated) => {
+    listing.replace((item) => item.id === updated.id, updated);
+  }),
+);
 
 // Leaving the page calls off the list's request still under way.
 $effect(() => () => listing.abort());

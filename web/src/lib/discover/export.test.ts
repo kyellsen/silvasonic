@@ -15,7 +15,7 @@ function paramsOf(href: string): URLSearchParams {
 }
 
 describe("exportQuery", () => {
-  it("asks for the range alone without a filter", () => {
+  it("hides rejected detections by default, matching the list", () => {
     expect(exportQuery("csv", NO_FILTERS, WINDOW, "en")).toEqual({
       format: "csv",
       lang: "en",
@@ -25,6 +25,7 @@ describe("exportQuery", () => {
       species_id: undefined,
       microphone_id: undefined,
       min_confidence: undefined,
+      review_state: ["unreviewed", "confirmed"],
     });
   });
 
@@ -34,6 +35,7 @@ describe("exportQuery", () => {
       species: "myotis-daubentonii",
       microphone: MICROPHONE,
       confidence: 0.7,
+      review: "all",
       sort: "confidence",
     };
     expect(exportQuery("ndjson", filters, WINDOW, "en")).toEqual({
@@ -45,6 +47,7 @@ describe("exportQuery", () => {
       species_id: ["myotis-daubentonii"],
       microphone_id: [MICROPHONE],
       min_confidence: 0.7,
+      review_state: undefined,
     });
   });
 
@@ -68,6 +71,7 @@ describe("exportHref", () => {
       lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
+      review_state: "unreviewed,confirmed",
     });
   });
 

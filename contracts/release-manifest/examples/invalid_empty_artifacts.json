@@ -1,0 +1,11 @@
+{
+  "version": "0.13.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "built_at": "2026-12-18T12:00:00Z",
+  "target_arch": "aarch64",
+  "min_schema_version": 2,
+  "contracts": {
+    "recorder-config": "1.0.0"
+  },
+  "artifacts": []
+}
