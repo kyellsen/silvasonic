@@ -140,7 +140,7 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
     const categories = listOf(url, "category");
     const search = url.searchParams.get("q")?.toLowerCase() ?? null;
     const sort = url.searchParams.get("sort");
-    if (!categories && search === null && !url.searchParams.has("cursor")) return body;
+    if (!categories && search === null && !sort && !url.searchParams.has("cursor")) return body;
     if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
     const count = (item: Schemas["Species"]) => item.stats?.detection_count ?? 0;
     const items = (body as Schemas["SpeciesPage"]).items.filter(
@@ -173,9 +173,17 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
   const species = listOf(url, "species_id");
   const categories = listOf(url, "category");
   const microphones = listOf(url, "microphone_id");
+  const reviewStates = listOf(url, "review_state");
   const least = url.searchParams.get("min_confidence");
   const sort = url.searchParams.get("sort") ?? "-started_at";
-  if (!species && !categories && !microphones && least === null && sort === "-started_at") {
+  if (
+    !species &&
+    !categories &&
+    !microphones &&
+    !reviewStates &&
+    least === null &&
+    sort === "-started_at"
+  ) {
     return body;
   }
   const items = (body as Schemas["DetectionPage"]).items.filter(
@@ -183,6 +191,7 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
       (!species || species.includes(item.species_id)) &&
       (!categories || categories.includes(categoryOf(item.species_id) ?? "")) &&
       (!microphones || microphones.includes(item.microphone_id)) &&
+      (!reviewStates || reviewStates.includes(item.review.state)) &&
       (least === null || item.confidence >= Number(least)),
   );
   if (sort === "started_at") items.reverse();
@@ -208,7 +217,16 @@ async function answer(route: Route, also: Record<string, unknown>): Promise<void
     body = FIXED[path];
   } else if (path in RANGED) {
     const name = rangeOf(url);
-    body = narrowed(path, url, name ? RANGED[path]?.[name] : empty(path, url));
+    const hasRange = url.searchParams.has("from") || url.searchParams.has("to");
+    const source = name
+      ? RANGED[path]?.[name]
+      : path === "/species" && !hasRange
+        ? recorded.species.season
+        : empty(path, url);
+    body = narrowed(path, url, source);
+  } else if (/^\/species\/[^/]+$/.test(path)) {
+    const id = decodeURIComponent(path.slice("/species/".length));
+    body = recorded.species.season.items.find((item) => item.id === id);
   }
   if (body === undefined) {
     await route.fulfill({
