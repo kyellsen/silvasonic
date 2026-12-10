@@ -4,8 +4,16 @@
 // client-side and maps RFC 9457 Problem Details (422 errors[], 409 deletion
 // confirmations, 412 conflicts, 403 writes_disabled, 503 transient busy).
 import { onMount, tick } from "svelte";
-import { type ApiResult, api, call, isTransient, type Schemas } from "#lib/api/client.ts";
+import {
+  type ApiResult,
+  api,
+  call,
+  isSessionEnded,
+  isTransient,
+  type Schemas,
+} from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -53,6 +61,7 @@ const INPUT =
 interface Notice {
   text: string;
   tone: "done" | "calm" | "error";
+  sessionExpired?: boolean;
 }
 
 const read = new Query<Schemas["SettingsSectionValue"]>();
@@ -158,6 +167,10 @@ async function sendPatch(body: Record<string, unknown>, confirm = false): Promis
     return;
   }
   const { problem } = result;
+  if (isSessionEnded(problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   const confirmKind = deletionConfirmKind(problem);
   if (confirmKind && !confirm) {
     question = {
@@ -377,7 +390,9 @@ function isFieldInvalid(spec: FieldSpec): boolean {
         {/if}
       </fieldset>
 
-      {#if notice}
+      {#if notice?.sessionExpired}
+        <SessionExpiredNotice />
+      {:else if notice}
         <p
           class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
           role={notice.tone === "error" ? "alert" : "status"}

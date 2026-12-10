@@ -5,7 +5,7 @@
 import Check from "@lucide/svelte/icons/check";
 import Copy from "@lucide/svelte/icons/copy";
 import { onMount } from "svelte";
-import { api, call, type Schemas } from "#lib/api/client.ts";
+import { api, call, isSessionEnded, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -21,6 +21,7 @@ import {
   type TokenExpiryPreset,
   tokenExpiryIso,
 } from "./roles.ts";
+import SessionExpiredNotice from "./SessionExpiredNotice.svelte";
 import { auth } from "./session.svelte.ts";
 
 const INPUT =
@@ -36,7 +37,9 @@ let creating = $state(false);
 let revokingId = $state<string | null>(null);
 let created = $state<Schemas["ApiTokenCreated"] | null>(null);
 let copied = $state(false);
-let notice = $state<{ text: string; tone: "done" | "error" } | null>(null);
+let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boolean } | null>(
+  null,
+);
 
 let isAdmin = $derived(auth.hasRole("admin"));
 let allowedRoles = $derived(auth.role ? assignableRoles(auth.role) : (["viewer"] as Role[]));
@@ -115,6 +118,10 @@ async function createToken(event: SubmitEvent): Promise<void> {
     notice = { text: m.state_unreachable(), tone: "error" };
     return;
   }
+  if (isSessionEnded(result.problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   notice = { text: problemText(result.problem), tone: "error" };
 }
 
@@ -137,6 +144,10 @@ async function revoke(tokenId: string): Promise<void> {
   }
   if (result.kind === "unreachable") {
     notice = { text: m.state_unreachable(), tone: "error" };
+    return;
+  }
+  if (isSessionEnded(result.problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
     return;
   }
   notice = { text: problemText(result.problem), tone: "error" };
@@ -192,7 +203,9 @@ async function revoke(tokenId: string): Promise<void> {
       </div>
     {/if}
 
-    {#if notice}
+    {#if notice?.sessionExpired}
+      <SessionExpiredNotice />
+    {:else if notice}
       <p
         class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
         role={notice.tone === "error" ? "alert" : "status"}

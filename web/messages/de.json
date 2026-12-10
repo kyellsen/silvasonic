@@ -125,6 +125,7 @@
   "auth_totp_code": "Authenticator- oder Wiederherstellungscode",
   "auth_username": "Benutzername",
   "auth_username_required": "Gib einen Benutzernamen ein.",
+  "auth_write_session_expired": "Deine Änderung wurde nicht gespeichert, weil deine Sitzung abgelaufen ist. Melde dich erneut an, um fortzufahren.",
   "chart_keys_hint": "Die Pfeiltasten wechseln zwischen den Marken, Enter wählt eine aus.",
   "chart_mark_period": "{period}: {count} Erkennungen",
   "coming_environment": "Wetter und weitere Sensoren kommen mit Meilenstein v1.2.0.",

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, type Schemas } from "#lib/api/client.ts";
+import { api, call, isWriteResponse, type Schemas } from "#lib/api/client.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { AUTH_CHECK_RETRY_DELAYS_MS, auth } from "./session.svelte.ts";
 
@@ -66,6 +66,7 @@ describe("auth session check recovery", () => {
     auth.session = null;
     auth.status = "unknown";
     auth.expired = false;
+    auth.expiredOnWrite = false;
     auth.checkError = null;
   });
 
@@ -210,5 +211,65 @@ describe("auth session check recovery", () => {
     expect(calls).toBe(MAX_ATTEMPTS + 1);
     expect(auth.status).toBe("authenticated");
     expect(auth.checkError).toBeNull();
+  });
+
+  it("keeps the session mounted on write 401 until beginReauth(), while read 401 redirects", () => {
+    auth.setSession(SESSION);
+    expect(auth.status).toBe("authenticated");
+
+    auth.handleUnauthenticated(true);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.session?.id).toBe(SESSION.id);
+    expect(auth.expired).toBe(true);
+    expect(auth.expiredOnWrite).toBe(true);
+
+    // A later read 401 while the draft is still on screen must not unmount it.
+    auth.handleUnauthenticated(false);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.session?.id).toBe(SESSION.id);
+
+    auth.beginReauth();
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.session).toBeNull();
+    expect(auth.expired).toBe(true);
+    expect(auth.expiredOnWrite).toBe(false);
+
+    // Without a write-expired draft, a read 401 flips to unauthenticated immediately.
+    auth.setSession(SESSION);
+    auth.handleUnauthenticated(false);
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.session).toBeNull();
+    expect(auth.expired).toBe(true);
+    expect(auth.expiredOnWrite).toBe(false);
+  });
+
+  it("distinguishes write 401 from read 401 through the API client middleware", async () => {
+    const baseUrl = "http://station.test/api/v1";
+    const fetch = async () =>
+      new Response(
+        JSON.stringify({ title: "Unauthenticated", status: 401, code: "unauthenticated" }),
+        { status: 401, headers: { "Content-Type": "application/problem+json" } },
+      );
+
+    auth.setSession(SESSION);
+    const writeRes = await call(
+      api.PATCH("/station", {
+        params: { header: { "If-Match": '"1"' } },
+        body: { name: "Test" },
+        baseUrl,
+        fetch,
+      }),
+    );
+    expect(writeRes.kind).toBe("problem");
+    if (writeRes.kind === "problem") expect(isWriteResponse(writeRes.response)).toBe(true);
+    expect(auth.status).toBe("authenticated");
+    expect(auth.expiredOnWrite).toBe(true);
+
+    auth.setSession(SESSION);
+    const readRes = await call(api.GET("/station", { baseUrl, fetch }));
+    expect(readRes.kind).toBe("problem");
+    if (readRes.kind === "problem") expect(isWriteResponse(readRes.response)).toBe(false);
+    expect(auth.status).toBe("unauthenticated");
+    expect(auth.expiredOnWrite).toBe(false);
   });
 });

@@ -125,6 +125,7 @@
   "auth_totp_code": "Authenticator or recovery code",
   "auth_username": "Username",
   "auth_username_required": "Enter a username.",
+  "auth_write_session_expired": "Your change was not saved because your session has ended. Sign in again to continue.",
   "chart_keys_hint": "Arrow keys move between the marks, Enter selects one.",
   "chart_mark_period": "{period}: {count} detections",
   "coming_environment": "Weather and further sensors come with milestone v1.2.0.",

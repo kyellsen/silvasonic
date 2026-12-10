@@ -3,7 +3,7 @@
 // `DELETE /auth/sessions/{session_id}`). Revoking the current session signs
 // the browser out immediately.
 import { onMount, untrack } from "svelte";
-import { api, call, type Schemas } from "#lib/api/client.ts";
+import { api, call, isSessionEnded, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -14,13 +14,16 @@ import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { goto } from "$app/navigation";
 import { authMethodLabel } from "./roles.ts";
+import SessionExpiredNotice from "./SessionExpiredNotice.svelte";
 import { auth } from "./session.svelte.ts";
 
 let { reloadKey = 0 }: { reloadKey?: number } = $props();
 
 const sessions = new Query<Schemas["SessionPage"]>();
 let revokingId = $state<string | null>(null);
-let notice = $state<{ text: string; tone: "done" | "error" } | null>(null);
+let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boolean } | null>(
+  null,
+);
 
 function load(): void {
   void sessions.load((signal) => call(api.GET("/auth/sessions", { signal })));
@@ -60,13 +63,19 @@ async function revoke(session: Schemas["Session"]): Promise<void> {
     notice = { text: m.state_unreachable(), tone: "error" };
     return;
   }
+  if (isSessionEnded(result.problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   notice = { text: problemText(result.problem), tone: "error" };
 }
 </script>
 
 <Panel title={m.auth_sessions_title()} follows="now">
   <div class="space-y-3" data-testid="sessions-panel">
-    {#if notice}
+    {#if notice?.sessionExpired}
+      <SessionExpiredNotice />
+    {:else if notice}
       <p
         class="text-sm {notice.tone === 'error' ? 'text-danger-text' : 'text-muted-foreground'}"
         role={notice.tone === "error" ? "alert" : "status"}

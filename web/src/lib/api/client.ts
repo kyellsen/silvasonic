@@ -23,6 +23,9 @@ export const CSRF_HEADER = "X-Silvasonic-Csrf";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+/** Request HTTP method recorded per Response so `call` can tell writes from reads. */
+const responseMethods = new WeakMap<Response, string>();
+
 /**
  * Sets the headers every request carries: `Accept-Language` with the language
  * of the interface, so species names arrive in it (AGENTS.md §2), and the
@@ -37,7 +40,22 @@ export const shellMiddleware: Middleware = {
     if (!SAFE_METHODS.has(request.method.toUpperCase())) request.headers.set(CSRF_HEADER, "1");
     return request;
   },
+  onResponse({ request, response }) {
+    responseMethods.set(response, request.method.toUpperCase());
+    return response;
+  },
 };
+
+/** Whether `response` answered an unsafe (write) HTTP method. */
+export function isWriteResponse(response: Response): boolean {
+  const method = responseMethods.get(response);
+  return method !== undefined && !SAFE_METHODS.has(method);
+}
+
+/** Whether a problem reports an ended/missing session (`401 unauthenticated`). */
+export function isSessionEnded(problem: Problem): boolean {
+  return problem.status === 401 && problem.code === "unauthenticated";
+}
 
 /** Makes a client of the API on the page's own origin, with the shell's middleware. */
 export function makeClient<P extends {}>(): Client<P> {
@@ -70,7 +88,7 @@ interface FetchOutcome<T> {
 /** Statuses a proxy answers with when the service behind it is down. */
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
 
-type UnauthenticatedHandler = () => void;
+type UnauthenticatedHandler = (detail: { write: boolean }) => void;
 let unauthenticatedHandler: UnauthenticatedHandler | null = null;
 
 /** Registers a callback invoked whenever an API call answers `401 unauthenticated`. */
@@ -97,8 +115,8 @@ export async function call<T>(request: Promise<FetchOutcome<T>>): Promise<ApiRes
     return { kind: "unreachable" };
   }
   const problem = toProblem(response, outcome.error);
-  if (response.status === 401 && problem.code === "unauthenticated") {
-    unauthenticatedHandler?.();
+  if (isSessionEnded(problem)) {
+    unauthenticatedHandler?.({ write: isWriteResponse(response) });
   }
   return { kind: "problem", problem, response };
 }
