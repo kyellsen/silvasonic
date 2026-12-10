@@ -3,6 +3,7 @@
 // numbers, the newest detections, the species heard most, and the timeline
 // and heat map from the rollups. Every card follows the time range or says
 // *Now*. Everything is read through /api/v1 and nothing else (ADR-0032).
+import CloudOff from "@lucide/svelte/icons/cloud-off";
 import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
@@ -15,6 +16,7 @@ import LatestDetections from "#lib/overview/LatestDetections.svelte";
 import { ReadPace } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
+import { isOverviewUnreachable } from "#lib/overview/unreachable.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
@@ -130,12 +132,41 @@ $effect(() =>
   }),
 );
 
+let overviewStates = $derived([
+  summary.state,
+  latest.state,
+  species.state,
+  timeline.state,
+  heatmap.state,
+  coverage.state,
+  storage.state,
+  alerts.state,
+  station.status.state,
+  station.sync.state,
+]);
+let allUnreachable = $derived(isOverviewUnreachable(overviewStates));
+let anyResolved = $derived(
+  overviewStates.some((state) => state.kind === "ok" || state.kind === "problem"),
+);
+// Keep the single unreachable notice calm while automatic retries are in flight,
+// clearing it as soon as the station answers again.
+let showUnreachable = $state(false);
+$effect(() => {
+  if (allUnreachable) showUnreachable = true;
+  else if (anyResolved) showUnreachable = false;
+});
+
 // Keep storage and open alerts refreshed alongside live status so stale
 // detection never leaves an old green state mark on screen when the station
-// stops answering.
+// stops answering; while the whole page is unreachable, retry every overview
+// query so it recovers by itself on any range.
 $effect(() => {
   const timer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
+    if (showUnreachable) {
+      load("again");
+      return;
+    }
     void storage.refresh((signal) => call(api.GET("/storage", { signal })));
     if (alerts.state.kind !== "unavailable") {
       void alerts.refresh((signal) =>
@@ -161,15 +192,29 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
   {#if name && viewport.wide}<p class="text-muted-foreground">{name}</p>{/if}
 </PageHead>
 
-<div class="space-y-4 sm:space-y-7">
-  {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
-    <AlertsStrip alerts={alerts.state.data.items} />
-  {/if}
-  <Glance summary={summary.state} storage={storage.state} />
-  <div class="grid gap-3.5 lg:grid-cols-2">
-    <LatestDetections detections={latest.state} />
-    <TopSpecies species={species.state} />
+{#if showUnreachable}
+  <section
+    role="alert"
+    data-testid="overview-unreachable"
+    class="flex items-start gap-3 rounded-xl bg-card p-5 text-card-foreground ring-1 ring-warning/60"
+  >
+    <CloudOff class="mt-0.5 size-5 shrink-0 text-warning-text" aria-hidden="true" />
+    <div class="min-w-0 space-y-1">
+      <h2 class="text-base font-semibold">{m.overview_unreachable_title()}</h2>
+      <p class="text-sm text-muted-foreground">{m.state_unreachable()}</p>
+    </div>
+  </section>
+{:else}
+  <div class="space-y-4 sm:space-y-7">
+    {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
+      <AlertsStrip alerts={alerts.state.data.items} />
+    {/if}
+    <Glance summary={summary.state} storage={storage.state} />
+    <div class="grid gap-3.5 lg:grid-cols-2">
+      <LatestDetections detections={latest.state} />
+      <TopSpecies species={species.state} />
+    </div>
+    <TimelineCard timeline={timeline.state} coverage={coverage.state} />
+    <HeatmapCard heatmap={heatmap.state} />
   </div>
-  <TimelineCard timeline={timeline.state} coverage={coverage.state} />
-  <HeatmapCard heatmap={heatmap.state} />
-</div>
+{/if}

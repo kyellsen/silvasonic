@@ -607,6 +607,7 @@
   "overview_timeline_none": "Keine Erkennungen in diesem Zeitraum.",
   "overview_top_species": "Häufigste Arten",
   "overview_top_species_none": "Keine Arten in diesem Zeitraum erkannt.",
+  "overview_unreachable_title": "Station nicht erreichbar",
   "overview_upload_waiting": "Wartet",
   "overview_upload_window": "Upload-Fenster",
   "per_day": "{amount} pro Tag",
