@@ -8,24 +8,74 @@ session-scoped fixtures available to every test in ``testpaths``
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
-from silvasonic.test_utils.containers import (  # noqa: F401
-    redis_container,
-    shared_network,
-    station_db,
-)
 
 # Fails the integration test that leaves an aiosqlite connection open.
 pytest_plugins = ["silvasonic.test_utils.connection_leaks"]
 
 
-def pytest_report_header() -> str:
+@pytest.fixture(scope="session")
+def shared_network() -> Iterator[Any]:
+    """Provide a shared Docker/Podman network for inter-container communication.
+
+    Lazy-imports ``testcontainers`` so unit-test workers never pull in
+    ``docker`` / ``urllib3`` / ``redis`` at ``conftest.py`` load time.
+    """
+    from testcontainers.core.network import Network
+
+    with Network() as network:
+        yield network
+
+
+@pytest.fixture(scope="session")
+def station_db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Provide a session-scoped station database file (SQLite, ADR-0037)."""
+    yield tmp_path_factory.mktemp("database") / "silvasonic.db"
+
+
+@pytest.fixture(scope="session")
+def redis_container(shared_network: Any) -> Iterator[Any]:
+    """Provide a session-scoped Redis container on the shared network."""
+    from silvasonic.test_utils.containers import REDIS_IMAGE
+    from testcontainers.community.redis import RedisContainer
+
+    container = RedisContainer(REDIS_IMAGE)
+    container.with_network(shared_network)
+    container.with_network_aliases("silvasonic-redis", "redis")
+
+    with container:
+        yield container
+
+
+def _is_unit_path(arg: str) -> bool:
+    """Whether a pytest CLI path argument targets a ``tests/unit`` directory."""
+    parts = Path(arg.split("::", 1)[0]).parts
+    return any(parts[i : i + 2] == ("tests", "unit") for i in range(len(parts) - 1))
+
+
+def _is_unit_only_run(config: pytest.Config) -> bool:
+    """Whether pytest was invoked for unit tests only."""
+    markexpr = (getattr(config.option, "markexpr", "") or "").strip()
+    if markexpr == "unit":
+        return True
+    if markexpr:
+        return False
+    args = getattr(config, "args", ())
+    return bool(args) and all(_is_unit_path(str(arg)) for arg in args)
+
+
+def pytest_report_header(config: pytest.Config | None = None) -> str | None:
     """The host's FFmpeg, which tests that need some FFmpeg run with.
 
     It differs between a developer machine and the GitHub runner; a statement
     about FFmpeg's behaviour is tested with the image's (testing.md §4).
+    Skipped on unit-only runs so no subprocess is spawned needlessly.
     """
+    if config is not None and _is_unit_only_run(config):
+        return None
+
     import shutil
     import subprocess
 
@@ -42,18 +92,28 @@ def pytest_report_header() -> str:
     return f"ffmpeg: {version} ({binary})"
 
 
-@pytest.fixture(autouse=True)
-async def _close_default_database_engine(request: pytest.FixtureRequest) -> AsyncIterator[None]:
-    """Close the cached default engine after each integration test.
+@pytest.fixture
+async def _dispose_default_database_engine_async() -> AsyncIterator[None]:
+    """Close the cached default engine after an integration test.
 
     Code under test opens it from ``SILVASONIC_DB_PATH``; its aiosqlite
     connections must close before the test's event loop does.
     """
     yield
-    if request.node.get_closest_marker("integration") is not None:
-        from silvasonic.core.database.session import dispose_default_engine
+    from silvasonic.core.database.session import dispose_default_engine
 
-        await dispose_default_engine()
+    await dispose_default_engine()
+
+
+@pytest.fixture(autouse=True)
+def _close_default_database_engine(request: pytest.FixtureRequest) -> None:
+    """Attach async default-engine teardown only to integration tests.
+
+    Kept synchronous so unit tests do not trigger pytest-asyncio's
+    ``_function_scoped_runner`` event loop on every synchronous test.
+    """
+    if request.node.get_closest_marker("integration") is not None:
+        request.getfixturevalue("_dispose_default_database_engine_async")
 
 
 @dataclass
