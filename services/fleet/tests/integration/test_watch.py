@@ -949,6 +949,31 @@ class TestHistory:
         assert sorted(alert["state"] for alert in alerts) == ["active", "resolved"]
         assert await _count(sessions, models.Alert) == 2
 
+    async def test_resolved_alerts_survive_prune_after_400_days_while_old_samples_go(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+    ) -> None:
+        """Resolved alerts stay beyond HISTORY_DAYS; only old report samples are pruned."""
+        station = await fleet.add("Garten Nord")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station)
+        await watch.run_once()
+        [initial_resolved] = await _alerts(client, state="resolved")
+        assert await _count(sessions, models.Sample) == 2
+
+        clock.advance(days=400)
+        await watch.run_once()
+
+        assert await _count(sessions, models.Sample) == 0
+        resolved = await _alerts(client, state="resolved")
+        assert [alert["id"] for alert in resolved] == [initial_resolved["id"]]
+
     async def test_the_length_of_the_history_is_a_setting(
         self,
         fleet: Fleet,
