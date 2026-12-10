@@ -1,173 +1,212 @@
 # silvasonic-recorder
 
-> **Status:** `partial` (AS-IS: native Rust recorder implemented & hardened in `crates/silvasonic-recorder/`, ADR-0051 `Proposed` pending Raspberry Pi 5 device verification; legacy Python+FFmpeg codebase remains in `services/recorder/src/` as temporary fallback) · **Tier:** 2 (Application, Managed by Controller or host systemd unit) · **Port:** 9500
+> **Status:** `partial` (AS-IS: native Rust Recorder binary, systemd/udev/tmpfiles units, status contract, and segment journal are built and unit/integration tested; Stage 1 Raspberry Pi 5 soak verification is still pending; legacy Python+FFmpeg container remains in `services/recorder/src/` and `services/recorder/Containerfile` as the Stage 1 fallback) · **Tier:** 2 (Native systemd template unit `silvasonic-recorder@<id>.service`, or legacy container fallback) · **Network Port:** None (native binary opens zero TCP sockets; legacy Python container uses port 9500)
 
-**AS-IS:** The Recorder is the most critical service in the Silvasonic stack. The native Rust binary (`crates/silvasonic-recorder/`, [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)) captures audio directly from ALSA USB microphones into a lock-free ring buffer and writes sample-accurate lossless `.flac` segments (with `--format wav` fallback) to the local disk. Multiple Recorder instances may run concurrently, each with an isolated workspace.
-**TO-BE:** Complete Raspberry Pi 5 multi-day soak and fault-injection verification ([ADR-0051 §4.2](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)), then retire the legacy Python+FFmpeg fallback; add Triple Stream (+ Live Opus) in v1.1.0.
+**AS-IS:** The Recorder is the most critical service in the Silvasonic stack. Under [ADR-0042](../../docs/adr/0042-native-units-rust-first.md) and [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md), the native Rust binary (`crates/silvasonic-recorder/`) runs as a standalone, network-isolated systemd system unit (`deploy/native/systemd/silvasonic-recorder@.service`) activated by udev (`deploy/native/udev/90-silvasonic-recorder.rules`). It captures audio directly from ALSA USB microphones into a lock-free ring buffer, writes lossless `.flac` (or `.wav`) segments and a daily UTC segment journal, and reports typed status to `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json`. The Rust Recorder never runs inside a container; `services/recorder/Containerfile` stays on the Python+FFmpeg entrypoint as the Stage 1 way back.
 
----
-
-## 1. The Problem / The Gap (AS-IS)
-
-*   **Hardware Abstraction:** Different USB microphones have different sample rates (48 kHz–384 kHz), channel counts, and sample formats (`S16LE`, `S24LE`, `S32LE`). The capture layer must negotiate exact hardware parameters via ALSA without silent resampling.
-*   **Data Capture Integrity:** Storage write stalls, disk full, USB disconnects, OOM pressure, or unclean kills must never silently corrupt or delete captured audio.
-*   **Multi-Purpose Audio:** The system needs lossless native-rate `raw` segments for scientific archival and bat analysis, plus gain-adjusted 48 kHz `processed` segments for BirdNET inference — simultaneously from one capture stream.
-
-## 2. User Benefit (AS-IS / TO-BE)
-
-*   **Plug & Play (AS-IS):** Works with ALSA USB microphones configured via Microphone Profiles injected by the Controller or a host systemd env file. (US-R01)
-*   **Uninterrupted Recording (AS-IS):** Capture is decoupled from disk I/O by a 25 s lock-free ring buffer and protected by `OOMScoreAdjust=-999` and highest CPU priority ([ADR-0020](../../docs/adr/0020-resource-limits-qos.md)). (US-R02)
-*   **Dual Format (AS-IS):** Simultaneous lossless `.flac` output for `raw` (native rate/bit depth, zero gain) and `processed` (48 kHz, 16-bit, gain + `libsoxr` HQ). (US-R03)
-*   **Live Monitoring (TO-BE — v1.1.0):** Push an Opus stream to Icecast without risking recording continuity. (US-R04)
-*   **Multi-Microphone (AS-IS):** One isolated Recorder instance and workspace per microphone. (US-R05)
-*   **Self-Healing (AS-IS):** Internal watchdog with exponential back-off (2, 4, 8, 16 s) on transient capture/device faults, plus lossless startup rescue of unfinished segments. (US-R06)
-*   **Configurable Segments (AS-IS):** Segment duration comes from the Microphone Profile (10 s for ultrasonic profiles, 30 s for audible 48 kHz profiles). (US-R07)
+**TO-BE:** Complete Stage 1 soak and fault verification on the Raspberry Pi 5 measuring station (boot with device plugged, hot-plug, unplug/replug while recording, idle second microphone, `ExecStopPost=` and `WATCHDOG_USEC` on systemd 257), then transition the full station stack natively in Stage 2 and retire the Python+FFmpeg container fallback.
 
 ---
 
-## 3. Core Responsibilities (AS-IS)
+## 1. Native Rust Recorder (**AS-IS**)
 
-### Inputs
+### 1.1 Inputs & Subcommands
 
-*   **Audio Hardware:** Direct ALSA capture (`alsa-rs` on `hw:X,0` via `/dev/snd`), non-blocking `pcm.wait` (250 ms poll). USB microphones only for v1.0.0.
-*   **Configuration:** Profile JSON (`SILVASONIC_RECORDER_CONFIG_JSON`) and environment variables injected by the Controller (ADR-0013/ADR-0016) or read from `/etc/silvasonic/recorder/<instance>.env` by the systemd template unit. **No database access.** Invalid JSON or unknown `sample_format`/`format` exits immediately with code `2` (no silent defaults).
+Production invocation from `silvasonic-recorder@.service`:
 
-### Processing
+```text
+/opt/silvasonic/current/bin/silvasonic-recorder run --instance %i --config ${SILVASONIC_DATA_ROOT}/config/recorder/%i.json
+```
 
-*   **Capture Thread (`crates/silvasonic-recorder/src/capture.rs`):** Pre-allocated capture buffers, zero disk/network/stdout blocking on the audio hot path. Handles ALSA `EPIPE`/`ESTRPIPE` XRUN recovery (restarting only from `State::Prepared`) and measures lost frames via a monotonic clock anchored on the first audio packet (re-anchored every 5 s of steady capture so USB startup latency and crystal drift never accumulate).
-*   **Lock-Free Ring Buffer (`ring.rs`):** Pre-allocated `rtrb` SPSC ring holding 25 s of audio (~19.2 MB at 384 kHz S16LE mono; ~2.4 MB at 48 kHz mono), paired with a lock-free `GapEvent` queue (`4096` slots) and immediate overflow-lag accounting (`pending_gap_samples()`) so ring overflows and ALSA XRUNs are delivered at their exact sample index with accurate pre-gap timestamps. If the gap-marker queue ever fills up, failed pushes increment `meta.recording.dropped_gap_markers` and coalesce into one combined marker (conserving lost samples) that is pushed as soon as queue room opens.
-*   **Writer & DSP Thread (`pipeline.rs`, `dsp.rs`, `ffi_soxr.rs`, `ffi_flac.rs`):**
-    1.  **Raw Stream:** Bit-perfect native samples (zero gain, ADR-0011), optional channel selection (`capture_channels=2` → `channels=1`, channel 0 bit-exact).
-    2.  **Processed Stream:** Software `gain_db` + continuous `libsoxr` (`SOXR_HQ`) resampling to 48 kHz / 16-bit.
-    3.  **Per-Segment Encoding:** Direct `libFLAC` (`FLAC__stream_encoder_init_stream` over a Rust `File`, level 5 default) writing exact `STREAMINFO.total_samples`, a valid 128-bit PCM MD5, and Vorbis comment provenance tags (`SILVASONIC_*`, with `SILVASONIC_STARTED_AT` in microsecond RFC 3339 UTC `YYYY-MM-DDTHH:MM:SS.ffffffZ`). Using `init_stream` ensures write, seek, and flush errors during `finish()` surface as real writer failures. Pure-Rust RIFF/WAVE (`--format wav` / `SILVASONIC_RECORDER_FORMAT=wav`) is retained for A/B testing.
-*   **Segment Timestamps & Accuracy (`pipeline.rs`):** The first segment anchor is taken lazily when the first audio frames arrive (`wall_now - buffered_s`, not before ALSA opens). Subsequent segments advance nominally by `segment_duration_s` from that anchor and re-anchor on NTP `unsynced → synced` transitions, audio gaps, or when capture wall-clock drift reaches `2 s` (`REANCHOR_DRIFT_THRESHOLD_S`). As a result, segment start times stay accurate to **±2 s** relative to wall clock; under typical ±50 ppm USB crystal drift (~4.3 s/day), timestamps step by ~2 s about twice per day (`clock.reanchored`) with no gap in the audio.
-*   **Exact Gap Cutting:** On a ring overflow or ALSA XRUN, the writer flushes and closes the open segment at the exact gap sample and starts a new gap-anchored segment after it. No segment is promoted as full-length with a silent splice inside, and `segment.short` / `short_segments.missing_s` reports the actual lost audio duration.
-*   **Fail-Fast Writer Errors:** `SIGXFSZ` is ignored so `RLIMIT_FSIZE` returns `EFBIG`. Any writer or capture error wakes the supervisor immediately, stops the sibling thread, emits a single `pipeline.writer_failed` (with `stream` when known) or `pipeline.capture_failed` error log, and ends the active pipeline run within 1 s. The outer watchdog loop resets its failure streak only when every enabled stream has promoted at least one segment during a run, and otherwise retries up to `watchdog_max_restarts` (default 5, `2 + 4 + 8 + 16 = 30 s` back-off) before the process exits non-zero (or immediately with `SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS=1`).
-*   **Durable Promotion, Pending-Sync Markers & Startup Orphan Rescue (`durable.rs`, `ffi_flac.rs`):**
-    *   Active segments are written to `.buffer/{stream}/{run_id}_{seq:08d}.part.{flac|wav}` with `user.silvasonic.target` xattr set on open, finalized, synced on a bounded helper thread (`fsync` budget 5 s, capped debt 256), and atomically promoted via `rename` to `data/{stream}/`.
-    *   Whenever a file is promoted before its data was synced (stalled `fsync` past the 5 s budget, file `fsync` error, or busy-helper debt path), the mover creates a 0-byte marker `.buffer/pending_sync/{stream}/{final_name}` **before** `fs::rename` and removes it **only** after both destination file `fsync` and directory `fsync` succeed (never on `fsync` error or debt eviction). On journalled filesystems (ext4 default `data=ordered` on Raspberry Pi OS, XFS, Btrfs), strict metadata journal ordering guarantees a power cut cannot commit the `rename` without the earlier marker creation also surviving; non-journalled filesystems (ext2, FAT32/vfat, exFAT) lack cross-directory ordering guarantees without blocking capture on `fsync(pending_sync_dir)`.
-    *   At startup (and before watchdog restarts), the Recorder first scans **only** `.buffer/pending_sync/{raw,processed}/` (`O(M)` in marked files; it never walks `data/{raw,processed}/`), verifies each marked file in place (FLAC: full decode, `STREAMINFO.total_samples`, MD5; WAV: RIFF/data header vs file size), repairs truncated or damaged files in place using the same rescue rules below (`workspace.pending_sync_rescued`), removes confirmed 0-byte files, quarantines undecodable non-empty files in `data/recovered/`, and keeps both file and marker on storage I/O errors for next-start retry. **Known limit:** Processor's `Indexer` may read an unsynced promoted file before the Recorder's startup check has repaired it.
-    *   Next, startup orphan rescue scans `.buffer/{raw,processed}/`: **only confirmed 0-byte files are deleted** (`stat()` errors are logged and skipped). Valid FLACs are promoted directly; truncated or damaged FLACs are decoded and re-encoded via `libFLAC` into valid FLACs with exact `STREAMINFO` + MD5, preserving the exact recording timeline by zero-filling missing stretches across both skipping (`libFLAC ≤ 1.4`) and filling (`libFLAC ≥ 1.5`) decoders. Clean 0-error rescues stay untouched (`workspace.orphan_rescued` at `info` level, no extra tag); any rescue with decoder errors or replaced frames logs a warning (`workspace.orphan_rescued_damaged` with `decode_errors`, `replaced_frames`, `replaced_s`), increments `meta.recording.rescued_damaged_segments` / `rescued_replaced_frames` / `rescued_replaced_s`, and embeds the Vorbis comment `SILVASONIC_RESCUED_REPLACED_FRAMES=<frames>`. Partial WAV headers are patched after capturing pre-mutation `mtime` (and untagged WAV orphans fail closed to `_unsynced`), and rescued files are promoted under their derived name (xattr → Vorbis tags → original `mtime` minus decoded audio duration; unique `.collision` / `.N.collision` names preserved on clash). Any non-empty file whose name cannot be derived or whose audio cannot be decoded (including non-`fLaC`/non-`RIFF` files even with a valid xattr) is kept in `data/recovered/`; storage I/O errors during rescue (`ENOSPC`, `EFBIG`, `EIO`) leave the orphan in `.buffer/` (`workspace.orphan_rescue_io_error`) so the next start retries instead of discarding recoverable audio.
-*   **Live Stream (TO-BE — v1.1.0):** Opus encoding to Icecast mount point (best-effort, never compromising capture).
+All subcommands of `silvasonic-recorder`:
 
-### Outputs
+| Subcommand | Purpose |
+| --- | --- |
+| `run --instance <id> --config <file>` | Main self-waiting capture daemon (polls `<file>` every 2 s on SHA-256 content hash and resolves `device` via sysfs). |
+| `check-config --instance <id> <file>` | Runs the exact tolerant `contracts/recorder-config` validation used by `run`; prints one JSON object and exits `0` only if acceptable. |
+| `udev-identify [--sysfs-root <dir>] [--devpath <path>]` | Called by `90-silvasonic-recorder.rules` via `IMPORT{program}`; prints `SILVASONIC_DEVICE_ID=<id>` on stdout for valid USB capture cards (`device_identity_vectors.json`) or prints nothing on stdout and names the offending character on stderr when refused. |
+| `record-stop --instance <id> [--runtime-path <dir>]` | Called by `ExecStopPost=` to write `state: stopped` from `$SERVICE_RESULT`, `$EXIT_CODE`, and `$EXIT_STATUS` when the main process could not write its own final status for the current `start_count`. |
+| `verify (--config <file> \| --format flac\|wav) <path>...` | Strictly checks segment files in the configured format (FLAC via full libFLAC decode + `STREAMINFO.total_samples` + MD5; WAV header vs file size) and cross-checks against `journal/segments-YYYY-MM-DD.jsonl` (exact count, frames, size, SHA-256, and start-time consistency within `±2.5 s`). Prints one JSON object and exits `0` only if all checks pass. |
+| `--version` / `-V` | Prints the compiled-in version (`SILVASONIC_RELEASE_VERSION`, or `<crate>-dev`) and the dynamically linked `libasound`, `libFLAC`, and `libsoxr` versions without touching any file. |
 
-*   **Filesystem:** Segmented `.flac` (or `.wav`) files in `data/raw/` and `data/processed/` under the Recorder workspace, plus `data/recovered/` if an unnameable/corrupt non-empty orphan is preserved.
-*   **Health & Status (`health.rs`):**
-    *   HTTP `GET /healthy` (`SILVASONIC_RECORDER_HOST`, default `0.0.0.0` in containers and `127.0.0.1` in the systemd unit; port `9500`), snapshotting the HTTP status code and JSON body atomically from one state read.
-    *   Atomic `status.json` matching `core/runtime_status.py` (ADR-0041) and best-effort RESP2 Redis heartbeats (`silvasonic:status:<instance_id>`, channel `silvasonic:status`, min TTL 30 s, ADR-0019), flushing one final snapshot on shutdown/fatal exit so `watchdog_giving_up` and final counters (`pending_sync_files`, `rescued_damaged_segments`, `rescued_replaced_frames`, `rescued_replaced_s`, `dropped_gap_markers`) reach disk and Redis before termination.
-    *   Reports unhealthy (`healthy: false`, `active: false`, `meta.recording.last_promoted_age_s`) whenever any enabled stream has not promoted a segment for longer than `segment_duration_s + 10 s`, preserving staleness across watchdog restarts until every enabled stream promotes again.
-*   **Logs (`logging.rs`):** Structlog-compatible JSON lines on stdout (ADR-0022).
-*   **systemd Notifications:** Native `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`). `WATCHDOG=1` is fed from capture-loop heartbeat liveness, not segment promotion.
+Configuration rules:
+
+*   **One config file (`contracts/recorder-config`):** Read tolerantly within major version 1 (unknown fields ignored everywhere except inside the closed `device` union); a higher `contract_version`, mismatched `instance_id != --instance`, or missing required field (`output_format` has no default) is rejected.
+*   **No database access, no network:** The HTTP health server and Redis client are removed; the process opens zero TCP sockets.
+*   **Bad configuration never ends a recording:** While recording, an unreadable or invalid config update leaves recording running on the active revision and reports `reason: "config_rejected"` with `detail`. A valid changed config finalises the open segment and re-initialises in-process (preserving `start_count` and process-lifetime counters) without paying a unit restart delay. Removing the config file finalises the open segment and returns to `standby` (`no_config`).
+
+### 1.2 States, Reasons & Station API Mapping
+
+Status is written atomically from one locked snapshot to `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json` (`contracts/service-status`, `RecorderStatus`), alongside `<SILVASONIC_RUNTIME_PATH>/<instance_id>/start_count` (starts since boot). No `watchdog_*` or `oom_score_adj` keys are emitted.
+
+| `recorder.state` | `recorder.reason` | Trigger | Station API (`activity.py`) Mapping |
+| --- | --- | --- | --- |
+| `standby` | `no_config` | Config file absent; capture device is never opened or probed. | `starting` |
+| `standby` | `config_rejected` | Config file unreadable, invalid, higher major version, or mismatched `instance_id` on startup. | `failed` (operator action required) |
+| `standby` | `device_missing` | Config valid, configured `device` not present in sysfs (or unplugged while recording after finalising). | `failed` (operator action required) |
+| `standby` | `device_busy` | Device present in sysfs but ALSA returned `EBUSY`; retried on the fixed 2 s poll interval without exiting. | `failed` (operator action required) |
+| `recording` | `null` | Capturing and promoting segments cleanly. | `recording` |
+| `recording` | `config_rejected` | Still recording on the active revision after an updated config file failed validation. | `recording` (with `failure_reason: "config_rejected"`) |
+| `stopped` | `signal` | Clean shutdown on `SIGTERM`/`SIGINT` after draining the ring and finalising the open segment. | `failed` (never expires as stale in `heartbeats.py`) |
+| `stopped` | `stall` | No audio frames arrived from capture for `stall_timeout_s` (or systemd watchdog/timeout kill via `record-stop`). | `failed` (never expires as stale) |
+| `stopped` | `capture_failed` | Unrecoverable ALSA capture error while device remained present in sysfs. | `failed` (never expires as stale) |
+| `stopped` | `crashed` | Storage/writer failure, internal panic, OOM kill, `SIGKILL`, or other unexpected termination. | `failed` (never expires as stale) |
+
+### 1.3 Exit Codes
+
+Every non-zero exit is a failure; valid configuration reloads and device disconnects stay in-process and never exit.
+
+| Exit Code | Constant | Meaning |
+| --- | --- | --- |
+| `0` | `EXIT_OK` | Clean termination on `SIGTERM`/`SIGINT`, or successful `check-config` / `udev-identify` / `record-stop` / `verify` / `--version`. |
+| `1` | `EXIT_CHECK_FAILED` | Validation or verification failure from `check-config`, `udev-identify`, `record-stop`, or `verify`. |
+| `2` | `EXIT_USAGE_OR_INSTALL` | CLI usage error, invalid `--instance`, missing runtime root, or workspace `flock` already held by another process. |
+| `10` | `EXIT_STALL` | Capture stalled: no audio frames arrived for `stall_timeout_s`. |
+| `11` | `EXIT_CAPTURE_FAILED` | Capture error while the configured device remained present in sysfs (or capture thread missed stop deadline). |
+| `12` | `EXIT_WRITE_FAILED` | Storage or segment write/promotion failure (including `ENOSPC`/`EFBIG`/`EIO` or writer missing stop deadline). |
+| `13` | `EXIT_INTERNAL` | Internal thread spawn failure or panic. |
+
+### 1.4 `ExecStopPost=` (`record-stop`) Mapping
+
+`silvasonic-recorder record-stop --instance %i` reads `$SERVICE_RESULT`, `$EXIT_CODE`, and `$EXIT_STATUS` from systemd. If `<runtime>/<id>/status.json` already contains `recorder.state == "stopped"` for the current `start_count`, it exits `0` without overwriting it. Otherwise it writes `state: "stopped"` using:
+
+| `$SERVICE_RESULT` | `$EXIT_STATUS` | Mapped `recorder.reason` |
+| --- | --- | --- |
+| `watchdog`, `timeout` | any | `stall` |
+| `oom-kill`, `core-dump` | any | `crashed` |
+| `signal` | `TERM`, `INT`, `15`, `2` | `signal` |
+| `signal` | any other (e.g., `KILL`, `9`, `ABRT`) | `crashed` |
+| `success` | any | `signal` |
+| `exit-code` | `10` | `stall` |
+| `exit-code` | `11` | `capture_failed` |
+| `exit-code` | any other | `crashed` |
+| any other | any | `crashed` |
+
+### 1.5 Processing, Durability & Supervision
+
+*   **Capture Thread (`capture.rs`):** Direct ALSA capture (`alsa-rs`) with pre-allocated buffers, zero disk/stdout blocking on the audio hot path, XRUN recovery with monotonic frame-loss accounting, and sysfs presence checks.
+*   **Lock-Free Ring Buffer (`ring.rs`):** Pre-allocated `rtrb` SPSC ring (configurable `ring_buffer_s`, default `25 s`, range `5..=60 s`) paired with a 4096-slot `GapEvent` queue.
+*   **Writer & DSP Thread (`pipeline.rs`, `dsp.rs`, `ffi_soxr.rs`, `ffi_flac.rs`, `wav.rs`):** Writes native-rate `raw` (zero gain, optional channel selection) and optional 48 kHz 16-bit `processed` (`gain_db` + `libsoxr` `SOXR_HQ`) via direct `libFLAC` (`init_stream` over Rust `File`, writing exact `STREAMINFO.total_samples`, 128-bit MD5, and `SILVASONIC_*` Vorbis tags) or pure-Rust RIFF/WAVE. Exact gap cutting prevents silent splices.
+*   **Exclusive Workspace Lock & Post-Capture Sync Verification (`sync_check.rs`, `durable.rs`):** Holds an exclusive non-blocking `flock` on `<workspace>/.recorder.lock` across the entire session (including in-process config reloads). Orphan rescue runs only when no writer is active on the workspace; pre-existing `.buffer/pending_sync/` markers are verified one marker at a time on a low-priority (`nice +10`) background thread started *after* capture begins so sync recovery never delays audio capture.
+*   **Bounded Exit & systemd Watchdog:** `READY=1` is sent as soon as the first standby status is written. `WATCHDOG=1` ticks on the healthy main loop in `standby` (`WATCHDOG_USEC=60000000`) and *only* while audio frames advance while `recording` (`WATCHDOG_USEC = 2 * stall_timeout_s`). All exit paths enforce a single bounded deadline (`DEFAULT_EXIT_DEADLINE_MS = 35000`, fitting `TimeoutStopSec=45s`) with zero directory scans on exit.
+*   **Structured Events:** Emits JSON lines to stdout/journald for lifecycle and fault events (never one log line per segment). Inter-run gaps between restarts are logged as `recorder.inter_run_gap` with `lost_s`.
+
+### 1.6 Files Written
+
+```text
+<SILVASONIC_RUNTIME_PATH>/<instance_id>/
+├── status.json                         # atomic service-status document (RecorderStatus)
+└── start_count                         # atomic boot-scoped process start counter
+
+<SILVASONIC_DATA_ROOT>/recorder/<workspace_name>/
+├── .recorder.lock                      # exclusive flock held while workspace is active
+├── journal/
+│   └── segments-YYYY-MM-DD.jsonl       # daily UTC NDJSON segment journal (O_APPEND, no extra fsync)
+├── data/
+│   ├── raw/                            # lossless FLAC (or WAV), native rate, zero gain
+│   │   └── YYYY-MM-DDTHH-MM-SSZ_{duration}s_{run_id}_{seq:08d}[_unsynced].flac
+│   ├── processed/                      # optional 48 kHz S16, gain + libsoxr
+│   └── recovered/                      # non-empty orphans whose name or audio could not be rescued
+└── .buffer/
+    ├── raw/*.part.{flac,wav}           # active open segment (never read by Processor)
+    ├── processed/*.part.{flac,wav}
+    └── pending_sync/{raw,processed}/   # 0-byte markers awaiting fsync confirmation
+```
+
+### 1.7 Units, udev & tmpfiles
+
+All native host deployment files live under [`deploy/native/`](../../deploy/native/README.md):
+
+*   `deploy/native/udev/90-silvasonic-recorder.rules`
+*   `deploy/native/systemd/silvasonic-recorder@.service`
+*   `deploy/native/systemd/silvasonic-capture.slice`
+*   `deploy/native/systemd/silvasonic.slice`
+*   `deploy/native/tmpfiles/silvasonic.conf`
+
+### 1.8 Final vs Transitional in Stage 1
+
+*   **Final:** The Rust binary and all subcommands (`run`, `check-config`, `udev-identify`, `record-stop`, `verify`, `--version`), the `recorder-config` / `service-status` / `segment-journal` contracts, self-waiting lifecycle, Station API mapping and `stopped` non-staleness rule, udev rule, template unit, tmpfiles entry, and dynamic linking against system `libasound`, `libFLAC`, and `libsoxr`.
+*   **Transitional (Stage 1 soak only):**
+    *   The Stage 1 installer applies a drop-in overriding `User=`, `Group=`, `ReadWritePaths=`, and `ProtectHome=` so the unit records into the existing workspace as the existing station user while the rest of the stack remains in rootless containers.
+    *   `silvasonic.slice` and `silvasonic-capture.slice` exist to give capture `CPUWeight=1000` / `IOWeight=1000` against rootless containers in `user.slice`; Stage 2 revisits slice placement once all services run natively.
+    *   `services/recorder/Containerfile` stays on the Python+FFmpeg entrypoint without a Rust stage as the Stage 1 rollback path.
+    *   The native status file lives under `/run/silvasonic`, which the Stage 1 container API does not read, so the web app shows the soaking microphone as off while Indexer/analysis continue processing its workspace.
 
 ---
 
-## 4. Operational Constraints & Rules (AS-IS)
+## 2. Operational Constraints & Rules (**AS-IS**)
 
-| Aspect           | Value / Rule                                                                                               |
-| ---------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Immutable**    | Yes — config at startup via env vars, restart to reconfigure (ADR-0019)                                    |
-| **DB Access**    | **No** — the Recorder has zero database access (ADR-0013). Config via Profile Injection or unit env file.  |
-| **Concurrency**  | Two hot-path threads (ALSA capture + DSP/FLAC writer) joined by a lock-free `rtrb` ring + supervisor/HTTP  |
-| **State**        | Stateless (no DB); owns ALSA PCM handle and workspace `.buffer/` → `data/` files                           |
-| **Privileges**   | Container: `/dev/snd` access (ADR-0007 §6). Host systemd unit: non-root `silvasonic` user, `DeviceAllow` (`char-alsa rw`, `/dev/urandom r`), `ProtectSystem=strict`, `MemoryDenyWriteExecute=yes`, `RestrictAddressFamilies`, `SystemCallFilter` |
-| **Resources**    | Protected per [ADR-0020](../../docs/adr/0020-resource-limits-qos.md): `MemoryLow=64M`, `MemoryMax=256M`, `CPUWeight=1000`, `CPUQuota=100%`, `Nice=-10` |
-| **QoS Priority** | `OOMScoreAdjust=-999` — **Protected**. OOM Killer kills this LAST. (ADR-0020)                              |
-| **Watchdog**     | Host unit `WatchdogSec=90s` (> 30 s internal back-off sum), `TimeoutStopSec=60s` (drains 25 s ring)        |
-
----
-
-## 5. Configuration & Environment (AS-IS)
-
-*(Only startup variables/mounts are listed here; dynamic station settings live in the Controller database, ADR-0023.)*
-
-| Variable / Mount                    | Description                                                    | Default / Example                                                      |
-| ----------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `SILVASONIC_RECORDER_HOST`          | HTTP health bind address                                       | `0.0.0.0` (containers) / `127.0.0.1` (host systemd unit)               |
-| `SILVASONIC_RECORDER_PORT`          | HTTP health endpoint port                                      | `9500`                                                                 |
-| `SILVASONIC_INSTANCE_ID`            | Recorder instance ID for heartbeats and `status.json`          | `ultramic_384_evo`                                                     |
-| `SILVASONIC_RECORDER_DEVICE`        | ALSA device identifier                                         | `hw:1,0`                                                               |
-| `SILVASONIC_RECORDER_CONFIG_JSON`   | Profile JSON (`audio`, `processing`, `stream`); strictly parsed | `{"audio":{"sample_rate_hz":384000,...}}`                              |
-| `SILVASONIC_RECORDER_FORMAT`        | Output container format (`flac` or `wav`)                      | `flac`                                                                 |
-| `SILVASONIC_RECORDER_WORKSPACE`     | Instance-isolated recording workspace                          | `/app/workspace`                                                       |
-| `SILVASONIC_RUNTIME_PATH`           | Directory for atomic `status.json` (ADR-0041)                  | `/run/silvasonic`                                                      |
-| `SILVASONIC_REDIS_URL`              | Optional Redis URL for best-effort heartbeats (empty disables) | `redis://localhost:6379/0`                                             |
-| `/dev/snd`                          | ALSA audio device access                                       | device mapping                                                         |
-
-*(Note: `SILVASONIC_RECORDER_PROFILE_SLUG` is injected by the Controller for container metadata and the legacy Python recorder only; the Rust binary does not read it.)*
+| Aspect | Value / Rule |
+| --- | --- |
+| **Config Model** | Single `contracts/recorder-config` JSON file polled every 2 s; live reload in-process on valid changes; invalid updates keep recording. |
+| **DB Access** | **No** — zero database access (ADR-0013, ADR-0042). |
+| **Network** | **None** — `PrivateNetwork=yes`, `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX` (only `sd_notify`). |
+| **Concurrency** | Dedicated ALSA capture thread + DSP/encoder writer thread joined by a lock-free `rtrb` ring, plus bounded config watcher, status writer, and low-priority post-capture sync checker. |
+| **Privileges** | Native systemd unit: non-root `silvasonic` user (Stage 1 drop-in overrides to station user), `SupplementaryGroups=audio`, `DevicePolicy=closed`, `DeviceAllow` (`char-alsa rw`, `/dev/urandom r`), `ProtectSystem=strict`, `CapabilityBoundingSet=`, `NoNewPrivileges=yes`, `MemoryDenyWriteExecute=yes`, `ProtectClock=no` (read-only `adjtimex(2)`), `SystemCallFilter=@system-service @clock`. |
+| **Resources** | Protected per [ADR-0020](../../docs/adr/0020-resource-limits-qos.md) and [ADR-0042](../../docs/adr/0042-native-units-rust-first.md): `MemoryLow=64M`, `MemoryHigh=192M`, `MemoryMax=256M`, `CPUWeight=1000`, `IOWeight=1000`, `Nice=-10`. |
+| **QoS Priority** | `OOMScoreAdjust=-999` — **Protected**. OOM Killer kills this LAST. |
+| **Supervision** | `WatchdogSec=60s` upper bound (narrowed to `2 * stall_timeout_s` while recording), `TimeoutStopSec=45s`, `Restart=always`, `RestartSec=2s`, `RestartSteps=5`, `RestartMaxDelaySec=60s`, `StartLimitIntervalSec=0`. |
 
 ---
 
-## 6. Technology Stack (AS-IS)
+## 3. Environment Variables (**AS-IS**)
 
-*   **Native Binary (`crates/silvasonic-recorder/`):** Rust (edition 2021, MSRV 1.85), crates `alsa`, `rtrb`, `libc`, `serde`, `serde_json`, `signal-hook`; repository licence (`license-file = "../../LICENCE"`).
-*   **Native Shared Libraries (dynamic linking via `pkg-config`):** `alsa-lib`, `libFLAC`, `libsoxr`.
-*   **Host Systemd Unit:** [`deploy/recorder/silvasonic-recorder@.service`](../../deploy/recorder/silvasonic-recorder@.service) (see [`deploy/recorder/README.md`](../../deploy/recorder/README.md)).
-*   **Legacy Python+FFmpeg Fallback (`services/recorder/src/`):** Temporarily retained alongside the Rust binary in `services/recorder/Containerfile` while [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md) remains `Proposed`. Note that the legacy Python `FFmpegPipeline` does not yet honour `capture_channels` for single-capsule stereo devices (`rode_nt_usb.yml`).
+Production units load `/etc/silvasonic/station.env` supplying only `SILVASONIC_DATA_ROOT` and `SILVASONIC_RUNTIME_PATH`. Every other variable is strictly for tests or local development; no environment variable duplicates a `recorder-config` field.
+
+| Variable | Scope | Description | Default |
+| --- | --- | --- | --- |
+| `SILVASONIC_DATA_ROOT` | Production | Station data root containing `config/recorder/` and `recorder/<workspace_name>/`. | `/var/lib/silvasonic` |
+| `SILVASONIC_RUNTIME_PATH` | Production | Volatile runtime directory for `<instance_id>/status.json` and `start_count`. | `/run/silvasonic` |
+| `SILVASONIC_DEVELOPMENT_MODE` | Dev / Test | Human-readable console logs when `true`; JSON lines when `false`. | `false` |
+| `SILVASONIC_RECORDER_TEST_MOCK_SOURCE` | Test only | Use synthetic mock sine capture source instead of ALSA hardware. | `false` |
+| `SILVASONIC_RECORDER_TEST_MOCK_FILE` | Test only | Looped WAV fixture path for mock capture source. | unset |
+| `SILVASONIC_RECORDER_TEST_FAST_MOCK` | Test only | Disable real-time pacing in mock source. | `false` |
+| `SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS` | Test only | Inject a one-shot write stall on segment 0 promotion (ms). | `0` |
+| `SILVASONIC_RECORDER_TEST_SYSFS_ROOT` | Test only | Override `/sys` root for deterministic sysfs and hot-plug tests. | `/sys` |
+| `SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS` | Test only | Override 2000 ms config/device poll interval (clamped `50..=60000`). | `2000` |
+| `SILVASONIC_RECORDER_TEST_BUSY_FILE` | Test only | Flag file simulating `EBUSY` (`device_busy`) in mock mode. | unset |
+| `SILVASONIC_RECORDER_TEST_STALL_FILE` | Test only | Flag file halting mock frame emission to test stall exit `10`. | unset |
+| `SILVASONIC_RECORDER_TEST_CAPTURE_ERROR_FILE` | Test only | Flag file injecting a fatal capture error to test exit `11`. | unset |
+| `SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS` | Test only | Override total exit stop deadline in milliseconds (`100..=120000`). | `35000` |
+| `SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS` | Test only | Stop cleanly after capturing N segments in automated tests. | unset |
 
 ---
 
-## 7. Out of Scope (AS-IS)
+## 4. Legacy Container Fallback (**AS-IS**, Transitional)
+
+`services/recorder/Containerfile` builds the Python+FFmpeg Recorder (`ENTRYPOINT ["python", "-m"]`, `CMD ["silvasonic.recorder"]`) without a Rust build stage. It remains untouched as the Stage 1 fallback for microphones managed by the container Controller until Stage 2 retires containers on stations.
+
+---
+
+## 5. Technology Stack (**AS-IS**)
+
+*   **Native Binary (`crates/silvasonic-recorder/`):** Rust (edition 2021, MSRV 1.85), crates `alsa`, `rtrb`, `libc`, `serde`, `serde_json`, `signal-hook`.
+*   **Native Shared Libraries (dynamic linking via `pkg-config`):** `libasound`, `libFLAC`, `libsoxr`.
+*   **Host Deployment Files:** [`deploy/native/README.md`](../../deploy/native/README.md).
+*   **Legacy Container Fallback:** Python + FFmpeg (`services/recorder/src/`, `services/recorder/Containerfile`).
+
+---
+
+## 6. Out of Scope (**AS-IS**)
 
 *   **Does NOT** support I2S microphones for v1.0.0 (USB/ALSA only).
 *   **Does NOT** analyze audio (BirdNET, Bats, Processor).
 *   **Does NOT** upload files to the cloud (Processor Upload Worker).
-*   **Does NOT** store metadata in the database (no DB access — ADR-0013).
-*   **Does NOT** manage its own container lifecycle or activate microphones (Controller).
+*   **Does NOT** access SQLite, talk to D-Bus/systemd, or open network sockets.
+*   **Does NOT** manage microphone enrollment or generate config files (Controller).
 *   **Does NOT** provide a UI (Web Interface).
 
 ---
 
-## 8. Workspace & Path Structure (AS-IS)
-
-Each Recorder instance owns an isolated workspace directory (ADR-0009):
-
-```text
-workspace/recorder/{workspace_dir}/    # e.g. "ultramic-384-evo-034f"
-├── data/
-│   ├── raw/                           # lossless FLAC (or WAV), native sample rate, zero gain
-│   │   └── YYYY-MM-DDTHH-MM-SSZ_{duration}s_{run_id}_{seq:08d}[_unsynced].flac
-│   ├── processed/                     # lossless FLAC (or WAV), 48 kHz S16, gain + libsoxr
-│   │   └── YYYY-MM-DDTHH-MM-SSZ_{duration}s_{run_id}_{seq:08d}[_unsynced].flac
-│   └── recovered/                     # non-empty orphans whose name or audio could not be rescued
-└── .buffer/
-    ├── raw/*.part.flac                # actively being written (never read by Processor)
-    ├── processed/*.part.flac
-    └── pending_sync/                  # 0-byte markers for promotions awaiting fsync confirmation
-        ├── raw/<final_name>
-        └── processed/<final_name>
-```
-
-*   Unsynchronized system clocks (`adjtimex` fail-closed) append `_unsynced` before the extension (ADR-0011).
-*   The Processor Indexer scans only `data/raw/` and `data/processed/`. `data/recovered/` is preserved for inspection; Janitor's Panic fallback walks `data/recovered/` for `.flac` and `.wav` files only, while non-audio extensions and `.buffer/*/*.collision` files remain for manual cleanup.
-
-### Reliability & Multi-Level Recovery (AS-IS)
-
-| Level | Mechanism                                                                                 | Scope                                       |
-| ----- | ----------------------------------------------------------------------------------------- | ------------------------------------------- |
-| 1     | **Internal Watchdog (`pipeline.rs`)** — rescues orphans, retries on capture/writer errors with exponential back-off (2, 4, 8, 16 s), gives up and exits non-zero after `watchdog_max_restarts` | Restarts pipeline within the process        |
-| 2     | **systemd / Container Restart** — host unit `WatchdogSec=90s` fed by capture liveness, `TimeoutStopSec=60s`; container restart policy | Handles process/container crashes and hangs |
-| 3     | **Controller Reconciliation** — detects unhealthy/missing Recorders via `status.json`/Redis/HTTP | Handles unrecoverable states                |
-
-### Testing & Verification (AS-IS / TO-BE)
-
-*   **AS-IS (Automated Gate & CI):** `just check-rust` (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`) and `just test-rust` (`cargo test --workspace`) run in `just check`, `just verify`, `just ci`, and `.github/workflows/ci.yml` natively on both `x86_64` and `arm64`. Hardware tests (`just test-hw`, `just test-hw-manual`) fail loudly if the Rust binary or `flac` CLI is missing.
-*   **TO-BE (Device Verification):** Real USB ALSA capture, multi-day Pi 5 soak, FFmpeg reference comparison, and physical fault injection are tracked in [ADR-0051 §4.2](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md).
-
----
-
-## 9. References
+## 7. References
 
 - [ADR-0009: Zero-Trust Data Sharing](../../docs/adr/0009-zero-trust-data-sharing.md) — Consumer Principle
 - [ADR-0011: Audio Recording Strategy](../../docs/adr/0011-audio-recording-strategy.md) — Dual/Triple Stream
 - [ADR-0013: Tier 2 Container Management](../../docs/adr/0013-tier2-container-management.md) — No DB access
-- [ADR-0016: Hybrid YAML/DB Profile Management](../../docs/adr/0016-hybrid-yaml-db-profiles.md) — Profile Injection
-- [ADR-0019: Unified Service Infrastructure](../../docs/adr/0019-unified-service-infrastructure.md) — Health & heartbeats
-- [ADR-0020: Resource Limits & QoS](../../docs/adr/0020-resource-limits-qos.md) — Recorder limits & `oom_score_adj=-999`
+- [ADR-0020: Resource Limits & QoS](../../docs/adr/0020-resource-limits-qos.md) — Recorder limits & `OOMScoreAdjust=-999`
 - [ADR-0041: Service Status and Logs Without Redis](../../docs/adr/0041-service-status-and-logs-without-redis.md) — Atomic `status.json`
-- [ADR-0051: Native Rust Recorder & FLAC-First Storage](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md) — Architecture & verification status
-- [Native Host Unit Deployment](../../deploy/recorder/README.md) — systemd unit setup
-- [Microphone Profiles](../../docs/arch/microphone_profiles.md) — Profile schema
-- [Port Allocation](../../docs/arch/port_allocation.md) — Port 9500
+- [ADR-0042: Native systemd Units and Rust-First Station Architecture](../../docs/adr/0042-native-units-rust-first.md) — Native Recorder lifecycle & Stage 1/2 rollout
+- [ADR-0051: Native Rust Recorder & FLAC-First Storage](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md) — Audio engine & storage format
+- [Native Deployment Files](../../deploy/native/README.md) — udev, systemd units, slices, tmpfiles
+- [Contracts](../../contracts/README.md) — `recorder-config`, `service-status`, `segment-journal`
 - [Glossary](../../docs/glossary.md) — Domain terminology
-- [User Stories — Recorder](../../docs/user_stories/recorder.md) — US-R01 through US-R07

@@ -273,7 +273,9 @@ class TestCiWorkflowRustMatrix:
         """Recorder README must match systemd DeviceAllow directives and Rust config.rs env vars."""
         readme = (_ROOT / "services/recorder/README.md").read_text(encoding="utf-8")
         config_rs = (_ROOT / "crates/silvasonic-recorder/src/config.rs").read_text(encoding="utf-8")
-        unit = (_ROOT / "deploy/recorder/silvasonic-recorder@.service").read_text(encoding="utf-8")
+        unit = (_ROOT / "deploy/native/systemd/silvasonic-recorder@.service").read_text(
+            encoding="utf-8"
+        )
 
         assert "DeviceAllow=char-alsa rw" in unit
         assert "DeviceAllow=/dev/urandom r" in unit
