@@ -214,6 +214,28 @@ class TestStalledMicrophone:
             "Garten Nord: a microphone records nothing"
         )
 
+    def test_a_microphone_that_never_wrote_a_segment_has_clear_wording(self) -> None:
+        raised = Notice(
+            "Garten Nord",
+            "Europe/Berlin",
+            "recording.stalled",
+            {"microphone_name": MICROPHONE},
+            RAISED,
+            None,
+        )
+        recovered = Notice(
+            "Garten Nord",
+            "Europe/Berlin",
+            "recording.stalled",
+            {"microphone_name": MICROPHONE, "resolution": "recording", "duration_s": 25 * 60},
+            RAISED,
+            RAISED + timedelta(minutes=25),
+        )
+        assert message_for(raised, language="en").body == "It has not recorded a segment yet."
+        assert message_for(raised, language="de").body == "Es hat noch kein Segment aufgenommen."
+        assert message_for(recovered, language="en").body == "It recorded nothing for 25 min."
+        assert message_for(recovered, language="de").body == "Es hat 25 min nichts aufgenommen."
+
 
 @pytest.mark.unit
 class TestEveryMessage:

@@ -21,9 +21,9 @@ let signingOut = $state(false);
 async function signOut(): Promise<void> {
   if (signingOut) return;
   signingOut = true;
-  await auth.logout();
+  const signedOut = await auth.logout();
   signingOut = false;
-  void goto("/login", { replaceState: true });
+  if (signedOut) void goto("/login", { replaceState: true });
 }
 </script>
 

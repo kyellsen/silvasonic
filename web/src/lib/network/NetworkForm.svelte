@@ -19,6 +19,7 @@ import EyeOff from "@lucide/svelte/icons/eye-off";
 import ShieldAlert from "@lucide/svelte/icons/shield-alert";
 import { Dialog } from "bits-ui";
 import type { Schemas } from "#lib/api/client.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { ARM_MS } from "./guard.ts";
@@ -37,6 +38,7 @@ export type Target =
 export interface Refusal {
   text: string;
   calm: boolean;
+  sessionExpired?: boolean;
 }
 
 /** What the form sends; `password` undefined keeps the stored one, null makes the network open. */
@@ -273,7 +275,9 @@ async function submit(event: SubmitEvent): Promise<void> {
             {m.network_hidden_label()}
           </label>
 
-          {#if error?.calm}
+          {#if error?.sessionExpired}
+            <SessionExpiredNotice />
+          {:else if error?.calm}
             <p class="text-sm text-muted-foreground" role="status" data-testid="network-form-notice">{error.text}</p>
           {:else if error}
             <p class="text-sm text-danger-text" role="alert" data-testid="network-form-error">{error.text}</p>

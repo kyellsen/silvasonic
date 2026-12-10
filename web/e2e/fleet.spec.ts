@@ -299,7 +299,8 @@ test("the station detail page shows status, microphones, storage, timeline, aler
   await expect(page.getByTestId("fleet-detail-microphones")).toContainText(
     recorded.microphones.items[0]?.name ?? "",
   );
-  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Storage usage");
+  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Usage");
+  await expect(page.getByTestId("fleet-detail-storage")).toContainText("Retention level");
   await expect(page.getByTestId("fleet-timeline-days")).toContainText("47 detections");
   await expect(page.getByTestId("fleet-detail-alerts")).toBeVisible();
 
@@ -314,7 +315,20 @@ test("the station detail page shows status, microphones, storage, timeline, aler
   await expect(page.getByTestId("fleet-token-created")).toHaveCount(0);
   await expect(page.getByTestId("fleet-token-row")).toHaveCount(2);
 
+  // Revoking a fleet station token asks first and explains that the station stops reporting.
   await page.getByTestId("fleet-token-revoke").first().click();
+  const confirmDialog = page.getByTestId("confirm");
+  await expect(confirmDialog).toBeVisible();
+  await expect(confirmDialog).toContainText("stops reporting");
+  await confirmDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(confirmDialog).toHaveCount(0);
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(2);
+  expect(csrfHeaders).toEqual(["1"]);
+
+  await page.getByTestId("fleet-token-revoke").first().click();
+  await expect(confirmDialog).toBeVisible();
+  await expect(confirmDialog.getByTestId("confirm-action")).toBeEnabled();
+  await confirmDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("fleet-token-row")).toHaveCount(1);
   expect(csrfHeaders).toEqual(["1", "1"]);
 
@@ -360,6 +374,30 @@ test("an unknown station id shows a not-found state", async ({ page }) => {
   );
   await page.goto(`/stations/${missingId}`);
   await expect(page.getByText("Station not found")).toBeVisible();
+  await expect(
+    page.getByText("No station with this id has reported to the fleet server."),
+  ).toBeVisible();
+  await expect(page.getByText("Not offered by this server")).toHaveCount(0);
+
+  // 501 still renders the generic fleet unavailable state, not station-not-found.
+  const unsupportedId = "00000000-0000-0000-0000-000000000001";
+  await page.route(
+    (url) => url.pathname === `/api/v1/stations/${unsupportedId}`,
+    (route) =>
+      route.fulfill({
+        status: 501,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "about:blank",
+          title: "Not Implemented",
+          status: 501,
+          code: "not_implemented",
+        }),
+      }),
+  );
+  await page.goto(`/stations/${unsupportedId}`);
+  await expect(page.getByText("Not offered by this server")).toBeVisible();
+  await expect(page.getByText("Station not found")).toHaveCount(0);
 });
 
 test("the station detail page loads once without reactive request loops or effect errors", async ({
@@ -392,4 +430,69 @@ test("the station detail page loads once without reactive request loops or effec
   expect(consoleErrors.filter((text) => text.includes("effect_update_depth_exceeded"))).toEqual([]);
   expect(stationReads).toBeLessThanOrEqual(2);
   await expect(page.getByTestId("fleet-station-detail")).toHaveAttribute("data-state", "ok");
+});
+
+test("the station token panel follows every page before deciding whether tokens exist", async ({
+  page,
+}) => {
+  await playBack(page, fleet);
+  const otherStationId = "01a24799-0000-7000-8000-000000000099";
+  const makeOther = (pageIndex: number, count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `01a24799-000${pageIndex}-7000-8000-${String(idx + 1).padStart(12, "0")}`,
+      name: `Other token ${pageIndex}-${idx + 1}`,
+      token_prefix: `sft_o${pageIndex}${String(idx).padStart(2, "0")}`,
+      station_id: otherStationId,
+      created_at: clock.now,
+      last_used_at: null,
+    }));
+  const targetToken = {
+    id: "01a24799-9999-7000-8000-000000000001",
+    name: "Third page token",
+    token_prefix: "sft_pg3x",
+    station_id: healthy.id,
+    created_at: clock.now,
+    last_used_at: null,
+  };
+  const cursors: Array<string | null> = [];
+
+  await page.route(
+    (url) => url.pathname === "/api/v1/station-tokens",
+    async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      const cursor = new URL(route.request().url()).searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor === null) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: makeOther(1, 100), next_cursor: "page-2" }),
+        });
+        return;
+      }
+      if (cursor === "page-2") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ items: makeOther(2, 100), next_cursor: "page-3" }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [targetToken], next_cursor: null }),
+      });
+    },
+  );
+
+  await page.goto(`/stations/${healthy.id}`);
+  await expect(page.getByTestId("fleet-token-row")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-token-row").first()).toContainText("Third page token");
+  await expect(page.getByTestId("fleet-token-row").first()).toContainText("sft_pg3x");
+  await expect(page.getByTestId("fleet-tokens-none")).toHaveCount(0);
+  expect(cursors).toEqual([null, "page-2", "page-3"]);
 });

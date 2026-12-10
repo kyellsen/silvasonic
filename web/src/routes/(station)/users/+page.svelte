@@ -3,7 +3,7 @@
 // Handles RFC 9457 Problem Details including `session_required`, `403`, `409`
 // (last active admin protection / username conflict), and `422` validation errors.
 import { onMount } from "svelte";
-import { api, call, type Schemas } from "#lib/api/client.ts";
+import { api, call, isSessionEnded, type Schemas } from "#lib/api/client.ts";
 import { Listing } from "#lib/api/listing.svelte.ts";
 import { problemErrors } from "#lib/api/problem.ts";
 import {
@@ -14,6 +14,7 @@ import {
   roleLabel,
   validatePassword,
 } from "#lib/auth/roles.ts";
+import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
 import ListFooter from "#lib/components/ListFooter.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
@@ -30,7 +31,9 @@ const INPUT =
   "mt-1 block h-10 w-full rounded-md border border-input bg-background px-3 text-sm aria-invalid:border-danger-text disabled:opacity-60";
 
 const users = new Listing<Schemas["User"]>();
-let notice = $state<{ text: string; tone: "done" | "error" } | null>(null);
+let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boolean } | null>(
+  null,
+);
 let question = $state<Question | null>(null);
 
 // Create user form state
@@ -131,6 +134,10 @@ async function createUser(event: SubmitEvent): Promise<void> {
     return;
   }
   const { problem } = result;
+  if (isSessionEnded(problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   if (problem.status === 422) {
     const mapped: Record<string, string> = {};
     for (const issue of problemErrors(problem)) {
@@ -186,6 +193,10 @@ async function saveEdit(user: Schemas["User"], event: SubmitEvent): Promise<void
     return;
   }
   const { problem } = result;
+  if (isSessionEnded(problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   if (problem.status === 422) {
     const mapped: Record<string, string> = {};
     for (const issue of problemErrors(problem)) {
@@ -230,6 +241,10 @@ async function deleteUser(user: Schemas["User"]): Promise<void> {
     notice = { text: m.state_unreachable(), tone: "error" };
     return;
   }
+  if (isSessionEnded(result.problem)) {
+    notice = { text: m.auth_write_session_expired(), tone: "error", sessionExpired: true };
+    return;
+  }
   notice = { text: problemText(result.problem), tone: "error" };
 }
 </script>
@@ -244,7 +259,9 @@ async function deleteUser(user: Schemas["User"]): Promise<void> {
   </Panel>
 {:else}
   <div class="grid max-w-4xl gap-3.5" data-testid="users-page">
-    {#if notice}
+    {#if notice?.sessionExpired}
+      <SessionExpiredNotice />
+    {:else if notice}
       <p
         class="rounded-lg px-3.5 py-2.5 text-sm {notice.tone === 'error'
           ? 'bg-danger-soft text-danger-text'
