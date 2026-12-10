@@ -45,7 +45,6 @@ let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boo
 
 let isAdmin = $derived(auth.hasRole("admin"));
 let allowedRoles = $derived(auth.role ? assignableRoles(auth.role) : (["viewer"] as Role[]));
-let effectiveRole = $derived<Role>(readOnly ? "viewer" : selectedRole);
 
 $effect(() => {
   if (!allowedRoles.includes(selectedRole)) {
@@ -103,7 +102,8 @@ async function createToken(event: SubmitEvent): Promise<void> {
     api.POST("/auth/tokens", {
       body: {
         name: trimmed,
-        role: effectiveRole,
+        role: selectedRole,
+        scopes: readOnly ? ["read"] : null,
         ...(expiresAt ? { expires_at: expiresAt } : { expires_at: null }),
       },
     }),
@@ -128,6 +128,7 @@ async function createToken(event: SubmitEvent): Promise<void> {
 }
 
 function askRevoke(token: Schemas["ApiToken"]): void {
+  if (token.owner_id === null) return;
   question = {
     title: m.tokens_revoke_confirm_title({ name: token.name }),
     text: [m.tokens_revoke_confirm_text({ name: token.name })],
@@ -252,9 +253,8 @@ async function revoke(tokenId: string): Promise<void> {
           <span class="text-muted-foreground">{m.tokens_role()}</span>
           <select
             name="token_role"
-            value={effectiveRole}
-            onchange={(event) => (selectedRole = event.currentTarget.value as Role)}
-            disabled={creating || readOnly || allowedRoles.length <= 1}
+            bind:value={selectedRole}
+            disabled={creating || allowedRoles.length <= 1}
             class={INPUT}
             data-testid="token-role-select"
           >
@@ -351,6 +351,22 @@ async function revoke(tokenId: string): Promise<void> {
                     <span class="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                       {roleLabel(token.role)}
                     </span>
+                    {#if token.scopes?.includes("read")}
+                      <span
+                        class="rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground"
+                        data-testid="token-readonly-badge"
+                      >
+                        {m.tokens_read_only_badge()}
+                      </span>
+                    {/if}
+                    {#if token.owner_id === null}
+                      <span
+                        class="rounded-full bg-area-soft px-2 py-0.5 text-xs font-medium text-area-text"
+                        data-testid="token-station-badge"
+                      >
+                        {m.tokens_owner_station()}
+                      </span>
+                    {/if}
                   </div>
                   <p class="text-xs text-muted-foreground">
                     {m.tokens_prefix()}: <span class="font-mono">{token.token_prefix}</span>
@@ -364,16 +380,18 @@ async function revoke(tokenId: string): Promise<void> {
                       : m.tokens_no_expiry()}
                   </p>
                 </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={revokingId === token.id}
-                  onclick={() => askRevoke(token)}
-                  data-testid="token-revoke"
-                >
-                  {revokingId === token.id ? m.tokens_revoking() : m.tokens_revoke()}
-                </Button>
+                {#if token.owner_id !== null}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={revokingId === token.id}
+                    onclick={() => askRevoke(token)}
+                    data-testid="token-revoke"
+                  >
+                    {revokingId === token.id ? m.tokens_revoking() : m.tokens_revoke()}
+                  </Button>
+                {/if}
               </li>
             {/each}
           </ul>
