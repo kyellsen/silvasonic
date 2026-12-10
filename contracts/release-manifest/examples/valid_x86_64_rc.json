@@ -1,15 +1,14 @@
 {
+  "contract_version": 1,
   "version": "0.13.0-rc.1+20261213",
   "commit": "abcdef0123456789abcdef0123456789abcdef01",
   "built_at": "2026-12-13T09:15:00Z",
   "target_arch": "x86_64",
-  "min_schema_version": 2,
   "contracts": {
     "recorder-config": "1.0.0",
     "service-status": "1.0.0",
     "segment-journal": "1.0.0",
-    "release-manifest": "1.0.0",
-    "fleet-report": "1.0.0"
+    "release-manifest": "1.0.0"
   },
   "artifacts": [
     {

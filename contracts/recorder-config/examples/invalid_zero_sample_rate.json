@@ -13,5 +13,6 @@
     "sample_rate_hz": 0,
     "channels": 1,
     "sample_format": "S16LE"
-  }
+  },
+  "output_format": "flac"
 }

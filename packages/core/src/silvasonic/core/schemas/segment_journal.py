@@ -1,47 +1,45 @@
-"""Schema for the Recorder segment journal (ADR-0042).
+"""Schema for the Recorder segment journal (ADR-0042, B-7).
 
-Each promoted audio segment appends one single-line JSON entry conforming to
-:class:`SegmentJournalEntry` to a daily JSON Lines file beside the stream
-(``<data_root>/recorder/<workspace_name>/data/<stream>/segments-YYYY-MM-DD.jsonl``).
-The Processor Indexer ingests these lines directly instead of opening and
-probing every promoted audio file header.
+One daily UTC JSON Lines file per microphone lives at
+``<data_root>/recorder/<workspace_name>/journal/segments-YYYY-MM-DD.jsonl``
+(not inside ``data/<stream>/``).  After every enabled stream of a segment is
+promoted into ``data/<stream>/``, the Recorder appends one compact JSON line
+conforming to :class:`SegmentJournalEntry`.  One journal line maps to exactly
+one ``recordings`` row in SQLite.
 """
 
 from __future__ import annotations
-
-from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field, PositiveInt
 
 from .analysis_models import SHA256_PATTERN
 
-#: One of the two audio streams written by the Recorder (ADR-0011).
-SegmentStream = Literal["raw", "processed"]
+#: 8-character lowercase hexadecimal Recorder run ID (ADR-0011).
+RUN_ID_PATTERN = r"^[0-9a-f]{8}$"
 
-#: Container format of a promoted audio segment file.
-SegmentFormat = Literal["wav", "flac"]
+#: Canonical ADR-0011 segment name stem (without file extension):
+#: ``YYYY-MM-DDTHH-MM-SSZ_<duration>s_<run_id>_<seq:08d>[_unsynced]``.
+#: Uses ASCII ``[0-9]`` rather than ``\d`` for Python/Rust/ECMA-262 JSON Schema parity.
+SEGMENT_NAME_PATTERN = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z"
+    r"_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?$"
+)
 
-#: 8-character lowercase hex run ID (matching ADR-0011 filenames) or lowercase UUID.
-RUN_ID_PATTERN = r"^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+#: Promoted segment filename inside ``data/<stream>/`` (stem plus ``.flac`` or ``.wav``).
+SEGMENT_FILENAME_PATTERN = (
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z"
+    r"_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?\.(?:flac|wav)$"
+)
 
-#: Plain segment filename inside ``data/<stream>/`` (no directory prefix).
-SEGMENT_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:wav|flac)$"
 
-
-class SegmentJournalEntry(BaseModel):
-    """One promoted audio segment recorded in the segment journal."""
+class SegmentFileEntry(BaseModel):
+    """Metadata for one promoted audio stream file belonging to a segment."""
 
     name: str = Field(
         min_length=1,
         max_length=255,
-        pattern=SEGMENT_NAME_PATTERN,
+        pattern=SEGMENT_FILENAME_PATTERN,
         description="Promoted filename inside data/<stream>/ without directory prefix",
-    )
-    stream: SegmentStream = Field(
-        description="Logical stream this file belongs to ('raw' or 'processed')",
-    )
-    started_at: AwareDatetime = Field(
-        description="UTC RFC 3339 timestamp of the first audio sample frame in this segment",
     )
     sample_rate_hz: PositiveInt = Field(
         description="Sample rate of this file in Hz (e.g. 48000, 384000)",
@@ -51,45 +49,91 @@ class SegmentJournalEntry(BaseModel):
     )
     frames: int = Field(
         ge=1,
-        description="Exact number of audio sample frames stored in this segment",
-    )
-    duration_s: float = Field(
-        gt=0.0,
-        allow_inf_nan=False,
-        description="Exact duration in seconds (frames / sample_rate_hz)",
+        description="Exact number of audio sample frames stored in this file",
     )
     size_bytes: int = Field(
         ge=1,
-        description="Size of the promoted file on disk in bytes",
+        description=(
+            "Exact size of the promoted file on disk in bytes (empty files are never promoted)"
+        ),
     )
     sha256: str = Field(
         pattern=SHA256_PATTERN,
         description="SHA-256 digest (64 lowercase hex digits) of the promoted file bytes",
     )
-    gap_before_s: float | None = Field(
+
+
+class SegmentFiles(BaseModel):
+    """Promoted audio files of a segment, keyed by stream name (ADR-0011, B-7).
+
+    ``raw`` is always present (ADR-0011); ``processed`` is present whenever the
+    microphone profile enables the 48 kHz processed stream.  Open for additive
+    stream keys within major version 1 (B-2).
+    """
+
+    raw: SegmentFileEntry = Field(
+        description="Metadata of the native-rate raw stream file under data/raw/",
+    )
+    processed: SegmentFileEntry | None = Field(
         default=None,
-        ge=0.0,
-        allow_inf_nan=False,
         description=(
-            "Elapsed gap in seconds between the end of the preceding segment in the "
-            "same run_id and this segment's start: 0.0 when contiguous, > 0.0 when "
-            "audio was lost, null for the first segment of a recorder run"
+            "Metadata of the 48 kHz processed stream file under data/processed/, when enabled"
+        ),
+    )
+
+
+class SegmentJournalEntry(BaseModel):
+    """One promoted audio segment recorded in ``journal/segments-YYYY-MM-DD.jsonl`` (B-7).
+
+    Written once per segment after all enabled streams of that segment have been
+    promoted into ``data/<stream>/``.  Corresponds 1:1 to a ``recordings`` row.
+    """
+
+    v: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Major version of the segment-journal line format (absent means 1). "
+            "Readers refuse only a higher major version."
+        ),
+    )
+    segment: str = Field(
+        min_length=1,
+        max_length=255,
+        pattern=SEGMENT_NAME_PATTERN,
+        description=(
+            "Canonical ADR-0011 segment name stem shared by all streams of this segment "
+            "(without .flac/.wav extension)"
         ),
     )
     run_id: str = Field(
         pattern=RUN_ID_PATTERN,
-        description="Recorder process run identifier (8 lowercase hex digits or lowercase UUID)",
+        description="8-character lowercase hex Recorder process run identifier matching segment",
+    )
+    sequence: int = Field(
+        ge=0,
+        description="Zero-based segment sequence counter within run_id matching segment",
+    )
+    started_at: AwareDatetime = Field(
+        description="UTC RFC 3339 timestamp of the first audio sample frame in this segment",
     )
     clock_synced: bool = Field(
-        default=True,
-        description="Whether the host system clock was synchronised (adjtimex) at segment start",
+        description=(
+            "Whether the host system clock was synchronised (adjtimex) at segment start; "
+            "false corresponds to the _unsynced suffix in segment"
+        ),
     )
-    sequence: int | None = Field(
-        default=None,
+    frames_lost_before: int = Field(
         ge=0,
-        description="Zero-based segment sequence counter within run_id",
+        description=(
+            "Whole audio frames lost at the capture sample rate between the previous segment "
+            "in this run and this segment's start (0 when contiguous or at run start; never "
+            "floating-point seconds)"
+        ),
     )
-    format: SegmentFormat | None = Field(
-        default=None,
-        description="Audio container format ('wav' or 'flac'); matches filename extension",
+    files: SegmentFiles = Field(
+        description=(
+            "Promoted audio files belonging to this segment, keyed by stream "
+            "('raw', optional 'processed')"
+        ),
     )

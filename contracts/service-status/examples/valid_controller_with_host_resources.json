@@ -1,4 +1,5 @@
 {
+  "contract_version": 1,
   "service": "controller",
   "instance_id": "controller",
   "timestamp": 1798785001.5,
@@ -35,5 +36,6 @@
       "storage_total_gb": 238.0,
       "storage_percent": 30.4
     }
-  }
+  },
+  "version": "0.13.0"
 }

@@ -14,5 +14,6 @@
     "channels": 1,
     "sample_format": "S16LE"
   },
+  "output_format": "flac",
   "stall_timeout_s": 60.0
 }

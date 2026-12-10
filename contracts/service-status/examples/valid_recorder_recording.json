@@ -1,4 +1,5 @@
 {
+  "contract_version": 1,
   "service": "recorder",
   "instance_id": "0869-0389-00000000CAFE",
   "timestamp": 1798785000.125,
@@ -8,7 +9,7 @@
     "components": {
       "recorder": {
         "healthy": true,
-        "details": "running",
+        "details": "recording",
         "required": true
       },
       "disk_space": {
@@ -24,25 +25,21 @@
       "cpu_percent": 3.4,
       "memory_mb": 28.5,
       "num_threads": 4
-    },
-    "recording": {
-      "device": "hw:2,0",
-      "sample_rate_hz": 384000,
-      "channels": 1,
-      "sample_format": "S16LE",
-      "segment_duration_s": 10,
-      "active": true,
-      "segments_promoted": 420,
-      "raw_enabled": true,
-      "processed_enabled": true,
-      "watchdog_restarts": 0,
-      "watchdog_max_restarts": 5,
-      "watchdog_giving_up": false,
-      "watchdog_last_failure": null,
-      "clock_synchronized": true,
-      "oom_score_adj": -999,
-      "config_revision": 3
     }
   },
-  "interval_s": 10.0
+  "interval_s": 10.0,
+  "version": "0.13.0",
+  "recorder": {
+    "state": "recording",
+    "reason": null,
+    "detail": null,
+    "start_count": 1,
+    "frames_dropped": 0,
+    "segments_promoted": 420,
+    "config_revision": 3,
+    "profile_slug": "ultramic_384_evo",
+    "clock_synchronized": true,
+    "last_segment_at": "2027-01-01T06:29:50Z",
+    "level_dbfs": -24.5
+  }
 }

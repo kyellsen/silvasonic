@@ -28,13 +28,16 @@ from .microphones import (
 from .recorder import (
     AlsaDeviceSelector,
     DeviceSelector,
+    RecorderAudioConfig,
     RecorderConfig,
+    RecorderProcessingConfig,
     RecorderRuntimeConfig,
+    RecorderStreamConfig,
     UsbPortSelector,
     UsbSerialSelector,
 )
 from .release import ModelAsset, ReleaseArtifact, ReleaseManifest
-from .segment_journal import SegmentJournalEntry
+from .segment_journal import SegmentFileEntry, SegmentFiles, SegmentJournalEntry
 from .settings import (
     AuthDefaults,
     BirdnetSettings,
@@ -44,6 +47,7 @@ from .settings import (
     SyncSettings,
     TimeWindow,
 )
+from .status import HeartbeatPayload, RecorderState, RecorderStatus, RecorderStatusReason
 
 __all__ = [
     "AlsaDeviceSelector",
@@ -57,16 +61,25 @@ __all__ = [
     "BirdnetSettings",
     "DeviceSelector",
     "DriveConfig",
+    "HeartbeatPayload",
     "MicrophoneProfile",
     "ModelAsset",
     "ProcessingConfig",
+    "RecorderAudioConfig",
     "RecorderConfig",
+    "RecorderProcessingConfig",
     "RecorderRuntimeConfig",
+    "RecorderState",
+    "RecorderStatus",
+    "RecorderStatusReason",
+    "RecorderStreamConfig",
     "RecordingSettings",
     "ReleaseArtifact",
     "ReleaseManifest",
     "S3Config",
     "SFTPConfig",
+    "SegmentFileEntry",
+    "SegmentFiles",
     "SegmentJournalEntry",
     "StationSettings",
     "StorageSettings",

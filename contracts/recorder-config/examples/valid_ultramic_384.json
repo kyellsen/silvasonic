@@ -1,4 +1,5 @@
 {
+  "contract_version": 1,
   "revision": 3,
   "instance_id": "0869-0389-00000000CAFE",
   "profile_slug": "ultramic_384_evo",
@@ -16,14 +17,11 @@
     "sample_format": "S16LE"
   },
   "processing": {
-    "gain_db": 12.0,
-    "chunk_frames": 8192,
-    "highpass_filter_hz": 1000.0
+    "gain_db": 12.0
   },
   "stream": {
     "raw_enabled": true,
     "processed_enabled": true,
-    "live_stream_enabled": false,
     "segment_duration_s": 10
   },
   "output_format": "flac",

@@ -1,0 +1,38 @@
+{
+  "contract_version": 1,
+  "service": "recorder",
+  "instance_id": "19f7-0003-port1-3.2",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "error",
+    "live": true,
+    "components": {
+      "recorder": {
+        "healthy": false,
+        "details": "standby: device_busy",
+        "required": true
+      }
+    }
+  },
+  "activity": "standby",
+  "meta": {
+    "resources": {
+      "cpu_percent": 0.2,
+      "memory_mb": 8.6,
+      "num_threads": 2
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0",
+  "recorder": {
+    "state": "standby",
+    "reason": "device_busy",
+    "detail": "ALSA capture device hw:2,0 returned EBUSY",
+    "start_count": 1,
+    "frames_dropped": 0,
+    "segments_promoted": 0,
+    "config_revision": 1,
+    "profile_slug": "rode_nt_usb",
+    "clock_synchronized": true
+  }
+}

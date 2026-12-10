@@ -1,14 +1,15 @@
-"""Schema for a CI-built station release manifest (ADR-0042).
+"""Schema for a CI-built station release manifest (ADR-0042, B-8).
 
-Each release unpacked into ``/opt/silvasonic/releases/<version>/`` carries a
-``release-manifest.json`` file validated against :class:`ReleaseManifest`.
+Each release unpacked into ``/opt/silvasonic/releases/<version>+<sha>/`` carries
+a ``manifest.json`` file at the release root validated against
+:class:`ReleaseManifest`.
 """
 
 from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from .analysis_models import SHA256_PATTERN
 
@@ -49,9 +50,7 @@ RELATIVE_PATH_PATTERN = f"^{_PATH_SEGMENT}(?:/{_PATH_SEGMENT})*$"
 
 
 class ReleaseArtifact(BaseModel):
-    """One file included in ``/opt/silvasonic/releases/<version>/``."""
-
-    model_config = ConfigDict(extra="forbid")
+    """One file included in ``/opt/silvasonic/releases/<version>+<sha>/``."""
 
     path: str = Field(
         min_length=1,
@@ -73,8 +72,6 @@ class ReleaseArtifact(BaseModel):
 
 class ModelAsset(BaseModel):
     """A pinned ML model asset fetched into ``<data_root>/models/`` at install time."""
-
-    model_config = ConfigDict(extra="forbid")
 
     id: str = Field(min_length=1, max_length=128, description="Stable model asset identifier")
     path: str = Field(
@@ -102,8 +99,16 @@ class ModelAsset(BaseModel):
 
 
 class ReleaseManifest(BaseModel):
-    """Release metadata and checksum inventory for one tested station commit."""
+    """Release metadata and checksum inventory for one tested station commit (``manifest.json``)."""
 
+    contract_version: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Major version of the release-manifest contract (absent means 1). "
+            "Readers refuse only a higher major version."
+        ),
+    )
     version: str = Field(
         pattern=SEMVER_PATTERN,
         description="Semantic version of this release bundle (e.g. '0.13.0', '0.13.0-rc.1')",
@@ -123,9 +128,13 @@ class ReleaseManifest(BaseModel):
         min_length=1,
         description="Build and runtime OS baseline (e.g. 'debian-13')",
     )
-    min_schema_version: int = Field(
+    min_schema_version: int | None = Field(
+        default=None,
         ge=1,
-        description="Minimum SQLite PRAGMA user_version required by this release (ADR-0039)",
+        description=(
+            "Optional minimum SQLite PRAGMA user_version required by this release (ADR-0039); "
+            "omitted or null for releases that ship no database-accessing services (e.g. Stage 1)"
+        ),
     )
     contracts: dict[str, Annotated[str, Field(pattern=SEMVER_PATTERN)]] = Field(
         min_length=1,

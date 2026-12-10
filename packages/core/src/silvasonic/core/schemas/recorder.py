@@ -1,17 +1,17 @@
 """Boundary schemas for the Recorder service (ADR-0016, ADR-0042).
 
 ``RecorderRuntimeConfig`` is the legacy container-era payload serialized into
-``SILVASONIC_RECORDER_CONFIG_JSON``.  ``RecorderConfig`` is the native
-configuration file written by the Controller to
-``/var/lib/silvasonic/config/recorder/<hardware_id>.json`` and read directly by
-the udev-started Recorder unit without database or network access.
+``SILVASONIC_RECORDER_CONFIG_JSON``.  ``RecorderConfig`` is its own standalone
+native configuration file written atomically by the Controller to
+``<data_root>/config/recorder/<instance_id>.json`` and watched directly by the
+udev-started Recorder unit without database or network access.
 """
 
 from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from silvasonic.core.schemas.microphones import AudioConfig, ProcessingConfig, StreamConfig
 
 #: Valid stable hardware/instance ID matching ``status_dir_name`` in ``runtime_status``.
@@ -34,8 +34,11 @@ ALSA_DEVICE_PATTERN = (
     r"^(?:hw|plughw|default|sysdefault|dsnoop)(?::[A-Za-z0-9_.=-]+(?:,[A-Za-z0-9_.=-]+)*)?$"
 )
 
-#: Local audio segment container format.
-RecorderOutputFormat = Literal["wav", "flac"]
+#: Local audio segment container format (B-1: FLAC is the station local default; WAV optional).
+RecorderOutputFormat = Literal["flac", "wav"]
+
+#: Supported PCM capture sample formats for native ALSA capture.
+RecorderSampleFormat = Literal["S16LE", "S24LE", "S32LE"]
 
 
 class RecorderRuntimeConfig(BaseModel):
@@ -52,6 +55,57 @@ class RecorderRuntimeConfig(BaseModel):
         default_factory=ProcessingConfig, description="DSP settings"
     )
     stream: StreamConfig = Field(default_factory=StreamConfig, description="Output stream settings")
+
+
+class RecorderAudioConfig(BaseModel):
+    """Hardware capture settings read by the native Recorder (ADR-0042, B-4).
+
+    Standalone contract section — does not reuse ``AudioConfig`` and omits
+    profile-matching metadata (``match``) that the Recorder never reads.
+    """
+
+    sample_rate_hz: PositiveInt = Field(
+        description="Target ALSA capture sample rate in Hz (e.g. 48000, 384000)",
+    )
+    channels: PositiveInt = Field(
+        default=1,
+        description="Number of audio capture channels (one channel per capsule by default)",
+    )
+    sample_format: RecorderSampleFormat = Field(
+        default="S16LE",
+        description="ALSA PCM capture sample format ('S16LE', 'S24LE', or 'S32LE')",
+    )
+
+
+class RecorderProcessingConfig(BaseModel):
+    """Audio processing settings read by the native Recorder (ADR-0042, B-4)."""
+
+    gain_db: float = Field(
+        default=0.0,
+        allow_inf_nan=False,
+        description="Software gain in dB applied to the processed stream (0.0 disables gain)",
+    )
+
+
+class RecorderStreamConfig(BaseModel):
+    """Output stream settings read by the native Recorder (ADR-0042, B-4).
+
+    Standalone contract section — omits ``live_stream_enabled`` and imposes no
+    60 s ceiling on ``segment_duration_s``.
+    """
+
+    raw_enabled: bool = Field(
+        default=True,
+        description="Whether to write the native-rate raw stream under data/raw/",
+    )
+    processed_enabled: bool = Field(
+        default=True,
+        description="Whether to write the resampled 48 kHz processed stream under data/processed/",
+    )
+    segment_duration_s: PositiveInt = Field(
+        default=10,
+        description="Target segment rotation interval in seconds (positive integer, no upper cap)",
+    )
 
 
 class UsbSerialSelector(BaseModel):
@@ -133,29 +187,48 @@ DeviceSelector = Annotated[
 
 
 class RecorderConfig(BaseModel):
-    """Native Recorder configuration file contract (ADR-0042).
+    """Native Recorder configuration file contract (ADR-0042, B-1 to B-4).
 
     Written atomically by the Controller to
-    ``<data_root>/config/recorder/<instance_id>.json`` whenever an enrolled
-    microphone's configuration changes.  The Recorder unit gates startup on
-    ``ConditionPathExists=`` for this file and reads nothing else.
+    ``<data_root>/config/recorder/<instance_id>.json`` to enable or reconfigure
+    recording, and removed to disable recording.  The Recorder waits in standby
+    until both this file and its capture device are present and valid, ignores
+    unknown fields within major version 1, and rejects values with a higher
+    major ``contract_version`` or mismatched ``instance_id``.
     """
 
+    contract_version: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Major version of the recorder-config contract (absent means 1). "
+            "Readers refuse only a higher major version."
+        ),
+    )
     revision: int = Field(
         ge=1,
-        description="Monotonically increasing revision bumped on every Controller write",
+        description=(
+            "Monotonically increasing revision bumped on every Controller write; "
+            "echoed in RecorderStatus.config_revision for correlation"
+        ),
     )
     instance_id: str = Field(
         min_length=1,
         max_length=128,
         pattern=INSTANCE_ID_PATTERN,
-        description="Stable hardware identifier (microphones.hardware_id)",
+        description=(
+            "Opaque instance identifier that must equal the systemd unit instance %i; "
+            "a mismatch causes the Recorder to reject the file"
+        ),
     )
     profile_slug: str = Field(
         min_length=1,
         max_length=100,
         pattern=PROFILE_SLUG_PATTERN,
-        description="Slug of the assigned microphone profile",
+        description=(
+            "Slug of the assigned microphone profile; echoed in RecorderStatus.profile_slug "
+            "for correlation"
+        ),
     )
     workspace_name: str = Field(
         min_length=1,
@@ -164,16 +237,22 @@ class RecorderConfig(BaseModel):
         description="Stable directory name under <data_root>/recorder/ owned by this microphone",
     )
     device: DeviceSelector = Field(
-        description="Hardware selector used to resolve the ALSA capture device on startup",
+        description="Sole hardware selector used by the Recorder to locate its ALSA capture card",
     )
-    audio: AudioConfig = Field(description="Hardware capture settings")
-    processing: ProcessingConfig = Field(
-        default_factory=ProcessingConfig, description="DSP settings"
+    audio: RecorderAudioConfig = Field(description="Hardware capture settings")
+    processing: RecorderProcessingConfig = Field(
+        default_factory=RecorderProcessingConfig,
+        description="Audio processing settings",
     )
-    stream: StreamConfig = Field(default_factory=StreamConfig, description="Output stream settings")
+    stream: RecorderStreamConfig = Field(
+        default_factory=RecorderStreamConfig,
+        description="Output stream settings",
+    )
     output_format: RecorderOutputFormat = Field(
-        default="wav",
-        description="Audio container format written to local segment files",
+        description=(
+            "Required audio container format written to local segment files ('flac' or 'wav'); "
+            "carries no default (B-1)"
+        ),
     )
     flac_compression_level: int = Field(
         default=5,
