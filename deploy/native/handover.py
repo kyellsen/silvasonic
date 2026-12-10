@@ -30,6 +30,7 @@ import pwd
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -635,11 +636,113 @@ def _container_recorder_running(owner: OwnerInfo, mic_id: str, workspace_name: s
     return False
 
 
+_WAV_MAX_CHUNKS = 64
+
+
+def _wav_duration_s(path: Path) -> float | None:
+    """Return actual audio duration in seconds from a PCM WAV header and file size."""
+    frame_bytes = 0
+    rate = 0
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            riff = handle.read(12)
+            if len(riff) < 12 or riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+                return None
+            offset = 12
+            for _ in range(_WAV_MAX_CHUNKS):
+                handle.seek(offset)
+                head = handle.read(8)
+                if len(head) < 8:
+                    return None
+                chunk, length = struct.unpack("<4sI", head)
+                if chunk == b"fmt ":
+                    fmt = handle.read(16)
+                    if len(fmt) < 16:
+                        return None
+                    _tag, _channels, rate, _byte_rate, frame_bytes = struct.unpack_from(
+                        "<HHIIH", fmt
+                    )
+                elif chunk == b"data":
+                    if rate <= 0 or frame_bytes <= 0:
+                        return None
+                    avail = max(size - (offset + 8), 0)
+                    data_bytes = length if 0 < length <= avail else avail
+                    return data_bytes / frame_bytes / rate
+                offset += 8 + length + (length & 1)
+    except (OSError, struct.error) as _exc:
+        return None
+    return None
+
+
+def _flac_duration_s(path: Path) -> float | None:
+    """Return actual audio duration in seconds from a FLAC ``STREAMINFO`` block."""
+    try:
+        with path.open("rb") as handle:
+            hdr = handle.read(42)
+    except OSError as _exc:
+        return None
+    if len(hdr) < 42 or hdr[:4] != b"fLaC":
+        return None
+    if (hdr[4] & 0x7F) != 0 or int.from_bytes(hdr[5:8], "big") != 34:
+        return None
+    packed = int.from_bytes(hdr[18:26], "big")
+    rate = (packed >> 44) & 0xFFFFF
+    total_samples = packed & 0xFFFFFFFFF
+    if rate <= 0 or total_samples <= 0:
+        return None
+    return total_samples / rate
+
+
+def _journal_durations(workspace_dir: Path) -> dict[str, float]:
+    """Map raw segment filename to actual duration (seconds) from ``segment-journal``."""
+    journal_dir = workspace_dir / "journal"
+    if not journal_dir.is_dir():
+        return {}
+    durations: dict[str, float] = {}
+    for jfile in sorted(journal_dir.glob("segments-*.jsonl")):
+        try:
+            text = jfile.read_text(encoding="utf-8")
+        except OSError as _exc:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError as _exc:
+                continue
+            raw_info = (entry.get("files") or {}).get("raw")
+            if not isinstance(raw_info, dict):
+                continue
+            name = raw_info.get("name")
+            frames = raw_info.get("frames")
+            rate = raw_info.get("sample_rate_hz")
+            if (
+                isinstance(name, str)
+                and isinstance(frames, int)
+                and not isinstance(frames, bool)
+                and frames > 0
+                and isinstance(rate, int)
+                and not isinstance(rate, bool)
+                and rate > 0
+            ):
+                durations[name] = frames / rate
+    return durations
+
+
 def _segment_bounds(workspace_dir: Path) -> list[tuple[dt.datetime, dt.datetime, str]]:
-    """Return sorted ``(start_utc, end_utc, filename)`` for all audio files in ``data/raw/``."""
+    """Return sorted ``(start_utc, end_utc, filename)`` for all audio files in ``data/raw/``.
+
+    Actual duration comes from ``segment-journal`` (``frames / sample_rate_hz``),
+    WAV RIFF/data headers, or FLAC ``STREAMINFO`` headers, falling back to the
+    filename's nominal duration token only when a file cannot be parsed.
+    """
     raw_dir = workspace_dir / "data" / "raw"
     if not raw_dir.is_dir():
         return []
+    journal_durs = _journal_durations(workspace_dir)
     found: list[tuple[dt.datetime, dt.datetime, str]] = []
     for entry in raw_dir.iterdir():
         if not entry.is_file() or not entry.name.endswith(_AUDIO_SUFFIXES):
@@ -650,8 +753,15 @@ def _segment_bounds(workspace_dir: Path) -> list[tuple[dt.datetime, dt.datetime,
         ts = dt.datetime.strptime(match.group("ts")[:-1], "%Y-%m-%dT%H-%M-%S").replace(
             tzinfo=dt.UTC
         )
-        dur = int(match.group("dur"))
-        found.append((ts, ts + dt.timedelta(seconds=dur), entry.name))
+        dur_s = journal_durs.get(entry.name)
+        if dur_s is None:
+            if entry.name.endswith(".wav"):
+                dur_s = _wav_duration_s(entry)
+            elif entry.name.endswith(".flac"):
+                dur_s = _flac_duration_s(entry)
+        if dur_s is None:
+            dur_s = float(int(match.group("dur")))
+        found.append((ts, ts + dt.timedelta(seconds=dur_s), entry.name))
     found.sort(key=lambda item: (item[0], item[2]))
     return found
 
@@ -1204,10 +1314,13 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     before_journal_paths = set(_read_native_journal_raw_paths(workspace_dir, workspace_name))
 
     # Step 6: Atomically place configuration file owned by station user
-    cfg_dir = data_root_dir / "config" / "recorder"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    if os.geteuid() == 0:
-        os.chown(cfg_dir, owner.uid, owner.gid)
+    config_parent = data_root_dir / "config"
+    cfg_dir = config_parent / "recorder"
+    for directory in (config_parent, cfg_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o755)
+        if os.geteuid() == 0:
+            os.chown(directory, owner.uid, owner.gid)
     placed_cfg = cfg_dir / f"{mic_id}.json"
     tmp_cfg = cfg_dir / f".{mic_id}.json.tmp.{os.getpid()}"
     try:
