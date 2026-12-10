@@ -65,6 +65,21 @@ const FLAC_ENCODER_TELL_STATUS_ERROR: c_int = 1;
 const FLAC_DECODER_INIT_STATUS_OK: c_int = 0;
 const FLAC_DECODER_WRITE_STATUS_CONTINUE: c_int = 0;
 const FLAC_DECODER_WRITE_STATUS_ABORT: c_int = 1;
+const FLAC_DECODER_READ_STATUS_CONTINUE: c_int = 0;
+const FLAC_DECODER_READ_STATUS_END_OF_STREAM: c_int = 1;
+const FLAC_DECODER_READ_STATUS_ABORT: c_int = 2;
+const FLAC_DECODER_SEEK_STATUS_OK: c_int = 0;
+const FLAC_DECODER_SEEK_STATUS_ERROR: c_int = 1;
+const FLAC_DECODER_TELL_STATUS_OK: c_int = 0;
+const FLAC_DECODER_TELL_STATUS_ERROR: c_int = 1;
+const FLAC_DECODER_LENGTH_STATUS_OK: c_int = 0;
+const FLAC_DECODER_LENGTH_STATUS_ERROR: c_int = 1;
+#[allow(dead_code)]
+const FLAC_DECODER_STATE_END_OF_STREAM: c_int = 4;
+#[allow(dead_code)]
+const FLAC_DECODER_STATE_ABORTED: c_int = 7;
+#[allow(dead_code)]
+const FLAC_DECODER_STATE_MEMORY_ALLOCATION_ERROR: c_int = 8;
 
 type FlacEncoderWriteCb = extern "C" fn(
     encoder: *const FlacStreamEncoder,
@@ -92,6 +107,34 @@ type FlacEncoderMetadataCb = extern "C" fn(
     metadata: *const FlacStreamMetadata,
     client_data: *mut c_void,
 );
+
+type FlacDecoderReadCb = extern "C" fn(
+    decoder: *const FlacStreamDecoder,
+    buffer: *mut u8,
+    bytes: *mut usize,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacDecoderSeekCb = extern "C" fn(
+    decoder: *const FlacStreamDecoder,
+    absolute_byte_offset: u64,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacDecoderTellCb = extern "C" fn(
+    decoder: *const FlacStreamDecoder,
+    absolute_byte_offset: *mut u64,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacDecoderLengthCb = extern "C" fn(
+    decoder: *const FlacStreamDecoder,
+    stream_length: *mut u64,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacDecoderEofCb =
+    extern "C" fn(decoder: *const FlacStreamDecoder, client_data: *mut c_void) -> c_int;
 
 type FlacDecoderWriteCb = extern "C" fn(
     decoder: *const FlacStreamDecoder,
@@ -169,9 +212,13 @@ extern "C" {
         decoder: *mut FlacStreamDecoder,
         value: c_int,
     ) -> c_int;
-    fn FLAC__stream_decoder_init_file(
+    fn FLAC__stream_decoder_init_stream(
         decoder: *mut FlacStreamDecoder,
-        filename: *const c_char,
+        read_callback: FlacDecoderReadCb,
+        seek_callback: Option<FlacDecoderSeekCb>,
+        tell_callback: Option<FlacDecoderTellCb>,
+        length_callback: Option<FlacDecoderLengthCb>,
+        eof_callback: Option<FlacDecoderEofCb>,
         write_callback: FlacDecoderWriteCb,
         metadata_callback: Option<FlacDecoderMetadataCb>,
         error_callback: FlacDecoderErrorCb,
@@ -179,10 +226,171 @@ extern "C" {
     ) -> c_int;
     fn FLAC__stream_decoder_process_until_end_of_stream(decoder: *mut FlacStreamDecoder) -> c_int;
     fn FLAC__stream_decoder_finish(decoder: *mut FlacStreamDecoder) -> c_int;
+    #[allow(dead_code)]
+    fn FLAC__stream_decoder_get_state(decoder: *const FlacStreamDecoder) -> c_int;
+    #[allow(dead_code)]
+    fn FLAC__stream_decoder_get_resolved_state_string(
+        decoder: *const FlacStreamDecoder,
+    ) -> *const c_char;
     fn FLAC__stream_decoder_get_decode_position(
         decoder: *const FlacStreamDecoder,
         position: *mut u64,
     ) -> c_int;
+}
+
+pub(crate) trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+pub(crate) type ReaderOpener = dyn Fn(&Path) -> std::io::Result<Box<dyn ReadSeek>>;
+
+pub(crate) fn open_file_reader(path: &Path) -> std::io::Result<Box<dyn ReadSeek>> {
+    Ok(Box::new(File::open(path)?))
+}
+
+struct FlacReadSource {
+    reader: Box<dyn ReadSeek>,
+    stream_len: Option<u64>,
+    eof: bool,
+    last_io_error: Option<std::io::Error>,
+}
+
+impl FlacReadSource {
+    fn new(reader: Box<dyn ReadSeek>) -> Self {
+        Self {
+            reader,
+            stream_len: None,
+            eof: false,
+            last_io_error: None,
+        }
+    }
+}
+
+struct DecoderClient<S> {
+    source: FlacReadSource,
+    inner: S,
+}
+
+extern "C" fn decoder_read_cb<S>(
+    _decoder: *const FlacStreamDecoder,
+    buffer: *mut u8,
+    bytes: *mut usize,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `buffer` has capacity `*bytes` and `client_data` points to pinned `DecoderClient<S>`.
+    unsafe {
+        let client = &mut *(client_data as *mut DecoderClient<S>);
+        let req = *bytes;
+        if req == 0 {
+            return FLAC_DECODER_READ_STATUS_ABORT;
+        }
+        let slice = std::slice::from_raw_parts_mut(buffer, req);
+        loop {
+            match client.source.reader.read(slice) {
+                Ok(0) => {
+                    *bytes = 0;
+                    client.source.eof = true;
+                    return FLAC_DECODER_READ_STATUS_END_OF_STREAM;
+                }
+                Ok(n) => {
+                    *bytes = n;
+                    return FLAC_DECODER_READ_STATUS_CONTINUE;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    *bytes = 0;
+                    client.source.last_io_error = Some(err);
+                    return FLAC_DECODER_READ_STATUS_ABORT;
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn decoder_seek_cb<S>(
+    _decoder: *const FlacStreamDecoder,
+    absolute_byte_offset: u64,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `client_data` points to pinned `DecoderClient<S>`.
+    unsafe {
+        let client = &mut *(client_data as *mut DecoderClient<S>);
+        match client
+            .source
+            .reader
+            .seek(SeekFrom::Start(absolute_byte_offset))
+        {
+            Ok(_) => {
+                client.source.eof = false;
+                FLAC_DECODER_SEEK_STATUS_OK
+            }
+            Err(err) => {
+                client.source.last_io_error = Some(err);
+                FLAC_DECODER_SEEK_STATUS_ERROR
+            }
+        }
+    }
+}
+
+extern "C" fn decoder_tell_cb<S>(
+    _decoder: *const FlacStreamDecoder,
+    absolute_byte_offset: *mut u64,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `client_data` and `absolute_byte_offset` are valid pointers.
+    unsafe {
+        let client = &mut *(client_data as *mut DecoderClient<S>);
+        match client.source.reader.stream_position() {
+            Ok(pos) => {
+                *absolute_byte_offset = pos;
+                FLAC_DECODER_TELL_STATUS_OK
+            }
+            Err(err) => {
+                client.source.last_io_error = Some(err);
+                FLAC_DECODER_TELL_STATUS_ERROR
+            }
+        }
+    }
+}
+
+extern "C" fn decoder_length_cb<S>(
+    _decoder: *const FlacStreamDecoder,
+    stream_length: *mut u64,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `client_data` and `stream_length` are valid pointers.
+    unsafe {
+        let client = &mut *(client_data as *mut DecoderClient<S>);
+        if let Some(len) = client.source.stream_len {
+            *stream_length = len;
+            return FLAC_DECODER_LENGTH_STATUS_OK;
+        }
+        match client.source.reader.stream_position().and_then(|pos| {
+            let len = client.source.reader.seek(SeekFrom::End(0))?;
+            client.source.reader.seek(SeekFrom::Start(pos))?;
+            Ok(len)
+        }) {
+            Ok(len) => {
+                client.source.stream_len = Some(len);
+                *stream_length = len;
+                FLAC_DECODER_LENGTH_STATUS_OK
+            }
+            Err(err) => {
+                client.source.last_io_error = Some(err);
+                FLAC_DECODER_LENGTH_STATUS_ERROR
+            }
+        }
+    }
+}
+
+extern "C" fn decoder_eof_cb<S>(
+    _decoder: *const FlacStreamDecoder,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `client_data` points to pinned `DecoderClient<S>`.
+    unsafe {
+        let client = &*(client_data as *const DecoderClient<S>);
+        c_int::from(client.source.eof)
+    }
 }
 
 trait WriteSeek: Write + Seek + Send {}
@@ -572,7 +780,14 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
 /// malformed/truncated non-FLAC headers (`Ok(None)`) so rescue never discards
 /// recoverable orphans on transient storage errors (C-3).
 pub fn parse_flac_header_result(path: &Path) -> Result<Option<FlacHeaderInfo>, String> {
-    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut file = open_file_reader(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    parse_flac_header_from_reader(file.as_mut(), path)
+}
+
+pub(crate) fn parse_flac_header_from_reader(
+    file: &mut dyn Read,
+    path: &Path,
+) -> Result<Option<FlacHeaderInfo>, String> {
     let mut magic = [0u8; 4];
     match file.read_exact(&mut magic) {
         Ok(()) => {}
@@ -890,7 +1105,8 @@ extern "C" fn verify_write_cb(
 ) -> c_int {
     // SAFETY: `frame` and `client_data` are valid pointers supplied by libFLAC / caller.
     unsafe {
-        let state = &mut *(client_data as *mut VerifyDecodeState);
+        let client = &mut *(client_data as *mut DecoderClient<VerifyDecodeState>);
+        let state = &mut client.inner;
         let hdr = &*frame;
         if hdr.sample_rate != state.expected_sample_rate
             || hdr.channels != state.expected_channels
@@ -908,37 +1124,48 @@ extern "C" fn verify_error_cb(
     _status: c_int,
     client_data: *mut c_void,
 ) {
-    // SAFETY: `client_data` points to caller's `VerifyDecodeState`.
+    // SAFETY: `client_data` points to caller's `DecoderClient<VerifyDecodeState>`.
     unsafe {
-        let state = &mut *(client_data as *mut VerifyDecodeState);
-        state.had_error = true;
+        let client = &mut *(client_data as *mut DecoderClient<VerifyDecodeState>);
+        client.inner.had_error = true;
     }
 }
 
-fn verify_complete_flac(path: &Path, info: &FlacHeaderInfo) -> Option<u64> {
-    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    let mut state = VerifyDecodeState {
-        expected_sample_rate: info.sample_rate_hz,
-        expected_channels: info.channels,
-        expected_bits_per_sample: info.bits_per_sample,
-        frames: 0,
-        had_error: false,
-        header_mismatch: false,
+fn verify_complete_flac(
+    path: &Path,
+    info: &FlacHeaderInfo,
+    open_reader: &ReaderOpener,
+) -> Option<u64> {
+    let reader = open_reader(path).ok()?;
+    let mut client = DecoderClient {
+        source: FlacReadSource::new(reader),
+        inner: VerifyDecodeState {
+            expected_sample_rate: info.sample_rate_hz,
+            expected_channels: info.channels,
+            expected_bits_per_sample: info.bits_per_sample,
+            frames: 0,
+            had_error: false,
+            header_mismatch: false,
+        },
     };
-    // SAFETY: standard libFLAC stream decoder lifecycle on stack-pinned `state`.
+    // SAFETY: standard libFLAC stream decoder lifecycle on stack-pinned `client`.
     unsafe {
         let dec = FLAC__stream_decoder_new();
         if dec.is_null() {
             return None;
         }
         let _ = FLAC__stream_decoder_set_md5_checking(dec, 1);
-        let status = FLAC__stream_decoder_init_file(
+        let status = FLAC__stream_decoder_init_stream(
             dec,
-            c_path.as_ptr(),
+            decoder_read_cb::<VerifyDecodeState>,
+            Some(decoder_seek_cb::<VerifyDecodeState>),
+            Some(decoder_tell_cb::<VerifyDecodeState>),
+            Some(decoder_length_cb::<VerifyDecodeState>),
+            Some(decoder_eof_cb::<VerifyDecodeState>),
             verify_write_cb,
             None,
             verify_error_cb,
-            (&mut state as *mut VerifyDecodeState) as *mut c_void,
+            (&mut client as *mut DecoderClient<VerifyDecodeState>) as *mut c_void,
         );
         if status != FLAC_DECODER_INIT_STATUS_OK {
             FLAC__stream_decoder_delete(dec);
@@ -949,12 +1176,12 @@ fn verify_complete_flac(path: &Path, info: &FlacHeaderInfo) -> Option<u64> {
         FLAC__stream_decoder_delete(dec);
         if proc_ok
             && finish_ok
-            && !state.had_error
-            && !state.header_mismatch
-            && state.frames == info.total_samples
-            && state.frames > 0
+            && !client.inner.had_error
+            && !client.inner.header_mismatch
+            && client.inner.frames == info.total_samples
+            && client.inner.frames > 0
         {
-            Some(state.frames)
+            Some(client.inner.frames)
         } else {
             None
         }
@@ -1009,7 +1236,8 @@ extern "C" fn inspect_write_cb(
 ) -> c_int {
     // SAFETY: `frame`, `buffer`, `decoder`, and `client_data` are valid for this callback.
     unsafe {
-        let state = &mut *(client_data as *mut InspectDecodeState<'_>);
+        let client = &mut *(client_data as *mut DecoderClient<InspectDecodeState<'_>>);
+        let state = &mut client.inner;
         let hdr = &*frame;
         let blocksize = hdr.blocksize as usize;
         let channels = hdr.channels as usize;
@@ -1055,10 +1283,10 @@ extern "C" fn inspect_error_cb(
     _status: c_int,
     client_data: *mut c_void,
 ) {
-    // SAFETY: `client_data` points to caller's `InspectDecodeState`.
+    // SAFETY: `client_data` points to caller's `DecoderClient<InspectDecodeState>`.
     unsafe {
-        let state = &mut *(client_data as *mut InspectDecodeState<'_>);
-        state.assembler.on_error();
+        let client = &mut *(client_data as *mut DecoderClient<InspectDecodeState<'_>>);
+        client.inner.assembler.on_error();
     }
 }
 
@@ -1079,7 +1307,8 @@ extern "C" fn reencode_write_cb(
 ) -> c_int {
     // SAFETY: `frame`, `buffer`, `decoder`, and `client_data` are valid pointers for this callback.
     unsafe {
-        let state = &mut *(client_data as *mut ReencodeDecodeState<'_>);
+        let client = &mut *(client_data as *mut DecoderClient<ReencodeDecodeState<'_>>);
+        let state = &mut client.inner;
         let hdr = &*frame;
         let blocksize = hdr.blocksize as usize;
         let channels = hdr.channels as usize;
@@ -1132,10 +1361,10 @@ extern "C" fn reencode_error_cb(
     _status: c_int,
     client_data: *mut c_void,
 ) {
-    // SAFETY: `client_data` points to caller's `ReencodeDecodeState`.
+    // SAFETY: `client_data` points to caller's `DecoderClient<ReencodeDecodeState>`.
     unsafe {
-        let state = &mut *(client_data as *mut ReencodeDecodeState<'_>);
-        state.assembler.on_error();
+        let client = &mut *(client_data as *mut DecoderClient<ReencodeDecodeState<'_>>);
+        client.inner.assembler.on_error();
     }
 }
 
@@ -1150,45 +1379,64 @@ pub fn verify_or_rescue_flac(
     dst_path: &Path,
     compression_level: u32,
 ) -> Result<FlacRescueResult, String> {
-    let Some(info) = parse_flac_header_result(src_path)? else {
+    verify_or_rescue_flac_with_opener(src_path, dst_path, compression_level, &open_file_reader)
+}
+
+pub(crate) fn verify_or_rescue_flac_with_opener(
+    src_path: &Path,
+    dst_path: &Path,
+    compression_level: u32,
+    open_reader: &ReaderOpener,
+) -> Result<FlacRescueResult, String> {
+    let mut hdr_reader =
+        open_reader(src_path).map_err(|e| format!("open {}: {e}", src_path.display()))?;
+    let Some(info) = parse_flac_header_from_reader(hdr_reader.as_mut(), src_path)? else {
         return Ok(FlacRescueResult::Unrecoverable);
     };
+    drop(hdr_reader);
 
     if info.total_samples > 0 && info.md5 != [0u8; 16] {
-        if let Some(frames) = verify_complete_flac(src_path, &info) {
+        if let Some(frames) = verify_complete_flac(src_path, &info, open_reader) {
             return Ok(FlacRescueResult::AlreadyValid { info, frames });
         }
     }
 
-    let c_path = CString::new(src_path.to_string_lossy().as_bytes())
-        .map_err(|_| format!("invalid path for FLAC rescue: {}", src_path.display()))?;
     let max_gap_frames = info
         .total_samples
         .max(u64::from(info.sample_rate_hz).saturating_mul(3600));
 
     // Pass 1: inspect total timeline length and damage (errors + replaced frames)
     // in O(1) RAM before creating the output encoder so Vorbis tags are exact.
-    let mut inspect_state = InspectDecodeState {
-        info: &info,
-        assembler: RescueStreamAssembler::new(max_gap_frames),
-        effective_format: None,
-        header_mismatch: false,
-        corrupt_abort: false,
+    let inspect_reader =
+        open_reader(src_path).map_err(|e| format!("open {}: {e}", src_path.display()))?;
+    let mut inspect_client = DecoderClient {
+        source: FlacReadSource::new(inspect_reader),
+        inner: InspectDecodeState {
+            info: &info,
+            assembler: RescueStreamAssembler::new(max_gap_frames),
+            effective_format: None,
+            header_mismatch: false,
+            corrupt_abort: false,
+        },
     };
-    // SAFETY: valid C path and stack-pinned callback state for synchronous decode.
+    // SAFETY: stack-pinned callback state for synchronous decode.
     unsafe {
         let dec = FLAC__stream_decoder_new();
         if dec.is_null() {
             return Err("FLAC__stream_decoder_new returned null".to_string());
         }
         let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
-        let status = FLAC__stream_decoder_init_file(
+        let status = FLAC__stream_decoder_init_stream(
             dec,
-            c_path.as_ptr(),
+            decoder_read_cb::<InspectDecodeState<'_>>,
+            Some(decoder_seek_cb::<InspectDecodeState<'_>>),
+            Some(decoder_tell_cb::<InspectDecodeState<'_>>),
+            Some(decoder_length_cb::<InspectDecodeState<'_>>),
+            Some(decoder_eof_cb::<InspectDecodeState<'_>>),
             inspect_write_cb,
             None,
             inspect_error_cb,
-            (&mut inspect_state as *mut InspectDecodeState<'_>) as *mut c_void,
+            (&mut inspect_client as *mut DecoderClient<InspectDecodeState<'_>>) as *mut c_void,
         );
         if status != FLAC_DECODER_INIT_STATUS_OK {
             FLAC__stream_decoder_delete(dec);
@@ -1202,15 +1450,15 @@ pub fn verify_or_rescue_flac(
         FLAC__stream_decoder_delete(dec);
     }
 
-    if inspect_state.corrupt_abort || inspect_state.assembler.total_frames() == 0 {
+    if inspect_client.inner.corrupt_abort || inspect_client.inner.assembler.total_frames() == 0 {
         return Ok(FlacRescueResult::Unrecoverable);
     }
 
-    let planned_frames = inspect_state.assembler.total_frames();
-    let mut damage = inspect_state.assembler.damage();
-    damage.header_mismatch = inspect_state.header_mismatch;
-    let effective_format = inspect_state.effective_format;
-    drop(inspect_state);
+    let planned_frames = inspect_client.inner.assembler.total_frames();
+    let mut damage = inspect_client.inner.assembler.damage();
+    damage.header_mismatch = inspect_client.inner.header_mismatch;
+    let effective_format = inspect_client.inner.effective_format;
+    drop(inspect_client);
 
     let mut eff_info = info;
     if let Some((sr, ch, bps)) = effective_format {
@@ -1235,35 +1483,50 @@ pub fn verify_or_rescue_flac(
         &tag_refs,
     )?;
 
-    let mut state = ReencodeDecodeState {
-        info: &eff_info,
-        assembler: RescueStreamAssembler::new(max_gap_frames),
-        encoder,
-        interleaved: Vec::new(),
-        zero_buf: Vec::new(),
-        encode_err: None,
+    let reencode_reader = match open_reader(src_path) {
+        Ok(r) => r,
+        Err(e) => {
+            drop(encoder);
+            let _ = std::fs::remove_file(dst_path);
+            return Err(format!("open {}: {e}", src_path.display()));
+        }
+    };
+    let mut reencode_client = DecoderClient {
+        source: FlacReadSource::new(reencode_reader),
+        inner: ReencodeDecodeState {
+            info: &eff_info,
+            assembler: RescueStreamAssembler::new(max_gap_frames),
+            encoder,
+            interleaved: Vec::new(),
+            zero_buf: Vec::new(),
+            encode_err: None,
+        },
     };
 
-    // SAFETY: valid C path and stack-pinned callback state for synchronous decode.
+    // SAFETY: stack-pinned callback state for synchronous decode.
     unsafe {
         let dec = FLAC__stream_decoder_new();
         if dec.is_null() {
-            drop(state.encoder);
+            drop(reencode_client.inner.encoder);
             let _ = std::fs::remove_file(dst_path);
             return Err("FLAC__stream_decoder_new returned null".to_string());
         }
         let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
-        let status = FLAC__stream_decoder_init_file(
+        let status = FLAC__stream_decoder_init_stream(
             dec,
-            c_path.as_ptr(),
+            decoder_read_cb::<ReencodeDecodeState<'_>>,
+            Some(decoder_seek_cb::<ReencodeDecodeState<'_>>),
+            Some(decoder_tell_cb::<ReencodeDecodeState<'_>>),
+            Some(decoder_length_cb::<ReencodeDecodeState<'_>>),
+            Some(decoder_eof_cb::<ReencodeDecodeState<'_>>),
             reencode_write_cb,
             None,
             reencode_error_cb,
-            (&mut state as *mut ReencodeDecodeState<'_>) as *mut c_void,
+            (&mut reencode_client as *mut DecoderClient<ReencodeDecodeState<'_>>) as *mut c_void,
         );
         if status != FLAC_DECODER_INIT_STATUS_OK {
             FLAC__stream_decoder_delete(dec);
-            drop(state.encoder);
+            drop(reencode_client.inner.encoder);
             let _ = std::fs::remove_file(dst_path);
             return Err(format!(
                 "FLAC decoder init failed (status={status}) for {}",
@@ -1275,13 +1538,13 @@ pub fn verify_or_rescue_flac(
         FLAC__stream_decoder_delete(dec);
     }
 
-    if let Some(err) = state.encode_err {
-        drop(state.encoder);
+    if let Some(err) = reencode_client.inner.encode_err {
+        drop(reencode_client.inner.encoder);
         let _ = std::fs::remove_file(dst_path);
         return Err(err);
     }
 
-    let written = match state.encoder.finish() {
+    let written = match reencode_client.inner.encoder.finish() {
         Ok(n) => n,
         Err(err) => {
             let _ = std::fs::remove_file(dst_path);
@@ -1749,7 +2012,10 @@ mod tests {
             hdr.tag(RESCUED_REPLACED_FRAMES_TAG),
             Some(expected_gap.to_string().as_str())
         );
-        assert_eq!(verify_complete_flac(&dst, &hdr), Some(total_frames as u64));
+        assert_eq!(
+            verify_complete_flac(&dst, &hdr, &open_file_reader),
+            Some(total_frames as u64)
+        );
 
         // Decode with `flac -d -c` or our own verifier? Use libFLAC via `verify_or_rescue_flac`
         // and check sample-for-sample via `flac` if present, plus direct decode check.
@@ -1856,7 +2122,8 @@ mod tests {
             client_data: *mut c_void,
         ) -> c_int {
             unsafe {
-                let st = &mut *(client_data as *mut CollectState);
+                let client = &mut *(client_data as *mut DecoderClient<CollectState>);
+                let st = &mut client.inner;
                 let hdr = &*frame;
                 let bs = hdr.blocksize as usize;
                 let ch = hdr.channels as usize;
@@ -1875,27 +2142,34 @@ mod tests {
         ) {
         }
 
-        let c_path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let mut st = CollectState {
-            samples: Vec::new(),
+        let reader = open_file_reader(path).unwrap();
+        let mut client = DecoderClient {
+            source: FlacReadSource::new(reader),
+            inner: CollectState {
+                samples: Vec::new(),
+            },
         };
         unsafe {
             let dec = FLAC__stream_decoder_new();
             let _ = FLAC__stream_decoder_set_md5_checking(dec, 1);
-            let status = FLAC__stream_decoder_init_file(
+            let status = FLAC__stream_decoder_init_stream(
                 dec,
-                c_path.as_ptr(),
+                decoder_read_cb::<CollectState>,
+                Some(decoder_seek_cb::<CollectState>),
+                Some(decoder_tell_cb::<CollectState>),
+                Some(decoder_length_cb::<CollectState>),
+                Some(decoder_eof_cb::<CollectState>),
                 collect_write,
                 None,
                 collect_err,
-                (&mut st as *mut CollectState) as *mut c_void,
+                (&mut client as *mut DecoderClient<CollectState>) as *mut c_void,
             );
             assert_eq!(status, FLAC_DECODER_INIT_STATUS_OK);
             assert_ne!(FLAC__stream_decoder_process_until_end_of_stream(dec), 0);
             assert_ne!(FLAC__stream_decoder_finish(dec), 0);
             FLAC__stream_decoder_delete(dec);
         }
-        st.samples
+        client.inner.samples
     }
 
     #[test]

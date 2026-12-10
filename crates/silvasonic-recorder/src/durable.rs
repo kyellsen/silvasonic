@@ -23,7 +23,10 @@ use serde_json::json;
 
 use crate::clock::{format_segment_stamp, now_utc_parts, parse_rfc3339_unix_secs};
 use crate::config::OutputFormat;
-use crate::ffi_flac::{verify_or_rescue_flac, FlacHeaderInfo, FlacRescueDamage, FlacRescueResult};
+use crate::ffi_flac::{
+    open_file_reader, verify_or_rescue_flac_with_opener, FlacHeaderInfo, FlacRescueDamage,
+    FlacRescueResult, ReaderOpener,
+};
 use crate::logging;
 
 /// Maximum time a promotion waits for `fsync(file)` + `rename` + `fsync(dir)`
@@ -616,12 +619,13 @@ fn move_to_unique_collision(
     ))
 }
 
-/// Summary of startup/restart orphan rescue and pending-sync verification (C-1 / C-2).
+/// Summary of startup/restart orphan rescue and pending-sync verification (C-1 / C-2 / H-1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RescueReport {
     pub rescued_damaged_segments: u64,
     pub rescued_replaced_frames: u64,
     pub rescued_replaced_ms: u64,
+    pub rescue_io_errors: u64,
 }
 
 impl RescueReport {
@@ -762,7 +766,11 @@ pub fn rescue_orphans(workspace: &Path) -> RescueReport {
 /// - Confirmed 0-byte promoted files are removed and reported; unrecoverable non-empty
 ///   files are quarantined in `data/recovered/` and unmarked.
 /// - Storage I/O errors keep both the file and its marker intact for next-start retry (C-3).
-fn verify_pending_sync_markers(workspace: &Path, report: &mut RescueReport) {
+fn verify_pending_sync_markers(
+    workspace: &Path,
+    report: &mut RescueReport,
+    open_reader: &ReaderOpener,
+) {
     let recovered_dir = workspace.join("data").join("recovered");
     let pid = std::process::id();
 
@@ -851,7 +859,7 @@ fn verify_pending_sync_markers(workspace: &Path, report: &mut RescueReport) {
 
             if final_name.ends_with(".flac") {
                 let tmp_rescued = buf_dir.join(format!(".verify_{pid}_{idx}.flac.tmp"));
-                match verify_or_rescue_flac(&dst, &tmp_rescued, 5) {
+                match verify_or_rescue_flac_with_opener(&dst, &tmp_rescued, 5, open_reader) {
                     Ok(FlacRescueResult::AlreadyValid { .. }) => {
                         if let Err(err) =
                             fsync_path(&dst, false).and_then(|()| fsync_path(&data_dir, true))
@@ -1053,9 +1061,17 @@ pub fn rescue_orphans_with_duration(
     workspace: &Path,
     configured_segment_duration_s: Option<u32>,
 ) -> RescueReport {
+    rescue_orphans_with_opener(workspace, configured_segment_duration_s, &open_file_reader)
+}
+
+pub(crate) fn rescue_orphans_with_opener(
+    workspace: &Path,
+    configured_segment_duration_s: Option<u32>,
+    open_reader: &ReaderOpener,
+) -> RescueReport {
     let mut report = RescueReport::default();
     // Verify promoted files whose data sync had not finished before crash first (O(M), C-2).
-    verify_pending_sync_markers(workspace, &mut report);
+    verify_pending_sync_markers(workspace, &mut report, open_reader);
 
     let recovered_dir = workspace.join("data").join("recovered");
     let mut shared_stamps: HashMap<(String, u64), (i64, bool)> = HashMap::new();
@@ -1144,7 +1160,7 @@ pub fn rescue_orphans_with_duration(
             };
             if &magic == b"fLaC" {
                 let tmp_rescued = buf_dir.join(format!(".rescue_{pid}_{idx}.flac.tmp"));
-                match verify_or_rescue_flac(&path, &tmp_rescued, 5) {
+                match verify_or_rescue_flac_with_opener(&path, &tmp_rescued, 5, open_reader) {
                     Ok(FlacRescueResult::AlreadyValid { info, frames }) => {
                         if let Some(target_name) = derive_rescued_target_name(
                             orig_mtime_s,
@@ -2707,7 +2723,7 @@ mod tests {
             "marker must be removed after in-place FLAC rescue"
         );
         let verify_tmp = tmp.path().join("verify.tmp");
-        match verify_or_rescue_flac(&marked_flac_path, &verify_tmp, 5).unwrap() {
+        match crate::ffi_flac::verify_or_rescue_flac(&marked_flac_path, &verify_tmp, 5).unwrap() {
             FlacRescueResult::AlreadyValid { info, frames } => {
                 assert!(frames > 10_000 && frames < full_frames, "frames={frames}");
                 assert_eq!(info.total_samples, frames);
