@@ -764,6 +764,29 @@ class TestShutdownInterruptsWaits:
         assert model_registration.await_count == 1
         assert model_runtime.load_engine.call_count == 1
 
+    async def test_shutdown_while_registration_attempt_fails_skips_fallback(
+        self,
+        tmp_path: Path,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+    ) -> None:
+        """Shutdown arriving during a failing DB registration exits without fallback."""
+        service = self._service(tmp_path, db_retry_interval_s=30.0)
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+
+        async def fail_during_shutdown(_model: Any) -> None:
+            service._shutdown_event.set()
+            raise _locked()
+
+        model_registration.side_effect = fail_during_shutdown
+        with patch("silvasonic.birdnet.service.log") as log:
+            await asyncio.wait_for(service.run(), timeout=0.5)
+
+        assert model_registration.await_count == 1
+        assert model_runtime.load_engine.call_count == 1
+        error_events = [call.args[0] for call in log.error.call_args_list]
+        assert "birdnet.init_failed" not in error_events
+
     async def test_without_shutdown_the_idle_wait_lasts_the_full_interval(
         self, tmp_path: Path
     ) -> None:
