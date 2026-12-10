@@ -2,7 +2,12 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Problem } from "#lib/api/problem.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { buildReviewPatch, normalizeReviewNote, reviewProblemText } from "./review.ts";
+import {
+  buildReviewPatch,
+  bulkFailureText,
+  normalizeReviewNote,
+  reviewProblemText,
+} from "./review.ts";
 
 describe("normalizeReviewNote", () => {
   it("trims whitespace and turns blank notes into null", () => {
@@ -107,6 +112,31 @@ describe("reviewProblemText", () => {
       expect(reviewProblemText(problem)).toBe(
         "The station's database is busy; try again in a moment.",
       );
+    } finally {
+      i18n.locale = previous;
+    }
+  });
+});
+
+describe("bulkFailureText", () => {
+  it("uses singular grammar when exactly 1 detection remains unchanged", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(bulkFailureText({ done: 3, total: 4, remaining: 1, reason: "Database busy." })).toBe(
+        "Stopped after 3 of 4: Database busy. 1 detection remains unchanged.",
+      );
+      expect(bulkFailureText({ done: 2, total: 4, remaining: 2, reason: "Database busy." })).toBe(
+        "Stopped after 2 of 4: Database busy. The remaining 2 are unchanged.",
+      );
+
+      i18n.locale = "de";
+      expect(
+        bulkFailureText({ done: 3, total: 4, remaining: 1, reason: "Datenbank beschäftigt." }),
+      ).toBe("Nach 3 von 4 angehalten: Datenbank beschäftigt. 1 Erkennung blieb unverändert.");
+      expect(
+        bulkFailureText({ done: 2, total: 4, remaining: 2, reason: "Datenbank beschäftigt." }),
+      ).toBe("Nach 2 von 4 angehalten: Datenbank beschäftigt. Die übrigen 2 blieben unverändert.");
     } finally {
       i18n.locale = previous;
     }
