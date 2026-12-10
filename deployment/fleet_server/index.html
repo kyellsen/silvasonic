@@ -4715,7 +4715,7 @@
 <tr>
 <td>A backup</td>
 <td>The database is one SQLite file</td>
-<td>A daily copy taken while the server runs, kept off the machine. The database is in WAL mode, so <code>sqlite3 fleet.db "VACUUM INTO '&lt;copy&gt;'"</code> or SQLite's backup command gives a consistent copy without stopping the server. Before applying a schema migration to an existing database, the server also writes a <code>VACUUM INTO</code> backup beside it (<code>fleet.db.pre-migration</code>)</td>
+<td>A daily copy taken while the server runs, kept off the machine. The database is in WAL mode, so <code>sqlite3 fleet.db "VACUUM INTO '&lt;copy&gt;'"</code> or SQLite's backup command gives a consistent copy without stopping the server. Before applying a schema migration to an existing database, the server also writes a dated <code>VACUUM INTO</code> backup beside it (<code>fleet.db.pre-migration-&lt;YYYYMMDDTHHMMSSZ&gt;</code>, one file per migration, never overwritten; the fleet server keeps all backups)</td>
 <td>The same</td>
 </tr>
 <tr>
