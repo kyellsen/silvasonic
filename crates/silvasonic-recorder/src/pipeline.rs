@@ -1100,6 +1100,7 @@ pub fn run_pipeline_session_with_options(
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
     let written_frames = Arc::new(AtomicU64::new(0));
+    let drain_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let exit_notify = Arc::new((
         Mutex::new(ThreadExitState {
             cap_done: false,
@@ -1183,6 +1184,7 @@ pub fn run_pipeline_session_with_options(
     let writer_status = Arc::clone(status);
     let writer_counters = Arc::clone(&counters);
     let writer_written_frames = Arc::clone(&written_frames);
+    let writer_drain_deadline = Arc::clone(&drain_deadline);
     let writer_exit = Arc::clone(&exit_notify);
     let writer_run_stop = Arc::clone(&run_stop);
     let writer_sync_fn = Arc::clone(&sync_fn);
@@ -1209,6 +1211,7 @@ pub fn run_pipeline_session_with_options(
                 writer_run_stop,
                 writer_exit,
                 writer_written_frames,
+                writer_drain_deadline,
             )
         }) {
         Ok(h) => h,
@@ -1247,12 +1250,30 @@ pub fn run_pipeline_session_with_options(
         }
     };
 
+    // R7: Reserve a small join/flush margin below `exit_deadline` so the writer's
+    // mover drain returns cleanly and joins BEFORE `wait_both_threads_until` hits
+    // `exit_deadline`.
+    let mover_join_margin = Duration::from_millis((cfg.exit_deadline_ms / 10).clamp(15, 250));
+    let mut exit_deadline_slot: Option<Instant> = None;
+    let mut publish_exit_deadline = || -> Instant {
+        if let Some(d) = exit_deadline_slot {
+            return d;
+        }
+        let d = Instant::now() + Duration::from_millis(cfg.exit_deadline_ms);
+        exit_deadline_slot = Some(d);
+        let mover_d = d.checked_sub(mover_join_margin).unwrap_or(d);
+        *drain_deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(mover_d);
+        d
+    };
+
     loop {
         if global_stop.is_some_and(|g| g.load(Ordering::Acquire)) {
             notify_stopping_once();
+            let _ = publish_exit_deadline();
             run_stop.store(true, Ordering::Release);
         }
         if session_stop.load(Ordering::Acquire) {
+            let _ = publish_exit_deadline();
             run_stop.store(true, Ordering::Release);
         }
 
@@ -1299,6 +1320,7 @@ pub fn run_pipeline_session_with_options(
             );
             logging::error("pipeline.stalled", &[("error", json!(err))]);
             stalled_err = Some(err);
+            let _ = publish_exit_deadline();
             run_stop.store(true, Ordering::Release);
             break;
         }
@@ -1309,12 +1331,14 @@ pub fn run_pipeline_session_with_options(
         }
     }
 
-    // A-2 + Finding 2: Before draining the ring buffer (bounded by `exit_deadline_ms`, up to 35 s),
-    // release systemd's narrowed recording watchdog (`2 * stall_timeout_s`, down to 10 s):
+    // A-2 + Finding 2 + R7: Before draining the ring buffer and mover queues (bounded by
+    // `exit_deadline_ms`, up to 35 s), release systemd's narrowed recording watchdog
+    // (`2 * stall_timeout_s`, down to 10 s):
     // - On termination signal or fatal stall, announce `STOPPING=1` immediately before drain.
     // - On in-process reload, config removal, or device unplug/busy, restore the 60 s standby
     //   watchdog and emit `WATCHDOG=1` immediately before drain.
     const DRAIN_WATCHDOG_USEC: u64 = 60_000_000;
+    let exit_deadline = publish_exit_deadline();
     run_stop.store(true, Ordering::Release);
     if global_stop.is_some_and(|g| g.load(Ordering::Acquire)) || stalled_err.is_some() {
         notify_stopping_once();
@@ -1322,7 +1346,6 @@ pub fn run_pipeline_session_with_options(
         sd_notify(&format!("WATCHDOG_USEC={DRAIN_WATCHDOG_USEC}"));
         sd_notify("WATCHDOG=1");
     }
-    let exit_deadline = Instant::now() + Duration::from_millis(cfg.exit_deadline_ms);
 
     let (cap_finished, writer_finished) =
         wait_both_threads_until(&exit_notify, exit_deadline, global_stop, stopping_sent);
@@ -1542,6 +1565,7 @@ fn run_writer_loop(
         run_stop,
         exit_notify,
         Arc::new(AtomicU64::new(0)),
+        Arc::new(Mutex::new(None)),
     )
 }
 
@@ -1561,6 +1585,7 @@ fn run_writer_loop_with_opts(
     run_stop: Arc<AtomicBool>,
     exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
     written_frames: Arc<AtomicU64>,
+    drain_deadline: Arc<Mutex<Option<Instant>>>,
 ) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
@@ -1963,7 +1988,17 @@ fn run_writer_loop_with_opts(
         }
     }
 
-    let drain_limit = Instant::now() + Duration::from_secs(60);
+    // R7: Give movers until the session exit deadline (published by the supervisor when
+    // stop/SIGTERM begins, with a fallback derived from `cfg.exit_deadline_ms` for direct
+    // unit calls or oneshot exits).
+    let fallback_margin = Duration::from_millis((cfg.exit_deadline_ms / 10).clamp(15, 250));
+    let fallback_limit = Instant::now()
+        + Duration::from_millis(cfg.exit_deadline_ms).saturating_sub(fallback_margin);
+    let drain_limit = drain_deadline
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|d| d.min(fallback_limit))
+        .unwrap_or(fallback_limit);
     let raw_drained = raw_writer
         .as_mut()
         .map(|rw| rw.finish_mover_until(drain_limit))

@@ -1304,7 +1304,35 @@ fn rescue_orphans_with_hooks(
     report
 }
 
+/// Test-only sync barrier hook (R7): when `SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE`
+/// points to an existing file, hold file `fsync` until that file is removed (recording the
+/// synced filename to `SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE` if set). Zero-cost
+/// when unset in production.
+fn maybe_test_block_sync(path: &Path, directory: bool) {
+    if directory {
+        return;
+    }
+    let Some(block_os) = std::env::var_os("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE") else {
+        return;
+    };
+    let block_path = PathBuf::from(block_os);
+    if !block_path.exists() {
+        return;
+    }
+    if let Some(entered_os) = std::env::var_os("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE") {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let _ = fs::write(PathBuf::from(entered_os), name);
+    }
+    while block_path.exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
+    maybe_test_block_sync(path, directory);
     let file = File::open(path).map_err(|e| {
         let kind = if directory { "dir" } else { "file" };
         format!("open {kind} for fsync {}: {e}", path.display())
