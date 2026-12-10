@@ -546,6 +546,39 @@ class TestApiTokensAndScopes:
             assert inactive_exc.value.status == 403
             assert inactive_exc.value.code == "forbidden"
 
+    async def test_create_personal_token_rejects_naive_expires_at_with_422(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """A timezone-naive expires_at raises ApiError(422) on /expires_at, never TypeError."""
+        _, _, writers = db_pair
+        admin = await _add_user(writers, username="alice", password="fake-password-123456")
+
+        async with write(writers) as db:
+            with pytest.raises(ApiError) as naive_exc:
+                create_personal_token(
+                    db,
+                    admin,
+                    name="naive-expiry",
+                    role="viewer",
+                    expires_at=datetime(2027, 1, 1, 0, 0, 0),
+                    now=T0,
+                )
+            assert naive_exc.value.status == 422
+            assert naive_exc.value.code == "validation_failed"
+            assert naive_exc.value.errors is not None
+            assert naive_exc.value.errors[0].pointer == "/expires_at"
+
+            row, raw = create_personal_token(
+                db,
+                admin,
+                name="aware-expiry",
+                role="viewer",
+                expires_at=T0 + timedelta(days=1),
+                now=T0,
+            )
+            assert row.expires_at == T0 + timedelta(days=1)
+            assert raw.startswith("sst_")
+
 
 @pytest.mark.integration
 class TestPasswordChangeAndResetAtomicity:
