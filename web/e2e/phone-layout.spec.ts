@@ -2,8 +2,9 @@
 // T-1: no route scrolls sideways at 360, 390 or 412 CSS px.
 // T-2: every visible interactive control has a >= 44 x 44 CSS px hit area on coarse pointers.
 import { expect, type Page, test } from "@playwright/test";
-import { onPhone } from "./api.ts";
+import { onPhone, playBack, recorded } from "./api.ts";
 import { ALL_ROUTES } from "./phone-fixtures.ts";
+import { reported } from "./reported.ts";
 
 const PHONE_WIDTHS = [360, 390, 412] as const;
 const MIN_HIT_PX = 43.5; // Allows 0.5 px subpixel rounding for a 44 CSS px target.
@@ -200,5 +201,80 @@ test.describe("phone layout invariants (de)", () => {
       violations,
       `Interactive elements below 44 x 44 px (${violations.length}):\n${violations.join("\n")}`,
     ).toEqual([]);
+  });
+
+  test("T-3: phone timeline hourly coverage scrolls inside its card with >= 28 px cells and opens on the current hour", async ({
+    page,
+  }, testInfo) => {
+    const phone = onPhone(testInfo.project.name);
+    await playBack(page, {
+      ...reported,
+      "/stats/recordings/coverage": recorded.coverage.today,
+    });
+    await page.goto("/timeline");
+    await expect(page.getByTestId("coverage-grid")).toBeVisible();
+    await settleLayout(page);
+
+    const metrics = await page.evaluate(() => {
+      const grid = document.querySelector<HTMLElement>('[data-testid="coverage-grid"]');
+      const scroller = grid?.parentElement;
+      if (!grid || !scroller) return null;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const firstRow = grid.querySelector('[data-testid="coverage-row"]');
+      const buttons = [...(firstRow?.querySelectorAll("button") ?? [])];
+      const widths = buttons.map((b) => b.getBoundingClientRect().width);
+      const heights = buttons.map((b) => b.getBoundingClientRect().height);
+
+      // Clock is 2026-12-05T18:50:00Z = 19:50 Europe/Berlin -> hour index 19 (19:00-20:00).
+      const currentCell = buttons[19]?.getBoundingClientRect() ?? null;
+      const currentInView =
+        currentCell !== null &&
+        currentCell.left >= scrollerRect.left - 1 &&
+        currentCell.right <= scrollerRect.right + 1;
+
+      const hasCutCell = buttons.some((b) => {
+        const r = b.getBoundingClientRect();
+        return (
+          (r.left < scrollerRect.left - 1 && r.right > scrollerRect.left + 1) ||
+          (r.left < scrollerRect.right - 1 && r.right > scrollerRect.right + 1)
+        );
+      });
+      const hasFadeCue =
+        scroller.parentElement?.querySelector('[data-scroll-cue="visible"]') !== null;
+
+      // Hour labels live inside the grid (same scroll container as the cells).
+      const hasLabelsInScroller = grid.textContent?.includes("18:00") ?? false;
+
+      return {
+        cellCount: buttons.length,
+        minWidth: Math.min(...widths),
+        minHeight: Math.min(...heights),
+        scrollWidth: scroller.scrollWidth,
+        clientWidth: scroller.clientWidth,
+        scrollLeft: scroller.scrollLeft,
+        currentInView,
+        hasCutCell,
+        hasFadeCue,
+        hasLabelsInScroller,
+      };
+    });
+
+    expect(metrics).not.toBeNull();
+    if (!metrics) return;
+
+    expect(metrics.cellCount).toBe(24);
+    expect(metrics.hasLabelsInScroller).toBe(true);
+
+    if (phone) {
+      expect(metrics.minWidth).toBeGreaterThanOrEqual(28);
+      expect(metrics.minHeight).toBeGreaterThanOrEqual(43.5);
+      expect(metrics.scrollWidth).toBeGreaterThan(metrics.clientWidth);
+      expect(metrics.scrollLeft).toBeGreaterThan(0);
+      expect(metrics.currentInView).toBe(true);
+      expect(metrics.hasCutCell || metrics.hasFadeCue).toBe(true);
+    } else {
+      // Desktop layout must not start scrolling horizontally for a 24-hour day.
+      expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
+    }
   });
 });
