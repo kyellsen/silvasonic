@@ -139,11 +139,31 @@ impl StatusTracker {
         g.active_cfg = Some(active_cfg);
     }
 
-    pub fn set_recording_config_rejected(&self, detail: String) {
+    pub fn set_recording_config_rejected(&self, detail: String) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.state == RecorderState::Recording {
             g.reason = Some(RecorderStatusReason::ConfigRejected);
             g.detail = Some(detail);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear `config_rejected` warning only while still in `Recording(ConfigRejected)`.
+    ///
+    /// Guarded so a delayed `silva-cfgwatch` thread can never overwrite `Standby` or
+    /// `Stopped` back to `Recording` (Finding 5).
+    pub fn clear_recording_config_rejected(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.state == RecorderState::Recording
+            && g.reason == Some(RecorderStatusReason::ConfigRejected)
+        {
+            g.reason = None;
+            g.detail = None;
+            true
+        } else {
+            false
         }
     }
 
