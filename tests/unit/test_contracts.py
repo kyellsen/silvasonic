@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,8 @@ from silvasonic.core.heartbeat import HeartbeatPublisher
 from silvasonic.core.runtime_status import StatusFileWriter
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import FLEET_PROTOCOL_VERSION, StationReport
+from silvasonic.core.schemas.recorder import AlsaDeviceSelector
+from silvasonic.core.schemas.release import ModelAsset, ReleaseArtifact
 from silvasonic.core.schemas.status import HeartbeatPayload
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +74,17 @@ EXAMPLE_CASES = _example_cases()
 
 def _schema_validator(schema: dict[str, Any]) -> Any:
     return Draft202012Validator(schema, format_checker=FormatChecker())
+
+
+def _station_status_openapi_validator(station_openapi: dict[str, Any]) -> Any:
+    registry = Registry().with_resource(
+        "openapi.yaml",
+        Resource.from_contents(station_openapi, default_specification=DRAFT202012),
+    )
+    return Draft202012Validator(
+        {"$ref": "openapi.yaml#/components/schemas/StationStatus"},
+        registry=registry,
+    )
 
 
 @pytest.mark.unit
@@ -218,14 +234,7 @@ class TestFleetReportSharesStationApiStatus:
     def test_fleet_example_status_validates_against_station_api_and_openapi(
         self, station_openapi: dict[str, Any]
     ) -> None:
-        registry = Registry().with_resource(
-            "openapi.yaml",
-            Resource.from_contents(station_openapi, default_specification=DRAFT202012),
-        )
-        openapi_validator = Draft202012Validator(
-            {"$ref": "openapi.yaml#/components/schemas/StationStatus"},
-            registry=registry,
-        )
+        openapi_validator = _station_status_openapi_validator(station_openapi)
 
         checked_any = False
         for path in sorted((CONTRACTS_DIR / "fleet-report" / "examples").glob("valid_*.json")):
@@ -400,3 +409,162 @@ class TestServiceStatusRuntimeAlignment:
         publisher = HeartbeatPublisher(None, "recorder", instance_id=device.stable_device_id)
         payload = publisher._build_payload({})
         assert payload.instance_id == "0869-0389-SN:00 12"
+
+
+@pytest.mark.unit
+class TestContractHygieneAndValidation:
+    """Formatting, strict date-time checks, single-fault fixtures, and regex bounds (F5, F8, F9)."""
+
+    def test_contract_python_files_pass_ruff_format(self) -> None:
+        ruff_bin = Path(sys.executable).parent / "ruff"
+        ruff = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
+        if ruff is None:
+            pytest.skip("ruff executable not available")
+        result = subprocess.run(
+            [
+                ruff,
+                "format",
+                "--check",
+                str(ROOT / "packages/core/src/silvasonic/core/schemas"),
+                str(ROOT / "scripts/export_contracts.py"),
+                str(ROOT / "tests/unit/test_contracts.py"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"ruff format --check failed:\n{result.stdout}{result.stderr}"
+        )
+
+    def test_schema_validator_rejects_invalid_date_time(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "segment-journal" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "segment-journal" / "examples" / "valid_processed_wav_with_gap.json"
+        )
+        payload["started_at"] = "not-a-valid-timestamp"
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert errors != [], "JSON Schema validator silently accepted invalid date-time"
+
+        bad_ts_fixture = (
+            CONTRACTS_DIR / "segment-journal" / "examples" / "invalid_bad_timestamp.json"
+        )
+        assert bad_ts_fixture.is_file(), "Missing invalid_bad_timestamp.json fixture"
+
+    def test_openapi_validator_rejects_invalid_date_time(
+        self, station_openapi: dict[str, Any]
+    ) -> None:
+        validator = _station_status_openapi_validator(station_openapi)
+        payload = _load_json(
+            CONTRACTS_DIR / "fleet-report" / "examples" / "valid_full_two_mics.json"
+        )
+        status = payload["status"]
+        assert isinstance(status, dict)
+        status["clock"]["now"] = "not-a-valid-timestamp"
+        errors = list(validator.iter_errors(status))
+        assert errors != [], "OpenAPI StationStatus validator silently accepted invalid date-time"
+
+    def test_invalid_examples_are_single_fault_and_split(self) -> None:
+        assert (
+            CONTRACTS_DIR / "fleet-report" / "examples" / "invalid_zero_protocol_version.json"
+        ).is_file()
+        assert (
+            CONTRACTS_DIR / "fleet-report" / "examples" / "invalid_negative_dropped_count.json"
+        ).is_file()
+        assert (
+            CONTRACTS_DIR / "recorder-config" / "examples" / "invalid_zero_revision.json"
+        ).is_file()
+        assert (
+            CONTRACTS_DIR / "recorder-config" / "examples" / "invalid_zero_sample_rate.json"
+        ).is_file()
+
+        for spec, example_path, expected_valid in _example_cases():
+            if expected_valid:
+                continue
+            schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
+            payload = _load_json(example_path)
+            errors = list(_schema_validator(schema).iter_errors(payload))
+            assert len(errors) == 1, (
+                f"{example_path.name} must isolate a single fault, got {len(errors)}: "
+                f"{[e.message for e in errors]}"
+            )
+
+    @pytest.mark.parametrize(
+        "valid_path",
+        [
+            "birdnet/BirdNET+_V3.0/model.onnx",
+            "lib/libstdc++.so.6",
+            "web/+page.js",
+            ".well-known/meta.json",
+            "a/..hidden/file",
+        ],
+    )
+    def test_release_paths_accept_plus_and_dot_prefixed_names(self, valid_path: str) -> None:
+        sha = "a" * 64
+        artifact = ReleaseArtifact(
+            path=valid_path,
+            kind="other",
+            size_bytes=128,
+            sha256=sha,
+        )
+        assert artifact.path == valid_path
+        model = ModelAsset(
+            id="model-test",
+            path=valid_path,
+            source_url="https://example.invalid/model.onnx",
+            size_bytes=128,
+            sha256=sha,
+            license="MIT",
+        )
+        assert model.path == valid_path
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "/etc/passwd",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a/",
+            "./file",
+            "../etc/passwd",
+        ],
+    )
+    def test_release_paths_reject_traversal_and_absolute(self, bad_path: str) -> None:
+        with pytest.raises(ValidationError):
+            ReleaseArtifact(
+                path=bad_path,
+                kind="other",
+                size_bytes=128,
+                sha256="a" * 64,
+            )
+
+    @pytest.mark.parametrize(
+        "valid_device",
+        [
+            "hw:0,0",
+            "hw:CARD=r0,DEV=0",
+            "plughw:1,0",
+            "plughw:CARD=UltraMic,DEV=0",
+            "dsnoop:CARD=USB,DEV=0",
+            "sysdefault:CARD=UltraMic",
+            "default",
+        ],
+    )
+    def test_alsa_device_selector_accepts_named_cards_and_plugins(self, valid_device: str) -> None:
+        sel = AlsaDeviceSelector(kind="alsa", alsa_device=valid_device)
+        assert sel.alsa_device == valid_device
+
+    @pytest.mark.parametrize("bad_device", ["", "hw:0,0;rm -rf /", "hw:0 0", "bogus:0,0"])
+    def test_alsa_device_selector_rejects_malformed_strings(self, bad_device: str) -> None:
+        with pytest.raises(ValidationError):
+            AlsaDeviceSelector(kind="alsa", alsa_device=bad_device)
+
+    def test_contract_docs_use_uv_run_for_exporter(self) -> None:
+        for doc_path in (CONTRACTS_DIR / "README.md", ROOT / "scripts" / "export_contracts.py"):
+            text = doc_path.read_text(encoding="utf-8")
+            assert "uv run python scripts/export_contracts.py" in text
+            bare = re.findall(r"(?<!uv run )python scripts/export_contracts\.py", text)
+            assert bare == [], f"Found bare python invocation in {doc_path}: {bare}"
