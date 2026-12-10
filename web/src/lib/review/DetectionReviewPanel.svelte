@@ -26,6 +26,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import ReviewBadge from "./ReviewBadge.svelte";
 import {
   buildReviewPatch,
@@ -115,6 +116,7 @@ let reviewedAtText = $derived(
 );
 let isReviewed = $derived(detection.review.state !== "unreviewed");
 let noteChanged = $derived(normalizeReviewNote(noteDraft) !== (detection.review.note ?? null));
+let correctedName = $derived(correctedInfo ? speciesDisplayName(correctedInfo) : null);
 
 async function apply(patch: Schemas["DetectionUpdate"]): Promise<boolean> {
   const targetId = detection.id;
@@ -228,12 +230,12 @@ function reset(): void {
   {#if detection.review.corrected_species_id}
     <div class="text-sm" data-testid="review-corrected-display">
       <span class="block text-xs text-muted-foreground">{m.review_corrected_species()}</span>
-      <span class="font-medium">
-        {correctedInfo ? correctedInfo.common_name : detection.review.corrected_species_id}
+      <span class="font-medium" class:italic={correctedName?.scientificOnly ?? false}>
+        {correctedName ? correctedName.primary : detection.review.corrected_species_id}
       </span>
-      {#if correctedInfo && correctedInfo.scientific_name !== correctedInfo.common_name}
+      {#if correctedName?.secondary}
         <span class="ml-1 text-xs text-muted-foreground italic">
-          {correctedInfo.scientific_name}
+          {correctedName.secondary}
         </span>
       {/if}
     </div>

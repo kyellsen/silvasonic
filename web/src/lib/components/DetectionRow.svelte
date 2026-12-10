@@ -15,6 +15,7 @@ import { range } from "#lib/range/range.svelte.ts";
 import ReviewBadge from "#lib/review/ReviewBadge.svelte";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import { speciesPictureUrl } from "#lib/species/picture.svelte.ts";
 
 let {
@@ -42,6 +43,7 @@ let when = $derived(
 );
 let microphone = $derived(station.microphoneName(detection.microphone_id));
 let selected = $derived(selection.key === `detection:${detection.id}`);
+let name = $derived(speciesDisplayName(detection));
 </script>
 
 <button
@@ -64,9 +66,9 @@ let selected = $derived(selection.key === `detection:${detection.id}`);
   {/if}
   <span class="min-w-0 flex-1">
     <span class="block truncate text-base font-medium">
-      {detection.common_name}{#if scientific && detection.scientific_name !== detection.common_name}
+      <span class:italic={name.scientificOnly}>{name.primary}</span>{#if scientific && name.secondary}
         <span class="ml-1.5 text-sm font-normal text-muted-foreground italic max-sm:hidden">
-          {detection.scientific_name}
+          {name.secondary}
         </span>
       {/if}
     </span>

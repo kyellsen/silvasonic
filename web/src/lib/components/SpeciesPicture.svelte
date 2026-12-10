@@ -8,10 +8,8 @@
 // before the picture arrives and nothing on the page moves when it does.
 // The picture is decorative: the name beside it says what it shows. Its
 // author and licence stay one tap away, on the card and on the species' page.
-import Bird from "@lucide/svelte/icons/bird";
-import MoonStar from "@lucide/svelte/icons/moon-star";
-import PawPrint from "@lucide/svelte/icons/paw-print";
 import type { Schemas } from "#lib/api/client.ts";
+import { categoryIcon } from "#lib/species/category-icon.ts";
 import {
   pictureFailed,
   pictureLoaded,
@@ -47,9 +45,7 @@ let {
 } = $props();
 
 let picture = $derived(pictureToShow(url, source));
-let Sign = $derived(
-  category === "bird" ? Bird : category === "bat" ? MoonStar : category ? PawPrint : null,
-);
+let Sign = $derived(categoryIcon(category));
 // By code point, so a letter outside the basic plane stays whole.
 let initial = $derived(([...name.trim()][0] ?? "").toLocaleUpperCase());
 </script>
