@@ -603,3 +603,142 @@ test("operational tiles show state marks and words for warning, ok, critical, ne
   await expect(page.getByTestId("tile-upload").locator('[data-tone="unknown"]')).toBeVisible();
   await expect(page.getByTestId("tile-upload")).toContainText("Unknown");
 });
+
+test("open alerts appear in a strip above the tiles and colour the bell badge critical", async ({
+  page,
+}, testInfo) => {
+  const secondMic = recorded.microphones.items[1];
+  await playBack(page, {
+    ...reported,
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+          code: "storage.warning",
+          severity: "warning",
+          state: "active",
+          subject: null,
+          params: { used_percent: 72 },
+          raised_at: "2026-12-05T12:00:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfa",
+          code: "analysis.lagging",
+          severity: "warning",
+          state: "active",
+          subject: { type: "module", id: "bats" },
+          params: { oldest_waiting_at: "2026-12-05T17:50:00Z", lagging_count: 18 },
+          raised_at: "2026-12-05T18:20:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfc",
+          code: "storage.critical",
+          severity: "critical",
+          state: "active",
+          subject: null,
+          params: { used_percent: 88 },
+          raised_at: "2026-12-05T18:00:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+          code: "recording.stalled",
+          severity: "critical",
+          state: "active",
+          subject: { type: "microphone", id: secondMic?.id ?? "" },
+          params: {},
+          raised_at: "2026-12-05T18:10:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/?range=season");
+
+  const strip = page.getByTestId("overview-alerts");
+  await expect(strip).toBeVisible();
+  await expect(strip).toHaveAttribute("data-severity", "critical");
+
+  const items = page.getByTestId("overview-alerts-list").getByRole("listitem");
+  await expect(items).toHaveCount(3);
+  await expect(items.nth(0)).toContainText("A microphone is not recording");
+  await expect(items.nth(1)).toContainText("Storage is almost full");
+  await expect(items.nth(2)).toContainText("An analysis is not keeping up");
+
+  // Strip sits above the operational tiles.
+  const stripBox = await strip.boundingBox();
+  const recordingBox = await page.getByTestId("tile-recording").boundingBox();
+  expect(stripBox).not.toBeNull();
+  expect(recordingBox).not.toBeNull();
+  if (stripBox && recordingBox) {
+    expect(stripBox.y + stripBox.height).toBeLessThanOrEqual(recordingBox.y + 1);
+  }
+
+  // On a phone, all three operational tiles still fit above the tab bar with three open alerts.
+  if (onPhone(testInfo.project.name)) {
+    const tabBox = await page.getByTestId("tab-bar").boundingBox();
+    expect(tabBox).not.toBeNull();
+    if (tabBox) {
+      for (const testid of ["tile-recording", "tile-storage", "tile-upload"] as const) {
+        const box = await page.getByTestId(testid).boundingBox();
+        expect(box).not.toBeNull();
+        if (box) expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
+      }
+    }
+  }
+
+  // Bell badge takes the critical colour.
+  const badge = page.getByTestId("notifications-badge");
+  await expect(badge).toHaveText("4");
+  await expect(badge).toHaveAttribute("data-severity", "critical");
+  const isDangerBg = await badge.evaluate((el) => {
+    const probe = document.createElement("span");
+    probe.style.backgroundColor = "var(--arbo-danger)";
+    document.body.appendChild(probe);
+    const expected = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return getComputedStyle(el).backgroundColor === expected;
+  });
+  expect(isDangerBg).toBe(true);
+
+  // Link leads to all alerts on Station › Diagnostics.
+  const allLink = page.getByTestId("overview-alerts-all");
+  await expect(allLink).toBeVisible();
+  await allLink.click();
+  await expect(page).toHaveURL(/\/station\/diagnostics\?range=season$/);
+});
+
+test("no alert strip appears when none is open, and warning-only alerts keep the warning bell badge", async ({
+  page,
+}) => {
+  await playBack(page, {
+    ...reported,
+    "/alerts": { items: [], next_cursor: null },
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("overview-alerts")).toHaveCount(0);
+
+  await page.unrouteAll();
+  await playBack(page, {
+    ...reported,
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+          code: "storage.warning",
+          severity: "warning",
+          state: "active",
+          subject: null,
+          params: { used_percent: 72 },
+          raised_at: "2026-12-05T12:00:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.reload();
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "warning");
+  await expect(page.getByTestId("overview-alerts-list").getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute("data-severity", "warning");
+});
