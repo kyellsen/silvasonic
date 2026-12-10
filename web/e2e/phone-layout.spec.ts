@@ -3,6 +3,7 @@
 // T-2: every visible interactive control has a >= 44 x 44 CSS px hit area on coarse pointers.
 import { expect, type Page, test } from "@playwright/test";
 import { onPhone, playBack, recorded } from "./api.ts";
+import { fleet } from "./fleet.ts";
 import { ALL_ROUTES } from "./phone-fixtures.ts";
 import { reported } from "./reported.ts";
 
@@ -348,5 +349,61 @@ test.describe("phone layout invariants (de)", () => {
         ).toBeGreaterThanOrEqual(first.bottom - 1);
       }
     }
+  });
+
+  test("T-5: console station card microphone names get at least 60% of the row or their own line on phones", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone console card layout check");
+    await playBack(page, fleet);
+    await page.goto("/stations");
+    await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+
+    const violations: string[] = [];
+    for (const width of PHONE_WIDTHS) {
+      await page.setViewportSize({ width, height: 844 });
+      await settleLayout(page);
+
+      const rows = await page.evaluate(() => {
+        const items = [
+          ...document.querySelectorAll<HTMLLIElement>(
+            '[data-testid="fleet-station-microphones"] li',
+          ),
+        ];
+        return items.map((li) => {
+          const rowRect = li.getBoundingClientRect();
+          const nameEl = li.querySelector<HTMLElement>(".truncate");
+          const statusEl = li.lastElementChild as HTMLElement | null;
+          if (!nameEl || !statusEl) return null;
+          const nameRect = nameEl.getBoundingClientRect();
+          const statusRect = statusEl.getBoundingClientRect();
+          const wrapped = statusRect.top >= nameRect.bottom - 1;
+          const roomW = wrapped ? rowRect.width : Math.max(0, statusRect.left - rowRect.left);
+          const share = rowRect.width > 0 ? roomW / rowRect.width : 0;
+          const truncated = nameEl.scrollWidth > nameEl.clientWidth + 1;
+          return {
+            name: (nameEl.textContent ?? "").trim(),
+            rowW: Math.round(rowRect.width),
+            roomW: Math.round(roomW),
+            share: Math.round(share * 100),
+            wrapped,
+            truncated,
+          };
+        });
+      });
+
+      for (const row of rows) {
+        if (!row) continue;
+        // Readable means either status wrapped onto its own line below (so name has the full row)
+        // or the name keeps >= 60% of the row width without being crushed.
+        if (!row.wrapped && row.share < 60) {
+          violations.push(
+            `@ ${width}px "${row.name}": ${row.roomW}/${row.rowW}px (${row.share}% < 60%, truncated=${row.truncated})`,
+          );
+        }
+      }
+    }
+
+    expect(violations, `Crushed microphone names:\n${violations.join("\n")}`).toEqual([]);
   });
 });
