@@ -3318,3 +3318,155 @@ fn r8_all_five_crash_points_recover_every_segment_once_sample_exact() {
         );
     }
 }
+
+#[test]
+fn f7_awaiting_promotion_counts_distinct_dual_stream_segments_not_files() {
+    use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
+    use silvasonic_recorder::durable::{fsync_path, SyncFn};
+    use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
+    use silvasonic_recorder::stats::RecordingStats;
+    use silvasonic_recorder::status::StatusTracker;
+    use std::sync::{mpsc, Condvar, Mutex};
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = tmp.path().join("f7-dual-ws");
+    init_workspace(&ws).unwrap();
+
+    let raw_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let proc_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (raw_entered_tx, raw_entered_rx) = mpsc::channel::<()>();
+    let (proc_entered_tx, proc_entered_rx) = mpsc::channel::<()>();
+    let (proc_dir_done_tx, proc_dir_done_rx) = mpsc::channel::<()>();
+
+    let rg = Arc::clone(&raw_gate);
+    let pg = Arc::clone(&proc_gate);
+    let sync_fn: SyncFn = Arc::new(move |path: &Path, is_dir: bool| {
+        let p = path.to_string_lossy();
+        if !is_dir && p.contains("/.buffer/raw/") && p.contains("_00000000.part.") {
+            let _ = raw_entered_tx.send(());
+            let (m, cv) = &*rg;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        } else if !is_dir && p.contains("/.buffer/processed/") && p.contains("_00000000.part.") {
+            let _ = proc_entered_tx.send(());
+            let (m, cv) = &*pg;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+        let res = fsync_path(path, is_dir);
+        if is_dir && p.ends_with("/data/processed") {
+            let _ = proc_dir_done_tx.send(());
+        }
+        res
+    });
+
+    let cfg = RecorderConfig {
+        workspace: ws.clone(),
+        mock_source: true,
+        fast_mock: true,
+        sample_rate_hz: 48_000,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        output_format: OutputFormat::Flac,
+        segment_duration_s: 1,
+        raw_enabled: true,
+        processed_enabled: true,
+        oneshot_segments: Some(1),
+        stall_timeout_s: 5.0,
+        exit_deadline_ms: 5_000,
+        ..Default::default()
+    };
+
+    let status = StatusTracker::new("0869-0389-00000000F700".to_string(), 1);
+    status.set_active_workspace(Some(ws.clone()));
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let st_bg = Arc::clone(&status);
+    let stats_bg = Arc::clone(&stats);
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        run_pipeline_session_with_options(
+            &cfg,
+            &st_bg,
+            &stats_bg,
+            &stop_bg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            Some("f7000001".to_string()),
+            Some(sync_fn),
+        )
+    });
+
+    raw_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("raw mover must enter fsync on seg 0");
+    proc_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("processed mover must enter fsync on seg 0");
+
+    // Both streams of segment 0 are closed and awaiting promotion: must count as 1 segment, not 2 files.
+    let doc_both_blocked = serde_json::to_value(status.build_status_doc(
+        &stats,
+        serde_json::json!({}),
+        1_798_785_200.0,
+        true,
+        None,
+    ))
+    .unwrap();
+    let awaiting_both = doc_both_blocked["meta"]["recording"]["awaiting_promotion"]
+        .as_u64()
+        .unwrap();
+
+    // Release ONLY processed: raw of segment 0 is still awaiting promotion -> must stay 1.
+    {
+        let (m, cv) = &*proc_gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    proc_dir_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("processed mover must finish promoting seg 0");
+    // Give callback a brief moment to settle after dir sync.
+    let settle_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle_deadline && stats.total_promoted() == 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let awaiting_one_left = status.awaiting_promotion_count();
+
+    // Release raw so session finishes cleanly before assertions panic.
+    {
+        let (m, cv) = &*raw_gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let outcome = handle.join().expect("join session");
+    assert_eq!(outcome, PipelineOutcome::CleanStop);
+
+    assert_eq!(
+        awaiting_both, 1,
+        "F7: one closed dual-stream segment awaiting promotion must report awaiting_promotion=1, not 2 files"
+    );
+    assert_eq!(
+        awaiting_one_left, 1,
+        "F7: segment 0 with processed promoted and raw still blocked must remain awaiting_promotion=1"
+    );
+    assert_eq!(
+        status.awaiting_promotion_count(),
+        0,
+        "F7: awaiting_promotion must return to 0 once all streams of segment 0 are promoted"
+    );
+}
