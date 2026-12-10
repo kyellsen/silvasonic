@@ -1129,6 +1129,8 @@ pub(crate) fn rescue_orphans_with_opener(
         configured_segment_duration_s,
         open_reader,
         &crate::clock::is_clock_synced,
+        Arc::new(fsync_path),
+        Duration::from_secs_f64(SYNC_TIMEOUT_S),
     )
 }
 
@@ -1137,6 +1139,8 @@ fn rescue_orphans_with_hooks(
     configured_segment_duration_s: Option<u32>,
     open_reader: &ReaderOpener,
     host_clock_synced: &dyn Fn() -> bool,
+    _sync_fn: SyncFn,
+    _sync_timeout: Duration,
 ) -> RescueReport {
     let mut report = RescueReport::default();
     // Verify promoted files whose data sync had not finished before crash first (O(M), C-2).
@@ -2581,6 +2585,8 @@ mod tests {
             Some(10),
             &open_file_reader,
             &simulated_synced_host,
+            Arc::new(fsync_path),
+            Duration::from_secs(2),
         );
 
         let mut promoted: Vec<String> = fs::read_dir(&data_raw)
@@ -2631,6 +2637,8 @@ mod tests {
             Some(10),
             &open_file_reader,
             &simulated_unsynced_host,
+            Arc::new(fsync_path),
+            Duration::from_secs(2),
         );
         let promoted2: Vec<String> = fs::read_dir(tmp2.path().join("data/raw"))
             .unwrap()
@@ -3319,6 +3327,168 @@ mod tests {
                 "frame-boundary cut of finished marked file must record exact dropped tail frames"
             );
             assert!(hdr.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none());
+        }
+    }
+
+    #[test]
+    fn m3_rescue_never_deletes_orphan_before_copy_and_dir_sync_succeed() {
+        use crate::ffi_flac::FlacEncoder;
+
+        let make_unfinished_orphan = |path: &Path| -> Vec<u8> {
+            let n = 48_000u64;
+            let v: Vec<i32> = (0..n).map(|i| ((i % 200) as i32) * 50).collect();
+            let mut enc = FlacEncoder::create(
+                path,
+                48_000,
+                1,
+                16,
+                5,
+                n,
+                &[
+                    ("SILVASONIC_STREAM", "raw"),
+                    ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                    ("SILVASONIC_SEQ", "0"),
+                    ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&v).unwrap();
+            enc.finish().unwrap();
+            let mut bytes = fs::read(path).unwrap();
+            bytes[26..42].fill(0); // unfinished -> must re-encode into tmp copy
+            fs::write(path, &bytes).unwrap();
+            bytes
+        };
+
+        // Case 1: File fsync fails -> orphan stays in .buffer/raw/, copy removed, data/raw empty.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let orig = make_unfinished_orphan(&part);
+
+            let report = rescue_orphans_with_hooks(
+                tmp.path(),
+                Some(1),
+                &open_file_reader,
+                &|| true,
+                Arc::new(|_p, is_dir| {
+                    if !is_dir {
+                        Err("injected file fsync EIO".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Duration::from_secs(2),
+            );
+            assert_eq!(
+                fs::read(&part).expect("orphan must remain when rescued file fsync fails"),
+                orig
+            );
+            assert!(
+                fs::read_dir(tmp.path().join("data/raw"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "unsynced rescued copy must NOT remain in data/raw"
+            );
+            assert_eq!(report.rescue_io_errors, 1);
+            // Only the original orphan remains in .buffer/raw (temp copy cleaned up).
+            let buf_entries: Vec<_> = fs::read_dir(tmp.path().join(".buffer/raw"))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert_eq!(buf_entries.len(), 1);
+        }
+
+        // Case 2: Dir fsync fails -> copy removed from data/raw, orphan stays in .buffer/raw/.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let orig = make_unfinished_orphan(&part);
+
+            let report = rescue_orphans_with_hooks(
+                tmp.path(),
+                Some(1),
+                &open_file_reader,
+                &|| true,
+                Arc::new(|_p, is_dir| {
+                    if is_dir {
+                        Err("injected dir fsync EIO".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Duration::from_secs(2),
+            );
+            assert_eq!(
+                fs::read(&part).expect("orphan must remain when data/raw dir fsync fails"),
+                orig
+            );
+            assert!(
+                fs::read_dir(tmp.path().join("data/raw"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "copy must be removed from data/raw when dir fsync fails"
+            );
+            assert_eq!(report.rescue_io_errors, 1);
+        }
+
+        // Case 3: Sync stalls past wait timeout -> orphan stays, copy removed; next start succeeds!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let orig = make_unfinished_orphan(&part);
+
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_bg = Arc::clone(&gate);
+            let report = rescue_orphans_with_hooks(
+                tmp.path(),
+                Some(1),
+                &open_file_reader,
+                &|| true,
+                Arc::new(move |_p, _is_dir| {
+                    let (lock, cv) = &*gate_bg;
+                    let mut g = lock.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                    Ok(())
+                }),
+                Duration::from_millis(40),
+            );
+            assert_eq!(
+                fs::read(&part).expect("orphan must remain when sync exceeds wait"),
+                orig
+            );
+            assert!(fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .next()
+                .is_none());
+            assert_eq!(report.rescue_io_errors, 1);
+
+            // Release the stalled sync thread cleanly before verifying retry on next start.
+            {
+                let (lock, cv) = &*gate;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            // Next start with healthy sync succeeds and promotes cleanly.
+            let report2 = rescue_orphans_with_duration(tmp.path(), Some(1));
+            assert_eq!(report2.rescue_io_errors, 0);
+            assert!(!part.exists());
+            assert_eq!(
+                fs::read_dir(tmp.path().join("data/raw"))
+                    .unwrap()
+                    .flatten()
+                    .count(),
+                1
+            );
         }
     }
 }
