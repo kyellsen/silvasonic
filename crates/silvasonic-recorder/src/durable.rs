@@ -3988,4 +3988,77 @@ mod tests {
             assert!(!src.exists());
         }
     }
+
+    #[test]
+    fn m1_evicted_debt_markers_are_retried_during_run_once_storage_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let synced_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let synced_bg = Arc::clone(&synced_files);
+
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(30),
+            2, // tight debt cap so segments 1, 2, 3 get evicted during stall
+            Arc::new(move |path, is_dir| {
+                let (lock, cv) = &*gate_bg;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                drop(released);
+                if !is_dir {
+                    if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                        synced_bg.lock().unwrap().push(name);
+                    }
+                }
+                Ok(())
+            }),
+        );
+
+        for seq in 0..6u64 {
+            let src = buf_raw.join(format!("1a2b3c4d_{seq:08}.part.flac"));
+            fs::write(&src, format!("seg-{seq}")).unwrap();
+            let name = format!(
+                "2026-12-10T10-00-{:02}Z_10s_1a2b3c4d_{seq:08}.flac",
+                seq * 10
+            );
+            let out = mover.promote(&src, &data_raw, &name).unwrap();
+            assert!(!out.durable);
+            assert!(out.final_path.is_file());
+        }
+        // During stall: 3 evicted from debt_max=2, and ALL 6 markers exist on disk.
+        assert_eq!(mover.dropped_debt(), 3);
+        assert_eq!(count_pending_sync_markers(tmp.path()), 6);
+
+        // Storage recovers -> writer helper retries remaining debt AND evicted markers one by one.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(mover.wait_idle(Duration::from_secs(3)));
+
+        assert_eq!(
+            count_pending_sync_markers(tmp.path()),
+            0,
+            "evicted markers must be retried during the run once storage answers so marker count falls to 0"
+        );
+        let synced = synced_files.lock().unwrap();
+        for seq in 1..6u64 {
+            let expected = format!(
+                "2026-12-10T10-00-{:02}Z_10s_1a2b3c4d_{seq:08}.flac",
+                seq * 10
+            );
+            assert!(
+                synced.contains(&expected),
+                "evicted/debt segment {expected} must have been synced during run: {synced:?}"
+            );
+        }
+    }
 }
