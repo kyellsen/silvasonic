@@ -34,14 +34,33 @@ function problem(status: number, code: string): ApiResult<Schemas["CategoryStats
 }
 
 describe("DiscoverCategories", () => {
-  it("flags failed on 422 mixed models and keeps items empty so fallback groups activate", async () => {
+  it("flags failed and refused on 422 mixed models and keeps items empty so fallback groups activate", async () => {
     const loader = vi.fn(async () => problem(422, "invalid_parameter"));
     const store = new DiscoverCategories(loader);
     expect(store.failed).toBe(false);
+    expect(store.refused).toBe(false);
 
     await store.ensure();
     expect(store.failed).toBe(true);
+    expect(store.refused).toBe(true);
     expect(store.items).toEqual([]);
+  });
+
+  it("distinguishes non-retryable 4xx refusals from transient 5xx and unreachable failures", async () => {
+    const notFound = new DiscoverCategories(async () => problem(404, "not_found"));
+    await notFound.ensure();
+    expect(notFound.failed).toBe(true);
+    expect(notFound.refused).toBe(true);
+
+    const serverError = new DiscoverCategories(async () => problem(500, "internal_error"));
+    await serverError.ensure();
+    expect(serverError.failed).toBe(true);
+    expect(serverError.refused).toBe(false);
+
+    const unreachable = new DiscoverCategories(async () => ({ kind: "unreachable" }));
+    await unreachable.ensure();
+    expect(unreachable.failed).toBe(true);
+    expect(unreachable.refused).toBe(false);
   });
 
   it("does not flag failed on a 200 empty answer from a fresh station", async () => {
@@ -99,7 +118,31 @@ afterEach(() => {
 });
 
 describe("GroupsFallbackNotice", () => {
-  it("omits the retry button on a 422 refusal and keeps it on a 500 failure", async () => {
+  it("omits the retry button and explains the refusal on 422, and keeps the button on 500 or unreachable", async () => {
+    const refusedStore = new DiscoverCategories(async () => problem(422, "invalid_parameter"));
+    await refusedStore.ensure();
+    const refused = render(GroupsFallbackNotice, { props: { categories: refusedStore } }).body;
+    expect(refused).toContain("discover-groups-fallback");
+    expect(refused).toContain("The station refused the request for its groups");
+    expect(refused).not.toContain("discover-groups-retry");
+
+    const serverErrorStore = new DiscoverCategories(async () => problem(500, "internal_error"));
+    await serverErrorStore.ensure();
+    const transient = render(GroupsFallbackNotice, {
+      props: { categories: serverErrorStore },
+    }).body;
+    expect(transient).toContain("discover-groups-fallback");
+    expect(transient).toContain("Could not load the station's groups");
+    expect(transient).toContain("discover-groups-retry");
+
+    const offlineStore = new DiscoverCategories(async () => ({ kind: "unreachable" }));
+    await offlineStore.ensure();
+    const offline = render(GroupsFallbackNotice, { props: { categories: offlineStore } }).body;
+    expect(offline).toContain("discover-groups-fallback");
+    expect(offline).toContain("discover-groups-retry");
+  });
+
+  it("uses the shared discoverCategories store by default", async () => {
     vi.spyOn(api, "GET").mockImplementationOnce((async () => ({
       error: {
         type: "https://docs.silvasonic.de/api/problems#invalid_parameter",
@@ -116,22 +159,5 @@ describe("GroupsFallbackNotice", () => {
     const refused = render(GroupsFallbackNotice).body;
     expect(refused).toContain("discover-groups-fallback");
     expect(refused).not.toContain("discover-groups-retry");
-
-    vi.spyOn(api, "GET").mockImplementationOnce((async () => ({
-      error: {
-        type: "https://docs.silvasonic.de/api/problems#internal_error",
-        title: "Internal Server Error",
-        status: 500,
-        code: "internal_error",
-      },
-      response: new Response(null, {
-        status: 500,
-        headers: { "content-type": "application/problem+json" },
-      }),
-    })) as typeof api.GET);
-    await discoverCategories.ensure();
-    const transient = render(GroupsFallbackNotice).body;
-    expect(transient).toContain("discover-groups-fallback");
-    expect(transient).toContain("discover-groups-retry");
   });
 });

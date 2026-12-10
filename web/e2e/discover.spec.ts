@@ -230,6 +230,9 @@ test("when /stats/categories is refused (422 mixed models), Discover still offer
   const notice = page.getByTestId("discover-groups-fallback");
   await expect(notice).toBeVisible();
   await expect(notice).toHaveAttribute("role", "status");
+  await expect(notice).toContainText(
+    "The station refused the request for its groups; showing all groups without validation marks.",
+  );
   await expect(notice.getByTestId("discover-groups-retry")).toHaveCount(0);
   await expect(notice.getByRole("button", { name: "Try again" })).toHaveCount(0);
   if (phone) {
