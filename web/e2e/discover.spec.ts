@@ -205,6 +205,46 @@ test("the group switch follows the station's categories, sets sound classes apar
   }
 });
 
+test("when /stats/categories is refused (422 mixed models), Discover still offers groups and notes the failure", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const ofBirds = season.filter((item) => categoryOf(item.species_id) === "bird");
+  await playBack(page);
+  await page.route("**/api/v1/stats/categories*", (route) =>
+    route.fulfill({
+      status: 422,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#invalid_parameter",
+        title: "Invalid parameter",
+        status: 422,
+        code: "invalid_parameter",
+        detail:
+          "These counts come from 2 models of birdnet (birdnet-2.4, birdnet-plus-3.0); they are not added up. Choose with model_id.",
+      }),
+    }),
+  );
+
+  await page.goto("/discover?range=season");
+  const notice = page.getByTestId("discover-groups-fallback");
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveAttribute("role", "status");
+  if (phone) {
+    await expect(page.getByTestId("discover-groups")).toHaveAttribute("data-mode", "menu");
+    await expectNoHorizontalOverflow(page);
+  }
+
+  const birdsReq = asked(page, "/detections", { category: "bird" });
+  await pickGroup(page, phone, "Birds");
+  await birdsReq;
+  await expect(page).toHaveURL(/[?&]group=bird\b/);
+  await expect(rows(page)).toHaveCount(ofBirds.length);
+
+  await page.goto("/discover/species/hyla-arborea?range=season");
+  await expect(page.getByTestId("discover-groups-fallback")).toBeVisible();
+});
+
 test("a species without a common name is shown once in italics, and its page notes an unvalidated group", async ({
   page,
 }, testInfo) => {
