@@ -406,6 +406,11 @@ jobs:
       - name: Build and package release in Debian 13 userland
         env:
           TARGET_ARCH: ${{ matrix.arch }}
+          # On pull_request events, actions/checkout checks out the PR merge commit
+          # (the exact tree tested by ci/web/rust) while COMMIT_SHA and the artefact
+          # name record pull_request.head.sha so `scripts/fetch_release.py` matches
+          # `gh run list --json headSha`. Station rollouts always use green `main`
+          # pushes where `github.sha` is the exact built commit.
           COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
