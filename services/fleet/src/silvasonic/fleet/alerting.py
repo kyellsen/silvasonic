@@ -38,6 +38,7 @@ from pydantic import ValidationError
 from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.fleet import models
+from silvasonic.fleet.alert_bounds import alert_bound_violation
 from silvasonic.fleet.judgement import SilenceRule, dig, judged_microphones, stalled_microphones
 from silvasonic.fleet.names import short_name
 from sqlalchemy import func, select
@@ -182,6 +183,8 @@ def verdict_of(
         kept = 0
         for item in report.alerts:
             if item.severity != "critical" or item.state != "active":
+                continue
+            if alert_bound_violation(item) is not None:
                 continue
             if item.code in JUDGED or item.id in seen_ids:
                 continue
