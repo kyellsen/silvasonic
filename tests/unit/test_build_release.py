@@ -147,7 +147,9 @@ class TestBuildReleasePackaging:
             assert "deploy/native/udev/90-silvasonic-recorder.rules" in names
             assert "deploy/native/tmpfiles/silvasonic.conf" in names
 
-            manifest_bytes = tf.extractfile("manifest.json").read()  # ty: ignore[possibly-missing-attribute]
+            manifest_fh = tf.extractfile("manifest.json")
+            assert manifest_fh is not None
+            manifest_bytes = manifest_fh.read()
             manifest = json.loads(manifest_bytes.decode("utf-8"))
 
             # Schema and Pydantic model validation
@@ -182,7 +184,9 @@ class TestBuildReleasePackaging:
             assert by_path["deploy/native/install.py"]["kind"] == "other"
 
             for path, entry in by_path.items():
-                data = tf.extractfile(path).read()  # ty: ignore[possibly-missing-attribute]
+                extracted = tf.extractfile(path)
+                assert extracted is not None
+                data = extracted.read()
                 assert len(data) == entry["size_bytes"]
                 assert hashlib.sha256(data).hexdigest() == entry["sha256"]
 

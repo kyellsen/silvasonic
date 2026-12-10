@@ -130,6 +130,11 @@ pr *args:
 deploy-dev *args:
     @{{ BOOTSTRAP_PYTHON }} scripts/deploy_dev.py "$@"
 
+# 📦 Build a local amd64 native release tarball into .tmp/releases/
+[positional-arguments]
+release-local *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/build_release.py --arch amd64 --output-dir .tmp/releases "$@"
+
 # ==============================================================================
 # TESTING
 # ==============================================================================
