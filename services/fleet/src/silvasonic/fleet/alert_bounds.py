@@ -53,23 +53,37 @@ MAX_ALERT_SUBJECT_ID_CHARS = 128
 DROP_LOG_INTERVAL_S = 3600.0
 
 
+def _is_valid_utf8(value: str) -> bool:
+    """Return whether ``value`` encodes as UTF-8 (rejects lone UTF-16 surrogates)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def alert_bound_violation(alert: v1.Alert) -> str | None:
     """Return why ``alert`` breaks the intake bounds, or ``None`` if it passes."""
     if len(alert.code) > MAX_ALERT_CODE_CHARS:
         return "code_length"
     if ALERT_CODE_PATTERN.fullmatch(alert.code) is None:
         return "code_pattern"
-    if alert.subject is not None and (
-        len(alert.subject.type) > MAX_ALERT_SUBJECT_TYPE_CHARS
-        or len(alert.subject.id) > MAX_ALERT_SUBJECT_ID_CHARS
-    ):
-        return "subject_length"
+    if alert.subject is not None:
+        if (
+            len(alert.subject.type) > MAX_ALERT_SUBJECT_TYPE_CHARS
+            or len(alert.subject.id) > MAX_ALERT_SUBJECT_ID_CHARS
+        ):
+            return "subject_length"
+        if not _is_valid_utf8(alert.subject.type) or not _is_valid_utf8(alert.subject.id):
+            return "subject_encoding"
     params = alert.params
     if len(params) > MAX_ALERT_PARAM_KEYS:
         return "params_key_count"
     for key, value in params.items():
         if not isinstance(key, str) or len(key) > MAX_ALERT_PARAM_KEY_CHARS:
             return "params_key_length"
+        if not _is_valid_utf8(key):
+            return "params_encoding"
         if value is None or isinstance(value, bool):
             continue
         if isinstance(value, int):
@@ -81,6 +95,8 @@ def alert_bound_violation(alert: v1.Alert) -> str | None:
         if isinstance(value, str):
             if len(value) > MAX_ALERT_PARAM_STR_CHARS:
                 return "params_value_length"
+            if not _is_valid_utf8(value):
+                return "params_encoding"
             continue
         return "params_value_type"
     encoded = json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
