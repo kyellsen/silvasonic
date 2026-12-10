@@ -11,6 +11,7 @@ import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { discoverCategories } from "./categories.svelte.ts";
 import { EXPORT_FORMATS, type ExportFormat, exportHref, exportQuery } from "./export.ts";
 import type { Filters } from "./filters.ts";
 
@@ -42,7 +43,9 @@ const FORMAT_LABELS: Record<ExportFormat, () => string> = {
           {#snippet child({ props })}
             <a
               {...props}
-              href={exportHref(exportQuery(format, filters, range.window, i18n.locale))}
+              href={exportHref(
+                exportQuery(format, filters, range.window, i18n.locale, discoverCategories.items),
+              )}
               download=""
               aria-describedby={limitId}
               data-testid={`discover-export-${format}`}

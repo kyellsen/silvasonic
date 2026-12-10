@@ -4,11 +4,14 @@
 // picture does not load, shows a quiet placeholder in the same frame, never a
 // broken image. The recording holds no pictures, so the tests serve them.
 import { expect, type Locator, type Page, test } from "@playwright/test";
-import { onPhone, PICTURE, playBack, recorded, type Schemas } from "./api.ts";
+import { categoryOf, onPhone, PICTURE, playBack, recorded, type Schemas } from "./api.ts";
 
 const ANIMALS = ["bird", "bat", "mammal", "amphibian", "reptile", "fish", "insect", "arachnid"];
 const season = recorded.species.season.items.filter((item) => ANIMALS.includes(item.category));
 const detections = recorded.detections.season.items;
+const animalDetections = detections.filter((item) =>
+  ANIMALS.includes(categoryOf(item.species_id) ?? ""),
+);
 
 function pictureOf(id: string): string {
   return `/species/${id}/image`;
@@ -104,18 +107,18 @@ test("the latest detections show their species' pictures", async ({ page }, test
       await expect(placeholder).toHaveText(detection.common_name.charAt(0).toUpperCase());
     }
   }
-  const engines = asked.get("engine") ?? 0;
-  expect(engines).toBeGreaterThan(0);
+  const blackbirds = asked.get("turdus-merula") ?? 0;
+  expect(blackbirds).toBeGreaterThan(0);
 
   // Rows mounted after the failure, on Discover, show the placeholder at
   // once and do not ask again: the page remembers the failure for a while.
   await openDiscover(page, onPhone(testInfo.project.name));
   const listed = page.getByTestId("discover-detections").getByRole("button");
-  await expect(listed).toHaveCount(detections.length);
-  const engine = listed.filter({ hasText: "Engine" }).first();
-  await expect(engine.getByTestId("species-picture-placeholder")).toHaveText("E");
+  await expect(listed).toHaveCount(animalDetections.length);
+  const blackbird = listed.filter({ hasText: "Eurasian Blackbird" }).first();
+  await expect(blackbird.getByTestId("species-picture-placeholder")).toHaveText("E");
   await expect.poll(() => loaded(listed.filter({ hasText: owl.common_name }))).toBe(true);
-  expect(asked.get("engine")).toBe(engines);
+  expect(asked.get("turdus-merula")).toBe(blackbirds);
 });
 
 test("a picture that arrives later shows where the station names it", async ({
@@ -210,12 +213,12 @@ test("the detections of Discover show their species' pictures", async ({ page })
   await playBack(page, { [pictureOf("bubo-bubo")]: PICTURE });
   await page.goto("/discover?range=season");
   const rows = page.getByTestId("discover-detections").getByRole("button");
-  await expect(rows).toHaveCount(detections.length);
+  await expect(rows).toHaveCount(animalDetections.length);
   const owl = rows.filter({ hasText: "Eurasian Eagle-Owl" });
   await expect.poll(() => loaded(owl)).toBe(true);
-  const engine = rows.filter({ hasText: "Engine" }).first();
-  await expect(engine.getByTestId("species-picture-placeholder")).toHaveText("E");
-  await expect(engine.locator("img")).toHaveCount(0);
+  const blackbird = rows.filter({ hasText: "Eurasian Blackbird" }).first();
+  await expect(blackbird.getByTestId("species-picture-placeholder")).toHaveText("E");
+  await expect(blackbird.locator("img")).toHaveCount(0);
 });
 
 test("a station without any picture shows placeholders everywhere", async ({ page }) => {

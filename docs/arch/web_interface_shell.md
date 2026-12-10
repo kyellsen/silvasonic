@@ -140,7 +140,7 @@ Switching between the shells keeps page, range, group and selection.
 
 | Group | Entries | Area colour |
 |---|---|---|
-| Observe | Overview, Discover (All · Birds · Bats; tabs per group), Timeline, Live | magenta |
+| Observe | Overview, Discover (dynamic group switch from heard categories, sound classes apart; tabs per group), Timeline, Live | magenta |
 | Observe | Environment | teal |
 | Operate | Station (Microphones, Storage and Sync, Diagnostics, Modules), Settings, Info | slate |
 
