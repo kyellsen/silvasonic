@@ -267,7 +267,7 @@ The `just ci` command runs these stages in order:
 | Release Consistency | Yes     | Version, ROADMAP, README, milestone statuses      |
 | ty                 | Yes      | Static type checking (`[tool.ty]`)                |
 | Web Gate           | Yes      | `pnpm run gate` in `web/` (Station app)           |
-| Unit Tests         | Yes      | `@pytest.mark.unit` (parallel, coverage)          |
+| Unit Tests         | Yes      | `@pytest.mark.unit` (parallel)                    |
 | Integration Tests  | Yes      | `@pytest.mark.integration` (testcontainers)       |
 | Clear              | Always   | Clean workspace                                   |
 | Build Images       | Always   | `just build`                                      |

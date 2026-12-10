@@ -146,12 +146,12 @@ def _stage_ty() -> None:
 
 
 def _stage_unit_tests() -> int:
-    """Stage 5: Unit tests with per-package coverage."""
+    """Stage 5: Unit tests."""
     return _run_pytest_stage(cmd_unit, "Unit Tests")
 
 
 def _stage_integration_tests() -> int:
-    """Stage 6: Integration tests with per-package coverage."""
+    """Stage 6: Integration tests."""
     return _run_pytest_stage(cmd_integration, "Integration Tests")
 
 
