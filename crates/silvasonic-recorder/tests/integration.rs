@@ -3470,3 +3470,113 @@ fn f7_awaiting_promotion_counts_distinct_dual_stream_segments_not_files() {
         "F7: awaiting_promotion must return to 0 once all streams of segment 0 are promoted"
     );
 }
+
+#[test]
+fn f3_blocked_journal_append_never_stalls_writer_or_blocks_promotion() {
+    use silvasonic_recorder::clock::{format_rfc3339, now_utc_parts};
+    use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
+    use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
+    use silvasonic_recorder::stats::RecordingStats;
+    use silvasonic_recorder::status::StatusTracker;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = tmp.path().join("f3-journal-fifo-ws");
+    init_workspace(&ws).unwrap();
+    std::fs::create_dir_all(ws.join("journal")).unwrap();
+
+    // Replace today's daily journal with an unread FIFO so ONLY journal open/write blocks
+    // while `.buffer/` and `data/` remain completely healthy.
+    let (secs, _) = now_utc_parts();
+    let date_utc = &format_rfc3339(secs, 0)[..10];
+    let fifo_path = ws.join(format!("journal/segments-{date_utc}.jsonl"));
+    let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+    assert_eq!(rc, 0, "mkfifo {} failed", fifo_path.display());
+
+    let cfg = RecorderConfig {
+        workspace: ws.clone(),
+        mock_source: true,
+        fast_mock: false,
+        sample_rate_hz: 48_000,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        output_format: OutputFormat::Flac,
+        segment_duration_s: 1,
+        raw_enabled: true,
+        processed_enabled: false,
+        stall_timeout_s: 1.0,
+        exit_deadline_ms: 800,
+        ..Default::default()
+    };
+
+    let status = StatusTracker::new("0869-0389-00000000F300".to_string(), 1);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let st_bg = Arc::clone(&status);
+    let stats_bg = Arc::clone(&stats);
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        run_pipeline_session_with_options(
+            &cfg,
+            &st_bg,
+            &stats_bg,
+            &stop_bg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            None,
+            Some("f3000001".to_string()),
+            None,
+        )
+    });
+
+    // Wait up to 4.5 s for >= 3 segments to promote into data/raw/ (well past stall_timeout_s=1.0 s),
+    // stopping early if the pipeline unexpectedly exits.
+    let wait_deadline = Instant::now() + Duration::from_millis(4500);
+    while Instant::now() < wait_deadline && !handle.is_finished() {
+        let promoted = std::fs::read_dir(ws.join("data/raw"))
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        if promoted >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    stop.store(true, Ordering::Release);
+    let out = handle.join().expect("join F3 session");
+
+    // Unblock any thread still waiting on FIFO open so cleanup completes cleanly.
+    let _unblock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo_path);
+
+    let promoted = std::fs::read_dir(ws.join("data/raw"))
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+
+    assert!(
+        !matches!(out, PipelineOutcome::Stall(_)),
+        "F3: blocked journal append must never stall the writer: {out:?}"
+    );
+    assert!(
+        !matches!(out, PipelineOutcome::WriteFailed(_)),
+        "F3: blocked journal append must not surface WriteFailed on stop: {out:?}"
+    );
+    assert!(
+        promoted >= 3,
+        "F3: writer and mover must keep recording and promoting into data/raw/ while journal blocks (promoted={promoted}, out={out:?})"
+    );
+}
