@@ -2593,24 +2593,171 @@ class TestNativeAcceptRecorder:
         assert out1["ok"] is False
         assert "sudo install -d -m 0700" in out1["error"]
 
-        # 2. Script root-owned in 0700 dir, --config owned by non-root -> refused.
+        # 2. Script root-owned in 0700 dir, non-root --config OUTSIDE <data-root>/config/recorder/
+        #    -> refused.
+        ext_cfg = tmp_path / "external-untrusted.json"
+        ext_cfg.write_text(env.config_file.read_text(encoding="utf-8"), encoding="utf-8")
+        ext_cfg_path = os.path.normpath(str(ext_cfg.resolve()))
+        ext_cfg_dir = os.path.normpath(str(ext_cfg.resolve().parent))
         with monkeypatch.context() as mp:
             mp.setattr(accept_mod.os, "geteuid", lambda: 0)
-            ov = {
+            ov2 = {
                 script_path: (0, 0o644),
                 script_dir: (0, 0o700),
-                cfg_path: (1000, 0o644),
-                cfg_dir: (0, 0o700),
+                ext_cfg_path: (1000, 0o644),
+                ext_cfg_dir: (0, 0o700),
             }
-            mp.setattr(accept_mod.os, "stat", _fake_stat(ov))
-            mp.setattr(accept_mod.os, "lstat", _fake_stat(ov))
+            mp.setattr(accept_mod.os, "stat", _fake_stat(ov2))
+            mp.setattr(accept_mod.os, "lstat", _fake_stat(ov2))
             code2 = accept_mod.main(
-                ["--root", str(env.root), "--window", "0", "--config", str(env.config_file)]
+                ["--root", str(env.root), "--window", "0", "--config", str(ext_cfg)]
             )
         out2 = json.loads(capsys.readouterr().out)
         assert code2 == 1
         assert out2["ok"] is False
         assert "--config" in out2["error"]
+
+        # 3. Symlinked --config inside <data-root>/config/recorder/ -> refused.
+        sym_cfg = env.data_root / "config" / "recorder" / "symlinked.json"
+        sym_cfg.symlink_to(ext_cfg)
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            ov3 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
+            mp.setattr(accept_mod.os, "stat", _fake_stat(ov3))
+            mp.setattr(accept_mod.os, "lstat", _fake_stat(ov3))
+            code3 = accept_mod.main(
+                ["--root", str(env.root), "--window", "0", "--config", str(sym_cfg)]
+            )
+        out3 = json.loads(capsys.readouterr().out)
+        assert code3 == 1
+        assert out3["ok"] is False
+        assert "symlink" in out3["error"].lower()
+        sym_cfg.unlink()
+
+        # 4. Review F-2: Root-staged accept_recorder.py with --fault-usb-unbind and a live
+        #    station-user-owned --config <data-root>/config/recorder/<mic2>.json succeeds and
+        #    targets <mic2> (not <mic1>).
+        env2 = _FakeStationEnv(tmp_path / "two-mic-usb", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        # Add second microphone config + workspace + status + systemd unit.
+        mic2_id = "0869-0389-00000002"
+        mic2_ws_name = "ultramic-384-evo-0002"
+        mic2_ws = env2.data_root / "recorder" / mic2_ws_name
+        (mic2_ws / "data" / "raw").mkdir(parents=True)
+        (mic2_ws / "journal").mkdir(parents=True)
+        mic2_cfg = env2.data_root / "config" / "recorder" / f"{mic2_id}.json"
+        cfg2_doc = json.loads(env2.config_file.read_text(encoding="utf-8"))
+        cfg2_doc["instance_id"] = mic2_id
+        cfg2_doc["workspace_name"] = mic2_ws_name
+        mic2_cfg.write_text(json.dumps(cfg2_doc, indent=2), encoding="utf-8")
+        mic2_unit = f"silvasonic-recorder@{mic2_id}.service"
+        env2.sys_state[mic2_unit] = dict(env2.sys_state[env2.unit])
+        env2._save_sys_state()
+
+        def _write_mic2_status(state: str, reason: str | None = None) -> None:
+            st_dir = env2.root / "run" / "silvasonic" / mic2_id
+            st_dir.mkdir(parents=True, exist_ok=True)
+            rec: dict[str, Any] = {
+                "state": state,
+                "config_revision": 1,
+                "start_count": 1,
+            }
+            if reason is not None:
+                rec["reason"] = reason
+            doc = {
+                "contract_version": 1,
+                "instance_id": mic2_id,
+                "service": "recorder",
+                "version": env2.release_id,
+                "timestamp": time.time(),
+                "interval_s": 10.0,
+                "recorder": rec,
+            }
+            (st_dir / "status.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        _write_mic2_status("recording")
+        e2 = _write_segment(mic2_ws, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(env2.db_path, [f"{mic2_ws_name}/data/raw/{e2['files']['raw']['name']}"])
+
+        usb_dir = env2.root / "sys" / "bus" / "usb" / "drivers" / "usb"
+        usb_dir.mkdir(parents=True)
+        unbind_f = usb_dir / "unbind"
+        bind_f = usb_dir / "bind"
+        unbind_f.write_text("", encoding="utf-8")
+        bind_f.write_text("", encoding="utf-8")
+        stop_watcher = threading.Event()
+
+        def _usb_watcher() -> None:
+            while not stop_watcher.is_set():
+                if bind_f.read_text(encoding="utf-8").strip() == "1-2":
+                    _write_mic2_status("recording")
+                elif unbind_f.read_text(encoding="utf-8").strip() == "1-2":
+                    _write_mic2_status("standby", reason="device_missing")
+                time.sleep(0.02)
+
+        real_lstat = os.lstat
+
+        def _fake_lstat(overrides: dict[str, tuple[int, int]]) -> Any:
+            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                res = real_lstat(p, *args, **kwargs)
+                if not isinstance(p, int):
+                    key = os.path.normpath(os.fspath(p))
+                    if key in overrides:
+                        uid, mode = overrides[key]
+                        lst = list(res)
+                        lst[stat.ST_UID] = uid
+                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                        return os.stat_result(lst)
+                return res
+
+            return _inner
+
+        watcher = threading.Thread(target=_usb_watcher)
+        watcher.start()
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+                ov4 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
+                mp.setattr(accept_mod.os, "stat", _fake_stat(ov4))
+                mp.setattr(accept_mod.os, "lstat", _fake_lstat(ov4))
+                mp.setattr(
+                    accept_mod,
+                    "_sqlite_owner_runner",
+                    lambda _u, _n, cmd, inp: subprocess.run(
+                        cmd, input=inp, capture_output=True, text=True, check=False
+                    ),
+                )
+                mp.setenv("PATH", f"{env2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+                code4 = accept_mod.main(
+                    [
+                        "--root",
+                        str(env2.root),
+                        "--window",
+                        "0",
+                        "--window-start",
+                        "2026-12-10T12:00:00Z",
+                        "--window-end",
+                        "2026-12-10T12:00:10Z",
+                        "--config",
+                        str(mic2_cfg),
+                        "--fault-usb-unbind",
+                        "1-2",
+                        "--fault-timeout",
+                        "3",
+                    ]
+                )
+        finally:
+            stop_watcher.set()
+            watcher.join()
+        out4 = json.loads(capsys.readouterr().out)
+        assert code4 == 0, out4
+        assert out4["ok"] is True
+        checks4 = _check_map(out4)
+        assert checks4["fault_usb_unbind"]["ok"] is True
+        assert list(checks4["unit_and_status"]["instances"].keys()) == [mic2_id]
+        assert unbind_f.read_text(encoding="utf-8") == "1-2"
+        assert bind_f.read_text(encoding="utf-8") == "1-2"
+        assert cfg_path and cfg_dir
 
     @pytest.mark.parametrize(
         ("case_name", "expected_field", "expected_line"),
