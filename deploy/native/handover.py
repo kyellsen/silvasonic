@@ -1896,7 +1896,11 @@ def _do_back(
 
         actions.append(f"run systemctl stop {unit}")
         if not dry_run:
+            stop_deadline = time.monotonic() + min(wait_timeout_s, 1.0)
             proc_stop = _run_tool(["systemctl", "stop", unit])
+            while proc_stop.returncode not in (0, 5) and time.monotonic() < stop_deadline:
+                time.sleep(0.2)
+                proc_stop = _run_tool(["systemctl", "stop", unit])
             if proc_stop.returncode not in (0, 5):
                 detail = (
                     proc_stop.stderr.strip()
@@ -1905,7 +1909,8 @@ def _do_back(
                 )
                 raise HandoverError(
                     EXIT_ERROR,
-                    f"systemctl stop {unit} failed: {detail}",
+                    f"systemctl stop {unit} failed: {detail}; stop {unit} manually and "
+                    f"re-enable microphone {mic_id!r} in the Station web app",
                     failed_step="stop_native_unit",
                     extra={"changed_so_far": changed_so_far, "actions": actions},
                 )
@@ -1916,26 +1921,46 @@ def _do_back(
 
         actions.append(f"PATCH {api_url}/api/v1/microphones/<uuid> enabled=true")
         if not dry_run:
-            try:
-                _set_microphone_enabled(api_url, mic_id, True)
-                changed_so_far.append(f"enabled microphone {mic_id} via Station API")
-            except ApiAuthRequiredError:
-                return {
-                    "ok": True,
-                    "command": "back",
-                    "dry_run": False,
-                    "microphone": mic_id,
-                    "config_moved_to": str(disabled_path) if disabled_path else None,
-                    "manual_action_required": True,
-                    "instruction": (
-                        f"Station API requires authentication. Switch microphone '{mic_id}' back "
-                        f"on in the web app, then run: "
-                        f"handover.py back --microphone {mic_id} --wait-recording"
-                    ),
-                    "switch_gap_s": None,
-                    "changed_so_far": changed_so_far,
-                    "actions": actions,
-                }
+            enable_deadline = time.monotonic() + min(wait_timeout_s, 2.0)
+            last_enable_err: str | None = None
+            while True:
+                try:
+                    _set_microphone_enabled(api_url, mic_id, True)
+                    changed_so_far.append(f"enabled microphone {mic_id} via Station API")
+                    last_enable_err = None
+                    break
+                except ApiAuthRequiredError:
+                    return {
+                        "ok": True,
+                        "command": "back",
+                        "dry_run": False,
+                        "microphone": mic_id,
+                        "config_moved_to": str(disabled_path) if disabled_path else None,
+                        "manual_action_required": True,
+                        "instruction": (
+                            f"Station API requires authentication. Switch microphone '{mic_id}' "
+                            f"back on in the web app, then run: "
+                            f"handover.py back --microphone {mic_id} --wait-recording"
+                        ),
+                        "switch_gap_s": None,
+                        "changed_so_far": changed_so_far,
+                        "actions": actions,
+                    }
+                except HandoverError as exc:
+                    last_enable_err = str(exc)
+                    if time.monotonic() >= enable_deadline:
+                        break
+                    time.sleep(0.2)
+            if last_enable_err is not None:
+                raise HandoverError(
+                    EXIT_ERROR,
+                    f"failed to re-enable microphone {mic_id!r} via Station API: "
+                    f"{last_enable_err}; native unit is stopped and microphone {mic_id!r} is "
+                    f"still off — re-enable it in the Station web app and run "
+                    f"'handover.py back --microphone {mic_id} --wait-recording'",
+                    failed_step="enable_microphone",
+                    extra={"changed_so_far": changed_so_far, "actions": actions},
+                )
     elif workspace_dir is not None and not dry_run:
         # In --wait-recording mode (auth-required flow), separate native journaled segments
         # from any post-switch container segments written after the operator toggled the mic on.
@@ -1970,21 +1995,33 @@ def _do_back(
     before_names = {seg[2] for seg in before_segments}
     deadline = time.monotonic() + wait_timeout_s
     container_ready = False
+    last_wait_reason = "container Recorder not running yet"
     after_segments: list[tuple[dt.datetime, dt.datetime, str]] = []
     while time.monotonic() < deadline:
         ws_check = workspace_name or mic_id
-        c_running = _container_recorder_running(owner, mic_id, ws_check)
-        api_recording = False
         try:
-            _, _, page = _api_request(api_url, "GET", "/api/v1/microphones")
-            for item in page.get("items", []):
-                if item.get("hardware_id") == mic_id:
-                    api_recording = (item.get("recording") or {}).get("state") == "recording"
-        except ApiAuthRequiredError:
-            # In auth-required mode, accept running container once a post-switch segment arrives.
-            api_recording = c_running
-        except HandoverError:
-            api_recording = False
+            c_running = _container_recorder_running(owner, mic_id, ws_check)
+        except (HandoverError, OSError, RuntimeError) as exc:
+            c_running = False
+            last_wait_reason = f"podman ps failed ({exc})"
+        else:
+            if not c_running:
+                last_wait_reason = "container Recorder not running yet"
+        api_recording = False
+        if c_running:
+            try:
+                _, _, page = _api_request(api_url, "GET", "/api/v1/microphones")
+                for item in page.get("items", []):
+                    if item.get("hardware_id") == mic_id:
+                        api_recording = (item.get("recording") or {}).get("state") == "recording"
+                if not api_recording:
+                    last_wait_reason = "Station API does not report recording yet"
+            except ApiAuthRequiredError:
+                # In auth-required mode, accept running container once a post-switch segment lands.
+                api_recording = c_running
+            except HandoverError as exc:
+                api_recording = False
+                last_wait_reason = f"Station API check failed ({exc})"
 
         if c_running and api_recording:
             if workspace_dir is None:
@@ -1994,6 +2031,7 @@ def _do_back(
             if any(seg[2] not in before_names for seg in after_segments):
                 container_ready = True
                 break
+            last_wait_reason = "waiting for first post-switch container segment"
         time.sleep(0.2)
 
     if not container_ready:
@@ -2001,7 +2039,8 @@ def _do_back(
             EXIT_ERROR,
             (
                 f"container Recorder for {mic_id!r} did not resume recording "
-                f"within {wait_timeout_s:.1f}s"
+                f"within {wait_timeout_s:.1f}s ({last_wait_reason}); verify microphone "
+                f"{mic_id!r} is enabled in the Station web app and inspect podman ps"
             ),
             failed_step="wait_container_recording",
             extra={"changed_so_far": changed_so_far, "actions": actions},
@@ -2235,30 +2274,61 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     # Step 4: Switch microphone off through Station API (unless --microphone-is-off)
     if not args.microphone_is_off:
-        try:
-            _set_microphone_enabled(args.api_url, mic_id, False)
-        except HandoverError as exc:
-            raise HandoverError(
-                exc.code,
-                str(exc),
-                failed_step="disable_microphone",
-                extra={
-                    **exc.extra,
-                    "steps_completed": steps_completed,
-                    "changed_so_far": changed_so_far,
-                },
-            ) from exc
+        disable_deadline = time.monotonic() + min(args.device_free_timeout, 2.0)
+        while True:
+            try:
+                _set_microphone_enabled(args.api_url, mic_id, False)
+                break
+            except ApiAuthRequiredError as exc:
+                raise HandoverError(
+                    EXIT_AUTH_REQUIRED,
+                    str(exc),
+                    failed_step="disable_microphone",
+                    extra={
+                        **exc.extra,
+                        "steps_completed": steps_completed,
+                        "changed_so_far": changed_so_far,
+                    },
+                ) from exc
+            except HandoverError as exc:
+                # Retry transient unreachable/timeout API errors briefly; fail fast on HTTP 4xx/5xx.
+                if exc.code == EXIT_PRECONDITION and time.monotonic() < disable_deadline:
+                    time.sleep(0.2)
+                    continue
+                # After Step 2 installed the release, never report EXIT_PRECONDITION.
+                err_code = EXIT_ERROR if exc.code == EXIT_PRECONDITION else exc.code
+                raise HandoverError(
+                    err_code,
+                    f"{exc}; check Station API status — microphone {mic_id!r} may still be "
+                    f"controlled by the container Recorder",
+                    failed_step="disable_microphone",
+                    extra={
+                        **exc.extra,
+                        "steps_completed": steps_completed,
+                        "changed_so_far": changed_so_far,
+                    },
+                ) from exc
         changed_so_far.append(f"disabled microphone {mic_id} via Station API")
         steps_completed.append("disable_microphone")
     else:
         steps_skipped.append("disable_microphone")
+
+    mic_off_remediation = (
+        f"microphone {mic_id!r} is currently off — re-enable it in the Station web app "
+        f"or run 'handover.py back --microphone {mic_id}'"
+    )
 
     # Step 5: Wait until container Recorder is gone (podman ps read-only) and ALSA substream closed
     deadline = time.monotonic() + args.device_free_timeout
     free_ok = False
     last_reason = "container still running or ALSA open"
     while time.monotonic() < deadline:
-        c_running = _container_recorder_running(owner, mic_id, workspace_name)
+        try:
+            c_running = _container_recorder_running(owner, mic_id, workspace_name)
+        except (HandoverError, OSError, RuntimeError) as exc:
+            last_reason = f"podman ps failed ({exc})"
+            time.sleep(0.1)
+            continue
         alsa_closed, alsa_msg = _alsa_device_is_closed(root, device_cfg)
         if not c_running and alsa_closed:
             free_ok = True
@@ -2275,7 +2345,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             EXIT_ERROR,
             (
                 f"capture device did not become free within "
-                f"{args.device_free_timeout:.1f}s: {last_reason}"
+                f"{args.device_free_timeout:.1f}s: {last_reason}; {mic_off_remediation}"
             ),
             failed_step="wait_device_free",
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
@@ -2300,7 +2370,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     except (OSError, RuntimeError) as exc:
         raise HandoverError(
             EXIT_ERROR,
-            f"failed to place native recorder config at {placed_cfg}: {exc}",
+            f"failed to place native recorder config at {placed_cfg}: {exc}; {mic_off_remediation}",
             failed_step="place_config",
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
         ) from exc
@@ -2313,12 +2383,16 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     before_mtime_ns = status_path.stat().st_mtime_ns if status_path.is_file() else 0
     step7_started_wall = time.time()
     unit = f"silvasonic-recorder@{mic_id}.service"
+    start_retry_deadline = time.monotonic() + min(args.start_timeout, 2.0)
     proc_start = _run_tool(["systemctl", "start", unit])
+    while proc_start.returncode != 0 and time.monotonic() < start_retry_deadline:
+        time.sleep(0.2)
+        proc_start = _run_tool(["systemctl", "start", unit])
     if proc_start.returncode != 0:
         detail = proc_start.stderr.strip() or proc_start.stdout.strip()
         raise HandoverError(
             EXIT_ERROR,
-            f"systemctl start {unit} failed: {detail}",
+            f"systemctl start {unit} failed: {detail}; {mic_off_remediation}",
             failed_step="start_native_unit",
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
         )
@@ -2367,7 +2441,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         raise HandoverError(
             EXIT_ERROR,
             f"{unit} did not reach state 'recording' within {args.start_timeout:.1f}s "
-            f"({last_reason})",
+            f"({last_reason}); {mic_off_remediation}",
             failed_step="start_native_unit",
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
         )
@@ -2394,7 +2468,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         detail = proc_acc.stdout.strip() or proc_acc.stderr.strip()
         raise HandoverError(
             EXIT_ERROR,
-            f"acceptance check failed: {detail}",
+            f"acceptance check failed: {detail}; {mic_off_remediation}",
             failed_step="acceptance",
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
         )
@@ -2405,6 +2479,8 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     db_path = data_root_dir / "database" / "silvasonic.db"
     first_native_wall: float | None = None
     indexed_row: str | None = None
+    last_db_err: str | None = None
+    db_succeeded_once = False
     checked_once = False
     while True:
         all_native_paths = _read_native_journal_raw_paths(workspace_dir, workspace_name)
@@ -2421,13 +2497,10 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 )
             try:
                 indexed_row = _any_row_indexed_sqlite(db_path, current_native_paths)
+                db_succeeded_once = True
+                last_db_err = None
             except (OSError, RuntimeError, sqlite3.Error) as exc:
-                raise HandoverError(
-                    EXIT_ERROR,
-                    f"failed to query station database for indexed recordings: {exc}",
-                    failed_step="verify_indexed",
-                    extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
-                ) from exc
+                last_db_err = str(exc)
             if indexed_row is not None:
                 break
         anchor_wall = first_native_wall if first_native_wall is not None else step7_started_wall
@@ -2435,6 +2508,15 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             break
         checked_once = True
         time.sleep(0.1)
+
+    if indexed_row is None and last_db_err is not None and not db_succeeded_once:
+        raise HandoverError(
+            EXIT_ERROR,
+            f"failed to query station database for indexed recordings: {last_db_err}; "
+            f"{mic_off_remediation}",
+            failed_step="verify_indexed",
+            extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
+        )
 
     if indexed_row is None:
         # Automatic abort -> run `back` cleanly!
