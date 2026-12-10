@@ -130,13 +130,13 @@ deploy-dev *args:
 # TESTING
 # ==============================================================================
 
-# 🧪 Run the fast unit tests (mocked, no external services)
-test-unit:
-    @{{ BOOTSTRAP_PYTHON }} scripts/test.py unit
+# 🧪 Run the fast unit tests (mocked, no external services; pass --cov for coverage)
+test-unit *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py unit {{args}}
 
-# 🐢 Run the integration tests (testcontainers starts the DB automatically)
-test-int:
-    @{{ BOOTSTRAP_PYTHON }} scripts/test.py integration
+# 🐢 Run the integration tests (testcontainers starts the DB automatically; pass --cov for coverage)
+test-int *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py integration {{args}}
 
 # 💨 Smoke tests (testcontainers — self-contained, no 'just start' needed)
 test-smoke:
@@ -158,9 +158,9 @@ test-hw-manual:
 test-hw-all:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py system_hw_all
 
-# 🧪 Quick dev tests (unit + integration, no system/smoke/e2e)
-test:
-    @{{ BOOTSTRAP_PYTHON }} scripts/test.py test
+# 🧪 Quick dev tests (unit + integration, no system/smoke/e2e; pass --cov for coverage)
+test *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py test {{args}}
 
 # 🏭 All tests except hardware (unit + int + system + smoke + e2e)
 test-all:

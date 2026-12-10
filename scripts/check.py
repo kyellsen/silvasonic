@@ -31,7 +31,7 @@ from pathlib import Path
 from common import configure_podman_env, ensure_initialized
 from memory_cap import run_capped
 from pipeline import run_pipeline
-from test import cmd_unit
+from test import cmd_unit, configure_blas_env
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -253,6 +253,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
     import xml.etree.ElementTree as ET
 
     configure_podman_env()
+    configure_blas_env()
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():

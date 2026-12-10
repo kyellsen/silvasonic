@@ -15,9 +15,12 @@ Usage:
     python3 scripts/test.py all           # all non-HW tests (unit+int+system+smoke+e2e)
 """
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
+from collections.abc import Callable, MutableMapping
 from pathlib import Path
 
 from common import (
@@ -42,10 +45,53 @@ INTEGRATION_WORKERS = int(os.environ.get("SILVASONIC_INTEGRATION_WORKERS", "6"))
 # socket becomes a bottleneck (60s read timeouts on the API).
 SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
 
+# Pin native linear-algebra thread pools to 1 thread per xdist worker when unset.
+BLAS_ENV_DEFAULTS: dict[str, str] = {
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+}
+
+
+def tier_dirs(tier: str, root: Path | None = None) -> list[str]:
+    """Return the explicit test directories holding ``tier`` tests, relative to ``root``.
+
+    ``scripts/tier_scan.py`` enforces a 1:1 mapping between each test's tier
+    marker and its directory (``tests/<tier>``, ``packages/*/tests/<tier>``,
+    ``services/*/tests/<tier>``), so passing these paths avoids collecting and
+    deselecting every other tier.
+    """
+    base = PROJECT_ROOT if root is None else root
+    candidates: list[Path] = [
+        base / "tests" / tier,
+        *sorted((base / "packages").glob(f"*/tests/{tier}")),
+        *sorted((base / "services").glob(f"*/tests/{tier}")),
+    ]
+    return [path.relative_to(base).as_posix() for path in candidates if path.is_dir()]
+
+
+def configure_blas_env(env: MutableMapping[str, str] | None = None) -> None:
+    """Pin OpenBLAS and OpenMP thread pools to 1 thread per worker when unset.
+
+    Under pytest-xdist, unpinned BLAS spawns one thread per host core inside
+    every worker, oversubscribing CPU on NumPy/SciPy unit tests.
+    """
+    target: MutableMapping[str, str] = os.environ if env is None else env
+    for key, value in BLAS_ENV_DEFAULTS.items():
+        if not target.get(key):
+            target[key] = value
+
+
+def _cov_flags(cov: bool) -> list[str]:
+    """Return pytest coverage flags when ``cov`` is enabled, else disable pytest-cov."""
+    if cov:
+        return [*discover_cov_args(), "--cov-report=term-missing"]
+    return ["-p", "no:cov"]
+
 
 def _pytest(marker: str, cmd: list[str]) -> int:
     """Run pytest with the given command and return the exit code."""
     configure_podman_env()
+    configure_blas_env()
     print_header(f"Running tests: {marker}")
     result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
@@ -55,30 +101,33 @@ def _pytest(marker: str, cmd: list[str]) -> int:
     return result.returncode
 
 
-def cmd_unit() -> list[str]:
+def cmd_unit(*, cov: bool = False) -> list[str]:
     """Build the pytest command for unit tests."""
     return [
         "uv",
         "run",
         "pytest",
+        *tier_dirs("unit"),
         "-m",
         "unit",
         "-n",
         str(UNIT_WORKERS),
+        "--dist",
+        "loadfile",
         "--tb=short",
         "-q",
         "-rs",
-        *discover_cov_args(),
-        "--cov-report=term-missing",
+        *_cov_flags(cov),
     ]
 
 
-def cmd_integration() -> list[str]:
+def cmd_integration(*, cov: bool = False) -> list[str]:
     """Build the pytest command for integration tests."""
     return [
         "uv",
         "run",
         "pytest",
+        *tier_dirs("integration"),
         "-m",
         "integration",
         "-n",
@@ -86,8 +135,7 @@ def cmd_integration() -> list[str]:
         "--tb=short",
         "-q",
         "-rs",
-        *discover_cov_args(),
-        "--cov-report=term-missing",
+        *_cov_flags(cov),
     ]
 
 
@@ -97,6 +145,7 @@ def cmd_smoke() -> list[str]:
         "uv",
         "run",
         "pytest",
+        *tier_dirs("smoke"),
         "-m",
         "smoke",
         "-p",
@@ -105,6 +154,7 @@ def cmd_smoke() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
@@ -116,6 +166,7 @@ def cmd_system() -> list[str]:
         "uv",
         "run",
         "pytest",
+        *tier_dirs("system"),
         "-m",
         "system",
         "-n",
@@ -126,6 +177,7 @@ def cmd_system() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
@@ -137,6 +189,7 @@ def cmd_system_hw_auto() -> list[str]:
         "uv",
         "run",
         "pytest",
+        *tier_dirs("system"),
         "-m",
         "system_hw_auto",
         "-p",
@@ -145,6 +198,7 @@ def cmd_system_hw_auto() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
@@ -156,6 +210,7 @@ def cmd_system_hw_manual() -> list[str]:
         "uv",
         "run",
         "pytest",
+        *tier_dirs("system"),
         "-m",
         "system_hw_manual",
         "-s",  # Disable capture — interactive input() in hot-plug tests
@@ -165,6 +220,7 @@ def cmd_system_hw_manual() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
@@ -176,6 +232,7 @@ def cmd_system_hw_all() -> list[str]:
         "uv",
         "run",
         "pytest",
+        *tier_dirs("system"),
         "-m",
         "system_hw_auto or system_hw_manual",
         "-s",  # Disable capture — interactive input() in hot-plug tests
@@ -185,6 +242,7 @@ def cmd_system_hw_all() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
@@ -196,6 +254,7 @@ def cmd_e2e() -> list[str]:
         "uv",
         "run",
         "pytest",
+        *tier_dirs("e2e"),
         "-m",
         "e2e",
         "-p",
@@ -204,17 +263,20 @@ def cmd_e2e() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
 
 
-def cmd_test() -> list[str]:
+def cmd_test(*, cov: bool = False) -> list[str]:
     """Build the pytest command for quick dev tests (unit + integration)."""
     return [
         "uv",
         "run",
         "pytest",
+        *tier_dirs("unit"),
+        *tier_dirs("integration"),
         "-m",
         "unit or integration",
         "-n",
@@ -222,8 +284,7 @@ def cmd_test() -> list[str]:
         "--tb=short",
         "-q",
         "-rs",
-        *discover_cov_args(),
-        "--cov-report=term-missing",
+        *_cov_flags(cov),
     ]
 
 
@@ -243,6 +304,7 @@ def cmd_all() -> list[str]:
         'addopts="--import-mode=importlib"',
         "--override-ini",
         "timeout=120",
+        "--durations=10",
         "--tb=short",
         "-v",
     ]
@@ -269,14 +331,14 @@ def cmd_cov_all() -> list[str]:
 # ── Public API for check.py / ci.py ──────────────────────────────────
 
 
-def run_unit() -> int:
+def run_unit(*, cov: bool = False) -> int:
     """Run unit tests. Returns exit code."""
-    return _pytest("Unit", cmd_unit())
+    return _pytest("Unit", cmd_unit(cov=cov))
 
 
-def run_integration() -> int:
+def run_integration(*, cov: bool = False) -> int:
     """Run integration tests. Returns exit code."""
-    return _pytest("Integration", cmd_integration())
+    return _pytest("Integration", cmd_integration(cov=cov))
 
 
 def run_smoke() -> int:
@@ -468,13 +530,15 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
-def run_test() -> int:
+def run_test(*, cov: bool = False) -> int:
     """Run quick dev tests (unit + integration). Returns exit code."""
-    return _pytest("Test", cmd_test())
+    return _pytest("Test", cmd_test(cov=cov))
 
 
-def run_all() -> int:
+def run_all(*, cov: bool = False) -> int:
     """Run all non-HW tests (unit+int+system+smoke+e2e). Returns exit code."""
+    if cov:
+        return run_cov_all()
     return _pytest("All", cmd_all())
 
 
@@ -485,7 +549,7 @@ def run_cov_all() -> int:
 
 # ── CLI entry point ───────────────────────────────────────────────────────────
 
-SUITES = {
+SUITES: dict[str, Callable[[], int]] = {
     "unit": run_unit,
     "integration": run_integration,
     "int": run_integration,
@@ -500,19 +564,32 @@ SUITES = {
     "cov-all": run_cov_all,
 }
 
+_COV_SUITES: dict[str, Callable[..., int]] = {
+    "unit": run_unit,
+    "integration": run_integration,
+    "int": run_integration,
+    "test": run_test,
+    "all": run_all,
+}
+
 
 def main() -> None:
     """Run a test suite by name from CLI arguments."""
     ensure_initialized()
     configure_podman_env()
+    configure_blas_env()
 
-    if len(sys.argv) < 2 or sys.argv[1] not in SUITES:
+    args = sys.argv[1:]
+    cov = "--cov" in args
+    positional = [arg for arg in args if arg != "--cov"]
+
+    if len(positional) != 1 or positional[0] not in SUITES:
         valid = ", ".join(SUITES.keys())
-        print_error(f"Usage: python3 scripts/test.py <{valid}>")
+        print_error(f"Usage: python3 scripts/test.py <{valid}> [--cov]")
         sys.exit(2)
 
-    suite = sys.argv[1]
-    exit_code = SUITES[suite]()
+    suite = positional[0]
+    exit_code = _COV_SUITES[suite](cov=cov) if suite in _COV_SUITES else SUITES[suite]()
     sys.exit(exit_code)
 
 
