@@ -401,3 +401,90 @@ class TestFetchRelease:
         assert "commit" in payload["error"].lower()
         assert not (dest.exists() and list(dest.glob("*.tar.zst")))
         assert hasattr(fetch_release, "main")
+
+    def test_refuses_ambiguous_short_commit_prefix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commit_a = "abcdef0111111111111111111111111111111111"
+        commit_b = "abcdef0222222222222222222222222222222222"
+        tb_a = _make_valid_tarball(tmp_path, commit=commit_a, arch="arm64")
+        tb_b = _make_valid_tarball(tmp_path, commit=commit_b, arch="arm64")
+        bin_dir, log_file = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 6001,
+                    "headSha": commit_a,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:20:00Z",
+                },
+                {
+                    "databaseId": 6002,
+                    "headSha": commit_b,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:25:00Z",
+                },
+            ],
+            artifacts_by_name={
+                f"silvasonic-release-{commit_a}-arm64": tb_a,
+                f"silvasonic-release-{commit_b}-arm64": tb_b,
+            },
+        )
+        dest = tmp_path / "releases"
+
+        code, payload = _run_fetch(bin_dir, ["abcdef0", "--output-dir", str(dest)], monkeypatch)
+
+        assert code != 0
+        assert payload["ok"] is False
+        assert "ambiguous" in payload["error"].lower()
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        assert not any(c[:2] == ["run", "download"] for c in calls)
+
+    @pytest.mark.parametrize("mutation", ["forbidden_kind", "missing_built_at", "empty_contracts"])
+    def test_refuses_schema_invalid_manifest_kind_and_required_fields(
+        self, tmp_path: Path, mutation: str
+    ) -> None:
+        commit = "4444444455555555666666667777777788888888"
+        payload = b"\x7fELFvalid"
+        manifest: dict[str, Any] = {
+            "contract_version": 1,
+            "version": "0.13.0",
+            "commit": commit,
+            "built_at": "2026-12-10T14:00:00Z",
+            "target_arch": "aarch64",
+            "target_os": "debian-13",
+            "contracts": {"release-manifest": "1.0.0"},
+            "artifacts": [
+                {
+                    "path": "bin/silvasonic-recorder",
+                    "kind": "binary",
+                    "size_bytes": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "executable": True,
+                }
+            ],
+        }
+        if mutation == "forbidden_kind":
+            manifest["artifacts"][0]["kind"] = "polkit_rule"
+        elif mutation == "missing_built_at":
+            del manifest["built_at"]
+        elif mutation == "empty_contracts":
+            manifest["contracts"] = {}
+
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for name, data in (
+                ("bin/silvasonic-recorder", payload),
+                ("manifest.json", json.dumps(manifest).encode("utf-8")),
+            ):
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                info.mode = 0o644
+                tf.addfile(info, io.BytesIO(data))
+        tb = tmp_path / f"silvasonic-0.13.0+{commit[:8]}-linux-arm64.tar.zst"
+        tb.write_bytes(build_release._compress_zstd(tar_buf.getvalue()))
+
+        with pytest.raises(fetch_release.FetchReleaseError):
+            fetch_release.verify_tarball_manifest(tb, expected_commit=commit)
