@@ -26,8 +26,8 @@
           "type": "string"
         },
         "source_url": {
-          "description": "Pinned HTTPS URL fetched during station installation",
-          "pattern": "^https://.+",
+          "description": "Pinned HTTPS URL fetched during station installation (printable ASCII without whitespace or newlines)",
+          "pattern": "^https://[!-~]+$",
           "title": "Source Url",
           "type": "string"
         },
@@ -124,7 +124,7 @@
   "properties": {
     "version": {
       "description": "Semantic version of this release bundle (e.g. '0.13.0', '0.13.0-rc.1')",
-      "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
       "title": "Version",
       "type": "string"
     },
@@ -164,7 +164,7 @@
     },
     "contracts": {
       "additionalProperties": {
-        "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+        "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
         "type": "string"
       },
       "description": "Map of contract name to semantic version supported by this release",
