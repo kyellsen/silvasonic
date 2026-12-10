@@ -487,6 +487,45 @@ class TestStalledMicrophone:
         assert alert["params"]["resolution"] == "recording"
         assert 2950 <= alert["params"]["duration_s"] <= 3010
 
+    async def test_stall_duration_not_understated_when_last_segment_at_pauses_during_hold(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Round 3 Finding 3: single recovery segment followed by pause keeps 21 min duration."""
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        outbox.take()
+
+        # 1 min later (21 min since pre-stall segment), mic 0 writes one segment and pauses
+        # for the entire 10-minute resolve hold while the station keeps reporting every minute.
+        clock.advance(minutes=1)
+        recovery_seg = clock()
+        mics = copy.deepcopy(example["microphones"])
+        mics[0]["recording"]["last_segment_at"] = iso(recovery_seg)
+        mics[1]["recording"]["last_segment_at"] = iso(clock() - FRESH)
+        await fleet.report(station, microphones=mics)
+        await watch.run_once()
+
+        for _ in range(10):
+            clock.advance(minutes=1)
+            mics[1]["recording"]["last_segment_at"] = iso(clock() - FRESH)
+            await fleet.report(station, microphones=mics)
+            await watch.run_once()
+
+        [message] = outbox.take()
+        assert "It recorded nothing for 21 min" in message.body
+        [alert] = await _alerts(client)
+        assert alert["state"] == "resolved"
+        assert alert["params"]["resolution"] == "recording"
+        assert alert["params"]["duration_s"] == 21 * 60
+
     async def test_two_microphones_stall_and_recover_separately(
         self,
         client: httpx.AsyncClient,
