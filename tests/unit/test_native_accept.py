@@ -12,6 +12,7 @@ import ast
 import datetime as dt
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 import sqlite3
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -1183,7 +1185,7 @@ class TestNativeAcceptRecorder:
         assert _check_map(out)["window_segments_and_journal"]["ok"] is True
 
     def test_soak_detects_inter_round_restart_and_subtracts_window_from_interval(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         env = _FakeStationEnv(tmp_path, start_count=1, n_restarts=0)
         t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
@@ -1237,30 +1239,56 @@ class TestNativeAcceptRecorder:
         assert out["totals"]["restarts"] >= 1
         assert _check_map(out["rounds"][1])["stability_and_memory"]["ok"] is False
 
-        # Verify soak cadence subtracts round window duration from --soak-interval
-        # (so --window 120 --soak-interval 300 repeats every 5 min, not 7 min).
+        # Verify soak cadence subtracts round window duration from --soak-interval using the
+        # real production defaults (--window 120, --soak-interval 300 -> 180 s inter-round sleep,
+        # never 300 s) with a deterministic fake clock (zero wall-clock flake).
         env2 = _FakeStationEnv(tmp_path / "cadence", start_count=1, n_restarts=0)
-        cadence_start = time.monotonic()
-        _, _ = env2.run_accept(
+        spec = importlib.util.spec_from_file_location("silvasonic_native_accept", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        fake_now = [1000.0]
+        sleeps: list[float] = []
+
+        def _fake_monotonic() -> float:
+            return fake_now[0]
+
+        def _fake_sleep(secs: float) -> None:
+            sleeps.append(secs)
+            fake_now[0] += secs
+
+        monkeypatch.setattr(
+            accept_mod,
+            "time",
+            types.SimpleNamespace(
+                monotonic=_fake_monotonic,
+                sleep=_fake_sleep,
+                time=time.time,
+            ),
+        )
+        monkeypatch.setenv("PATH", f"{env2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        accept_mod.main(
             [
+                "--root",
+                str(env2.root),
                 "--window",
-                "0.50",
+                "120",
                 "--soak",
-                "0.001",
+                "1",
                 "--soak-interval",
-                "0.55",
+                "300",
                 "--soak-rounds",
                 "2",
                 "--index-grace",
                 "999999999",
             ]
         )
-        cadence_elapsed = time.monotonic() - cadence_start
-        # Fixed cadence: ~0.50 + 0.05 + 0.50 = 1.05s (+ startup ~0.15s < 1.50s);
-        # broken sleep(0.55) after window: >= 0.50 + 0.55 + 0.50 = 1.55s+.
-        assert cadence_elapsed < 1.50, (
-            f"soak cadence did not subtract window: {cadence_elapsed:.2f}s"
-        )
+        # Round 1 sleeps 120s window, then sleeps 180s (300 - 120) so round 2 starts at +300s (5m),
+        # then round 2 sleeps 120s window — NEVER sleeping a full 300s after a 120s window!
+        assert sleeps == [120.0, 180.0, 120.0], sleeps
 
     def test_fault_config_remove_requires_finalised_segment_and_5s_default_timeout(
         self, tmp_path: Path
