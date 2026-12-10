@@ -53,3 +53,24 @@ export function highestAlertSeverity(
   }
   return hasWarning ? "warning" : "info";
 }
+
+type RecoveryListener = () => void;
+
+const recoveryListeners = new Set<RecoveryListener>();
+
+/**
+ * Registers a listener called when Overview clears its whole-page unreachable
+ * notice so independent shell chrome (the header notifications bell) can
+ * refresh immediately instead of waiting for its own 30 s timer.
+ */
+export function subscribeOverviewRecovered(listener: RecoveryListener): () => void {
+  recoveryListeners.add(listener);
+  return () => {
+    recoveryListeners.delete(listener);
+  };
+}
+
+/** Notifies listeners that Overview has recovered from its unreachable state. */
+export function notifyOverviewRecovered(): void {
+  for (const listener of recoveryListeners) listener();
+}

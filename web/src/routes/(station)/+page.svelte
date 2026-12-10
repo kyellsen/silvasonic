@@ -15,6 +15,7 @@ import StaleLine from "#lib/components/StaleLine.svelte";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
 import AlertsStrip from "#lib/overview/AlertsStrip.svelte";
+import { notifyOverviewRecovered } from "#lib/overview/alerts.ts";
 import Glance from "#lib/overview/Glance.svelte";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import LatestDetections from "#lib/overview/LatestDetections.svelte";
@@ -25,6 +26,7 @@ import {
   EdgeCooldown,
   hasFreshLiveState,
   hasResolvedOverviewState,
+  hasStuckLiveState,
   isOverviewUnreachable,
 } from "#lib/overview/unreachable.ts";
 import { m } from "#lib/paraglide/messages.js";
@@ -130,7 +132,12 @@ $effect(() => {
   const now = range.now.getTime();
   untrack(() => {
     const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
-    if (how) load(how);
+    if (how) {
+      load(how);
+      if (showUnreachable && hasStuckLiveState([station.status.state, station.sync.state])) {
+        void station.refresh();
+      }
+    }
   });
 });
 
@@ -208,6 +215,28 @@ $effect(() => {
   });
 });
 
+// When Overview exits its whole-page unreachable notice, tell the header bell
+// to refresh immediately and, as a bounded safety net, refresh any live
+// singletons that are still stuck unreachable. Reads only `showUnreachable`,
+// never the live queries that `station.refresh()` writes.
+const liveAfterRecovery = new EdgeCooldown(REFRESH_MS);
+let wasUnreachable = false;
+$effect(() => {
+  const unreachable = showUnreachable;
+  untrack(() => {
+    const exited = wasUnreachable && !unreachable;
+    wasUnreachable = unreachable;
+    const stuckLive =
+      !station.status.pending &&
+      !station.sync.pending &&
+      hasStuckLiveState([station.status.state, station.sync.state]);
+    const refreshLive = liveAfterRecovery.trigger(!unreachable, Date.now(), exited && stuckLive);
+    if (!exited) return;
+    notifyOverviewRecovered();
+    if (refreshLive) void station.refresh();
+  });
+});
+
 // Keep storage and open alerts refreshed alongside live status so stale
 // detection never leaves an old green state mark on screen when the station
 // stops answering; while the whole page is unreachable, retry every overview
@@ -217,6 +246,9 @@ $effect(() => {
     if (document.visibilityState !== "visible") return;
     if (showUnreachable) {
       load("again");
+      if (hasStuckLiveState([station.status.state, station.sync.state])) {
+        void station.refresh();
+      }
       return;
     }
     void storage.refresh((signal) => call(api.GET("/storage", { signal })));

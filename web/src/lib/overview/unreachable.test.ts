@@ -4,6 +4,7 @@ import {
   EdgeCooldown,
   hasFreshLiveState,
   hasResolvedOverviewState,
+  hasStuckLiveState,
   isOverviewUnreachable,
 } from "./unreachable.ts";
 
@@ -107,6 +108,22 @@ describe("hasFreshLiveState", () => {
     expect(hasFreshLiveState([UNREACHABLE, UNAVAILABLE])).toBe(false);
     expect(hasFreshLiveState([LOADING, STALE_OK])).toBe(false);
     expect(hasFreshLiveState([])).toBe(false);
+  });
+});
+
+describe("hasStuckLiveState", () => {
+  it("is true when any live singleton is unreachable or stale-unreachable", () => {
+    expect(hasStuckLiveState([UNREACHABLE, OK])).toBe(true);
+    expect(hasStuckLiveState([OK, STALE_OK])).toBe(true);
+    expect(hasStuckLiveState([STALE_OK, UNAVAILABLE])).toBe(true);
+  });
+
+  it("is false when live singletons are fresh ok, loading, unavailable, or API problems", () => {
+    expect(hasStuckLiveState([OK, OK])).toBe(false);
+    expect(hasStuckLiveState([OK, LOADING])).toBe(false);
+    expect(hasStuckLiveState([PROBLEM, STALE_PROBLEM_OK])).toBe(false);
+    expect(hasStuckLiveState([UNAVAILABLE])).toBe(false);
+    expect(hasStuckLiveState([])).toBe(false);
   });
 });
 
