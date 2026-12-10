@@ -1,0 +1,23 @@
+{
+  "revision": 1,
+  "instance_id": "19f7-0003-port1-3.2",
+  "profile_slug": "rode_nt_usb",
+  "workspace_name": "rode-nt-usb-p1d3d2",
+  "device": {
+    "kind": "usb_port",
+    "usb_vendor_id": "19f7",
+    "usb_product_id": "0003",
+    "usb_bus_path": "1-3.2"
+  },
+  "audio": {
+    "sample_rate_hz": 48000,
+    "channels": 2,
+    "sample_format": "S16LE"
+  },
+  "stream": {
+    "raw_enabled": true,
+    "processed_enabled": false,
+    "segment_duration_s": 30
+  },
+  "output_format": "wav"
+}

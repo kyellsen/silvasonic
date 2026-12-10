@@ -1,0 +1,13 @@
+{
+  "revision": 1,
+  "instance_id": "alsa-card0",
+  "profile_slug": "generic_usb",
+  "workspace_name": "generic-usb-c000",
+  "device": {
+    "kind": "alsa",
+    "alsa_device": "hw:0,0"
+  },
+  "audio": {
+    "sample_rate_hz": 48000
+  }
+}

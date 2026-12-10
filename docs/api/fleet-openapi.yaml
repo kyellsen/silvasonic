@@ -47,17 +47,19 @@ info:
     ## Server and stations at different versions
 
     A server and its stations are updated at different times, so the
-    server takes the report of every station version before its own. A
-    field that joins a report, in the envelope or in a station document it
-    carries, is optional or has a default: required, it would make the
-    server refuse every station not yet updated (`422`), and each of them
-    would fall silent. A test replays a frozen report of every station
-    version (`services/fleet/tests/fixtures/reports/`) and fails on such a
-    field. A part a station serves in a shape this contract does not know
-    is left out of its report (`null`), not sent for the server to refuse.
-    The other direction does not hold: a newer station may report a value
-    that a closed enum of an older server does not list, so the server is
-    updated before its stations.
+    server accepts both the current and the previous report protocol major
+    version (`protocol_version`: `N` and `N - 1`; omitted counts as `1`).
+    Within a major version, additions are optional fields with defaults and
+    nothing is removed: a required addition would make the server refuse
+    every station not yet updated (`422`), and each of them would fall
+    silent. A test replays a frozen report of every station version
+    (`services/fleet/tests/fixtures/reports/`) and fails on such a field.
+    A part a station serves in a shape this contract does not know is left
+    out of its report (`null`), not sent for the server to refuse. Stations
+    only ever connect outwards (`POST /reports`). The other direction does
+    not hold: a newer station may report a value that a closed enum of an
+    older server does not list, so the server is updated before its
+    stations.
 
     ## Maturity and roles
 
@@ -385,6 +387,11 @@ components:
         there, from the reporter's memory if need be.
       required: [id, sent_at, station, status, microphones, storage, detection_timeline, dropped_count]
       properties:
+        protocol_version:
+          type: integer
+          minimum: 1
+          default: 1
+          description: Fleet report protocol major version. Optional for stations predating this field (treated as 1). The fleet server accepts the current and the previous protocol version.
         id: {$ref: 'openapi.yaml#/components/schemas/Uuid', description: Chosen by the station. A report delivered twice has no second effect.}
         sent_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: The station clock when the report was sent}
         station:

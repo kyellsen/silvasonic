@@ -25,7 +25,16 @@ from .microphones import (
     ProcessingConfig,
     StreamConfig,
 )
-from .recorder import RecorderRuntimeConfig
+from .recorder import (
+    AlsaDeviceSelector,
+    DeviceSelector,
+    RecorderConfig,
+    RecorderRuntimeConfig,
+    UsbPortSelector,
+    UsbSerialSelector,
+)
+from .release import ModelAsset, ReleaseArtifact, ReleaseManifest
+from .segment_journal import SegmentJournalEntry
 from .settings import (
     AuthDefaults,
     BirdnetSettings,
@@ -37,6 +46,7 @@ from .settings import (
 )
 
 __all__ = [
+    "AlsaDeviceSelector",
     "AnalysisState",
     "AudioConfig",
     "AuthDefaults",
@@ -45,18 +55,26 @@ __all__ = [
     "BatsDetectionDetails",
     "BatsSettings",
     "BirdnetSettings",
+    "DeviceSelector",
     "DriveConfig",
     "MicrophoneProfile",
+    "ModelAsset",
     "ProcessingConfig",
+    "RecorderConfig",
     "RecorderRuntimeConfig",
     "RecordingSettings",
+    "ReleaseArtifact",
+    "ReleaseManifest",
     "S3Config",
     "SFTPConfig",
+    "SegmentJournalEntry",
     "StationSettings",
     "StorageSettings",
     "StreamConfig",
     "SyncSettings",
     "TimeWindow",
+    "UsbPortSelector",
+    "UsbSerialSelector",
     "WebDAVConfig",
     "validate_rclone_config",
 ]

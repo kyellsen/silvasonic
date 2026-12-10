@@ -1,0 +1,13 @@
+{
+  "name": "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001.flac",
+  "stream": "raw",
+  "started_at": "2027-01-01T06:30:10Z",
+  "sample_rate_hz": 384000,
+  "channels": 1,
+  "frames": 3840000,
+  "duration_s": 10.0,
+  "size_bytes": 4192840,
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "gap_before_s": -0.5,
+  "run_id": "1a2b3c4d"
+}

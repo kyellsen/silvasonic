@@ -1,0 +1,12 @@
+{
+  "service": "api",
+  "instance_id": "api",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "ok",
+    "components": {}
+  },
+  "activity": "running",
+  "meta": {},
+  "interval_s": 0
+}
