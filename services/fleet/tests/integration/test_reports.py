@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -1068,7 +1068,7 @@ class TestWhatOneTokenMaySend:
 def _alert_item(
     *,
     code: str = "storage.critical",
-    params: dict[str, Any] | None = None,
+    params: Mapping[str, Any] | None = None,
     alert_id: str | None = None,
     severity: str = "critical",
     subject: dict[str, str] | None = None,
@@ -1079,7 +1079,7 @@ def _alert_item(
         "severity": severity,
         "state": "active",
         "subject": subject,
-        "params": {} if params is None else params,
+        "params": {} if params is None else dict(params),
         "raised_at": "2027-01-01T06:25:00Z",
         "acknowledged_at": None,
         "acknowledged_by": None,
@@ -1275,7 +1275,7 @@ class TestAlertIntakeBounds:
         key_len: int,
         kept: bool,
     ) -> None:
-        params = {"k" * key_len: 1}
+        params: dict[str, Any] = {"k" * key_len: 1}
         report = build_report(example, clock(), alerts=[_alert_item(params=params)])
 
         response = await client.post(REPORTS, json=report, headers=bearer(secret))

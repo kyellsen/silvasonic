@@ -1,6 +1,6 @@
 # ADR-0047: Fleet Stage 1 — Stations Report Their Status
 
-> **Status:** Accepted • **Date:** 2026-12-05 • **Accepted by Kyell on 2026-12-06** (Console from tailnet only, server on `brain` as Podman Quadlet); **updated 2026-12-09** (station critical alerts forwarded as Phase 6b, alarm channel `ntfy` + e-mail; outside watcher remains open) • **Decides what [ADR-0034](0034-authentication-and-authorization.md) and [ADR-0038](0038-connection-classes-and-upload-path.md) left open:** how a station proves its identity to a fleet server • **Stage 2 public fleet identity & tenancy:** [ADR-0050](0050-fleet-platform-identity-and-tenancy.md)
+> **Status:** Accepted • **Date:** 2026-12-05 • **Accepted by Kyell on 2026-12-06** (Console from tailnet only, server on `brain` as Podman Quadlet); **updated 2026-12-09** (station critical alerts forwarded as Phase 6b, alarm channel `ntfy` + e-mail; outside watcher remains open); **updated 2026-12-10** (alert resolve hold, per-code push budget, intake bounds, unified two-witness `recording.stalled`, resolved alerts kept without limit) • **Decides what [ADR-0034](0034-authentication-and-authorization.md) and [ADR-0038](0038-connection-classes-and-upload-path.md) left open:** how a station proves its identity to a fleet server • **Stage 2 public fleet identity & tenancy:** [ADR-0050](0050-fleet-platform-identity-and-tenancy.md)
 
 ## 1. Context & Problem
 
