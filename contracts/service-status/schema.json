@@ -9,33 +9,27 @@
   "properties": {
     "service": {
       "description": "Canonical service name (e.g. 'recorder', 'controller', 'processor', 'api')",
-      "minLength": 1,
       "title": "Service",
       "type": "string"
     },
     "instance_id": {
-      "description": "Unique service instance identifier; matches its /run/silvasonic/ subdirectory",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Unique service instance identifier; status file writers require a safe /run/silvasonic/ subdirectory name (silvasonic.core.runtime_status.status_dir_name)",
       "title": "Instance Id",
       "type": "string"
     },
     "timestamp": {
       "description": "Unix epoch timestamp in seconds when this status document was written",
-      "minimum": 0.0,
       "title": "Timestamp",
       "type": "number"
     },
     "health": {
       "additionalProperties": true,
-      "description": "Service health object, conventionally containing 'status' ('ok', 'degraded', or 'error') and per-component entries under 'components'",
+      "description": "Service health object emitted by HealthMonitor.get_status(): 'status' ('ok' or 'error'), 'live' (bool), and per-component entries under 'components' ({'healthy': bool, 'details': str, 'required': bool})",
       "title": "Health",
       "type": "object"
     },
     "activity": {
       "description": "Current high-level activity label (e.g. 'recording', 'running', 'idle')",
-      "minLength": 1,
       "title": "Activity",
       "type": "string"
     },
@@ -48,7 +42,7 @@
     "interval_s": {
       "anyOf": [
         {
-          "exclusiveMinimum": 0.0,
+          "exclusiveMinimum": 0,
           "type": "number"
         },
         {
