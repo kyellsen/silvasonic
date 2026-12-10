@@ -206,17 +206,20 @@ async def accept_report(
 
     clock_offset_s = (now - report.sent_at).total_seconds()
     state = report_state(report, clock_offset_s=clock_offset_s, stalled_after=stalled_after)
-    if station is None:
+    is_new_station = station is None
+    if is_new_station:
         station = models.Station(id=station_id, first_report_at=now)
         session.add(station)
+    assert station is not None
     station.name = report.station.name
     station.last_report_at = now
     station.last_sent_at = report.sent_at
     station.clock_offset_s = clock_offset_s
     station.report_state = state
     station.report = document
-    # The station row must exist before the rows that refer to it.
-    await session.flush()
+    if is_new_station:
+        # The station row must exist before the rows that refer to it.
+        await session.flush()
 
     token.station_id = station_id
     token.last_used_at = now
