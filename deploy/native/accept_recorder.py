@@ -2525,9 +2525,35 @@ def _run_main(args: argparse.Namespace) -> int:
     return EXIT_OK if all_ok else EXIT_FAIL
 
 
+def _validate_window_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[dt.datetime | None, dt.datetime | None]:
+    """Validate ``--window-start`` and ``--window-end`` at CLI parse time (exit 2 on error)."""
+    if (args.window_start is None) != (args.window_end is None):
+        parser.error("--window-start and --window-end must be supplied together")
+    if args.window_start is None:
+        return None, None
+    try:
+        parsed_start = _parse_iso_utc(args.window_start)
+    except ValueError as exc:
+        parser.error(f"invalid --window-start timestamp {args.window_start!r}: {exc}")
+    try:
+        parsed_end = _parse_iso_utc(args.window_end)
+    except ValueError as exc:
+        parser.error(f"invalid --window-end timestamp {args.window_end!r}: {exc}")
+    if parsed_end <= parsed_start:
+        parser.error(
+            f"--window-end ({args.window_end}) must be strictly after "
+            f"--window-start ({args.window_start})"
+        )
+    return parsed_start, parsed_end
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint printing one JSON object and exiting 0 on pass, 1 on fail."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _validate_window_args(parser, args)
     try:
         return _run_main(args)
     except Exception as exc:
