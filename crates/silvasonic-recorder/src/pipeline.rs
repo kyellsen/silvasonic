@@ -1025,6 +1025,7 @@ fn run_writer_loop(
         }
         health.set_ring_metrics(consumer.fill_percent(), consumer.dropped_samples());
 
+        let mut handled_gap = false;
         while let Some(&front) = pending_gaps.front() {
             if front.at_sample <= consumed_samples {
                 let mut combined = pending_gaps.pop_front().unwrap();
@@ -1048,9 +1049,14 @@ fn run_writer_loop(
                     &mut raw_gap,
                     &mut proc_gap,
                 )?;
+                handled_gap = true;
             } else {
                 break;
             }
+        }
+        if handled_gap {
+            // Re-observe buffered_samples() and drain any gaps that arrived while flushing.
+            continue;
         }
 
         if avail_samples < cap_ch {
@@ -1081,12 +1087,15 @@ fn run_writer_loop(
             continue;
         }
 
+        // Never pop beyond `avail_samples` observed before draining `pop_gap()`:
+        // any sample pushed later may follow a gap not yet in `pending_gaps`.
+        let bounded_avail = batch_samples.min(avail_samples);
         let max_to_pop = match pending_gaps.front() {
             Some(gap) if gap.at_sample > consumed_samples => {
                 let until_gap = (gap.at_sample - consumed_samples) as usize;
-                batch_samples.min(until_gap)
+                bounded_avail.min(until_gap)
             }
-            _ => batch_samples,
+            _ => bounded_avail,
         };
         let got = consumer.pop_into_i32(&mut raw_in, max_to_pop, cap_ch);
         if got == 0 {
