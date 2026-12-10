@@ -260,6 +260,25 @@ class TestHangingAndFailingLookups:
         assert task.pending == ()
         assert task.running
 
+    async def test_failed_lookup_is_retried_on_next_enqueue_in_event_driven_mode(
+        self, task: EnrichmentTask, enrichment_io: SimpleNamespace
+    ) -> None:
+        """Event-driven single-analyzer mode preserves E-5 immediate retry on next detection."""
+        enrichment_io.lookup.side_effect = [
+            RuntimeError("unexpected"),
+            WikiEnrichmentResult(settled=True),
+        ]
+        pauses = _Pauses()
+        with patch("silvasonic.core.enrichment.enrichment_task.asyncio.sleep", new=pauses):
+            task.start()
+            task.enqueue({BLACKBIRD})
+            await _settle()
+            assert enrichment_io.lookup.await_count == 1
+
+            task.enqueue({BLACKBIRD})
+            await _settle()
+            assert enrichment_io.lookup.await_count == 2
+
     async def test_dead_task_is_reported_and_still_takes_labels(
         self, task: EnrichmentTask, enrichment_io: SimpleNamespace
     ) -> None:
