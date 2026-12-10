@@ -8,6 +8,7 @@ always ``min(token.role, user.role)`` on every verification.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 import uuid
@@ -202,19 +203,21 @@ async def revoke_user_tokens(
     return int(result.rowcount or 0)
 
 
-def _write_secret_file(path: Path, secret: str) -> None:
-    """Atomically write *secret* to *path* with mode ``0600``."""
+def _stage_secret_file(path: Path, secret: str) -> str:
+    """Write *secret* to a mode ``0600`` temporary file beside *path* and return its path."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".token.")
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(secret + "\n")
-        os.replace(tmp_name, path)
+            handle.flush()
+            os.fsync(handle.fileno())
     except BaseException:
-        if os.path.exists(tmp_name):
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
+    return tmp_name
 
 
 async def issue_fleet_agent_token(
@@ -225,32 +228,40 @@ async def issue_fleet_agent_token(
 ) -> str:
     """Issue a fresh station-owned read-only ``viewer`` token for ``fleet-agent`` (ADR-0034 §5.2).
 
-    Replaces any previous station-owned ``fleet-agent`` token in a single
-    transaction and writes the secret to *token_path* (mode ``0600``).  Returns
-    the raw secret (never logged).
+    Stages the mode ``0600`` secret file beside *token_path* first so an
+    unwritable runtime directory fails before any SQLite mutation, then replaces
+    any previous station-owned ``fleet-agent`` token in a single transaction and
+    atomically renames the staged file into place.  Returns the raw secret
+    (never logged).
     """
     raw, prefix, token_hash = generate_api_token()
     ts = now or datetime.now(UTC)
-    async with write(writers) as db:
-        await db.execute(
-            delete(ApiToken).where(
-                ApiToken.owner_type == "station",
-                ApiToken.name == FLEET_AGENT_TOKEN_NAME,
+    tmp_name = _stage_secret_file(token_path, raw)
+    try:
+        async with write(writers) as db:
+            await db.execute(
+                delete(ApiToken).where(
+                    ApiToken.owner_type == "station",
+                    ApiToken.name == FLEET_AGENT_TOKEN_NAME,
+                )
             )
-        )
-        db.add(
-            ApiToken(
-                id=uuid7(),
-                name=FLEET_AGENT_TOKEN_NAME,
-                token_hash=token_hash,
-                token_prefix=prefix,
-                owner_type="station",
-                user_id=None,
-                role="viewer",
-                scopes=["read"],
-                created_at=ts,
+            db.add(
+                ApiToken(
+                    id=uuid7(),
+                    name=FLEET_AGENT_TOKEN_NAME,
+                    token_hash=token_hash,
+                    token_prefix=prefix,
+                    owner_type="station",
+                    user_id=None,
+                    role="viewer",
+                    scopes=["read"],
+                    created_at=ts,
+                )
             )
-        )
-    _write_secret_file(token_path, raw)
+        os.replace(tmp_name, token_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
     log.info("api.fleet_agent_token_issued", prefix=prefix, path=str(token_path))
     return raw
