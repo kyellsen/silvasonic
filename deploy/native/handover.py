@@ -65,6 +65,7 @@ _SEGMENT_RE = re.compile(
 )
 _SAMPLE_BYTES: dict[str, int] = {"S16LE": 2, "S24LE": 3, "S32LE": 4}
 _ANALYSIS_RATE_HZ = 48000
+_SQLITE_IN_CHUNK = 500
 
 _PROCESSOR_FLAC_PROBE = (
     "import inspect, soundfile as sf; "
@@ -600,7 +601,11 @@ def _resolve_alsa_status_paths(root: Path, device_cfg: dict[str, Any]) -> list[P
                 elif usb_parent.name != want_bus:
                     continue
                 card_num = card_dir.name.removeprefix("card")
-                return [asound / f"card{card_num}" / "pcm0c" / f"sub{subdev}" / "status"]
+                card_asound = asound / f"card{card_num}"
+                pcm_dirs = sorted(card_asound.glob("pcm*c")) if card_asound.is_dir() else []
+                if pcm_dirs:
+                    return [pcm_dir / f"sub{subdev}" / "status" for pcm_dir in pcm_dirs]
+                return [card_asound / "pcm0c" / f"sub{subdev}" / "status"]
 
     return []
 
@@ -693,12 +698,16 @@ def _any_row_indexed_sqlite(db_path: Path, raw_paths: list[str]) -> str | None:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         try:
             conn.execute("PRAGMA query_only = ON")
-            placeholders = ",".join("?" for _ in raw_paths)
-            row = conn.execute(
-                f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders}) LIMIT 1",
-                raw_paths,
-            ).fetchone()
-            return str(row[0]) if row else None
+            for idx in range(0, len(raw_paths), _SQLITE_IN_CHUNK):
+                batch = raw_paths[idx : idx + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" for _ in batch)
+                row = conn.execute(
+                    f"SELECT raw_path FROM recordings WHERE raw_path IN ({placeholders}) LIMIT 1",
+                    batch,
+                ).fetchone()
+                if row is not None:
+                    return str(row[0])
+            return None
         finally:
             conn.close()
     except sqlite3.Error as _exc:
@@ -816,7 +825,7 @@ def _do_back(
     runtime_dir = _under_root(root, runtime_path)
     workspace_name = _find_workspace_for_mic(data_root_dir, mic_id)
     workspace_dir = data_root_dir / "recorder" / workspace_name if workspace_name else None
-    before_segments = _segment_bounds(workspace_dir) if workspace_dir else []
+    before_segments: list[tuple[dt.datetime, dt.datetime, str]] = []
     actions: list[str] = []
     changed_so_far: list[str] = []
 
@@ -845,6 +854,9 @@ def _do_back(
         if not dry_run:
             _run_tool(["systemctl", "stop", unit])
             changed_so_far.append(f"stopped {unit}")
+            # Snapshot pre-switch segments AFTER the native Recorder has finalised and stopped,
+            # BEFORE re-enabling the container Recorder.
+            before_segments = _segment_bounds(workspace_dir) if workspace_dir else []
 
         actions.append(f"PATCH {api_url}/api/v1/microphones/<uuid> enabled=true")
         if not dry_run:
@@ -868,6 +880,23 @@ def _do_back(
                     "changed_so_far": changed_so_far,
                     "actions": actions,
                 }
+    elif workspace_dir is not None and not dry_run:
+        # In --wait-recording mode (auth-required flow), separate native journaled segments
+        # from any post-switch container segments written after the operator toggled the mic on.
+        all_now = _segment_bounds(workspace_dir)
+        native_names = (
+            {Path(p).name for p in _read_native_journal_raw_paths(workspace_dir, workspace_name)}
+            if workspace_name
+            else set()
+        )
+        native_segs = [seg for seg in all_now if seg[2] in native_names]
+        if native_segs:
+            last_native_start = native_segs[-1][0]
+            before_segments = [
+                seg for seg in all_now if seg[2] in native_names or seg[0] < last_native_start
+            ]
+        else:
+            before_segments = all_now
 
     if dry_run:
         actions.append(f"wait up to {wait_timeout_s:.0f}s for container Recorder to record")
@@ -880,9 +909,12 @@ def _do_back(
             "actions": actions,
         }
 
-    # Wait for container Recorder to be running and recording again.
+    # Wait for container Recorder to be running, recording, and have promoted at least one
+    # post-switch segment file (so switch_gap_s is measured from real files).
+    before_names = {seg[2] for seg in before_segments}
     deadline = time.monotonic() + wait_timeout_s
     container_ready = False
+    after_segments: list[tuple[dt.datetime, dt.datetime, str]] = []
     while time.monotonic() < deadline:
         ws_check = workspace_name or mic_id
         c_running = _container_recorder_running(owner, mic_id, ws_check)
@@ -893,14 +925,19 @@ def _do_back(
                 if item.get("hardware_id") == mic_id:
                     api_recording = (item.get("recording") or {}).get("state") == "recording"
         except ApiAuthRequiredError:
-            # In auth-required mode, accept container running + new segment or active container.
+            # In auth-required mode, accept running container once a post-switch segment arrives.
             api_recording = c_running
         except HandoverError:
             api_recording = False
 
         if c_running and api_recording:
-            container_ready = True
-            break
+            if workspace_dir is None:
+                container_ready = True
+                break
+            after_segments = _segment_bounds(workspace_dir)
+            if any(seg[2] not in before_names for seg in after_segments):
+                container_ready = True
+                break
         time.sleep(0.2)
 
     if not container_ready:
@@ -914,7 +951,8 @@ def _do_back(
             extra={"changed_so_far": changed_so_far, "actions": actions},
         )
 
-    after_segments = _segment_bounds(workspace_dir) if workspace_dir else []
+    if workspace_dir is not None and not after_segments:
+        after_segments = _segment_bounds(workspace_dir)
     switch_gap_s = _measure_switch_gap_s(before_segments, after_segments)
     return {
         "ok": True,
@@ -1044,7 +1082,6 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     data_root_dir = _under_root(root, data_root)
     runtime_dir = _under_root(root, runtime_path)
     workspace_dir = data_root_dir / "recorder" / workspace_name
-    before_segments = _segment_bounds(workspace_dir)
 
     if dry_run:
         actions.extend(
@@ -1162,6 +1199,9 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
         )
     steps_completed.append("wait_device_free")
+    # Snapshot pre-switch segments AFTER the container Recorder is completely gone and ALSA closed.
+    before_segments = _segment_bounds(workspace_dir)
+    before_journal_paths = set(_read_native_journal_raw_paths(workspace_dir, workspace_name))
 
     # Step 6: Atomically place configuration file owned by station user
     cfg_dir = data_root_dir / "config" / "recorder"
@@ -1186,6 +1226,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     changed_so_far.append(f"placed native recorder config at {placed_cfg}")
 
     # Step 7: Start native Recorder unit and wait for state == recording
+    step7_started_wall = time.time()
     unit = f"silvasonic-recorder@{mic_id}.service"
     proc_start = _run_tool(["systemctl", "start", unit])
     if proc_start.returncode != 0:
@@ -1246,16 +1287,32 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
     steps_completed.append("acceptance")
 
-    # Step 9: Abort criterion — wait up to --abort-after for a recordings row of a native segment
+    # Step 9: Abort criterion — wait up to --abort-after seconds from the first native segment
+    # of this handover for a recordings row in SQLite (ignoring any prior soak's journals).
     db_path = data_root_dir / "database" / "silvasonic.db"
-    abort_deadline = time.monotonic() + args.abort_after
+    first_native_wall: float | None = None
     indexed_row: str | None = None
-    while time.monotonic() < abort_deadline:
-        native_paths = _read_native_journal_raw_paths(workspace_dir, workspace_name)
-        if native_paths:
-            indexed_row = _any_row_indexed_sqlite(db_path, native_paths)
+    checked_once = False
+    while True:
+        all_native_paths = _read_native_journal_raw_paths(workspace_dir, workspace_name)
+        current_native_paths = [p for p in all_native_paths if p not in before_journal_paths]
+        if current_native_paths:
+            if first_native_wall is None:
+                mtimes: list[float] = []
+                for rel in current_native_paths:
+                    fpath = workspace_dir / "data" / "raw" / Path(rel).name
+                    if fpath.is_file():
+                        mtimes.append(fpath.stat().st_mtime)
+                first_native_wall = (
+                    max(step7_started_wall, min(mtimes)) if mtimes else step7_started_wall
+                )
+            indexed_row = _any_row_indexed_sqlite(db_path, current_native_paths)
             if indexed_row is not None:
                 break
+        anchor_wall = first_native_wall if first_native_wall is not None else step7_started_wall
+        if checked_once and time.time() >= anchor_wall + args.abort_after:
+            break
+        checked_once = True
         time.sleep(0.1)
 
     if indexed_row is None:
