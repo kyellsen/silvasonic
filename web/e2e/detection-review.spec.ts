@@ -1,0 +1,672 @@
+// Detection review (WP-G1): single review actions (confirm, reject, correct
+// with species picker, note, set back) across Discover, recording page and
+// species page; Discover's default hiding of rejected detections and URL
+// filter; sequential bulk review with ConfirmDialog and mid-run failure
+// handling; role/read-only gating; German locale and dark theme.
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { expect, type Page, type TestInfo, test } from "@playwright/test";
+import { onPhone, playBack, recorded, type Schemas } from "./api.ts";
+
+const SCREENS_DIR = process.env.SILVASONIC_REVIEW_SCREENS_DIR ?? "";
+
+const VIEWER_USER: Schemas["User"] = {
+  id: "00000000-0000-4000-8000-000000000011",
+  username: "viewer",
+  display_name: "Station Viewer",
+  role: "viewer",
+  active: true,
+  language: "en",
+  totp_enabled: false,
+  created_at: "2026-12-02T10:00:00Z",
+  last_login_at: "2026-12-09T09:00:00Z",
+};
+
+const VIEWER_SESSION: Schemas["Session"] = {
+  id: "00000000-0000-4000-8000-000000000100",
+  user: VIEWER_USER,
+  auth_method: "password",
+  created_at: "2026-12-09T09:00:00Z",
+  last_used_at: "2026-12-09T11:30:00Z",
+  expires_at: "2026-12-23T09:00:00Z",
+  current: true,
+  client: { user_agent: "Chromium", ip: "198.51.100.10" },
+};
+
+const RECORDING = recorded.recordings.today.items.find((item) =>
+  recorded.detections.today.items.some((detection) => detection.recording_id === item.id),
+) as Schemas["Recording"];
+
+interface RecordedPatch {
+  id: string;
+  contentType: string;
+  csrf: string;
+  body: Schemas["DetectionUpdate"];
+}
+
+interface ReviewApiOptions {
+  writesEnabled?: boolean;
+  authMethods?: string[];
+  session?: Schemas["Session"] | null;
+  items?: Schemas["Detection"][];
+  delayMs?: number;
+  onPatch?: (
+    id: string,
+    body: Schemas["DetectionUpdate"],
+    attempt: number,
+  ) => { status: number; code: string; title: string } | null;
+}
+
+function cloneDetections(source: Schemas["Detection"][]): Schemas["Detection"][] {
+  return source.map((item) => ({
+    ...item,
+    review: { ...item.review },
+  }));
+}
+
+function detailsPanel(page: Page, phone: boolean) {
+  return page.getByTestId(phone ? "inspector-sheet" : "inspector").getByTestId("detection-details");
+}
+
+function listParam(url: URL, name: string): string[] | null {
+  const values = url.searchParams
+    .getAll(name)
+    .flatMap((value) => value.split(","))
+    .filter((value) => value !== "");
+  return values.length > 0 ? values : null;
+}
+
+async function capture(page: Page, testInfo: TestInfo, name: string): Promise<void> {
+  if (!SCREENS_DIR) return;
+  mkdirSync(SCREENS_DIR, { recursive: true });
+  await page.evaluate(() =>
+    Promise.all(document.getAnimations().map((anim) => anim.finished.catch(() => {}))),
+  );
+  await page.screenshot({
+    path: join(SCREENS_DIR, `${testInfo.project.name}-${name}.png`),
+    fullPage: false,
+  });
+}
+
+async function setupReviewApi(page: Page, options: ReviewApiOptions = {}) {
+  const store = cloneDetections(options.items ?? recorded.detections.season.items);
+  const byId = new Map(store.map((item) => [item.id, item]));
+  const patches: RecordedPatch[] = [];
+  const detectionRequests: URL[] = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let tick = 0;
+
+  await playBack(page, {
+    "/info": {
+      ...recorded.info,
+      setup_required: false,
+      auth_methods: options.authMethods ?? [],
+      writes_enabled: options.writesEnabled ?? true,
+    },
+    ...(RECORDING ? { [`/recordings/${RECORDING.id}`]: RECORDING } : {}),
+  });
+
+  if ((options.authMethods ?? []).length > 0) {
+    await page.route("**/api/v1/auth/session", async (route) => {
+      if (!options.session) {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/problem+json",
+          body: JSON.stringify({
+            type: "https://docs.silvasonic.de/api/problems#unauthenticated",
+            title: "Unauthenticated",
+            status: 401,
+            code: "unauthenticated",
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, json: options.session });
+    });
+  }
+
+  await page.route("**/api/v1/detections?*", async (route) => {
+    const url = new URL(route.request().url());
+    detectionRequests.push(url);
+    if (url.searchParams.has("cursor")) {
+      await route.fulfill({ status: 200, json: { items: [], next_cursor: null } });
+      return;
+    }
+    const reviewStates = listParam(url, "review_state");
+    const species = listParam(url, "species_id");
+    const recordingId = url.searchParams.get("recording_id");
+    const items = store.filter(
+      (item) =>
+        (!reviewStates || reviewStates.includes(item.review.state)) &&
+        (!species || species.includes(item.species_id)) &&
+        (!recordingId || item.recording_id === recordingId),
+    );
+    await route.fulfill({ status: 200, json: { items, next_cursor: null } });
+  });
+
+  await page.route("**/api/v1/detections/*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const segments = url.pathname.split("/");
+    const id = segments.at(-1) ?? "";
+    if (segments.at(-2) !== "detections") {
+      await route.fallback();
+      return;
+    }
+
+    const existing = byId.get(id);
+    if (!existing) {
+      await route.fulfill({
+        status: 404,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#not_found",
+          title: "Not Found",
+          status: 404,
+          code: "not_found",
+        }),
+      });
+      return;
+    }
+
+    if (request.method() === "GET") {
+      await route.fulfill({ status: 200, json: existing });
+      return;
+    }
+
+    if (request.method() !== "PATCH") {
+      await route.fallback();
+      return;
+    }
+
+    inFlight += 1;
+    if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+    try {
+      if (options.delayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+      }
+      const body = request.postDataJSON() as Schemas["DetectionUpdate"];
+      const headers = request.headers();
+      patches.push({
+        id,
+        contentType: headers["content-type"] ?? "",
+        csrf: headers["x-silvasonic-csrf"] ?? "",
+        body,
+      });
+
+      const refusal = options.onPatch?.(id, body, patches.length) ?? null;
+      if (refusal) {
+        await route.fulfill({
+          status: refusal.status,
+          contentType: "application/problem+json",
+          body: JSON.stringify({
+            type: `https://docs.silvasonic.de/api/problems#${refusal.code}`,
+            title: refusal.title,
+            status: refusal.status,
+            code: refusal.code,
+          }),
+        });
+        return;
+      }
+
+      const incoming = body.review ?? {};
+      const nextState = incoming.state ?? existing.review.state;
+      let nextReview: Schemas["DetectionReview"];
+      if (nextState === "unreviewed") {
+        nextReview = {
+          state: "unreviewed",
+          corrected_species_id: null,
+          note: null,
+          reviewed_at: null,
+          reviewed_by: null,
+        };
+      } else {
+        tick += 1;
+        nextReview = {
+          state: nextState,
+          corrected_species_id:
+            incoming.corrected_species_id !== undefined
+              ? incoming.corrected_species_id
+              : existing.review.corrected_species_id,
+          note: incoming.note !== undefined ? incoming.note : existing.review.note,
+          reviewed_at: `2026-12-05T18:50:${String(tick).padStart(2, "0")}Z`,
+          reviewed_by: options.session?.user.id ?? null,
+        };
+      }
+
+      const updated: Schemas["Detection"] = { ...existing, review: nextReview };
+      byId.set(id, updated);
+      const index = store.findIndex((item) => item.id === id);
+      if (index !== -1) store[index] = updated;
+
+      await route.fulfill({ status: 200, json: updated });
+    } finally {
+      inFlight -= 1;
+    }
+  });
+
+  return {
+    store,
+    patches,
+    detectionRequests,
+    maxConcurrent: () => maxConcurrent,
+  };
+}
+
+test("confirm, reject, correct with a species, and set back update the row from the server", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const apiState = await setupReviewApi(page, { writesEnabled: true });
+
+  await page.goto("/discover?range=season");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(apiState.store.length);
+
+  // Open the first detection in the details panel / phone sheet.
+  await rows.first().click();
+  const details = detailsPanel(page, phone);
+  await expect(details.getByTestId("detection-review-panel")).toBeVisible();
+  await expect(details.getByTestId("review-badge")).toHaveText("Not reviewed");
+
+  // Confirm with a note.
+  await details.getByTestId("review-note").fill("Clear song in morning chorus");
+  await details.getByTestId("review-confirm").click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(details.getByTestId("review-reviewed-at")).toBeVisible();
+  await expect(rows.first().getByTestId("review-badge")).toHaveText("Confirmed");
+  expect(apiState.patches[0]).toEqual({
+    id: apiState.store[0]?.id,
+    contentType: "application/merge-patch+json",
+    csrf: "1",
+    body: {
+      review: {
+        state: "confirmed",
+        corrected_species_id: null,
+        note: "Clear song in morning chorus",
+      },
+    },
+  });
+  await capture(page, testInfo, "discover-review");
+
+  // Reject the same detection.
+  await details.getByTestId("review-reject").click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Rejected");
+  await expect(rows.first().getByTestId("review-badge")).toHaveText("Rejected");
+  expect(apiState.patches[1]?.body).toEqual({
+    review: {
+      state: "rejected",
+      corrected_species_id: null,
+      note: "Clear song in morning chorus",
+    },
+  });
+
+  // Correct with a searched species from the station's species list.
+  await details.getByTestId("review-correct").click();
+  await expect(details.getByTestId("review-correct-panel")).toBeVisible();
+  const search = details.getByTestId("review-species-search");
+  await search.fill("black");
+  await expect(details.getByRole("option")).toHaveCount(2);
+  const blackbirdOption = details.getByRole("option", { name: /Eurasian Blackbird/ });
+  await expect(blackbirdOption).toBeVisible();
+  await expect(blackbirdOption).toHaveAttribute("data-species-id", "turdus-merula");
+  if (phone) {
+    await details.getByTestId("review-correct-submit").scrollIntoViewIfNeeded();
+  }
+  await capture(page, testInfo, "correct-picker");
+  await blackbirdOption.click();
+  await details.getByTestId("review-correct-submit").click();
+  await expect(details.getByTestId("review-correct-panel")).toHaveCount(0);
+  await expect(details.getByTestId("review-corrected-display")).toContainText("Eurasian Blackbird");
+  await expect(details.getByTestId("review-corrected-display")).toContainText("Turdus merula");
+  await expect(rows.first().getByTestId("review-badge")).toHaveText("Corrected");
+  expect(apiState.patches[2]?.body).toEqual({
+    review: {
+      state: "rejected",
+      corrected_species_id: "turdus-merula",
+      note: "Clear song in morning chorus",
+    },
+  });
+
+  // Set back to unreviewed clears badge, corrected species, note, and reviewed_at.
+  await details.getByTestId("review-reset").click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Not reviewed");
+  await expect(details.getByTestId("review-corrected-display")).toHaveCount(0);
+  await expect(details.getByTestId("review-reviewed-at")).toHaveCount(0);
+  await expect(details.getByTestId("review-note")).toHaveValue("");
+  await expect(rows.first().getByTestId("review-badge")).toHaveCount(0);
+  expect(apiState.patches[3]?.body).toEqual({
+    review: {
+      state: "unreviewed",
+    },
+  });
+});
+
+test("discover hides rejected detections by default, removes the filter in one tap, and keeps review filter in URL", async ({
+  page,
+}) => {
+  const seeded = cloneDetections(recorded.detections.season.items);
+  if (seeded.length < 4 || !seeded[0] || !seeded[1] || !seeded[2]) {
+    throw new Error("expected at least 4 recorded detections");
+  }
+  seeded[0].review = {
+    state: "confirmed",
+    corrected_species_id: null,
+    note: null,
+    reviewed_at: "2026-12-05T18:00:00Z",
+    reviewed_by: null,
+  };
+  seeded[1].review = {
+    state: "rejected",
+    corrected_species_id: null,
+    note: "Power supply hum",
+    reviewed_at: "2026-12-05T18:05:00Z",
+    reviewed_by: null,
+  };
+  seeded[2].review = {
+    state: "rejected",
+    corrected_species_id: "turdus-merula",
+    note: null,
+    reviewed_at: "2026-12-05T18:10:00Z",
+    reviewed_by: null,
+  };
+
+  const apiState = await setupReviewApi(page, { writesEnabled: true, items: seeded });
+  await page.goto("/discover?range=season");
+
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(seeded.length - 2);
+  await expect(page.getByTestId("rejected-hidden-chip")).toBeVisible();
+  await expect(rows.first().getByTestId("review-badge")).toHaveText("Confirmed");
+  expect(apiState.detectionRequests[0]?.searchParams.get("review_state")).toBe(
+    "unreviewed,confirmed",
+  );
+
+  // One tap reveals rejected detections and stores review=all in the URL.
+  await page.getByTestId("show-rejected-button").click();
+  await expect(page).toHaveURL(/[?&]review=all\b/);
+  await expect(page.getByTestId("rejected-hidden-chip")).toHaveCount(0);
+  await expect(rows).toHaveCount(seeded.length);
+  await expect(rows.nth(1).getByTestId("review-badge")).toHaveText("Rejected");
+
+  // Filtering to rejected lives in the URL and survives a reload.
+  await page.getByTestId("filter-review").selectOption("rejected");
+  await expect(page).toHaveURL(/[?&]review=rejected\b/);
+  await expect(rows).toHaveCount(2);
+
+  await page.reload();
+  await expect(page.getByTestId("filter-review")).toHaveValue("rejected");
+  await expect(rows).toHaveCount(2);
+});
+
+test("review actions work on the recording page and the species page", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const portrait = recorded.portrait;
+  const recordingDet = recorded.detections.today.items.find(
+    (item) => item.recording_id === RECORDING.id,
+  );
+  if (!recordingDet) throw new Error("expected a detection for the recording");
+
+  const firstSeason = recorded.detections.season.items[0];
+  if (!firstSeason) throw new Error("expected a recorded season detection");
+  const speciesDet: Schemas["Detection"] = {
+    ...firstSeason,
+    id: "01a2474d-2dff-7f46-9f1c-a94fdfad9999",
+    recording_id: "01a24749-990a-7177-9f28-000000000000",
+    species_id: portrait.id,
+    common_name: portrait.common_name,
+    scientific_name: portrait.scientific_name,
+    review: {
+      state: "unreviewed",
+      corrected_species_id: null,
+      note: null,
+      reviewed_at: null,
+      reviewed_by: null,
+    },
+  };
+
+  await setupReviewApi(page, {
+    writesEnabled: true,
+    items: [recordingDet, speciesDet],
+  });
+
+  // Recording page: confirm a detection and see the row badge update from the server.
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const recRows = page.getByTestId("recording-page-detections").getByRole("button");
+  await expect(recRows).toHaveCount(1);
+  await recRows.first().click();
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-confirm").click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(recRows.first().getByTestId("review-badge")).toHaveText("Confirmed");
+
+  // Species page: correct a detection and see the row badge & corrected species update.
+  await page.goto(`/discover/species/${portrait.id}?range=season`);
+  const speciesRows = page.getByTestId("species-detections").getByRole("button");
+  await expect(speciesRows).toHaveCount(1);
+  await speciesRows.first().click();
+  await details.getByTestId("review-correct").click();
+  const speciesSearch = details.getByTestId("review-species-search");
+  await speciesSearch.fill("blackbird");
+  await expect(details.getByRole("option")).toHaveCount(1);
+  await expect(details.getByRole("option", { name: /Eurasian Blackbird/ })).toBeVisible();
+  await speciesSearch.press("ArrowDown");
+  await speciesSearch.press("Enter");
+  await details.getByTestId("review-correct-submit").click();
+  await expect(details.getByTestId("review-corrected-display")).toContainText("Eurasian Blackbird");
+  await expect(speciesRows.first().getByTestId("review-badge")).toHaveText("Corrected");
+});
+
+test("bulk reject asks first with ConfirmDialog and names the number; bulk confirm runs sequentially", async ({
+  page,
+}, testInfo) => {
+  const apiState = await setupReviewApi(page, { writesEnabled: true, delayMs: 25 });
+  await page.goto("/discover?range=season");
+
+  const checkboxes = page.getByTestId("select-detection");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(apiState.store.length);
+
+  // Select all loaded rows, then clear.
+  await page.getByTestId("select-all-detections").check();
+  await expect(page.getByTestId("bulk-confirm")).toContainText(String(apiState.store.length));
+  await page.getByTestId("bulk-clear").click();
+  await expect(page.getByTestId("bulk-confirm")).toHaveCount(0);
+
+  // Select 3 rows and click bulk reject -> ConfirmDialog asks first and names 3.
+  await checkboxes.nth(0).check();
+  await checkboxes.nth(1).check();
+  await checkboxes.nth(2).check();
+  await page.getByTestId("bulk-reject").click();
+
+  const dialog = page.getByTestId("confirm");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("Reject 3 detections?");
+  await expect(dialog).toContainText("3 detections");
+  await expect(page.getByTestId("confirm-action")).toBeEnabled();
+  await capture(page, testInfo, "bulk-confirm-dialog");
+
+  // Cancel sends nothing and leaves selection intact.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(apiState.patches).toHaveLength(0);
+
+  // Open again, wait for arming delay, and confirm bulk reject.
+  await page.getByTestId("bulk-reject").click();
+  const confirmButton = page.getByTestId("confirm-action");
+  await expect(confirmButton).toBeEnabled();
+  await confirmButton.click();
+
+  await expect(page.getByTestId("bulk-review-status")).toHaveText("Rejected 3 of 3.");
+  expect(apiState.patches).toHaveLength(3);
+  expect(apiState.maxConcurrent()).toBe(1);
+  for (let i = 0; i < 3; i += 1) {
+    await expect(rows.nth(i).getByTestId("review-badge")).toHaveText("Rejected");
+  }
+
+  // Bulk confirm 2 rows runs immediately without ConfirmDialog.
+  await checkboxes.nth(0).check();
+  await checkboxes.nth(1).check();
+  await page.getByTestId("bulk-confirm").click();
+  await expect(page.getByTestId("confirm")).toHaveCount(0);
+  await expect(page.getByTestId("bulk-review-status")).toHaveText("Confirmed 2 of 2.");
+  expect(apiState.patches).toHaveLength(5);
+  expect(apiState.maxConcurrent()).toBe(1);
+  await expect(rows.nth(0).getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(rows.nth(1).getByTestId("review-badge")).toHaveText("Confirmed");
+});
+
+test("bulk run stops on the first failure and reports how many were done and left unchanged", async ({
+  page,
+}, testInfo) => {
+  const apiState = await setupReviewApi(page, {
+    writesEnabled: true,
+    delayMs: 20,
+    onPatch: (_id, _body, attempt) =>
+      attempt === 3 ? { status: 503, code: "database_busy", title: "Database busy" } : null,
+  });
+
+  await page.goto("/discover?range=season");
+  const checkboxes = page.getByTestId("select-detection");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(apiState.store.length);
+
+  await checkboxes.nth(0).check();
+  await checkboxes.nth(1).check();
+  await checkboxes.nth(2).check();
+  await checkboxes.nth(3).check();
+  await page.getByTestId("bulk-confirm").click();
+
+  const status = page.getByTestId("bulk-review-status");
+  await expect(status).toBeVisible();
+  await expect(status).toHaveAttribute("role", "alert");
+  await expect(status).toContainText("Stopped after 2 of 4:");
+  await expect(status).toContainText("The remaining 2 are unchanged.");
+
+  // 4th request was never sent; requests ran strictly one after another.
+  expect(apiState.patches).toHaveLength(3);
+  expect(apiState.maxConcurrent()).toBe(1);
+
+  // First two succeeded and were unchecked; last two stayed unreviewed and checked.
+  await expect(rows.nth(0).getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(rows.nth(1).getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(rows.nth(2).getByTestId("review-badge")).toHaveCount(0);
+  await expect(rows.nth(3).getByTestId("review-badge")).toHaveCount(0);
+  await expect(checkboxes.nth(0)).not.toBeChecked();
+  await expect(checkboxes.nth(1)).not.toBeChecked();
+  await expect(checkboxes.nth(2)).toBeChecked();
+  await expect(checkboxes.nth(3)).toBeChecked();
+
+  await capture(page, testInfo, "bulk-failed");
+});
+
+test("viewer and read-only station see review badges and details without review actions or checkboxes", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const seeded = cloneDetections(recorded.detections.season.items);
+  if (!seeded[0] || !seeded[1]) throw new Error("expected recorded detections");
+  seeded[0].review = {
+    state: "rejected",
+    corrected_species_id: "turdus-merula",
+    note: "Actually blackbird call",
+    reviewed_at: "2026-12-05T18:10:00Z",
+    reviewed_by: "00000000-0000-4000-8000-000000000099",
+  };
+  seeded[1].review = {
+    state: "confirmed",
+    corrected_species_id: null,
+    note: null,
+    reviewed_at: "2026-12-05T18:12:00Z",
+    reviewed_by: "00000000-0000-4000-8000-000000000099",
+  };
+
+  // Signed-in viewer with writes enabled on the station.
+  await setupReviewApi(page, {
+    writesEnabled: true,
+    authMethods: ["password"],
+    session: VIEWER_SESSION,
+    items: seeded,
+  });
+
+  await page.goto("/discover?range=season&review=all");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(seeded.length);
+  await expect(rows.nth(0).getByTestId("review-badge")).toHaveText("Corrected");
+  await expect(rows.nth(1).getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(page.getByTestId("bulk-review-bar")).toHaveCount(0);
+  await expect(page.getByTestId("select-detection")).toHaveCount(0);
+
+  await rows.nth(0).click();
+  const details = detailsPanel(page, phone);
+  await expect(details.getByTestId("review-badge")).toHaveText("Corrected");
+  await expect(details.getByTestId("review-corrected-display")).toContainText("Eurasian Blackbird");
+  await expect(details.getByTestId("review-note-readonly")).toContainText(
+    "Actually blackbird call",
+  );
+  await expect(details.getByTestId("review-reviewed-at")).toBeVisible();
+  await expect(details.getByTestId("review-actions")).toHaveCount(0);
+  await capture(page, testInfo, "viewer-readonly");
+});
+
+test("read-only station without auth hides review actions and checkboxes while showing badges", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const seeded = cloneDetections(recorded.detections.season.items);
+  if (!seeded[0]) throw new Error("expected recorded detections");
+  seeded[0].review = {
+    state: "confirmed",
+    corrected_species_id: null,
+    note: "Verified call",
+    reviewed_at: "2026-12-05T18:12:00Z",
+    reviewed_by: null,
+  };
+
+  await setupReviewApi(page, {
+    writesEnabled: false,
+    authMethods: [],
+    items: seeded,
+  });
+
+  await page.goto("/discover?range=season");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows.first().getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(page.getByTestId("bulk-review-bar")).toHaveCount(0);
+  await expect(page.getByTestId("select-detection")).toHaveCount(0);
+
+  await rows.first().click();
+  const details = detailsPanel(page, phone);
+  await expect(details.getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(details.getByTestId("review-note-readonly")).toContainText("Verified call");
+  await expect(details.getByTestId("review-actions")).toHaveCount(0);
+});
+
+test("German locale and dark theme render review controls cleanly", async ({ page }, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript(() => {
+    localStorage.setItem("silvasonic.locale", "de");
+  });
+
+  await setupReviewApi(page, { writesEnabled: true });
+  await page.goto("/discover?range=season");
+
+  await expect(page.locator("html")).toHaveAttribute("lang", "de");
+  await expect(page.getByTestId("rejected-hidden-chip")).toContainText(
+    "Verworfene Erkennungen sind ausgeblendet.",
+  );
+  await expect(page.getByTestId("show-rejected-button")).toContainText("Verworfene anzeigen");
+
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await rows.first().click();
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-confirm").click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Bestätigt");
+  await expect(details.getByTestId("review-reset")).toContainText("Auf ungeprüft zurücksetzen");
+
+  await capture(page, testInfo, "dark-de");
+});
