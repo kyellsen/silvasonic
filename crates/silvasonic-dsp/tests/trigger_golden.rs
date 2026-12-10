@@ -29,11 +29,29 @@ fn golden_cases_trigger_levels_and_decisions_match_python() {
                 ("plain_floor", pf[bin], case.plain_floor_sample[idx]),
                 ("averaged_floor", af[bin], case.averaged_floor_sample[idx]),
             ] {
-                if exp > LOG_FLOOR {
+                if exp == 0.0 {
+                    assert_eq!(
+                        got, 0.0,
+                        "case {} {label}[{bin}] expected exact 0.0, got {got}",
+                        case.name
+                    );
+                } else if exp > LOG_FLOOR {
                     let rel = (f64::from(got) - f64::from(exp)).abs() / f64::from(exp);
                     assert!(
                         rel <= 1e-4,
                         "case {} {label}[{bin}] rel err {rel:.3e} (got {got}, exp {exp})",
+                        case.name
+                    );
+                } else {
+                    assert!(
+                        got >= 0.0,
+                        "case {} {label}[{bin}] negative floor power: {got}",
+                        case.name
+                    );
+                    let abs_diff = (f64::from(got) - f64::from(exp)).abs();
+                    assert!(
+                        abs_diff <= 1e-9 + 1e-3 * f64::from(exp),
+                        "case {} {label}[{bin}] below-floor mismatch: got {got}, exp {exp} (abs diff {abs_diff:.3e})",
                         case.name
                     );
                 }
