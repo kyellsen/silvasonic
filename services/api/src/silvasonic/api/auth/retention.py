@@ -23,9 +23,9 @@ from datetime import UTC, datetime, timedelta
 
 from silvasonic.api.auth.sessions import SESSION_IDLE_TTL
 from silvasonic.api.writes import write
+from silvasonic.core.database.models.auth import AuditLog, AuthSession, AuthThrottle
 from silvasonic.core.database.session import READ_SNAPSHOT
-from silvasonic.core.database.types import to_epoch_us
-from sqlalchemy import text
+from sqlalchemy import Executable, delete, func, select
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -76,19 +76,17 @@ def _validate_batch_options(batch_size: int, batch_pause_s: float) -> None:
 
 async def _delete_in_batches(
     writers: async_sessionmaker[AsyncSession],
-    sql: str,
-    params: dict[str, object],
+    stmt: Executable,
     *,
     batch_size: int,
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Execute a bounded ``DELETE`` statement in short transactions until exhausted."""
     _validate_batch_options(batch_size, batch_pause_s)
-    stmt = text(sql)
     total = 0
     while True:
         async with write(writers) as db:
-            result = await db.execute(stmt, {**params, "batch_size": batch_size})
+            result = await db.execute(stmt, execution_options={"synchronize_session": False})
             assert isinstance(result, CursorResult)
             deleted = max(0, int(result.rowcount or 0))
         total += deleted
@@ -105,27 +103,35 @@ async def prune_expired_sessions(
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Delete sessions past absolute (30 d) or idle (14 d) expiry in batches."""
+    _validate_batch_options(batch_size, batch_pause_s)
     ts = now or datetime.now(UTC)
-    now_us = to_epoch_us(ts)
-    idle_cutoff_us = to_epoch_us(ts - SESSION_IDLE_TTL)
+    idle_cutoff = ts - SESSION_IDLE_TTL
 
+    abs_stmt = delete(AuthSession).where(
+        AuthSession.id.in_(
+            select(AuthSession.id)
+            .where(AuthSession.expires_at <= ts)
+            .order_by(AuthSession.expires_at.asc())
+            .limit(batch_size)
+        )
+    )
     deleted_abs = await _delete_in_batches(
         writers,
-        "DELETE FROM sessions WHERE id IN ("
-        "SELECT id FROM sessions WHERE expires_at <= :now_us "
-        "ORDER BY expires_at ASC LIMIT :batch_size"
-        ")",
-        {"now_us": now_us},
+        abs_stmt,
         batch_size=batch_size,
         batch_pause_s=batch_pause_s,
     )
+    idle_stmt = delete(AuthSession).where(
+        AuthSession.id.in_(
+            select(AuthSession.id)
+            .where(AuthSession.last_used_at <= idle_cutoff)
+            .order_by(AuthSession.last_used_at.asc())
+            .limit(batch_size)
+        )
+    )
     deleted_idle = await _delete_in_batches(
         writers,
-        "DELETE FROM sessions WHERE id IN ("
-        "SELECT id FROM sessions WHERE last_used_at <= :idle_cutoff_us "
-        "ORDER BY last_used_at ASC LIMIT :batch_size"
-        ")",
-        {"idle_cutoff_us": idle_cutoff_us},
+        idle_stmt,
         batch_size=batch_size,
         batch_pause_s=batch_pause_s,
     )
@@ -141,15 +147,20 @@ async def prune_stale_throttle(
     batch_pause_s: float = DEFAULT_PRUNE_BATCH_PAUSE_S,
 ) -> int:
     """Delete ``auth_throttle`` rows older than *max_age* (24 h) in batches."""
+    _validate_batch_options(batch_size, batch_pause_s)
     ts = now or datetime.now(UTC)
-    cutoff_us = to_epoch_us(ts - max_age)
+    cutoff = ts - max_age
+    stmt = delete(AuthThrottle).where(
+        AuthThrottle.key_hash.in_(
+            select(AuthThrottle.key_hash)
+            .where(AuthThrottle.updated_at < cutoff)
+            .order_by(AuthThrottle.updated_at.asc())
+            .limit(batch_size)
+        )
+    )
     return await _delete_in_batches(
         writers,
-        "DELETE FROM auth_throttle WHERE key_hash IN ("
-        "SELECT key_hash FROM auth_throttle WHERE updated_at < :cutoff_us "
-        "ORDER BY updated_at ASC LIMIT :batch_size"
-        ")",
-        {"cutoff_us": cutoff_us},
+        stmt,
         batch_size=batch_size,
         batch_pause_s=batch_pause_s,
     )
@@ -173,36 +184,34 @@ async def prune_audit_log(
         raise ValueError("max_rows must be non-negative")
 
     ts = now or datetime.now(UTC)
-    cutoff_us = to_epoch_us(ts - max_age)
+    cutoff = ts - max_age
 
+    age_stmt = delete(AuditLog).where(
+        AuditLog.id.in_(
+            select(AuditLog.id)
+            .where(AuditLog.occurred_at < cutoff)
+            .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
+            .limit(batch_size)
+        )
+    )
     age_deleted = await _delete_in_batches(
         writers,
-        "DELETE FROM audit_log WHERE id IN ("
-        "SELECT id FROM audit_log WHERE occurred_at < :cutoff_us "
-        "ORDER BY occurred_at ASC, id ASC LIMIT :batch_size"
-        ")",
-        {"cutoff_us": cutoff_us},
+        age_stmt,
         batch_size=batch_size,
         batch_pause_s=batch_pause_s,
     )
 
+    count_stmt = select(func.count()).select_from(AuditLog)
+
     # Lock-free pre-check: avoid taking any write lock when already within row cap.
     async with writers() as read_db:
         await read_db.connection(execution_options={READ_SNAPSHOT: True})
-        current_count = int(
-            (await read_db.execute(text("SELECT COUNT(*) FROM audit_log"))).scalar_one()
-        )
+        current_count = int((await read_db.execute(count_stmt)).scalar_one())
 
     if current_count <= max_rows:
         return age_deleted, 0
 
     cap_deleted = 0
-    delete_oldest = text(
-        "DELETE FROM audit_log WHERE id IN ("
-        "SELECT id FROM audit_log ORDER BY occurred_at ASC, id ASC LIMIT :take"
-        ")"
-    )
-    count_stmt = text("SELECT COUNT(*) FROM audit_log")
     while True:
         async with write(writers) as db:
             total = int((await db.execute(count_stmt)).scalar_one())
@@ -210,7 +219,16 @@ async def prune_audit_log(
             if excess <= 0:
                 break
             take = min(batch_size, excess)
-            result = await db.execute(delete_oldest, {"take": take})
+            delete_oldest = delete(AuditLog).where(
+                AuditLog.id.in_(
+                    select(AuditLog.id)
+                    .order_by(AuditLog.occurred_at.asc(), AuditLog.id.asc())
+                    .limit(take)
+                )
+            )
+            result = await db.execute(
+                delete_oldest, execution_options={"synchronize_session": False}
+            )
             assert isinstance(result, CursorResult)
             deleted = max(0, int(result.rowcount or 0))
         cap_deleted += deleted

@@ -10,12 +10,20 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from silvasonic.api import recover_admin
+from silvasonic.api.auth.retention import (
+    prune_audit_log,
+    prune_expired_sessions,
+    prune_stale_throttle,
+)
 from silvasonic.api.auth.tokens import revoke_user_tokens
 from silvasonic.core.database.schema import migrate
+from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -186,3 +194,54 @@ class TestAuthQueryPlans:
             f"Redundant owner_type predicate misled SQLite planner:\n{plan}"
         )
         assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE in plan:\n{plan}"
+
+    async def test_retention_orm_batch_deletes_use_target_indexes(self, auth_db: Path) -> None:
+        """All five ORM batch DELETEs in retention.py seek their index with no TEMP B-TREE."""
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+        # Seed 1 fresh audit_log row so prune_audit_log(max_rows=0) executes the cap DELETE too.
+        with closing(sqlite3.connect(auth_db)) as con:
+            con.execute(
+                "INSERT INTO audit_log (id, occurred_at, actor_type, action, outcome) "
+                "VALUES (?, ?, 'system', 'auth.seed', 'success')",
+                (uuid7().hex, to_epoch_us(now)),
+            )
+            con.commit()
+
+        engine = create_station_engine(auth_db)
+        captured: list[tuple[str, Sequence[object]]] = []
+
+        def _record_delete(
+            _conn: object,
+            _cursor: object,
+            statement: str,
+            parameters: object,
+            _context: object,
+            _executemany: bool,
+        ) -> None:
+            if statement.lstrip().upper().startswith("DELETE FROM"):
+                params = list(parameters) if isinstance(parameters, (list, tuple)) else []
+                captured.append((statement, params))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _record_delete)
+        try:
+            writers = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            await prune_expired_sessions(writers, now=now, batch_size=2_000, batch_pause_s=0.0)
+            await prune_stale_throttle(writers, now=now, batch_size=2_000, batch_pause_s=0.0)
+            await prune_audit_log(writers, now=now, max_rows=0, batch_size=2_000, batch_pause_s=0.0)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _record_delete)
+            await engine.dispose()
+
+        expected_indexes = [
+            "ix_sessions_expires_at",
+            "ix_sessions_last_used_at",
+            "ix_auth_throttle_updated_at",
+            "ix_audit_log_occurred_at",
+            "ix_audit_log_occurred_at",
+        ]
+        assert len(captured) == len(expected_indexes)
+        for (sql, params), expected_index in zip(captured, expected_indexes, strict=True):
+            assert "RETURNING" not in sql.upper()
+            plan = _plan(auth_db, sql, params)
+            assert expected_index in plan, f"Expected {expected_index} in plan for {sql}:\n{plan}"
+            assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE for {sql}:\n{plan}"
