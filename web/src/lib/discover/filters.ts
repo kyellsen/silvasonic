@@ -100,6 +100,21 @@ export function isSoundClassCategory(
   return !ANIMAL_SET.has(category);
 }
 
+/**
+ * When an address names a species at `group=all` (for instance an older link
+ * `/discover?species=engine`) and that class belongs to a known sound-class
+ * category, returns that category so Discover opens it under its own group
+ * instead of an empty animal list.
+ */
+export function soundClassRedirectGroup(
+  group: Group,
+  speciesCategory: string | null | undefined,
+  categories?: readonly Schemas["CategoryStats"][],
+): Schemas["SpeciesCategory"] | null {
+  if (group !== "all" || !speciesCategory || !isSpeciesCategory(speciesCategory)) return null;
+  return isSoundClassCategory(speciesCategory, categories) ? speciesCategory : null;
+}
+
 export interface GroupEntry {
   group: Group;
   kind: "all" | Schemas["SpeciesRecordType"];
