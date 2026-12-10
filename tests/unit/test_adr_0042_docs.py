@@ -21,7 +21,7 @@ DOCS_INDEX = ROOT / "docs" / "index.md"
 
 @pytest.mark.unit
 class TestAdr0042ReciprocalLinks:
-    """Every ADR superseded or amended by ADR-0042 carries a reciprocal status link."""
+    """Every ADR superseded, amended, retired, or carried forward by ADR-0042 links both ways."""
 
     def test_adr_0042_reciprocal_links_and_index_annotations(self) -> None:
         adr42_text = ADR_0042.read_text(encoding="utf-8")
@@ -50,3 +50,39 @@ class TestAdr0042ReciprocalLinks:
             assert any("ADR-0042" in line for line in matching_index_lines), (
                 f"docs/index.md entry for {filename} is missing an ADR-0042 status annotation"
             )
+
+    def test_every_adr_citing_adr_0042_in_status_is_listed_in_adr_0042(self) -> None:
+        adr42_text = ADR_0042.read_text(encoding="utf-8")
+        header = "\n".join(adr42_text.splitlines()[:10])
+
+        header_links: set[str] = set()
+        for line in header.splitlines():
+            if any(marker in line for marker in ("Supersedes", "Amends", "Carries forward")):
+                header_links.update(re.findall(r"\((\d{4}-[a-z0-9-]+\.md)\)", line))
+
+        rel_heading = "### Relationship to Other ADRs"
+        rel_start = adr42_text.index(rel_heading)
+        rel_rest = adr42_text[rel_start + len(rel_heading) :]
+        rel_end_match = re.search(r"\n(?:---|## )", rel_rest)
+        rel_section = rel_rest[: rel_end_match.start()] if rel_end_match else rel_rest
+        rel_links = set(re.findall(r"\((\d{4}-[a-z0-9-]+\.md)\)", rel_section))
+
+        incoming: list[str] = []
+        for adr_path in sorted(ADR_DIR.glob("[0-9][0-9][0-9][0-9]-*.md")):
+            if adr_path.name == ADR_0042.name:
+                continue
+            head = "\n".join(adr_path.read_text(encoding="utf-8").splitlines()[:12])
+            if ADR_0042.name in head:
+                incoming.append(adr_path.name)
+
+        assert incoming, "Expected at least one ADR status header citing ADR-0042"
+        missing_from_header = [name for name in incoming if name not in header_links]
+        missing_from_table = [name for name in incoming if name not in rel_links]
+        assert not missing_from_header, (
+            f"ADRs citing ADR-0042 in status header but missing from ADR-0042 header: "
+            f"{missing_from_header}"
+        )
+        assert not missing_from_table, (
+            f"ADRs citing ADR-0042 in status header but missing from ADR-0042 Relationship table: "
+            f"{missing_from_table}"
+        )
