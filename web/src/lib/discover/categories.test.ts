@@ -111,9 +111,53 @@ describe("DiscoverCategories", () => {
     expect(store.failed).toBe(true);
     expect(store.items).toEqual([]);
   });
+
+  it("skips repeated ensure() calls while the last good answer is younger than five minutes, then re-reads at five minutes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-05T18:50:00Z"));
+    const loader = vi.fn(async () => ok(SAMPLE));
+    const store = new DiscoverCategories(loader);
+
+    await store.ensure();
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(60_000);
+    await store.ensure();
+    vi.advanceTimersByTime(4 * 60_000 - 1);
+    await store.ensure();
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(1);
+    await store.ensure();
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks again immediately after a failure without waiting five minutes", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-05T18:50:00Z"));
+    const answers: ApiResult<Schemas["CategoryStatsList"]>[] = [
+      problem(500, "internal_error"),
+      ok(SAMPLE),
+    ];
+    const loader = vi.fn(async () => answers.shift() ?? ok(SAMPLE));
+    const store = new DiscoverCategories(loader);
+
+    await store.ensure();
+    expect(store.failed).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    await store.ensure();
+    expect(store.failed).toBe(false);
+    expect(loader).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(60_000);
+    await store.ensure();
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 

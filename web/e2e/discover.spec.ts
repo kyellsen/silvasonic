@@ -2,7 +2,7 @@
 // filters in the address and in the requests, and the next detections on
 // demand; from the recorded answers of a real station.
 import { expect, type Page, test } from "@playwright/test";
-import { asked, categoryOf, onPhone, playBack, recorded, type Schemas } from "./api.ts";
+import { asked, categoryOf, clock, onPhone, playBack, recorded, type Schemas } from "./api.ts";
 
 const ANIMALS = ["bird", "bat", "mammal", "amphibian", "reptile", "fish", "insect", "arachnid"];
 const season = recorded.detections.season.items;
@@ -312,6 +312,49 @@ test("a transient /stats/categories failure recovers on switching tab or time ra
   }
   await byRange;
   await expect(page.getByTestId("discover-groups-fallback")).toHaveCount(0);
+});
+
+test("the all-time groups are not asked for again on tab, range or visibility changes while fresh", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let categoryRequests = 0;
+  await playBack(page, {}, { ticking: true });
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/stats/categories") categoryRequests += 1;
+  });
+
+  await page.goto("/discover?range=season");
+  await expect(rows(page)).toHaveCount(animalSeason.length);
+  expect(categoryRequests).toBe(1);
+
+  // Two tab changes within five minutes make no additional request.
+  const tabs = page.getByTestId("discover-tabs");
+  await tabs.getByRole("link", { name: "Species" }).click();
+  await expect(page.getByTestId("species-card").first()).toBeVisible();
+  await tabs.getByRole("link", { name: "Statistics" }).click();
+  await expect(page.getByTestId("statistics-detections")).toBeVisible();
+  expect(categoryRequests).toBe(1);
+
+  // A range change and returning to the tab also reuse the fresh answer.
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+  await expect(page).toHaveURL(/[?&]range=7d\b/);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await tabs.getByRole("link", { name: "Detections" }).click();
+  await expect(page.getByTestId("discover-none")).toBeVisible();
+  expect(categoryRequests).toBe(1);
+
+  // Once five minutes pass on the faked clock, the next move asks again.
+  await page.clock.setSystemTime(new Date(Date.parse(clock.now) + 5 * 60_000));
+  const refreshed = asked(page, "/stats/categories", {});
+  await tabs.getByRole("link", { name: "Species" }).click();
+  await refreshed;
+  expect(categoryRequests).toBe(2);
 });
 
 test("a species without a common name is shown once in italics, and its page notes an unvalidated group", async ({
