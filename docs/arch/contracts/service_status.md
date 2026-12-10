@@ -1,40 +1,59 @@
 # Contract: `service-status`
 
-> **Status:** Normative (**AS-IS** writer & API reader; **TO-BE** Controller watchdog & Redis removal) · **Version:** `1.0.0`
-> **Source Model:** `silvasonic.core.schemas.status.HeartbeatPayload`
+> **Status:** Normative (**AS-IS** envelope & API reader; **TO-BE** typed `RecorderStatus`, `version`, and `stopped` semantics in Stage 1–2) · **Version:** `1.0.0`
+> **Source Model:** `silvasonic.core.schemas.status.HeartbeatPayload` (with nested `RecorderStatus`)
 > **JSON Schema:** [`contracts/service-status/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/service-status/schema.json)
-> **Authority:** [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-4, D-5, D-8)
+> **Authority:** [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-4, D-5, D-8, B-2, B-3, B-5)
 
 ## 1. Purpose
 
-Every Silvasonic station service periodically writes a single JSON document describing its health, activity, and resource telemetry. This replaces Redis status keys and container HTTP `/healthy` probes while keeping one identical format across Python and Rust services.
+Every Silvasonic station service periodically writes a single JSON document describing its health, activity, release version, and service-specific status. This replaces Redis status keys and container HTTP `/healthy` probes while keeping one identical format across Python and Rust services.
 
 ## 2. File Location, Ownership & Transport
 
 *   **AS-IS (containers):** Written to `$XDG_RUNTIME_DIR/silvasonic/<instance_id>/status.json` (mounted at `/run/silvasonic` in containers) alongside legacy Redis `SET`/`PUBLISH`.
-*   **TO-BE (native units, [ADR-0042](../../adr/0042-native-units-rust-first.md)):** Written to `/run/silvasonic/<instance_id>/status.json` (tmpfs). `/run/silvasonic` is created and owned exclusively by one `systemd-tmpfiles` rule (`silvasonic:silvasonic`, `0755`); no service unit declares `RuntimeDirectory=silvasonic`. Redis is removed.
+*   **TO-BE (native units, [ADR-0042](../../adr/0042-native-units-rust-first.md)):** Written to `<runtime_path>/<instance_id>/status.json` (default `/run/silvasonic/<instance_id>/status.json`, tmpfs). `/run/silvasonic` is created and owned exclusively by one `systemd-tmpfiles` rule (`silvasonic:silvasonic`, `0755`); no service unit declares `RuntimeDirectory=silvasonic`. Redis is removed.
 *   **Atomic replace:** Writers write to `.status.json.tmp` in the instance's subdirectory and call `rename(2)` onto `status.json`. Readers never observe a partial document.
 *   **Safety limits:** Readers open files with `O_NOFOLLOW | O_NONBLOCK`, require a regular file, and ignore any document larger than **64 KiB** (`MAX_STATUS_BYTES`).
 *   **Best-effort:** A status write failure is logged once until recovery and never interrupts audio capture.
 
-## 3. Freshness & Liveness Semantics (AS-IS)
+## 3. Freshness, Liveness & End-State Semantics (AS-IS + B-5)
 
 Readers never rely on comparing `timestamp` against the wall clock, because a station without an RTC jumps when NTP first synchronises ([ADR-0041 §2](../../adr/0041-service-status-and-logs-without-redis.md)):
 
 *   Each reader tracks file modification times (`mtime_ns`) against its own monotonic clock (`silvasonic.core.runtime_status.Freshness`).
-*   A status file counts as stale (absent) once unchanged for `max(30.0, 3 * interval_s)` seconds (`interval_s` defaults to `10.0` when omitted or `null`).
-*   `instance_id` inside the JSON document must match its parent directory name; mismatches are ignored by readers. `HeartbeatPayload` leaves `instance_id` as an unconstrained string at runtime so legacy writers never crash on unusual hardware IDs, while status file writers and readers enforce safe directory names (`silvasonic.core.runtime_status.status_dir_name`, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
+*   For a running or standby service, a status file counts as stale (absent) once unchanged for `max(30.0, 3 * interval_s)` seconds (`interval_s` defaults to `10.0` when omitted or `null`).
+*   **End state never goes stale (B-5):** A status document carrying `recorder.state == "stopped"` represents a terminal state written either before an orderly exit or by `ExecStopPost=` (invoking a subcommand of the Recorder binary reading `$SERVICE_RESULT`, `$EXIT_CODE`, and `$EXIT_STATUS`). Readers **must not** expire a `stopped` document by `mtime` age; it remains valid until the Recorder starts again and overwrites `status.json` or the runtime directory is cleared on reboot.
+*   `instance_id` inside the JSON document must match its parent directory name; mismatches are ignored by readers. `HeartbeatPayload` leaves `instance_id` unconstrained at runtime so legacy writers never crash on unusual hardware IDs, while status file writers and readers enforce safe directory names (`silvasonic.core.runtime_status.status_dir_name`, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
 
-## 4. Payload Conventions
+## 4. Payload Structure (B-2, B-5)
 
-Required fields are `service`, `instance_id`, `timestamp`, `health`, `activity`, and `meta`; `interval_s` is optional (`> 0` when present).
+Top-level fields on `HeartbeatPayload`:
 
-*   **`health`** (open object): Produced by `HealthMonitor.get_status()` as `{"status": "ok" | "error", "live": bool, "components": {<name>: {"healthy": bool, "details": str, "required": bool}}}`. `status` is `"ok"` only when every `required: true` component is healthy and `live` is `true`, and `"error"` otherwise; the Controller uses `live` to separate component failures from watchdog hangs, and the Station API inspects `required` on each component. Kept open in the schema for backward compatibility with minimal writers.
-*   **`meta`** (open object): Conventionally includes:
-    *   `resources`: per-process CPU, memory, and thread counts (`cpu_percent`, `memory_mb`, `num_threads`).
-    *   `host_resources` (Controller only, legacy telemetry): host-wide CPU, RAM, and disk metrics emitted by `HostResourceCollector` (the Station API measures host resources directly via `silvasonic.api.host.HostProbe` instead of consuming this block).
-    *   `recording` (Recorder only — consumed by `silvasonic.api.activity`): `active` (`bool`), `segments_promoted` (`int`), `watchdog_restarts` (`int`), `watchdog_max_restarts` (`int`), `watchdog_giving_up` (`bool`), `watchdog_last_failure` (`str | null`), `clock_synchronized` (`bool | null`), `oom_score_adj` (`int`), stream parameters (`device`, `sample_rate_hz`, `channels`, `sample_format`, `segment_duration_s`, `raw_enabled`, `processed_enabled`), and optional TO-BE `config_revision` (`int`).
+*   **`contract_version`** (optional integer `>= 1`, default `1`): Contract major version (absent means `1`). Readers refuse only `contract_version > 1`.
+*   **`service`, `instance_id`, `timestamp`, `health`, `activity`, `meta`** (required): Base status envelope emitted by every station service.
+*   **`interval_s`** (optional float `> 0`, default `10.0` when absent/null): Expected seconds until the next status update.
+*   **`version`** (optional non-empty string, B-5): Installed release version from `manifest.json` (used by the installer's per-Recorder rolling verification and acceptance check, B-8). Optional for every service.
+*   **`recorder`** (optional [`RecorderStatus`](#5-typed-recorderstatus-model-b-5)): Typed status block emitted by native Recorder instances. Keeping `recorder` as its own typed top-level field (rather than tightening `meta: dict[str, Any]`) exports `$defs.RecorderStatus` directly from Pydantic while keeping `HeartbeatPayload` 100 % backward-compatible with legacy Python Recorder `meta.recording` dicts during the Stage 1 transition.
 
-## 5. Compatibility
+## 5. Typed `RecorderStatus` Model (B-5)
 
-`service-status` is frozen at the structure already emitted by Python (`HeartbeatPublisher`) and Rust (`health.rs`). Additions within major version `1` are optional fields or new keys inside `meta`; existing required keys and types never change.
+`RecorderStatus` is an open, typed model with **no `watchdog_*` keys and no `oom_score_adj`**:
+
+*   **`state`** (required): `"standby"`, `"recording"`, or `"stopped"`.
+*   **`reason`** (optional closed vocabulary): `"no_config"`, `"config_rejected"`, `"device_missing"`, `"device_busy"`, `"capture_failed"`, `"stall"`, `"config_changed"`, `"signal"`, `"crashed"`.
+    *   Writers **must** populate `reason` whenever `state` is `"standby"` (`no_config`, `config_rejected`, `device_missing`, `device_busy`) or `"stopped"` (`config_changed`, `signal`, `stall`, `capture_failed`, `crashed`), and when a running Recorder rejects an edited configuration file while continuing to record (`state: "recording"`, `reason: "config_rejected"`, B-3).
+*   **`detail`** (optional free-text string): Human-readable explanation complementing `reason`.
+*   **`start_count`** (required integer `>= 1`): Starts of this Recorder instance since host boot, persisted in a counter file inside `<runtime_path>/<instance_id>/`.
+*   **`frames_dropped`** (required integer `>= 0`): Capture frames dropped since this Recorder process started.
+*   **`segments_promoted`** (required integer `>= 0`): Segments promoted since this Recorder process started (retains the exact key name read by `silvasonic.api.activity`).
+*   **`config_revision`** (optional integer `>= 1`): Active `recorder-config.revision` currently applied (`null` when in standby with no active config).
+*   **`profile_slug`** (optional string): Active `recorder-config.profile_slug` echoed for correlation (B-4).
+*   **`clock_synchronized`** (optional bool): Host kernel clock synchronisation state (`adjtimex`; retains the exact key name read by `silvasonic.api.activity`).
+*   **`last_segment_at`** (optional RFC 3339 UTC timestamp) and **`level_dbfs`** (optional finite float): Optional telemetry for the last promoted segment start and recent input level.
+
+**Station API mapping rule (Stage 2, B-5):** When `beat.recorder` is present, the Station API reads `RecorderStatus` (`restart_count = start_count - 1`, `restart_limit` omitted, `failure_reason = reason`, `segment_count = segments_promoted`, `clock_synchronized`); otherwise it falls back to legacy `beat.meta["recording"]` (`watchdog_*` keys). The published Station API OpenAPI contract stays unchanged (note: `ActivityState` currently defines `recording`, `starting`, `stopped`, `failed`, `unknown` and has no `standby` member; see [ADR-0042 §5](../../adr/0042-native-units-rust-first.md#5-open-points)).
+
+## 6. Compatibility (B-2)
+
+Within major version `1`, readers in both Python and Rust ignore unknown fields at both top level (`HeartbeatPayload`) and nested levels (`RecorderStatus`, `health`, `meta`), and refuse only `contract_version > 1`. Both languages validate `valid_unknown_top_level_field.json` and `valid_unknown_nested_field.json`.
