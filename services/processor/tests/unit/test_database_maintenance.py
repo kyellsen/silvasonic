@@ -25,8 +25,10 @@ from silvasonic.processor.database_maintenance import (
     delete_clips,
     delete_expired_detections,
     detection_cutoff,
+    finalize_clips,
     is_checkpoint_due,
     run_wal_checkpoint,
+    stage_clips,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -55,19 +57,23 @@ async def _session_factory() -> Any:
 
 
 class _Patched:
-    """The three I/O steps of a batch, replaced by mocks."""
+    """The I/O steps of a batch, replaced by mocks."""
 
     def __init__(self, batches: list[list[ExpiredDetection]]) -> None:
         self.find = AsyncMock(side_effect=batches)
-        self.clips = AsyncMock(return_value=(0, set()))
-        self.delete = AsyncMock(side_effect=lambda _session, ids: len(ids))
+        self.stage = AsyncMock(return_value=({}, set()))
+        self.delete = AsyncMock(side_effect=lambda _session, ids: set(ids))
+        self.finalize = AsyncMock(
+            side_effect=lambda staged, deleted_ids: sum(1 for key in staged if key in deleted_ids)
+        )
         self.sleep = AsyncMock()
 
     def __enter__(self) -> _Patched:
         self._patches = [
             patch.object(dm, "find_expired_detections", self.find),
-            patch.object(dm, "delete_clips", self.clips),
-            patch.object(dm, "delete_detections", self.delete),
+            patch.object(dm, "stage_clips", self.stage),
+            patch.object(dm, "delete_unreviewed_detections", self.delete),
+            patch.object(dm, "finalize_clips", self.finalize),
             patch.object(dm.asyncio, "sleep", self.sleep),
         ]
         for p in self._patches:
@@ -210,8 +216,18 @@ class TestDeleteExpiredDetectionsBatching:
     async def test_detection_with_undeletable_clip_stays(self) -> None:
         """A row whose clip could not be removed is not deleted and counts as error."""
         rows = _rows(3, clip=True)
+        staged = {
+            rows[0].id: (
+                Path("/data/birdnet/clips/0.wav"),
+                Path("/data/birdnet/clips/.0.deleting"),
+            ),
+            rows[2].id: (
+                Path("/data/birdnet/clips/2.wav"),
+                Path("/data/birdnet/clips/.2.deleting"),
+            ),
+        }
         with _Patched([rows]) as io:
-            io.clips.return_value = (2, {rows[1].id})
+            io.stage.return_value = (staged, {rows[1].id})
             result = await delete_expired_detections(
                 _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=100
             )
@@ -225,7 +241,7 @@ class TestDeleteExpiredDetectionsBatching:
         """Every clip of a full batch failed → no DELETE and no further batch."""
         rows = _rows(2, clip=True)
         with _Patched([rows, _rows(2, start=2)]) as io:
-            io.clips.return_value = (0, {row.id for row in rows})
+            io.stage.return_value = ({}, {row.id for row in rows})
             result = await delete_expired_detections(
                 _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=2
             )
@@ -241,8 +257,14 @@ class TestDeleteExpiredDetectionsBatching:
         """One undeletable clip does not block the detections behind it."""
         first = _rows(2, clip=True)
         second = _rows(1, start=2)
+        staged_first = {
+            first[1].id: (
+                Path("/data/birdnet/clips/1.wav"),
+                Path("/data/birdnet/clips/.1.deleting"),
+            )
+        }
         with _Patched([first, second]) as io:
-            io.clips.side_effect = [(1, {first[0].id}), (0, set())]
+            io.stage.side_effect = [(staged_first, {first[0].id}), ({}, set())]
             result = await delete_expired_detections(
                 _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=2
             )
@@ -255,6 +277,48 @@ class TestDeleteExpiredDetectionsBatching:
         assert result.detections_deleted == 2
         assert result.errors == 1
         assert result.complete is True
+
+    async def test_mid_batch_reviewed_row_passes_only_deleted_ids_to_finalize(self) -> None:
+        """When DELETE skips a mid-batch reviewed row, finalize receives only deleted ids."""
+        rows = _rows(2, clip=True)
+        staged = {
+            row.id: (
+                Path(f"/data/birdnet/{row.clip_path}"),
+                Path(f"/data/birdnet/clips/.{row.id}.deleting"),
+            )
+            for row in rows
+        }
+        with _Patched([rows]) as io:
+            io.stage.return_value = (staged, set())
+            io.delete.side_effect = None
+            io.delete.return_value = {rows[1].id}
+            result = await delete_expired_detections(
+                _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=100
+            )
+
+        io.finalize.assert_awaited_once_with(staged, {rows[1].id})
+        assert result.detections_deleted == 1
+        assert result.clips_deleted == 1
+
+    async def test_delete_exception_still_restores_staged_clips(self) -> None:
+        """A DB failure during DELETE restores every staged clip via finalize_clips."""
+        rows = _rows(2, clip=True)
+        staged = {
+            row.id: (
+                Path(f"/data/birdnet/{row.clip_path}"),
+                Path(f"/data/birdnet/clips/.{row.id}.deleting"),
+            )
+            for row in rows
+        }
+        with _Patched([rows]) as io:
+            io.stage.return_value = (staged, set())
+            io.delete.side_effect = RuntimeError("database is locked")
+            with pytest.raises(RuntimeError, match="database is locked"):
+                await delete_expired_detections(
+                    _session_factory, Path("/data"), cutoff=CUTOFF, batch_rows=100
+                )
+
+        io.finalize.assert_awaited_once_with(staged, set())
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +398,80 @@ class TestDeleteClips:
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "janitor.detection_clips_not_deleted"
         assert mock_log.warning.call_args.kwargs["count"] == 5
+
+
+class TestStageAndFinalizeClips:
+    """Tests for stage_clips() and finalize_clips()."""
+
+    async def test_finalize_unlinks_deleted_and_restores_kept_clips(self, tmp_path: Path) -> None:
+        """Deleted rows have staged clips unlinked; kept rows have clips restored intact."""
+        rows = _rows(2, clip=True)
+        clips_dir = tmp_path / "birdnet" / "clips"
+        clips_dir.mkdir(parents=True)
+        clip0 = clips_dir / "0.wav"
+        clip1 = clips_dir / "1.wav"
+        clip0.write_bytes(b"RIFF-keep")
+        clip1.write_bytes(b"RIFF-drop")
+
+        staged, failed = await stage_clips(tmp_path, rows)
+
+        assert failed == set()
+        assert set(staged) == {rows[0].id, rows[1].id}
+        assert not clip0.exists()
+        assert not clip1.exists()
+
+        removed = await finalize_clips(staged, {rows[1].id})
+
+        assert removed == 1
+        assert clip0.exists()
+        assert clip0.read_bytes() == b"RIFF-keep"
+        assert not clip1.exists()
+        assert not list(clips_dir.glob("*.deleting"))
+
+    async def test_stage_recovers_preexisting_staged_clip(self, tmp_path: Path) -> None:
+        """A leftover .deleting file from an interrupted batch is picked up cleanly."""
+        rows = _rows(1, clip=True)
+        clips_dir = tmp_path / "birdnet" / "clips"
+        clips_dir.mkdir(parents=True)
+        leftover = clips_dir / f".{rows[0].id}.deleting"
+        leftover.write_bytes(b"RIFF-leftover")
+
+        staged, failed = await stage_clips(tmp_path, rows)
+
+        assert failed == set()
+        assert rows[0].id in staged
+        removed = await finalize_clips(staged, {rows[0].id})
+        assert removed == 1
+        assert not leftover.exists()
+
+    async def test_stage_error_reports_detection_and_logs_once(self, tmp_path: Path) -> None:
+        """An OSError on rename marks the detection failed and emits one batch warning."""
+        rows = _rows(3, clip=True)
+
+        def _rename(self: Path, target: Path) -> Path:
+            raise PermissionError("read-only")
+
+        with patch.object(Path, "rename", _rename), patch.object(dm, "log") as mock_log:
+            staged, failed = await stage_clips(tmp_path, rows)
+
+        assert staged == {}
+        assert failed == {row.id for row in rows}
+        mock_log.warning.assert_called_once()
+        assert mock_log.warning.call_args.args[0] == "janitor.detection_clips_not_deleted"
+        assert mock_log.warning.call_args.kwargs["count"] == 3
+
+    async def test_stage_skips_path_outside_workspace(self, tmp_path: Path) -> None:
+        """A clip path leaving the analyzer workspace is never renamed."""
+        workspace = tmp_path / "data"
+        (workspace / "birdnet").mkdir(parents=True)
+        outside = tmp_path / "outside.wav"
+        outside.write_bytes(b"RIFF")
+        row = ExpiredDetection("a" * 32, 1, "birdnet", "../../outside.wav")
+
+        staged, failed = await stage_clips(workspace, [row])
+
+        assert (staged, failed) == ({}, set())
+        assert outside.exists()
 
 
 # ---------------------------------------------------------------------------
