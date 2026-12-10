@@ -31,13 +31,14 @@ from silvasonic.api.auth.audit import record_audit
 from silvasonic.api.auth.crypto import (
     constant_time_equal,
     hash_password,
+    hash_token,
     validate_password_policy,
 )
 from silvasonic.api.auth.sessions import create_session
 from silvasonic.api.localization import STATION_LANGUAGE
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError, invalid_parameter
-from silvasonic.core.database.models.auth import AuthSession
+from silvasonic.core.database.models.auth import AuthSession, SpentSetupCode
 from silvasonic.core.database.models.system import SettingsSection, User
 from silvasonic.core.database.session import READ_SNAPSHOT
 from silvasonic.core.ids import uuid7
@@ -69,6 +70,7 @@ class SetupCodeState(StrEnum):
     NOT_CONFIGURED = "not_configured"
     MISSING = "missing"
     UNREADABLE = "unreadable"
+    SPENT = "spent"
 
 
 @dataclass(frozen=True)
@@ -182,12 +184,24 @@ async def is_setup_required(db: AsyncSession) -> bool:
     return await active_admin_count(db) == 0
 
 
+async def _is_code_spent(db: AsyncSession, normalized_code: str) -> bool:
+    """Return ``True`` if *normalized_code* was already accepted by a committed claim."""
+    return await db.get(SpentSetupCode, hash_token(normalized_code)) is not None
+
+
 async def get_setup_status(db: AsyncSession, setup_code_path: Path | None) -> SetupStatus:
     """Report whether setup is required and the exact availability of the setup code file."""
     if not await is_setup_required(db):
         return SetupStatus(setup_required=False, code_state=SetupCodeState.NOT_NEEDED)
 
-    state, _, detail = _inspect_setup_code_file(setup_code_path)
+    state, expected, detail = _inspect_setup_code_file(setup_code_path)
+    if (
+        state is SetupCodeState.READY
+        and expected is not None
+        and await _is_code_spent(db, expected)
+    ):
+        state = SetupCodeState.SPENT
+        detail = "Setup code has already been used; issue a fresh recovery setup code."
     if state is not SetupCodeState.READY:
         log.warning(
             "auth.setup_code_unavailable",
@@ -197,9 +211,16 @@ async def get_setup_status(db: AsyncSession, setup_code_path: Path | None) -> Se
     return SetupStatus(setup_required=True, code_state=state, detail=detail)
 
 
-def _require_setup_code(setup_code_path: Path | None) -> str:
-    """Return the normalized setup code from *setup_code_path* or raise ``503`` + log."""
+async def _require_usable_setup_code(db: AsyncSession, setup_code_path: Path | None) -> str:
+    """Return the normalized unspent setup code from *setup_code_path* or raise ``503`` + log."""
     state, expected, detail = _inspect_setup_code_file(setup_code_path)
+    if (
+        state is SetupCodeState.READY
+        and expected is not None
+        and await _is_code_spent(db, expected)
+    ):
+        state = SetupCodeState.SPENT
+        detail = "Setup code has already been used; issue a fresh recovery setup code."
     if state is not SetupCodeState.READY or expected is None or setup_code_path is None:
         log.warning(
             "auth.setup_code_unavailable",
@@ -224,11 +245,12 @@ async def verify_setup_code(
     Returns ``False`` when setup is no longer needed or the normalized code does
     not match.  Raises ``ApiError(503, "setup_code_unavailable")`` and logs
     ``auth.setup_code_unavailable`` when setup is required but the setup code
-    file is unconfigured, missing, or unreadable (S-2).  Never logs either code.
+    file is unconfigured, missing, unreadable, or spent (S-2, C-1).  Never logs
+    either code.
     """
     if not await is_setup_required(db):
         return False
-    expected = _require_setup_code(setup_code_path)
+    expected = await _require_usable_setup_code(db, setup_code_path)
     candidate = normalize_setup_code(provided_code)
     if not candidate:
         return False
@@ -321,8 +343,7 @@ async def claim_station(
         await read_db.connection(execution_options={READ_SNAPSHOT: True})
         if not await is_setup_required(read_db):
             raise ApiError(409, "setup_completed", "This station has already been set up.")
-
-    expected_code = _require_setup_code(setup_code_path)
+        expected_code = await _require_usable_setup_code(read_db, setup_code_path)
     assert setup_code_path is not None
 
     candidate = normalize_setup_code(setup_code)
@@ -367,6 +388,13 @@ async def claim_station(
             raise ApiError(409, "setup_completed", "This station has already been set up.")
 
         state_now, expected_now, detail_now = _inspect_setup_code_file(setup_code_path)
+        if (
+            state_now is SetupCodeState.READY
+            and expected_now is not None
+            and await _is_code_spent(db, expected_now)
+        ):
+            state_now = SetupCodeState.SPENT
+            detail_now = "Setup code has already been used; issue a fresh recovery setup code."
         if state_now is not SetupCodeState.READY or expected_now is None:
             unavailable = (state_now, detail_now)
         elif not constant_time_equal(candidate, expected_now):
@@ -420,6 +448,8 @@ async def claim_station(
 
             if station_update is not None:
                 await _apply_station_update(db, station_update, ts)
+
+            db.add(SpentSetupCode(code_hash=hash_token(expected_now), spent_at=ts))
 
             record_audit(
                 db,
