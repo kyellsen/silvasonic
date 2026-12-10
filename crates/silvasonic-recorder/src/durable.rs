@@ -1560,6 +1560,24 @@ fn verify_pending_sync_markers(
     }
 }
 
+/// Parse the creator PID from an internal rescue/verify scratch filename:
+/// `.rescue_<pid>_<seq>.flac.tmp` or `.verify_<pid>_<seq>.flac.tmp`.
+fn parse_scratch_tmp_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name
+        .strip_prefix(".rescue_")
+        .or_else(|| file_name.strip_prefix(".verify_"))?;
+    let body = rest.strip_suffix(".flac.tmp")?;
+    let (pid_str, seq_str) = body.split_once('_')?;
+    if pid_str.is_empty()
+        || seq_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
 /// Rescue ONLY `.buffer/{raw,processed}/` orphans without running the pending-sync
 /// marker check (M-1). Callers starting capture can run this before `READY=1` and
 /// drive [`PendingSyncChecker::step`] / [`verify_one_pending_sync_marker`] on a
@@ -1660,10 +1678,37 @@ fn rescue_buffer_orphans_with_hooks(
             let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if file_name.ends_with(".collision")
-                || file_name.starts_with(&format!(".verify_{pid}_"))
-                || file_name.starts_with(&format!(".rescue_{pid}_"))
-            {
+            if file_name.ends_with(".collision") {
+                continue;
+            }
+            if let Some(scratch_pid) = parse_scratch_tmp_pid(&file_name) {
+                if scratch_pid == pid {
+                    // Active temp file from this process (e.g., concurrent PendingSyncChecker).
+                    continue;
+                }
+                // F3: Stale `.rescue_<old_pid>_*.flac.tmp` / `.verify_<old_pid>_*.flac.tmp`
+                // left by an interrupted prior start. The original source segment stayed intact
+                // until sync completed (M-3/H-1), so remove this scratch copy instead of
+                // misclassifying it as an orphan and polluting `data/recovered/`.
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        logging::info(
+                            "workspace.stale_scratch_removed",
+                            &[("stream", json!(stream)), ("filename", json!(file_name))],
+                        );
+                    }
+                    Err(err) => {
+                        report.record_io_error();
+                        logging::warning(
+                            "workspace.stale_scratch_remove_failed",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(file_name)),
+                                ("error", json!(err.to_string())),
+                            ],
+                        );
+                    }
+                }
                 continue;
             }
             let meta_res = fs::metadata(&path);
