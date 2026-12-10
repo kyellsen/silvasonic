@@ -9,9 +9,10 @@ use crate::durable::ActiveRunSet;
 use crate::ffi_flac::parse_flac_header;
 use crate::sha256::sha256_file;
 use crate::verify::probe_wav_strict;
-use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -231,17 +232,256 @@ fn append_journal_entry_unlocked(
     Ok(path)
 }
 
-/// Return complete newline-terminated lines from a journal file, ignoring any trailing
-/// incomplete line without `\n` (crash tolerance per B-7).
-fn complete_journal_lines(content: &str) -> Vec<&str> {
-    let ends_with_nl = content.ends_with('\n');
-    let lines: Vec<&str> = content.lines().collect();
-    let complete_count = if ends_with_nl {
-        lines.len()
-    } else {
-        lines.len().saturating_sub(1)
-    };
-    lines[..complete_count].to_vec()
+const JOURNAL_STREAM_BUF_BYTES: usize = 64 * 1024;
+const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
+const JOURNAL_STOP_CHECK_STRIDE: usize = 1024;
+
+/// Compact sorted set of coalesced inclusive sequence ranges `[start, end]`.
+///
+/// Stores a contiguous day of 8,640 segments (or a 30-day run of 259,200 segments) in a single
+/// `(u64, u64)` interval (16 bytes) instead of heap-allocated per-segment stem strings (M3).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SeqRangeSet {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl SeqRangeSet {
+    fn insert(&mut self, seq: u64) {
+        if let Some((start, end)) = self.ranges.last_mut() {
+            if seq > *end {
+                if seq == end.saturating_add(1) {
+                    *end = seq;
+                } else {
+                    self.ranges.push((seq, seq));
+                }
+                return;
+            }
+            if seq >= *start {
+                return;
+            }
+        } else {
+            self.ranges.push((seq, seq));
+            return;
+        }
+
+        let idx = self.ranges.partition_point(|&(s, _)| s <= seq);
+        if idx > 0 && seq <= self.ranges[idx - 1].1 {
+            return;
+        }
+        let merge_left = idx > 0 && self.ranges[idx - 1].1.saturating_add(1) == seq;
+        let merge_right = idx < self.ranges.len() && seq.saturating_add(1) == self.ranges[idx].0;
+        match (merge_left, merge_right) {
+            (true, true) => {
+                self.ranges[idx - 1].1 = self.ranges[idx].1;
+                self.ranges.remove(idx);
+            }
+            (true, false) => {
+                self.ranges[idx - 1].1 = seq;
+            }
+            (false, true) => {
+                self.ranges[idx].0 = seq;
+            }
+            (false, false) => {
+                self.ranges.insert(idx, (seq, seq));
+            }
+        }
+    }
+
+    fn contains(&self, seq: u64) -> bool {
+        self.ranges
+            .binary_search_by(|&(start, end)| {
+                if seq < start {
+                    std::cmp::Ordering::Greater
+                } else if seq > end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+}
+
+/// Scan complete newline-terminated lines of `file` from `EOF` backward in fixed 64 KiB chunks,
+/// discarding any unterminated trailing fragment (crash tolerance per B-7) and stopping on the
+/// first line for which `on_line` returns `Some(T)` (M3).
+fn scan_journal_tail_from_eof<T, F>(
+    file: &mut File,
+    jpath: &Path,
+    stop: Option<&AtomicBool>,
+    mut on_line: F,
+) -> Result<Option<T>, String>
+where
+    F: FnMut(&str) -> Option<T>,
+{
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat journal {}: {e}", jpath.display()))?
+        .len();
+    if len == 0 {
+        return Ok(None);
+    }
+
+    let mut pos = len;
+    let mut buf = vec![0u8; JOURNAL_STREAM_BUF_BYTES];
+    let mut tail_carry: Vec<u8> = Vec::new();
+    let mut first_chunk = true;
+    let mut dropping_partial = false;
+    let mut dropping_oversize = false;
+
+    while pos > 0 {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+        let chunk_len = (pos as usize).min(buf.len());
+        pos -= chunk_len as u64;
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek journal {}: {e}", jpath.display()))?;
+        file.read_exact(&mut buf[..chunk_len])
+            .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
+
+        let slice = &buf[..chunk_len];
+        let mut end = chunk_len;
+        if first_chunk {
+            first_chunk = false;
+            if slice[chunk_len - 1] == b'\n' {
+                end = chunk_len - 1;
+            } else {
+                dropping_partial = true;
+            }
+        }
+
+        while let Some(nl_idx) = slice[..end].iter().rposition(|&b| b == b'\n') {
+            if dropping_partial || dropping_oversize {
+                dropping_partial = false;
+                dropping_oversize = false;
+                tail_carry.clear();
+            } else {
+                let seg = &slice[nl_idx + 1..end];
+                let line_bytes: Cow<'_, [u8]> = if tail_carry.is_empty() {
+                    Cow::Borrowed(seg)
+                } else if seg.len() + tail_carry.len() > MAX_JOURNAL_LINE_BYTES {
+                    tail_carry.clear();
+                    end = nl_idx;
+                    continue;
+                } else {
+                    let mut full = Vec::with_capacity(seg.len() + tail_carry.len());
+                    full.extend_from_slice(seg);
+                    full.extend_from_slice(&tail_carry);
+                    tail_carry.clear();
+                    Cow::Owned(full)
+                };
+                if let Ok(line_str) = std::str::from_utf8(&line_bytes) {
+                    let trimmed = line_str.trim();
+                    if !trimmed.is_empty() {
+                        if let Some(found) = on_line(trimmed) {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
+            }
+            end = nl_idx;
+        }
+
+        if dropping_partial || dropping_oversize {
+            tail_carry.clear();
+        } else if end > 0 {
+            if end + tail_carry.len() > MAX_JOURNAL_LINE_BYTES {
+                dropping_oversize = true;
+                tail_carry.clear();
+            } else if tail_carry.is_empty() {
+                tail_carry.extend_from_slice(&slice[..end]);
+            } else {
+                let mut combined = Vec::with_capacity(end + tail_carry.len());
+                combined.extend_from_slice(&slice[..end]);
+                combined.extend_from_slice(&tail_carry);
+                tail_carry = combined;
+            }
+        }
+    }
+
+    if !dropping_partial && !dropping_oversize && !tail_carry.is_empty() {
+        if let Ok(line_str) = std::str::from_utf8(&tail_carry) {
+            let trimmed = line_str.trim();
+            if !trimmed.is_empty() {
+                if let Some(found) = on_line(trimmed) {
+                    return Ok(Some(found));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Read one `\n`-terminated line from `reader` into `buf` with a hard byte cap so a corrupted
+/// newline-less file can never cause unbounded memory growth. Returns `Ok(None)` at EOF,
+/// `Ok(Some(true))` for a complete newline-terminated line within the cap, and `Ok(Some(false))`
+/// for an unterminated EOF tail or oversized line to be ignored.
+fn read_bounded_journal_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut oversize = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(if saw_any { Some(false) } else { None });
+        }
+        saw_any = true;
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            if !oversize {
+                if buf.len() + nl_pos <= MAX_JOURNAL_LINE_BYTES {
+                    buf.extend_from_slice(&avail[..nl_pos]);
+                } else {
+                    oversize = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(nl_pos + 1);
+            return Ok(Some(!oversize));
+        }
+        let n = avail.len();
+        if !oversize {
+            if buf.len() + n <= MAX_JOURNAL_LINE_BYTES {
+                buf.extend_from_slice(avail);
+            } else {
+                oversize = true;
+                buf.clear();
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct JournalLineSummary<'a> {
+    v: u32,
+    #[serde(borrow)]
+    run_id: Cow<'a, str>,
+    sequence: u64,
+    #[serde(borrow)]
+    segment: Cow<'a, str>,
+    #[serde(borrow)]
+    files: JournalFilesSummary<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct JournalFilesSummary<'a> {
+    #[serde(borrow)]
+    raw: JournalRawFileSummary<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct JournalRawFileSummary<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    sample_rate_hz: u32,
+    frames: u64,
+    #[serde(borrow)]
+    sha256: Cow<'a, str>,
 }
 
 /// List all daily `segments-*.jsonl` files in `<workspace>/journal/` in chronological order.
@@ -359,56 +599,118 @@ fn is_run_excluded(
     exclude_run_id == Some(run_id) || active_runs.is_some_and(|set| set.contains(run_id))
 }
 
-/// Read a single daily journal file once and scan from the bottom up for the last valid complete
-/// entry whose `run_id` is neither `exclude_run_id` nor active in `active_runs`. Returns the raw
-/// file content alongside the match so callers can lazily extract already-journaled stems for
-/// `last_run_id` without a second disk read.
+/// Open a single daily journal file once and scan from `EOF` backward in fixed 64 KiB chunks
+/// for the last valid complete entry whose `run_id` is neither `exclude_run_id` nor active in
+/// `active_runs` (M3). Returns the open `File` alongside the match so Step 2 can rewind and
+/// stream it without opening a second file descriptor or inflating `JournalOpenCounts`.
 fn read_journal_tail_for_prior_run(
     jpath: &Path,
     exclude_run_id: Option<&str>,
     active_runs: Option<&ActiveRunSet>,
+    stop: Option<&AtomicBool>,
     counts: Option<&JournalOpenCounts>,
-) -> Result<(String, Option<PriorRunTail>), String> {
+) -> Result<(File, Option<PriorRunTail>), String> {
     if let Some(c) = counts {
         c.record_journal_read();
     }
-    let content =
-        fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-    for line in complete_journal_lines(&content).into_iter().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = parse_segment_journal_entry(trimmed) else {
-            continue;
-        };
+    let mut file =
+        File::open(jpath).map_err(|e| format!("open journal {}: {e}", jpath.display()))?;
+    let found = scan_journal_tail_from_eof(&mut file, jpath, stop, |trimmed| {
+        let entry = parse_segment_journal_entry(trimmed).ok()?;
         if is_run_excluded(&entry.run_id, exclude_run_id, active_runs) {
-            continue;
+            return None;
         }
-        if let Some(last_ext) = parse_segment_filename(&entry.files.raw.name)
+        let last_ext = parse_segment_filename(&entry.files.raw.name)
             .ok()
-            .and_then(|p| p.extension)
-        {
-            return Ok((content, Some((entry.run_id, last_ext))));
-        }
-    }
-    Ok((content, None))
+            .and_then(|p| p.extension)?;
+        Some((entry.run_id, last_ext))
+    })?;
+    Ok((file, found))
 }
 
-fn extract_stems_for_run(content: &str, run_id: &str) -> BTreeSet<String> {
-    let mut stems = BTreeSet::new();
-    for line in complete_journal_lines(content) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains(run_id) {
+fn format_key(ext: OutputFormatKind) -> u8 {
+    match ext {
+        OutputFormatKind::Flac => 0,
+        OutputFormatKind::Wav => 1,
+    }
+}
+
+/// Stream one daily journal file forward in bounded 64 KiB chunks, recording every valid
+/// complete sequence belonging to `target_runs` into compact [`SeqRangeSet`]s (M3).
+fn stream_journal_known_sequences(
+    mut file: File,
+    jpath: &Path,
+    date: &str,
+    target_runs: &[(String, OutputFormatKind)],
+    stop: Option<&AtomicBool>,
+    known_by_date_run: &mut HashMap<(String, String, u8), SeqRangeSet>,
+) -> Result<(), String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek journal {}: {e}", jpath.display()))?;
+    let mut reader = BufReader::with_capacity(JOURNAL_STREAM_BUF_BYTES, file);
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut lines_seen: usize = 0;
+
+    while let Some(complete) = read_bounded_journal_line(&mut reader, &mut line_buf)
+        .map_err(|e| format!("read journal {}: {e}", jpath.display()))?
+    {
+        lines_seen += 1;
+        if lines_seen % JOURNAL_STOP_CHECK_STRIDE == 0
+            && stop.is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            break;
+        }
+        if !complete || line_buf.is_empty() {
             continue;
         }
-        if let Ok(entry) = parse_segment_journal_entry(trimmed) {
-            if entry.run_id == run_id {
-                stems.insert(entry.segment);
-            }
+        let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty()
+            || !target_runs
+                .iter()
+                .any(|(run_id, _)| trimmed.contains(run_id.as_str()))
+        {
+            continue;
         }
+        let Ok(summary) = serde_json::from_str::<JournalLineSummary<'_>>(trimmed) else {
+            continue;
+        };
+        if summary.v != 1
+            || summary.segment.is_empty()
+            || summary.files.raw.sample_rate_hz == 0
+            || summary.files.raw.frames == 0
+            || summary.files.raw.sha256.len() != 64
+        {
+            continue;
+        }
+        let Ok(parsed_raw) = parse_segment_filename(&summary.files.raw.name) else {
+            continue;
+        };
+        let Some(ext) = parsed_raw.extension else {
+            continue;
+        };
+        if parsed_raw.run_id != summary.run_id || parsed_raw.sequence != summary.sequence {
+            continue;
+        }
+        if !target_runs
+            .iter()
+            .any(|(r, e)| r == summary.run_id.as_ref() && *e == ext)
+        {
+            continue;
+        }
+        known_by_date_run
+            .entry((
+                date.to_string(),
+                summary.run_id.into_owned(),
+                format_key(ext),
+            ))
+            .or_default()
+            .insert(summary.sequence);
     }
-    stems
+
+    Ok(())
 }
 
 /// Complete missing segment journal lines for **one run only**: the run named by the journal's
@@ -481,45 +783,54 @@ pub fn complete_last_run_journal_counted_with_active_runs(
 ) -> Result<JournalCompletionReport, String> {
     let mut report = JournalCompletionReport::default();
 
-    // Step 1: Read the newest daily journal file (and at most the single immediately preceding
-    // file if the newest file holds no complete prior-run line) from the bottom up to identify
-    // the last prior run while caching the raw file content(s) in memory.
+    // Step 1: Scan the newest daily journal file (and at most the single immediately preceding
+    // file if the newest file holds no complete prior-run line) backward from EOF in fixed 64 KiB
+    // chunks to identify the last prior run without loading whole files into memory (M3).
     // Reads never acquire `journal_lock()` (only appends hold it), so completion reads never
     // block live journal appends (F3).
-    let (last_prior, mut raw_contents_by_date) = {
+    let (last_prior, mut opened_by_date) = {
         if let Some(c) = counts {
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
         }
         let journal_files = list_journal_files(workspace)?;
-        let mut by_date: HashMap<String, String> = HashMap::new();
+        let mut by_date: HashMap<String, (PathBuf, File)> = HashMap::new();
         let mut found = None;
         if let Some(newest_journal) = journal_files.last() {
-            let (newest_content, newest_found) = read_journal_tail_for_prior_run(
+            let (newest_file, newest_found) = read_journal_tail_for_prior_run(
                 newest_journal,
                 exclude_run_id,
                 active_runs,
+                stop,
                 counts,
             )?;
             if let Some(date) = journal_date_from_path(newest_journal) {
-                by_date.insert(date, newest_content);
+                by_date.insert(date, (newest_journal.clone(), newest_file));
             }
             found = newest_found;
-            if found.is_none() && journal_files.len() >= 2 {
+            if found.is_none()
+                && journal_files.len() >= 2
+                && !stop.is_some_and(|s| s.load(Ordering::Acquire))
+            {
                 let prev_journal = &journal_files[journal_files.len() - 2];
-                let (prev_content, prev_found) = read_journal_tail_for_prior_run(
+                let (prev_file, prev_found) = read_journal_tail_for_prior_run(
                     prev_journal,
                     exclude_run_id,
                     active_runs,
+                    stop,
                     counts,
                 )?;
                 if let Some(date) = journal_date_from_path(prev_journal) {
-                    by_date.insert(date, prev_content);
+                    by_date.insert(date, (prev_journal.clone(), prev_file));
                 }
                 found = prev_found;
             }
         }
         (found, by_date)
     };
+
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Ok(report);
+    }
 
     let mut target_runs: Vec<(String, OutputFormatKind)> = Vec::new();
     if let Some(pair) = last_prior {
@@ -538,7 +849,9 @@ pub fn complete_last_run_journal_counted_with_active_runs(
         return Ok(report);
     }
 
-    // Step 2: List `data/raw/` ONCE and compare filenames in memory only.
+    // Step 2: List `data/raw/` ONCE and stream each referenced day's journal into a compact
+    // `SeqRangeSet` (O(1) memory per contiguous day) instead of buffering raw journal text or
+    // per-segment stem strings (M3).
     let raw_dir = workspace.join("data/raw");
     let proc_dir = workspace.join("data/processed");
     if let Some(c) = counts {
@@ -562,9 +875,17 @@ pub fn complete_last_run_journal_counted_with_active_runs(
     );
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_stems: BTreeSet<String> = BTreeSet::new();
-    let mut known_stems_by_date_run: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut scanned_dates: HashSet<String> = HashSet::new();
+    let mut known_seqs_by_date_run: HashMap<(String, String, u8), SeqRangeSet> = HashMap::new();
+    let mut entries_seen: usize = 0;
 
     for entry in rd.flatten() {
+        entries_seen += 1;
+        if entries_seen % JOURNAL_STOP_CHECK_STRIDE == 0
+            && stop.is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            return Ok(report);
+        }
         let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -583,40 +904,53 @@ pub fn complete_last_run_journal_counted_with_active_runs(
         {
             continue;
         }
-        let Ok(stem) = format_segment_stem(&parsed) else {
-            continue;
-        };
         let cand_date = match parsed.started_at.get(..10) {
             Some(d) => d.to_string(),
             None => continue,
         };
-        let cache_key = (cand_date.clone(), parsed.run_id.clone());
-        if !known_stems_by_date_run.contains_key(&cache_key) {
-            if !raw_contents_by_date.contains_key(&cand_date) {
+        if scanned_dates.insert(cand_date.clone()) {
+            if let Some((jpath, file)) = opened_by_date.remove(&cand_date) {
+                stream_journal_known_sequences(
+                    file,
+                    &jpath,
+                    &cand_date,
+                    &target_runs,
+                    stop,
+                    &mut known_seqs_by_date_run,
+                )?;
+            } else {
                 let jpath = journal_dir(workspace).join(format!("segments-{cand_date}.jsonl"));
-                if jpath.is_file() {
-                    if let Some(c) = counts {
-                        c.record_journal_read();
+                match File::open(&jpath) {
+                    Ok(file) => {
+                        if let Some(c) = counts {
+                            c.record_journal_read();
+                        }
+                        stream_journal_known_sequences(
+                            file,
+                            &jpath,
+                            &cand_date,
+                            &target_runs,
+                            stop,
+                            &mut known_seqs_by_date_run,
+                        )?;
                     }
-                    let content = fs::read_to_string(&jpath)
-                        .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-                    raw_contents_by_date.insert(cand_date.clone(), content);
-                } else {
-                    raw_contents_by_date.insert(cand_date.clone(), String::new());
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("open journal {}: {e}", jpath.display())),
                 }
             }
-            let stems = raw_contents_by_date
-                .get(&cand_date)
-                .map(|c| extract_stems_for_run(c, &parsed.run_id))
-                .unwrap_or_default();
-            known_stems_by_date_run.insert(cache_key.clone(), stems);
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return Ok(report);
+            }
         }
-        if known_stems_by_date_run
-            .get(&cache_key)
-            .is_some_and(|stems| stems.contains(&stem))
+        if known_seqs_by_date_run
+            .get(&(cand_date, parsed.run_id.clone(), format_key(ext)))
+            .is_some_and(|seqs| seqs.contains(parsed.sequence))
         {
             continue;
         }
+        let Ok(stem) = format_segment_stem(&parsed) else {
+            continue;
+        };
         if !seen_stems.insert(stem.clone()) {
             continue;
         }
@@ -635,6 +969,9 @@ pub fn complete_last_run_journal_counted_with_active_runs(
             stem,
         ));
     }
+    drop(opened_by_date);
+    drop(known_seqs_by_date_run);
+    drop(scanned_dates);
 
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -718,26 +1055,19 @@ fn scan_last_prior_entry(
     if let Some(c) = counts {
         c.record_journal_read();
     }
-    let content = fs::read_to_string(jpath).ok()?;
-    for line in complete_journal_lines(&content).into_iter().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(entry) = parse_segment_journal_entry(trimmed) else {
-            continue;
-        };
+    let mut file = File::open(jpath).ok()?;
+    scan_journal_tail_from_eof(&mut file, jpath, None, |trimmed| {
+        let entry = parse_segment_journal_entry(trimmed).ok()?;
         if entry.run_id == new_run_id {
-            continue;
+            return None;
         }
-        let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(&entry.started_at) else {
-            continue;
-        };
+        let start_ns = parse_rfc3339_utc_to_unix_ns(&entry.started_at).ok()?;
         let dur_ns = (entry.files.raw.frames as i128 * 1_000_000_000)
             / (entry.files.raw.sample_rate_hz as i128);
-        return Some((start_ns + dur_ns, entry));
-    }
-    None
+        Some((start_ns + dur_ns, entry))
+    })
+    .ok()
+    .flatten()
 }
 
 /// Like [`detect_inter_run_gap`], recording journal directory listings and opens through
@@ -770,5 +1100,82 @@ pub fn detect_inter_run_gap_counted(
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_range_set_coalesces_ascending_out_of_order_and_boundary_values() {
+        let mut set = SeqRangeSet::default();
+        assert!(!set.contains(0));
+
+        for s in 0..10_000u64 {
+            if s != 42 && s != 5_000 {
+                set.insert(s);
+            }
+        }
+        assert_eq!(set.ranges, vec![(0, 41), (43, 4_999), (5_001, 9_999)]);
+        assert!(!set.contains(42));
+        assert!(!set.contains(5_000));
+        assert!(set.contains(0));
+        assert!(set.contains(41));
+        assert!(set.contains(43));
+
+        // Duplicate insertions are no-ops.
+        set.insert(41);
+        set.insert(43);
+        assert_eq!(set.ranges.len(), 3);
+
+        // Bridge left + right intervals.
+        set.insert(42);
+        set.insert(5_000);
+        assert_eq!(set.ranges, vec![(0, 9_999)]);
+
+        // Descending insertions and u64::MAX boundary.
+        set.insert(u64::MAX);
+        set.insert(u64::MAX - 1);
+        assert_eq!(set.ranges, vec![(0, 9_999), (u64::MAX - 1, u64::MAX)]);
+        assert!(set.contains(u64::MAX));
+        assert!(set.contains(u64::MAX - 1));
+    }
+
+    #[test]
+    fn tail_scanner_handles_chunk_boundaries_and_unterminated_eof_fragments() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1) Multi-chunk file (> 64 KiB) with an unterminated trailing line at EOF.
+        let p1 = tmp.path().join("multi.jsonl");
+        let mut content = String::new();
+        for i in 0..2_000u32 {
+            content.push_str(&format!("line-{i:04}-{}\n", "x".repeat(60)));
+        }
+        content.push_str("unterminated-partial-tail-without-newline");
+        fs::write(&p1, &content).unwrap();
+
+        let mut f = File::open(&p1).unwrap();
+        let mut seen = Vec::new();
+        let _: Option<()> = scan_journal_tail_from_eof(&mut f, &p1, None, |line| {
+            seen.push(line.to_string());
+            None
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2_000);
+        assert!(seen[0].starts_with("line-1999-"));
+        assert!(seen[1_999].starts_with("line-0000-"));
+
+        // 2) File with ONLY an unterminated fragment yields nothing.
+        let p2 = tmp.path().join("only-partial.jsonl");
+        fs::write(&p2, "only-partial-no-newline").unwrap();
+        let mut f2 = File::open(&p2).unwrap();
+        let mut count = 0usize;
+        let _: Option<()> = scan_journal_tail_from_eof(&mut f2, &p2, None, |_| {
+            count += 1;
+            None
+        })
+        .unwrap();
+        assert_eq!(count, 0);
     }
 }
