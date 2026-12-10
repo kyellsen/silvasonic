@@ -703,15 +703,16 @@ export interface paths {
          *     otherwise. When more match, it answers `422` with code `export_too_large` before the first byte;
          *     narrow the time range or the filters. Without filters the limit applies to the whole history.
          *
-         *     **`ndjson`:** one `Detection` per line, exactly as `GET /detections` lists it, every value as
-         *     stored: the format for scripts, without the spreadsheet escaping of `csv`.
+         *     **`ndjson`:** one `Detection` per line, as `GET /detections` lists it, with the species'
+         *     `category` (`SpeciesCategory`) and `validation` (`CategoryValidation`) appended, every value
+         *     as stored: the format for scripts, without the spreadsheet escaping of `csv`.
          *
          *     **`csv`:** RFC 4180 (comma, `"` quoting, CRLF), UTF-8 without byte order mark, a header row,
          *     and these columns, named as the `Detection` fields: `id`, `started_at`, `ended_at`, `offset_s`,
          *     `recording_id`, `microphone_id`, `species_id`, `scientific_name`, `common_name` (in the language of
          *     `lang` or `Accept-Language`), `confidence`, `analyzer`, `model_version`, `clock_synced` (`true`/`false`), `clip_url`,
          *     `review_state`, `corrected_species_id`, `review_note`, `reviewed_at` (the fields of `review`
-         *     without `reviewed_by`). Timestamps are RFC 3339 in UTC; an absent
+         *     without `reviewed_by`), `category`, `validation`. Timestamps are RFC 3339 in UTC; an absent
          *     value is an empty cell; `details` is only in `ndjson`. A text value that starts with `=`, `+`,
          *     `-`, `@`, a tab or a carriage return gets a leading `'`, so that a spreadsheet does not run it as
          *     a formula.
@@ -851,6 +852,26 @@ export interface paths {
          * @description `category` narrows the detection and species figures to species of those categories, e.g. `bird,bat,mammal,amphibian,insect` for the animals without noise classes; the recording figures do not depend on a species and stay as they are.
          */
         get: operations["getStatsSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/stats/categories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Detections and distinct classes per species category
+         * @description Detection and distinct-class figures per species category for a time window, from the hourly counts (`detection_rollups`). Only categories with at least one detection in the window are listed, in the order of `SpeciesCategory`. Without `from` and `to` the window is all time; `from` and `to` must lie on whole UTC hours and `min_confidence` on a whole tenth (0.0 … 0.9), else `422`. Counts from more than one model of an analyzer are refused with `422` until `model_id` chooses.
+         */
+        get: operations["getStatsCategories"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1680,6 +1701,11 @@ export interface components {
          * @enum {string}
          */
         SpeciesCategory: "bird" | "bat" | "mammal" | "amphibian" | "reptile" | "fish" | "insect" | "arachnid" | "human" | "environment" | "other";
+        /**
+         * @description Whether classes of a category are biological taxa (`species`) or non-species sounds (`sound_class`), such as engines or human voices.
+         * @enum {string}
+         */
+        SpeciesRecordType: "species" | "sound_class";
         Problem: {
             /**
              * Format: uri-reference
@@ -2420,6 +2446,23 @@ export interface components {
             species_count: number;
             /** @description Species detected for the first time ever within the window */
             new_species_count: number;
+        };
+        /**
+         * @description Open enum. `benchmarked`: the authors of a model a station can run publish an accuracy figure for this group. `validated`: detections of this group were checked against recordings from the field. `unvalidated`: neither holds yet; treat detections as unverified.
+         * @enum {string}
+         */
+        CategoryValidation: "benchmarked" | "validated" | "unvalidated";
+        CategoryStats: {
+            category: components["schemas"]["SpeciesCategory"];
+            record_type: components["schemas"]["SpeciesRecordType"];
+            detection_count: number;
+            /** @description Distinct classes of the category with a detection in the window; for a `sound_class` category these are sound classes rather than biological species. */
+            species_count: number;
+            validation: components["schemas"]["CategoryValidation"];
+        };
+        CategoryStatsList: {
+            /** @description Categories with at least one detection in the window, in the order of `SpeciesCategory`. */
+            items: components["schemas"]["CategoryStats"][];
         };
         DetectionTimeline: {
             bucket: string;
@@ -4851,6 +4894,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StatsSummary"];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    getStatsCategories: {
+        parameters: {
+            query?: {
+                /** @description Start of the time range, inclusive */
+                from?: components["parameters"]["From"];
+                /** @description End of the time range, exclusive */
+                to?: components["parameters"]["To"];
+                /** @description On `/stats/*` a whole tenth (0.0 … 0.9), as the hourly counts keep the confidence in tenths; another value is `422 not_supported` there */
+                min_confidence?: components["parameters"]["MinConfidence"];
+                /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
+                model_id?: components["parameters"]["ModelFilter"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CategoryStatsList"];
                 };
             };
             default: components["responses"]["Problem"];

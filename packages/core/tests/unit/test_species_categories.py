@@ -1,11 +1,16 @@
 """Unit tests for species categories (ADR-0046, bug hunt X-09)."""
 
+from typing import get_args
+
 import pytest
 from silvasonic.core.schemas.species import (
     NON_SPECIES_CATEGORIES,
     SPECIES_CATEGORIES,
+    CategoryValidation,
+    SpeciesCategory,
     category_of_taxon_group,
     is_species,
+    validation_of,
 )
 
 
@@ -61,3 +66,36 @@ class TestIsSpecies:
 
     def test_non_species_categories_are_categories(self) -> None:
         assert NON_SPECIES_CATEGORIES < SPECIES_CATEGORIES
+
+
+@pytest.mark.unit
+class TestCategoryValidation:
+    """Validation level per category (milestone v0.16.0)."""
+
+    def test_every_species_category_has_an_answer(self) -> None:
+        """Every value of SpeciesCategory resolves to a declared CategoryValidation."""
+        allowed = set(get_args(CategoryValidation))
+        assert allowed == {"benchmarked", "validated", "unvalidated"}
+        for category in get_args(SpeciesCategory):
+            assert validation_of(category) in allowed, category
+
+    def test_bird_is_benchmarked_and_other_groups_are_unvalidated(self) -> None:
+        """Only birds carry a cited published accuracy figure in this repository."""
+        assert validation_of("bird") == "benchmarked"
+        for category in SPECIES_CATEGORIES - {"bird"}:
+            assert validation_of(category) == "unvalidated", category
+
+    def test_sound_class_categories_are_unvalidated(self) -> None:
+        """Human voices, environmental sounds and other non-species classes are unvalidated."""
+        for category in NON_SPECIES_CATEGORIES:
+            assert validation_of(category) == "unvalidated", category
+
+    @pytest.mark.parametrize("unknown", ["dragon", "", "BIRD", "fungi"])
+    def test_unknown_category_is_unvalidated(self, unknown: str) -> None:
+        """A category outside the table falls back to unvalidated."""
+        assert validation_of(unknown) == "unvalidated"
+
+    def test_no_category_is_validated_today(self) -> None:
+        """Field validation has not been completed for any category yet."""
+        for category in get_args(SpeciesCategory):
+            assert validation_of(category) != "validated", category

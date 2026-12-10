@@ -58,7 +58,12 @@ from silvasonic.core.database.models import AnalysisModel, DetectionRollup, Reco
 from silvasonic.core.database.rollups import CONFIDENCE_BANDS, HOUR_US
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import ColumnElement, Integer, case, func, select, type_coerce
+from silvasonic.core.schemas.species import (
+    SPECIES_CATEGORY_ORDER,
+    record_type_of,
+    validation_of,
+)
+from sqlalchemy import ColumnElement, Integer, Select, case, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["Statistics"])
@@ -68,6 +73,9 @@ CoverageBucket = Literal["hour", "day"]
 
 _hour_us = type_coerce(DetectionRollup.hour_started_at, Integer())
 _UNANSWERABLE = "not_supported"
+_CATEGORY_RANK: dict[str, int] = {
+    category: index for index, category in enumerate(SPECIES_CATEGORY_ORDER)
+}
 
 #: The rollup rows of species, not of sound classes (``species.record_type``).
 _OF_SPECIES = DetectionRollup.species_id.in_(
@@ -277,6 +285,48 @@ def confidence_bands(rows: Sequence[tuple[int, int]]) -> list[v1.ConfidenceBand]
     ]
 
 
+def category_stats_statement(
+    conditions: Sequence[ColumnElement[bool]],
+) -> Select[*tuple[Any, ...]]:
+    """One query on ``detection_rollups`` joined to ``species`` per category, species and model."""
+    return (
+        select(
+            Species.category,
+            DetectionRollup.species_id,
+            func.sum(DetectionRollup.detection_count),
+            DetectionRollup.model_id,
+        )
+        .join(Species, Species.id == DetectionRollup.species_id)
+        .where(*conditions)
+        .group_by(Species.category, DetectionRollup.species_id, DetectionRollup.model_id)
+    )
+
+
+def category_stats(rows: Sequence[tuple[str, str, int]]) -> list[v1.CategoryStats]:
+    """Aggregate ``(category, species_id, count)`` rows into ordered category figures."""
+    counts: dict[str, int] = defaultdict(int)
+    species: dict[str, set[str]] = defaultdict(set)
+    for category, species_id, count in rows:
+        if count <= 0:
+            continue
+        counts[category] += count
+        species[category].add(species_id)
+    ordered = sorted(
+        counts,
+        key=lambda category: (_CATEGORY_RANK.get(category, len(_CATEGORY_RANK)), category),
+    )
+    return [
+        v1.CategoryStats(
+            category=category,
+            record_type=record_type_of(category),
+            detection_count=counts[category],
+            species_count=len(species[category]),
+            validation=validation_of(category),
+        )
+        for category in ordered
+    ]
+
+
 @router.get("/stats/summary", response_model=v1.StatsSummary)
 async def get_stats_summary(
     session: Session,
@@ -343,6 +393,30 @@ async def get_stats_summary(
         species_count=species_count,
         new_species_count=new_species_count,
     )
+
+
+@router.get("/stats/categories", response_model=v1.CategoryStatsList)
+async def get_stats_categories(
+    session: Session,
+    from_: From = None,
+    to: To = None,
+    min_confidence: MinConfidence = None,
+    model_id: ListParam = None,
+) -> v1.CategoryStatsList:
+    """Detection and distinct-class figures per species category for a window."""
+    check_range(from_, to)
+    floor = confidence_floor(min_confidence)
+    start_us, end_us = hour_aligned("from", from_), hour_aligned("to", to)
+    models = split_list(model_id)
+    conditions = [
+        *rollup_conditions(start_us, end_us, (), (), (), models=models),
+        *floor,
+    ]
+    result = await session.execute(category_stats_statement(conditions))
+    selected = list(result)
+    await refuse_mixed_models(session, {row[3] for row in selected})
+    rows: list[Any] = [row[:3] for row in selected]
+    return v1.CategoryStatsList(items=category_stats(rows))
 
 
 @router.get("/stats/detections/timeline", response_model=v1.DetectionTimeline)
