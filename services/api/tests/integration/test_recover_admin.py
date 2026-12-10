@@ -29,7 +29,7 @@ from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SCHEMA_VERSION, migrate, migrations
-from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.session import BUSY_TIMEOUT_MS, create_station_engine
 from sqlalchemy.engine.base import RootTransaction
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -1034,3 +1034,53 @@ class TestRecoverAdminLockAndSchemaGuards:
         assert stat.S_IMODE(code_path.stat().st_mode) == 0o600
         assert fsync_under_write_lock == []
         assert gen_calls == 2
+
+    async def test_recovery_connection_matches_service_connection_pragmas(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Recovery and service connections set identical SQLite pragmas (L-3)."""
+        db_path, engine, _ = db_pair
+        pragma_names = ("journal_mode", "synchronous", "foreign_keys", "busy_timeout")
+
+        async with engine.connect() as sa_conn:
+            service_pragmas: dict[str, object] = {}
+            for name in pragma_names:
+                value = (await sa_conn.exec_driver_sql(f"PRAGMA {name}")).scalar_one()
+                service_pragmas[name] = value.lower() if isinstance(value, str) else value
+
+        rec_conn = recover_admin._open_for_recovery(db_path, lock_timeout_s=BUSY_TIMEOUT_MS / 1000)
+        try:
+            recovery_pragmas: dict[str, object] = {}
+            for name in pragma_names:
+                value = rec_conn.execute(f"PRAGMA {name}").fetchone()[0]
+                recovery_pragmas[name] = value.lower() if isinstance(value, str) else value
+        finally:
+            rec_conn.close()
+
+        assert recovery_pragmas == service_pragmas
+        assert recovery_pragmas == {
+            "journal_mode": "wal",
+            "synchronous": 1,
+            "foreign_keys": 1,
+            "busy_timeout": BUSY_TIMEOUT_MS,
+        }
+
+        # Also switches a non-WAL migrated database to WAL mode on open.
+        non_wal_db = tmp_path / "delete_mode.db"
+        con = sqlite3.connect(non_wal_db, isolation_level=None)
+        try:
+            migrate(con)
+            assert con.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal"
+        finally:
+            con.close()
+
+        wal_conn = recover_admin._open_for_recovery(
+            non_wal_db, lock_timeout_s=BUSY_TIMEOUT_MS / 1000
+        )
+        try:
+            assert wal_conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+            assert wal_conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+        finally:
+            wal_conn.close()
