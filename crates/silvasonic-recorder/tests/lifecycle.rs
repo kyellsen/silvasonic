@@ -867,3 +867,127 @@ fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
         Some(0)
     );
 }
+
+#[test]
+fn n5_measure_config_change_audio_gap_with_default_2s_poll() {
+    use silvasonic_recorder::contracts::{
+        parse_rfc3339_utc_to_unix_ns, parse_segment_journal_entry,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000GAP1";
+    let serial = "00000000GAP1";
+    create_fake_usb_card(&sysfs, 0, "1-4.1", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "gap-ws", serial, 0.0, 10.0),
+    );
+
+    // Deliberately omit SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS to test the production 2 s poll.
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let st1 = wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(1)
+                && r.segments_promoted >= 2
+        })
+    });
+    let promos_rev1 = st1.recorder.as_ref().unwrap().segments_promoted;
+
+    let write_at = Instant::now();
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 2, "gap-ws", serial, 6.0, 10.0),
+    );
+    let st2 = wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(2)
+                && r.reason.is_none()
+        })
+    });
+    let wall_reload_s = write_at.elapsed().as_secs_f64();
+    assert_eq!(st2.recorder.as_ref().unwrap().start_count, 1);
+    assert!(
+        wall_reload_s < 5.0,
+        "production 2 s poll config reload must complete within 5 s, took {wall_reload_s:.3}s"
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.segments_promoted >= promos_rev1 + 3)
+    });
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+
+    // Measure actual audio gap between the last segment of run 1 and the first segment of run 2.
+    let journal_dir = data_root.join("recorder/gap-ws/journal");
+    let mut entries = Vec::new();
+    let mut jfiles: Vec<PathBuf> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    jfiles.sort();
+    for jf in jfiles {
+        for line in fs::read_to_string(&jf).unwrap().lines() {
+            if !line.trim().is_empty() {
+                entries.push(parse_segment_journal_entry(line).unwrap());
+            }
+        }
+    }
+    let split = entries
+        .windows(2)
+        .find(|w| w[0].run_id != w[1].run_id)
+        .expect("expected run_id boundary across rev 1 -> rev 2 in-process reload");
+    let prev = &split[0];
+    let next = &split[1];
+    let prev_start_ns = parse_rfc3339_utc_to_unix_ns(&prev.started_at).unwrap();
+    let prev_dur_ns = (i128::from(prev.files.raw.frames) * 1_000_000_000)
+        / i128::from(prev.files.raw.sample_rate_hz);
+    let prev_end_ns = prev_start_ns + prev_dur_ns;
+    let next_start_ns = parse_rfc3339_utc_to_unix_ns(&next.started_at).unwrap();
+    let audio_gap_s = ((next_start_ns - prev_end_ns) as f64) / 1_000_000_000.0;
+    eprintln!(
+        "N-5 config change measurement: wall_reload_s={wall_reload_s:.3}s audio_gap_s={audio_gap_s:.3}s (prev_run={} -> next_run={})",
+        prev.run_id, next.run_id
+    );
+    assert!(
+        audio_gap_s < 1.5,
+        "in-process reload audio gap must stay well below systemd restart delay (2 s), got {audio_gap_s:.3}s"
+    );
+}

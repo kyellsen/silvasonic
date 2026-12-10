@@ -1,20 +1,49 @@
-//! Recorder configuration parsed from `SILVASONIC_*` env vars and CLI flags.
+//! Native Recorder runtime configuration and environment contract (N-1).
 //!
-//! Mirrors `services/recorder/src/silvasonic/recorder/settings.py` and
-//! `packages/core/src/silvasonic/core/schemas/recorder.py` so the binary is a
-//! drop-in replacement for the Python+FFmpeg Recorder container and host unit.
+//! Production configuration comes strictly from one `recorder-config` JSON file
+//! (`--config <path>`) plus `/etc/silvasonic/station.env` supplying exactly
+//! `SILVASONIC_DATA_ROOT` and `SILVASONIC_RUNTIME_PATH`.
+//!
+//! Every other environment variable is strictly test/development-only
+//! (`SILVASONIC_RECORDER_TEST_*` and `SILVASONIC_DEVELOPMENT_MODE`).
 
+use crate::contracts::{OutputFormatKind, RecorderConfigDoc};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-use serde_json::json;
+/// Production environment variable naming the station data root (`/var/lib/silvasonic`).
+pub const ENV_DATA_ROOT: &str = "SILVASONIC_DATA_ROOT";
 
-use crate::logging;
+/// Production environment variable naming the runtime status root (`/run/silvasonic`).
+pub const ENV_RUNTIME_PATH: &str = "SILVASONIC_RUNTIME_PATH";
 
-/// Latency margin added on top of one segment duration when computing the
-/// minimum watchdog stall timeout (matches `STALL_LATENCY_MARGIN_S` in Python).
-pub const STALL_LATENCY_MARGIN_S: f64 = 10.0;
+/// Development-only toggle for human-readable console logs.
+pub const ENV_DEVELOPMENT_MODE: &str = "SILVASONIC_DEVELOPMENT_MODE";
+
+/// Test-only environment variables (`SILVASONIC_RECORDER_TEST_*`, N-1).
+pub const ENV_TEST_MOCK_SOURCE: &str = "SILVASONIC_RECORDER_TEST_MOCK_SOURCE";
+pub const ENV_TEST_MOCK_FILE: &str = "SILVASONIC_RECORDER_TEST_MOCK_FILE";
+pub const ENV_TEST_FAST_MOCK: &str = "SILVASONIC_RECORDER_TEST_FAST_MOCK";
+pub const ENV_TEST_WRITE_DELAY_MS: &str = "SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS";
+pub const ENV_TEST_SYSFS_ROOT: &str = "SILVASONIC_RECORDER_TEST_SYSFS_ROOT";
+pub const ENV_TEST_POLL_INTERVAL_MS: &str = "SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS";
+pub const ENV_TEST_BUSY_FILE: &str = "SILVASONIC_RECORDER_TEST_BUSY_FILE";
+pub const ENV_TEST_STALL_FILE: &str = "SILVASONIC_RECORDER_TEST_STALL_FILE";
+pub const ENV_TEST_CAPTURE_ERROR_FILE: &str = "SILVASONIC_RECORDER_TEST_CAPTURE_ERROR_FILE";
+pub const ENV_TEST_EXIT_DEADLINE_MS: &str = "SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS";
+pub const ENV_TEST_ONESHOT_SEGMENTS: &str = "SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS";
+
+/// Default data root matching ADR-0042.
+pub const DEFAULT_DATA_ROOT: &str = "/var/lib/silvasonic";
+
+/// Default runtime status directory matching ADR-0041 / ADR-0042.
+pub const DEFAULT_RUNTIME_PATH: &str = "/run/silvasonic";
+
+/// Default config & device polling interval in milliseconds (N-4: 2 s).
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
+
+/// Default total exit deadline in milliseconds (A-2: fits inside `TimeoutStopSec=45s`).
+pub const DEFAULT_EXIT_DEADLINE_MS: u64 = 35_000;
 
 /// Target sample rate for the processed analysis stream (ADR-0011).
 pub const PROCESSED_SAMPLE_RATE_HZ: u32 = 48_000;
@@ -80,6 +109,20 @@ impl OutputFormat {
         }
     }
 
+    pub fn from_contract(kind: OutputFormatKind) -> Self {
+        match kind {
+            OutputFormatKind::Flac => Self::Flac,
+            OutputFormatKind::Wav => Self::Wav,
+        }
+    }
+
+    pub fn to_contract(self) -> OutputFormatKind {
+        match self {
+            Self::Flac => OutputFormatKind::Flac,
+            Self::Wav => OutputFormatKind::Wav,
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Flac => "flac",
@@ -92,88 +135,129 @@ impl OutputFormat {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RuntimeConfigJson {
-    audio: RuntimeAudioJson,
-    #[serde(default)]
-    processing: RuntimeProcessingJson,
-    #[serde(default)]
-    stream: RuntimeStreamJson,
+/// Test-only environment overrides (never set in production systemd units).
+#[derive(Debug, Clone)]
+pub struct TestOverrides {
+    pub mock_source: bool,
+    pub mock_file: Option<PathBuf>,
+    pub fast_mock: bool,
+    pub inject_write_delay_ms: u64,
+    pub sysfs_root: Option<PathBuf>,
+    pub poll_interval_ms: u64,
+    pub busy_file: Option<PathBuf>,
+    pub stall_file: Option<PathBuf>,
+    pub capture_error_file: Option<PathBuf>,
+    pub exit_deadline_ms: u64,
+    pub oneshot_segments: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RuntimeAudioJson {
-    sample_rate_hz: u32,
-    #[serde(default = "default_channels")]
-    channels: u32,
-    #[serde(default)]
-    capture_channels: Option<u32>,
-    #[serde(default = "default_sample_format")]
-    sample_format: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RuntimeProcessingJson {
-    #[serde(default)]
-    gain_db: f64,
-    #[serde(default = "default_chunk_frames")]
-    chunk_frames: usize,
-}
-
-impl Default for RuntimeProcessingJson {
+impl Default for TestOverrides {
     fn default() -> Self {
         Self {
-            gain_db: 0.0,
-            chunk_frames: default_chunk_frames(),
+            mock_source: false,
+            mock_file: None,
+            fast_mock: false,
+            inject_write_delay_ms: 0,
+            sysfs_root: None,
+            poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
+            busy_file: None,
+            stall_file: None,
+            capture_error_file: None,
+            exit_deadline_ms: DEFAULT_EXIT_DEADLINE_MS,
+            oneshot_segments: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RuntimeStreamJson {
-    #[serde(default = "default_true")]
-    raw_enabled: bool,
-    #[serde(default = "default_true")]
-    processed_enabled: bool,
-    #[serde(default = "default_segment_duration_s")]
-    segment_duration_s: u32,
-    #[serde(default)]
-    format: Option<String>,
+fn env_str(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    get_env(key).filter(|v| !v.trim().is_empty())
 }
 
-impl Default for RuntimeStreamJson {
-    fn default() -> Self {
+fn env_bool(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
+    match get_env(key) {
+        Some(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => false,
+    }
+}
+
+fn env_u64(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: u64) -> u64 {
+    env_str(get_env, key)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+impl TestOverrides {
+    pub fn from_process_env() -> Self {
+        Self::from_env(|k| env::var(k).ok())
+    }
+
+    pub fn from_env(get_env: impl Fn(&str) -> Option<String>) -> Self {
+        let mock_file = env_str(&get_env, ENV_TEST_MOCK_FILE).map(PathBuf::from);
+        let mock_source = env_bool(&get_env, ENV_TEST_MOCK_SOURCE) || mock_file.is_some();
         Self {
-            raw_enabled: true,
-            processed_enabled: true,
-            segment_duration_s: default_segment_duration_s(),
-            format: None,
+            mock_source,
+            mock_file,
+            fast_mock: env_bool(&get_env, ENV_TEST_FAST_MOCK),
+            inject_write_delay_ms: env_u64(&get_env, ENV_TEST_WRITE_DELAY_MS, 0),
+            sysfs_root: env_str(&get_env, ENV_TEST_SYSFS_ROOT).map(PathBuf::from),
+            poll_interval_ms: env_u64(
+                &get_env,
+                ENV_TEST_POLL_INTERVAL_MS,
+                DEFAULT_POLL_INTERVAL_MS,
+            )
+            .clamp(50, 60_000),
+            busy_file: env_str(&get_env, ENV_TEST_BUSY_FILE).map(PathBuf::from),
+            stall_file: env_str(&get_env, ENV_TEST_STALL_FILE).map(PathBuf::from),
+            capture_error_file: env_str(&get_env, ENV_TEST_CAPTURE_ERROR_FILE).map(PathBuf::from),
+            exit_deadline_ms: env_u64(
+                &get_env,
+                ENV_TEST_EXIT_DEADLINE_MS,
+                DEFAULT_EXIT_DEADLINE_MS,
+            )
+            .clamp(100, 120_000),
+            oneshot_segments: env_str(&get_env, ENV_TEST_ONESHOT_SEGMENTS)
+                .and_then(|v| v.trim().parse::<u64>().ok()),
         }
     }
 }
 
-fn default_channels() -> u32 {
-    1
-}
-fn default_sample_format() -> String {
-    "S16LE".to_string()
-}
-fn default_chunk_frames() -> usize {
-    4096
-}
-fn default_true() -> bool {
-    true
-}
-fn default_segment_duration_s() -> u32 {
-    10
+/// Station environment read from `/etc/silvasonic/station.env` (N-1).
+#[derive(Debug, Clone)]
+pub struct StationEnv {
+    pub data_root: PathBuf,
+    pub runtime_path: PathBuf,
+    pub development_mode: bool,
 }
 
+impl StationEnv {
+    pub fn from_process_env() -> Self {
+        Self::from_env(|k| env::var(k).ok())
+    }
+
+    pub fn from_env(get_env: impl Fn(&str) -> Option<String>) -> Self {
+        let data_root = env_str(&get_env, ENV_DATA_ROOT)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_ROOT));
+        let runtime_path = env_str(&get_env, ENV_RUNTIME_PATH)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_PATH));
+        let development_mode = env_bool(&get_env, ENV_DEVELOPMENT_MODE);
+        Self {
+            data_root,
+            runtime_path,
+            development_mode,
+        }
+    }
+}
+
+/// Resolved execution parameters for one recording session of `pipeline.rs`.
 #[derive(Debug, Clone)]
 pub struct RecorderConfig {
     pub instance_id: String,
-    pub redis_url: Option<String>,
     pub runtime_path: Option<PathBuf>,
-    pub development_mode: bool,
     pub heartbeat_interval_s: f64,
 
     pub device: String,
@@ -195,38 +279,27 @@ pub struct RecorderConfig {
     pub output_format: OutputFormat,
     pub flac_compression_level: u32,
     pub ring_buffer_s: u32,
+    pub stall_timeout_s: f64,
 
-    pub health_host: String,
-    pub health_port: u16,
-
-    pub watchdog_max_restarts: u32,
-    pub watchdog_check_interval_s: f64,
-    pub watchdog_stall_timeout_s: f64,
-    pub watchdog_base_backoff_s: f64,
-
-    pub log_startup_s: f64,
-    pub log_summary_interval_s: f64,
-
+    pub exit_deadline_ms: u64,
     pub oneshot_segments: Option<u64>,
     pub inject_write_delay_ms: u64,
-    pub self_test: bool,
-    pub show_version: bool,
-    pub show_help: bool,
+    pub busy_file: Option<PathBuf>,
+    pub stall_file: Option<PathBuf>,
+    pub capture_error_file: Option<PathBuf>,
 }
 
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
             instance_id: "recorder".to_string(),
-            redis_url: Some("redis://localhost:6379/0".to_string()),
             runtime_path: None,
-            development_mode: false,
             heartbeat_interval_s: 10.0,
-            device: "hw:1,0".to_string(),
+            device: "hw:0,0".to_string(),
             mock_source: false,
             mock_file: None,
             fast_mock: false,
-            workspace: PathBuf::from("/app/workspace"),
+            workspace: PathBuf::from("/var/lib/silvasonic/recorder/default"),
             sample_rate_hz: 48_000,
             capture_channels: 1,
             output_channels: 1,
@@ -239,432 +312,121 @@ impl Default for RecorderConfig {
             output_format: OutputFormat::Flac,
             flac_compression_level: 5,
             ring_buffer_s: 25,
-            health_host: "0.0.0.0".to_string(),
-            health_port: 9500,
-            watchdog_max_restarts: 5,
-            watchdog_check_interval_s: 5.0,
-            watchdog_stall_timeout_s: 60.0,
-            watchdog_base_backoff_s: 2.0,
-            log_startup_s: 300.0,
-            log_summary_interval_s: 300.0,
+            stall_timeout_s: 10.0,
+            exit_deadline_ms: DEFAULT_EXIT_DEADLINE_MS,
             oneshot_segments: None,
             inject_write_delay_ms: 0,
-            self_test: false,
-            show_version: false,
-            show_help: false,
+            busy_file: None,
+            stall_file: None,
+            capture_error_file: None,
         }
     }
-}
-
-fn map_str(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
-    get_env(key).filter(|v| !v.trim().is_empty())
-}
-
-fn map_bool(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: bool) -> bool {
-    match get_env(key) {
-        Some(v) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        None => default,
-    }
-}
-
-fn map_f64(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: f64) -> f64 {
-    map_str(get_env, key)
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(default)
-}
-
-fn map_u32(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: u32) -> u32 {
-    map_str(get_env, key)
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(default)
-}
-
-fn map_u64(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: u64) -> u64 {
-    map_str(get_env, key)
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default)
 }
 
 impl RecorderConfig {
-    /// Load configuration from `SILVASONIC_*` environment variables and CLI args.
-    pub fn load_from_env_and_args(args: &[String]) -> Result<Self, String> {
-        let cfg = Self::load_with_env(args, |k| env::var(k).ok())?;
-        logging::init(cfg.development_mode);
-        Ok(cfg)
-    }
-
-    /// Pure configuration loader accepting an injectable env lookup (thread-safe in tests).
-    #[allow(clippy::field_reassign_with_default)]
-    pub fn load_with_env(
-        args: &[String],
-        get_env: impl Fn(&str) -> Option<String>,
+    /// Build a session `RecorderConfig` from a validated `recorder-config` contract document.
+    pub fn from_contract_doc(
+        doc: &RecorderConfigDoc,
+        data_root: &Path,
+        runtime_path: PathBuf,
+        resolved_device: String,
+        test_opts: &TestOverrides,
     ) -> Result<Self, String> {
-        let mut cfg = Self::default();
+        let sample_format = SampleFormat::parse(&doc.audio.sample_format)?;
+        let workspace = data_root.join("recorder").join(&doc.workspace_name);
+        let segment_duration_s = u32::try_from(doc.stream.segment_duration_s)
+            .map_err(|_| "segment_duration_s exceeds u32 range".to_string())?;
 
-        cfg.development_mode = map_bool(&get_env, "SILVASONIC_DEVELOPMENT_MODE", false);
-
-        if let Some(v) = map_str(&get_env, "SILVASONIC_INSTANCE_ID") {
-            cfg.instance_id = v;
-        }
-        if let Some(v) = get_env("SILVASONIC_REDIS_URL") {
-            let trimmed = v.trim();
-            cfg.redis_url = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-        if let Some(v) = map_str(&get_env, "SILVASONIC_RUNTIME_PATH") {
-            cfg.runtime_path = Some(PathBuf::from(v));
-        }
-        cfg.heartbeat_interval_s =
-            map_f64(&get_env, "SILVASONIC_HEARTBEAT_INTERVAL_S", 10.0).clamp(1.0, 86_400.0);
-
-        if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_DEVICE") {
-            cfg.device = v;
-        }
-        cfg.mock_source = map_bool(&get_env, "SILVASONIC_RECORDER_MOCK_SOURCE", false);
-        if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_MOCK_FILE") {
-            cfg.mock_file = Some(PathBuf::from(v));
-        }
-        if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_WORKSPACE") {
-            cfg.workspace = PathBuf::from(v);
-        }
-        if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_HOST") {
-            cfg.health_host = v;
-        }
-        cfg.health_port =
-            map_u32(&get_env, "SILVASONIC_RECORDER_PORT", 9500).min(u32::from(u16::MAX)) as u16;
-        cfg.flac_compression_level = map_u32(&get_env, "SILVASONIC_RECORDER_FLAC_LEVEL", 5).min(8);
-        cfg.ring_buffer_s = map_u32(&get_env, "SILVASONIC_RECORDER_RING_BUFFER_S", 25).clamp(5, 60);
-
-        cfg.watchdog_max_restarts =
-            map_u32(&get_env, "SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", 5).max(1);
-        cfg.watchdog_check_interval_s = map_f64(
-            &get_env,
-            "SILVASONIC_RECORDER_WATCHDOG_CHECK_INTERVAL_S",
-            5.0,
-        )
-        .clamp(0.1, 60.0);
-        cfg.watchdog_stall_timeout_s = map_f64(
-            &get_env,
-            "SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S",
-            60.0,
-        )
-        .clamp(1.0, 3_600.0);
-        cfg.watchdog_base_backoff_s =
-            map_f64(&get_env, "SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", 2.0)
-                .clamp(0.05, 300.0);
-
-        cfg.log_startup_s =
-            map_f64(&get_env, "SILVASONIC_RECORDER_LOG_STARTUP_S", 300.0).clamp(0.0, 86_400.0);
-        cfg.log_summary_interval_s = map_f64(
-            &get_env,
-            "SILVASONIC_RECORDER_LOG_SUMMARY_INTERVAL_S",
-            300.0,
-        )
-        .clamp(1.0, 86_400.0);
-        cfg.inject_write_delay_ms = map_u64(&get_env, "SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", 0);
-
-        let mut config_json = map_str(&get_env, "SILVASONIC_RECORDER_CONFIG_JSON");
-        let env_format_override = map_str(&get_env, "SILVASONIC_RECORDER_FORMAT");
-        let mut cli_format_override: Option<String> = None;
-
-        // Parse CLI flags (override env vars)
-        let mut i = 1;
-        while i < args.len() {
-            match args[i].as_str() {
-                "-V" | "--version" => cfg.show_version = true,
-                "-h" | "--help" => cfg.show_help = true,
-                "--self-test" => cfg.self_test = true,
-                "--mock-source" => cfg.mock_source = true,
-                "--fast-mock" => cfg.fast_mock = true,
-                "--format" => {
-                    i += 1;
-                    cli_format_override = Some(
-                        args.get(i)
-                            .ok_or("--format requires an argument (flac|wav)")?
-                            .clone(),
-                    );
-                }
-                "--device" => {
-                    i += 1;
-                    cfg.device = args.get(i).ok_or("--device requires an argument")?.clone();
-                }
-                "--workspace" => {
-                    i += 1;
-                    cfg.workspace =
-                        PathBuf::from(args.get(i).ok_or("--workspace requires an argument")?);
-                }
-                "--config-json" => {
-                    i += 1;
-                    config_json = Some(
-                        args.get(i)
-                            .ok_or("--config-json requires an argument")?
-                            .clone(),
-                    );
-                }
-                "--mock-file" => {
-                    i += 1;
-                    cfg.mock_file = Some(PathBuf::from(
-                        args.get(i).ok_or("--mock-file requires an argument")?,
-                    ));
-                    cfg.mock_source = true;
-                }
-                "--oneshot-segments" => {
-                    i += 1;
-                    let raw = args
-                        .get(i)
-                        .ok_or("--oneshot-segments requires an integer")?;
-                    cfg.oneshot_segments = Some(
-                        raw.parse::<u64>()
-                            .map_err(|_| format!("invalid --oneshot-segments: {raw}"))?,
-                    );
-                }
-                "--inject-write-delay-ms" => {
-                    i += 1;
-                    let raw = args
-                        .get(i)
-                        .ok_or("--inject-write-delay-ms requires an integer")?;
-                    cfg.inject_write_delay_ms = raw
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid --inject-write-delay-ms: {raw}"))?;
-                }
-                other => {
-                    return Err(format!("unknown argument: {other}"));
-                }
-            }
-            i += 1;
-        }
-
-        if let Some(raw_json) = config_json {
-            cfg.apply_runtime_json(&raw_json)?;
-        }
-
-        if let Some(fmt) = cli_format_override.or(env_format_override) {
-            cfg.output_format = OutputFormat::parse(&fmt)?;
-        }
-
-        // Keep stall timeout longer than one segment + margin (K-07)
-        let floor_s = f64::from(cfg.segment_duration_s) + STALL_LATENCY_MARGIN_S;
-        if cfg.watchdog_stall_timeout_s < floor_s {
-            logging::warning(
-                "settings.stall_timeout_raised",
-                &[
-                    ("configured_s", json!(cfg.watchdog_stall_timeout_s)),
-                    ("effective_s", json!(floor_s)),
-                    ("segment_duration_s", json!(cfg.segment_duration_s)),
-                ],
-            );
-            cfg.watchdog_stall_timeout_s = floor_s;
-        }
-
-        Ok(cfg)
-    }
-
-    pub fn apply_runtime_json(&mut self, raw_json: &str) -> Result<(), String> {
-        let parsed = serde_json::from_str::<RuntimeConfigJson>(raw_json)
-            .map_err(|err| format!("invalid SILVASONIC_RECORDER_CONFIG_JSON: {err}"))?;
-        let sample_format = SampleFormat::parse(&parsed.audio.sample_format)?;
-        let output_format = match parsed.stream.format {
-            Some(ref fmt) => Some(OutputFormat::parse(fmt)?),
-            None => None,
-        };
-        self.sample_rate_hz = parsed.audio.sample_rate_hz.max(8_000);
-        self.output_channels = parsed.audio.channels.max(1);
-        self.capture_channels = parsed
-            .audio
-            .capture_channels
-            .unwrap_or(self.output_channels)
-            .max(self.output_channels);
-        self.sample_format = sample_format;
-        self.gain_db = parsed.processing.gain_db;
-        self.chunk_frames = parsed.processing.chunk_frames.max(256);
-        self.raw_enabled = parsed.stream.raw_enabled;
-        self.processed_enabled = parsed.stream.processed_enabled;
-        self.segment_duration_s = parsed.stream.segment_duration_s.max(1);
-        if let Some(fmt) = output_format {
-            self.output_format = fmt;
-        }
-        Ok(())
+        Ok(Self {
+            instance_id: doc.instance_id.clone(),
+            runtime_path: Some(runtime_path),
+            heartbeat_interval_s: doc.heartbeat_interval_s,
+            device: resolved_device,
+            mock_source: test_opts.mock_source,
+            mock_file: test_opts.mock_file.clone(),
+            fast_mock: test_opts.fast_mock,
+            workspace,
+            sample_rate_hz: doc.audio.sample_rate_hz,
+            capture_channels: doc.audio.channels,
+            output_channels: doc.audio.channels,
+            sample_format,
+            gain_db: doc.processing.gain_db,
+            chunk_frames: 4096,
+            raw_enabled: doc.stream.raw_enabled,
+            processed_enabled: doc.stream.processed_enabled,
+            segment_duration_s,
+            output_format: OutputFormat::from_contract(doc.output_format),
+            flac_compression_level: doc.flac_compression_level,
+            ring_buffer_s: doc.ring_buffer_s,
+            stall_timeout_s: doc.stall_timeout_s,
+            exit_deadline_ms: test_opts.exit_deadline_ms,
+            oneshot_segments: test_opts.oneshot_segments,
+            inject_write_delay_ms: test_opts.inject_write_delay_ms,
+            busy_file: test_opts.busy_file.clone(),
+            stall_file: test_opts.stall_file.clone(),
+            capture_error_file: test_opts.capture_error_file.clone(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contracts::parse_recorder_config;
 
     #[test]
-    fn parses_rode_mono_downmix_config() {
-        let mut cfg = RecorderConfig::default();
-        cfg.apply_runtime_json(
-            r#"{
-                "audio": {"sample_rate_hz": 48000, "channels": 1, "capture_channels": 2, "sample_format": "S16LE"},
-                "processing": {"gain_db": 0.0, "chunk_frames": 4096},
-                "stream": {"raw_enabled": true, "processed_enabled": false, "segment_duration_s": 30}
-            }"#,
+    fn station_env_reads_only_data_root_runtime_path_and_dev_mode() {
+        let env_map = |k: &str| match k {
+            "SILVASONIC_DATA_ROOT" => Some("/srv/silvasonic".to_string()),
+            "SILVASONIC_RUNTIME_PATH" => Some("/run/custom".to_string()),
+            "SILVASONIC_DEVELOPMENT_MODE" => Some("1".to_string()),
+            _ => None,
+        };
+        let st = StationEnv::from_env(env_map);
+        assert_eq!(st.data_root, PathBuf::from("/srv/silvasonic"));
+        assert_eq!(st.runtime_path, PathBuf::from("/run/custom"));
+        assert!(st.development_mode);
+    }
+
+    #[test]
+    fn builds_recorder_config_from_contract_document() {
+        let raw = r#"{
+            "contract_version": 1,
+            "revision": 4,
+            "instance_id": "0869-0389-00000000CAFE",
+            "profile_slug": "ultramic_384_evo",
+            "workspace_name": "ultramic-384-evo-cafe",
+            "device": {
+                "kind": "usb_serial",
+                "usb_vendor_id": "0869",
+                "usb_product_id": "0389",
+                "usb_serial": "00000000CAFE"
+            },
+            "audio": {"sample_rate_hz": 384000, "channels": 1, "sample_format": "S16LE"},
+            "processing": {"gain_db": 12.0},
+            "stream": {"raw_enabled": true, "processed_enabled": true, "segment_duration_s": 10},
+            "output_format": "flac",
+            "flac_compression_level": 5,
+            "heartbeat_interval_s": 10.0,
+            "ring_buffer_s": 25,
+            "stall_timeout_s": 10.0
+        }"#;
+        let doc = parse_recorder_config(raw, Some("0869-0389-00000000CAFE")).unwrap();
+        let cfg = RecorderConfig::from_contract_doc(
+            &doc,
+            Path::new("/var/lib/silvasonic"),
+            PathBuf::from("/run/silvasonic"),
+            "hw:2,0".to_string(),
+            &TestOverrides::default(),
         )
-        .expect("valid rode config");
-        assert_eq!(cfg.sample_rate_hz, 48_000);
-        assert_eq!(cfg.capture_channels, 2);
-        assert_eq!(cfg.output_channels, 1);
-        assert_eq!(cfg.segment_duration_s, 30);
+        .unwrap();
+        assert_eq!(
+            cfg.workspace,
+            PathBuf::from("/var/lib/silvasonic/recorder/ultramic-384-evo-cafe")
+        );
+        assert_eq!(cfg.device, "hw:2,0");
+        assert_eq!(cfg.sample_rate_hz, 384_000);
         assert_eq!(cfg.output_format, OutputFormat::Flac);
-    }
-
-    #[test]
-    fn parses_wav_format_override() {
-        let mut cfg = RecorderConfig::default();
-        cfg.apply_runtime_json(
-            r#"{
-                "audio": {"sample_rate_hz": 384000, "channels": 1, "sample_format": "S16LE"},
-                "stream": {"raw_enabled": true, "processed_enabled": true, "segment_duration_s": 10, "format": "wav"}
-            }"#,
-        )
-        .expect("valid wav config");
-        assert_eq!(cfg.output_format, OutputFormat::Wav);
-        assert_eq!(cfg.capture_channels, 1);
-        assert_eq!(cfg.output_channels, 1);
-    }
-
-    #[test]
-    fn clamps_capture_channels_to_at_least_output_channels() {
-        let mut cfg = RecorderConfig::default();
-        cfg.apply_runtime_json(
-            r#"{"audio": {"sample_rate_hz": 48000, "channels": 2, "capture_channels": 1}}"#,
-        )
-        .expect("valid channels config");
-        assert_eq!(cfg.output_channels, 2);
-        assert_eq!(cfg.capture_channels, 2);
-    }
-
-    #[test]
-    fn load_with_env_enforces_k07_stall_floor_cli_overrides_and_watchdog_env() {
-        let env_map = |k: &str| -> Option<String> {
-            match k {
-                "SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S" => Some("15".to_string()),
-                "SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS" => Some("9".to_string()),
-                "SILVASONIC_RECORDER_FORMAT" => Some("wav".to_string()),
-                "SILVASONIC_RECORDER_CONFIG_JSON" => Some(
-                    r#"{"audio":{"sample_rate_hz":48000,"channels":1},"stream":{"segment_duration_s":30,"format":"flac"}}"#
-                        .to_string(),
-                ),
-                "SILVASONIC_REDIS_URL" => Some("".to_string()),
-                _ => None,
-            }
-        };
-
-        let args = vec!["silvasonic-recorder".to_string()];
-        let cfg = RecorderConfig::load_with_env(&args, env_map).expect("load");
-        // K-07 floor: 30 s segment + 10 s margin = 40 s > configured 15 s
-        assert_eq!(cfg.watchdog_stall_timeout_s, 40.0);
-        assert_eq!(cfg.watchdog_max_restarts, 9);
-        // Env format override wins over JSON format
-        assert_eq!(cfg.output_format, OutputFormat::Wav);
-        assert_eq!(cfg.redis_url, None);
-
-        // CLI --format overrides env format
-        let cli_args = vec![
-            "silvasonic-recorder".to_string(),
-            "--format".to_string(),
-            "flac".to_string(),
-            "--oneshot-segments".to_string(),
-            "3".to_string(),
-        ];
-        let cfg_cli = RecorderConfig::load_with_env(&cli_args, env_map).expect("load cli");
-        assert_eq!(cfg_cli.output_format, OutputFormat::Flac);
-        assert_eq!(cfg_cli.oneshot_segments, Some(3));
-
-        // Unknown CLI flag errors cleanly
-        let bad = vec!["silvasonic-recorder".to_string(), "--bogus".to_string()];
-        assert!(RecorderConfig::load_with_env(&bad, |_| None).is_err());
-    }
-
-    #[test]
-    fn defaults_enable_both_streams_allow_long_heartbeat_and_reject_invalid_config() {
-        let defaults = RecorderConfig::default();
-        assert!(defaults.raw_enabled);
-        assert!(defaults.processed_enabled);
-
-        // Long heartbeat interval (e.g. 3600s in health-reconciliation system test) is preserved
-        let valid_env = |k: &str| -> Option<String> {
-            match k {
-                "SILVASONIC_HEARTBEAT_INTERVAL_S" => Some("3600".to_string()),
-                _ => None,
-            }
-        };
-        let args = vec!["silvasonic-recorder".to_string()];
-        let cfg = RecorderConfig::load_with_env(&args, valid_env).expect("load valid");
-        assert_eq!(cfg.heartbeat_interval_s, 3600.0);
-        assert!(cfg.raw_enabled);
-        assert!(cfg.processed_enabled);
-        assert_eq!(cfg.sample_rate_hz, 48_000);
-
-        // Invalid JSON MUST fail startup rather than silently recording at 48 kHz defaults (A1-F8)
-        let bad_json_env = |k: &str| -> Option<String> {
-            match k {
-                "SILVASONIC_RECORDER_CONFIG_JSON" => Some("{not-valid-json".to_string()),
-                _ => None,
-            }
-        };
-        let err = RecorderConfig::load_with_env(&args, bad_json_env)
-            .expect_err("invalid SILVASONIC_RECORDER_CONFIG_JSON must fail startup");
-        assert!(
-            err.contains("JSON") || err.contains("config"),
-            "expected clear JSON error, got: {err}"
-        );
-
-        // Unknown sample format MUST fail startup rather than silently defaulting to S16LE (A1-F8)
-        let bad_fmt_env = |k: &str| -> Option<String> {
-            match k {
-                "SILVASONIC_RECORDER_CONFIG_JSON" => Some(
-                    r#"{"audio":{"sample_rate_hz":384000,"channels":1,"sample_format":"FLOAT32"}}"#
-                        .to_string(),
-                ),
-                _ => None,
-            }
-        };
-        let fmt_err = RecorderConfig::load_with_env(&args, bad_fmt_env)
-            .expect_err("unknown sample_format must fail startup");
-        assert!(
-            fmt_err.contains("FLOAT32")
-                || fmt_err.contains("sample_format")
-                || fmt_err.contains("sample format"),
-            "expected clear sample format error, got: {fmt_err}"
-        );
-
-        // Unknown output format MUST fail startup rather than silently defaulting to flac
-        let bad_out_env = |k: &str| -> Option<String> {
-            match k {
-                "SILVASONIC_RECORDER_FORMAT" => Some("mp3".to_string()),
-                _ => None,
-            }
-        };
-        assert!(
-            RecorderConfig::load_with_env(&args, bad_out_env).is_err(),
-            "unknown output format must fail startup"
-        );
-
-        // Absurd/non-finite backoff values must be bounded safely (A1-F12)
-        for bad_backoff in ["1e308", "inf", "NaN", "-5"] {
-            let env = |k: &str| -> Option<String> {
-                if k == "SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S" {
-                    Some(bad_backoff.to_string())
-                } else {
-                    None
-                }
-            };
-            let bounded = RecorderConfig::load_with_env(&args, env).expect("bounded backoff");
-            assert!(
-                bounded.watchdog_base_backoff_s.is_finite()
-                    && (0.05..=300.0).contains(&bounded.watchdog_base_backoff_s),
-                "backoff for {bad_backoff:?} must be bounded to [0.05, 300], got {}",
-                bounded.watchdog_base_backoff_s
-            );
-        }
+        assert_eq!(cfg.stall_timeout_s, 10.0);
     }
 }

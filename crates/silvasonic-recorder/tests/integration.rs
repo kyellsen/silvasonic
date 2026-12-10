@@ -1,30 +1,78 @@
 #![allow(clippy::field_reassign_with_default)]
 //! Comprehensive integration and stress tests for `silvasonic-recorder`.
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use serde_json::json;
 use silvasonic_recorder::capture::{
     mock_sine_sample_i16, mock_sine_sample_i24, mock_sine_sample_i32, InjectedXrun,
 };
 use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
 use silvasonic_recorder::durable::{init_workspace, is_valid_segment_filename, rescue_orphans};
 use silvasonic_recorder::ffi_flac::FlacEncoder;
-use silvasonic_recorder::health::{spawn_health_server_bound, spawn_heartbeat_thread, HealthState};
 use silvasonic_recorder::pipeline::{run_pipeline_once, run_pipeline_once_with_hooks};
 use silvasonic_recorder::stats::RecordingStats;
+use silvasonic_recorder::status::StatusTracker;
+use silvasonic_recorder::sync_check::snapshot_pending_sync_markers;
 use silvasonic_recorder::wav::read_wav_file;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_silvasonic-recorder")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_native_test_config(
+    data_root: &Path,
+    instance_id: &str,
+    workspace_name: &str,
+    sample_rate_hz: u32,
+    processed_enabled: bool,
+    segment_duration_s: u32,
+    heartbeat_interval_s: f64,
+    stall_timeout_s: f64,
+) -> PathBuf {
+    let cfg_dir = data_root.join("config/recorder");
+    std::fs::create_dir_all(&cfg_dir).expect("create config/recorder dir");
+    let cfg_path = cfg_dir.join(format!("{instance_id}.json"));
+    let doc = json!({
+        "contract_version": 1,
+        "revision": 1,
+        "instance_id": instance_id,
+        "profile_slug": "integration_test",
+        "workspace_name": workspace_name,
+        "device": {
+            "kind": "alsa",
+            "alsa_device": "hw:0,0"
+        },
+        "audio": {
+            "sample_rate_hz": sample_rate_hz,
+            "channels": 1,
+            "sample_format": "S16LE"
+        },
+        "processing": {
+            "gain_db": 0.0
+        },
+        "stream": {
+            "raw_enabled": true,
+            "processed_enabled": processed_enabled,
+            "segment_duration_s": segment_duration_s
+        },
+        "output_format": "flac",
+        "flac_compression_level": 5,
+        "heartbeat_interval_s": heartbeat_interval_s,
+        "ring_buffer_s": 5,
+        "stall_timeout_s": stall_timeout_s
+    });
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&doc).unwrap())
+        .expect("write native test config");
+    cfg_path
 }
 
 fn verify_flac_with_cli(path: &Path) {
@@ -126,13 +174,12 @@ fn gapless_384khz_dual_stream_flac_bit_exact() {
     cfg.segment_duration_s = 2;
     cfg.output_format = OutputFormat::Flac;
     cfg.oneshot_segments = Some(3);
-    cfg.redis_url = None;
 
-    let health = HealthState::new(cfg.output_format);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline run");
     assert_eq!(stats.total_promoted(), 6, "3 raw + 3 processed promotions");
 
     let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
@@ -268,13 +315,12 @@ fn s24le_384khz_flac_bit_exact() {
     cfg.segment_duration_s = 1;
     cfg.output_format = OutputFormat::Flac;
     cfg.oneshot_segments = Some(1);
-    cfg.redis_url = None;
 
-    let health = HealthState::new(cfg.output_format);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline run");
 
     let raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
         .unwrap()
@@ -311,12 +357,11 @@ fn s32le_wav_and_flac_preserve_full_amplitude() {
     cfg_wav.segment_duration_s = 1;
     cfg_wav.output_format = OutputFormat::Wav;
     cfg_wav.oneshot_segments = Some(1);
-    cfg_wav.redis_url = None;
 
-    let health = HealthState::new(cfg_wav.output_format);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
-    run_pipeline_once(&cfg_wav, &health, &stats, &stop).expect("s32 wav run");
+    run_pipeline_once(&cfg_wav, &status, &stats, &stop).expect("s32 wav run");
 
     let wav_file = std::fs::read_dir(dir_wav.path().join("data/raw"))
         .unwrap()
@@ -337,7 +382,7 @@ fn s32le_wav_and_flac_preserve_full_amplitude() {
     let mut cfg_flac = cfg_wav;
     cfg_flac.workspace = dir_flac.path().to_path_buf();
     cfg_flac.output_format = OutputFormat::Flac;
-    run_pipeline_once(&cfg_flac, &health, &stats, &stop).expect("s32 flac run");
+    run_pipeline_once(&cfg_flac, &status, &stats, &stop).expect("s32 flac run");
 
     let flac_file = std::fs::read_dir(dir_flac.path().join("data/raw"))
         .unwrap()
@@ -373,13 +418,12 @@ fn rode_2_to_1_mono_downmix_preserves_channel_zero() {
     cfg.segment_duration_s = 2;
     cfg.output_format = OutputFormat::Flac;
     cfg.oneshot_segments = Some(1);
-    cfg.redis_url = None;
 
-    let health = HealthState::new(cfg.output_format);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline run");
 
     let raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
         .unwrap()
@@ -414,13 +458,12 @@ fn wav_format_fallback_produces_finalized_riff() {
     cfg.segment_duration_s = 1;
     cfg.output_format = OutputFormat::Wav;
     cfg.oneshot_segments = Some(2);
-    cfg.redis_url = None;
 
-    let health = HealthState::new(cfg.output_format);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline run");
 
     let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
         .unwrap()
@@ -469,13 +512,12 @@ fn write_stall_absorbed_by_ring_buffer_zero_drops() {
     cfg.output_format = OutputFormat::Flac;
     cfg.oneshot_segments = Some(5);
     cfg.inject_write_delay_ms = 3_000; // 3 s disk stall while 384 kHz keeps streaming!
-    cfg.redis_url = None;
 
-    let health = HealthState::new(cfg.output_format);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
 
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline survived write stall");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline survived write stall");
 
     let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
         .unwrap()
@@ -513,130 +555,49 @@ fn write_stall_absorbed_by_ring_buffer_zero_drops() {
 }
 
 #[test]
-fn health_endpoint_and_status_json_match_contract() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let rt_dir = dir.path().join("runtime");
-    std::fs::create_dir(&rt_dir).expect("create runtime mount root");
-    let health = HealthState::new(OutputFormat::Flac);
-    health.set_pipeline_status(true, "recording");
-    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let (port, srv) =
-        spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
-            .expect("bind health server");
-    let hb = spawn_heartbeat_thread(
-        "mic-test-01".to_string(),
-        dir.path().to_path_buf(),
-        Some(rt_dir.clone()),
-        None,
-        1.0,
-        Arc::clone(&health),
-        Arc::clone(&stats),
-        Arc::clone(&stop),
-    );
-
-    thread::sleep(Duration::from_millis(350));
-
-    // Check GET /healthy
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect /healthy");
-    stream
-        .write_all(b"GET /healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).unwrap();
-    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
-    let body = resp.split("\r\n\r\n").nth(1).unwrap();
-    let v: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(v["status"], "ok");
-    assert_eq!(v["live"], true);
-    assert_eq!(v["components"]["pipeline"]["healthy"], true);
-
-    // Check status.json
-    let status_path = rt_dir.join("mic-test-01").join("status.json");
-    assert!(status_path.is_file(), "status.json not written");
-    let status_val: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
-    assert_eq!(status_val["service"], "recorder");
-    assert_eq!(status_val["instance_id"], "mic-test-01");
-    assert!(status_val["timestamp"].is_number());
-    assert_eq!(status_val["health"]["status"], "ok");
-    assert_eq!(status_val["activity"], "recording");
-    assert_eq!(status_val["meta"]["recording"]["engine"], "rust");
-    assert_eq!(status_val["meta"]["recording"]["format"], "flac");
-    assert_eq!(status_val["meta"]["recording"]["active"], true);
-    assert_eq!(status_val["meta"]["recording"]["segments_promoted"], 0);
-    assert_eq!(status_val["meta"]["recording"]["raw_enabled"], true);
-    assert_eq!(status_val["meta"]["recording"]["processed_enabled"], true);
-    assert_eq!(status_val["meta"]["recording"]["watchdog_restarts"], 0);
-    assert_eq!(status_val["meta"]["recording"]["watchdog_max_restarts"], 5);
-    assert_eq!(status_val["meta"]["recording"]["watchdog_giving_up"], false);
-    assert!(status_val["meta"]["recording"]["watchdog_last_failure"].is_null());
-    assert!(status_val["meta"]["recording"]["clock_synchronized"].is_boolean());
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
-    let _ = hb.join();
-}
-
-#[test]
-fn binary_watchdog_giving_up_on_invalid_alsa_device() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let output = Command::new(bin_path())
-        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "false")
-        .env(
-            "SILVASONIC_RECORDER_DEVICE",
-            "hw:invalid_device_should_fail,99",
-        )
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "2")
-        .env("SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", "0.05")
-        .output()
-        .expect("run binary");
-
-    assert!(
-        !output.status.success(),
-        "must exit non-zero on watchdog exhaustion"
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("\"watchdog.giving_up\""),
-        "expected watchdog.giving_up JSON log, got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("\"consecutive_failures\":2"),
-        "must respect SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS=2, got:\n{stdout}"
-    );
-}
-
-#[test]
 fn binary_clean_sigterm_drains_notifies_systemd_and_exits_zero() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let cfg_path = write_native_test_config(
+        &data_root,
+        "mic-sigterm",
+        "ws-sigterm",
+        48_000,
+        true,
+        1,
+        1.0,
+        5.0,
+    );
+    let ws = data_root.join("recorder/ws-sigterm");
+
     let notify_sock_path = dir.path().join("systemd-notify.sock");
     let notify_recv = UnixDatagram::bind(&notify_sock_path).expect("bind notify socket");
     notify_recv.set_nonblocking(true).unwrap();
 
     let child = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            "mic-sigterm",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .env("NOTIFY_SOCKET", &notify_sock_path)
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
-        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn recorder");
 
     // Wait until at least 2 raw FLAC segments exist
-    let raw_dir = dir.path().join("data/raw");
+    let raw_dir = ws.join("data/raw");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         let count = std::fs::read_dir(&raw_dir)
@@ -694,12 +655,12 @@ fn binary_clean_sigterm_drains_notifies_systemd_and_exits_zero() {
 
     // Buffer must be empty and all promoted FLAC files must pass `flac -t`
     for stream in ["raw", "processed"] {
-        let left: Vec<_> = std::fs::read_dir(dir.path().join(".buffer").join(stream))
+        let left: Vec<_> = std::fs::read_dir(ws.join(".buffer").join(stream))
             .unwrap()
             .flatten()
             .collect();
         assert!(left.is_empty(), ".buffer/{stream} not empty after SIGTERM");
-        let files: Vec<_> = std::fs::read_dir(dir.path().join("data").join(stream))
+        let files: Vec<_> = std::fs::read_dir(ws.join("data").join(stream))
             .unwrap()
             .flatten()
             .map(|e| e.path())
@@ -748,14 +709,13 @@ fn processed_only_mode_with_mock_file_leaves_raw_empty() {
         segment_duration_s: 1,
         output_format: OutputFormat::Flac,
         oneshot_segments: Some(2),
-        redis_url: None,
         ..Default::default()
     };
 
-    let health = HealthState::new_from_config(&cfg);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("processed-only run");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("processed-only run");
 
     let raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
         .unwrap()
@@ -823,15 +783,14 @@ fn mock_sine_and_mock_file_pace_in_real_time() {
             raw_enabled: false,
             processed_enabled: true,
             oneshot_segments: Some(2),
-            redis_url: None,
             ..Default::default()
         };
-        let health = HealthState::new_from_config(&cfg);
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let t0 = std::time::Instant::now();
-        run_pipeline_once(&cfg, &health, &stats, &stop).expect("real-time mock run");
+        run_pipeline_once(&cfg, &status, &stats, &stop).expect("real-time mock run");
         let elapsed_s = t0.elapsed().as_secs_f64();
         assert!(
             (1.6..=4.0).contains(&elapsed_s),
@@ -1046,17 +1005,15 @@ fn r2_writer_rename_failure_ends_fast_with_real_error_on_both_streams() {
             processed_enabled,
             segment_duration_s: 1,
             output_format: OutputFormat::Flac,
-            watchdog_stall_timeout_s: 15.0,
-            watchdog_check_interval_s: 0.1,
-            redis_url: None,
+            stall_timeout_s: 15.0,
             ..Default::default()
         };
-        let health = HealthState::new_from_config(&cfg);
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let t0 = std::time::Instant::now();
-        let err = run_pipeline_once(&cfg, &health, &stats, &stop)
+        let err = run_pipeline_once(&cfg, &status, &stats, &stop)
             .expect_err(&format!("{label}: rename failure must fail the run"));
         let elapsed = t0.elapsed().as_secs_f64();
 
@@ -1072,29 +1029,41 @@ fn r2_writer_rename_failure_ends_fast_with_real_error_on_both_streams() {
             err.contains("rename") || err.contains("Not a directory"),
             "{label}: expected real rename error, got: {err}"
         );
-        assert!(
-            !health.is_healthy(),
-            "{label}: health must be unhealthy after writer failure"
-        );
     }
 }
 
 #[test]
 fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let cfg_path = write_native_test_config(
+        &data_root,
+        "mic-fsize",
+        "ws-fsize",
+        384_000,
+        false,
+        1,
+        10.0,
+        20.0,
+    );
+
     let mut cmd = Command::new(bin_path());
-    cmd.args(["--fast-mock"])
-        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
-        .env("SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S", "20")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":384000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
-        );
+    cmd.args([
+        "run",
+        "--instance",
+        "mic-fsize",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ])
+    .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+    .env("SILVASONIC_DATA_ROOT", &data_root)
+    .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+    .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+    .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+    .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150");
     // Apply a 16 KiB RLIMIT_FSIZE to the child process (requires no root).
     // SAFETY: `setrlimit` is async-signal-safe and operates only on the child before exec.
     unsafe {
@@ -1117,15 +1086,12 @@ fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
 
     assert!(
         elapsed < 2.0,
-        "RLIMIT_FSIZE failure must end within 1s (took {elapsed:.2}s)\nstdout:\n{stdout}"
+        "RLIMIT_FSIZE failure must end within 2s (took {elapsed:.2}s)\nstdout:\n{stdout}"
     );
-    assert!(
-        !output.status.success(),
-        "process must exit non-zero on RLIMIT_FSIZE\nstdout:\n{stdout}"
-    );
-    assert!(
-        output.status.code().is_some(),
-        "process must handle EFBIG cleanly instead of dying to unhandled SIGXFSZ: {:?}\nstdout:\n{stdout}",
+    assert_eq!(
+        output.status.code(),
+        Some(12),
+        "process must exit 12 (write failure) on RLIMIT_FSIZE: {:?}\nstdout:\n{stdout}",
         output.status
     );
     assert!(
@@ -1156,95 +1122,6 @@ fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
 }
 
 #[test]
-fn r2_health_and_status_turn_unhealthy_after_segment_plus_ten_seconds() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let rt_dir = dir.path().join("runtime");
-    std::fs::create_dir(&rt_dir).expect("create runtime root");
-
-    let cfg = RecorderConfig {
-        segment_duration_s: 1, // freshness limit = 1 + 10 = 11.0 s
-        ..Default::default()
-    };
-    let health = HealthState::new_from_config(&cfg);
-    health.set_pipeline_status(true, "recording");
-    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let (port, srv) =
-        spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
-            .expect("bind health server");
-    let hb = spawn_heartbeat_thread(
-        "mic-stale-01".to_string(),
-        dir.path().to_path_buf(),
-        Some(rt_dir.clone()),
-        None,
-        0.5,
-        Arc::clone(&health),
-        Arc::clone(&stats),
-        Arc::clone(&stop),
-    );
-
-    assert!(
-        health.is_healthy(),
-        "initially healthy within first segment window"
-    );
-
-    // Wait past segment_duration_s (1s) + 10s = 11s without any promotion.
-    thread::sleep(Duration::from_millis(11_600));
-
-    assert!(
-        !health.is_healthy(),
-        "health must turn unhealthy once no segment promoted for > segment + 10s"
-    );
-    assert!(
-        !health.is_active(),
-        "active must turn false once promotion is stale"
-    );
-
-    // Check GET /healthy returns 503 and names the age of the last promoted segment
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect /healthy");
-    stream
-        .write_all(b"GET /healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).unwrap();
-    assert!(
-        resp.starts_with("HTTP/1.1 503"),
-        "expected 503 Service Unavailable, got: {resp}"
-    );
-    let body = resp.split("\r\n\r\n").nth(1).unwrap();
-    let v: serde_json::Value = serde_json::from_str(body).unwrap();
-    assert_eq!(v["status"], "error");
-    assert_eq!(v["components"]["pipeline"]["healthy"], false);
-    let details = v["components"]["pipeline"]["details"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        details.contains("promoted") && details.contains("11."),
-        "health details must report age of last promoted segment, got: {details:?}"
-    );
-
-    // Wait one heartbeat cycle for status.json to reflect unhealthy state
-    thread::sleep(Duration::from_millis(700));
-    let status_path = rt_dir.join("mic-stale-01").join("status.json");
-    let status_val: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
-    assert_eq!(status_val["health"]["status"], "error");
-    assert_eq!(status_val["meta"]["recording"]["active"], false);
-    let age = status_val["meta"]["recording"]["last_promoted_age_s"]
-        .as_f64()
-        .expect("status.json must include meta.recording.last_promoted_age_s");
-    assert!(
-        age >= 11.0,
-        "expected last_promoted_age_s >= 11.0, got {age}"
-    );
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
-    let _ = hb.join();
-}
-
-#[test]
 fn r3_ring_overflow_cuts_segment_and_never_splices_audio() {
     // 1 s ring buffer with a 2.5 s disk stall on segment 0 (2 s segments at 48 kHz):
     // ring MUST overflow during the stall, and no promoted segment may contain a
@@ -1267,15 +1144,14 @@ fn r3_ring_overflow_cuts_segment_and_never_splices_audio() {
         output_format: OutputFormat::Flac,
         oneshot_segments: Some(3), // 6 s total captured (288_000 frames)
         inject_write_delay_ms: 2_500,
-        watchdog_stall_timeout_s: 20.0,
-        redis_url: None,
+        stall_timeout_s: 20.0,
         ..Default::default()
     };
 
-    let health = HealthState::new_from_config(&cfg);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline run");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline run");
 
     let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
         .unwrap()
@@ -1368,16 +1244,15 @@ fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
         segment_duration_s: 2,
         output_format: OutputFormat::Flac,
         oneshot_segments: Some(2), // stops when frame_idx reaches 4.0 s = 1_536_000
-        redis_url: None,
         ..Default::default()
     };
 
-    let health = HealthState::new_from_config(&cfg);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
     run_pipeline_once_with_hooks(
         &cfg,
-        &health,
+        &status,
         &stats,
         &stop,
         None,
@@ -1526,16 +1401,15 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
             segment_duration_s: seg_s,
             output_format: OutputFormat::Flac,
             oneshot_segments: Some(4),
-            redis_url: None,
             ..Default::default()
         };
 
-        let health = HealthState::new_from_config(&cfg);
+        let status = StatusTracker::new("mic-test".to_string(), 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
         run_pipeline_once_with_hooks(
             &cfg,
-            &health,
+            &status,
             &stats,
             &stop,
             None,
@@ -1675,203 +1549,53 @@ fn f3_boundary_adjacent_xruns_keep_raw_and_processed_paired() {
     }
 }
 
-fn parse_unit_directives(content: &str) -> std::collections::HashMap<String, Vec<String>> {
-    let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with(';')
-            || line.starts_with('[')
-        {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            map.entry(k.trim().to_string())
-                .or_default()
-                .push(v.trim().to_string());
-        }
-    }
-    map
-}
-
-fn parse_systemd_seconds(val: &str) -> u64 {
-    if let Some(s) = val.strip_suffix('s') {
-        s.parse::<u64>().expect("valid seconds")
-    } else if let Some(m) = val.strip_suffix("min") {
-        m.parse::<u64>().expect("valid minutes") * 60
-    } else {
-        val.parse::<u64>().expect("valid integer seconds")
-    }
-}
-
-#[test]
-fn r4_systemd_unit_enforces_adr0020_limits_watchdog_timing_and_verifies() {
-    let unit_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../deploy/recorder/silvasonic-recorder@.service");
-    let content = std::fs::read_to_string(&unit_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", unit_path.display()));
-    let dirs = parse_unit_directives(&content);
-
-    // ADR-0020 resource limits & QoS for the Recorder
-    assert_eq!(
-        dirs.get("OOMScoreAdjust")
-            .and_then(|v| v.last())
-            .map(String::as_str),
-        Some("-999"),
-        "ADR-0020 requires OOMScoreAdjust=-999 for the Recorder"
-    );
-    assert_eq!(
-        dirs.get("MemoryMax")
-            .and_then(|v| v.last())
-            .map(String::as_str),
-        Some("256M"),
-        "ADR-0020 requires MemoryMax=256M for the Recorder"
-    );
-    assert!(
-        dirs.contains_key("MemoryLow") || dirs.contains_key("MemoryMin"),
-        "unit must protect Recorder working set with MemoryLow or MemoryMin"
-    );
-    assert_eq!(
-        dirs.get("CPUWeight")
-            .and_then(|v| v.last())
-            .map(String::as_str),
-        Some("1000"),
-        "unit must set high CPUWeight=1000"
-    );
-    assert_eq!(
-        dirs.get("CPUQuota")
-            .and_then(|v| v.last())
-            .map(String::as_str),
-        Some("100%"),
-        "ADR-0020 sets Recorder CPU limit to 1.0 core (CPUQuota=100%)"
-    );
-
-    // TimeoutStopSec must exceed full 25 s ring drain + fsync margin
-    let stop_sec = dirs
-        .get("TimeoutStopSec")
-        .and_then(|v| v.last())
-        .map(|s| parse_systemd_seconds(s))
-        .expect("TimeoutStopSec must be set");
-    assert!(
-        stop_sec >= 45,
-        "TimeoutStopSec ({stop_sec}s) must cover draining a 25s ring + fsync cleanly"
-    );
-
-    // Watchdog timing must strictly exceed the full default internal restart back-off sequence
-    // (2 + 4 + 8 + 16 = 30 s for max_restarts=5, base_backoff_s=2.0).
-    let cfg = RecorderConfig::default();
-    let full_backoff_s: f64 = (0..cfg.watchdog_max_restarts.saturating_sub(1))
-        .map(|i| cfg.watchdog_base_backoff_s * 2.0f64.powi(i.min(8) as i32))
-        .sum();
-    let watchdog_sec = dirs
-        .get("WatchdogSec")
-        .and_then(|v| v.last())
-        .map(|s| parse_systemd_seconds(s))
-        .expect("WatchdogSec must be set");
-    assert!(
-        (watchdog_sec as f64) >= full_backoff_s * 2.0,
-        "WatchdogSec ({watchdog_sec}s) must comfortably exceed full back-off ({full_backoff_s}s)"
-    );
-
-    // Host hardening and localhost-only health bind
-    assert_eq!(
-        dirs.get("ProtectClock")
-            .and_then(|v| v.last())
-            .map(String::as_str),
-        Some("no")
-    );
-    assert_eq!(
-        dirs.get("MemoryDenyWriteExecute")
-            .and_then(|v| v.last())
-            .map(String::as_str),
-        Some("yes")
-    );
-    assert!(
-        dirs.contains_key("RestrictAddressFamilies"),
-        "unit must restrict address families"
-    );
-    assert!(
-        dirs.contains_key("SystemCallFilter"),
-        "unit must declare SystemCallFilter"
-    );
-    let env_entries = dirs.get("Environment").cloned().unwrap_or_default();
-    assert!(
-        env_entries
-            .iter()
-            .any(|e| e == "SILVASONIC_RECORDER_HOST=127.0.0.1"),
-        "host unit must bind health server to 127.0.0.1, envs={env_entries:?}"
-    );
-
-    // Run `systemd-analyze verify` when the tool is installed on the host.
-    if Command::new("systemd-analyze")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        let root = tempfile::tempdir().expect("temp root for systemd-analyze");
-        let unit_dir = root.path().join("etc/systemd/system");
-        let bin_dir = root.path().join("usr/local/bin");
-        std::fs::create_dir_all(&unit_dir).unwrap();
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let stub_bin = bin_dir.join("silvasonic-recorder");
-        std::fs::write(&stub_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        std::fs::copy(&unit_path, unit_dir.join("silvasonic-recorder@.service")).unwrap();
-
-        let out = Command::new("systemd-analyze")
-            .arg(format!("--root={}", root.path().display()))
-            .args(["verify", "silvasonic-recorder@test.service"])
-            .output()
-            .expect("run systemd-analyze verify");
-        assert!(
-            out.status.success(),
-            "systemd-analyze verify failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
 #[test]
 fn r4_watchdog_is_fed_by_capture_loop_before_any_segment_promotion() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    // 30 s segment duration + 5 s stall_timeout_s (narrowed WATCHDOG_USEC=10_000_000 -> ping
+    // interval ~3.33 s): zero segments will be promoted during a 4.0 s run, yet capture
+    // liveness must already feed >= 2 WATCHDOG=1 pings!
+    let cfg_path =
+        write_native_test_config(&data_root, "mic-wd", "ws-wd", 48_000, false, 30, 10.0, 5.0);
+    let ws = data_root.join("recorder/ws-wd");
+
     let notify_sock_path = dir.path().join("systemd-notify.sock");
     let notify_recv = UnixDatagram::bind(&notify_sock_path).expect("bind notify socket");
     notify_recv.set_nonblocking(true).unwrap();
 
-    // 30 s segment duration -> zero segments will be promoted during a 2.5 s run,
-    // yet capture liveness must already feed WATCHDOG=1 according to WATCHDOG_USEC!
     let child = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            "mic-wd",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .env("NOTIFY_SOCKET", &notify_sock_path)
-        .env("WATCHDOG_USEC", "1500000") // 1.5 s -> ping every ~0.5 s
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":30}}"#,
-        )
+        .env("WATCHDOG_USEC", "60000000")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn recorder");
 
-    thread::sleep(Duration::from_millis(2_200));
+    thread::sleep(Duration::from_millis(4_000));
 
     // Confirm no segment was promoted yet while watchdog pings were expected.
-    let promoted_before_stop = std::fs::read_dir(dir.path().join("data/raw"))
+    let promoted_before_stop = std::fs::read_dir(ws.join("data/raw"))
         .map(|rd| rd.flatten().count())
         .unwrap_or(0);
     assert_eq!(
         promoted_before_stop, 0,
-        "test requires 0 promotions during the first 2.2s of a 30s segment"
+        "test requires 0 promotions during the first 4.0s of a 30s segment"
     );
 
     let mut before_stop_msgs = Vec::new();
@@ -1901,62 +1625,43 @@ fn r4_watchdog_is_fed_by_capture_loop_before_any_segment_promotion() {
 }
 
 #[test]
-fn r5_invalid_json_and_unknown_sample_format_exit_with_code_2() {
-    let dir = tempfile::tempdir().expect("tempdir");
-
-    for (label, config_json, expected_substr) in [
-        ("invalid_json", "{not-valid-json", "JSON"),
-        (
-            "unknown_sample_format",
-            r#"{"audio":{"sample_rate_hz":384000,"channels":1,"sample_format":"FLOAT32"}}"#,
-            "FLOAT32",
-        ),
-    ] {
-        let output = Command::new(bin_path())
-            .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-            .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-            .env("SILVASONIC_RECORDER_PORT", "0")
-            .env("SILVASONIC_REDIS_URL", "")
-            .env("SILVASONIC_RECORDER_CONFIG_JSON", config_json)
-            .args(["--oneshot-segments", "1", "--fast-mock"])
-            .output()
-            .expect("spawn recorder with bad config");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{label}: expected exit code 2 on invalid config, got {:?}, stderr={stderr}",
-            output.status
-        );
-        assert!(
-            stderr.contains(expected_substr),
-            "{label}: expected {expected_substr:?} in stderr, got: {stderr}"
-        );
-    }
-}
-
-#[test]
 fn r5_flac_finish_reports_rlimit_fsize_failure_instead_of_promoting_truncated_file() {
-    // 1 s @ 8 kHz mono (or 48 kHz with a tiny limit): set RLIMIT_FSIZE to 512 bytes,
-    // which is large enough for the FLAC header (~180 bytes) but smaller than a single
-    // finalized 1 s FLAC segment (~10 KiB). Under libFLAC's stdio `init_file`, a small
-    // block flushed only in `fclose()` can silently return success; with `init_stream`
-    // over a Rust `File`, `finish()` MUST fail and nothing may be promoted into data/raw.
+    // 1 s @ 8 kHz mono: set RLIMIT_FSIZE to 512 bytes, which is large enough for the FLAC
+    // header (~180 bytes) but smaller than a single finalized 1 s FLAC segment (~1.5 KiB).
+    // With `init_stream` over a Rust `File`, `finish()` MUST fail and nothing may be promoted
+    // into data/raw.
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let cfg_path = write_native_test_config(
+        &data_root,
+        "mic-flac512",
+        "ws-flac512",
+        8_000,
+        false,
+        1,
+        10.0,
+        20.0,
+    );
+    let ws = data_root.join("recorder/ws-flac512");
+
     let mut cmd = Command::new(bin_path());
-    cmd.args(["--fast-mock", "--oneshot-segments", "1"])
-        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
-        .env("SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S", "20")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":8000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
-        );
+    cmd.args([
+        "run",
+        "--instance",
+        "mic-flac512",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ])
+    .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+    .env("SILVASONIC_DATA_ROOT", &data_root)
+    .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+    .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+    .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+    .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+    .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150");
     // 1 s @ 8 kHz sine FLAC is ~1.5 KiB (fits inside glibc's 4 KiB stdio buffer until fclose!).
     // A 512-byte RLIMIT_FSIZE lets header + stdio-buffered finish fail ONLY at flush/fclose!
     unsafe {
@@ -1976,12 +1681,13 @@ fn r5_flac_finish_reports_rlimit_fsize_failure_instead_of_promoting_truncated_fi
         .output()
         .expect("spawn child under 512-byte RLIMIT_FSIZE");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let promoted = std::fs::read_dir(dir.path().join("data/raw"))
+    let promoted = std::fs::read_dir(ws.join("data/raw"))
         .map(|rd| rd.flatten().count())
         .unwrap_or(0);
-    assert!(
-        !output.status.success(),
-        "FLAC finish exceeding RLIMIT_FSIZE must fail non-zero, promoted={promoted}\nstdout:\n{stdout}"
+    assert_eq!(
+        output.status.code(),
+        Some(12),
+        "FLAC finish exceeding RLIMIT_FSIZE must exit 12, promoted={promoted}\nstdout:\n{stdout}"
     );
     assert_eq!(
         promoted, 0,
@@ -1999,10 +1705,25 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
     use std::process::Stdio;
 
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    init_workspace(dir.path()).expect("init workspace");
-    let proc_dir = dir.path().join("data/processed");
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let ws = data_root.join("recorder/ws-ro-proc");
+    init_workspace(&ws).expect("init workspace");
+    let proc_dir = ws.join("data/processed");
     std::fs::set_permissions(&proc_dir, std::fs::Permissions::from_mode(0o555))
         .expect("chmod 555 data/processed");
+    let cfg_path = write_native_test_config(
+        &data_root,
+        "mic-ro-proc",
+        "ws-ro-proc",
+        48_000,
+        true,
+        1,
+        10.0,
+        20.0,
+    );
 
     struct RestoreDirMode(std::path::PathBuf);
     impl Drop for RestoreDirMode {
@@ -2013,19 +1734,19 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
     let _restore = RestoreDirMode(proc_dir.clone());
 
     let mut child = Command::new(bin_path())
-        .args(["--fast-mock"])
+        .args([
+            "run",
+            "--instance",
+            "mic-ro-proc",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "2")
-        .env("SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", "0.05")
-        .env("SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S", "20")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
-        )
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2049,33 +1770,26 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
         let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
     }
 
-    let status = exited.unwrap_or_else(|| {
-        panic!(
-            "binary hung in infinite watchdog restart loop on read-only data/processed\nstdout:\n{stdout}"
-        )
-    });
-    assert!(
-        !status.success(),
-        "binary must exit non-zero when data/processed is unwritable: {status:?}\nstdout:\n{stdout}"
+    let status = exited
+        .unwrap_or_else(|| panic!("binary hung on read-only data/processed\nstdout:\n{stdout}"));
+    assert_eq!(
+        status.code(),
+        Some(12),
+        "binary must exit 12 immediately when data/processed is unwritable (no internal retry loop, N-8): {status:?}\nstdout:\n{stdout}"
     );
     let failed_events = stdout
-        .matches("\"event\":\"watchdog.pipeline_failed\"")
+        .matches("\"event\":\"pipeline.writer_failed\"")
         .count();
-    let giving_up_events = stdout.matches("\"event\":\"watchdog.giving_up\"").count();
     assert_eq!(
-        failed_events, 2,
-        "expected exactly 2 watchdog.pipeline_failed events, got {failed_events}\nstdout:\n{stdout}"
+        failed_events, 1,
+        "expected exactly 1 pipeline.writer_failed event, got {failed_events}\nstdout:\n{stdout}"
     );
-    assert_eq!(
-        giving_up_events, 1,
-        "expected watchdog.giving_up event, got {giving_up_events}\nstdout:\n{stdout}"
-    );
-    let leftover_parts = std::fs::read_dir(dir.path().join(".buffer/processed"))
+    let leftover_parts = std::fs::read_dir(ws.join(".buffer/processed"))
         .map(|rd| rd.flatten().count())
         .unwrap_or(0);
     assert!(
-        leftover_parts <= 2,
-        "orphan buffer parts must remain bounded to <= max_restarts (2), got {leftover_parts}"
+        leftover_parts <= 1,
+        "orphan buffer parts must remain bounded to <= 1, got {leftover_parts}"
     );
 }
 
@@ -2102,16 +1816,15 @@ fn rev2_f2_ring_overflow_keeps_pre_gap_timestamps_accurate_and_monotonic() {
         segment_duration_s: 1,
         ring_buffer_s: 3,
         inject_write_delay_ms: 6_000,
-        watchdog_stall_timeout_s: 30.0,
+        stall_timeout_s: 30.0,
         oneshot_segments: Some(8),
-        redis_url: None,
         ..Default::default()
     };
 
-    let health = HealthState::new_from_config(&cfg);
+    let status = StatusTracker::new("mic-test".to_string(), 1);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let stop = Arc::new(AtomicBool::new(false));
-    run_pipeline_once(&cfg, &health, &stats, &stop).expect("pipeline completes");
+    run_pipeline_once(&cfg, &status, &stats, &stop).expect("pipeline completes");
 
     let parse_ts_and_seq = |path: &Path| -> (i64, u64) {
         let name = path.file_name().unwrap().to_string_lossy();
@@ -2187,21 +1900,32 @@ fn rev2_f3_unstatable_buffer_orphan_logs_stat_warning_and_survives() {
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    init_workspace(dir.path()).expect("init workspace");
-    let broken_link = dir.path().join(".buffer/raw/1a2b3c4d_00000009.part.flac");
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let ws = data_root.join("recorder/ws-f3");
+    init_workspace(&ws).expect("init workspace");
+    let broken_link = ws.join(".buffer/raw/1a2b3c4d_00000009.part.flac");
     symlink("/nonexistent_orphan_target_rev2_f3", &broken_link).expect("create dangling symlink");
+    let cfg_path =
+        write_native_test_config(&data_root, "mic-f3", "ws-f3", 48_000, false, 1, 10.0, 10.0);
 
     let output = Command::new(bin_path())
-        .args(["--fast-mock", "--oneshot-segments", "1"])
+        .args([
+            "run",
+            "--instance",
+            "mic-f3",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
-        )
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .output()
         .expect("spawn recorder");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2226,7 +1950,14 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
     // `data/recovered/` is still writable. C-3 requires leaving the orphan in `.buffer/`,
     // logging a warning, and rescuing it cleanly on the next start once space returns.
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    init_workspace(dir.path()).expect("init workspace");
+    let data_root = dir.path().join("data-root");
+    let rt_dir = dir.path().join("runtime");
+    std::fs::create_dir_all(&data_root).unwrap();
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let ws = data_root.join("recorder/ws-c3");
+    init_workspace(&ws).expect("init workspace");
+    let cfg_path =
+        write_native_test_config(&data_root, "mic-c3", "ws-c3", 48_000, false, 2, 10.0, 10.0);
 
     let sr = 48_000u32;
     let src_full = dir.path().join("full.flac");
@@ -2248,23 +1979,26 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
     let full_bytes = std::fs::read(&src_full).unwrap();
     let trunc_len = (full_bytes.len() * 8) / 10;
     assert!(trunc_len > 8192);
-    let part = dir.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+    let part = ws.join(".buffer/raw/1a2b3c4d_00000000.part.flac");
     std::fs::write(&part, &full_bytes[..trunc_len]).unwrap();
     let _ = std::fs::remove_file(&src_full);
 
     // Run 1: tight 4 KiB RLIMIT_FSIZE causes EFBIG during re-encode while renames still work.
     let mut cmd1 = Command::new(bin_path());
-    cmd1.args(["--fast-mock", "--oneshot-segments", "1"])
-        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":2}}"#,
-        );
+    cmd1.args([
+        "run",
+        "--instance",
+        "mic-c3",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ])
+    .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+    .env("SILVASONIC_DATA_ROOT", &data_root)
+    .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+    .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+    .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+    .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+    .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150");
     unsafe {
         cmd1.pre_exec(|| {
             let lim = libc::rlimit {
@@ -2284,7 +2018,7 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
         part.is_file(),
         "orphan must remain in .buffer/raw/ after re-encode I/O error instead of moving to recovered/\nstdout:\n{stdout1}"
     );
-    let recovered_count = std::fs::read_dir(dir.path().join("data/recovered"))
+    let recovered_count = std::fs::read_dir(ws.join("data/recovered"))
         .map(|rd| rd.flatten().count())
         .unwrap_or(0);
     assert_eq!(
@@ -2298,16 +2032,20 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
 
     // Run 2: normal start without RLIMIT_FSIZE must retry and rescue the orphan cleanly.
     let out2 = Command::new(bin_path())
-        .args(["--fast-mock", "--oneshot-segments", "1"])
+        .args([
+            "run",
+            "--instance",
+            "mic-c3",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", dir.path())
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":2}}"#,
-        )
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .output()
         .expect("run 2 normal start");
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
@@ -2316,7 +2054,7 @@ fn c3_rescue_io_error_keeps_orphan_in_buffer_and_retries_next_start() {
         !part.exists(),
         "orphan must be rescued out of .buffer/raw on next start"
     );
-    let rescued: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+    let rescued: Vec<_> = std::fs::read_dir(ws.join("data/raw"))
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -2338,10 +2076,22 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
     // `SILVASONIC_RESCUED_REPLACED_FRAMES=<frames>` as a Vorbis comment.
     // Also verifies a clean 0-error rescue stays untouched (info log, no tag, counter 0).
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    let ws1 = dir.path().join("ws_damaged");
+    let data_root1 = dir.path().join("data_damaged");
     let rt1 = dir.path().join("rt_damaged");
-    init_workspace(&ws1).expect("init ws1");
+    std::fs::create_dir_all(&data_root1).unwrap();
     std::fs::create_dir(&rt1).expect("create rt1");
+    let ws1 = data_root1.join("recorder/ws-damaged");
+    init_workspace(&ws1).expect("init ws1");
+    let cfg1 = write_native_test_config(
+        &data_root1,
+        "mic-c1",
+        "ws-damaged",
+        48_000,
+        false,
+        1,
+        1.0,
+        10.0,
+    );
 
     let sr = 48_000u32;
     let total_frames = u64::from(sr) * 10; // 480_000 frames (10 s)
@@ -2371,21 +2121,21 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
     let part = ws1.join(".buffer/raw/1a2b3c4d_00000000.part.flac");
     std::fs::write(&part, &holed).unwrap();
 
-    // Run binary in real-time 1 s oneshot so heartbeat thread writes status.json before exit.
+    // Run binary in real-time 1 s oneshot so status.json is flushed before exit.
     let out = Command::new(bin_path())
-        .args(["--oneshot-segments", "1"])
+        .args([
+            "run",
+            "--instance",
+            "mic-c1",
+            "--config",
+            cfg1.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_INSTANCE_ID", "mic-c1")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", &ws1)
+        .env("SILVASONIC_DATA_ROOT", &data_root1)
         .env("SILVASONIC_RUNTIME_PATH", &rt1)
-        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
-        )
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .output()
         .expect("spawn recorder for C-1 damaged rescue");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2481,10 +2231,22 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
     // Part 2: A clean 0-error rescue (unfinalized header with zeroed MD5, zero decoder
     // errors) must stay untouched: info log `workspace.orphan_rescued`, NO
     // `SILVASONIC_RESCUED_REPLACED_FRAMES` tag, and counter 0 in status.json.
-    let ws2 = dir.path().join("ws_clean");
+    let data_root2 = dir.path().join("data_clean");
     let rt2 = dir.path().join("rt_clean");
-    init_workspace(&ws2).expect("init ws2");
+    std::fs::create_dir_all(&data_root2).unwrap();
     std::fs::create_dir(&rt2).expect("create rt2");
+    let ws2 = data_root2.join("recorder/ws-clean");
+    init_workspace(&ws2).expect("init ws2");
+    let cfg2 = write_native_test_config(
+        &data_root2,
+        "mic-c1-clean",
+        "ws-clean",
+        48_000,
+        false,
+        1,
+        1.0,
+        10.0,
+    );
     let mut unfinalized = std::fs::read(&src_full).unwrap();
     // Zero the 16-byte STREAMINFO MD5 (bytes 26..42) to force a clean 0-error re-encode.
     unfinalized[26..42].fill(0);
@@ -2495,19 +2257,19 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
     .unwrap();
 
     let out2 = Command::new(bin_path())
-        .args(["--oneshot-segments", "1"])
+        .args([
+            "run",
+            "--instance",
+            "mic-c1-clean",
+            "--config",
+            cfg2.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_INSTANCE_ID", "mic-c1-clean")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", &ws2)
+        .env("SILVASONIC_DATA_ROOT", &data_root2)
         .env("SILVASONIC_RUNTIME_PATH", &rt2)
-        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
-        )
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .output()
         .expect("spawn recorder for C-1 clean rescue");
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
@@ -2556,17 +2318,22 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
 
 #[test]
 fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
-    // End-to-end C-2 test:
-    // 1. Live `HealthState::heartbeat_json()` counts files still marked in
-    //    `.buffer/pending_sync/{raw,processed}/` under `meta.recording.pending_sync_files`.
-    // 2. Startup verifies marked files in place, rescues a marked truncated FLAC with a
-    //    full-length STREAMINFO header (passing `flac -t`), clears its marker so
-    //    `pending_sync_files` drops to 0, and leaves an unmarked corrupt file untouched.
+    // End-to-end C-2 + A-1 test:
+    // 1. Pre-start snapshot counts files marked in `.buffer/pending_sync/{raw,processed}/`
+    //    under `meta.recording.pending_sync_files`.
+    // 2. Native Recorder verifies marked files in place on the low-priority A-1 background
+    //    thread after capture starts, rescues a marked truncated FLAC with a full-length
+    //    STREAMINFO header (passing `flac -t`), clears its marker so `pending_sync_files`
+    //    drops to 0, and leaves an unmarked corrupt file untouched.
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    let ws = dir.path().join("ws");
+    let data_root = dir.path().join("data-root");
     let rt = dir.path().join("rt");
-    init_workspace(&ws).expect("init ws");
+    std::fs::create_dir_all(&data_root).unwrap();
     std::fs::create_dir(&rt).expect("create rt");
+    let ws = data_root.join("recorder/ws-c2");
+    init_workspace(&ws).expect("init ws");
+    let cfg_path =
+        write_native_test_config(&data_root, "mic-c2", "ws-c2", 48_000, false, 1, 1.0, 10.0);
 
     let sr = 48_000u32;
     let total_frames = u64::from(sr) * 4;
@@ -2611,35 +2378,35 @@ fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
     let marker = marker_dir.join(marked_name);
     std::fs::write(&marker, b"").unwrap();
 
-    // Before startup rescue runs, status must report pending_sync_files == 1.
-    let cfg = RecorderConfig {
-        workspace: ws.clone(),
-        ..Default::default()
-    };
-    let health = HealthState::new_from_config(&cfg);
+    // Before background check runs, snapshot + status must report pending_sync_files == 1.
+    let pre_markers = snapshot_pending_sync_markers(&ws);
+    assert_eq!(pre_markers.len(), 1);
+    let tracker = StatusTracker::new("mic-c2".to_string(), 1);
+    tracker.set_pending_sync_files(pre_markers.len() as u64);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-    let beat_before = health.heartbeat_json("mic-c2", 10.0, &stats, serde_json::json!({}));
+    let beat_before = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
+    let beat_val = serde_json::to_value(&beat_before).unwrap();
     assert_eq!(
-        beat_before["meta"]["recording"]["pending_sync_files"].as_u64(),
+        beat_val["meta"]["recording"]["pending_sync_files"].as_u64(),
         Some(1),
-        "status must count files still marked in pending_sync: {beat_before}"
+        "status must count files still marked in pending_sync: {beat_val}"
     );
 
-    // Run real binary: startup verifies marked file in place, clears marker, writes status.json.
+    // Run real binary (real-time 1 s oneshot so A-1 background thread finishes verification).
     let out = Command::new(bin_path())
-        .args(["--oneshot-segments", "1"])
+        .args([
+            "run",
+            "--instance",
+            "mic-c2",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_INSTANCE_ID", "mic-c2")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", &ws)
+        .env("SILVASONIC_DATA_ROOT", &data_root)
         .env("SILVASONIC_RUNTIME_PATH", &rt)
-        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
-        )
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .output()
         .expect("spawn recorder for C-2");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2669,30 +2436,40 @@ fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
 
 #[test]
 fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
-    // Reproduces rev3-F2: with heartbeat_interval_s=10.0 and watchdog_max_restarts=1,
-    // a fatal writer failure shortly after a healthy heartbeat tick must still flush
-    // the final `status.json` before process exit so callers never see stale
-    // `status="ok", active=true, watchdog_giving_up=false` after exit code 1.
+    // Reproduces rev3-F2 under N-6/N-8: with heartbeat_interval_s=10.0, a fatal writer
+    // failure shortly after a healthy status tick must immediately flush the final
+    // `stopped` status.json before exit code 12 so callers never see stale `recording`.
     let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    let ws = dir.path().join("ws");
+    let data_root = dir.path().join("data-root");
     let rt = dir.path().join("rt");
-    init_workspace(&ws).expect("init ws");
+    std::fs::create_dir_all(&data_root).unwrap();
     std::fs::create_dir(&rt).expect("create rt");
+    let ws = data_root.join("recorder/ws-fatal");
+    init_workspace(&ws).expect("init ws");
+    let cfg_path = write_native_test_config(
+        &data_root,
+        "mic-fatal-01",
+        "ws-fatal",
+        48_000,
+        true,
+        1,
+        10.0,
+        10.0,
+    );
 
     let mut child = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            "mic-fatal-01",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
         .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_INSTANCE_ID", "mic-fatal-01")
-        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
-        .env("SILVASONIC_RECORDER_WORKSPACE", &ws)
+        .env("SILVASONIC_DATA_ROOT", &data_root)
         .env("SILVASONIC_RUNTIME_PATH", &rt)
-        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "10.0")
-        .env("SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS", "1")
-        .env("SILVASONIC_RECORDER_PORT", "0")
-        .env("SILVASONIC_REDIS_URL", "")
-        .env(
-            "SILVASONIC_RECORDER_CONFIG_JSON",
-            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":true,"segment_duration_s":1}}"#,
-        )
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2734,9 +2511,10 @@ fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert!(
-        !status_code.success(),
-        "expected non-zero fatal exit code, got {status_code:?}"
+    assert_eq!(
+        status_code.code(),
+        Some(12),
+        "expected exit code 12 (write failure), got {status_code:?}"
     );
 
     let final_text = std::fs::read_to_string(&status_path).expect("status.json exists after exit");
@@ -2751,13 +2529,17 @@ fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
         "final status.json must mark recording inactive: {final_status}"
     );
     assert_eq!(
-        final_status["meta"]["recording"]["watchdog_giving_up"], true,
-        "final status.json must flush watchdog_giving_up=true on exit: {final_status}"
+        final_status["recorder"]["state"], "stopped",
+        "final status.json must set recorder.state=stopped on exit: {final_status}"
+    );
+    assert_eq!(
+        final_status["recorder"]["reason"], "crashed",
+        "final status.json must set recorder.reason=crashed on write failure: {final_status}"
     );
     assert!(
-        final_status["meta"]["recording"]["watchdog_last_failure"]
+        final_status["recorder"]["detail"]
             .as_str()
             .is_some_and(|s| !s.is_empty()),
-        "final status.json must record watchdog_last_failure: {final_status}"
+        "final status.json must include detail: {final_status}"
     );
 }

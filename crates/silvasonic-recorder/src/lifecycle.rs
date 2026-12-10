@@ -1,0 +1,641 @@
+//! Native Recorder lifecycle state machine (N-1, N-2, N-4, N-5, N-8, A-1, A-2, A-3).
+//!
+//! Waits in standby for a valid configuration file and a present capture device,
+//! records while both are present, re-initialises in-process on valid config changes,
+//! keeps recording when a changed config is invalid, and exits with a classified exit
+//! code only on signal or unrecoverable failure.
+
+use crate::clock::{is_clock_synced, now_utc_parts};
+use crate::config::{RecorderConfig, StationEnv, TestOverrides};
+use crate::contracts::{
+    is_valid_instance_id, parse_recorder_config, RecorderConfigDoc, RecorderStatusReason,
+};
+use crate::device::{resolve_device_selector, DeviceError};
+use crate::durable::init_workspace;
+use crate::exit_codes::{
+    EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
+    EXIT_WRITE_FAILED,
+};
+use crate::health::{sd_notify, ResourceCollector};
+use crate::logging;
+use crate::pipeline::{run_pipeline_session, PipelineOutcome};
+use crate::sha256::sha256_bytes;
+use crate::stats::RecordingStats;
+use crate::status::{bump_start_count, write_status_doc, ActiveConfigMeta, StatusTracker};
+use crate::sync_check::{
+    rescue_buffer_orphans_only, snapshot_pending_sync_markers, spawn_pending_sync_checker,
+    WorkspaceLock,
+};
+use serde_json::json;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const STANDBY_WATCHDOG_USEC: u64 = 60_000_000;
+const STANDBY_WATCHDOG_PING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Arguments for `silvasonic-recorder run`.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub instance_id: String,
+    pub config_path: PathBuf,
+    pub station_env: StationEnv,
+    pub test_opts: TestOverrides,
+}
+
+enum ConfigPoll {
+    Absent,
+    Rejected {
+        error: String,
+    },
+    Valid {
+        hash: String,
+        doc: Box<RecorderConfigDoc>,
+    },
+}
+
+enum SessionConfigAction {
+    Removed,
+    Reload {
+        hash: String,
+        doc: Box<RecorderConfigDoc>,
+    },
+}
+
+fn poll_config_file(config_path: &Path, instance_id: &str) -> ConfigPoll {
+    let raw = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ConfigPoll::Absent,
+        Err(e) => {
+            return ConfigPoll::Rejected {
+                error: format!("failed to read {}: {e}", config_path.display()),
+            };
+        }
+    };
+    let hash = sha256_bytes(raw.as_bytes());
+    match parse_recorder_config(&raw, Some(instance_id)) {
+        Ok(doc) => ConfigPoll::Valid {
+            hash,
+            doc: Box::new(doc),
+        },
+        Err(e) => ConfigPoll::Rejected {
+            error: e.to_string(),
+        },
+    }
+}
+
+fn now_unix_f64() -> f64 {
+    let (secs, micros) = now_utc_parts();
+    (secs as f64) + (f64::from(micros) / 1_000_000.0)
+}
+
+fn flush_status(
+    runtime_path: &Path,
+    status: &StatusTracker,
+    stats: &RecordingStats,
+    resources: &Mutex<ResourceCollector>,
+) {
+    let res_val = {
+        let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+        rc.collect()
+    };
+    let doc = status.build_status_doc(stats, res_val, now_unix_f64(), is_clock_synced(), None);
+    if let Err(err) = write_status_doc(runtime_path, &doc) {
+        logging::warning("status.write_failed", &[("error", json!(err))]);
+    }
+}
+
+fn sleep_interruptible(dur: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + dur;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        thread::sleep(step);
+    }
+}
+
+/// Join a helper thread with a strict upper bound so no exit path ever blocks unboundedly (A-2).
+fn join_bounded(handle: thread::JoinHandle<()>, timeout: Duration) {
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_bg = Arc::clone(&done);
+    let joiner = thread::spawn(move || {
+        let _ = handle.join();
+        let mut g = done_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        done_bg.1.notify_all();
+    });
+    let deadline = Instant::now() + timeout;
+    let mut g = done.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*g {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, _) = done
+            .1
+            .wait_timeout(g, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        g = guard;
+    }
+    if *g {
+        drop(g);
+        let _ = joiner.join();
+    }
+}
+
+/// Run the full native Recorder lifecycle loop and return an exit code from `exit_codes`.
+pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
+    logging::init(opts.station_env.development_mode);
+
+    if !is_valid_instance_id(&opts.instance_id) {
+        eprintln!(
+            "error: invalid --instance '{}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$",
+            opts.instance_id
+        );
+        return EXIT_USAGE_OR_INSTALL;
+    }
+
+    let start_count = match bump_start_count(&opts.station_env.runtime_path, &opts.instance_id) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            logging::error("recorder.runtime_init_failed", &[("error", json!(err))]);
+            return EXIT_USAGE_OR_INSTALL;
+        }
+    };
+
+    let status = StatusTracker::new(opts.instance_id.clone(), start_count);
+    // N-10: startup_duration_s = 0.0 so stdout logs events/summaries, never per-segment lines.
+    let stats = Arc::new(RecordingStats::new(0.0, 300.0));
+    let resources = Arc::new(Mutex::new(ResourceCollector::new(
+        opts.station_env.data_root.clone(),
+    )));
+
+    // Write initial standby status and announce READY=1 immediately (N-2, A-1).
+    status.set_standby(RecorderStatusReason::NoConfig, None, None);
+    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+    sd_notify("READY=1");
+    sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
+
+    logging::info(
+        "recorder.starting",
+        &[
+            ("version", json!(crate::version::effective_version())),
+            ("instance_id", json!(opts.instance_id)),
+            ("start_count", json!(start_count)),
+            ("config_path", json!(opts.config_path.display().to_string())),
+            (
+                "data_root",
+                json!(opts.station_env.data_root.display().to_string()),
+            ),
+            (
+                "runtime_path",
+                json!(opts.station_env.runtime_path.display().to_string()),
+            ),
+        ],
+    );
+
+    // Periodic status writer thread (no network sockets, N-2).
+    let hb_stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let hb_handle = {
+        let rt = opts.station_env.runtime_path.clone();
+        let st = Arc::clone(&status);
+        let stats_hb = Arc::clone(&stats);
+        let res_hb = Arc::clone(&resources);
+        let stop_sig = Arc::clone(&hb_stop);
+        let g_stop = Arc::clone(&global_stop);
+        thread::Builder::new()
+            .name("silva-status".to_string())
+            .spawn(move || {
+                let mut last_flush = Instant::now();
+                loop {
+                    let interval =
+                        Duration::from_secs_f64(st.heartbeat_interval_s().clamp(1.0, 60.0));
+                    let remaining = interval.saturating_sub(last_flush.elapsed());
+                    let sleep_step = remaining.min(Duration::from_millis(250));
+                    if !sleep_step.is_zero() {
+                        let guard = stop_sig.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard || g_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let (guard, _) = stop_sig
+                            .1
+                            .wait_timeout(guard, sleep_step)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard || g_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        drop(guard);
+                    }
+                    let cur_interval =
+                        Duration::from_secs_f64(st.heartbeat_interval_s().clamp(1.0, 60.0));
+                    if last_flush.elapsed() >= cur_interval {
+                        flush_status(&rt, &st, &stats_hb, &res_hb);
+                        last_flush = Instant::now();
+                    }
+                }
+            })
+            .ok()
+    };
+
+    let poll_interval = Duration::from_millis(opts.test_opts.poll_interval_ms);
+    let (sysfs_root, strict_alsa_sysfs) = match &opts.test_opts.sysfs_root {
+        Some(p) => (p.clone(), true),
+        None => (PathBuf::from("/sys"), !opts.test_opts.mock_source),
+    };
+
+    let mut workspace_lock: Option<WorkspaceLock> = None;
+    let mut pending_reload: Option<(String, Box<RecorderConfigDoc>)> = None;
+    let mut last_standby_wd_ping = Instant::now();
+    let mut in_standby_wd = true;
+
+    let exit_code: u8 = loop {
+        if global_stop.load(Ordering::Acquire) {
+            status.set_stopped(
+                RecorderStatusReason::Signal,
+                Some("Received termination signal".to_string()),
+            );
+            break EXIT_OK;
+        }
+
+        // 1. Acquire a valid config (either immediate in-process reload from N-5, or poll disk).
+        let (cfg_hash, doc) = if let Some(reloaded) = pending_reload.take() {
+            reloaded
+        } else {
+            if !in_standby_wd {
+                sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
+                in_standby_wd = true;
+            }
+            if last_standby_wd_ping.elapsed() >= STANDBY_WATCHDOG_PING_INTERVAL {
+                sd_notify("WATCHDOG=1");
+                last_standby_wd_ping = Instant::now();
+            }
+
+            match poll_config_file(&opts.config_path, &opts.instance_id) {
+                ConfigPoll::Absent => {
+                    status.set_standby(RecorderStatusReason::NoConfig, None, None);
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    sleep_interruptible(poll_interval, &global_stop);
+                    continue;
+                }
+                ConfigPoll::Rejected { error } => {
+                    status.set_standby(RecorderStatusReason::ConfigRejected, Some(error), None);
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    sleep_interruptible(poll_interval, &global_stop);
+                    continue;
+                }
+                ConfigPoll::Valid { hash, doc } => (hash, doc),
+            }
+        };
+
+        // 2. Resolve configured device selector through sysfs (never probed without valid config!).
+        let resolved = match resolve_device_selector(&doc.device, &sysfs_root, strict_alsa_sysfs) {
+            Ok(r) => r,
+            Err(err) => {
+                if !in_standby_wd {
+                    sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
+                    in_standby_wd = true;
+                }
+                let meta = ActiveConfigMeta::from_config_doc(&doc, "missing".to_string());
+                status.set_standby(
+                    RecorderStatusReason::DeviceMissing,
+                    Some(err.to_string()),
+                    Some(meta),
+                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                sleep_interruptible(poll_interval, &global_stop);
+                continue;
+            }
+        };
+
+        // 3. In mock mode, honour test busy flag before announcing Recording.
+        if opts.test_opts.mock_source
+            && opts
+                .test_opts
+                .busy_file
+                .as_ref()
+                .is_some_and(|p| p.exists())
+        {
+            if !in_standby_wd {
+                sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
+                in_standby_wd = true;
+            }
+            let meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
+            status.set_standby(
+                RecorderStatusReason::DeviceBusy,
+                Some(format!("capture device {} is busy", resolved.alsa_device)),
+                Some(meta),
+            );
+            flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+            sleep_interruptible(poll_interval, &global_stop);
+            continue;
+        }
+
+        // 4. Build session config and acquire/retain exclusive workspace flock (N-8).
+        let session_cfg = match RecorderConfig::from_contract_doc(
+            &doc,
+            &opts.station_env.data_root,
+            opts.station_env.runtime_path.clone(),
+            resolved.alsa_device.clone(),
+            &opts.test_opts,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                status.set_standby(RecorderStatusReason::ConfigRejected, Some(err), None);
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                sleep_interruptible(poll_interval, &global_stop);
+                continue;
+            }
+        };
+
+        let same_ws = workspace_lock
+            .as_ref()
+            .is_some_and(|l| l.workspace() == session_cfg.workspace.as_path());
+        if !same_ws {
+            workspace_lock = None; // prior writer already joined
+            match WorkspaceLock::acquire(&session_cfg.workspace) {
+                Ok(lock) => workspace_lock = Some(lock),
+                Err(err) => {
+                    logging::error("workspace.lock_failed", &[("error", json!(err))]);
+                    status.set_stopped(RecorderStatusReason::Crashed, Some(err));
+                    break EXIT_USAGE_OR_INSTALL;
+                }
+            }
+        }
+
+        if let Err(err) = init_workspace(&session_cfg.workspace) {
+            logging::error("workspace.init_failed", &[("error", json!(err))]);
+            status.set_stopped(RecorderStatusReason::Crashed, Some(err));
+            break EXIT_WRITE_FAILED;
+        }
+
+        {
+            let mut rc = resources.lock().unwrap_or_else(|e| e.into_inner());
+            rc.set_storage_probe_path(session_cfg.workspace.clone());
+        }
+
+        // 5. Rescue .buffer/ orphans ONLY (safe: no writer running) & backfill missing journal lines.
+        //    Snapshot pre-existing pending_sync markers for A-1 background verification AFTER capture starts.
+        let orphan_report = rescue_buffer_orphans_only(
+            &session_cfg.workspace,
+            Some(session_cfg.segment_duration_s),
+        );
+        status.record_rescue_report(&orphan_report);
+        let pre_markers = snapshot_pending_sync_markers(&session_cfg.workspace);
+        status.set_pending_sync_files(pre_markers.len() as u64);
+
+        // 6. Narrow systemd watchdog to 2 * stall_timeout_s before entering Recording (N-8).
+        let rec_wd_usec = (doc.stall_timeout_s * 2.0 * 1_000_000.0).round() as u64;
+        sd_notify(&format!("WATCHDOG_USEC={rec_wd_usec}"));
+        in_standby_wd = false;
+
+        let active_meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
+        status.set_recording(active_meta.clone());
+        flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+
+        // 7. Spawn session config watcher thread (polls every poll_interval on content hash, N-4/N-5).
+        let session_stop = Arc::new(AtomicBool::new(false));
+        let watcher_done = Arc::new(AtomicBool::new(false));
+        let config_action: Arc<Mutex<Option<SessionConfigAction>>> = Arc::new(Mutex::new(None));
+
+        let watcher_handle = {
+            let cfg_path = opts.config_path.clone();
+            let inst_id = opts.instance_id.clone();
+            let active_hash = cfg_hash.clone();
+            let active_meta_w = active_meta.clone();
+            let rt_w = opts.station_env.runtime_path.clone();
+            let st_w = Arc::clone(&status);
+            let stats_w = Arc::clone(&stats);
+            let res_w = Arc::clone(&resources);
+            let s_stop = Arc::clone(&session_stop);
+            let g_stop = Arc::clone(&global_stop);
+            let w_done = Arc::clone(&watcher_done);
+            let action_slot = Arc::clone(&config_action);
+
+            thread::Builder::new()
+                .name("silva-cfgwatch".to_string())
+                .spawn(move || {
+                    let mut last_poll = Instant::now();
+                    let mut rejected_reported = false;
+                    while !w_done.load(Ordering::Acquire) {
+                        if g_stop.load(Ordering::Acquire) {
+                            s_stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        if last_poll.elapsed() >= poll_interval {
+                            last_poll = Instant::now();
+                            match poll_config_file(&cfg_path, &inst_id) {
+                                ConfigPoll::Absent => {
+                                    logging::info(
+                                        "config.removed",
+                                        &[("instance_id", json!(inst_id))],
+                                    );
+                                    *action_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(SessionConfigAction::Removed);
+                                    s_stop.store(true, Ordering::Release);
+                                    break;
+                                }
+                                ConfigPoll::Rejected { error } => {
+                                    // N-5: Never end a running recording on invalid config!
+                                    logging::warning(
+                                        "config.rejected_while_recording",
+                                        &[("error", json!(error))],
+                                    );
+                                    st_w.set_recording_config_rejected(error);
+                                    flush_status(&rt_w, &st_w, &stats_w, &res_w);
+                                    rejected_reported = true;
+                                }
+                                ConfigPoll::Valid { hash, doc: new_doc } => {
+                                    if hash != active_hash {
+                                        logging::info(
+                                            "config.reloading",
+                                            &[("revision", json!(new_doc.revision))],
+                                        );
+                                        *action_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(SessionConfigAction::Reload {
+                                                hash,
+                                                doc: new_doc,
+                                            });
+                                        s_stop.store(true, Ordering::Release);
+                                        break;
+                                    } else if rejected_reported {
+                                        // Config returned to active valid state: clear warning.
+                                        st_w.set_recording(active_meta_w.clone());
+                                        flush_status(&rt_w, &st_w, &stats_w, &res_w);
+                                        rejected_reported = false;
+                                    }
+                                }
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                })
+                .ok()
+        };
+
+        // A-1: Spawn background low-priority pending-sync checker AFTER capture starts.
+        let sync_stop = Arc::new(AtomicBool::new(false));
+        let sync_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let on_capture_started: Option<Box<dyn FnOnce()>> = if pre_markers.is_empty() {
+            None
+        } else {
+            let ws_bg = session_cfg.workspace.clone();
+            let st_bg = Arc::clone(&status);
+            let stop_bg = Arc::clone(&sync_stop);
+            let slot_bg = Arc::clone(&sync_handle_slot);
+            Some(Box::new(move || {
+                let h = spawn_pending_sync_checker(ws_bg, pre_markers, st_bg, stop_bg);
+                *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
+            }))
+        };
+
+        // Optional sysfs presence callback for mock-mode hot-unplug simulation (R3).
+        let presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
+            if opts.test_opts.mock_source && opts.test_opts.sysfs_root.is_some() {
+                let sel = doc.device.clone();
+                let root = sysfs_root.clone();
+                Some(Arc::new(move || {
+                    resolve_device_selector(&sel, &root, true).is_ok()
+                }))
+            } else {
+                None
+            };
+
+        let outcome = run_pipeline_session(
+            &session_cfg,
+            &status,
+            &stats,
+            &session_stop,
+            on_capture_started,
+            presence_check,
+            None,
+            &[],
+        );
+
+        // Clean up session watcher and A-1 background sync checker (strictly bounded, A-2).
+        watcher_done.store(true, Ordering::Release);
+        if let Some(h) = watcher_handle {
+            join_bounded(h, Duration::from_millis(500));
+        }
+        sync_stop.store(true, Ordering::Release);
+        if let Some(h) = sync_handle_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            join_bounded(h, Duration::from_millis(500));
+        }
+
+        // 8. Dispatch session outcome.
+        if global_stop.load(Ordering::Acquire) {
+            status.set_stopped(
+                RecorderStatusReason::Signal,
+                Some("Received termination signal; finalised open segment".to_string()),
+            );
+            break EXIT_OK;
+        }
+
+        let action = config_action
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        match outcome {
+            PipelineOutcome::CleanStop => match action {
+                Some(SessionConfigAction::Reload { hash, doc: new_doc }) => {
+                    pending_reload = Some((hash, new_doc));
+                    continue;
+                }
+                Some(SessionConfigAction::Removed) => {
+                    status.set_standby(RecorderStatusReason::NoConfig, None, None);
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    continue;
+                }
+                None => {
+                    // Test-only oneshot completion.
+                    status.set_stopped(
+                        RecorderStatusReason::Signal,
+                        Some("Oneshot segment target reached".to_string()),
+                    );
+                    break EXIT_OK;
+                }
+            },
+            PipelineOutcome::DeviceBusy(msg) => {
+                status.set_standby(
+                    RecorderStatusReason::DeviceBusy,
+                    Some(msg),
+                    Some(active_meta),
+                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                sleep_interruptible(poll_interval, &global_stop);
+                continue;
+            }
+            PipelineOutcome::DeviceRemoved(msg) => {
+                status.set_standby(
+                    RecorderStatusReason::DeviceMissing,
+                    Some(msg),
+                    Some(active_meta),
+                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                sleep_interruptible(poll_interval, &global_stop);
+                continue;
+            }
+            PipelineOutcome::Stall(msg) => {
+                status.set_stopped(RecorderStatusReason::Stall, Some(msg));
+                break EXIT_STALL;
+            }
+            PipelineOutcome::CaptureFailed(msg) => {
+                // Distinguish unplug from capture error with device still present (N-8).
+                if matches!(
+                    resolve_device_selector(&doc.device, &sysfs_root, strict_alsa_sysfs),
+                    Err(DeviceError::DeviceMissing(_))
+                ) {
+                    status.set_standby(
+                        RecorderStatusReason::DeviceMissing,
+                        Some(msg),
+                        Some(active_meta),
+                    );
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+                    sleep_interruptible(poll_interval, &global_stop);
+                    continue;
+                }
+                status.set_stopped(RecorderStatusReason::CaptureFailed, Some(msg));
+                break EXIT_CAPTURE_FAILED;
+            }
+            PipelineOutcome::WriteFailed(msg) => {
+                status.set_stopped(RecorderStatusReason::Crashed, Some(msg));
+                break EXIT_WRITE_FAILED;
+            }
+            PipelineOutcome::InternalError(msg) => {
+                status.set_stopped(RecorderStatusReason::Crashed, Some(msg));
+                break EXIT_INTERNAL;
+            }
+        }
+    };
+
+    // Orderly finalisation: notify systemd, stop periodic status writer, write final `stopped`
+    // status with ZERO directory scans (A-2), emit final summary event.
+    sd_notify("STOPPING=1");
+    {
+        let mut g = hb_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        hb_stop.1.notify_all();
+    }
+    if let Some(h) = hb_handle {
+        join_bounded(h, Duration::from_millis(500));
+    }
+    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
+    stats.emit_final_summary();
+    drop(workspace_lock);
+    exit_code
+}
