@@ -1,4 +1,4 @@
-"""Two-Phase Logging Helper (ADR-0030).
+"""Two-Phase Logging Helper (ADR-0028).
 
 Encapsulates time windows and phase transitions for the Two-Phase Logging
 pattern (verbose startup followed by steady-state summaries). Designed as a

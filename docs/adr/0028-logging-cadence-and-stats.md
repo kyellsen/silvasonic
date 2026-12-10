@@ -1,6 +1,6 @@
-# ADR-0030: Logging Cadence & Stats Extensibility
+# ADR-0028: Logging Cadence & Stats Extensibility
 
-> **Status:** Accepted • **Date:** 2026-04-06
+> **Status:** Accepted • **Date:** 2026-04-06 *(renumbered from duplicate ADR-0030 on 2026-12-10, B-12)*
 
 ## 1. Context & Problem
 
