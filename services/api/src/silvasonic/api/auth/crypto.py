@@ -40,6 +40,12 @@ PASSWORD_MIN_LENGTH = 12
 #: Maximum password length (``Password`` schema in ``docs/api/openapi.yaml``).
 PASSWORD_MAX_LENGTH = 256
 
+#: Lossless raw pre-NFKC length ceiling (4 * PASSWORD_MAX_LENGTH = 1,024 code points).
+#: No Unicode scalar value normalizes to empty string under NFKC and canonical
+#: composition shrinks at most 4:1, so any raw string above this bound is
+#: guaranteed to exceed ``PASSWORD_MAX_LENGTH`` after NFKC.
+PASSWORD_RAW_MAX_LENGTH = PASSWORD_MAX_LENGTH * 4
+
 #: Prefix of every station API token (ADR-0034 §2).
 API_TOKEN_PREFIX = "sst_"
 
@@ -204,10 +210,25 @@ def normalize_password(password: str) -> str:
     return unicodedata.normalize("NFKC", password)
 
 
-def hash_password_sync(password: str) -> str:
-    """Hash *password* with Argon2id synchronously (for CLI tools without an event loop)."""
+def _normalize_if_within_limit(password: str) -> str | None:
+    """Normalize *password* to NFKC, returning ``None`` if it exceeds ``PASSWORD_MAX_LENGTH``.
+
+    Rejects inputs longer than :data:`PASSWORD_RAW_MAX_LENGTH` in O(1) before
+    calling ``unicodedata.normalize`` so oversized inputs cannot stall the
+    event loop or amplify memory under NFKC expansion.
+    """
+    if len(password) > PASSWORD_RAW_MAX_LENGTH:
+        return None
     normalized = normalize_password(password)
     if len(normalized) > PASSWORD_MAX_LENGTH:
+        return None
+    return normalized
+
+
+def hash_password_sync(password: str) -> str:
+    """Hash *password* with Argon2id synchronously (for CLI tools without an event loop)."""
+    normalized = _normalize_if_within_limit(password)
+    if normalized is None:
         raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
     with _ARGON2_THREAD_LOCK:
         return _hasher().hash(normalized)
@@ -215,8 +236,10 @@ def hash_password_sync(password: str) -> str:
 
 def verify_password_sync(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* synchronously."""
-    normalized = normalize_password(password)
-    if len(normalized) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
+    if not password_hash.startswith("$argon2id$"):
+        return False
+    normalized = _normalize_if_within_limit(password)
+    if normalized is None:
         return False
     with _ARGON2_THREAD_LOCK:
         try:
@@ -227,8 +250,8 @@ def verify_password_sync(password_hash: str, password: str) -> bool:
 
 def _verify_dummy_password_sync(password: str) -> None:
     """Compute the dummy hash lazily and run one verification inside the worker thread."""
-    normalized = normalize_password(password)
-    if len(normalized) > PASSWORD_MAX_LENGTH:
+    normalized = _normalize_if_within_limit(password)
+    if normalized is None:
         return
     with (
         _ARGON2_THREAD_LOCK,
@@ -240,24 +263,26 @@ def _verify_dummy_password_sync(password: str) -> None:
 
 async def hash_password(password: str) -> str:
     """Hash *password* with Argon2id off the event loop behind a semaphore of 1."""
-    normalized = normalize_password(password)
-    if len(normalized) > PASSWORD_MAX_LENGTH:
+    normalized = _normalize_if_within_limit(password)
+    if normalized is None:
         raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
     return await _run_argon2(hash_password_sync, normalized)
 
 
 async def verify_password(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* off the event loop."""
-    normalized = normalize_password(password)
-    if len(normalized) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
+    if not password_hash.startswith("$argon2id$"):
+        return False
+    normalized = _normalize_if_within_limit(password)
+    if normalized is None:
         return False
     return await _run_argon2(verify_password_sync, password_hash, normalized)
 
 
 async def verify_dummy_password(password: str) -> None:
     """Run one off-loop Argon2id verification against a dummy hash for timing parity."""
-    normalized = normalize_password(password)
-    if len(normalized) > PASSWORD_MAX_LENGTH:
+    normalized = _normalize_if_within_limit(password)
+    if normalized is None:
         return
     await _run_argon2(_verify_dummy_password_sync, normalized)
 
@@ -284,7 +309,20 @@ def validate_password_policy(
     normalization), no composition rules, common/leaked passwords and trivial
     single-character repetitions refused.
     """
-    canonical = normalize_password(password)
+    canonical = _normalize_if_within_limit(password)
+    if canonical is None:
+        raise ApiError(
+            422,
+            "validation_failed",
+            f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.",
+            errors=[
+                ProblemFieldError(
+                    pointer=pointer,
+                    code="password_too_long",
+                    detail=f"Must be at most {PASSWORD_MAX_LENGTH} characters.",
+                )
+            ],
+        )
     if len(canonical) < PASSWORD_MIN_LENGTH:
         raise ApiError(
             422,
@@ -295,19 +333,6 @@ def validate_password_policy(
                     pointer=pointer,
                     code="password_too_short",
                     detail=f"Must be at least {PASSWORD_MIN_LENGTH} characters.",
-                )
-            ],
-        )
-    if len(canonical) > PASSWORD_MAX_LENGTH:
-        raise ApiError(
-            422,
-            "validation_failed",
-            f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.",
-            errors=[
-                ProblemFieldError(
-                    pointer=pointer,
-                    code="password_too_long",
-                    detail=f"Must be at most {PASSWORD_MAX_LENGTH} characters.",
                 )
             ],
         )
@@ -325,19 +350,25 @@ def validate_password_policy(
                 )
             ],
         )
-    if username and normalized == normalize_password(username).strip().lower():
-        raise ApiError(
-            422,
-            "validation_failed",
-            "Password must not be the same as the username.",
-            errors=[
-                ProblemFieldError(
-                    pointer=pointer,
-                    code="password_too_weak",
-                    detail="Password must differ from the username.",
-                )
-            ],
-        )
+    if username:
+        stripped_username = username.strip()
+        if (
+            stripped_username
+            and len(stripped_username) <= PASSWORD_RAW_MAX_LENGTH
+            and normalized == normalize_password(stripped_username).strip().lower()
+        ):
+            raise ApiError(
+                422,
+                "validation_failed",
+                "Password must not be the same as the username.",
+                errors=[
+                    ProblemFieldError(
+                        pointer=pointer,
+                        code="password_too_weak",
+                        detail="Password must differ from the username.",
+                    )
+                ],
+            )
 
 
 def hash_token(raw_token: str) -> str:
