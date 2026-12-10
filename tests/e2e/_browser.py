@@ -33,8 +33,12 @@ WEB = Path(__file__).resolve().parents[2] / "web"
 PINNING_SCRIPT = WEB / "scripts" / "e2e-container.mjs"
 CONFIG = "playwright.stack.config.ts"
 RECORDED_CONFIG = "playwright.config.ts"
-#: The browser container's memory limit; Chromium with four workers stays under it.
-MEMORY_LIMIT = "2g"
+#: The browser container's memory limit. Four Chromium workers on the recorded
+#: specs went past 2 GiB in December 2026: the kernel then killed renderers inside
+#: the container, and Playwright reported "Target crashed" for whichever page was
+#: open, a different spec in every run. The container's peak was 2.8 GiB with 412
+#: specs and 3.4 GiB with 444, so the limit leaves room for the suite to grow.
+MEMORY_LIMIT = "6g"
 #: Where Homebrew installs ``pnpm``/``node`` when PATH omits it (appended, never prepended).
 EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
 #: Directories under ``web/`` whose files feed into ``pnpm run build``.
