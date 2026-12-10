@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import patch
 
@@ -106,6 +107,47 @@ def _assert_list_matches_sources(actual: list[str], expected: set[str]) -> None:
     assert not extra, f"pipeline image list contains unreferenced image(s): {extra}"
 
 
+def _hardcoded_image_refs(source: str, refs: Sequence[str]) -> list[str]:
+    """Return every image ref from ``refs`` that appears hardcoded in ``source``."""
+    return [ref for ref in refs if ref in source]
+
+
+def _write_minimal_pipeline_tree(root: Path, containerfile_body: str) -> None:
+    """Create a minimal synthetic repo tree suitable for ``pull_images.pipeline_images``."""
+    demo = root / "services" / "demo"
+    demo.mkdir(parents=True, exist_ok=True)
+    (demo / "Containerfile").write_text(containerfile_body, encoding="utf-8")
+
+    for rel, const_name, value in (
+        (
+            "packages/test-utils/src/silvasonic/test_utils/containers.py",
+            "REDIS_IMAGE",
+            '"ghcr.io/example/cache:1.0"\n',
+        ),
+        (
+            "services/processor/tests/integration/test_rclone_minio.py",
+            "MINIO_IMAGE",
+            '("cgr.dev/example/store"\n "@sha256:aaaa")\n',
+        ),
+        (
+            "services/processor/tests/integration/test_rclone_sftp.py",
+            "SFTP_IMAGE",
+            '"example/sftp@sha256:bbbb"\n',
+        ),
+    ):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{const_name} = {value}", encoding="utf-8")
+
+    pin = root / "web" / "scripts" / "e2e-container.mjs"
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    pin.write_text(
+        'const VERSION = "1.2.3";\n'
+        "const IMAGE = `mcr.microsoft.com/playwright:v${VERSION}-noble@sha256:cccc`;\n",
+        encoding="utf-8",
+    )
+
+
 @pytest.mark.unit
 class TestPullImagesStdlibOnly:
     """``scripts/pull_images.py`` runs on host system Python using only the standard library."""
@@ -124,9 +166,41 @@ class TestPullImagesStdlibOnly:
 
     def test_repeats_no_pinned_tag_or_digest_from_sources(self) -> None:
         source = (_SCRIPTS / "pull_images.py").read_text(encoding="utf-8")
-        for ref in pull_images.pipeline_images(ROOT):
-            # Ignore documentation examples; no actual discovered full ref may be hardcoded.
-            assert ref not in source, f"hardcoded image reference found in pull_images.py: {ref}"
+        found = _hardcoded_image_refs(source, pull_images.pipeline_images(ROOT))
+        assert not found, f"hardcoded image reference(s) found in pull_images.py: {found}"
+
+    def test_hardcoded_image_guard_ignores_docstrings_and_catches_code_constants(self) -> None:
+        refs = ["docker.io/library/alpine:3", "ghcr.io/example/tool:1.0"]
+        prose_only = (
+            '"""Example: docker.io/library/alpine:3.21."""\n'
+            "class Helper:\n"
+            '    """Mentions ghcr.io/example/tool:1.0 in class prose."""\n'
+            "    def run(self) -> str:\n"
+            '        """Uses docker.io/library/alpine:3 in a method docstring."""\n'
+            '        return "ok"\n'
+            "async def async_helper() -> None:\n"
+            '    """Also names ghcr.io/example/tool:1.0."""\n'
+            "    pass\n"
+        )
+        assert _hardcoded_image_refs(prose_only, refs) == []
+
+        hardcoded_in_code = (
+            '"""Docstring with no image."""\n'
+            'DEFAULT = "docker.io/library/alpine:3"\n'
+            "def cmd() -> list[str]:\n"
+            '    return ["podman", "pull", "ghcr.io/example/tool:1.0"]\n'
+        )
+        assert _hardcoded_image_refs(hardcoded_in_code, refs) == refs
+
+    def test_hardcoded_image_guard_allows_alpine_3_in_containerfile_of_temporary_tree(
+        self, tmp_path: Path
+    ) -> None:
+        _write_minimal_pipeline_tree(tmp_path, "FROM docker.io/library/alpine:3\n")
+        refs = pull_images.pipeline_images(tmp_path)
+        assert "docker.io/library/alpine:3" in refs
+
+        source = (_SCRIPTS / "pull_images.py").read_text(encoding="utf-8")
+        assert _hardcoded_image_refs(source, refs) == []
 
 
 @pytest.mark.unit
