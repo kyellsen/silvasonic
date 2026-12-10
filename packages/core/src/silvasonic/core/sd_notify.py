@@ -21,6 +21,11 @@ WATCHDOG_USEC_ENV = "WATCHDOG_USEC"
 #: Environment variable restricting watchdog supervision to a single PID.
 WATCHDOG_PID_ENV = "WATCHDOG_PID"
 
+#: Short blocking timeout (seconds) for datagram delivery so a momentarily full
+#: kernel notify queue does not immediately drop ``READY=1`` while a wedged
+#: socket still fails fast.
+SEND_TIMEOUT_S: float = 0.5
+
 
 def notify(state: str) -> bool:
     """Send a raw ``sd_notify`` payload string to ``NOTIFY_SOCKET``.
@@ -41,7 +46,7 @@ def notify(state: str) -> bool:
 
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-            sock.setblocking(False)
+            sock.settimeout(SEND_TIMEOUT_S)
             sock.sendto(payload, target)
     except OSError:
         return False
