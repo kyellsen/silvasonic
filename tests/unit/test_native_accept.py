@@ -1867,10 +1867,14 @@ class TestNativeAcceptRecorder:
 
         in_post_phase = [False]
         post_journal_reads = [0]
+        retry_sleeps: list[float] = []
         delayed_entry: list[dict[str, Any]] = []
         real_load_journal = accept_mod._load_journal_entries
 
-        def _fake_sleep(_secs: float) -> None:
+        def _fake_sleep(secs: float) -> None:
+            if in_post_phase[0]:
+                retry_sleeps.append(secs)
+                return
             # Segment 0 promoted completely during window.
             _write_segment(env.workspace, start=now, duration_s=10, seq=0)
             # Segment 1 has files promoted BEFORE post-window snapshot, journal line delayed!
@@ -1924,6 +1928,7 @@ class TestNativeAcceptRecorder:
         c2 = next(c for c in checks if c["name"] == "window_segments_and_journal")
         assert c2["ok"] is True, c2["issues"]
         assert post_journal_reads[0] >= 2
+        assert any(0.0 < s <= 0.2 for s in retry_sleeps), retry_sleeps
 
         # Part 2: a genuinely unjournaled file still fails even after the one retry!
         env2 = _FakeStationEnv(tmp_path / "orphan")
@@ -1932,6 +1937,8 @@ class TestNativeAcceptRecorder:
         in_post2 = [False]
 
         def _fake_sleep_orphan(_secs: float) -> None:
+            if in_post2[0]:
+                return
             _write_segment(env2.workspace, start=now, duration_s=10, seq=0)
             _write_segment(
                 env2.workspace,
@@ -1969,3 +1976,317 @@ class TestNativeAcceptRecorder:
         c2_orphan = next(c for c in checks2 if c["name"] == "window_segments_and_journal")
         assert c2_orphan["ok"] is False
         assert any("has no journal line" in iss for iss in c2_orphan["issues"])
+
+    @pytest.mark.parametrize(
+        ("seg_dur_s", "healthy_count", "missing_count"),
+        [(10, 11, 10), (30, 3, 2)],
+    )
+    def test_live_window_120s_allows_sleep_overshoot_and_rejects_missing_segment(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        seg_dur_s: int,
+        healthy_count: int,
+        missing_count: int,
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f1", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        def _run_case(label: str, count: int) -> dict[str, Any]:
+            env = _FakeStationEnv(tmp_path / f"{seg_dur_s}-{label}")
+            env.config_data["stream"]["segment_duration_s"] = seg_dur_s
+            env.config_file.write_text(json.dumps(env.config_data, indent=2), encoding="utf-8")
+            targets = accept_mod._load_targets(env.data_root, None)
+            monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+            clock = [1000.0]
+
+            def _fake_monotonic() -> float:
+                return clock[0]
+
+            def _fake_sleep(secs: float) -> None:
+                # Realistic Linux sleep overshoot (+5 ms) during --window 120.
+                clock[0] += secs + 0.005
+                for i in range(count):
+                    _write_segment(
+                        env.workspace,
+                        start=now + dt.timedelta(seconds=i * seg_dur_s),
+                        duration_s=seg_dur_s,
+                        seq=i,
+                    )
+
+            monkeypatch.setattr(
+                accept_mod,
+                "time",
+                types.SimpleNamespace(
+                    monotonic=_fake_monotonic,
+                    sleep=_fake_sleep,
+                    time=time.time,
+                ),
+            )
+            checks, _, _ = accept_mod._run_core_round(
+                root=env.root,
+                data_root_dir=env.data_root,
+                runtime_dir=env.root / "run" / "silvasonic",
+                release_id=env.release_id,
+                release_dir=env.release_dir,
+                targets=targets,
+                window_s=120.0,
+                window_start=None,
+                window_end=None,
+                index_grace_s=999999999.0,
+                db_path=env.db_path,
+                api_url=None,
+            )
+            return next(c for c in checks if c["name"] == "window_segments_and_journal")
+
+        c2_healthy = _run_case("healthy", healthy_count)
+        assert c2_healthy["ok"] is True, c2_healthy["issues"]
+
+        c2_missing = _run_case("missing", missing_count)
+        assert c2_missing["ok"] is False, c2_missing
+
+    @pytest.mark.parametrize(
+        ("label", "bad_entry"),
+        [
+            (
+                "bad_started_at",
+                {
+                    "v": 1,
+                    "segment": "2026-12-10T12-00-10Z_10s_1a2b3c4d_00000001",
+                    "run_id": "1a2b3c4d",
+                    "sequence": 1,
+                    "started_at": "not-a-valid-timestamp",
+                    "clock_synced": True,
+                    "frames_lost_before": 0,
+                    "files": {},
+                },
+            ),
+            (
+                "null_sequence",
+                {
+                    "v": 1,
+                    "segment": "2026-12-10T12-00-10Z_10s_1a2b3c4d_00000001",
+                    "run_id": "1a2b3c4d",
+                    "sequence": None,
+                    "started_at": "2026-12-10T12:00:10Z",
+                    "clock_synced": True,
+                    "frames_lost_before": 0,
+                    "files": {},
+                },
+            ),
+        ],
+    )
+    def test_malformed_journal_timestamp_or_sequence_fails_named_check_not_crash(
+        self, tmp_path: Path, label: str, bad_entry: dict[str, Any]
+    ) -> None:
+        _ = label
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+        jfile = env.workspace / "journal" / "segments-2026-12-10.jsonl"
+        with jfile.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(bad_entry) + "\n")
+
+        code, out = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert code == 1
+        assert out["ok"] is False
+        assert "error_type" not in out
+        checks = _check_map(out)
+        assert len(checks) == 5
+        assert checks["window_segments_and_journal"]["ok"] is False
+        assert checks["unit_and_status"]["ok"] is True
+
+    @pytest.mark.parametrize(
+        ("fault_arg", "check_name"),
+        [("sigkill", "fault_sigkill"), ("config-change", "fault_config_change")],
+    )
+    def test_missing_start_count_in_status_fails_fault_check_cleanly(
+        self, tmp_path: Path, fault_arg: str, check_name: str
+    ) -> None:
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+        doc = json.loads(env.status_file.read_text(encoding="utf-8"))
+        del doc["recorder"]["start_count"]
+        env.status_file.write_text(json.dumps(doc), encoding="utf-8")
+        orig_cfg = env.config_file.read_text(encoding="utf-8")
+
+        code, out = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--fault",
+                fault_arg,
+                "--fault-timeout",
+                "0.3",
+            ]
+        )
+        assert code == 1
+        assert out["ok"] is False
+        assert "error_type" not in out
+        checks = _check_map(out)
+        assert check_name in checks
+        assert checks[check_name]["ok"] is False
+        assert env.config_file.read_text(encoding="utf-8") == orig_cfg
+
+    def test_sqlite_owner_runner_overrides_foreign_dbus_session_bus_address(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_dbus", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        fake_runuser = bin_dir / "runuser"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os\n"
+            "print(json.dumps({\n"
+            "    'XDG_RUNTIME_DIR': os.environ.get('XDG_RUNTIME_DIR'),\n"
+            "    'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS'),\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/bus")
+
+        proc = accept_mod._sqlite_owner_runner(1000, "station", ["true"], "")
+        assert proc.returncode == 0
+        seen = json.loads(proc.stdout)
+        assert seen["XDG_RUNTIME_DIR"] == "/run/user/1000"
+        assert seen["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
+
+    def test_fault_usb_unbind_scoped_under_root_and_handles_oserror(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_usb", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        # 1. Happy path under fake --root sysfs with faked root euid.
+        env = _FakeStationEnv(tmp_path / "happy")
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e0 = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
+        )
+        usb_dir = env.root / "sys" / "bus" / "usb" / "drivers" / "usb"
+        usb_dir.mkdir(parents=True)
+        unbind_f = usb_dir / "unbind"
+        bind_f = usb_dir / "bind"
+        unbind_f.write_text("", encoding="utf-8")
+        bind_f.write_text("", encoding="utf-8")
+
+        stop_watcher = threading.Event()
+
+        def _usb_watcher() -> None:
+            while not stop_watcher.is_set():
+                if bind_f.read_text(encoding="utf-8").strip() == "1-1":
+                    env.write_status(version=env.release_id, state="recording", start_count=1)
+                elif unbind_f.read_text(encoding="utf-8").strip() == "1-1":
+                    env.write_status(
+                        version=env.release_id,
+                        state="standby",
+                        reason="device_missing",
+                        start_count=1,
+                    )
+                time.sleep(0.02)
+
+        monkeypatch.setattr(accept_mod.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            accept_mod,
+            "_sqlite_owner_runner",
+            lambda _u, _n, cmd, inp: subprocess.run(
+                cmd, input=inp, capture_output=True, text=True, check=False
+            ),
+        )
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        watcher = threading.Thread(target=_usb_watcher)
+        watcher.start()
+        try:
+            code = accept_mod.main(
+                [
+                    "--root",
+                    str(env.root),
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault-usb-unbind",
+                    "1-1",
+                    "--fault-timeout",
+                    "2",
+                ]
+            )
+        finally:
+            stop_watcher.set()
+            watcher.join()
+        out = json.loads(capsys.readouterr().out)
+        assert code == 0, out
+        assert _check_map(out)["fault_usb_unbind"]["ok"] is True
+        assert unbind_f.read_text(encoding="utf-8").strip() == "1-1"
+        assert bind_f.read_text(encoding="utf-8").strip() == "1-1"
+
+        # 2. Missing sysfs unbind path fails fault_usb_unbind cleanly without crashing out.
+        env2 = _FakeStationEnv(tmp_path / "missing-sysfs")
+        e1 = _write_segment(env2.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env2.db_path, [f"{env2.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
+        )
+        monkeypatch.setenv("PATH", f"{env2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        code2 = accept_mod.main(
+            [
+                "--root",
+                str(env2.root),
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--fault-usb-unbind",
+                "1-1",
+                "--fault-timeout",
+                "0.3",
+            ]
+        )
+        out2 = json.loads(capsys.readouterr().out)
+        assert code2 == 1
+        assert "error_type" not in out2
+        assert _check_map(out2)["fault_usb_unbind"]["ok"] is False
