@@ -356,8 +356,10 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                     raise
                 log.warning("bats.model_registration_retry", error=str(exc))
                 self.health.update_status("bats", False, "database_unavailable")
-            self.health.touch()
-            await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+                self.health.touch()
+                await self._wait_or_stop(self.env_settings.DB_RETRY_INTERVAL_S)
+                if self._shutdown_event.is_set():
+                    raise
 
     async def _teardown(self) -> None:
         """Stop the enrichment task, then the shared infrastructure."""

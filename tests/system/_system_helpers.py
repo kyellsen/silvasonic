@@ -246,9 +246,19 @@ def _podman_cleanup(cmd: list[str], *, exit_code_matters: bool) -> None:
         )
 
 
-def podman_stop_rm(name: str) -> None:
-    """Force-stop and remove a container; one that is not there is fine."""
-    _podman_cleanup(["podman", "rm", "-f", "--ignore", name], exit_code_matters=True)
+def podman_stop_rm(name: str, *, graceful: bool = False) -> None:
+    """Stop and remove a container; one that is not there is fine.
+
+    Stops immediately (``--time 0``) by default for teardown so containers that
+    ignore or have not yet registered SIGTERM do not wait out Podman's 10 s
+    grace period.  Pass ``graceful=True`` when the stop must allow the
+    container to flush state cleanly before removal.
+    """
+    cmd = ["podman", "rm", "-f", "--ignore"]
+    if not graceful:
+        cmd.extend(["--time", "0"])
+    cmd.append(name)
+    _podman_cleanup(cmd, exit_code_matters=True)
 
 
 def podman_stop(name: str) -> None:
