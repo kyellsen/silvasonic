@@ -38,7 +38,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from silvasonic.api.auth.crypto import generate_device_id, hash_token, is_valid_utf8
+from silvasonic.api.auth.crypto import (
+    constant_time_equal,
+    generate_device_id,
+    hash_token,
+    is_valid_utf8,
+)
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.auth import AuthThrottle, TrustedDevice
@@ -162,6 +167,7 @@ class ThrottleLease:
     trusted_device_user_id: uuid.UUID | None = None
     trusted_device_created_at: datetime | None = None
     trusted_device_expires_at: datetime | None = None
+    trusted_device_credential_digest: str | None = None
     recorded_keys: tuple[str, ...] = ()
     slot_ts_s: int = 0
 
@@ -423,7 +429,11 @@ async def acquire_login_throttle(
                     expires_at = device_row.expires_at
                     next_failures = device_row.failed_attempts + 1
                     deleted = next_failures >= TRUSTED_DEVICE_MAX_FAILURES
+                    credential_digest: str | None = None
                     if deleted:
+                        owner = await db.get(User, owner_id)
+                        if owner is not None:
+                            credential_digest = hash_token(owner.password_hash)
                         await db.execute(
                             delete(TrustedDevice).where(TrustedDevice.token_hash == token_hash),
                             execution_options={"synchronize_session": False},
@@ -437,6 +447,7 @@ async def acquire_login_throttle(
                         trusted_device_user_id=owner_id,
                         trusted_device_created_at=created_at,
                         trusted_device_expires_at=expires_at,
+                        trusted_device_credential_digest=credential_digest,
                         recorded_keys=(),
                         slot_ts_s=now_s,
                     )
@@ -570,48 +581,49 @@ async def acquire_setup_throttle(
         )
 
 
-async def record_throttle_success(
+async def _maybe_restore_deleted_trusted_device(
     db: AsyncSession,
     lease: ThrottleLease,
     *,
-    now: datetime | None = None,
+    failed_attempts: int,
+    ts: datetime,
 ) -> None:
-    """Release a reserved throttle slot inside *db*'s transaction after authentication succeeded.
-
-    For a verified trusted device, resets ``failed_attempts`` to 0 (restoring
-    the row if the tenth attempt succeeded).  For untrusted or setup leases,
-    removes the single reserved slot timestamp without wiping earlier failures.
-    """
-    ts = now or datetime.now(UTC)
-    now_s = int(ts.timestamp())
-
-    if lease.trusted_device_used:
-        if lease.trusted_device_hash is None:
-            return
-        row = await db.get(TrustedDevice, lease.trusted_device_hash)
-        if row is not None:
-            row.failed_attempts = 0
-            return
-        if (
-            lease.trusted_device_deleted
-            and lease.trusted_device_user_id is not None
-            and lease.trusted_device_created_at is not None
-            and lease.trusted_device_expires_at is not None
-            and lease.trusted_device_expires_at > ts
-        ):
-            user = await db.get(User, lease.trusted_device_user_id)
-            if user is not None and user.active:
-                db.add(
-                    TrustedDevice(
-                        token_hash=lease.trusted_device_hash,
-                        user_id=lease.trusted_device_user_id,
-                        failed_attempts=0,
-                        created_at=lease.trusted_device_created_at,
-                        expires_at=lease.trusted_device_expires_at,
-                    )
-                )
+    if not (
+        lease.trusted_device_deleted
+        and lease.trusted_device_hash is not None
+        and lease.trusted_device_user_id is not None
+        and lease.trusted_device_created_at is not None
+        and lease.trusted_device_expires_at is not None
+        and lease.trusted_device_expires_at > ts
+        and lease.trusted_device_credential_digest is not None
+    ):
         return
+    user = await db.get(User, lease.trusted_device_user_id)
+    if (
+        user is not None
+        and user.active
+        and constant_time_equal(
+            hash_token(user.password_hash),
+            lease.trusted_device_credential_digest,
+        )
+    ):
+        db.add(
+            TrustedDevice(
+                token_hash=lease.trusted_device_hash,
+                user_id=lease.trusted_device_user_id,
+                failed_attempts=failed_attempts,
+                created_at=lease.trusted_device_created_at,
+                expires_at=lease.trusted_device_expires_at,
+            )
+        )
 
+
+async def _release_untrusted_slot(
+    db: AsyncSession,
+    lease: ThrottleLease,
+    *,
+    now_s: int,
+) -> None:
     for key_hash in lease.recorded_keys:
         row = await db.get(AuthThrottle, key_hash)
         if row is None:
@@ -624,7 +636,36 @@ async def record_throttle_success(
         else:
             row.failure_timestamps = active
             row.locked_until = None
-            row.updated_at = ts
+            row.updated_at = datetime.fromtimestamp(active[-1], tz=UTC)
+
+
+async def record_throttle_success(
+    db: AsyncSession,
+    lease: ThrottleLease,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Release a reserved throttle slot inside *db*'s transaction after authentication succeeded.
+
+    For a verified trusted device, resets ``failed_attempts`` to 0 (restoring
+    the row if the tenth attempt succeeded and the account's password was not
+    changed or deactivated in the meantime).  For untrusted or setup leases,
+    removes the single reserved slot timestamp without wiping earlier failures.
+    """
+    ts = now or datetime.now(UTC)
+    now_s = int(ts.timestamp())
+
+    if lease.trusted_device_used:
+        if lease.trusted_device_hash is None:
+            return
+        row = await db.get(TrustedDevice, lease.trusted_device_hash)
+        if row is not None:
+            row.failed_attempts = 0
+            return
+        await _maybe_restore_deleted_trusted_device(db, lease, failed_attempts=0, ts=ts)
+        return
+
+    await _release_untrusted_slot(db, lease, now_s=now_s)
 
 
 async def release_throttle_lease(
@@ -636,3 +677,49 @@ async def release_throttle_lease(
     """Open one ``BEGIN IMMEDIATE`` transaction and release *lease* after a successful attempt."""
     async with write(writers) as db:
         await record_throttle_success(db, lease, now=now)
+
+
+async def rollback_unjudged_throttle(
+    db: AsyncSession,
+    lease: ThrottleLease,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Undo a single throttle reservation when the attempt was never judged (e.g. 503 auth_busy).
+
+    Unlike :func:`record_throttle_success`, this never resets earlier failed
+    attempts on a trusted device: it decrements ``failed_attempts`` by one (or
+    restores a tenth-attempt row at ``TRUSTED_DEVICE_MAX_FAILURES - 1`` if the
+    account is still active with the same password hash).  For untrusted or
+    setup leases, it removes only the single reserved slot timestamp.
+    """
+    ts = now or datetime.now(UTC)
+    now_s = int(ts.timestamp())
+
+    if lease.trusted_device_used:
+        if lease.trusted_device_hash is None:
+            return
+        row = await db.get(TrustedDevice, lease.trusted_device_hash)
+        if row is not None:
+            row.failed_attempts = max(0, row.failed_attempts - 1)
+            return
+        await _maybe_restore_deleted_trusted_device(
+            db,
+            lease,
+            failed_attempts=TRUSTED_DEVICE_MAX_FAILURES - 1,
+            ts=ts,
+        )
+        return
+
+    await _release_untrusted_slot(db, lease, now_s=now_s)
+
+
+async def rollback_unjudged_throttle_lease(
+    writers: async_sessionmaker[AsyncSession],
+    lease: ThrottleLease,
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Open one ``BEGIN IMMEDIATE`` transaction and roll back an unjudged *lease*."""
+    async with write(writers) as db:
+        await rollback_unjudged_throttle(db, lease, now=now)

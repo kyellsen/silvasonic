@@ -136,6 +136,8 @@ from silvasonic.api.auth.throttle import (
     reset_throttle_budgets,
     revoke_user_trusted_devices,
     revoke_user_trusted_devices_sync,
+    rollback_unjudged_throttle,
+    rollback_unjudged_throttle_lease,
     verify_trusted_device,
 )
 from silvasonic.api.auth.tokens import (
@@ -268,6 +270,8 @@ __all__ = [
     "revoke_user_trusted_devices",
     "revoke_user_trusted_devices_sync",
     "role_allows",
+    "rollback_unjudged_throttle",
+    "rollback_unjudged_throttle_lease",
     "sanitize_changes",
     "touch_session_last_used",
     "touch_token_last_used",
