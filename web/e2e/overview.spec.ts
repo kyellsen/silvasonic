@@ -888,6 +888,54 @@ test("changing time range on overview while offline shows one unreachable notice
   await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
 });
 
+test("out-of-phase recovery from unreachable never floods alerts and restores range cards", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Start on another route and spend 10 s there so station.start()'s 30 s timer
+  // fires out of phase with Overview's own 30 s timer.
+  await page.goto("/discover?range=season");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+  await page.clock.runFor(10_000);
+
+  offline = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.clock.runFor(15_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  // Station recovers at t = 25 s; at t = 30 s station.refresh() fires 10 s before
+  // Overview's timer. Overview must never flash multiple alert cards or leave
+  // range cards stranded broken.
+  offline = false;
+  await page.clock.runFor(5_000);
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+  expect(await page.getByRole("alert").count()).toBeLessThanOrEqual(1);
+
+  await page.clock.runFor(15_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+});
+
 test("on a phone, the range chip of every tile stays on the same line as its label", async ({
   page,
 }, testInfo) => {
