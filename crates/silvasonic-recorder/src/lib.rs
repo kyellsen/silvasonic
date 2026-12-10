@@ -16,6 +16,7 @@ pub mod capture;
 pub mod clock;
 pub mod config;
 pub mod contracts;
+pub mod device;
 pub mod dsp;
 pub mod durable;
 pub mod ffi_flac;
