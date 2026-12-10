@@ -1,0 +1,561 @@
+"""Integration tests for sessions, tokens and password credentials on real SQLite (R6).
+
+Covers B1-F8 (single-transaction revocation of sessions AND personal tokens on
+password change/reset), B1-F11 (30-day absolute / 14-day idle session lifetimes),
+B1-F12 (personal read-only token scopes checked by the shared route guard), and
+hash-only storage of session and token secrets.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.api.auth.credentials import change_user_password, reset_user_password
+from silvasonic.api.auth.crypto import hash_password, hash_token, verify_password
+from silvasonic.api.auth.policy import Principal, authorize_principal
+from silvasonic.api.auth.sessions import (
+    LAST_USED_TOUCH_INTERVAL,
+    SESSION_ABSOLUTE_TTL,
+    SESSION_IDLE_TTL,
+    create_session,
+    revoke_session,
+    touch_session_last_used,
+    verify_session,
+)
+from silvasonic.api.auth.tokens import (
+    create_personal_token,
+    issue_fleet_agent_token,
+    revoke_api_token,
+    verify_api_token,
+)
+from silvasonic.api.writes import write
+from silvasonic.apikit.problems import ApiError
+from silvasonic.core.database.models.auth import AuditLog
+from silvasonic.core.database.models.system import User
+from silvasonic.core.database.session import create_station_engine
+from sqlalchemy import event, select
+from sqlalchemy.exc import DatabaseError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+async def db_pair(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]]:
+    """A fresh station SQLite file and writable async engine + session factory."""
+    db_path = tmp_path / "station.db"
+    engine = create_station_engine(db_path)
+    writers = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        yield db_path, engine, writers
+    finally:
+        await engine.dispose()
+
+
+async def _add_user(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    username: str,
+    password: str,
+    role: str = "admin",
+    active: bool = True,
+) -> User:
+    pw_hash = await hash_password(password)
+    user = User(
+        username=username,
+        password_hash=pw_hash,
+        role=role,
+        active=active,
+        created_at=T0,
+        updated_at=T0,
+    )
+    async with write(writers) as db:
+        db.add(user)
+    return user
+
+
+@pytest.mark.integration
+class TestSessionLifetimesAndStorage:
+    """30-day absolute / 14-day idle session lifetimes and hash-only storage (B1-F11, R6)."""
+
+    async def test_session_idle_and_absolute_lifetime_boundaries(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """One second before each limit succeeds; at and one second after each limit fails."""
+        assert timedelta(days=14) == SESSION_IDLE_TTL
+        assert timedelta(days=30) == SESSION_ABSOLUTE_TTL
+
+        _, _, writers = db_pair
+        user = await _add_user(writers, username="alice", password="fake-session-pass-1234")
+
+        async with write(writers) as db:
+            idle_row, idle_raw = create_session(db, user, now=T0)
+            abs_row, abs_raw = create_session(db, user, now=T0)
+
+        # Idle boundary: T0 + 14d - 1s valid; T0 + 14d and T0 + 14d + 1s expired.
+        async with writers() as db:
+            principal = await verify_session(
+                db, idle_raw, now=T0 + timedelta(days=14) - timedelta(seconds=1)
+            )
+            assert principal.session_id == idle_row.id
+            assert principal.role == "admin"
+
+            for expired_at in (
+                T0 + timedelta(days=14),
+                T0 + timedelta(days=14) + timedelta(seconds=1),
+            ):
+                with pytest.raises(ApiError) as exc:
+                    await verify_session(db, idle_raw, now=expired_at)
+                assert exc.value.status == 401
+                assert exc.value.code == "unauthenticated"
+
+        # Keep abs_row active across days 10, 20, 29 so only the 30-day absolute cap fires.
+        for day in (10, 20, 29):
+            async with write(writers) as db:
+                touched = await touch_session_last_used(
+                    db, abs_row.id, now=T0 + timedelta(days=day)
+                )
+                assert touched is True
+
+        async with writers() as db:
+            principal = await verify_session(
+                db, abs_raw, now=T0 + timedelta(days=30) - timedelta(seconds=1)
+            )
+            assert principal.session_id == abs_row.id
+
+            for expired_at in (
+                T0 + timedelta(days=30),
+                T0 + timedelta(days=30) + timedelta(seconds=1),
+            ):
+                with pytest.raises(ApiError) as exc:
+                    await verify_session(db, abs_raw, now=expired_at)
+                assert exc.value.status == 401
+                assert exc.value.code == "unauthenticated"
+
+    async def test_session_touch_interval_revocation_and_deactivation(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """last_used_at refreshes after 5 min; revocation and deactivation apply immediately."""
+        _, _, writers = db_pair
+        user = await _add_user(writers, username="bob", password="fake-session-pass-5678")
+
+        async with write(writers) as db:
+            row_a, raw_a = create_session(db, user, now=T0)
+            _, raw_b = create_session(db, user, now=T0)
+
+        async with write(writers) as db:
+            assert (
+                await touch_session_last_used(
+                    db, row_a.id, now=T0 + LAST_USED_TOUCH_INTERVAL - timedelta(seconds=1)
+                )
+                is False
+            )
+            assert await touch_session_last_used(db, row_a.id, now=T0 + LAST_USED_TOUCH_INTERVAL)
+
+        async with write(writers) as db:
+            assert await revoke_session(db, row_a.id) is True
+            assert await revoke_session(db, row_a.id) is False
+
+        async with writers() as db:
+            with pytest.raises(ApiError) as exc:
+                await verify_session(db, raw_a, now=T0 + timedelta(minutes=6))
+            assert exc.value.status == 401
+
+        # Deactivating the user invalidates remaining sessions immediately.
+        async with write(writers) as db:
+            db_user = await db.get(User, user.id)
+            assert db_user is not None
+            db_user.active = False
+
+        async with writers() as db:
+            with pytest.raises(ApiError) as exc:
+                await verify_session(db, raw_b, now=T0 + timedelta(minutes=6))
+            assert exc.value.status == 401
+
+    async def test_raw_session_and_token_secrets_never_stored_in_sqlite(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Reading raw SQLite rows directly finds only SHA-256 hashes, never raw secrets (R6)."""
+        db_path, _, writers = db_pair
+        user = await _add_user(writers, username="carol", password="fake-storage-pass-9999")
+
+        async with write(writers) as db:
+            _, raw_session = create_session(db, user, now=T0)
+            _, raw_token = create_personal_token(
+                db, user, name="script", role="operator", scopes=["read"], now=T0
+            )
+
+        con = sqlite3.connect(db_path)
+        try:
+            session_rows = con.execute("SELECT * FROM sessions").fetchall()
+            token_rows = con.execute("SELECT * FROM api_tokens").fetchall()
+        finally:
+            con.close()
+
+        assert len(session_rows) == 1
+        assert len(token_rows) == 1
+        for row in session_rows:
+            for col in row:
+                assert raw_session not in str(col)
+        assert hash_token(raw_session) in session_rows[0]
+
+        for row in token_rows:
+            for col in row:
+                assert raw_token not in str(col)
+        assert hash_token(raw_token) in token_rows[0]
+
+
+@pytest.mark.integration
+class TestApiTokensAndScopes:
+    """Personal and station API tokens: expiry boundaries, scopes, demotion, revocation (R6)."""
+
+    async def test_token_expiry_boundaries_scopes_and_demotion(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]], tmp_path: Path
+    ) -> None:
+        """Token expiry boundaries hold to the second; scopes and role ceilings enforce."""
+        _, _, writers = db_pair
+        admin = await _add_user(writers, username="dana", password="fake-token-pass-1111")
+        operator = await _add_user(
+            writers, username="erin", password="fake-token-pass-2222", role="operator"
+        )
+        expires = T0 + timedelta(days=7)
+
+        async with write(writers) as db:
+            # Role ceiling prevents operator from minting admin token.
+            with pytest.raises(ApiError) as exc:
+                create_personal_token(db, operator, name="too-high", role="admin", now=T0)
+            assert exc.value.status == 403
+
+            ro_row, ro_raw = create_personal_token(
+                db,
+                admin,
+                name="ro-admin",
+                role="admin",
+                scopes=["read"],
+                expires_at=expires,
+                now=T0,
+            )
+            full_row, full_raw = create_personal_token(
+                db,
+                admin,
+                name="full-admin",
+                role="admin",
+                scopes=None,
+                now=T0,
+            )
+
+        async with writers() as db:
+            # 1 second before expiry -> valid, read-only enforced by authorize_principal.
+            p_ro = await verify_api_token(db, ro_raw, now=expires - timedelta(seconds=1))
+            assert p_ro.role == "admin"
+            assert p_ro.scopes == ("read",)
+            assert authorize_principal(p_ro, "admin", method="GET") is p_ro
+            with pytest.raises(ApiError) as ro_write_exc:
+                authorize_principal(p_ro, "viewer", method="POST")
+            assert ro_write_exc.value.status == 403
+
+            # At and 1 second after expiry -> 401.
+            for expired_at in (expires, expires + timedelta(seconds=1)):
+                with pytest.raises(ApiError) as exp_exc:
+                    await verify_api_token(db, ro_raw, now=expired_at)
+                assert exp_exc.value.status == 401
+
+            # Full-role token allows writes up to its role.
+            p_full = await verify_api_token(db, full_raw, now=T0 + timedelta(days=1))
+            assert p_full.scopes is None
+            assert authorize_principal(p_full, "admin", method="PATCH") is p_full
+
+        # Demoting owner immediately lowers effective token role to viewer.
+        async with write(writers) as db:
+            db_admin = await db.get(User, admin.id)
+            assert db_admin is not None
+            db_admin.role = "viewer"
+
+        async with writers() as db:
+            p_demoted = await verify_api_token(db, full_raw, now=T0 + timedelta(days=1))
+            assert p_demoted.role == "viewer"
+            with pytest.raises(ApiError) as demoted_exc:
+                authorize_principal(p_demoted, "operator", method="GET")
+            assert demoted_exc.value.status == 403
+
+        # Revoking personal token works; station token cannot be revoked through user API.
+        async with write(writers) as db:
+            assert await revoke_api_token(db, full_row.id, now=T0) is True
+            assert await revoke_api_token(db, full_row.id, now=T0) is False
+        async with writers() as db:
+            with pytest.raises(ApiError) as rev_exc:
+                await verify_api_token(db, full_raw, now=T0)
+            assert rev_exc.value.status == 401
+
+        fleet_path = tmp_path / "runtime" / "api" / "fleet-agent.token"
+        first_fleet = await issue_fleet_agent_token(writers, fleet_path)
+        assert fleet_path.stat().st_mode & 0o777 == 0o600
+        assert fleet_path.read_text(encoding="utf-8").strip() == first_fleet
+
+        async with writers() as db:
+            p_fleet = await verify_api_token(db, first_fleet, now=T0)
+            assert p_fleet.owner_type == "station"
+            assert p_fleet.role == "viewer"
+            assert p_fleet.scopes == ("read",)
+            assert p_fleet.token_id is not None
+
+        async with write(writers) as db:
+            assert p_fleet.token_id is not None
+            with pytest.raises(ApiError) as station_exc:
+                await revoke_api_token(db, p_fleet.token_id, now=T0)
+            assert station_exc.value.status == 403
+
+        # Re-issuing replaces the previous fleet token atomically.
+        second_fleet = await issue_fleet_agent_token(writers, fleet_path)
+        assert second_fleet != first_fleet
+        async with writers() as db:
+            with pytest.raises(ApiError):
+                await verify_api_token(db, first_fleet, now=T0)
+            assert (await verify_api_token(db, second_fleet, now=T0)).owner_type == "station"
+        assert ro_row.id != full_row.id
+
+
+@pytest.mark.integration
+class TestPasswordChangeAndResetAtomicity:
+    """Password change/reset revokes sessions AND personal tokens in one tx (B1-F8, R6)."""
+
+    async def test_change_password_revokes_sessions_and_personal_tokens_in_one_tx(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]], tmp_path: Path
+    ) -> None:
+        """Self-service password change uses exactly one BEGIN IMMEDIATE and revokes tokens."""
+        _, engine, writers = db_pair
+        user = await _add_user(writers, username="frank", password="old-fake-password-1234")
+        fleet_secret = await issue_fleet_agent_token(writers, tmp_path / "fleet.token")
+
+        async with write(writers) as db:
+            s_keep, raw_keep = create_session(db, user, now=T0)
+            _, raw_other = create_session(db, user, now=T0)
+            _, raw_tok_full = create_personal_token(db, user, name="cli", role="admin", now=T0)
+            _, raw_tok_ro = create_personal_token(
+                db, user, name="dash", role="admin", scopes=["read"], now=T0
+            )
+
+        begin_immediate_count = 0
+
+        def count_writes(
+            _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: bool
+        ) -> None:
+            nonlocal begin_immediate_count
+            if statement.strip().upper().startswith("BEGIN IMMEDIATE"):
+                begin_immediate_count += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", count_writes)
+        try:
+            revoked_sessions, revoked_tokens = await change_user_password(
+                writers,
+                user_id=user.id,
+                current_password="old-fake-password-1234",
+                new_password="new-fake-password-5678",
+                keep_session_id=s_keep.id,
+                client_ip="192.0.2.5",
+                request_id="req-change-1",
+                now=T0 + timedelta(minutes=5),
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", count_writes)
+
+        # Fails if password update and session/token revocation ran in two transactions.
+        assert begin_immediate_count == 1
+        assert revoked_sessions == 1
+        assert revoked_tokens == 2
+
+        async with writers() as db:
+            refreshed = await db.get(User, user.id)
+            assert refreshed is not None
+            assert await verify_password(refreshed.password_hash, "new-fake-password-5678") is True
+            assert await verify_password(refreshed.password_hash, "old-fake-password-1234") is False
+
+            # Current session kept; other session and ALL personal tokens revoked.
+            assert (await verify_session(db, raw_keep, now=T0 + timedelta(minutes=6))).user_id == (
+                user.id
+            )
+            with pytest.raises(ApiError):
+                await verify_session(db, raw_other, now=T0 + timedelta(minutes=6))
+            for raw_tok in (raw_tok_full, raw_tok_ro):
+                with pytest.raises(ApiError):
+                    await verify_api_token(db, raw_tok, now=T0 + timedelta(minutes=6))
+
+            # Station-owned fleet-agent token is untouched.
+            assert (
+                await verify_api_token(db, fleet_secret, now=T0 + timedelta(minutes=6))
+            ).owner_type == "station"
+
+            audits = (
+                (
+                    await db.execute(
+                        select(AuditLog).where(AuditLog.action == "auth.password_changed")
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(audits) == 1
+            assert audits[0].outcome == "success"
+
+    async def test_change_password_rolls_back_whole_when_token_revocation_fails(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Aborting mid-transaction on api_tokens rolls back the password update too (R6)."""
+        db_path, _, writers = db_pair
+        user = await _add_user(writers, username="grace", password="old-atomic-pass-1234")
+        old_hash = user.password_hash
+
+        async with write(writers) as db:
+            _, raw_other = create_session(db, user, now=T0)
+            _, raw_tok = create_personal_token(db, user, name="script", role="admin", now=T0)
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_token_revoke BEFORE UPDATE ON api_tokens "
+                "BEGIN SELECT RAISE(ABORT, 'injected token revocation failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        with pytest.raises(DatabaseError, match="injected token revocation failure"):
+            await change_user_password(
+                writers,
+                user_id=user.id,
+                current_password="old-atomic-pass-1234",
+                new_password="new-atomic-pass-5678",
+                now=T0 + timedelta(minutes=5),
+            )
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute("DROP TRIGGER fail_token_revoke")
+            con.commit()
+        finally:
+            con.close()
+
+        # If password update had been a separate transaction, password_hash would have changed!
+        async with writers() as db:
+            refreshed = await db.get(User, user.id)
+            assert refreshed is not None
+            assert refreshed.password_hash == old_hash
+            assert (await verify_session(db, raw_other, now=T0 + timedelta(minutes=6))).user_id == (
+                user.id
+            )
+            assert (await verify_api_token(db, raw_tok, now=T0 + timedelta(minutes=6))).user_id == (
+                user.id
+            )
+
+    async def test_reset_password_revokes_all_sessions_and_tokens_atomically(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]], tmp_path: Path
+    ) -> None:
+        """Admin password reset revokes every session and personal token in one tx (B1-F8)."""
+        db_path, engine, writers = db_pair
+        admin = await _add_user(writers, username="admin1", password="fake-admin-pass-1234")
+        target = await _add_user(
+            writers, username="heidi", password="old-target-pass-1234", role="operator"
+        )
+        fleet_secret = await issue_fleet_agent_token(writers, tmp_path / "fleet.token")
+
+        async with write(writers) as db:
+            _, raw_s1 = create_session(db, target, now=T0)
+            _, raw_s2 = create_session(db, target, now=T0)
+            _, raw_tok = create_personal_token(db, target, name="sync", role="operator", now=T0)
+
+        actor = Principal(
+            kind="session",
+            role="admin",
+            owner_type="user",
+            user_id=admin.id,
+            username=admin.username,
+            session_id=None,
+        )
+
+        # First prove rollback atomicity via SQLite trigger on api_tokens.
+        old_target_hash = target.password_hash
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_reset_token BEFORE UPDATE ON api_tokens "
+                "BEGIN SELECT RAISE(ABORT, 'injected reset failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        with pytest.raises(DatabaseError, match="injected reset failure"):
+            await reset_user_password(
+                writers,
+                user_id=target.id,
+                new_password="new-target-pass-5678",
+                actor=actor,
+                now=T0 + timedelta(minutes=5),
+            )
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute("DROP TRIGGER fail_reset_token")
+            con.commit()
+        finally:
+            con.close()
+
+        async with writers() as db:
+            refreshed = await db.get(User, target.id)
+            assert refreshed is not None
+            assert refreshed.password_hash == old_target_hash
+
+        # Now run cleanly and assert exactly ONE BEGIN IMMEDIATE transaction.
+        begin_immediate_count = 0
+
+        def count_writes(
+            _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: bool
+        ) -> None:
+            nonlocal begin_immediate_count
+            if statement.strip().upper().startswith("BEGIN IMMEDIATE"):
+                begin_immediate_count += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", count_writes)
+        try:
+            revoked_sessions, revoked_tokens = await reset_user_password(
+                writers,
+                user_id=target.id,
+                new_password="new-target-pass-5678",
+                actor=actor,
+                client_ip="192.0.2.9",
+                request_id="req-reset-1",
+                now=T0 + timedelta(minutes=10),
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", count_writes)
+
+        assert begin_immediate_count == 1
+        assert revoked_sessions == 2
+        assert revoked_tokens == 1
+
+        async with writers() as db:
+            refreshed = await db.get(User, target.id)
+            assert refreshed is not None
+            assert await verify_password(refreshed.password_hash, "new-target-pass-5678") is True
+            for raw_s in (raw_s1, raw_s2):
+                with pytest.raises(ApiError):
+                    await verify_session(db, raw_s, now=T0 + timedelta(minutes=11))
+            with pytest.raises(ApiError):
+                await verify_api_token(db, raw_tok, now=T0 + timedelta(minutes=11))
+            assert (
+                await verify_api_token(db, fleet_secret, now=T0 + timedelta(minutes=11))
+            ).owner_type == "station"
+            audits = (
+                (await db.execute(select(AuditLog).where(AuditLog.action == "user.password_reset")))
+                .scalars()
+                .all()
+            )
+            assert len(audits) == 1
+            assert audits[0].target_id == str(target.id)
