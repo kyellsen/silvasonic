@@ -617,3 +617,46 @@ class TestFetchRelease:
         assert not (dest.exists() and list(dest.glob("*.tar.zst")))
         calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
         assert not any(c[:2] == ["run", "download"] for c in calls)
+
+    @pytest.mark.parametrize(
+        ("requested_arch", "served_arch"),
+        [
+            ("arm64", "amd64"),
+            ("amd64", "arm64"),
+        ],
+    )
+    def test_f4_refuses_wrong_manifest_target_arch_and_leaves_output_dir_empty(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        requested_arch: str,
+        served_arch: str,
+    ) -> None:
+        """F-4: fetch_release refuses a tarball whose manifest target_arch mismatches --arch."""
+        commit = "8888888899999999000000001111111122222222"
+        wrong_tb = _make_valid_tarball(tmp_path, commit=commit, arch=served_arch)
+        bin_dir, _ = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 8001,
+                    "headSha": commit,
+                    "event": "push",
+                    "headBranch": "main",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:30:00Z",
+                }
+            ],
+            artifacts_by_name={f"silvasonic-release-{commit}-{requested_arch}": wrong_tb},
+        )
+        dest = tmp_path / "releases"
+        code, payload = _run_fetch(
+            bin_dir,
+            [commit, "--arch", requested_arch, "--output-dir", str(dest)],
+            monkeypatch,
+        )
+        assert code != 0, payload
+        assert payload["ok"] is False
+        assert "arch" in payload["error"].lower(), payload
+        assert not (dest.exists() and list(dest.iterdir()))
