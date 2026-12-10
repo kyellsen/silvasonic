@@ -39,7 +39,7 @@ from silvasonic.core.database.models.system import SettingsSection, User
 from silvasonic.core.database.schema import migrate, migrations
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
@@ -575,3 +575,192 @@ class TestStationClaimAndRace:
         )
         assert claimed.user.username == "owner"
         assert not code_path.exists()
+
+    async def test_spent_setup_code_is_refused_after_admin_loss_until_recovery(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A spent code stays refused (state='spent', 503) if the last admin is lost (C-1)."""
+        db_path, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        code = create_setup_code_file(code_path)
+
+        # Claim succeeds while unlink fails with EBUSY (Linux :ro single-file bind mount).
+        real_unlink = Path.unlink
+
+        def _fail_unlink(self: Path, missing_ok: bool = False) -> None:
+            if self == code_path:
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _fail_unlink)
+        first = await claim_station(
+            writers,
+            setup_code=code,
+            setup_code_path=code_path,
+            username="owner",
+            password="fake-owner-pass-1234",
+            now=T0,
+        )
+        assert first.user.username == "owner"
+        assert code_path.exists()
+        monkeypatch.setattr(Path, "unlink", real_unlink)
+
+        # Later the only active administrator is deactivated.
+        async with write(writers) as db:
+            await db.execute(update(User).values(active=False))
+
+        # All three functions must refuse the spent code file with state='spent' / 503,
+        # regardless of what candidate code the caller sends.
+        async with writers() as db:
+            with structlog.testing.capture_logs() as status_logs:
+                status = await get_setup_status(db, code_path)
+            assert status.setup_required is True
+            assert status.code_state == "spent"
+            assert any(
+                e.get("event") == "auth.setup_code_unavailable" and e.get("reason") == "spent"
+                for e in status_logs
+            )
+
+            for candidate in (code, "WRONG-CODE-0000-0000"):
+                with pytest.raises(ApiError) as verify_exc:
+                    await verify_setup_code(db, candidate, code_path)
+                assert verify_exc.value.status == 503
+                assert verify_exc.value.code == "setup_code_unavailable"
+
+        for candidate in (code, "WRONG-CODE-0000-0000"):
+            with pytest.raises(ApiError) as claim_exc:
+                await claim_station(
+                    writers,
+                    setup_code=candidate,
+                    setup_code_path=code_path,
+                    username="intruder",
+                    password="fake-intruder-pass-1234",
+                    now=T0,
+                )
+            assert claim_exc.value.status == 503
+            assert claim_exc.value.code == "setup_code_unavailable"
+
+        # Station-local recovery replaces the spent file without requiring --replace.
+        recovered = recover_admin.recover_issue_setup_code(db_path, code_path, now=T0)
+        assert recovered.setup_code != code
+        assert recovered.replaced is True
+
+        async with writers() as db:
+            after_recovery = await get_setup_status(db, code_path)
+            assert after_recovery.setup_required is True
+            assert after_recovery.code_state is SetupCodeState.READY
+
+        reclaimed = await claim_station(
+            writers,
+            setup_code=recovered.setup_code,
+            setup_code_path=code_path,
+            username="new-owner",
+            password="fake-recovered-pass-1234",
+            now=T0,
+        )
+        assert reclaimed.user.username == "new-owner"
+        assert reclaimed.user.role == "admin"
+
+    async def test_rolled_back_claim_does_not_spend_setup_code(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """A claim that rolls back inside BEGIN IMMEDIATE must NOT mark the code spent (C-1)."""
+        _, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        code = create_setup_code_file(code_path)
+
+        # Invalid StationUpdate language fails inside BEGIN IMMEDIATE after admin+session flush.
+        with pytest.raises(ApiError) as exc:
+            await claim_station(
+                writers,
+                setup_code=code,
+                setup_code_path=code_path,
+                username="owner",
+                password="fake-rollback-pass-1234",
+                station_update=v1.StationUpdate(language="de"),
+                now=T0,
+            )
+        assert exc.value.status == 422
+
+        assert code_path.exists()
+        async with writers() as db:
+            status = await get_setup_status(db, code_path)
+            assert status.setup_required is True
+            assert status.code_state is SetupCodeState.READY
+
+        # Same code must still claim cleanly once valid inputs are sent.
+        claimed = await claim_station(
+            writers,
+            setup_code=code,
+            setup_code_path=code_path,
+            username="owner",
+            password="fake-rollback-pass-1234",
+            now=T0,
+        )
+        assert claimed.user.username == "owner"
+
+    async def test_claim_rechecks_spent_code_under_write_lock_after_hashing(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If code becomes spent while claim_station hashes, BEGIN IMMEDIATE rejects it (C-1)."""
+        _, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        code = create_setup_code_file(code_path)
+
+        real_hash = auth_setup.hash_password
+        real_unlink = Path.unlink
+        intercepted = False
+
+        async def _hash_while_code_gets_spent_and_admin_deactivated(password: str) -> str:
+            nonlocal intercepted
+            digest = await real_hash(password)
+            if not intercepted:
+                intercepted = True
+
+                def _fail_unlink(self: Path, missing_ok: bool = False) -> None:
+                    if self == code_path:
+                        raise OSError(errno.EBUSY, "Device or resource busy")
+                    real_unlink(self, missing_ok=missing_ok)
+
+                monkeypatch.setattr(Path, "unlink", _fail_unlink)
+                try:
+                    await claim_station(
+                        writers,
+                        setup_code=code,
+                        setup_code_path=code_path,
+                        username="first-owner",
+                        password="fake-first-owner-1234",
+                        now=T0,
+                    )
+                finally:
+                    monkeypatch.setattr(Path, "unlink", real_unlink)
+                async with write(writers) as db:
+                    await db.execute(update(User).values(active=False))
+            return digest
+
+        monkeypatch.setattr(
+            auth_setup, "hash_password", _hash_while_code_gets_spent_and_admin_deactivated
+        )
+
+        with pytest.raises(ApiError) as exc:
+            await claim_station(
+                writers,
+                setup_code=code,
+                setup_code_path=code_path,
+                username="late-intruder",
+                password="fake-late-intruder-1234",
+                now=T0,
+            )
+        assert exc.value.status == 503
+        assert exc.value.code == "setup_code_unavailable"
+
+        async with writers() as db:
+            assert await is_setup_required(db) is True
