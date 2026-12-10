@@ -90,6 +90,7 @@
 - [ADR-0048: Network Setup of a Station — Wi-Fi](adr/0048-network-setup-wifi.md)
 - [ADR-0049: Reference Hardware, Storage Media and Platforms](adr/0049-reference-hardware-media-and-platforms.md)
 - [ADR-0050: Fleet Platform Identity, Tenancy and Remote Access (Stage 2)](adr/0050-fleet-platform-identity-and-tenancy.md) *(proposed)*
+- [ADR-0053: Environmental Data — One Model for Sensors, Weather Stations and Weather Models](adr/0053-environmental-data-model-and-sources.md) *(proposed)*
 
 ## Development
 
@@ -115,6 +116,7 @@
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: native HTTPS, optional Tailscale
 - [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs
+- [Milestone v1.2.0](development/milestones/milestone_1_2_0.md) — Weather: environmental data from weather services and sensors *(proposed with ADR-0053)*
 - [Milestone Template](development/milestones/_template.md) — Template for new milestone documents
 - [Service Blueprint](development/service_blueprint.md) — Mandatory patterns for new Python services
 - [Testing Guide](development/testing.md)
