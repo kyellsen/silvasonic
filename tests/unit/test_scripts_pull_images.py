@@ -476,6 +476,57 @@ class TestPullBehavior:
         assert exc_info.value.code == 2
         assert expected_error in capsys.readouterr().err
 
+    def test_default_retry_pauses_and_parallel_workers_are_held(self) -> None:
+        assert pull_images.DEFAULT_RETRY_DELAYS
+        assert pull_images.DEFAULT_RETRY_DELAYS == (5.0, 15.0)
+        assert pull_images.DEFAULT_WORKERS > 1
+        assert pull_images.DEFAULT_WORKERS == 4
+
+        defaults = pull_images._build_parser().parse_args([])
+        assert defaults.retry_delays == (5.0, 15.0)
+        assert defaults.workers == 4
+
+        # Verify the default retry delays are used when not overridden.
+        attempts = 0
+
+        def fake_retry_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal attempts
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            attempts += 1
+            if attempts < 3:
+                return _done(cmd, 125, stderr="transient error")
+            return _done(cmd, 0)
+
+        pauses: list[float] = []
+        with patch("pull_images.subprocess.run", side_effect=fake_retry_run):
+            result = pull_images.pull_image(
+                "ghcr.io/example/default-pauses:1.0",
+                sleep=pauses.append,
+                emit=lambda _line: None,
+            )
+        assert result.ok is True
+        assert pauses == [5.0, 15.0]
+
+        # Verify default workers pull more than one image concurrently.
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def fake_parallel_run(
+            cmd: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            barrier.wait()
+            return _done(cmd, 0)
+
+        with patch("pull_images.subprocess.run", side_effect=fake_parallel_run):
+            results = pull_images.pull_images(
+                ["ghcr.io/example/default-par-1:1.0", "ghcr.io/example/default-par-2:1.0"],
+                retry_delays=(0.0,),
+                emit=lambda _line: None,
+            )
+        assert all(r.ok for r in results)
+
 
 @pytest.mark.unit
 class TestPipelineImageDiscovery:
@@ -601,6 +652,15 @@ class TestPipelineImageDiscovery:
         assert exc_info.value.code == 2
 
 
+def _workflow_command_lines(run_block: str) -> list[str]:
+    """Return executable lines of a GitHub Actions ``run`` block without comments or blanks."""
+    return [
+        line.strip()
+        for line in run_block.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
 @pytest.mark.unit
 class TestCiWorkflowPullSteps:
     """Both pull steps of ``.github/workflows/ci.yml`` delegate to ``scripts/pull_images.py``."""
@@ -608,16 +668,24 @@ class TestCiWorkflowPullSteps:
     def test_pull_steps_use_pull_images_without_background_waits(self) -> None:
         workflow_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         workflow = yaml.safe_load(workflow_text)
-        steps = {
-            step["name"]: step["run"] for step in workflow["jobs"]["ci"]["steps"] if "run" in step
-        }
+        steps = {step["name"]: step for step in workflow["jobs"]["ci"]["steps"] if "name" in step}
 
         pre_pull = steps["Pre-pull Test Container Images"]
         browser_pull = steps["Pull the e2e browser image"]
 
-        assert "scripts/pull_images.py" in pre_pull
-        assert "--no-browser" in pre_pull
-        assert "scripts/pull_images.py" in browser_pull
-        assert "tests/e2e/_browser.py" in browser_pull
+        for step in (pre_pull, browser_pull):
+            assert step.get("continue-on-error") in (None, False)
+            assert "shell" not in step
+            assert "|| true" not in step["run"]
+            assert "set +e" not in step["run"]
+
+        assert _workflow_command_lines(pre_pull["run"]) == [
+            "python3 scripts/pull_images.py --no-browser"
+        ]
+        assert _workflow_command_lines(browser_pull["run"]) == [
+            "image=$(uv run python tests/e2e/_browser.py)",
+            'python3 scripts/pull_images.py "$image"',
+            'df -h "$HOME"',
+        ]
         assert "podman pull" not in workflow_text
         assert not re.search(r"^\s*wait\s*$", workflow_text, re.MULTILINE)
