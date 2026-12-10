@@ -355,3 +355,99 @@ class TestPasswordPolicy:
         with pytest.raises(ApiError) as exc:
             crypto.validate_password_policy("station_operator", username="Station_Operator")
         assert exc.value.status == 422
+
+
+@pytest.mark.unit
+class TestPasswordUnicodeNormalization:
+    """Passwords are NFKC-normalized before length, policy, hashing and verify (D-1)."""
+
+    async def test_composed_and_decomposed_umlauts_verify_each_other(self) -> None:
+        """NFC and NFD German umlauts produce mutually verifiable Argon2id hashes."""
+        composed = "waldkauz-\u00e4\u00f6\u00fc-2026"
+        decomposed = "waldkauz-a\u0308o\u0308u\u0308-2026"
+        assert composed != decomposed
+
+        hashed_nfc = await crypto.hash_password(composed)
+        assert await crypto.verify_password(hashed_nfc, decomposed) is True
+        assert crypto.verify_password_sync(hashed_nfc, decomposed) is True
+
+        hashed_nfd = crypto.hash_password_sync(decomposed)
+        assert await crypto.verify_password(hashed_nfd, composed) is True
+        assert crypto.verify_password_sync(hashed_nfd, composed) is True
+
+    async def test_compatibility_equivalents_verify_each_other(self) -> None:
+        """Compatibility equivalents (e.g. ligature 'fi') verify against each other under NFKC."""
+        ligature = "\ufb01eld-station-2026"
+        ascii_eq = "field-station-2026"
+        assert ligature != ascii_eq
+
+        hashed_lig = await crypto.hash_password(ligature)
+        assert await crypto.verify_password(hashed_lig, ascii_eq) is True
+        assert crypto.verify_password_sync(hashed_lig, ascii_eq) is True
+
+        hashed_ascii = crypto.hash_password_sync(ascii_eq)
+        assert await crypto.verify_password(hashed_ascii, ligature) is True
+        assert crypto.verify_password_sync(hashed_ascii, ligature) is True
+
+    async def test_length_and_policy_boundaries_count_nfkc_form(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Min/max length, common-password checks and pre-Argon2 cap all use NFKC form."""
+        # 1. NFD string with 22 raw code points that shrinks to 11 chars under NFKC -> refused.
+        short_nfd = "a\u0308" * 6 + "o\u0308" * 5
+        assert len(short_nfd) == 22
+        with pytest.raises(ApiError) as short_exc:
+            crypto.validate_password_policy(short_nfd)
+        assert short_exc.value.status == 422
+        assert short_exc.value.errors is not None
+        assert short_exc.value.errors[0].code == "password_too_short"
+
+        # 2. NFKC-expanding string with 7 raw code points that expands to 12 chars -> accepted.
+        min_expanding = "\ufb01" * 5 + "ab"
+        assert len(min_expanding) == 7
+        crypto.validate_password_policy(min_expanding)
+
+        # 3. Fullwidth common password normalizes to 'password1234' -> refused as weak.
+        fullwidth_common = (
+            "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff11\uff12\uff13\uff14"
+        )
+        with pytest.raises(ApiError) as weak_exc:
+            crypto.validate_password_policy(fullwidth_common)
+        assert weak_exc.value.status == 422
+        assert weak_exc.value.errors is not None
+        assert weak_exc.value.errors[0].code == "password_too_weak"
+
+        # 4. NFD string with 511 raw code points that shrinks to exactly 256 chars -> accepted.
+        max_nfd = "a\u0308" * 255 + "b"
+        assert len(max_nfd) == 511
+        crypto.validate_password_policy(max_nfd)
+        max_nfc = "\u00e4" * 255 + "b"
+        hashed_max = await crypto.hash_password(max_nfd)
+        assert await crypto.verify_password(hashed_max, max_nfc) is True
+        assert crypto.verify_password_sync(hashed_max, max_nfd) is True
+
+        # 5. NFKC-expanding string with 86 raw chars ('ffi' * 86 = 258 > 256) -> refused pre-Argon2.
+        expanding_overlong = "\ufb03" * 86
+        assert len(expanding_overlong) == 86
+        with pytest.raises(ApiError) as long_exc:
+            crypto.validate_password_policy(expanding_overlong)
+        assert long_exc.value.status == 422
+        assert long_exc.value.errors is not None
+        assert long_exc.value.errors[0].code == "password_too_long"
+
+        class FailIfCalledHasher:
+            def verify(self, _password_hash: str, _password: str) -> bool:
+                raise AssertionError("Argon2 verify must not run on NFKC-overlong password")
+
+            def hash(self, _password: str) -> str:
+                raise AssertionError("Argon2 hash must not run on NFKC-overlong password")
+
+        monkeypatch.setattr(crypto, "_hasher", FailIfCalledHasher)
+        assert crypto.verify_password_sync(hashed_max, expanding_overlong) is False
+        assert await crypto.verify_password(hashed_max, expanding_overlong) is False
+        await crypto.verify_dummy_password(expanding_overlong)
+        with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+            crypto.hash_password_sync(expanding_overlong)
+        async with crypto._loop_semaphore():
+            with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+                await asyncio.wait_for(crypto.hash_password(expanding_overlong), timeout=0.5)
