@@ -1830,4 +1830,45 @@ mod tests {
         fs::write(&empty_probe, b"").unwrap();
         assert!(is_confirmed_empty_file(&fs::metadata(&empty_probe)));
     }
+
+    #[test]
+    fn rev3_f1_zeroed_part_with_valid_xattr_goes_to_recovered_not_data() {
+        let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let recovered = tmp.path().join("data/recovered");
+
+        // Simulate a `.part.flac` created and xattr-tagged on open, then power-cut
+        // leaving 4096 zeroed/corrupt bytes without a valid `fLaC` or `RIFF` header.
+        let part = buf_raw.join("1a2b3c4d_00000001.part.flac");
+        fs::write(&part, vec![0u8; 4096]).unwrap();
+        let target_name = "2026-12-10T10-00-00Z_10s_1a2b3c4d_00000001.flac";
+        assert!(
+            set_target_xattr(&part, target_name),
+            "test filesystem must support user.* xattr to exercise rev3-F1"
+        );
+
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        assert!(
+            !part.exists(),
+            "corrupt orphan must be moved out of .buffer/raw"
+        );
+        let promoted: Vec<_> = fs::read_dir(&data_raw).unwrap().flatten().collect();
+        assert!(
+            promoted.is_empty(),
+            "corrupt non-FLAC/non-WAV file with valid xattr must NEVER be promoted into data/raw: {promoted:?}"
+        );
+        let quarantined: Vec<_> = fs::read_dir(&recovered)
+            .expect("data/recovered must be created")
+            .flatten()
+            .collect();
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "corrupt file must be quarantined in data/recovered: {quarantined:?}"
+        );
+        assert_eq!(fs::read(quarantined[0].path()).unwrap(), vec![0u8; 4096]);
+    }
 }
