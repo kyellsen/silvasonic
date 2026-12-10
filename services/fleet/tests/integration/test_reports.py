@@ -12,15 +12,18 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, MAX_REPORT_BYTES
 from silvasonic.fleet import models
 from silvasonic.fleet.reports import TIMELINE_AFTER, TIMELINE_BEFORE
 from silvasonic.fleet.routes import reports as reports_route
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import create_token, revoke_token
+from silvasonic.fleet.watch import Watch
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from ._support import PREFIX, Contract, FakeClock, bearer, build_report, iso, new_station_id
 
@@ -1060,3 +1063,339 @@ class TestWhatOneTokenMaySend:
 
         assert response.status_code == 204, response.text
         assert await _count(sessions, models.DailyCount) == 1
+
+
+def _alert_item(
+    *,
+    code: str = "storage.critical",
+    params: dict[str, Any] | None = None,
+    alert_id: str | None = None,
+    severity: str = "critical",
+    subject: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": alert_id or str(uuid.uuid4()),
+        "code": code,
+        "severity": severity,
+        "state": "active",
+        "subject": subject,
+        "params": {} if params is None else params,
+        "raised_at": "2027-01-01T06:25:00Z",
+        "acknowledged_at": None,
+        "acknowledged_by": None,
+        "resolved_at": None,
+    }
+
+
+def _params_of_exact_bytes(target_bytes: int) -> dict[str, Any]:
+    """Build scalar params with <=16 keys, <=64-char keys, <=256-char strings of exact byte size."""
+    params: dict[str, Any] = {f"k{i}": "a" * 220 for i in range(8)}
+    base = len(json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    # Adding ,"k8":"<pad>" adds 8 + len(pad) bytes.
+    pad = target_bytes - base - 8
+    assert 0 <= pad <= 256
+    params["k8"] = "a" * pad
+    encoded = json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) == target_bytes
+    return params
+
+
+@pytest.mark.integration
+class TestAlertIntakeBounds:
+    """Station-supplied alerts are bounded at intake; offending items are dropped (F4 / A-4)."""
+
+    async def test_an_hour_of_oversized_alerts_stores_nothing_of_them_and_keeps_the_rest(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """Turned-around F4 scenario: 60 min of oversized alerts stores 0 of them, keeps reports."""
+        valid_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "valid-storage-critical"))
+        station_id = uuid.UUID(example["station"]["id"])
+
+        with capture_logs() as logs:
+            for minute in range(60):
+                if minute:
+                    clock.advance(minutes=1)
+                oversized = _alert_item(
+                    code="a." + "b" * 60_000,
+                    params={"blob": "x" * 150_000},
+                )
+                alerts = [oversized]
+                if minute == 0:
+                    alerts.insert(
+                        0,
+                        _alert_item(
+                            code="storage.critical",
+                            params={"used_percent": 95.0},
+                            alert_id=valid_id,
+                        ),
+                    )
+                report = build_report(example, clock(), alerts=alerts)
+                response = await client.post(REPORTS, json=report, headers=bearer(secret))
+                assert response.status_code == 204, response.text
+                await watch.run_once()
+
+            # After a full hour since the first drop, another oversized item logs once more.
+            clock.advance(minutes=1)
+            report = build_report(
+                example,
+                clock(),
+                alerts=[_alert_item(code="a." + "b" * 60_000, params={"blob": "x" * 150_000})],
+            )
+            response = await client.post(REPORTS, json=report, headers=bearer(secret))
+            assert response.status_code == 204, response.text
+            await watch.run_once()
+
+        station = await _station(sessions)
+        assert station.report["alerts"] == []
+        assert await _count(sessions, models.Sample) == 61
+        assert await _count(sessions, models.DailyCount) == len(
+            example["detection_timeline"]["items"]
+        )
+        async with sessions() as session:
+            stored_alerts = (await session.execute(select(models.Alert))).scalars().all()
+        assert [alert.code for alert in stored_alerts] == ["storage.critical"]
+        assert app.state.alert_drops.count(station_id) == 61
+        drop_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_dropped"]
+        assert len(drop_logs) == 2
+
+    @pytest.mark.parametrize(
+        ("code", "kept"),
+        [
+            ("a." + "b" * 61, True),  # 63 chars: below bound
+            ("a." + "b" * 62, True),  # 64 chars: at bound
+            ("a." + "b" * 63, False),  # 65 chars: above bound
+        ],
+        ids=["len_63", "len_64", "len_65"],
+    )
+    async def test_alert_code_length_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        code: str,
+        kept: bool,
+    ) -> None:
+        item = _alert_item(code=code)
+        report = build_report(example, clock(), alerts=[item])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    @pytest.mark.parametrize(
+        ("code", "kept"),
+        [
+            ("storage.critical", True),
+            ("a.b", True),
+            ("a1_b.c2_d.e3", True),
+            ("", False),
+            ("nodot", False),
+            ("Storage.critical", False),
+            ("storage.critical-now", False),
+            ("storage..critical", False),
+            (".storage.critical", False),
+            ("storage.critical.", False),
+            ("storage.critical\n", False),
+            ("storage critical.x", False),
+            ("1storage.critical", False),
+        ],
+    )
+    async def test_alert_code_pattern_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        code: str,
+        kept: bool,
+    ) -> None:
+        report = build_report(example, clock(), alerts=[_alert_item(code=code)])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    @pytest.mark.parametrize(
+        ("key_count", "kept"),
+        [(15, True), (16, True), (17, False)],
+        ids=["keys_15", "keys_16", "keys_17"],
+    )
+    async def test_alert_params_key_count_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        key_count: int,
+        kept: bool,
+    ) -> None:
+        params = {f"k{i}": i for i in range(key_count)}
+        report = build_report(example, clock(), alerts=[_alert_item(params=params)])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    @pytest.mark.parametrize(
+        ("key_len", "kept"),
+        [(63, True), (64, True), (65, False)],
+        ids=["key_len_63", "key_len_64", "key_len_65"],
+    )
+    async def test_alert_params_key_length_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        key_len: int,
+        kept: bool,
+    ) -> None:
+        params = {"k" * key_len: 1}
+        report = build_report(example, clock(), alerts=[_alert_item(params=params)])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    @pytest.mark.parametrize(
+        ("value", "kept"),
+        [
+            ("s" * 255, True),  # 255 chars: below bound
+            ("s" * 256, True),  # 256 chars: at bound
+            ("s" * 257, False),  # 257 chars: above bound
+            (42, True),
+            (3.14, True),
+            (True, True),
+            (False, True),
+            (None, True),
+            ([], False),
+            ([1, 2], False),
+            ({}, False),
+            ({"nested": 1}, False),
+        ],
+        ids=[
+            "str_255",
+            "str_256",
+            "str_257",
+            "int",
+            "float",
+            "true",
+            "false",
+            "null",
+            "empty_list",
+            "list",
+            "empty_dict",
+            "dict",
+        ],
+    )
+    async def test_alert_params_value_type_and_string_length_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        value: Any,
+        kept: bool,
+    ) -> None:
+        report = build_report(example, clock(), alerts=[_alert_item(params={"v": value})])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    @pytest.mark.parametrize(
+        ("size_bytes", "kept"),
+        [(2047, True), (2048, True), (2049, False)],
+        ids=["bytes_2047", "bytes_2048", "bytes_2049"],
+    )
+    async def test_alert_params_serialised_size_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        size_bytes: int,
+        kept: bool,
+    ) -> None:
+        params = _params_of_exact_bytes(size_bytes)
+        report = build_report(example, clock(), alerts=[_alert_item(params=params)])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    async def test_drop_counts_and_hourly_logs_are_per_station(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        async with sessions() as session:
+            _, other_secret = await create_token(session, "Waldrand", now=clock())
+            await session.commit()
+        other_id = new_station_id()
+        bad = _alert_item(code="BAD")
+
+        with capture_logs() as logs:
+            r1 = await client.post(
+                REPORTS, json=build_report(example, clock(), alerts=[bad]), headers=bearer(secret)
+            )
+            r2 = await client.post(
+                REPORTS,
+                json=build_report(
+                    example, clock(), station_id=other_id, name="Waldrand", alerts=[bad, bad]
+                ),
+                headers=bearer(other_secret),
+            )
+            clock.advance(minutes=1)
+            r3 = await client.post(
+                REPORTS, json=build_report(example, clock(), alerts=[bad]), headers=bearer(secret)
+            )
+
+        assert (r1.status_code, r2.status_code, r3.status_code) == (204, 204, 204)
+        assert app.state.alert_drops.count(uuid.UUID(example["station"]["id"])) == 2
+        assert app.state.alert_drops.count(uuid.UUID(other_id)) == 2
+        drop_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_dropped"]
+        assert len(drop_logs) == 2
+        assert {entry["station_id"] for entry in drop_logs} == {example["station"]["id"], other_id}
