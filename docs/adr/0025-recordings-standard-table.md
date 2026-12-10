@@ -1,6 +1,6 @@
 # ADR-0025: Recordings Table — Standard PostgreSQL Table (No Hypertable)
 
-> **Status:** Accepted • **Date:** 2026-03-26
+> **Status:** Retired (obsolete — superseded by [ADR-0037](0037-sqlite-station-database.md)) • **Date:** 2026-03-26 — `recordings` remains a plain table with foreign keys, now in SQLite ([ADR-0037](0037-sqlite-station-database.md)) where TimescaleDB hypertables do not exist.
 
 > **NOTE ([ADR-0037](0037-sqlite-station-database.md)):** The station database is SQLite; no table is a hypertable any more, so the distinction drawn here no longer applies. `recordings` stays a plain table.
 

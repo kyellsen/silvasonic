@@ -1,0 +1,106 @@
+{
+  "description": "Shared USB identity -> Recorder instance_id vectors binding the udev rule and the Controller device scanner (ADR-0042, B-4). Synthetic identifiers only.",
+  "instance_id_pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+  "vectors": [
+    {
+      "name": "usb_hex_serial_takes_precedence_over_port",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": "00000000CAFE",
+      "usb_bus_path": "1-1.2",
+      "expected_accepted": true,
+      "expected_instance_id": "0869-0389-00000000CAFE",
+      "rejection_reason": null
+    },
+    {
+      "name": "usb_alphanumeric_serial_with_dots_underscores_hyphens",
+      "usb_vendor_id": "0d8c",
+      "usb_product_id": "0014",
+      "usb_serial": "MIC_01.A-2",
+      "usb_bus_path": "1-2",
+      "expected_accepted": true,
+      "expected_instance_id": "0d8c-0014-MIC_01.A-2",
+      "rejection_reason": null
+    },
+    {
+      "name": "usb_serial_leading_punctuation_accepted_in_full_candidate",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": "_01",
+      "usb_bus_path": "1-1.3",
+      "expected_accepted": true,
+      "expected_instance_id": "0869-0389-_01",
+      "rejection_reason": null
+    },
+    {
+      "name": "usb_port_used_when_serial_is_absent",
+      "usb_vendor_id": "19f7",
+      "usb_product_id": "0003",
+      "usb_serial": null,
+      "usb_bus_path": "1-3.2",
+      "expected_accepted": true,
+      "expected_instance_id": "19f7-0003-port1-3.2",
+      "rejection_reason": null
+    },
+    {
+      "name": "usb_port_used_when_serial_is_empty_string",
+      "usb_vendor_id": "19f7",
+      "usb_product_id": "0003",
+      "usb_serial": "",
+      "usb_bus_path": "2-1",
+      "expected_accepted": true,
+      "expected_instance_id": "19f7-0003-port2-1",
+      "rejection_reason": null
+    },
+    {
+      "name": "usb_port_nested_hub_path",
+      "usb_vendor_id": "046d",
+      "usb_product_id": "0a44",
+      "usb_serial": null,
+      "usb_bus_path": "1-1.3.4",
+      "expected_accepted": true,
+      "expected_instance_id": "046d-0a44-port1-1.3.4",
+      "rejection_reason": null
+    },
+    {
+      "name": "reject_serial_with_colon_and_space",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": "SN:00 12",
+      "usb_bus_path": "1-1.2",
+      "expected_accepted": false,
+      "expected_instance_id": null,
+      "rejection_reason": "candidate_not_in_instance_id_pattern"
+    },
+    {
+      "name": "reject_serial_with_path_separator",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": "UNIT/01",
+      "usb_bus_path": "1-1.2",
+      "expected_accepted": false,
+      "expected_instance_id": null,
+      "rejection_reason": "candidate_not_in_instance_id_pattern"
+    },
+    {
+      "name": "reject_serial_exceeding_128_char_instance_id_limit",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "usb_bus_path": "1-1",
+      "expected_accepted": false,
+      "expected_instance_id": null,
+      "rejection_reason": "candidate_not_in_instance_id_pattern"
+    },
+    {
+      "name": "reject_missing_usb_vendor_id",
+      "usb_vendor_id": null,
+      "usb_product_id": "0389",
+      "usb_serial": "00000000CAFE",
+      "usb_bus_path": "1-1",
+      "expected_accepted": false,
+      "expected_instance_id": null,
+      "rejection_reason": "missing_usb_identity"
+    }
+  ]
+}

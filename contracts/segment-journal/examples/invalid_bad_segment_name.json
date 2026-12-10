@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "segment": "not-a-valid-segment-name",
+  "run_id": "1a2b3c4d",
+  "sequence": 1,
+  "started_at": "2027-01-01T06:30:10Z",
+  "clock_synced": true,
+  "frames_lost_before": 0,
+  "files": {
+    "raw": {
+      "name": "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001.flac",
+      "sample_rate_hz": 384000,
+      "channels": 1,
+      "frames": 3840000,
+      "size_bytes": 3921024,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
+}

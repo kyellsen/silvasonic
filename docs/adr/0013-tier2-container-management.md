@@ -1,6 +1,6 @@
 # ADR-0013: Tier 2 Container Management — Podman-Only with podman-py
 
-> **Status:** Accepted • **Date:** 2026-02-17
+> **Status:** Superseded for stations by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-02-17 — Only the Recorder's isolation from SQLite and the network still holds, now enforced by native systemd units under [ADR-0042](0042-native-units-rust-first.md).
 
 > **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
 

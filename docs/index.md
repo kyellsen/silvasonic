@@ -20,6 +20,7 @@
 - [Lifecycle Configuration](arch/lifecycle-configuration.md)
 - [Frontend Feature Specs](arch/frontend_features.md) · [Frontend Design System](arch/frontend_design_system.md) · [Web Interface Shell](arch/web_interface_shell.md)
 - [Station API contract](api/index.md) *(draft)* · [Fleet API contract](api/index.md#fleet-api) *(proposed)*
+- [Cross-Language Data Contracts](arch/contracts/index.md): [Recorder Config](arch/contracts/recorder_config.md) · [Service Status](arch/contracts/service_status.md) · [Segment Journal](arch/contracts/segment_journal.md) · [Release Manifest](arch/contracts/release_manifest.md) · [Fleet Report](arch/contracts/fleet_report.md)
 
 ## Services
 
@@ -43,34 +44,34 @@
 
 - [ADR-0001: Use uv as Python Package and Project Manager](adr/0001-use-uv.md)
 - [ADR-0002: Use pyproject.toml for Configuration and Dependencies](adr/0002-use-pyproject-toml.md)
-- [ADR-0003: Frontend Architecture ("The Modern Monolith")](adr/0003-frontend-architecture.md)
-- [ADR-0004: Use Podman instead of Docker](adr/0004-use-podman.md)
+- [ADR-0003: Frontend Architecture ("The Modern Monolith")](adr/0003-frontend-architecture.md) *(retired — obsolete, superseded by ADR-0036)*
+- [ADR-0004: Use Podman instead of Docker](adr/0004-use-podman.md) *(superseded by ADR-0042 for stations)*
 - [ADR-0005: Separation of Immutable Code & Mutable State ("Two-Worlds")](adr/0005-two-worlds-separation.md)
-- [ADR-0006: Host Bind Mounts as Default Persistence Strategy](adr/0006-bind-mounts-over-volumes.md)
-- [ADR-0007: Rootless Podman & OS Compliance](adr/0007-rootless-os-compliance.md)
+- [ADR-0006: Host Bind Mounts as Default Persistence Strategy](adr/0006-bind-mounts-over-volumes.md) *(retired — obsolete, superseded by ADR-0042 for stations)*
+- [ADR-0007: Rootless Podman & OS Compliance](adr/0007-rootless-os-compliance.md) *(amended by ADR-0042)*
 - [ADR-0008: Domain-Driven Workspace Isolation](adr/0008-domain-driven-isolation.md)
 - [ADR-0009: Zero-Trust Data Sharing Policy](adr/0009-zero-trust-data-sharing.md)
 - [ADR-0010: Naming Conventions](adr/0010-naming-conventions.md)
-- [ADR-0011: Audio Recording Strategy (Raw vs Processed)](adr/0011-audio-recording-strategy.md)
+- [ADR-0011: Audio Recording Strategy (Raw vs Processed)](adr/0011-audio-recording-strategy.md) *(amended by ADR-0042 / ADR-0051)*
 - [ADR-0012: Use Pydantic for Data Validation](adr/0012-use-pydantic.md)
-- [ADR-0013: Tier 2 Container Management — Podman-Only with podman-py](adr/0013-tier2-container-management.md)
-- [ADR-0014: Dual Deployment Strategy — Compose (Dev) / Quadlets (Prod)](adr/0014-dual-deployment-strategy.md)
-- [ADR-0015: NVMe-Only Storage Policy](adr/0015-nvme-only-storage.md) *(superseded by ADR-0049)*
+- [ADR-0013: Tier 2 Container Management — Podman-Only with podman-py](adr/0013-tier2-container-management.md) *(superseded by ADR-0042 for stations)*
+- [ADR-0014: Dual Deployment Strategy — Compose (Dev) / Quadlets (Prod)](adr/0014-dual-deployment-strategy.md) *(retired — obsolete, superseded by ADR-0042 for stations)*
+- [ADR-0015: NVMe-Only Storage Policy](adr/0015-nvme-only-storage.md) *(retired — obsolete, superseded by ADR-0049)*
 - [ADR-0016: Hybrid YAML/DB Profile Management](adr/0016-hybrid-yaml-db-profiles.md)
 - [ADR-0017: Service State Management — Desired vs. Actual State](adr/0017-service-state-management.md)
 - [ADR-0018: Worker Pull Orchestration — Self-Service Analysis via DB Polling](adr/0018-worker-pull-orchestration.md)
-- [ADR-0019: Unified Service Infrastructure — SilvaService Pattern](adr/0019-unified-service-infrastructure.md)
-- [ADR-0020: Resource Limits & QoS — Protecting Data Capture Integrity](adr/0020-resource-limits-qos.md)
+- [ADR-0019: Unified Service Infrastructure — SilvaService Pattern](adr/0019-unified-service-infrastructure.md) *(superseded by ADR-0042 for stations)*
+- [ADR-0020: Resource Limits & QoS — Protecting Data Capture Integrity](adr/0020-resource-limits-qos.md) *(amended by ADR-0042)*
 - [ADR-0021: Frontend Design System — Tailwind CSS + DaisyUI + ECharts + Wavesurfer.js](adr/0021-frontend-design-system.md)
-- [ADR-0022: Live Log Streaming — Podman Logs via Redis SSE](adr/0022-live-log-streaming.md)
+- [ADR-0022: Live Log Streaming — Podman Logs via Redis SSE](adr/0022-live-log-streaming.md) *(amended by ADR-0042)*
 - [ADR-0023: Configuration Management — YAML Seed, DB Settings, Users Table](adr/0023-configuration-management.md)
-- [ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path](adr/0024-ffmpeg-audio-engine.md)
-- [ADR-0025: Recordings Table — Standard PostgreSQL Table (No Hypertable)](adr/0025-recordings-standard-table.md)
-- [ADR-0026: Database Engine Selection for Edge Analytics](adr/0026-timescaledb-edge-analytics.md) *(superseded by ADR-0037)*
+- [ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path](adr/0024-ffmpeg-audio-engine.md) *(superseded by ADR-0042 for stations)*
+- [ADR-0025: Recordings Table — Standard PostgreSQL Table (No Hypertable)](adr/0025-recordings-standard-table.md) *(retired — obsolete, superseded by ADR-0037)*
+- [ADR-0026: Database Engine Selection for Edge Analytics](adr/0026-timescaledb-edge-analytics.md) *(retired — obsolete, superseded by ADR-0037)*
 - [ADR-0027: BirdNET Inference Engine](adr/0027-birdnet-inference-engine.md)
-- [ADR-0029: System Worker Orchestration](adr/0029-system-worker-orchestration.md)
+- [ADR-0028: Logging Cadence & Stats Extensibility](adr/0028-logging-cadence-and-stats.md) *(renumbered from duplicate ADR-0030)*
+- [ADR-0029: System Worker Orchestration](adr/0029-system-worker-orchestration.md) *(superseded by ADR-0042 for stations)*
 - [ADR-0030: Database Runtime Resilience (Soft-Fail Loops)](adr/0030-database-resilience.md)
-- [ADR-0030: Logging Cadence & Stats Extensibility](adr/0030-logging-cadence-and-stats.md)
 - [ADR-0031: Runtime Tuning via DB Snapshot Refresh](adr/0031-runtime-tuning-snapshot-refresh.md)
 - [ADR-0032: API-First Station Contract](adr/0032-api-first-station-contract.md)
 - [ADR-0033: Unified Naming and Global Identifiers](adr/0033-unified-naming-and-global-identifiers.md)
@@ -81,10 +82,11 @@
 - [ADR-0038: Connection Classes and the Upload Path](adr/0038-connection-classes-and-upload-path.md) *(proposed)*
 - [ADR-0039: Schema Migrations as Numbered SQL Files](adr/0039-schema-migrations.md)
 - [ADR-0040: Storage — What a Station Keeps, Archives and Runs On](adr/0040-storage-classes.md)
-- [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(accepted for the status; logs with v0.13.0)*
+- [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(carried forward by ADR-0042)*
+- [ADR-0042: Native systemd Units and Rust-First Station Architecture](adr/0042-native-units-rust-first.md) *(accepted)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
-- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(accepted)*
-- [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md)
+- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(deferred post-MVP; amended by ADR-0042)*
+- [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md) *(amended by ADR-0042)*
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 - [ADR-0047: Fleet Stage 1 — Stations Report Their Status](adr/0047-fleet-stage-1-status-reports.md) *(accepted)*
 - [ADR-0048: Network Setup of a Station — Wi-Fi](adr/0048-network-setup-wifi.md)
@@ -111,7 +113,7 @@
 - [Milestone v0.11.0](development/milestones/milestone_0_11_0.md) — Web-Interface: Svelte single-page app
 - [Milestone: Fleet Stage 1](development/milestones/milestone_fleet_stage_1.md) — Overview and alarm for several stations on `brain` *(begun; the roadmap assigns the version)*
 - [Milestone v0.13.0](development/milestones/milestone_0_13_0.md) — Supervisor: native systemd units *(executed ahead of v0.12.0)*
-- [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates: RAUC A/B OS image *(ADR-0044, executed ahead of v0.12.0)*
+- [Milestone v0.14.0](development/milestones/milestone_0_14_0.md) — Rollout & Updates: RAUC A/B OS image *(ADR-0044, deferred until after MVP)*
 - [Milestone v0.12.0](development/milestones/milestone_0_12_0.md) — Secure Access: native HTTPS, optional Tailscale
 - [Milestone v0.15.0](development/milestones/milestone_0_15_0.md) — Bats: on-device bat classification with a permissive model
 - [Milestone v1.0.0](development/milestones/milestone_1_0_0.md) — MVP: hardening, security and licensing review, field trial, operator docs

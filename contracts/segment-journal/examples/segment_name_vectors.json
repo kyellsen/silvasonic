@@ -1,0 +1,112 @@
+{
+  "description": "Shared ADR-0011 segment name grammar vectors that both Python and Rust must parse and produce identically (ADR-0042, B-7).",
+  "segment_pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?$",
+  "filename_pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?\\.(?:flac|wav)$",
+  "valid": [
+    {
+      "name": "synced_10s_flac_first_segment",
+      "segment": "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000",
+      "filename": "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000.flac",
+      "extension": "flac",
+      "started_at": "2027-01-01T06:30:00Z",
+      "duration_s": 10,
+      "run_id": "1a2b3c4d",
+      "sequence": 0,
+      "clock_synced": true
+    },
+    {
+      "name": "unsynced_10s_wav_first_segment",
+      "segment": "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000_unsynced",
+      "filename": "2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000_unsynced.wav",
+      "extension": "wav",
+      "started_at": "2026-03-26T01:35:00Z",
+      "duration_s": 10,
+      "run_id": "1a2b3c4d",
+      "sequence": 0,
+      "clock_synced": false
+    },
+    {
+      "name": "synced_30s_flac_sequence_42",
+      "segment": "2027-06-15T23-59-59Z_30s_deadbeef_00000042",
+      "filename": "2027-06-15T23-59-59Z_30s_deadbeef_00000042.flac",
+      "extension": "flac",
+      "started_at": "2027-06-15T23:59:59Z",
+      "duration_s": 30,
+      "run_id": "deadbeef",
+      "sequence": 42,
+      "clock_synced": true
+    },
+    {
+      "name": "unsynced_120s_wav_high_sequence",
+      "segment": "2026-12-06T10-00-00Z_120s_a1b2c3d4_99999999_unsynced",
+      "filename": "2026-12-06T10-00-00Z_120s_a1b2c3d4_99999999_unsynced.wav",
+      "extension": "wav",
+      "started_at": "2026-12-06T10:00:00Z",
+      "duration_s": 120,
+      "run_id": "a1b2c3d4",
+      "sequence": 99999999,
+      "clock_synced": false
+    },
+    {
+      "name": "synced_1s_wav_minimum_duration",
+      "segment": "2027-01-01T00-00-00Z_1s_00000000_00000001",
+      "filename": "2027-01-01T00-00-00Z_1s_00000000_00000001.wav",
+      "extension": "wav",
+      "started_at": "2027-01-01T00:00:00Z",
+      "duration_s": 1,
+      "run_id": "00000000",
+      "sequence": 1,
+      "clock_synced": true
+    }
+  ],
+  "invalid": [
+    {
+      "name": "colons_in_timestamp",
+      "segment": "2027-01-01T06:30:00Z_10s_1a2b3c4d_00000000",
+      "filename": "2027-01-01T06:30:00Z_10s_1a2b3c4d_00000000.flac",
+      "reason": "Timestamp must use hyphens (HH-MM-SS), not colons"
+    },
+    {
+      "name": "missing_utc_z_suffix",
+      "segment": "2027-01-01T06-30-00_10s_1a2b3c4d_00000000",
+      "filename": "2027-01-01T06-30-00_10s_1a2b3c4d_00000000.flac",
+      "reason": "Timestamp must end with literal UTC 'Z'"
+    },
+    {
+      "name": "zero_duration",
+      "segment": "2027-01-01T06-30-00Z_0s_1a2b3c4d_00000000",
+      "filename": "2027-01-01T06-30-00Z_0s_1a2b3c4d_00000000.flac",
+      "reason": "Duration must be a positive integer without leading zeros"
+    },
+    {
+      "name": "uppercase_run_id",
+      "segment": "2027-01-01T06-30-00Z_10s_1A2B3C4D_00000000",
+      "filename": "2027-01-01T06-30-00Z_10s_1A2B3C4D_00000000.flac",
+      "reason": "run_id must be 8 lowercase hex characters"
+    },
+    {
+      "name": "unpadded_sequence",
+      "segment": "2027-01-01T06-30-00Z_10s_1a2b3c4d_42",
+      "filename": "2027-01-01T06-30-00Z_10s_1a2b3c4d_42.flac",
+      "reason": "sequence must be zero-padded to exactly 8 digits"
+    },
+    {
+      "name": "directory_prefix_in_name",
+      "segment": "raw/2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000",
+      "filename": "raw/2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000.flac",
+      "reason": "Segment name and filename must carry no directory prefix"
+    },
+    {
+      "name": "unsupported_extension",
+      "segment": "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000.mp3",
+      "filename": "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000.mp3",
+      "reason": "Only .flac and .wav filenames are valid; stem has no extension"
+    },
+    {
+      "name": "unknown_clock_marker",
+      "segment": "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000_synced",
+      "filename": "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000_synced.flac",
+      "reason": "Only the optional _unsynced clock marker is defined"
+    }
+  ]
+}

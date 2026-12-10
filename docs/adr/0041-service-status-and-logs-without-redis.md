@@ -1,6 +1,8 @@
 # ADR-0041: Service Status and Logs without Redis
 
-> **Status:** Accepted for the status, in two stages (§5) • **Date:** 2026-11-10 • **Decided by Kyell on 2026-12-06:** the status files are built with v0.10.0, the logs move with v0.13.0 • **Amends:** [ADR-0017](0017-service-state-management.md), [ADR-0019](0019-unified-service-infrastructure.md) with the first stage, [ADR-0022](0022-live-log-streaming.md) with the second
+> **Status:** Carried forward by [ADR-0042](0042-native-units-rust-first.md) (previously accepted for status in two stages, §5) • **Date:** 2026-11-10 • **Decided by Kyell on 2026-12-06:** the status files are built with v0.10.0, the logs move with v0.13.0 • **Amends:** [ADR-0017](0017-service-state-management.md), [ADR-0019](0019-unified-service-infrastructure.md) with the first stage, [ADR-0022](0022-live-log-streaming.md) with the second
+>
+> Status files at `/run/silvasonic/<instance_id>/status.json` are carried forward as the `service-status` contract under [ADR-0042](0042-native-units-rust-first.md), while Stage 2 live logs move directly to `systemd-journald` and Redis leaves the station.
 
 ## 1. Context & Problem
 

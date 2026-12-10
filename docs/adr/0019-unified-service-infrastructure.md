@@ -1,6 +1,6 @@
 # ADR-0019: Unified Service Infrastructure — SilvaService Pattern
 
-> **Status:** Accepted • **Date:** 2026-02-21
+> **Status:** Superseded for stations by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-02-21 — Per-service status reporting and resource telemetry still hold, carried by `/run/silvasonic/<instance_id>/status.json` (`service-status`) and systemd `sd_notify` under [ADR-0041](0041-service-status-and-logs-without-redis.md) and [ADR-0042](0042-native-units-rust-first.md).
 >
 > **AS-IS Update (2026-03-31):** The architecture has since evolved into a dual-pattern:
 > - **`SilvaService`**: Canonical base class for background workers and immutable services.

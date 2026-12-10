@@ -1,0 +1,18 @@
+{
+  "revision": 0,
+  "instance_id": "0869-0389-00000000CAFE",
+  "profile_slug": "ultramic_384_evo",
+  "workspace_name": "ultramic-384-evo-cafe",
+  "device": {
+    "kind": "usb_serial",
+    "usb_vendor_id": "0869",
+    "usb_product_id": "0389",
+    "usb_serial": "00000000CAFE"
+  },
+  "audio": {
+    "sample_rate_hz": 384000,
+    "channels": 1,
+    "sample_format": "S16LE"
+  },
+  "output_format": "flac"
+}

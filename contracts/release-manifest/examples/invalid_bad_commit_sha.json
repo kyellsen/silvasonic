@@ -1,0 +1,18 @@
+{
+  "version": "0.13.0",
+  "commit": "not-a-40-char-sha",
+  "built_at": "2026-12-18T12:00:00Z",
+  "target_arch": "aarch64",
+  "min_schema_version": 2,
+  "contracts": {
+    "recorder-config": "1.0.0"
+  },
+  "artifacts": [
+    {
+      "path": "bin/silvasonic-recorder",
+      "kind": "binary",
+      "size_bytes": 3842048,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

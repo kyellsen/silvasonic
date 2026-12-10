@@ -1,0 +1,1114 @@
+"""Unit tests for cross-language JSON Schema contracts (ADR-0042).
+
+Verifies that:
+1. Checked-in schemas under ``contracts/<name>/schema.json`` match
+   ``scripts/export_contracts.py`` with zero drift and are valid Draft 2020-12
+   JSON Schemas.
+2. Every ``valid_*.json`` example passes both JSON Schema validation and its
+   source Pydantic model, and every ``invalid_*.json`` example fails both
+   with a single isolated fault.
+3. Every contract enforces B-2 tolerant reading (major version field, no
+   ``additionalProperties: false`` outside the closed ``DeviceSelector`` union,
+   and passing unknown top-level and nested field fixtures).
+4. Shared vector files (``device_identity_vectors.json`` and
+   ``segment_name_vectors.json``) match the actual Python implementations.
+5. The ``fleet-report`` contract schema agrees with the Station API's
+   ``StationStatus`` Pydantic model, ``docs/api/openapi.yaml``,
+   ``docs/api/fleet-openapi.yaml``, and ``web/src/lib/api/fleet-schema.d.ts``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, get_args
+from uuid import UUID
+
+import export_contracts
+import pytest
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
+from pydantic import BaseModel, ValidationError
+from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
+from silvasonic.api.activity import activity_from_beat, clock_synced
+from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.station_status import controller_component
+from silvasonic.controller.device_scanner import DeviceInfo
+from silvasonic.core.heartbeat import HeartbeatPublisher
+from silvasonic.core.runtime_status import StatusFileWriter, status_dir_name
+from silvasonic.core.schemas import api as v1
+from silvasonic.core.schemas.fleet import FLEET_PROTOCOL_VERSION, StationReport
+from silvasonic.core.schemas.microphones import AudioConfig, ProcessingConfig, StreamConfig
+from silvasonic.core.schemas.recorder import (
+    INSTANCE_ID_PATTERN,
+    AlsaDeviceSelector,
+    RecorderAudioConfig,
+    RecorderConfig,
+    RecorderProcessingConfig,
+    RecorderStreamConfig,
+)
+from silvasonic.core.schemas.release import (
+    SEMVER_PATTERN,
+    ArtifactKind,
+    ModelAsset,
+    ReleaseArtifact,
+    ReleaseManifest,
+)
+from silvasonic.core.schemas.segment_journal import (
+    SEGMENT_FILENAME_PATTERN,
+    SEGMENT_NAME_PATTERN,
+    SegmentJournalEntry,
+)
+from silvasonic.core.schemas.status import (
+    HeartbeatPayload,
+    RecorderStatus,
+    RecorderStatusReason,
+)
+from silvasonic.processor.indexer import is_clock_synced, parse_timestamp
+from silvasonic.recorder.durable import _TARGET_NAME as RECORDER_TARGET_NAME_RE
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACTS_DIR = ROOT / "contracts"
+STATION_OPENAPI = ROOT / "docs" / "api" / "openapi.yaml"
+FLEET_OPENAPI = ROOT / "docs" / "api" / "fleet-openapi.yaml"
+FLEET_WEB_SCHEMA = ROOT / "web" / "src" / "lib" / "api" / "fleet-schema.d.ts"
+
+#: Minimum number of valid and invalid fixtures required per contract (ADR-0042).
+MIN_EXAMPLES_PER_POLARITY = 2
+
+#: Shared parser/formatter vector files permitted beside valid_/invalid_ examples.
+KNOWN_VECTOR_FILES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("recorder-config", "device_identity_vectors.json"),
+        ("segment-journal", "segment_name_vectors.json"),
+    }
+)
+
+#: Major version field name required per contract document (B-2).
+CONTRACT_VERSION_FIELDS: dict[str, str] = {
+    "recorder-config": "contract_version",
+    "service-status": "contract_version",
+    "segment-journal": "v",
+    "release-manifest": "contract_version",
+    "fleet-report": "protocol_version",
+}
+
+#: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed union).
+ALLOWED_CLOSED_SUBSCHEMAS: dict[str, set[str]] = {
+    "recorder-config": {
+        "$defs.AlsaDeviceSelector",
+        "$defs.UsbPortSelector",
+        "$defs.UsbSerialSelector",
+    },
+}
+
+
+def _load_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _example_cases() -> list[tuple[export_contracts.ContractSpec, Path, bool]]:
+    cases: list[tuple[export_contracts.ContractSpec, Path, bool]] = []
+    for spec in export_contracts.CONTRACTS:
+        examples_dir = CONTRACTS_DIR / spec.name / "examples"
+        for path in sorted(examples_dir.glob("*.json")):
+            if (spec.name, path.name) in KNOWN_VECTOR_FILES:
+                continue
+            if path.name.startswith("valid_"):
+                cases.append((spec, path, True))
+            elif path.name.startswith("invalid_"):
+                cases.append((spec, path, False))
+            else:
+                msg = (
+                    "Unexpected example filename (must start with valid_, invalid_, "
+                    f"or be registered in KNOWN_VECTOR_FILES): {path}"
+                )
+                raise AssertionError(msg)
+    return cases
+
+
+EXAMPLE_CASES = _example_cases()
+
+
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def _build_format_checker() -> FormatChecker:
+    """Build a Draft 2020-12 FormatChecker with explicit RFC 3339 date-time and UUID checks."""
+    checker = FormatChecker()
+
+    @checker.checks("date-time", ValueError)
+    def _check_date_time(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        if not _RFC3339_RE.match(value):
+            return False
+        parsed = datetime.fromisoformat(value)
+        return parsed.tzinfo is not None
+
+    @checker.checks("uuid", ValueError)
+    def _check_uuid(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        UUID(value)
+        return True
+
+    return checker
+
+
+_FORMAT_CHECKER = _build_format_checker()
+
+
+def _schema_validator(schema: dict[str, Any]) -> Any:
+    return Draft202012Validator(schema, format_checker=_FORMAT_CHECKER)
+
+
+def _find_forbidden_additional_properties(node: Any, prefix: str = "") -> list[str]:
+    """Return dotted JSON paths where ``additionalProperties: false`` appears."""
+    hits: list[str] = []
+    if isinstance(node, dict):
+        if node.get("additionalProperties") is False:
+            hits.append(prefix or "<root>")
+        for key, value in node.items():
+            child = f"{prefix}.{key}" if prefix else key
+            hits.extend(_find_forbidden_additional_properties(value, child))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            hits.extend(_find_forbidden_additional_properties(item, f"{prefix}[{idx}]"))
+    return hits
+
+
+def _find_dropped_nested_keys(raw: Any, dumped: Any, prefix: str = "") -> list[str]:
+    """Return dotted paths of nested keys present in ``raw`` but dropped from ``dumped``."""
+    dropped: list[str] = []
+    if isinstance(raw, dict) and isinstance(dumped, dict):
+        for key, value in raw.items():
+            child = f"{prefix}.{key}" if prefix else key
+            if key not in dumped:
+                if prefix:
+                    dropped.append(child)
+            else:
+                dropped.extend(_find_dropped_nested_keys(value, dumped[key], child))
+    elif isinstance(raw, list) and isinstance(dumped, list):
+        for idx, (raw_item, dumped_item) in enumerate(zip(raw, dumped, strict=False)):
+            dropped.extend(_find_dropped_nested_keys(raw_item, dumped_item, f"{prefix}[{idx}]"))
+    return dropped
+
+
+def _station_status_openapi_validator(station_openapi: dict[str, Any]) -> Any:
+    registry = Registry().with_resource(
+        "openapi.yaml",
+        Resource.from_contents(station_openapi, default_specification=DRAFT202012),
+    )
+    return Draft202012Validator(
+        {"$ref": "openapi.yaml#/components/schemas/StationStatus"},
+        registry=registry,
+        format_checker=_FORMAT_CHECKER,
+    )
+
+
+def _fleet_report_openapi_validator(station_openapi: dict[str, Any]) -> Any:
+    fleet_openapi = yaml.safe_load(FLEET_OPENAPI.read_text(encoding="utf-8"))
+    registry = (
+        Registry()
+        .with_resource(
+            "openapi.yaml",
+            Resource.from_contents(station_openapi, default_specification=DRAFT202012),
+        )
+        .with_resource(
+            "fleet-openapi.yaml",
+            Resource.from_contents(fleet_openapi, default_specification=DRAFT202012),
+        )
+    )
+    return Draft202012Validator(
+        {"$ref": "fleet-openapi.yaml#/components/schemas/StationReport"},
+        registry=registry,
+        format_checker=_FORMAT_CHECKER,
+    )
+
+
+@pytest.mark.unit
+class TestContractExport:
+    """Checked-in JSON Schemas stay in lockstep with packages/core Pydantic models."""
+
+    def test_export_is_up_to_date(self) -> None:
+        drifted = export_contracts.export_contracts(CONTRACTS_DIR, check=True)
+        assert drifted == [], "Contract schemas drifted:\n" + "\n".join(drifted)
+
+    def test_cli_check_passes_for_checked_in_contracts(self) -> None:
+        assert export_contracts.main(["--check", "--contracts-dir", str(CONTRACTS_DIR)]) == 0
+
+    def test_cli_detects_drift_and_regenerates(self, tmp_path: Path) -> None:
+        assert export_contracts.main(["--contracts-dir", str(tmp_path)]) == 0
+        assert export_contracts.main(["--check", "--contracts-dir", str(tmp_path)]) == 0
+
+        first = export_contracts.CONTRACTS[0]
+        target = export_contracts.schema_path(first, tmp_path)
+        target.write_text('{"drifted": true}\n', encoding="utf-8")
+
+        assert export_contracts.main(["--check", "--contracts-dir", str(tmp_path)]) == 1
+        assert export_contracts.main(["--contracts-dir", str(tmp_path)]) == 0
+        assert export_contracts.main(["--check", "--contracts-dir", str(tmp_path)]) == 0
+
+    def test_no_unregistered_contract_directories(self) -> None:
+        on_disk = sorted(
+            path.parent.name for path in CONTRACTS_DIR.glob("*/schema.json") if path.is_file()
+        )
+        registered = sorted(spec.name for spec in export_contracts.CONTRACTS)
+        assert on_disk == registered
+
+    @pytest.mark.parametrize("spec", export_contracts.CONTRACTS, ids=lambda s: s.name)
+    def test_schema_is_valid_draft_2020_12_and_has_docs_and_examples(
+        self, spec: export_contracts.ContractSpec
+    ) -> None:
+        path = export_contracts.schema_path(spec, CONTRACTS_DIR)
+        schema = _load_json(path)
+        Draft202012Validator.check_schema(schema)
+        assert schema["$schema"] == export_contracts.JSON_SCHEMA_DRAFT
+        assert schema["x-contract-name"] == spec.name
+        assert schema["x-contract-version"] == spec.version
+        assert (ROOT / spec.prose_doc).is_file(), f"Missing prose spec: {spec.prose_doc}"
+
+        examples_dir = CONTRACTS_DIR / spec.name / "examples"
+        valids = sorted(examples_dir.glob("valid_*.json"))
+        invalids = sorted(examples_dir.glob("invalid_*.json"))
+        assert len(valids) >= MIN_EXAMPLES_PER_POLARITY
+        assert len(invalids) >= MIN_EXAMPLES_PER_POLARITY
+
+
+@pytest.mark.unit
+class TestContractExamples:
+    """Every example validates or fails consistently across JSON Schema and Pydantic."""
+
+    @pytest.mark.parametrize(
+        ("spec", "example_path", "expected_valid"),
+        EXAMPLE_CASES,
+        ids=lambda item: item.name if isinstance(item, Path) else str(item),
+    )
+    def test_example_matches_schema_and_model(
+        self,
+        spec: export_contracts.ContractSpec,
+        example_path: Path,
+        expected_valid: bool,
+    ) -> None:
+        schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
+        payload = _load_json(example_path)
+        errors = list(_schema_validator(schema).iter_errors(payload))
+
+        if expected_valid:
+            assert errors == [], (
+                f"{example_path} should be valid against {spec.name}/schema.json, "
+                f"got: {[e.message for e in errors]}"
+            )
+            spec.model.model_validate(payload)
+        else:
+            assert errors != [], (
+                f"{example_path} should fail validation against {spec.name}/schema.json"
+            )
+            with pytest.raises(ValidationError):
+                spec.model.model_validate(payload)
+
+
+@pytest.mark.unit
+class TestTolerantReadingAndVersioning:
+    """Ruling B-2: major version field, tolerant unknown fields, no forbidden extras."""
+
+    @pytest.mark.parametrize("spec", export_contracts.CONTRACTS, ids=lambda s: s.name)
+    def test_contract_has_major_version_field_with_default_one(
+        self, spec: export_contracts.ContractSpec
+    ) -> None:
+        schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
+        field_name = CONTRACT_VERSION_FIELDS[spec.name]
+        prop = schema["properties"][field_name]
+        assert prop["type"] == "integer"
+        assert prop["minimum"] == 1
+        assert prop["default"] == 1
+        assert field_name not in schema.get("required", [])
+
+    @pytest.mark.parametrize("spec", export_contracts.CONTRACTS, ids=lambda s: s.name)
+    def test_no_forbidden_extras_outside_device_selector_union(
+        self, spec: export_contracts.ContractSpec
+    ) -> None:
+        schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
+        found = set(_find_forbidden_additional_properties(schema))
+        allowed = ALLOWED_CLOSED_SUBSCHEMAS.get(spec.name, set())
+        assert found == allowed, (
+            f"{spec.name} unexpected additionalProperties:false at {found} (allowed: {allowed})"
+        )
+
+    @pytest.mark.parametrize("spec", export_contracts.CONTRACTS, ids=lambda s: s.name)
+    def test_unknown_top_level_and_nested_examples_pass_schema_and_model(
+        self, spec: export_contracts.ContractSpec
+    ) -> None:
+        schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
+        validator = _schema_validator(schema)
+        top_props = set(schema["properties"])
+
+        top_fixture = CONTRACTS_DIR / spec.name / "examples" / "valid_unknown_top_level_field.json"
+        assert top_fixture.is_file(), f"Missing B-2 fixture: {top_fixture}"
+        top_payload = _load_json(top_fixture)
+        assert list(validator.iter_errors(top_payload)) == [], (
+            f"{top_fixture} must be accepted by {spec.name}/schema.json"
+        )
+        top_model = spec.model.model_validate(top_payload)
+        top_dumped = top_model.model_dump(mode="json")
+        unknown_top = set(top_payload) - top_props
+        assert unknown_top, (
+            f"{top_fixture.name} must contain at least one key absent from schema['properties']"
+        )
+        assert unknown_top.isdisjoint(top_dumped), (
+            f"{top_fixture.name} unknown top-level keys {unknown_top} were not ignored by Pydantic"
+        )
+
+        nested_fixture = CONTRACTS_DIR / spec.name / "examples" / "valid_unknown_nested_field.json"
+        assert nested_fixture.is_file(), f"Missing B-2 fixture: {nested_fixture}"
+        nested_payload = _load_json(nested_fixture)
+        assert list(validator.iter_errors(nested_payload)) == [], (
+            f"{nested_fixture} must be accepted by {spec.name}/schema.json"
+        )
+        nested_model = spec.model.model_validate(nested_payload)
+        nested_dumped = nested_model.model_dump(mode="json")
+        assert set(nested_payload) <= top_props, (
+            f"{nested_fixture.name} should isolate nested unknown keys (no unknown top-level keys)"
+        )
+        dropped_nested = _find_dropped_nested_keys(nested_payload, nested_dumped)
+        assert dropped_nested, (
+            f"{nested_fixture.name} must contain at least one nested key dropped by Pydantic"
+        )
+
+    def test_dropped_nested_key_detector_reports_empty_for_clean_payload(self) -> None:
+        clean = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
+        )
+        dumped = RecorderConfig.model_validate(clean).model_dump(mode="json")
+        assert _find_dropped_nested_keys(clean, dumped) == []
+
+
+@pytest.fixture(scope="module")
+def fleet_schema() -> dict[str, Any]:
+    loaded: dict[str, Any] = _load_json(CONTRACTS_DIR / "fleet-report" / "schema.json")
+    return loaded
+
+
+@pytest.fixture(scope="module")
+def station_openapi() -> dict[str, Any]:
+    loaded: dict[str, Any] = yaml.safe_load(STATION_OPENAPI.read_text(encoding="utf-8"))
+    return loaded
+
+
+@pytest.mark.unit
+class TestFleetReportSharesStationApiStatus:
+    """The fleet-report contract reuses the Station API status schema verbatim."""
+
+    def test_station_status_definition_matches_station_api_model(
+        self, fleet_schema: dict[str, Any]
+    ) -> None:
+        api_status_schema = v1.StationStatus.model_json_schema(mode="validation")
+        fleet_defs = fleet_schema["$defs"]
+        fleet_status = fleet_defs["StationStatus"]
+
+        assert fleet_status["properties"] == api_status_schema["properties"]
+        assert fleet_status["required"] == api_status_schema["required"]
+
+        for def_name, api_def in api_status_schema.get("$defs", {}).items():
+            assert def_name in fleet_defs, f"Missing shared $def {def_name} in fleet-report"
+            assert fleet_defs[def_name] == api_def
+
+    @pytest.mark.parametrize(
+        ("def_name", "api_model"),
+        [
+            ("Station", v1.Station),
+            ("StationStatus", v1.StationStatus),
+            ("Microphone", v1.Microphone),
+            ("Storage", v1.Storage),
+            ("DetectionTimeline", v1.DetectionTimeline),
+            ("Alert", v1.Alert),
+        ],
+    )
+    def test_all_embedded_station_models_match_station_api(
+        self,
+        fleet_schema: dict[str, Any],
+        def_name: str,
+        api_model: type[BaseModel],
+    ) -> None:
+        api_schema = api_model.model_json_schema(mode="validation")
+        fleet_def = fleet_schema["$defs"][def_name]
+        assert fleet_def["properties"] == api_schema["properties"]
+        assert fleet_def["required"] == api_schema["required"]
+
+    def test_station_status_matches_station_openapi_contract(
+        self, fleet_schema: dict[str, Any], station_openapi: dict[str, Any]
+    ) -> None:
+        fleet_status = fleet_schema["$defs"]["StationStatus"]
+        openapi_status = station_openapi["components"]["schemas"]["StationStatus"]
+        assert set(fleet_status["properties"]) == set(openapi_status["properties"])
+        # StationStatus is a response schema whose Pydantic model always emits
+        # optional ``sync``; every field required by OpenAPI must be required here.
+        assert set(openapi_status["required"]) <= set(fleet_status["required"])
+
+    def test_fleet_example_status_validates_against_station_api_and_openapi(
+        self, station_openapi: dict[str, Any]
+    ) -> None:
+        openapi_validator = _station_status_openapi_validator(station_openapi)
+
+        checked_any = False
+        for path in sorted((CONTRACTS_DIR / "fleet-report" / "examples").glob("valid_*.json")):
+            payload = _load_json(path)
+            if payload.get("status") is not None:
+                checked_any = True
+                status = payload["status"]
+                v1.StationStatus.model_validate(status)
+                assert list(openapi_validator.iter_errors(status)) == []
+        assert checked_any, "Expected at least one valid fleet-report example with non-null status"
+
+    def test_fleet_examples_and_frozen_fixtures_match_fleet_openapi_contract(
+        self, fleet_schema: dict[str, Any], station_openapi: dict[str, Any]
+    ) -> None:
+        openapi_validator = _fleet_report_openapi_validator(station_openapi)
+        examples_dir = CONTRACTS_DIR / "fleet-report" / "examples"
+        for path in sorted(examples_dir.glob("valid_*.json")):
+            errors = list(openapi_validator.iter_errors(_load_json(path)))
+            assert errors == [], (
+                f"{path.name} failed docs/api/fleet-openapi.yaml StationReport: "
+                f"{[e.message for e in errors]}"
+            )
+        for path in sorted(examples_dir.glob("invalid_*.json")):
+            errors = list(openapi_validator.iter_errors(_load_json(path)))
+            assert len(errors) == 1, (
+                f"{path.name} expected 1 fleet-openapi.yaml error, got {len(errors)}: "
+                f"{[e.message for e in errors]}"
+            )
+
+        frozen_dir = ROOT / "services" / "fleet" / "tests" / "fixtures" / "reports"
+        frozen_files = sorted(frozen_dir.glob("*.json"))
+        assert frozen_files, f"Expected frozen fleet report fixtures under {frozen_dir}"
+        contract_validator = _schema_validator(fleet_schema)
+        for fixture in frozen_files:
+            payload = _load_json(fixture)
+            assert list(contract_validator.iter_errors(payload)) == [], (
+                f"Frozen report fixture {fixture.name} failed fleet-report contract"
+            )
+            StationReport.model_validate(payload)
+
+    def test_omitted_protocol_version_defaults_to_current_v1(self) -> None:
+        legacy = _load_json(
+            CONTRACTS_DIR
+            / "fleet-report"
+            / "examples"
+            / "valid_legacy_omitted_protocol_version.json"
+        )
+        assert "protocol_version" not in legacy
+        parsed = StationReport.model_validate(legacy)
+        assert parsed.protocol_version == FLEET_PROTOCOL_VERSION
+
+
+@pytest.mark.unit
+class TestFleetOpenApiWebTypesSync:
+    """Generated web TypeScript types stay aligned with docs/api/fleet-openapi.yaml (F1)."""
+
+    def test_optional_station_report_properties_omit_openapi_default(self) -> None:
+        fleet_openapi = yaml.safe_load(FLEET_OPENAPI.read_text(encoding="utf-8"))
+        report_schema = fleet_openapi["components"]["schemas"]["StationReport"]
+        openapi_props: dict[str, Any] = report_schema["properties"]
+        openapi_required = set(report_schema.get("required", ()))
+
+        # Optional properties in OpenAPI must not carry `default` because
+        # openapi-typescript@7.13.0 (defaultNonNullable: true) emits them as
+        # non-optional TypeScript fields, breaking callers such as web/e2e/fleet.ts.
+        for name, prop in openapi_props.items():
+            if name not in openapi_required:
+                assert "default" not in prop, (
+                    f"Optional StationReport.{name} in fleet-openapi.yaml must omit `default` "
+                    "so openapi-typescript keeps the generated TypeScript property optional"
+                )
+
+    def test_fleet_schema_d_ts_matches_station_report_properties(self) -> None:
+        fleet_openapi = yaml.safe_load(FLEET_OPENAPI.read_text(encoding="utf-8"))
+        report_schema = fleet_openapi["components"]["schemas"]["StationReport"]
+        openapi_props: dict[str, Any] = report_schema["properties"]
+        openapi_required = set(report_schema.get("required", ()))
+
+        ts_text = FLEET_WEB_SCHEMA.read_text(encoding="utf-8")
+        match = re.search(
+            r"(?ms)^ {8}StationReport: \{\n(?P<body>.*?)\n {8}\};",
+            ts_text,
+        )
+        assert match is not None, "StationReport interface block not found in fleet-schema.d.ts"
+        body = match.group("body")
+
+        ts_props: list[tuple[str, bool, str]] = []
+        for line in body.splitlines():
+            prop_match = re.match(r"^ {12}([a-z_]+)(\??):\s+(.+);$", line)
+            if prop_match is not None:
+                ts_props.append(
+                    (prop_match.group(1), prop_match.group(2) == "?", prop_match.group(3))
+                )
+
+        assert [name for name, _, _ in ts_props] == list(openapi_props), (
+            "StationReport properties in web/src/lib/api/fleet-schema.d.ts drifted from "
+            "docs/api/fleet-openapi.yaml"
+        )
+        for name, is_optional, _ts_type in ts_props:
+            assert is_optional == (name not in openapi_required), (
+                f"StationReport.{name} optionality mismatch in fleet-schema.d.ts"
+            )
+
+        proto_desc = openapi_props["protocol_version"]["description"]
+        expected_block = (
+            f"            /** @description {proto_desc} */\n            protocol_version?: number;"
+        )
+        assert expected_block in body
+
+
+@pytest.mark.unit
+class TestServiceStatusRuntimeAlignment:
+    """service-status contract: typed RecorderStatus (B-5) and legacy runtime compatibility."""
+
+    def test_typed_recorder_status_schema_and_examples(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+        assert "RecorderStatus" in schema["$defs"]
+        rec_props = schema["$defs"]["RecorderStatus"]["properties"]
+        for forbidden in (
+            "watchdog_restarts",
+            "watchdog_max_restarts",
+            "watchdog_giving_up",
+            "watchdog_last_failure",
+            "oom_score_adj",
+        ):
+            assert forbidden not in rec_props
+            assert forbidden not in RecorderStatus.model_fields
+
+        required_reasons = {
+            "no_config",
+            "config_rejected",
+            "device_missing",
+            "device_busy",
+            "capture_failed",
+            "stall",
+            "config_changed",
+            "signal",
+            "crashed",
+        }
+        assert required_reasons <= set(get_args(RecorderStatusReason))
+
+        recording_raw = _load_json(
+            CONTRACTS_DIR / "service-status" / "examples" / "valid_recorder_recording.json"
+        )
+        beat = HeartbeatPayload.model_validate(recording_raw)
+        assert beat.version == "0.13.0+01234567"
+        assert beat.recorder is not None
+        assert beat.recorder.state == "recording"
+        assert beat.recorder.start_count == 1
+        assert beat.recorder.segments_promoted == 420
+        assert beat.recorder.clock_synchronized is True
+        assert beat.health["status"] == "ok"
+        assert beat.health.get("live") is True
+
+        stopped_raw = _load_json(
+            CONTRACTS_DIR / "service-status" / "examples" / "valid_recorder_stopped.json"
+        )
+        stopped_beat = HeartbeatPayload.model_validate(stopped_raw)
+        assert stopped_beat.recorder is not None
+        assert stopped_beat.recorder.state == "stopped"
+        assert stopped_beat.recorder.reason == "signal"
+
+        for reason in ("no_config", "config_rejected", "device_missing", "device_busy"):
+            standby_path = (
+                CONTRACTS_DIR
+                / "service-status"
+                / "examples"
+                / f"valid_recorder_standby_{reason}.json"
+            )
+            assert standby_path.is_file(), f"Missing standby example for reason {reason}"
+            standby_beat = HeartbeatPayload.model_validate(_load_json(standby_path))
+            assert standby_beat.recorder is not None
+            assert standby_beat.recorder.state == "standby"
+            assert standby_beat.recorder.reason == reason
+
+    def test_recorder_status_versions_match_b5a_release_identifier_and_dev_format(self) -> None:
+        semver_re = re.compile(SEMVER_PATTERN)
+        manifest_dir = CONTRACTS_DIR / "release-manifest" / "examples"
+        for manifest_path in sorted(manifest_dir.glob("valid_*.json")):
+            manifest = _load_json(manifest_path)
+            assert "+" not in manifest["version"], (
+                f"{manifest_path.name} version must omit '+build' metadata so "
+                "'<version>+<short_sha>' forms valid SemVer (B-5a)"
+            )
+            release_id = f"{manifest['version']}+{manifest['commit'][:8]}"
+            assert semver_re.fullmatch(release_id) is not None, manifest_path.name
+
+        aarch64_manifest = _load_json(manifest_dir / "valid_aarch64_release.json")
+        expected_release_version = f"{aarch64_manifest['version']}+{aarch64_manifest['commit'][:8]}"
+
+        status_dir = CONTRACTS_DIR / "service-status" / "examples"
+        status_schema = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+        status_validator = _schema_validator(status_schema)
+
+        recorder_examples = sorted(status_dir.glob("valid_recorder_*.json"))
+        assert recorder_examples
+        for path in recorder_examples:
+            payload = _load_json(path)
+            assert payload.get("version") == expected_release_version, (
+                f"{path.name} version {payload.get('version')!r} must match canonical B-5a "
+                f"release identifier {expected_release_version!r}"
+            )
+
+        # B-5a: local builds without SILVASONIC_RELEASE_VERSION report '<crate>-dev'.
+        dev_payload = _load_json(status_dir / "valid_recorder_standby_no_config.json")
+        dev_payload["version"] = "0.13.0-dev"
+        assert semver_re.fullmatch(dev_payload["version"]) is not None
+        assert list(status_validator.iter_errors(dev_payload)) == []
+        assert HeartbeatPayload.model_validate(dev_payload).version == "0.13.0-dev"
+
+    def test_legacy_python_recorder_heartbeat_still_maps_in_station_api(self) -> None:
+        legacy_beat = HeartbeatPayload(
+            service="recorder",
+            instance_id="0869-0389-00000000CAFE",
+            timestamp=1798785000.0,
+            health={"status": "ok", "live": True, "components": {}},
+            activity="recording",
+            meta={
+                "recording": {
+                    "active": True,
+                    "segments_promoted": 42,
+                    "watchdog_restarts": 1,
+                    "watchdog_max_restarts": 5,
+                    "clock_synchronized": True,
+                }
+            },
+        )
+        activity = activity_from_beat(legacy_beat, last_segment_at=None)
+        assert activity.state == "recording"
+        assert activity.segment_count == 42
+        assert activity.restart_count == 1
+        assert activity.restart_limit == 5
+        beats = Heartbeats(available=True, by_instance={legacy_beat.instance_id: legacy_beat})
+        assert clock_synced(beats) is True
+
+    def test_valid_controller_example_matches_station_api_status(self) -> None:
+        raw = _load_json(
+            CONTRACTS_DIR
+            / "service-status"
+            / "examples"
+            / "valid_controller_with_host_resources.json"
+        )
+        beat = HeartbeatPayload.model_validate(raw)
+
+        beats = Heartbeats(available=True, by_instance={beat.instance_id: beat})
+        comp = controller_component(beats, datetime.now(UTC))
+        assert comp.kind == "orchestration"
+        assert comp.state == "running"
+        assert comp.message == "running"
+
+        assert beat.health["status"] in ("ok", "error")
+        assert beat.health.get("live") is True
+        for name, entry in beat.health.get("components", {}).items():
+            assert isinstance(entry.get("required"), bool), (
+                f"health.components.{name} must include boolean 'required' (HealthMonitor)"
+            )
+
+    def test_heartbeat_payload_accepts_unsanitized_usb_serial_device_id(
+        self, tmp_path: Path
+    ) -> None:
+        device = DeviceInfo(
+            alsa_card_index=1,
+            alsa_name="UltraMic",
+            alsa_device="hw:1,0",
+            usb_vendor_id="0869",
+            usb_product_id="0389",
+            usb_serial="SN:00 12",
+        )
+        assert StatusFileWriter.for_instance(tmp_path, device.stable_device_id) is None
+
+        publisher = HeartbeatPublisher(None, "recorder", instance_id=device.stable_device_id)
+        payload = publisher._build_payload({})
+        assert payload.instance_id == "0869-0389-SN:00 12"
+
+
+@pytest.mark.unit
+class TestContractVectors:
+    """Shared device-identity (B-4) and segment-name (B-7) vectors match Python code."""
+
+    def test_device_identity_vectors_match_scanner_and_pattern(self) -> None:
+        vectors_doc = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "device_identity_vectors.json"
+        )
+        assert vectors_doc["instance_id_pattern"] == INSTANCE_ID_PATTERN
+        pattern = re.compile(INSTANCE_ID_PATTERN)
+        vectors = vectors_doc["vectors"]
+        assert len(vectors) >= 5
+
+        has_serial_fails_alone_candidate_passes = False
+        has_serial_passes_alone_candidate_fails = False
+
+        for case in vectors:
+            serial = case["usb_serial"] or None
+            vendor = case["usb_vendor_id"]
+            product = case["usb_product_id"]
+            bus_path = case["usb_bus_path"]
+
+            if case["expected_accepted"]:
+                assert vendor and product
+                info = DeviceInfo(
+                    alsa_card_index=0,
+                    alsa_name="Synthetic",
+                    alsa_device="hw:0,0",
+                    usb_vendor_id=vendor,
+                    usb_product_id=product,
+                    usb_serial=serial,
+                    usb_bus_path=bus_path,
+                )
+                instance_id = info.stable_device_id
+                assert instance_id == case["expected_instance_id"], case["name"]
+                assert pattern.fullmatch(instance_id) is not None, case["name"]
+                assert status_dir_name(instance_id) == instance_id, case["name"]
+                if serial is not None and pattern.fullmatch(serial) is None:
+                    has_serial_fails_alone_candidate_passes = True
+            else:
+                assert case["expected_instance_id"] is None, case["name"]
+                if vendor and product and serial:
+                    candidate = f"{vendor}-{product}-{serial}"
+                    assert pattern.fullmatch(candidate) is None, case["name"]
+                    assert status_dir_name(candidate) is None, case["name"]
+                    if pattern.fullmatch(serial) is not None:
+                        has_serial_passes_alone_candidate_fails = True
+                else:
+                    assert not (vendor and product), case["name"]
+
+        assert has_serial_fails_alone_candidate_passes, (
+            "device_identity_vectors.json must include an accepted vector whose serial alone "
+            "fails INSTANCE_ID_PATTERN (e.g. leading punctuation) while the full candidate passes"
+        )
+        assert has_serial_passes_alone_candidate_fails, (
+            "device_identity_vectors.json must include a rejected vector whose serial alone "
+            "matches INSTANCE_ID_PATTERN while the full candidate exceeds 128 chars"
+        )
+
+    def test_segment_name_vectors_match_contract_and_python_parsers(self) -> None:
+        vectors_doc = _load_json(
+            CONTRACTS_DIR / "segment-journal" / "examples" / "segment_name_vectors.json"
+        )
+        assert vectors_doc["segment_pattern"] == SEGMENT_NAME_PATTERN
+        assert vectors_doc["filename_pattern"] == SEGMENT_FILENAME_PATTERN
+
+        seg_re = re.compile(SEGMENT_NAME_PATTERN)
+        file_re = re.compile(SEGMENT_FILENAME_PATTERN)
+
+        for case in vectors_doc["valid"]:
+            segment = case["segment"]
+            filename = case["filename"]
+            assert seg_re.fullmatch(segment) is not None, case["name"]
+            assert file_re.fullmatch(filename) is not None, case["name"]
+
+            # Reconstruct canonical segment stem and filename from parsed fields.
+            dt = datetime.fromisoformat(case["started_at"]).astimezone(UTC)
+            ts = dt.strftime("%Y-%m-%dT%H-%M-%SZ")
+            marker = "" if case["clock_synced"] else "_unsynced"
+            built_segment = (
+                f"{ts}_{case['duration_s']}s_{case['run_id']}_{case['sequence']:08d}{marker}"
+            )
+            assert built_segment == segment, case["name"]
+            assert f"{built_segment}.{case['extension']}" == filename, case["name"]
+
+            # Verify .wav vectors directly against the live Indexer and Recorder durable regex.
+            if case["extension"] == "wav":
+                assert parse_timestamp(filename) == dt, case["name"]
+                assert is_clock_synced(filename) is case["clock_synced"], case["name"]
+                assert RECORDER_TARGET_NAME_RE.fullmatch(filename) is not None, case["name"]
+
+        for case in vectors_doc["invalid"]:
+            assert seg_re.fullmatch(case["segment"]) is None, case["name"]
+            assert file_re.fullmatch(case["filename"]) is None, case["name"]
+
+
+@pytest.mark.unit
+class TestContractHygieneAndValidation:
+    """Formatting, strict date-time checks, single-fault fixtures, and regex bounds."""
+
+    def test_contract_python_files_pass_ruff_format(self) -> None:
+        ruff_bin = Path(sys.executable).parent / "ruff"
+        ruff = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
+        assert ruff is not None, "ruff executable must be installed in the test environment"
+        result = subprocess.run(
+            [
+                ruff,
+                "format",
+                "--check",
+                str(ROOT / "packages/core/src/silvasonic/core/schemas"),
+                str(ROOT / "scripts/export_contracts.py"),
+                str(ROOT / "tests/unit/test_contracts.py"),
+                str(ROOT / "tests/unit/test_adr_0042_docs.py"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"ruff format --check failed:\n{result.stdout}{result.stderr}"
+        )
+
+    def test_schema_validator_rejects_invalid_date_time(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "segment-journal" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR
+            / "segment-journal"
+            / "examples"
+            / "valid_dual_stream_flac_first_segment.json"
+        )
+        payload["started_at"] = "not-a-valid-timestamp"
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert errors != [], "JSON Schema validator silently accepted invalid date-time"
+
+        bad_ts_fixture = (
+            CONTRACTS_DIR / "segment-journal" / "examples" / "invalid_bad_timestamp.json"
+        )
+        assert bad_ts_fixture.is_file(), "Missing invalid_bad_timestamp.json fixture"
+
+    def test_openapi_validator_rejects_invalid_date_time(
+        self, station_openapi: dict[str, Any]
+    ) -> None:
+        validator = _station_status_openapi_validator(station_openapi)
+        payload = _load_json(
+            CONTRACTS_DIR / "fleet-report" / "examples" / "valid_full_two_mics.json"
+        )
+        status = payload["status"]
+        assert isinstance(status, dict)
+        status["time"] = "not-a-valid-timestamp"
+        errors = list(validator.iter_errors(status))
+        assert errors != [], "OpenAPI StationStatus validator silently accepted invalid date-time"
+
+    def test_invalid_examples_are_single_fault_and_split(self) -> None:
+        for spec, example_path, expected_valid in _example_cases():
+            if expected_valid:
+                continue
+            schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
+            payload = _load_json(example_path)
+            errors = list(_schema_validator(schema).iter_errors(payload))
+            assert len(errors) == 1, (
+                f"{example_path.name} must isolate a single schema fault, got {len(errors)}: "
+                f"{[e.message for e in errors]}"
+            )
+            with pytest.raises(ValidationError) as exc_info:
+                spec.model.model_validate(payload)
+            assert exc_info.value.error_count() == 1, (
+                f"{example_path.name} must isolate a single Pydantic fault, "
+                f"got {exc_info.value.error_count()}: {exc_info.value.errors()}"
+            )
+
+    @pytest.mark.parametrize(
+        "valid_path",
+        [
+            "birdnet/BirdNET+_V3.0/model.onnx",
+            "lib/libstdc++.so.6",
+            "web/+page.js",
+            ".well-known/meta.json",
+            "a/..hidden/file",
+        ],
+    )
+    def test_release_paths_accept_plus_and_dot_prefixed_names(self, valid_path: str) -> None:
+        sha = "a" * 64
+        artifact = ReleaseArtifact(
+            path=valid_path,
+            kind="other",
+            size_bytes=128,
+            sha256=sha,
+        )
+        assert artifact.path == valid_path
+        model = ModelAsset(
+            id="model-test",
+            path=valid_path,
+            source_url="https://example.invalid/model.onnx",
+            size_bytes=128,
+            sha256=sha,
+            license="MIT",
+        )
+        assert model.path == valid_path
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        [
+            "/etc/passwd",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a/",
+            "./file",
+            "../etc/passwd",
+        ],
+    )
+    def test_release_paths_reject_traversal_and_absolute(self, bad_path: str) -> None:
+        with pytest.raises(ValidationError):
+            ReleaseArtifact(
+                path=bad_path,
+                kind="other",
+                size_bytes=128,
+                sha256="a" * 64,
+            )
+
+    @pytest.mark.parametrize(
+        "valid_device",
+        [
+            "hw:0,0",
+            "hw:CARD=r0,DEV=0",
+            "plughw:1,0",
+            "plughw:CARD=UltraMic,DEV=0",
+            "dsnoop:CARD=USB,DEV=0",
+            "sysdefault:CARD=UltraMic",
+            "default",
+        ],
+    )
+    def test_alsa_device_selector_accepts_named_cards_and_plugins(self, valid_device: str) -> None:
+        sel = AlsaDeviceSelector(kind="alsa", alsa_device=valid_device)
+        assert sel.alsa_device == valid_device
+
+    @pytest.mark.parametrize("bad_device", ["", "hw:0,0;rm -rf /", "hw:0 0", "bogus:0,0"])
+    def test_alsa_device_selector_rejects_malformed_strings(self, bad_device: str) -> None:
+        with pytest.raises(ValidationError):
+            AlsaDeviceSelector(kind="alsa", alsa_device=bad_device)
+
+
+@pytest.mark.unit
+class TestSchemaBoundaryInvariants:
+    """Contract invariants for B-1, B-4, B-7, B-8, and A-1/A-7."""
+
+    def test_recorder_config_is_standalone_and_requires_output_format(self) -> None:
+        assert RecorderConfig.model_fields["audio"].annotation is RecorderAudioConfig
+        assert RecorderConfig.model_fields["processing"].annotation is RecorderProcessingConfig
+        assert RecorderConfig.model_fields["stream"].annotation is RecorderStreamConfig
+        assert RecorderAudioConfig is not AudioConfig
+        assert RecorderProcessingConfig is not ProcessingConfig
+        assert RecorderStreamConfig is not StreamConfig
+
+        assert "match" not in RecorderAudioConfig.model_fields
+        assert "live_stream_enabled" not in RecorderStreamConfig.model_fields
+        assert "chunk_frames" not in RecorderProcessingConfig.model_fields
+        assert "highpass_filter_hz" not in RecorderProcessingConfig.model_fields
+        for removed in ("watchdog_stall_timeout_s", "log_startup_s", "log_summary_interval_s"):
+            assert removed not in RecorderConfig.model_fields
+
+        # B-1: output_format is required and carries no default.
+        assert RecorderConfig.model_fields["output_format"].is_required()
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        assert "output_format" in schema["required"]
+        assert "default" not in schema["properties"]["output_format"]
+
+    def test_recorder_config_stall_timeout_bounds_and_default(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        base = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
+        )
+        assert "stall_timeout_s" not in base
+        assert RecorderConfig.model_validate(base).stall_timeout_s == 10.0
+
+        for ok_timeout in (5.0, 10.0, 30.0):
+            payload = {**base, "stall_timeout_s": ok_timeout}
+            assert list(_schema_validator(schema).iter_errors(payload)) == []
+            assert RecorderConfig.model_validate(payload).stall_timeout_s == ok_timeout
+
+        for bad_timeout in (4.9, 31.0, 60.0):
+            payload = {**base, "stall_timeout_s": bad_timeout}
+            errors = list(_schema_validator(schema).iter_errors(payload))
+            assert len(errors) == 1, f"Expected schema to reject stall_timeout_s={bad_timeout}"
+            with pytest.raises(ValidationError) as exc_info:
+                RecorderConfig.model_validate(payload)
+            assert exc_info.value.error_count() == 1
+
+    def test_recorder_config_rejects_raw_disabled(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        base = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
+        )
+        payload = {**base, "stream": {"raw_enabled": False}}
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert len(errors) == 1, (
+            "recorder-config schema must reject stream.raw_enabled=false because ADR-0011 "
+            "and segment-journal require files.raw"
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            RecorderConfig.model_validate(payload)
+        assert exc_info.value.error_count() == 1
+
+        invalid_fixture = (
+            CONTRACTS_DIR / "recorder-config" / "examples" / "invalid_raw_disabled.json"
+        )
+        assert invalid_fixture.is_file(), "Missing invalid_raw_disabled.json fixture"
+
+    @pytest.mark.parametrize("duration_s", [60, 120, 600])
+    def test_recorder_config_has_no_segment_duration_cap(self, duration_s: int) -> None:
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        base = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
+        )
+        payload = {**base, "stream": {"segment_duration_s": duration_s}}
+        assert list(_schema_validator(schema).iter_errors(payload)) == []
+        parsed = RecorderConfig.model_validate(payload)
+        assert parsed.stream.segment_duration_s == duration_s
+        assert parsed.stall_timeout_s == 10.0
+
+    def test_segment_journal_omits_duration_s_and_float_gap(self) -> None:
+        assert "duration_s" not in SegmentJournalEntry.model_fields
+        assert "gap_before_s" not in SegmentJournalEntry.model_fields
+        assert "frames_lost_before" in SegmentJournalEntry.model_fields
+        assert "files" in SegmentJournalEntry.model_fields
+
+    def test_release_manifest_optional_min_schema_and_no_polkit_rule(self) -> None:
+        assert "polkit_rule" not in get_args(ArtifactKind)
+        assert not ReleaseManifest.model_fields["min_schema_version"].is_required()
+        stage1 = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_x86_64_rc.json"
+        )
+        assert "min_schema_version" not in stage1
+        parsed = ReleaseManifest.model_validate(stage1)
+        assert parsed.min_schema_version is None
+
+    def test_release_manifest_rejects_unicode_digits_in_semver(self) -> None:
+        assert r"\d" not in SEMVER_PATTERN, "Use ASCII [0-9] for cross-language regex parity"
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        payload["version"] = "\u0660.\u0661.\u0662"
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert errors != [], "JSON Schema validator accepted Unicode digits in semver"
+        with pytest.raises(ValidationError):
+            ReleaseManifest.model_validate(payload)
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "https://example.invalid/model.onnx\nINJECTED_LINE",
+            "https://example.invalid/model.onnx extra",
+            "https://example.invalid/model.onnx\tfoo",
+        ],
+    )
+    def test_model_asset_source_url_rejects_newlines_and_whitespace(self, bad_url: str) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        payload = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        payload["models"][0]["source_url"] = bad_url
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert errors != [], f"JSON Schema validator accepted bad source_url: {bad_url!r}"
+        with pytest.raises(ValidationError):
+            ReleaseManifest.model_validate(payload)
+
+    def test_model_asset_source_url_accepts_standard_https_url(self) -> None:
+        asset = ModelAsset(
+            id="model-test",
+            path="birdnet/v2.4/model.onnx",
+            source_url="https://example.invalid/models/v2.4/model.onnx?rev=1#sha",
+            size_bytes=128,
+            sha256="a" * 64,
+            license="MIT",
+        )
+        assert asset.source_url.startswith("https://")
