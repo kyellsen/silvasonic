@@ -6,6 +6,7 @@ missing env var, and key generation.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -197,4 +198,33 @@ class TestLoadCredentialEncryptionKey:
             patch.object(Path, "read_text", side_effect=PermissionError("permission denied")),
             pytest.raises(RuntimeError, match="CREDENTIALS_DIRECTORY/encryption-key"),
         ):
+            load_encryption_key()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory mode 0o000")
+    def test_unsearchable_credentials_directory_raises_instead_of_falling_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Mode 0o000 CREDENTIALS_DIRECTORY must raise RuntimeError, not fall back (L7)."""
+        cred_dir = tmp_path / "creds"
+        cred_dir.mkdir()
+        (cred_dir / "encryption-key").write_text(generate_key(), encoding="utf-8")
+        cred_dir.chmod(0o000)
+        try:
+            monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
+            monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", generate_key())
+            with pytest.raises(RuntimeError, match="CREDENTIALS_DIRECTORY/encryption-key"):
+                load_encryption_key()
+        finally:
+            cred_dir.chmod(0o700)
+
+    def test_non_directory_credentials_path_raises_instead_of_falling_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A file at CREDENTIALS_DIRECTORY raises RuntimeError instead of falling back (L7)."""
+        not_a_dir = tmp_path / "not-a-dir"
+        not_a_dir.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(not_a_dir))
+        monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", generate_key())
+
+        with pytest.raises(RuntimeError, match="CREDENTIALS_DIRECTORY/encryption-key"):
             load_encryption_key()
