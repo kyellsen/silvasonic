@@ -2454,3 +2454,80 @@ class TestNativeInstaller:
         _, st2 = _run_installer(bin_dir2, ["--root", str(root2), "status"])
         assert st2["active_recorders"][0]["release"] == v1_id2
         assert v2_id != v1_id
+
+    def test_o8_failed_systemctl_list_units_errors_on_install_and_uninstall_removes_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """O-8: Failed systemctl list-units is an error, never []; uninstall removes nothing."""
+        root, _ = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb, _ = _build_test_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1111111111111111111111111111111111111111"
+        )
+        v2_tb, _ = _build_test_tarball(
+            tmp_path / "v2", version="0.13.1", commit="2222222222222222222222222222222222222222"
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+
+        # Wrap systemctl so list-units always exits 1.
+        real = bin_dir / "systemctl"
+        real_copy = bin_dir / "systemctl.real"
+        real.rename(real_copy)
+        real.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'list-units':\n"
+            "    sys.stderr.write('Failed to connect to bus: Connection refused\\n')\n"
+            "    sys.exit(1)\n"
+            f"os.execv({str(real_copy)!r}, [{str(real_copy)!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        real.chmod(0o755)
+
+        # 1. Re-running install of current release must NOT report ok.
+        c_cur, out_cur = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+        )
+        assert c_cur != 0, out_cur
+        assert out_cur["ok"] is False
+        assert "list-units" in out_cur["error"]
+
+        # 2. uninstall must fail AND remove zero host files under /etc.
+        etc_before = _tree_digest(root / "etc")
+        managed_state = root / "opt" / "silvasonic" / "managed-host-files.json"
+        assert managed_state.is_file()
+        c_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert c_un != 0, out_un
+        assert out_un["ok"] is False
+        assert "list-units" in out_un["error"]
+        assert _tree_digest(root / "etc") == etc_before
+        assert managed_state.is_file()
+
+        # 3. Upgrading to v2 must also NOT report ok when list-units fails.
+        c_up, out_up = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert c_up != 0, out_up
+        assert out_up["ok"] is False
+        assert "list-units" in out_up["error"]
