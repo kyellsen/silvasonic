@@ -1,0 +1,334 @@
+//! Segment journal and `verify` subcommand tests (N-10, R6).
+
+use silvasonic_recorder::config::SampleFormat;
+use silvasonic_recorder::contracts::{
+    parse_rfc3339_utc_to_unix_ns, OutputFormatKind, SegmentFileEntry, SegmentFiles,
+    SegmentJournalEntry,
+};
+use silvasonic_recorder::ffi_flac::FlacEncoder;
+use silvasonic_recorder::journal::{
+    append_journal_entry, backfill_missing_journal_entries, detect_inter_run_gap, journal_dir,
+};
+use silvasonic_recorder::sha256::sha256_file;
+use silvasonic_recorder::verify::verify_paths;
+use silvasonic_recorder::wav::WavWriter;
+use std::fs;
+use std::path::Path;
+
+fn write_valid_flac(
+    path: &Path,
+    sample_rate_hz: u32,
+    channels: u32,
+    frames: usize,
+    started_at: &str,
+) {
+    let tags = [("SILVASONIC_STARTED_AT", started_at)];
+    let mut enc =
+        FlacEncoder::create(path, sample_rate_hz, channels, 16, 5, frames as u64, &tags).unwrap();
+    let samples: Vec<i32> = (0..frames * channels as usize)
+        .map(|i| ((i as i32 * 37) % 10_000) - 5_000)
+        .collect();
+    enc.write_interleaved(&samples).unwrap();
+    enc.finish().unwrap();
+}
+
+fn write_valid_wav(path: &Path, sample_rate_hz: u32, channels: u32, frames: usize) {
+    let mut w = WavWriter::create(path, sample_rate_hz, channels, SampleFormat::S16LE).unwrap();
+    let samples: Vec<i32> = (0..frames * channels as usize)
+        .map(|i| ((i as i32 * 53) % 10_000) - 5_000)
+        .collect();
+    w.write_interleaved(&samples).unwrap();
+    w.finish().unwrap();
+}
+
+fn make_file_entry(
+    path: &Path,
+    sample_rate_hz: u32,
+    channels: u32,
+    frames: u64,
+) -> SegmentFileEntry {
+    SegmentFileEntry {
+        name: path.file_name().unwrap().to_str().unwrap().to_string(),
+        sample_rate_hz,
+        channels,
+        frames,
+        size_bytes: fs::metadata(path).unwrap().len(),
+        sha256: sha256_file(path).unwrap(),
+    }
+}
+
+fn setup_workspace(tmp: &Path) {
+    fs::create_dir_all(tmp.join("data/raw")).unwrap();
+    fs::create_dir_all(tmp.join("data/processed")).unwrap();
+    fs::create_dir_all(tmp.join("journal")).unwrap();
+}
+
+#[test]
+fn normal_dual_stream_flac_run_and_wrong_format_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    setup_workspace(ws);
+
+    let stem0 = "2027-01-01T06-30-00Z_2s_1a2b3c4d_00000000";
+    let stem1 = "2027-01-01T06-30-02Z_2s_1a2b3c4d_00000001";
+
+    for (seq, (stem, ts)) in [
+        (stem0, "2027-01-01T06:30:00Z"),
+        (stem1, "2027-01-01T06:30:02Z"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let raw_path = ws.join(format!("data/raw/{stem}.flac"));
+        let proc_path = ws.join(format!("data/processed/{stem}.flac"));
+        write_valid_flac(&raw_path, 48_000, 1, 96_000, ts);
+        write_valid_flac(&proc_path, 48_000, 1, 96_000, ts);
+
+        let entry = SegmentJournalEntry {
+            v: 1,
+            segment: stem.to_string(),
+            run_id: "1a2b3c4d".to_string(),
+            sequence: seq as u64,
+            started_at: ts.to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
+                processed: Some(make_file_entry(&proc_path, 48_000, 1, 96_000)),
+            },
+        };
+        append_journal_entry(ws, &entry).unwrap();
+    }
+
+    let ok_report = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(ok_report.ok, "expected FLAC verify ok, got: {ok_report:?}");
+    assert_eq!(ok_report.files_checked, 4);
+    assert_eq!(ok_report.journal_entries_checked, 2);
+
+    // Asking for WAV against FLAC workspace must fail!
+    let wrong_fmt = verify_paths(OutputFormatKind::Wav, &[ws.to_path_buf()]);
+    assert!(!wrong_fmt.ok, "WAV verify must reject FLAC files");
+}
+
+#[test]
+fn normal_wav_run_and_renamed_file_wrong_format_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    setup_workspace(ws);
+
+    let stem = "2027-01-01T06-30-00Z_2s_aabbccdd_00000000";
+    let raw_path = ws.join(format!("data/raw/{stem}.wav"));
+    write_valid_wav(&raw_path, 48_000, 1, 96_000);
+
+    let entry = SegmentJournalEntry {
+        v: 1,
+        segment: stem.to_string(),
+        run_id: "aabbccdd".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(ws, &entry).unwrap();
+
+    let ok_report = verify_paths(OutputFormatKind::Wav, &[ws.to_path_buf()]);
+    assert!(ok_report.ok, "expected WAV verify ok, got: {ok_report:?}");
+    assert_eq!(ok_report.files_checked, 1);
+
+    // Asking for FLAC against WAV workspace must fail
+    let wrong_fmt = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(!wrong_fmt.ok, "FLAC verify must reject WAV files");
+
+    // A WAV file renamed with .flac extension must still fail FLAC verification!
+    let disguised = tmp.path().join("disguised.flac");
+    fs::copy(&raw_path, &disguised).unwrap();
+    let disguised_report = verify_paths(OutputFormatKind::Flac, &[disguised]);
+    assert!(
+        !disguised_report.ok,
+        "disguised WAV with .flac extension must fail FLAC verify"
+    );
+}
+
+#[test]
+fn crash_between_promotion_and_journal_line_is_backfilled_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    setup_workspace(ws);
+
+    // Promoted files exist on disk, but journal directory is empty (crash after rename).
+    let stem = "2027-01-01T06-30-00Z_2s_deadbeef_00000000";
+    let raw_path = ws.join(format!("data/raw/{stem}.flac"));
+    let proc_path = ws.join(format!("data/processed/{stem}.flac"));
+    write_valid_flac(&raw_path, 48_000, 1, 96_000, "2027-01-01T06:30:00.125000Z");
+    write_valid_flac(&proc_path, 48_000, 1, 96_000, "2027-01-01T06:30:00.125000Z");
+
+    // Before backfill, verify reports unjournaled promoted files.
+    let before = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(
+        !before.ok,
+        "verify must fail when promoted files lack journal lines"
+    );
+
+    // Rescue backfill adds the missing line.
+    let report1 = backfill_missing_journal_entries(ws).unwrap();
+    assert_eq!(report1.added, 1);
+
+    // Second backfill is idempotent (no duplicate lines).
+    let report2 = backfill_missing_journal_entries(ws).unwrap();
+    assert_eq!(report2.added, 0);
+    assert_eq!(report2.skipped_existing, 1);
+
+    // Now verify passes cleanly!
+    let after = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(after.ok, "verify after backfill failed: {after:?}");
+    assert_eq!(after.journal_entries_checked, 1);
+    assert_eq!(after.files_checked, 2);
+}
+
+#[test]
+fn utc_day_change_splits_daily_journal_files_and_verifies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    setup_workspace(ws);
+
+    let segs = [
+        (
+            0u64,
+            "2027-01-01T23-59-58Z_2s_11223344_00000000",
+            "2027-01-01T23:59:58Z",
+        ),
+        (
+            1u64,
+            "2027-01-02T00-00-00Z_2s_11223344_00000001",
+            "2027-01-02T00:00:00Z",
+        ),
+    ];
+
+    for (seq, stem, ts) in segs {
+        let raw_path = ws.join(format!("data/raw/{stem}.flac"));
+        write_valid_flac(&raw_path, 48_000, 1, 96_000, ts);
+        let entry = SegmentJournalEntry {
+            v: 1,
+            segment: stem.to_string(),
+            run_id: "11223344".to_string(),
+            sequence: seq,
+            started_at: ts.to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
+                processed: None,
+            },
+        };
+        append_journal_entry(ws, &entry).unwrap();
+    }
+
+    assert!(journal_dir(ws).join("segments-2027-01-01.jsonl").is_file());
+    assert!(journal_dir(ws).join("segments-2027-01-02.jsonl").is_file());
+
+    let report = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(report.ok, "UTC midnight rollover verify failed: {report:?}");
+    assert_eq!(report.journal_entries_checked, 2);
+}
+
+#[test]
+fn recorded_gap_is_verified_and_tampered_gap_or_truncated_file_or_edited_line_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    setup_workspace(ws);
+
+    // Segment 0 at 06:30:00 (2 s = 96_000 frames), then 5 s gap (240_000 frames),
+    // so Segment 1 starts at 06:30:07.
+    let stem0 = "2027-01-01T06-30-00Z_2s_55667788_00000000";
+    let stem1 = "2027-01-01T06-30-07Z_2s_55667788_00000001";
+    let raw0 = ws.join(format!("data/raw/{stem0}.flac"));
+    let raw1 = ws.join(format!("data/raw/{stem1}.flac"));
+    write_valid_flac(&raw0, 48_000, 1, 96_000, "2027-01-01T06:30:00Z");
+    write_valid_flac(&raw1, 48_000, 1, 96_000, "2027-01-01T06:30:07Z");
+
+    let e0 = SegmentJournalEntry {
+        v: 1,
+        segment: stem0.to_string(),
+        run_id: "55667788".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&raw0, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    let e1 = SegmentJournalEntry {
+        v: 1,
+        segment: stem1.to_string(),
+        run_id: "55667788".to_string(),
+        sequence: 1,
+        started_at: "2027-01-01T06:30:07Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 240_000,
+        files: SegmentFiles {
+            raw: make_file_entry(&raw1, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(ws, &e0).unwrap();
+    let jpath = append_journal_entry(ws, &e1).unwrap();
+
+    // Valid recorded gap passes
+    let ok = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(ok.ok, "valid recorded gap should pass: {ok:?}");
+
+    // Inter-run gap detection: a new run starting at 06:30:20 lost 11 seconds (06:30:09 -> 06:30:20)
+    let new_start_ns = parse_rfc3339_utc_to_unix_ns("2027-01-01T06:30:20Z").unwrap();
+    let inter = detect_inter_run_gap(ws, new_start_ns, "99aabbcc").expect("expected inter-run gap");
+    assert_eq!(inter.previous_run_id, "55667788");
+    assert!(
+        (inter.lost_s - 11.0).abs() < 0.01,
+        "lost_s={}",
+        inter.lost_s
+    );
+
+    // 1) Edited journal line (zeroing frames_lost_before breaks timeline consistency)
+    let orig_journal = fs::read_to_string(&jpath).unwrap();
+    let edited_gap =
+        orig_journal.replace("\"frames_lost_before\":240000", "\"frames_lost_before\":0");
+    fs::write(&jpath, &edited_gap).unwrap();
+    let bad_timeline = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(
+        !bad_timeline.ok,
+        "tampered frames_lost_before must fail verify"
+    );
+
+    // 2) Edited journal line (corrupted sha256)
+    let edited_sha = orig_journal.replace(&e0.files.raw.sha256, &"f".repeat(64));
+    fs::write(&jpath, &edited_sha).unwrap();
+    let bad_sha = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(!bad_sha.ok, "edited journal sha256 must fail verify");
+
+    // Restore journal, then truncate audio file
+    fs::write(&jpath, &orig_journal).unwrap();
+    let mut raw1_bytes = fs::read(&raw1).unwrap();
+    raw1_bytes.truncate(raw1_bytes.len() - 64);
+    fs::write(&raw1, &raw1_bytes).unwrap();
+    let truncated = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(!truncated.ok, "truncated FLAC file must fail verify");
+}
+
+#[test]
+fn truncated_wav_file_is_caught_by_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wav_path = tmp.path().join("sample.wav");
+    write_valid_wav(&wav_path, 48_000, 1, 48_000);
+    assert!(verify_paths(OutputFormatKind::Wav, &[wav_path.clone()]).ok);
+
+    let mut bytes = fs::read(&wav_path).unwrap();
+    bytes.truncate(bytes.len() - 32);
+    fs::write(&wav_path, &bytes).unwrap();
+    let res = verify_paths(OutputFormatKind::Wav, &[wav_path]);
+    assert!(!res.ok, "truncated WAV must fail verify");
+}
