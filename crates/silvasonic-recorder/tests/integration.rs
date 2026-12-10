@@ -2477,3 +2477,116 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
         "clean rescue must leave rescued_replaced_frames at 0: {status2}"
     );
 }
+
+#[test]
+fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
+    // End-to-end C-2 test:
+    // 1. Live `HealthState::heartbeat_json()` counts files still marked in
+    //    `.buffer/pending_sync/{raw,processed}/` under `meta.recording.pending_sync_files`.
+    // 2. Startup verifies marked files in place, rescues a marked truncated FLAC with a
+    //    full-length STREAMINFO header (passing `flac -t`), clears its marker so
+    //    `pending_sync_files` drops to 0, and leaves an unmarked corrupt file untouched.
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let ws = dir.path().join("ws");
+    let rt = dir.path().join("rt");
+    init_workspace(&ws).expect("init ws");
+    std::fs::create_dir(&rt).expect("create rt");
+
+    let sr = 48_000u32;
+    let total_frames = u64::from(sr) * 4;
+    let src_full = dir.path().join("full4s.flac");
+    let samples: Vec<i32> = (0..total_frames)
+        .map(|i| i32::from(mock_sine_sample_i16(i, sr)))
+        .collect();
+    {
+        let mut enc = FlacEncoder::create(
+            &src_full,
+            sr,
+            1,
+            16,
+            5,
+            total_frames,
+            &[
+                ("SILVASONIC_STREAM", "raw"),
+                ("SILVASONIC_RUN_ID", "2b3c4d5e"),
+                ("SILVASONIC_SEQ", "0"),
+                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ],
+        )
+        .unwrap();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let mut trunc = std::fs::read(&src_full).unwrap();
+    trunc[26..42].fill(0); // zero MD5, STREAMINFO still claims 4 s
+    trunc.truncate(trunc.len() / 2);
+
+    let marked_name = "2026-12-10T10-00-00Z_4s_2b3c4d5e_00000000.flac";
+    let unmarked_name = "2026-12-10T10-00-04Z_4s_2b3c4d5e_00000001.flac";
+    let marked_path = ws.join("data/raw").join(marked_name);
+    let unmarked_path = ws.join("data/raw").join(unmarked_name);
+    std::fs::write(&marked_path, &trunc).unwrap();
+    std::fs::write(&unmarked_path, &trunc).unwrap();
+
+    let marker_dir = ws.join(".buffer/pending_sync/raw");
+    std::fs::create_dir_all(&marker_dir).unwrap();
+    let marker = marker_dir.join(marked_name);
+    std::fs::write(&marker, b"").unwrap();
+
+    // Before startup rescue runs, status must report pending_sync_files == 1.
+    let cfg = RecorderConfig {
+        workspace: ws.clone(),
+        ..Default::default()
+    };
+    let health = HealthState::new_from_config(&cfg);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let beat_before = health.heartbeat_json("mic-c2", 10.0, &stats, serde_json::json!({}));
+    assert_eq!(
+        beat_before["meta"]["recording"]["pending_sync_files"].as_u64(),
+        Some(1),
+        "status must count files still marked in pending_sync: {beat_before}"
+    );
+
+    // Run real binary: startup verifies marked file in place, clears marker, writes status.json.
+    let out = Command::new(bin_path())
+        .args(["--oneshot-segments", "1"])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_INSTANCE_ID", "mic-c2")
+        .env("SILVASONIC_RECORDER_MOCK_SOURCE", "true")
+        .env("SILVASONIC_RECORDER_WORKSPACE", &ws)
+        .env("SILVASONIC_RUNTIME_PATH", &rt)
+        .env("SILVASONIC_HEARTBEAT_INTERVAL_S", "1.0")
+        .env("SILVASONIC_RECORDER_PORT", "0")
+        .env("SILVASONIC_REDIS_URL", "")
+        .env(
+            "SILVASONIC_RECORDER_CONFIG_JSON",
+            r#"{"audio":{"sample_rate_hz":48000,"channels":1,"sample_format":"S16LE"},"stream":{"raw_enabled":true,"processed_enabled":false,"segment_duration_s":1}}"#,
+        )
+        .output()
+        .expect("spawn recorder for C-2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "recorder failed:\n{stdout}");
+
+    assert!(!marker.exists(), "marker must be cleared after rescue");
+    verify_flac_with_cli(&marked_path);
+    assert_eq!(
+        std::fs::read(&unmarked_path).unwrap(),
+        trunc,
+        "unmarked corrupt file in data/raw must remain untouched"
+    );
+    assert!(
+        stdout.contains("\"event\":\"workspace.pending_sync_rescued\""),
+        "expected workspace.pending_sync_rescued warning log:\n{stdout}"
+    );
+
+    let status_text =
+        std::fs::read_to_string(rt.join("mic-c2/status.json")).expect("status.json exists");
+    let status: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(
+        status["meta"]["recording"]["pending_sync_files"].as_u64(),
+        Some(0),
+        "pending_sync_files must drop to 0 once marked file is rescued: {status}"
+    );
+}
