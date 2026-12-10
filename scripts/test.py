@@ -114,6 +114,7 @@ def cmd_unit(*, cov: bool = False) -> list[str]:
         str(UNIT_WORKERS),
         "--dist",
         "loadfile",
+        "--no-loadscope-reorder",
         "--tb=short",
         "-q",
         "-rs",
