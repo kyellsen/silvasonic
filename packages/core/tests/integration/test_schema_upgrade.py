@@ -128,6 +128,27 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
                 detection["reviewed_by"] = None
         for table in ("sessions", "api_tokens", "auth_throttle", "audit_log", "spent_setup_codes"):
             rows.setdefault(table, [])
+    if version < 5:
+        removed_user_ids = {
+            row["id"]
+            for row in rows["users"]
+            if not str(row["password_hash"]).startswith("$argon2id$")
+        }
+        if removed_user_ids:
+            rows["users"] = [row for row in rows["users"] if row["id"] not in removed_user_ids]
+            for detection in rows["detections"]:
+                if detection["reviewed_by"] in removed_user_ids:
+                    detection["reviewed_by"] = None
+            rows["sessions"] = [
+                row for row in rows["sessions"] if row["user_id"] not in removed_user_ids
+            ]
+            rows["api_tokens"] = [
+                row for row in rows["api_tokens"] if row["user_id"] not in removed_user_ids
+            ]
+        rows["auth_throttle"] = [
+            row for row in rows["auth_throttle"] if row["scope"] != "account_device"
+        ]
+        rows.setdefault("trusted_devices", [])
     return rows
 
 
@@ -718,3 +739,59 @@ class TestUpgrade:
         assert [row["username"] for row in after_users] == ["kept-user"]
         assert after_users[0]["password_hash"] == argon2_hash
         assert await problems_at_head(path, expected_at_head(before, 3)) == []
+
+    async def test_0005_removes_schema4_reseeded_legacy_admin_and_nulls_reviewed_by(
+        self, tmp_path: Path
+    ) -> None:
+        """Upgrading schema 4 -> 5 removes re-seeded non-Argon2id rows and nulls reviewed_by."""
+        path = tmp_path / "schema4_reseeded.db"
+        build(path, 4)
+        legacy_admin_id = "019ad5c00000700080000000000000cc"
+        legacy_argon2i_id = "019ad5c00000700080000000000000cd"
+        connection = connect(path)
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(
+                "INSERT INTO users "
+                "(id, username, password_hash, active, role, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, 'admin', 1764547200000020, 1764547200000021)",
+                (
+                    legacy_admin_id,
+                    "admin",
+                    "$2b$12$fakelegacybcrypthashvalue0000000000000000000000000000",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO users "
+                "(id, username, password_hash, active, role, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, 'admin', 1764547200000022, 1764547200000023)",
+                (
+                    legacy_argon2i_id,
+                    "legacy-argon2i",
+                    "$argon2i$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA",
+                ),
+            )
+            connection.execute(
+                "UPDATE detections SET reviewed_by = ?",
+                (legacy_admin_id,),
+            )
+            connection.commit()
+            before = table_rows(connection)
+        finally:
+            connection.close()
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (4, SCHEMA_VERSION)
+        assert SCHEMA_VERSION >= 5
+        assert list(tmp_path.glob("*.pre-migration*"))
+
+        connection = connect(path)
+        try:
+            after = table_rows(connection)
+        finally:
+            connection.close()
+
+        assert [row["username"] for row in after["users"]] == ["fixture-admin"]
+        assert all(row["reviewed_by"] is None for row in after["detections"])
+        assert after["trusted_devices"] == []
+        assert await problems_at_head(path, expected_at_head(before, 4)) == []

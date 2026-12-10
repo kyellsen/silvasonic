@@ -1,0 +1,579 @@
+"""Integration tests for server-verified trusted devices and atomic throttle (R3, Q-7 #3).
+
+Proves:
+*   B1-F3 & rootlessport immunity: a verified ``trusted_devices`` cookie skips
+    both the shared ``account`` bucket and the ``ip`` bucket; forged/missing/
+    expired/wrong-user cookies never bypass ``account`` and never create or
+    modify ``trusted_devices`` rows or ``account_device`` rows.
+*   Q-7 #3 per-device failure counter: 9 consecutive failures keep trust, the
+    10th deletes the ``trusted_devices`` row, a success after 8 failures resets
+    ``failed_attempts`` to 0, subsequent failures fall under ``account``, and
+    20 parallel failures with one valid cookie leave no row and at most 10
+    trusted guesses.
+*   B1-F4 rotating-username bound: 200 failed attempts with 200 distinct
+    usernames leave ``<= 64`` rows in ``auth_throttle`` without leaking whether
+    a username exists, while a valid ``trusted_devices`` cookie still succeeds.
+*   B1-F10 atomic check + record: 20 concurrent failed attempts never exceed
+    the per-window cap and run in one ``BEGIN IMMEDIATE`` transaction each.
+*   Setup throttle (``__setup__``): 20 per IP / 30 global fallback, never
+    exempted by any device cookie, cleared cleanly by ``clear_setup_throttle``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import sqlite3
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from silvasonic.api.auth.crypto import generate_device_id, hash_password, hash_token
+from silvasonic.api.auth.throttle import (
+    ACCOUNT_LIMIT,
+    IP_LIMIT,
+    SETUP_GLOBAL_LIMIT,
+    SETUP_IP_LIMIT,
+    THROTTLE_WINDOW,
+    TRUSTED_DEVICE_MAX_FAILURES,
+    TRUSTED_DEVICE_MAX_PER_USER,
+    TRUSTED_DEVICE_TTL,
+    ThrottleLease,
+    acquire_login_throttle,
+    acquire_setup_throttle,
+    clear_setup_throttle,
+    issue_trusted_device,
+    release_throttle_lease,
+    revoke_user_trusted_devices,
+    verify_trusted_device,
+)
+from silvasonic.api.writes import write
+from silvasonic.apikit.problems import ApiError
+from silvasonic.core.database.models.auth import AuthThrottle, TrustedDevice
+from silvasonic.core.database.models.system import User
+from silvasonic.core.database.session import create_station_engine
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+async def db_pair(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]]:
+    """Fresh SQLite station file at head with writable async engine and sessionmaker."""
+    db_path = tmp_path / "throttle.db"
+    engine = create_station_engine(db_path)
+    writers = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.connect() as conn:
+        await conn.exec_driver_sql("SELECT 1")
+    try:
+        yield db_path, engine, writers
+    finally:
+        await engine.dispose()
+
+
+async def _add_user(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    username: str,
+    role: str = "admin",
+) -> User:
+    pw_hash = await hash_password(f"pw-{secrets.token_hex(12)}")
+    user = User(
+        username=username,
+        password_hash=pw_hash,
+        role=role,
+        active=True,
+        created_at=T0,
+        updated_at=T0,
+    )
+    async with write(writers) as db:
+        db.add(user)
+    return user
+
+
+@pytest.mark.integration
+class TestTrustedDevicesStorageAndLifecycle:
+    """Server-verified SHA-256 trusted_devices lifecycle (ADR-0034 §2, R3)."""
+
+    async def test_issue_verify_expiry_per_user_cap_and_hash_only_storage(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Cookies store only SHA-256 hashes, expire at 365 d, and cap at 32 newest per user."""
+        assert timedelta(days=365) == TRUSTED_DEVICE_TTL
+        assert TRUSTED_DEVICE_MAX_PER_USER == 32
+        db_path, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+        bob = await _add_user(writers, username="bob", role="operator")
+
+        async with write(writers) as db:
+            row, raw_cookie = await issue_trusted_device(db, alice.id, now=T0)
+        assert row.failed_attempts == 0
+        assert row.expires_at == T0 + TRUSTED_DEVICE_TTL
+
+        # Raw cookie never appears in SQLite; only its SHA-256 digest is stored.
+        con = sqlite3.connect(db_path)
+        try:
+            raw_rows = con.execute("SELECT * FROM trusted_devices").fetchall()
+        finally:
+            con.close()
+        assert len(raw_rows) == 1
+        for col in raw_rows[0]:
+            assert raw_cookie not in str(col)
+        assert hash_token(raw_cookie) in raw_rows[0]
+
+        async with writers() as db:
+            # Valid 1 s before expiry; invalid at and after expiry, wrong user, forged, surrogate.
+            assert (
+                await verify_trusted_device(
+                    db, raw_cookie, alice.id, now=T0 + TRUSTED_DEVICE_TTL - timedelta(seconds=1)
+                )
+                == row.token_hash
+            )
+            assert (
+                await verify_trusted_device(db, raw_cookie, alice.id, now=T0 + TRUSTED_DEVICE_TTL)
+                is None
+            )
+            assert await verify_trusted_device(db, raw_cookie, bob.id, now=T0) is None
+            assert await verify_trusted_device(db, raw_cookie, None, now=T0) is None
+            assert await verify_trusted_device(db, generate_device_id(), alice.id, now=T0) is None
+            assert await verify_trusted_device(db, "", alice.id, now=T0) is None
+            assert await verify_trusted_device(db, None, alice.id, now=T0) is None
+            assert (
+                await verify_trusted_device(db, f"{secrets.token_hex(8)}-\ud800", alice.id, now=T0)
+                is None
+            )
+
+        # Per-user cap: issuing 35 devices keeps only the 32 newest for alice.
+        issued_cookies: list[str] = [raw_cookie]
+        for idx in range(1, TRUSTED_DEVICE_MAX_PER_USER + 3):
+            async with write(writers) as db:
+                _, cookie = await issue_trusted_device(
+                    db, alice.id, now=T0 + timedelta(seconds=idx)
+                )
+            issued_cookies.append(cookie)
+
+        async with writers() as db:
+            alice_rows = (
+                (await db.execute(select(TrustedDevice).where(TrustedDevice.user_id == alice.id)))
+                .scalars()
+                .all()
+            )
+            assert len(alice_rows) == TRUSTED_DEVICE_MAX_PER_USER
+            for evicted in issued_cookies[:3]:
+                assert (
+                    await verify_trusted_device(db, evicted, alice.id, now=T0 + timedelta(hours=1))
+                    is None
+                )
+            for kept in issued_cookies[3:]:
+                assert (
+                    await verify_trusted_device(db, kept, alice.id, now=T0 + timedelta(hours=1))
+                    is not None
+                )
+
+        # Revoking alice's trusted devices removes all 32.
+        async with write(writers) as db:
+            revoked = await revoke_user_trusted_devices(db, alice.id)
+        assert revoked == TRUSTED_DEVICE_MAX_PER_USER
+
+
+@pytest.mark.integration
+class TestTrustedDeviceThrottleRules:
+    """Trusted-device exemption, 10-failure revocation, and forged-cookie rejection (Q-7 #3)."""
+
+    async def test_40_forged_cookies_throttle_after_10_and_create_no_device_rows(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """40 failed attempts with 40 random forged cookies hit 429 after 10 (B1-F3 / M3a)."""
+        db_path, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+
+        allowed = 0
+        throttled = 0
+        for idx in range(40):
+            forged = generate_device_id()
+            try:
+                lease = await acquire_login_throttle(
+                    writers,
+                    username="alice",
+                    user_id=alice.id,
+                    device_cookie=forged,
+                    client_ip=None,
+                    now=T0 + timedelta(seconds=idx),
+                )
+                assert lease.trusted_device_used is False
+                allowed += 1
+            except ApiError as exc:
+                assert exc.status == 429
+                assert exc.code == "rate_limited"
+                assert int(exc.headers["Retry-After"]) >= 1
+                throttled += 1
+
+        assert allowed == ACCOUNT_LIMIT == 10
+        assert throttled == 30
+
+        # Zero trusted_devices rows and zero account_device rows in auth_throttle.
+        con = sqlite3.connect(db_path)
+        try:
+            assert con.execute("SELECT COUNT(*) FROM trusted_devices").fetchone()[0] == 0
+            scopes = [r[0] for r in con.execute("SELECT scope FROM auth_throttle").fetchall()]
+            assert scopes == ["account"]
+            # Schema 5 CHECK constraint itself refuses account_device rows.
+            with pytest.raises(sqlite3.IntegrityError):
+                con.execute(
+                    "INSERT INTO auth_throttle (key_hash, scope) VALUES (?, 'account_device')",
+                    ("a" * 64,),
+                )
+        finally:
+            con.close()
+
+    async def test_verified_device_skips_saturated_account_and_ip_and_revokes_on_10th_failure(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Verified device skips saturated buckets; 9 keep trust, 10th deletes, success resets."""
+        assert TRUSTED_DEVICE_MAX_FAILURES == 10
+        _, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+        shared_ip = "10.89.0.1"  # e.g. rootlessport forwarding address
+
+        async with write(writers) as db:
+            _, alice_cookie = await issue_trusted_device(db, alice.id, now=T0)
+
+        # Saturate BOTH alice's shared account bucket (10) AND the shared IP bucket (20)!
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=None,
+                client_ip=shared_ip,
+                now=T0,
+            )
+        for i in range(IP_LIMIT - ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers,
+                username=f"decoy-{i}",
+                user_id=None,
+                device_cookie=None,
+                client_ip=shared_ip,
+                now=T0,
+            )
+
+        # Confirm BOTH untrusted alice AND untrusted other user on shared_ip are now 429!
+        with pytest.raises(ApiError) as acct_exc:
+            await acquire_login_throttle(
+                writers, username="alice", user_id=alice.id, client_ip=None, now=T0
+            )
+        assert acct_exc.value.status == 429
+        with pytest.raises(ApiError) as ip_exc:
+            await acquire_login_throttle(
+                writers, username="fresh-user", user_id=None, client_ip=shared_ip, now=T0
+            )
+        assert ip_exc.value.status == 429
+
+        # 1. Owner's verified device succeeds on the saturated IP + account (M3b)!
+        lease_ok = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=alice_cookie,
+            client_ip=shared_ip,
+            now=T0,
+        )
+        assert lease_ok.trusted_device_used is True
+        await release_throttle_lease(writers, lease_ok, now=T0)
+
+        # 2. Eight consecutive failures keep the row with failed_attempts == 8, then success resets!
+        for expected in range(1, 9):
+            lease = await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=alice_cookie,
+                client_ip=shared_ip,
+                now=T0,
+            )
+            assert lease.trusted_device_used is True
+            async with writers() as db:
+                row = await db.get(TrustedDevice, hash_token(alice_cookie))
+                assert row is not None
+                assert row.failed_attempts == expected
+
+        # 9th attempt succeeds -> resets failed_attempts to 0!
+        lease_recover = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=alice_cookie,
+            client_ip=shared_ip,
+            now=T0,
+        )
+        assert lease_recover.trusted_device_used is True
+        await release_throttle_lease(writers, lease_recover, now=T0)
+        async with writers() as db:
+            row = await db.get(TrustedDevice, hash_token(alice_cookie))
+            assert row is not None
+            assert row.failed_attempts == 0
+
+        # 3. Nine consecutive failures keep trust; the 10th deletes the row (M3c)!
+        for expected in range(1, 10):
+            lease = await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=alice_cookie,
+                client_ip=shared_ip,
+                now=T0,
+            )
+            assert lease.trusted_device_used is True
+            assert lease.trusted_device_deleted is False
+            async with writers() as db:
+                row = await db.get(TrustedDevice, hash_token(alice_cookie))
+                assert row is not None
+                assert row.failed_attempts == expected
+
+        tenth = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=alice_cookie,
+            client_ip=shared_ip,
+            now=T0,
+        )
+        assert tenth.trusted_device_used is True
+        assert tenth.trusted_device_deleted is True
+
+        async with writers() as db:
+            assert await db.get(TrustedDevice, hash_token(alice_cookie)) is None
+
+        # 4. After the row is gone, the same cookie falls back to ordinary buckets -> 429!
+        with pytest.raises(ApiError) as fallback_exc:
+            await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=alice_cookie,
+                client_ip=None,
+                now=T0,
+            )
+        assert fallback_exc.value.status == 429
+
+    async def test_20_parallel_failures_with_valid_device_cookie_delete_row_and_cap_at_10_trusted(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """20 parallel failures with one valid cookie leave no row and <= 10 trusted guesses."""
+        _, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+        async with write(writers) as db:
+            _, alice_cookie = await issue_trusted_device(db, alice.id, now=T0)
+
+        # Saturate alice's account bucket first so any attempt after the 10th gets 429.
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers, username="alice", user_id=alice.id, client_ip=None, now=T0
+            )
+
+        async def _attempt() -> ThrottleLease | ApiError:
+            try:
+                return await acquire_login_throttle(
+                    writers,
+                    username="alice",
+                    user_id=alice.id,
+                    device_cookie=alice_cookie,
+                    client_ip=None,
+                    now=T0,
+                )
+            except ApiError as exc:
+                return exc
+
+        outcomes = await asyncio.gather(*(_attempt() for _ in range(20)))
+        trusted_leases = [
+            o for o in outcomes if isinstance(o, ThrottleLease) and o.trusted_device_used
+        ]
+        rejected = [o for o in outcomes if isinstance(o, ApiError) and o.status == 429]
+
+        assert len(trusted_leases) == TRUSTED_DEVICE_MAX_FAILURES == 10
+        assert len(rejected) == 10
+        async with writers() as db:
+            assert await db.get(TrustedDevice, hash_token(alice_cookie)) is None
+
+
+@pytest.mark.integration
+class TestAtomicThrottleConcurrencyAndBounds:
+    """Atomic check+record concurrency (B1-F10), rotating-username bound (B1-F4), and setup."""
+
+    async def test_20_concurrent_untrusted_attempts_never_exceed_account_cap(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """20 parallel failed guesses against one user allow 10 in 1 BEGIN IMMEDIATE each."""
+        _, engine, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+
+        begin_immediate_count = 0
+
+        def _count_begin(
+            _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: bool
+        ) -> None:
+            nonlocal begin_immediate_count
+            if statement.strip().upper().startswith("BEGIN IMMEDIATE"):
+                begin_immediate_count += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _count_begin)
+        try:
+
+            async def _guess() -> ThrottleLease | ApiError:
+                try:
+                    return await acquire_login_throttle(
+                        writers,
+                        username="alice",
+                        user_id=alice.id,
+                        device_cookie=None,
+                        client_ip=None,
+                        now=T0,
+                    )
+                except ApiError as exc:
+                    return exc
+
+            outcomes = await asyncio.gather(*(_guess() for _ in range(20)))
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _count_begin)
+
+        allowed = [o for o in outcomes if isinstance(o, ThrottleLease)]
+        rejected = [o for o in outcomes if isinstance(o, ApiError) and o.status == 429]
+        assert len(allowed) == ACCOUNT_LIMIT == 10
+        assert len(rejected) == 10
+        # Each of the 20 attempts used exactly 1 BEGIN IMMEDIATE transaction (kills M4).
+        assert begin_immediate_count == 20
+
+    async def test_200_rotating_usernames_stay_bounded_without_enumeration_oracle(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """200 distinct rotating usernames leave <= 64 auth_throttle rows without leaking users."""
+        db_path, _, writers = db_pair
+        alice = await _add_user(writers, username="existing-known-user")
+        async with write(writers) as db:
+            _, alice_cookie = await issue_trusted_device(db, alice.id, now=T0)
+
+        throttled_count = 0
+        for idx in range(200):
+            try:
+                await acquire_login_throttle(
+                    writers,
+                    username=f"rotating-stranger-{idx:03d}",
+                    user_id=None,
+                    device_cookie=None,
+                    client_ip=None,
+                    now=T0,
+                )
+            except ApiError as exc:
+                assert exc.status == 429
+                assert int(exc.headers["Retry-After"]) >= 1
+                throttled_count += 1
+
+        assert throttled_count > 0
+
+        con = sqlite3.connect(db_path)
+        try:
+            total_rows = con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0]
+        finally:
+            con.close()
+        assert total_rows <= 64, f"Unbounded auth_throttle growth: {total_rows} rows"
+
+        # No enumeration oracle: untrusted known user and untrusted unknown user BOTH get 429.
+        with pytest.raises(ApiError) as known_exc:
+            await acquire_login_throttle(
+                writers,
+                username="existing-known-user",
+                user_id=alice.id,
+                device_cookie=None,
+                client_ip=None,
+                now=T0,
+            )
+        with pytest.raises(ApiError) as unknown_exc:
+            await acquire_login_throttle(
+                writers,
+                username="another-unknown-user",
+                user_id=None,
+                device_cookie=None,
+                client_ip=None,
+                now=T0,
+            )
+        assert known_exc.value.status == 429
+        assert unknown_exc.value.status == 429
+        assert known_exc.value.code == unknown_exc.value.code == "rate_limited"
+
+        # Meanwhile alice's verified trusted device STILL succeeds immediately!
+        trusted_lease = await acquire_login_throttle(
+            writers,
+            username="existing-known-user",
+            user_id=alice.id,
+            device_cookie=alice_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert trusted_lease.trusted_device_used is True
+
+    async def test_sliding_window_15m_boundary_and_setup_throttle_limits(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Sliding 15-min window opens at 900 s; __setup__ enforces 20/IP and 30 global."""
+        assert timedelta(minutes=15) == THROTTLE_WINDOW
+        assert SETUP_IP_LIMIT == 20
+        assert SETUP_GLOBAL_LIMIT == 30
+        _, _, writers = db_pair
+
+        # Fill 10 attempts for bob at T0..T0+9s.
+        for sec in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers,
+                username="bob",
+                user_id=None,
+                client_ip=None,
+                now=T0 + timedelta(seconds=sec),
+            )
+        # 1 s before oldest slides out -> 429 with Retry-After: 1.
+        with pytest.raises(ApiError) as before_window:
+            await acquire_login_throttle(
+                writers,
+                username="bob",
+                user_id=None,
+                client_ip=None,
+                now=T0 + THROTTLE_WINDOW - timedelta(seconds=1),
+            )
+        assert before_window.value.status == 429
+        assert before_window.value.headers["Retry-After"] == "1"
+
+        # Exactly at T0 + 15 min -> oldest slid out, 1 new attempt permitted!
+        lease = await acquire_login_throttle(
+            writers, username="bob", user_id=None, client_ip=None, now=T0 + THROTTLE_WINDOW
+        )
+        assert lease.trusted_device_used is False
+
+        # Setup throttle: 20 per IP, 30 global fallback, cleared by clear_setup_throttle.
+        for _ in range(SETUP_IP_LIMIT):
+            await acquire_setup_throttle(writers, client_ip="192.0.2.10", now=T0)
+        with pytest.raises(ApiError) as ip_setup_exc:
+            await acquire_setup_throttle(writers, client_ip="192.0.2.10", now=T0)
+        assert ip_setup_exc.value.status == 429
+
+        # A second IP gets the remaining 10 attempts up to the 30 global cap.
+        for _ in range(SETUP_GLOBAL_LIMIT - SETUP_IP_LIMIT):
+            await acquire_setup_throttle(writers, client_ip="192.0.2.20", now=T0)
+        with pytest.raises(ApiError) as global_setup_exc:
+            await acquire_setup_throttle(writers, client_ip="192.0.2.30", now=T0)
+        assert global_setup_exc.value.status == 429
+
+        # clear_setup_throttle removes setup rows while preserving bob's account row.
+        async with write(writers) as db:
+            cleared = await clear_setup_throttle(db)
+        assert cleared == 3  # global + 2 per-IP setup rows
+        await acquire_setup_throttle(writers, client_ip="192.0.2.10", now=T0)
+        async with writers() as db:
+            remaining_scopes = [
+                r.scope for r in (await db.execute(select(AuthThrottle))).scalars().all()
+            ]
+        assert "account" in remaining_scopes

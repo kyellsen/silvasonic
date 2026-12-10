@@ -9,7 +9,7 @@ from typing import Any
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.types import UTCDateTime
 from silvasonic.core.ids import uuid7
-from sqlalchemy import JSON, ForeignKey, Text, Uuid
+from sqlalchemy import JSON, ForeignKey, Integer, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 
@@ -102,3 +102,19 @@ class SpentSetupCode(Base):
     spent_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
     )
+
+
+class TrustedDevice(Base):
+    """Server-verified trusted browser device token (ADR-0034 §2, Q-7 #3)."""
+
+    __tablename__ = "trusted_devices"
+
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

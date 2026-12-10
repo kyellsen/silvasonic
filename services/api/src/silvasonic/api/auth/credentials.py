@@ -19,6 +19,7 @@ from silvasonic.api.auth.crypto import (
 )
 from silvasonic.api.auth.policy import Principal, authorize_principal
 from silvasonic.api.auth.sessions import revoke_user_sessions
+from silvasonic.api.auth.throttle import revoke_user_trusted_devices
 from silvasonic.api.auth.tokens import revoke_user_tokens
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
@@ -78,6 +79,7 @@ async def change_user_password(
         db_user.updated_at = ts
         sessions_revoked = await revoke_user_sessions(db, user_id, keep_session_id=keep_session_id)
         tokens_revoked = await revoke_user_tokens(db, user_id, now=ts)
+        trusted_devices_revoked = await revoke_user_trusted_devices(db, user_id)
         record_audit(
             db,
             actor_type="user",
@@ -92,6 +94,7 @@ async def change_user_password(
             changes={
                 "sessions_revoked": sessions_revoked,
                 "tokens_revoked": tokens_revoked,
+                "trusted_devices_revoked": trusted_devices_revoked,
             },
             occurred_at=ts,
         )
@@ -138,6 +141,7 @@ async def reset_user_password(
         db_user.updated_at = ts
         sessions_revoked = await revoke_user_sessions(db, user_id, keep_session_id=None)
         tokens_revoked = await revoke_user_tokens(db, user_id, now=ts)
+        trusted_devices_revoked = await revoke_user_trusted_devices(db, user_id)
         record_audit(
             db,
             actor_type=actor.actor_type,
@@ -153,6 +157,7 @@ async def reset_user_password(
                 "username": db_user.username,
                 "sessions_revoked": sessions_revoked,
                 "tokens_revoked": tokens_revoked,
+                "trusted_devices_revoked": trusted_devices_revoked,
             },
             occurred_at=ts,
         )
