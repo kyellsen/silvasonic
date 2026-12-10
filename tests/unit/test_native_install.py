@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -1352,3 +1353,186 @@ class TestNativeInstaller:
         assert out["ok"] is False
         assert out["rolled_back"] is True
         assert (root / "opt" / "silvasonic" / "current").resolve().name == v1_id
+
+    @pytest.mark.parametrize(
+        ("label", "raw_status"),
+        [
+            ("json_array", "[]"),
+            ("json_null", "null"),
+            (
+                "bool_contract_version",
+                json.dumps(
+                    {
+                        "contract_version": True,
+                        "instance_id": "0869-0389-00000001",
+                        "timestamp": 1700000000.0,
+                        "interval_s": 10.0,
+                        "version": "0.13.0+11111111",
+                        "recorder": {"state": "recording"},
+                    }
+                ),
+            ),
+            (
+                "wrong_instance_id",
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "instance_id": "WRONG-INSTANCE",
+                        "timestamp": 1700000000.0,
+                        "interval_s": 10.0,
+                        "version": "0.13.0+11111111",
+                        "recorder": {"state": "recording"},
+                    }
+                ),
+            ),
+            (
+                "non_numeric_interval_s",
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "instance_id": "0869-0389-00000001",
+                        "timestamp": 1700000000.0,
+                        "interval_s": "not-a-number",
+                        "version": "0.13.0+11111111",
+                        "recorder": {"state": "recording"},
+                    }
+                ),
+            ),
+        ],
+    )
+    def test_status_handles_invalid_status_json_via_shared_validator(
+        self, tmp_path: Path, label: str, raw_status: str
+    ) -> None:
+        _ = label
+        root, _ = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        status_file = root / "run" / "silvasonic" / "0869-0389-00000001" / "status.json"
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        status_file.write_text(raw_status, encoding="utf-8")
+
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [sys.executable, str(_INSTALL_SCRIPT), "--root", str(root), "status"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["ok"] is True
+        rec = out["active_recorders"][0]
+        assert rec["status_version"] is None
+        assert rec["state"] is None
+        assert rec.get("status_error")
+
+    def test_verify_restarted_unit_rejects_invalid_contract_interval_and_instance_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("silvasonic_install_c4", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        root, _ = _setup_station_root(tmp_path)
+        unit = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[unit])
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        rel_id = "0.13.0+11111111"
+        bin_path = root / "opt" / "silvasonic" / "releases" / rel_id / "bin" / "silvasonic-recorder"
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        proc_dir = root / "proc" / "5001"
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "exe").symlink_to(bin_path)
+
+        status_file = root / "run" / "silvasonic" / "0869-0389-00000001" / "status.json"
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        env = inst_mod.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+
+        bad_docs = [
+            {
+                "contract_version": True,
+                "instance_id": "0869-0389-00000001",
+                "timestamp": time.time(),
+                "interval_s": 10.0,
+                "version": rel_id,
+            },
+            {
+                "contract_version": 0,
+                "instance_id": "0869-0389-00000001",
+                "timestamp": time.time(),
+                "interval_s": 10.0,
+                "version": rel_id,
+            },
+            {
+                "contract_version": 1,
+                "instance_id": "0869-0389-00000001",
+                "timestamp": time.time(),
+                "interval_s": "ten",
+                "version": rel_id,
+            },
+            {
+                "contract_version": 1,
+                "instance_id": "WRONG-INSTANCE",
+                "timestamp": time.time(),
+                "interval_s": 10.0,
+                "version": rel_id,
+            },
+        ]
+        for bad in bad_docs:
+            status_file.write_text(json.dumps(bad), encoding="utf-8")
+            ok, reason = inst_mod._verify_restarted_unit(
+                root,
+                env,
+                unit,
+                rel_id,
+                before_mtime_ns=0,
+                before_wall_s=time.time() - 5.0,
+                timeout_s=0.05,
+            )
+            assert ok is False, f"expected rejection for {bad}"
+            assert reason != "ok"
+
+    def test_main_outermost_json_error_boundary_on_unhandled_exception(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("silvasonic_install_err", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        def _boom(_args: Any) -> dict[str, Any]:
+            raise RuntimeError("synthetic install crash")
+
+        monkeypatch.setattr(inst_mod, "cmd_status", _boom)
+        code = inst_mod.main(["--root", str(tmp_path), "status"])
+        captured = capsys.readouterr()
+
+        assert code == inst_mod.EXIT_ERROR
+        assert "RuntimeError: synthetic install crash" in captured.err
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert payload["error_type"] == "RuntimeError"
+        assert "synthetic install crash" in payload["error"]
+        assert payload["exit_code"] == inst_mod.EXIT_ERROR
+        assert "exit codes" in inst_mod.build_parser().format_help().lower()
