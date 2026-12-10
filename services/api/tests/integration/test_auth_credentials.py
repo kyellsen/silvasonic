@@ -180,6 +180,35 @@ class TestSessionLifetimesAndStorage:
                 await verify_session(db, raw_b, now=T0 + timedelta(minutes=6))
             assert exc.value.status == 401
 
+    async def test_touch_session_does_not_revive_expired_session(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """touch_session_last_used refuses to extend idle-expired or absolute-expired rows (F5)."""
+        _, _, writers = db_pair
+        user = await _add_user(writers, username="idle-bob", password="fake-session-pass-5678")
+
+        async with write(writers) as db:
+            idle_row, idle_raw = create_session(db, user, now=T0)
+            abs_row, abs_raw = create_session(db, user, now=T0)
+
+        after_idle = T0 + timedelta(days=14, hours=1)
+        async with write(writers) as db:
+            assert await touch_session_last_used(db, idle_row.id, now=after_idle) is False
+
+        async with writers() as db:
+            with pytest.raises(ApiError) as exc:
+                await verify_session(db, idle_raw, now=after_idle + timedelta(minutes=1))
+            assert exc.value.status == 401
+
+        after_abs = T0 + timedelta(days=30, hours=1)
+        async with write(writers) as db:
+            assert await touch_session_last_used(db, abs_row.id, now=after_abs) is False
+
+        async with writers() as db:
+            with pytest.raises(ApiError) as exc:
+                await verify_session(db, abs_raw, now=after_abs + timedelta(minutes=1))
+            assert exc.value.status == 401
+
     async def test_raw_session_and_token_secrets_never_stored_in_sqlite(
         self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
     ) -> None:
