@@ -993,3 +993,67 @@ test("tile headings stay readable and range chips never overflow on custom range
     }
   }
 });
+
+test("bell badge recovers with overview after unreachable and updates when new alerts arrive", async ({
+  page,
+}) => {
+  const secondMic = recorded.microphones.items[1];
+  const criticalAlert = {
+    id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+    code: "recording.stalled",
+    severity: "critical" as const,
+    state: "active" as const,
+    subject: { type: "microphone", id: secondMic?.id ?? "" },
+    params: {},
+    raised_at: "2026-12-05T18:10:00Z",
+  };
+
+  let offline = true;
+  let activeAlerts: (typeof criticalAlert)[] = [criticalAlert];
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/alerts") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: activeAlerts, next_cursor: null }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByTestId("notifications-badge")).toHaveCount(0);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "critical");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+
+  // Clearing alerts hides both strip and badge; a new critical alert raises both again.
+  activeAlerts = [];
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-alerts")).toHaveCount(0);
+  await expect(page.getByTestId("notifications-badge")).toHaveCount(0);
+
+  activeAlerts = [criticalAlert];
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+});
