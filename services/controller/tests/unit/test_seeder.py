@@ -920,6 +920,31 @@ class TestRunAllSeeders:
         for s in sessions[1:]:
             s.commit.assert_awaited_once()
 
+    async def test_run_all_seeders_adds_no_users(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Fresh run_all_seeders() never inserts any User rows (ADR-0034)."""
+        from silvasonic.core.database.models.system import User
+
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        factory, sessions = self._make_session_factory()
+        failed = await run_all_seeders(factory)
+
+        assert failed == []
+        added_models = [call.args[0] for s in sessions for call in s.add.call_args_list]
+        assert not any(isinstance(obj, User) for obj in added_models)
+
 
 # ===================================================================
 # Defaults YAML ↔ Schema Parity (Drift Guard)
@@ -957,6 +982,11 @@ class TestDefaultsYamlParity:
         from silvasonic.core.schemas.settings import SETTINGS_SECTIONS
 
         return dict(SETTINGS_SECTIONS)
+
+    def test_yaml_has_no_auth_section(self) -> None:
+        """defaults.yml must not contain a legacy auth section (ADR-0034)."""
+        defaults = self._load_real_defaults()
+        assert "auth" not in defaults
 
     def test_yaml_keys_covered_by_schema_map(self) -> None:
         """Every config key in defaults.yml (except 'auth') has a schema_map entry."""

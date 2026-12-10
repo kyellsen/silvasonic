@@ -130,6 +130,21 @@ class TestSettingsDefaultsMatchYaml:
         """Every YAML section has a schema and vice versa."""
         assert set(defaults) == set(self.SCHEMAS)
 
+    def test_no_auth_or_default_credential_keys(self, defaults: dict[str, Any]) -> None:
+        """config/defaults.yml ships without auth or default-credential keys (ADR-0034)."""
+        assert "auth" not in defaults
+        forbidden = {"default_username", "default_password"}
+
+        def _collect_keys(mapping: dict[str, Any]) -> set[str]:
+            found: set[str] = set()
+            for key, value in mapping.items():
+                found.add(str(key))
+                if isinstance(value, dict):
+                    found.update(_collect_keys(value))
+            return found
+
+        assert forbidden.isdisjoint(_collect_keys(defaults))
+
     @pytest.mark.parametrize("section", list(SCHEMAS))
     def test_values(self, defaults: dict[str, Any], section: str) -> None:
         """YAML values equal the schema defaults; station.id is left to the seeder."""

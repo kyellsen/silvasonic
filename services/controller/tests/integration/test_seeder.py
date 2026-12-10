@@ -299,6 +299,53 @@ class TestRunAllSeedersIntegration:
         assert user_count >= 1, "users should have at least 1 row"
         assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
 
+    async def test_run_all_seeders_leaves_users_table_empty(
+        self,
+        station_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """run_all_seeders() seeds defaults, profiles and modules with zero users (ADR-0034)."""
+        from silvasonic.controller.seeder import run_all_seeders
+
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(
+            engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+
+        failed = await run_all_seeders(session_factory)
+
+        async with session_factory() as session:
+            settings_count = (
+                await session.execute(text("SELECT count(*) FROM settings"))
+            ).scalar_one()
+            profile_count = (
+                await session.execute(text("SELECT count(*) FROM microphone_profiles"))
+            ).scalar_one()
+            user_count = (await session.execute(text("SELECT count(*) FROM users"))).scalar_one()
+            modules = dict((await session.execute(text("SELECT id, enabled FROM modules"))).all())
+
+        await engine.dispose()
+
+        assert failed == []
+        assert settings_count >= 1
+        assert profile_count >= 1
+        assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
+        assert user_count == 0, "fresh seeding must create zero users (ADR-0034)"
+
 
 @pytest.mark.integration
 class TestRunAllSeedersCloudSync:
