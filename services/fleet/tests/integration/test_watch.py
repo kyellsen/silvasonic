@@ -915,40 +915,6 @@ class TestHistory:
         assert await _count(sessions, models.DailyCount) == days_reported > 0
         assert await _count(sessions, models.Alert) == 1
 
-    async def test_resolved_alerts_older_than_history_are_pruned_while_active_and_recent_stay(
-        self,
-        client: httpx.AsyncClient,
-        fleet: Fleet,
-        sessions: Sessions,
-        clock: FakeClock,
-        watch: Watch,
-    ) -> None:
-        """Resolved alerts older than 90 days are deleted; newer resolved and active ones stay."""
-        station = await fleet.add("Garten Nord")
-        # Raise and resolve an alert on day 0
-        clock.advance(minutes=15)
-        await watch.run_once()
-        clock.advance(minutes=5)
-        await fleet.report(station)
-        await watch.run_once()
-        # Advance 50 days, raise and resolve a second alert (will be 41 days old at day 91)
-        clock.advance(days=50)
-        await fleet.report(station)
-        clock.advance(minutes=15)
-        await watch.run_once()
-        clock.advance(minutes=5)
-        await fleet.report(station)
-        await watch.run_once()
-        # Advance 41 more days (day 91 total): first resolved alert is >90d old, second is ~41d old,
-        # and station becomes silent again (active alert).
-        clock.advance(days=41)
-        await watch.run_once()
-
-        alerts = await _alerts(client)
-        assert len(alerts) == 2
-        assert sorted(alert["state"] for alert in alerts) == ["active", "resolved"]
-        assert await _count(sessions, models.Alert) == 2
-
     async def test_resolved_alerts_survive_prune_after_400_days_while_old_samples_go(
         self,
         client: httpx.AsyncClient,
