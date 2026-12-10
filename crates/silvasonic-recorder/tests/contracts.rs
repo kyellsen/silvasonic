@@ -446,3 +446,37 @@ fn segment_name_vectors_produce_and_parse_every_row() {
         );
     }
 }
+
+#[test]
+fn d2_timestamp_parsers_reject_multibyte_utf8_at_every_position_without_panicking() {
+    use silvasonic_recorder::clock::parse_rfc3339_unix_secs;
+    use silvasonic_recorder::contracts::parse_rfc3339_utc_to_unix_ns;
+
+    let mut hostile: Vec<String> = vec!["2027-01-01T06:30:0éZ".to_string()];
+    for template in ["2027-01-01T06:30:00Z", "2027-01-01T06:30:00+02:00"] {
+        let chars: Vec<char> = template.chars().collect();
+        for pos in 0..chars.len() {
+            for repl in ['é', '€'] {
+                let mut mutated = chars.clone();
+                mutated[pos] = repl;
+                hostile.push(mutated.into_iter().collect());
+            }
+        }
+    }
+
+    for ts in &hostile {
+        assert!(
+            parse_rfc3339_utc_to_unix_ns(ts).is_err(),
+            "parse_rfc3339_utc_to_unix_ns must return Err for '{ts}'"
+        );
+        assert!(
+            parse_rfc3339_unix_secs(ts).is_none(),
+            "parse_rfc3339_unix_secs must return None for '{ts}'"
+        );
+        let stem = format!("{}_10s_1a2b3c4d_00000000", ts.replace(':', "-"));
+        assert!(
+            parse_segment_stem(&stem).is_err(),
+            "parse_segment_stem must return Err for '{stem}'"
+        );
+    }
+}
