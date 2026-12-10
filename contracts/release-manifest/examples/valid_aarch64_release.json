@@ -1,0 +1,70 @@
+{
+  "contract_version": 1,
+  "version": "0.13.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "built_at": "2026-12-18T12:00:00Z",
+  "target_arch": "aarch64",
+  "target_os": "debian-13",
+  "min_schema_version": 2,
+  "contracts": {
+    "recorder-config": "1.0.0",
+    "service-status": "1.0.0",
+    "segment-journal": "1.0.0",
+    "release-manifest": "1.0.0",
+    "fleet-report": "1.0.0"
+  },
+  "artifacts": [
+    {
+      "path": "bin/silvasonic-recorder",
+      "kind": "binary",
+      "size_bytes": 3842048,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "executable": true
+    },
+    {
+      "path": "venv/bin/python",
+      "kind": "python_env",
+      "size_bytes": 16384,
+      "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "executable": true
+    },
+    {
+      "path": "deploy/systemd/silvasonic-recorder@.service",
+      "kind": "systemd_unit",
+      "size_bytes": 1642,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "executable": false
+    },
+    {
+      "path": "deploy/udev/90-silvasonic-recorder.rules",
+      "kind": "udev_rule",
+      "size_bytes": 512,
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "executable": false
+    },
+    {
+      "path": "share/openapi.yaml",
+      "kind": "contract",
+      "size_bytes": 132040,
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "executable": false
+    },
+    {
+      "path": "web/index.html",
+      "kind": "web_bundle",
+      "size_bytes": 2048,
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "executable": false
+    }
+  ],
+  "models": [
+    {
+      "id": "birdnet-2.4-weights",
+      "path": "birdnet/v2.4/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
+      "source_url": "https://zenodo.org/records/15050749/files/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
+      "size_bytes": 51200000,
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "license": "CC-BY-NC-SA-4.0"
+    }
+  ]
+}

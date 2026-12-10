@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "segment": "2027-01-01T06-30-20Z_10s_1a2b3c4d_00000002",
+  "run_id": "1a2b3c4d",
+  "sequence": 2,
+  "started_at": "2027-01-01T06:30:20Z",
+  "clock_synced": true,
+  "frames_lost_before": 0,
+  "files": {
+    "raw": {
+      "name": "2027-01-01T06-30-20Z_10s_1a2b3c4d_00000002.flac",
+      "sample_rate_hz": 384000,
+      "channels": 1,
+      "frames": 3840000,
+      "size_bytes": 3915000,
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "future_peak_dbfs": -18.4
+    },
+    "future_aux_stream": {
+      "note": "Readers within major version 1 ignore unknown nested keys (B-2)"
+    }
+  }
+}

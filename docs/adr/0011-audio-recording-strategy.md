@@ -1,6 +1,8 @@
 # ADR-0011: Audio Recording Strategy (Raw vs Processed)
 
-> **Status:** Accepted (amended 2026-03-30) • **Date:** 2026-01-31
+> **Status:** Accepted (amended 2026-03-30; amended 2026-12-10 by [ADR-0042](0042-native-units-rust-first.md) and ADR-0051 *Native Rust Recorder Binary & FLAC-First Storage*) • **Date:** 2026-01-31
+>
+> **Amended 2026-12-10 ([ADR-0042](0042-native-units-rust-first.md), B-1):** The Dual Stream Architecture (`raw` and optional `processed`) and segment naming stay in force; local storage format moves from WAV to **FLAC** (both streams, one channel per capsule) under **ADR-0051** (*Native Rust Recorder Binary & FLAC-First Storage*, authored on the Recorder's branch; storage part accepted 2026-12-10; CPU figures stay marked unverified until measured during the Stage 1 soak).
 
 > **NOTE:** The `processor` (v0.5.0) is implemented. The `uploader` has been archived as a standalone service and is being integrated into the Processor as a Cloud-Sync-Worker (v0.6.0). References to `birdnet`, `batdetect`, or `weather` refer to planned services.
 

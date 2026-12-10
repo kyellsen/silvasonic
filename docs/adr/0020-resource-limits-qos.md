@@ -1,6 +1,8 @@
 # ADR-0020: Resource Limits & QoS — Protecting Data Capture Integrity
 
-> **Status:** Accepted • **Date:** 2026-02-21
+> **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-02-21
+>
+> The 4 GB Raspberry Pi 5 memory budget and OOM priority hierarchy remain in force, moving from Podman container flags to systemd unit directives (`MemoryHigh`, `MemoryMax`, `CPUWeight`, `IOWeight`, `OOMScoreAdjust`, `Nice`) with real negative `OOMScoreAdjust=-999` under [ADR-0042](0042-native-units-rust-first.md).
 
 ## 1. Context & Problem
 

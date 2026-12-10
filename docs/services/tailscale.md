@@ -69,7 +69,7 @@
 *   **Build:** Upstream Docker Hub image — no custom Containerfile needed
 
 > [!NOTE]
-> Tailscale is **not a Python service** — it has no `pyproject.toml`, no `SilvaService`, and does not publish Redis heartbeats. The container details above reflect the earlier container plan. **TO-BE:** stations are to run native systemd units without containers (v0.13.0; ADR-0042, to be written), which points to Tailscale on the host; that decision is part of v0.12.0. The Service Blueprint does not apply.
+> Tailscale is **not a Python service** — it has no `pyproject.toml`, no `SilvaService`, and does not publish Redis heartbeats. The container details above reflect the earlier container plan. **TO-BE:** stations run native systemd units without containers (v0.13.0; [ADR-0042](../adr/0042-native-units-rust-first.md)), which points to Tailscale on the host; that decision is part of v0.12.0. The Service Blueprint does not apply.
 
 ## 7. Open Questions & Future Ideas
 

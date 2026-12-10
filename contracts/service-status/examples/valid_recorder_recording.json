@@ -1,0 +1,45 @@
+{
+  "contract_version": 1,
+  "service": "recorder",
+  "instance_id": "0869-0389-00000000CAFE",
+  "timestamp": 1798785000.125,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "recorder": {
+        "healthy": true,
+        "details": "recording",
+        "required": true
+      },
+      "disk_space": {
+        "healthy": true,
+        "details": "69% free",
+        "required": false
+      }
+    }
+  },
+  "activity": "recording",
+  "meta": {
+    "resources": {
+      "cpu_percent": 3.4,
+      "memory_mb": 28.5,
+      "num_threads": 4
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0+01234567",
+  "recorder": {
+    "state": "recording",
+    "reason": null,
+    "detail": null,
+    "start_count": 1,
+    "frames_dropped": 0,
+    "segments_promoted": 420,
+    "config_revision": 3,
+    "profile_slug": "ultramic_384_evo",
+    "clock_synchronized": true,
+    "last_segment_at": "2027-01-01T06:29:50Z",
+    "level_dbfs": -24.5
+  }
+}

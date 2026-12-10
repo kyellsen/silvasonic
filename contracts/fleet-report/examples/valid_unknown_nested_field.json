@@ -1,0 +1,68 @@
+{
+  "protocol_version": 1,
+  "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e71",
+  "sent_at": "2027-01-01T06:34:02Z",
+  "dropped_count": 0,
+  "station": {
+    "id": "0193a000-0000-7000-8000-000000000001",
+    "name": "Meadow North",
+    "location": null,
+    "timezone": "UTC",
+    "language": "en",
+    "software": {
+      "version": "0.13.0",
+      "api_version": "1.0.0-draft.1",
+      "future_release_channel": "stable"
+    },
+    "hardware": {
+      "model": "Raspberry Pi 5 Model B Rev 1.0",
+      "architecture": "aarch64",
+      "serial_number": null
+    },
+    "created_at": "2026-12-20T10:00:00Z",
+    "future_site_tag": "meadow"
+  },
+  "status": {
+    "state": "ok",
+    "time": "2027-01-01T06:34:01Z",
+    "clock": {
+      "synced": true
+    },
+    "uptime_s": 864000,
+    "resources": {
+      "cpu_percent": 12.5,
+      "cpu_count": 4,
+      "memory_total_bytes": 4294967296,
+      "memory_used_bytes": 1153433600,
+      "temperature_c": 41.2
+    },
+    "storage": {
+      "total_bytes": 256000000000,
+      "used_bytes": 76800000000,
+      "free_bytes": 179200000000,
+      "used_percent": 30.0,
+      "retention_level": "normal"
+    },
+    "recording": {
+      "recording_count": 1,
+      "expected_count": 1,
+      "last_segment_at": "2027-01-01T06:33:50Z"
+    },
+    "analysis": {
+      "pending_count": 0
+    },
+    "sync": {
+      "state": "idle",
+      "pending_count": 0
+    },
+    "alerts": {
+      "critical_count": 0,
+      "warning_count": 0
+    },
+    "components": [],
+    "future_status_metric": 1
+  },
+  "microphones": null,
+  "storage": null,
+  "detection_timeline": null
+}
