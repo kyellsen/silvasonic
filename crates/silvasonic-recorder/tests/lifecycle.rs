@@ -789,120 +789,6 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
 }
 
 #[test]
-fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
-    let tmp = tempfile::tempdir().unwrap();
-    let data_root = tmp.path().join("data");
-    let runtime = tmp.path().join("run");
-    let sysfs = tmp.path().join("sys");
-    fs::create_dir_all(&data_root).unwrap();
-    fs::create_dir_all(&runtime).unwrap();
-
-    let notify_path = tmp.path().join("a1-notify.sock");
-    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
-    notify_sock.set_nonblocking(true).unwrap();
-
-    let id = "0869-0389-00000000A1A1";
-    let serial = "00000000A1A1";
-    create_fake_usb_card(&sysfs, 0, "1-3.1", "0869", "0389", Some(serial));
-
-    // Pre-populate a valid FLAC file and its pending_sync marker before start
-    let ws = data_root.join("recorder/a1-ws");
-    fs::create_dir_all(ws.join("data/raw")).unwrap();
-    fs::create_dir_all(ws.join(".buffer/pending_sync/raw")).unwrap();
-    let seg_name = "2027-01-01T06-30-00Z_1s_a1a1a1a1_00000000.flac";
-    let raw_file = ws.join("data/raw").join(seg_name);
-    let mut enc = silvasonic_recorder::ffi_flac::FlacEncoder::create(
-        &raw_file,
-        48_000,
-        1,
-        16,
-        1,
-        48_000,
-        &[("SILVASONIC_STARTED_AT", "2027-01-01T06:30:00Z")],
-    )
-    .unwrap();
-    enc.write_interleaved(&vec![1000i32; 48_000]).unwrap();
-    enc.finish().unwrap();
-    let marker = ws.join(".buffer/pending_sync/raw").join(seg_name);
-    fs::write(&marker, b"").unwrap();
-
-    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
-    write_atomic_json(
-        &cfg_path,
-        &make_usb_config(id, 1, "a1-ws", serial, 0.0, 10.0),
-    );
-
-    // Delay the background sync checker by 1.5 s so this test PROVES READY=1 and
-    // state=recording happen BEFORE pending_sync verification completes (Finding 10).
-    let mut proc_guard = ChildGuard::new(
-        Command::new(bin_path())
-            .args([
-                "run",
-                "--instance",
-                id,
-                "--config",
-                cfg_path.to_str().unwrap(),
-            ])
-            .env("SILVASONIC_DATA_ROOT", &data_root)
-            .env("SILVASONIC_RUNTIME_PATH", &runtime)
-            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
-            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
-            .env("SILVASONIC_RECORDER_TEST_SYNC_CHECK_DELAY_MS", "1500")
-            .env("NOTIFY_SOCKET", &notify_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-
-    let st_rec = wait_for_status(&runtime, id, Duration::from_secs(3), |d| {
-        d.recorder
-            .as_ref()
-            .is_some_and(|r| r.state == RecorderState::Recording)
-    });
-    let msgs = drain_notify_messages(&notify_sock);
-    assert!(
-        msgs.iter().any(|m| m.contains("READY=1")),
-        "READY=1 must arrive before pending_sync verification completes: {msgs:?}"
-    );
-    assert!(
-        marker.exists(),
-        "A-1 proof: marker must STILL exist on disk when capture enters Recording (sync check delayed 1.5 s)"
-    );
-    assert_eq!(
-        st_rec.meta["recording"]["pending_sync_files"].as_u64(),
-        Some(1),
-        "status must report pending_sync_files=1 while background checker is still running"
-    );
-
-    // Background low-priority sync checker then clears the marker without interrupting capture.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while marker.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        !marker.exists(),
-        "A-1 background sync checker should clear pre-existing pending_sync marker"
-    );
-    wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
-        d.recorder
-            .as_ref()
-            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 2)
-            && d.meta["recording"]["pending_sync_files"].as_u64() == Some(0)
-    });
-
-    proc_guard.send_sigterm();
-    assert_eq!(
-        proc_guard
-            .wait_with_timeout(Duration::from_secs(5))
-            .unwrap()
-            .code(),
-        Some(0)
-    );
-}
-
-#[test]
 fn n5_measure_config_change_audio_gap_with_default_2s_poll() {
     use silvasonic_recorder::contracts::{
         parse_rfc3339_utc_to_unix_ns, parse_segment_journal_entry,
@@ -3136,15 +3022,12 @@ fn r11_4_standby_sends_two_watchdog_pings_without_ever_recording() {
     let deadline = Instant::now() + Duration::from_millis(1500);
     let mut buf = [0u8; 256];
     while Instant::now() < deadline && wd_pings < 2 {
-        match notify_sock.recv(&mut buf) {
-            Ok(n) => {
-                let s = String::from_utf8_lossy(&buf[..n]).to_string();
-                if s.lines().any(|l| l == "WATCHDOG=1") {
-                    wd_pings += 1;
-                }
-                msgs.push(s);
+        if let Ok(n) = notify_sock.recv(&mut buf) {
+            let s = String::from_utf8_lossy(&buf[..n]).to_string();
+            if s.lines().any(|l| l == "WATCHDOG=1") {
+                wd_pings += 1;
             }
-            Err(_) => {}
+            msgs.push(s);
         }
     }
 

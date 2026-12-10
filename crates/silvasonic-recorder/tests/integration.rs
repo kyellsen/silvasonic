@@ -20,7 +20,6 @@ use silvasonic_recorder::ffi_flac::FlacEncoder;
 use silvasonic_recorder::pipeline::{run_pipeline_once, run_pipeline_once_with_hooks};
 use silvasonic_recorder::stats::RecordingStats;
 use silvasonic_recorder::status::StatusTracker;
-use silvasonic_recorder::sync_check::snapshot_pending_sync_markers;
 use silvasonic_recorder::wav::read_wav_file;
 
 fn bin_path() -> &'static str {
@@ -1745,7 +1744,6 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
         .env("SILVASONIC_DATA_ROOT", &data_root)
         .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
         .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
         .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1788,8 +1786,8 @@ fn rev2_f1_binary_must_exit_nonzero_on_readonly_processed_dir() {
         .map(|rd| rd.flatten().count())
         .unwrap_or(0);
     assert!(
-        leftover_parts <= 1,
-        "orphan buffer parts must remain bounded to <= 1, got {leftover_parts}"
+        leftover_parts <= 2,
+        "orphan buffer parts must remain bounded to <= 2 (failed seg + at most 1 open seg during async mover rename), got {leftover_parts}"
     );
 }
 
@@ -2317,124 +2315,6 @@ fn c1_damaged_middle_flac_rescue_preserves_timeline_reports_warning_status_and_t
 }
 
 #[test]
-fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
-    // End-to-end C-2 + A-1 test:
-    // 1. Pre-start snapshot counts files marked in `.buffer/pending_sync/{raw,processed}/`
-    //    under `meta.recording.pending_sync_files`.
-    // 2. Native Recorder verifies marked files in place on the low-priority A-1 background
-    //    thread after capture starts, rescues a marked truncated FLAC with a full-length
-    //    STREAMINFO header (passing `flac -t`), clears its marker so `pending_sync_files`
-    //    drops to 0, and leaves an unmarked corrupt file untouched.
-    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    let data_root = dir.path().join("data-root");
-    let rt = dir.path().join("rt");
-    std::fs::create_dir_all(&data_root).unwrap();
-    std::fs::create_dir(&rt).expect("create rt");
-    let ws = data_root.join("recorder/ws-c2");
-    init_workspace(&ws).expect("init ws");
-    let cfg_path =
-        write_native_test_config(&data_root, "mic-c2", "ws-c2", 48_000, false, 1, 1.0, 10.0);
-
-    let sr = 48_000u32;
-    let total_frames = u64::from(sr) * 4;
-    let src_full = dir.path().join("full4s.flac");
-    let samples: Vec<i32> = (0..total_frames)
-        .map(|i| i32::from(mock_sine_sample_i16(i, sr)))
-        .collect();
-    {
-        let mut enc = FlacEncoder::create(
-            &src_full,
-            sr,
-            1,
-            16,
-            5,
-            total_frames,
-            &[
-                ("SILVASONIC_STREAM", "raw"),
-                ("SILVASONIC_RUN_ID", "2b3c4d5e"),
-                ("SILVASONIC_SEQ", "0"),
-                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
-                ("SILVASONIC_CLOCK_SYNCED", "true"),
-            ],
-        )
-        .unwrap();
-        enc.write_interleaved(&samples).unwrap();
-        enc.finish().unwrap();
-    }
-
-    let mut trunc = std::fs::read(&src_full).unwrap();
-    trunc[26..42].fill(0); // zero MD5, STREAMINFO still claims 4 s
-    trunc.truncate(trunc.len() / 2);
-
-    let marked_name = "2026-12-10T10-00-00Z_4s_2b3c4d5e_00000000.flac";
-    let unmarked_name = "2026-12-10T10-00-04Z_4s_2b3c4d5e_00000001.flac";
-    let marked_path = ws.join("data/raw").join(marked_name);
-    let unmarked_path = ws.join("data/raw").join(unmarked_name);
-    std::fs::write(&marked_path, &trunc).unwrap();
-    std::fs::write(&unmarked_path, &trunc).unwrap();
-
-    let marker_dir = ws.join(".buffer/pending_sync/raw");
-    std::fs::create_dir_all(&marker_dir).unwrap();
-    let marker = marker_dir.join(marked_name);
-    std::fs::write(&marker, b"").unwrap();
-
-    // Before background check runs, live workspace marker count must report pending_sync_files == 1.
-    let pre_markers = snapshot_pending_sync_markers(&ws);
-    assert_eq!(pre_markers.len(), 1);
-    let tracker = StatusTracker::new("mic-c2".to_string(), 1);
-    tracker.sync_pending_sync_files_from_workspace(&ws);
-    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-    let beat_before = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
-    let beat_val = serde_json::to_value(&beat_before).unwrap();
-    assert_eq!(
-        beat_val["meta"]["recording"]["pending_sync_files"].as_u64(),
-        Some(1),
-        "status must count files still marked in pending_sync: {beat_val}"
-    );
-
-    // Run real binary (real-time 1 s oneshot so A-1 background thread finishes verification).
-    let out = Command::new(bin_path())
-        .args([
-            "run",
-            "--instance",
-            "mic-c2",
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-        .env("SILVASONIC_DATA_ROOT", &data_root)
-        .env("SILVASONIC_RUNTIME_PATH", &rt)
-        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
-        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
-        .output()
-        .expect("spawn recorder for C-2");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "recorder failed:\n{stdout}");
-
-    assert!(!marker.exists(), "marker must be cleared after rescue");
-    verify_flac_with_cli(&marked_path);
-    assert_eq!(
-        std::fs::read(&unmarked_path).unwrap(),
-        trunc,
-        "unmarked corrupt file in data/raw must remain untouched"
-    );
-    assert!(
-        stdout.contains("\"event\":\"workspace.pending_sync_rescued\""),
-        "expected workspace.pending_sync_rescued warning log:\n{stdout}"
-    );
-
-    let status_text =
-        std::fs::read_to_string(rt.join("mic-c2/status.json")).expect("status.json exists");
-    let status: serde_json::Value = serde_json::from_str(&status_text).unwrap();
-    assert_eq!(
-        status["meta"]["recording"]["pending_sync_files"].as_u64(),
-        Some(0),
-        "pending_sync_files must drop to 0 once marked file is rescued: {status}"
-    );
-}
-
-#[test]
 fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
     // Reproduces rev3-F2 under N-6/N-8: with heartbeat_interval_s=10.0, a fatal writer
     // failure shortly after a healthy status tick must immediately flush the final
@@ -2541,94 +2421,6 @@ fn rev3_f2_fatal_watchdog_exit_flushes_final_status_json_immediately() {
             .as_str()
             .is_some_and(|s| !s.is_empty()),
         "final status.json must include detail: {final_status}"
-    );
-}
-
-#[test]
-fn finding3_pending_sync_files_decrements_when_live_debt_sync_completes() {
-    use silvasonic_recorder::durable::DurableMover;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    let ws = dir.path();
-    init_workspace(ws).unwrap();
-
-    let part = ws.join(".buffer/raw/f3f3f3f3_00000000.part.flac");
-    std::fs::write(&part, b"dummy-audio-bytes").unwrap();
-
-    // Block file fsync until released so promote() times out (`!outcome.durable`) and creates
-    // a real `.buffer/pending_sync/raw/<name>` marker handled by DurableMover's debt worker.
-    let release = Arc::new(AtomicBool::new(false));
-    let rel_bg = Arc::clone(&release);
-    let mover = DurableMover::with_sync_fn(
-        "raw",
-        Duration::from_millis(40),
-        8,
-        Arc::new(move |_p: &Path, is_dir: bool| {
-            if !is_dir {
-                while !rel_bg.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(10));
-                }
-            }
-            Ok(())
-        }),
-    );
-
-    let final_name = "2027-01-01T06-30-00Z_1s_f3f3f3f3_00000000.flac";
-    let outcome = mover
-        .promote(&part, &ws.join("data/raw"), final_name)
-        .expect("promote succeeds via debt path");
-    assert!(!outcome.durable, "must enter pending_sync debt path");
-
-    let tracker = Arc::new(StatusTracker::new("mic-debt".to_string(), 1));
-    let stats = Arc::new(RecordingStats::new(0.0, 3600.0));
-    tracker.inc_pending_sync_files();
-    let during = serde_json::to_value(tracker.build_status_doc(
-        &stats,
-        json!({}),
-        1_798_785_000.0,
-        true,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(during["meta"]["recording"]["pending_sync_files"], 1);
-
-    // Allow DurableMover's debt worker to finish syncing and unlink the marker on disk.
-    release.store(true, Ordering::Release);
-    assert!(mover.wait_idle(Duration::from_secs(3)));
-    assert!(
-        !ws.join(".buffer/pending_sync/raw")
-            .join(final_name)
-            .exists(),
-        "DurableMover debt worker must unlink marker once sync succeeds"
-    );
-
-    // Next real promotion in the pipeline must reconcile `pending_sync_files` against
-    // `.buffer/pending_sync/` so the counter drops back to 0 instead of drifting upward forever.
-    let mut cfg = RecorderConfig::default();
-    cfg.workspace = ws.to_path_buf();
-    cfg.mock_source = true;
-    cfg.fast_mock = true;
-    cfg.sample_rate_hz = 48_000;
-    cfg.capture_channels = 1;
-    cfg.output_channels = 1;
-    cfg.segment_duration_s = 1;
-    cfg.oneshot_segments = Some(1);
-    cfg.processed_enabled = false;
-    let stop = Arc::new(AtomicBool::new(false));
-    run_pipeline_once(&cfg, &tracker, &stats, &stop).expect("pipeline run");
-
-    let after = serde_json::to_value(tracker.build_status_doc(
-        &stats,
-        json!({}),
-        1_798_785_002.0,
-        true,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(
-        after["meta"]["recording"]["pending_sync_files"], 0,
-        "pending_sync_files must drop back to 0 once DurableMover completes debt sync"
     );
 }
 

@@ -64,7 +64,9 @@ struct StatusInner {
     ring_fill_pct: f64,
     ring_overruns: u64,
     dropped_gap_markers: u64,
-    pending_sync_files: u64,
+    next_awaiting_ticket: u64,
+    awaiting_promotion: BTreeMap<u64, Instant>,
+    failed_syncs: u64,
     rescued_damaged_segments: u64,
     rescued_replaced_frames: u64,
     rescued_replaced_ms: u64,
@@ -97,7 +99,9 @@ impl StatusTracker {
                 ring_fill_pct: 0.0,
                 ring_overruns: 0,
                 dropped_gap_markers: 0,
-                pending_sync_files: 0,
+                next_awaiting_ticket: 1,
+                awaiting_promotion: BTreeMap::new(),
+                failed_syncs: 0,
                 rescued_damaged_segments: 0,
                 rescued_replaced_frames: 0,
                 rescued_replaced_ms: 0,
@@ -233,34 +237,49 @@ impl StatusTracker {
         g.active_workspace.clone()
     }
 
-    pub fn pending_sync_files(&self) -> u64 {
+    /// Record a closed segment handed to a mover and awaiting promotion into `data/` (R9).
+    /// Returns a ticket id to pass to [`complete_awaiting_promotion`] once the mover finishes with it.
+    pub fn register_awaiting_promotion(&self) -> u64 {
+        self.register_awaiting_promotion_at(Instant::now())
+    }
+
+    pub fn register_awaiting_promotion_at(&self, enqueued_at: Instant) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = g.next_awaiting_ticket;
+        g.next_awaiting_ticket = g.next_awaiting_ticket.wrapping_add(1).max(1);
+        g.awaiting_promotion.insert(ticket, enqueued_at);
+        ticket
+    }
+
+    /// Remove a previously registered awaiting-promotion ticket once the mover has promoted
+    /// or finished handling that segment (R9).
+    pub fn complete_awaiting_promotion(&self, ticket: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.awaiting_promotion.remove(&ticket);
+    }
+
+    /// Clear all awaiting-promotion tickets (e.g. when entering a new workspace).
+    pub fn clear_awaiting_promotion(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.awaiting_promotion.clear();
+    }
+
+    /// Current number of closed segments awaiting promotion into `data/` (R9).
+    pub fn awaiting_promotion_count(&self) -> u64 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending_sync_files
+        g.awaiting_promotion.len() as u64
     }
 
-    pub fn set_pending_sync_files(&self, count: u64) {
+    /// Increment the monotonic count of failed syncs since process start (R5 / R9).
+    pub fn inc_failed_syncs(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending_sync_files = count;
+        g.failed_syncs = g.failed_syncs.saturating_add(1);
     }
 
-    /// Reconcile `pending_sync_files` against the live `.buffer/pending_sync/` directory count.
-    ///
-    /// Must NOT be called on the exit path (A-2 forbids directory scans during shutdown).
-    pub fn sync_pending_sync_files_from_workspace(&self, workspace: &Path) -> u64 {
-        let count = crate::durable::count_pending_sync_markers(workspace);
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending_sync_files = count;
-        count
-    }
-
-    pub fn inc_pending_sync_files(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending_sync_files = g.pending_sync_files.saturating_add(1);
-    }
-
-    pub fn dec_pending_sync_files(&self) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.pending_sync_files = g.pending_sync_files.saturating_sub(1);
+    /// Total count of failed syncs since process start (R9).
+    pub fn failed_syncs(&self) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.failed_syncs
     }
 
     pub fn set_level_dbfs(&self, level_dbfs: Option<f64>) {
@@ -342,6 +361,11 @@ impl StatusTracker {
                 (snap_now.saturating_duration_since(t).as_secs_f64() * 10.0).round() / 10.0
             })
         });
+        let awaiting_promotion = snap.awaiting_promotion.len() as u64;
+        let oldest_awaiting_promotion_s =
+            snap.awaiting_promotion.values().min().map(|t| {
+                (snap_now.saturating_duration_since(*t).as_secs_f64() * 10.0).round() / 10.0
+            });
 
         let segments_promoted = stats_snap.total_promoted;
         let overruns = stats_snap.total_overruns;
@@ -402,10 +426,12 @@ impl StatusTracker {
         recording_meta.insert("ring_fill_pct".to_string(), json!(snap.ring_fill_pct));
         recording_meta.insert("short_segments".to_string(), short_segments);
         recording_meta.insert("not_durable_promotions".to_string(), json!(not_durable));
+        recording_meta.insert("awaiting_promotion".to_string(), json!(awaiting_promotion));
         recording_meta.insert(
-            "pending_sync_files".to_string(),
-            json!(snap.pending_sync_files),
+            "oldest_awaiting_promotion_s".to_string(),
+            json!(oldest_awaiting_promotion_s),
         );
+        recording_meta.insert("failed_syncs".to_string(), json!(snap.failed_syncs));
         recording_meta.insert(
             "rescued_damaged_segments".to_string(),
             json!(snap.rescued_damaged_segments),

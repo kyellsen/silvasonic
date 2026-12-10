@@ -8,28 +8,17 @@ use crate::contracts::{
 use crate::ffi_flac::parse_flac_header;
 use crate::sha256::sha256_file;
 use crate::verify::probe_wav_strict;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-static JOURNAL_WRITE_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static JOURNAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn journal_lock() -> &'static Mutex<HashMap<PathBuf, u64>> {
-    JOURNAL_WRITE_LOCK.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn workspace_epoch(epochs: &HashMap<PathBuf, u64>, workspace: &Path) -> u64 {
-    epochs.get(workspace).copied().unwrap_or(0)
-}
-
-fn bump_workspace_epoch(epochs: &mut HashMap<PathBuf, u64>, workspace: &Path) -> u64 {
-    let next = epochs.get(workspace).copied().unwrap_or(0).wrapping_add(1);
-    epochs.insert(workspace.to_path_buf(), next);
-    next
+fn journal_lock() -> &'static Mutex<()> {
+    JOURNAL_WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// Deterministic I/O counters and causal event sequence numbers for journal/audio opens
@@ -228,19 +217,6 @@ fn append_journal_entry_unlocked(
     Ok(path)
 }
 
-/// Return true if either `raw` or `processed` still carries an unverified `pending_sync` marker
-/// for `filename` (checked by direct `stat`, without listing directories).
-fn has_pending_sync_marker(workspace: &Path, filename: &str) -> bool {
-    workspace
-        .join(".buffer/pending_sync/raw")
-        .join(filename)
-        .is_file()
-        || workspace
-            .join(".buffer/pending_sync/processed")
-            .join(filename)
-            .is_file()
-}
-
 /// Return complete newline-terminated lines from a journal file, ignoring any trailing
 /// incomplete line without `\n` (crash tolerance per B-7).
 fn complete_journal_lines(content: &str) -> Vec<&str> {
@@ -252,37 +228,6 @@ fn complete_journal_lines(content: &str) -> Vec<&str> {
         lines.len().saturating_sub(1)
     };
     lines[..complete_count].to_vec()
-}
-
-fn atomic_rewrite_journal_file(path: &Path, lines: &[String]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("invalid journal path {}", path.display()))?;
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("non-UTF-8 journal filename {}", path.display()))?;
-    let seq = JOURNAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
-
-    let mut body = String::new();
-    for line in lines {
-        body.push_str(line);
-        body.push('\n');
-    }
-    if let Err(e) = fs::write(&tmp, body.as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write temp journal {}: {e}", tmp.display()));
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "rename temp journal {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 /// List all daily `segments-*.jsonl` files in `<workspace>/journal/` in chronological order.
@@ -380,33 +325,6 @@ fn probe_promoted_file_counted(
     ))
 }
 
-/// Read all valid complete segment stems currently recorded in the single daily journal file
-/// `jpath`. Must be called under `JOURNAL_WRITE_LOCK`.
-fn read_daily_journal_segments(
-    jpath: &Path,
-    counts: Option<&JournalOpenCounts>,
-) -> Result<BTreeSet<String>, String> {
-    let mut stems = BTreeSet::new();
-    if !jpath.is_file() {
-        return Ok(stems);
-    }
-    if let Some(c) = counts {
-        c.record_journal_read();
-    }
-    let content =
-        fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-    for line in complete_journal_lines(&content) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(existing) = parse_segment_journal_entry(trimmed) {
-            stems.insert(existing.segment);
-        }
-    }
-    Ok(stems)
-}
-
 type PriorRunTail = (String, u64, OutputFormatKind);
 
 /// Scan a single daily journal file from the bottom up for the last valid complete line whose
@@ -462,7 +380,7 @@ pub fn complete_last_run_journal(workspace: &Path) -> Result<JournalCompletionRe
 ///   line, returns immediately without listing `data/raw/`.
 /// - Performs at most one listing of `data/raw/` and compares filenames purely in memory; opens
 ///   and hashes **only** the matching candidates (`run_id == last_run_id` and
-///   `sequence > last_sequence`, matching the last line's format and not awaiting `pending_sync`),
+///   `sequence > last_sequence`, matching the last line's format),
 ///   plus their paired `data/processed/` file if present.
 /// - Never opens files of another run, sequences `<= last_sequence`, or files in a workspace that
 ///   has no journal yet.
@@ -476,9 +394,8 @@ pub fn complete_last_run_journal_counted(
 
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
     // file if the newest file holds no complete prior-run line) to find the last prior run.
-    let (mut last_seen_epoch, last_prior) = {
-        let epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = workspace_epoch(&epochs, workspace);
+    let last_prior = {
+        let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = counts {
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
         }
@@ -491,7 +408,7 @@ pub fn complete_last_run_journal_counted(
             let prev_journal = &journal_files[journal_files.len() - 2];
             found = scan_last_prior_run(prev_journal, exclude_run_id, counts)?;
         }
-        (epoch, found)
+        found
     };
 
     let Some((last_run_id, last_sequence, last_ext)) = last_prior else {
@@ -540,20 +457,13 @@ pub fn complete_last_run_journal_counted(
         if !path.is_file() {
             continue;
         }
-        if has_pending_sync_marker(workspace, &fname) {
-            continue;
-        }
         candidates.push((parsed.sequence, fname, path, parsed, stem));
     }
 
     candidates.sort_by_key(|(seq, _, _, _, _)| *seq);
 
     // Step 3: Open, probe, and hash ONLY the matching candidates (never holding `journal_lock`
-    // while hashing so live segment promotion is never blocked). If a concurrent
-    // `reconcile_journal_for_segment` mutated a journal file since Step 1, cache the affected
-    // daily file's stems under `journal_lock` to guarantee zero duplicate lines (Finding 1).
-    let mut external_mutation_seen = false;
-    let mut known_by_file: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+    // while hashing so live segment promotion is never blocked).
     for (_, fname, raw_path, parsed, stem) in candidates {
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             break;
@@ -595,171 +505,14 @@ pub fn complete_last_run_journal_counted(
             },
         };
 
-        let appended = {
-            let mut epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let cur_epoch = workspace_epoch(&epochs, workspace);
-            if cur_epoch != last_seen_epoch {
-                external_mutation_seen = true;
-                known_by_file.clear();
-                last_seen_epoch = cur_epoch;
-            }
-            let jpath = journal_file_for_started_at(workspace, &entry.started_at)?;
-            let already_present = if external_mutation_seen {
-                if !known_by_file.contains_key(&jpath) {
-                    let stems = read_daily_journal_segments(&jpath, counts)?;
-                    known_by_file.insert(jpath.clone(), stems);
-                }
-                known_by_file
-                    .get(&jpath)
-                    .is_some_and(|s| s.contains(&entry.segment))
-            } else {
-                false
-            };
-            if already_present {
-                false
-            } else {
-                append_journal_entry_unlocked(workspace, &entry)?;
-                if let Some(stems) = known_by_file.get_mut(&jpath) {
-                    stems.insert(entry.segment.clone());
-                }
-                last_seen_epoch = bump_workspace_epoch(&mut epochs, workspace);
-                true
-            }
-        };
-        if appended {
-            report.added += 1;
+        {
+            let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+            append_journal_entry_unlocked(workspace, &entry)?;
         }
+        report.added += 1;
     }
 
     Ok(report)
-}
-
-/// Reconcile the segment journal entry for `filename` after the A-1 background pending-sync
-/// checker finishes verifying, repairing in place, or quarantining the segment.
-///
-/// Opens at most the single daily journal file for `filename`'s UTC date (never scanning all
-/// daily journal files, D-1).
-pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result<(), String> {
-    let mut epochs = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(parsed) = parse_segment_filename(filename) else {
-        return Ok(());
-    };
-    let Ok(stem) = format_segment_stem(&parsed) else {
-        return Ok(());
-    };
-    let Some(ext) = parsed.extension else {
-        return Ok(());
-    };
-
-    // Wait until both streams for this segment have finished pending-sync verification.
-    if has_pending_sync_marker(workspace, filename) {
-        return Ok(());
-    }
-
-    let raw_path = workspace.join("data/raw").join(filename);
-    let proc_path = workspace.join("data/processed").join(filename);
-
-    let desired_files_and_ts = if raw_path.is_file() {
-        let (raw_entry, started_at_tag) = probe_promoted_file_counted(&raw_path, ext, None)?;
-        let processed = if proc_path.is_file() {
-            probe_promoted_file_counted(&proc_path, ext, None)
-                .ok()
-                .map(|(e, _)| e)
-        } else {
-            None
-        };
-        let started_at =
-            choose_started_at_matching_stem(started_at_tag.as_deref(), &parsed.started_at);
-        Some((
-            SegmentFiles {
-                raw: raw_entry,
-                processed,
-            },
-            started_at,
-        ))
-    } else {
-        None
-    };
-
-    // Open ONLY the single daily journal file matching `parsed.started_at`'s UTC date.
-    let jpath = journal_file_for_started_at(workspace, &parsed.started_at)?;
-    let mut found_existing = false;
-    if jpath.is_file() {
-        let content = fs::read_to_string(&jpath)
-            .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-        let mut out_lines: Vec<String> = Vec::new();
-        // Drop any unterminated truncated crash tail (Finding 4 / B-7) instead of cementing it.
-        let mut modified = !content.is_empty() && !content.ends_with('\n');
-
-        for raw_line in complete_journal_lines(&content) {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(existing) = parse_segment_journal_entry(trimmed) {
-                if existing.segment == stem {
-                    found_existing = true;
-                    match &desired_files_and_ts {
-                        Some((new_files, new_started_at)) => {
-                            if &existing.files == new_files {
-                                out_lines.push(trimmed.to_string());
-                            } else {
-                                let updated = SegmentJournalEntry {
-                                    v: 1,
-                                    segment: existing.segment,
-                                    run_id: existing.run_id,
-                                    sequence: existing.sequence,
-                                    started_at: choose_started_at_matching_stem(
-                                        Some(&existing.started_at),
-                                        new_started_at,
-                                    ),
-                                    clock_synced: existing.clock_synced,
-                                    frames_lost_before: existing.frames_lost_before,
-                                    files: new_files.clone(),
-                                };
-                                validate_segment_journal_entry(&updated)
-                                    .map_err(|e| e.to_string())?;
-                                out_lines.push(serde_json::to_string(&updated).map_err(|e| {
-                                    format!("serialize reconciled journal entry: {e}")
-                                })?);
-                                modified = true;
-                            }
-                        }
-                        None => {
-                            // Unrepairable file moved to data/recovered/ or deleted: drop stale line.
-                            modified = true;
-                        }
-                    }
-                    continue;
-                }
-            }
-            out_lines.push(trimmed.to_string());
-        }
-
-        if modified {
-            atomic_rewrite_journal_file(&jpath, &out_lines)?;
-            bump_workspace_epoch(&mut epochs, workspace);
-        }
-    }
-
-    if !found_existing {
-        if let Some((files, started_at)) = desired_files_and_ts {
-            let entry = SegmentJournalEntry {
-                v: 1,
-                segment: stem,
-                run_id: parsed.run_id,
-                sequence: parsed.sequence,
-                started_at,
-                clock_synced: parsed.clock_synced,
-                frames_lost_before: 0,
-                files,
-            };
-            append_journal_entry_unlocked(workspace, &entry)?;
-            bump_workspace_epoch(&mut epochs, workspace);
-        }
-    }
-
-    Ok(())
 }
 
 /// Detect audio lost between the end of the previous run's last segment and `new_run_start_ns`.

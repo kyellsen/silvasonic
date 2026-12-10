@@ -295,7 +295,8 @@ fn a3_process_counters_survive_in_process_reinitialization() {
     tracker.add_frames_dropped(480);
     tracker.set_ring_metrics(12.5, 3);
     tracker.set_dropped_gap_markers(1);
-    tracker.inc_pending_sync_files();
+    let ticket = tracker.register_awaiting_promotion();
+    tracker.inc_failed_syncs();
     tracker.record_rescue_report(&RescueReport {
         rescued_damaged_segments: 1,
         rescued_replaced_frames: 1024,
@@ -328,10 +329,102 @@ fn a3_process_counters_survive_in_process_reinitialization() {
     assert_eq!(meta_rec["ring_overruns"], 5);
     assert_eq!(meta_rec["dropped_gap_markers"], 2);
     assert_eq!(meta_rec["not_durable_promotions"], 1);
-    assert_eq!(meta_rec["pending_sync_files"], 1);
+    assert_eq!(meta_rec["awaiting_promotion"], 1);
+    assert!(
+        meta_rec["oldest_awaiting_promotion_s"].as_f64().is_some(),
+        "oldest_awaiting_promotion_s must be populated when awaiting_promotion > 0: {meta_rec:?}"
+    );
+    assert_eq!(meta_rec["failed_syncs"], 1);
+    let expected_keys: std::collections::BTreeSet<&str> = [
+        "active",
+        "awaiting_promotion",
+        "channels",
+        "clock_synchronized",
+        "device",
+        "dropped_gap_markers",
+        "engine",
+        "failed_syncs",
+        "format",
+        "last_promoted_age_s",
+        "not_durable_promotions",
+        "oldest_awaiting_promotion_s",
+        "overruns",
+        "processed_enabled",
+        "raw_enabled",
+        "rescued_damaged_segments",
+        "rescued_replaced_frames",
+        "rescued_replaced_s",
+        "ring_fill_pct",
+        "ring_overruns",
+        "sample_format",
+        "sample_rate_hz",
+        "segment_duration_s",
+        "segments_promoted",
+        "short_segments",
+        "total_promoted",
+    ]
+    .into_iter()
+    .collect();
+    let actual_keys: std::collections::BTreeSet<&str> =
+        meta_rec.keys().map(String::as_str).collect();
+    assert_eq!(
+        actual_keys, expected_keys,
+        "meta.recording keys must match the exact Ruling S-1 R9 set (no retired marker keys)"
+    );
     assert_eq!(meta_rec["rescued_damaged_segments"], 1);
     assert_eq!(meta_rec["rescued_replaced_frames"], 1024);
     assert_eq!(meta_rec["short_segments"]["raw"]["count"], 1);
+
+    tracker.complete_awaiting_promotion(ticket);
+    let doc2 = tracker.build_status_doc(&stats, json!({}), 1_798_785_105.0, true, None);
+    let meta_rec2 = doc2.meta["recording"].as_object().unwrap();
+    assert_eq!(meta_rec2["awaiting_promotion"], 0);
+    assert!(meta_rec2["oldest_awaiting_promotion_s"].is_null());
+    assert_eq!(meta_rec2["failed_syncs"], 1);
+}
+
+#[test]
+fn r9_status_reports_awaiting_promotion_age_and_failed_syncs_from_same_snapshot() {
+    use std::time::{Duration, Instant};
+
+    let tracker = StatusTracker::new("0869-0389-00000000R900".to_string(), 1);
+    let stats = RecordingStats::new(0.0, 3600.0);
+    let now = Instant::now();
+    let t_old = tracker.register_awaiting_promotion_at(now - Duration::from_secs(12));
+    let t_new = tracker.register_awaiting_promotion_at(now - Duration::from_secs(3));
+    tracker.inc_failed_syncs();
+    tracker.inc_failed_syncs();
+
+    let doc = tracker.build_status_doc(&stats, json!({}), 1_798_785_200.0, true, None);
+    let rec = doc.meta["recording"].as_object().unwrap();
+    assert_eq!(rec["awaiting_promotion"], 2);
+    let oldest = rec["oldest_awaiting_promotion_s"]
+        .as_f64()
+        .expect("oldest age present");
+    assert!(
+        (11.5..=14.0).contains(&oldest),
+        "expected oldest_awaiting_promotion_s around 12s, got {oldest}"
+    );
+    assert_eq!(rec["failed_syncs"], 2);
+
+    // Completing the oldest ticket shifts oldest_awaiting_promotion_s to the newer ticket (~3s).
+    tracker.complete_awaiting_promotion(t_old);
+    let doc2 = tracker.build_status_doc(&stats, json!({}), 1_798_785_201.0, true, None);
+    let rec2 = doc2.meta["recording"].as_object().unwrap();
+    assert_eq!(rec2["awaiting_promotion"], 1);
+    let next_oldest = rec2["oldest_awaiting_promotion_s"].as_f64().unwrap();
+    assert!(
+        (2.5..=5.0).contains(&next_oldest),
+        "expected oldest_awaiting_promotion_s around 3s, got {next_oldest}"
+    );
+
+    // Completing the last ticket returns awaiting_promotion=0 and oldest_awaiting_promotion_s=null.
+    tracker.complete_awaiting_promotion(t_new);
+    let doc3 = tracker.build_status_doc(&stats, json!({}), 1_798_785_202.0, true, None);
+    let rec3 = doc3.meta["recording"].as_object().unwrap();
+    assert_eq!(rec3["awaiting_promotion"], 0);
+    assert!(rec3["oldest_awaiting_promotion_s"].is_null());
+    assert_eq!(rec3["failed_syncs"], 2);
 }
 
 #[test]
