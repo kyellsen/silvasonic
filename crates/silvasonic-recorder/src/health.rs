@@ -72,14 +72,18 @@ impl Default for RecorderMetaConfig {
     }
 }
 
+struct PipelineStatus {
+    healthy: bool,
+    active: bool,
+    details: String,
+}
+
 /// Shared health and telemetry state updated by the pipeline and read by
 /// `/healthy` and the heartbeat writer.
 pub struct HealthState {
     started_at: Instant,
-    healthy: AtomicBool,
     live: AtomicBool,
-    active: AtomicBool,
-    details: Mutex<String>,
+    pipeline: Mutex<PipelineStatus>,
     pipeline_started_ms: AtomicU64,
     last_promoted_ms: AtomicU64,
     last_raw_promoted_ms: AtomicU64,
@@ -124,10 +128,12 @@ impl HealthState {
             .round() as u64;
         Arc::new(Self {
             started_at: Instant::now(),
-            healthy: AtomicBool::new(false),
             live: AtomicBool::new(true),
-            active: AtomicBool::new(false),
-            details: Mutex::new("starting".to_string()),
+            pipeline: Mutex::new(PipelineStatus {
+                healthy: false,
+                active: false,
+                details: "starting".to_string(),
+            }),
             pipeline_started_ms: AtomicU64::new(NO_TIMESTAMP_MS),
             last_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
             last_raw_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
@@ -158,11 +164,11 @@ impl HealthState {
                 Ordering::Relaxed,
             );
         }
-        self.healthy.store(healthy, Ordering::Relaxed);
-        self.active.store(healthy, Ordering::Relaxed);
-        let mut g = self.details.lock().unwrap_or_else(|e| e.into_inner());
-        g.clear();
-        g.push_str(details);
+        let mut g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        g.healthy = healthy;
+        g.active = healthy;
+        g.details.clear();
+        g.details.push_str(details);
     }
 
     /// Record that a segment was successfully promoted right now across all streams.
@@ -193,13 +199,10 @@ impl HealthState {
     }
 
     fn effective_status_at(&self, now_ms: u64) -> (bool, bool, String, Option<f64>) {
-        let base_healthy = self.healthy.load(Ordering::Relaxed);
-        let base_active = self.active.load(Ordering::Relaxed);
-        let base_details = self
-            .details
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (base_healthy, base_active, base_details) = {
+            let g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+            (g.healthy, g.active, g.details.clone())
+        };
 
         let started = self.pipeline_started_ms.load(Ordering::Relaxed);
         let limit_ms = self.promotion_stale_limit_ms.load(Ordering::Relaxed);
@@ -273,7 +276,8 @@ impl HealthState {
     }
 
     pub fn set_active(&self, active: bool) {
-        self.active.store(active, Ordering::Relaxed);
+        let mut g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        g.active = active;
     }
 
     pub fn record_watchdog_failure(&self, restarts: u32, giving_up: bool, reason: Option<&str>) {
@@ -304,10 +308,10 @@ impl HealthState {
         (self.started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0
     }
 
-    pub fn health_json(&self) -> Value {
-        let (healthy, _, details, _) = self.effective_status_at(self.elapsed_ms());
+    fn health_response_at(&self, now_ms: u64) -> (bool, Value) {
+        let (healthy, _, details, _) = self.effective_status_at(now_ms);
         let live = self.live.load(Ordering::Relaxed);
-        json!({
+        let body = json!({
             "status": if healthy { "ok" } else { "error" },
             "live": live,
             "components": {
@@ -317,7 +321,18 @@ impl HealthState {
                     "required": true
                 }
             }
-        })
+        });
+        (healthy, body)
+    }
+
+    /// Snapshot both health status and JSON body from a single timestamp and state
+    /// read so `/healthy` HTTP status codes and JSON payloads can never disagree.
+    pub fn health_response(&self) -> (bool, Value) {
+        self.health_response_at(self.elapsed_ms())
+    }
+
+    pub fn health_json(&self) -> Value {
+        self.health_response().1
     }
 
     pub fn heartbeat_json(
@@ -669,13 +684,13 @@ pub fn spawn_health_server_bound(
                         .next()
                         .unwrap_or("");
                     let (status_line, body) = if is_healthy_request(req_line) {
-                        let ok = health.is_healthy();
+                        let (ok, payload) = health.health_response();
                         let code = if ok {
                             "200 OK"
                         } else {
                             "503 Service Unavailable"
                         };
-                        (code, health.health_json().to_string())
+                        (code, payload.to_string())
                     } else {
                         ("404 Not Found", r#"{"error":"not_found"}"#.to_string())
                     };
@@ -1336,5 +1351,23 @@ mod tests {
             mismatches, 0,
             "HTTP /healthy status code and JSON body disagreed {mismatches} times across 40 concurrent requests"
         );
+
+        // Also verify single-timestamp agreement right across a promotion-staleness boundary.
+        let cfg = RecorderConfig {
+            segment_duration_s: 1, // limit = 11_000 ms
+            ..Default::default()
+        };
+        let boundary = HealthState::new_from_config(&cfg);
+        boundary.set_pipeline_status(true, "recording");
+        let start = boundary.pipeline_started_ms.load(Ordering::Relaxed);
+        for (ts, expected_ok, expected_status) in [
+            (start + 11_000, true, "ok"),
+            (start + 11_001, false, "error"),
+        ] {
+            let (ok, payload) = boundary.health_response_at(ts);
+            assert_eq!(ok, expected_ok);
+            assert_eq!(payload["status"], expected_status);
+            assert_eq!(payload["components"]["pipeline"]["healthy"], expected_ok);
+        }
     }
 }
