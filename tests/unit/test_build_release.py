@@ -408,6 +408,62 @@ Version needs section '.gnu.version_r' contains 3 entries:
         assert any("libFLAC.so.12" in err for err in errors)
         assert any("not found" in err for err in errors)
 
+    @pytest.mark.parametrize(
+        ("missing_soname", "readelf_d"),
+        [
+            ("libasound.so.2", ""),
+            (
+                "libFLAC.so.14",
+                "\n".join(
+                    [
+                        " 0x0000000000000001 (NEEDED) Shared library: [libasound.so.2]",
+                        " 0x0000000000000001 (NEEDED) Shared library: [libsoxr.so.0]",
+                        " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]",
+                    ]
+                ),
+            ),
+            (
+                "libsoxr.so.0",
+                "\n".join(
+                    [
+                        " 0x0000000000000001 (NEEDED) Shared library: [libasound.so.2]",
+                        " 0x0000000000000001 (NEEDED) Shared library: [libFLAC.so.14]",
+                        " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]",
+                    ]
+                ),
+            ),
+        ],
+    )
+    def test_rejects_empty_or_missing_required_dt_needed_libraries(
+        self, missing_soname: str, readelf_d: str
+    ) -> None:
+        errors = build_release.check_debian13_abi_outputs(readelf_d, "", "")
+        assert errors, f"expected ABI error when {missing_soname} is absent"
+        assert any(missing_soname in err for err in errors), errors
+
+    def test_main_outermost_json_error_boundary_and_help_exit_codes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("synthetic build crash")
+
+        monkeypatch.setattr(build_release, "read_workspace_version", _boom)
+        code = build_release.main(["--output-dir", str(tmp_path)])
+        captured = capsys.readouterr()
+
+        assert code == 1
+        assert "RuntimeError: synthetic build crash" in captured.err
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert payload["error_type"] == "RuntimeError"
+        assert "synthetic build crash" in payload["error"]
+
+        help_text = build_release.build_parser().format_help()
+        assert "exit codes" in help_text.lower()
+
 
 @pytest.mark.unit
 class TestCiReleaseJobAndJustfile:

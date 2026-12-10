@@ -488,3 +488,26 @@ class TestFetchRelease:
 
         with pytest.raises(fetch_release.FetchReleaseError):
             fetch_release.verify_tarball_manifest(tb, expected_commit=commit)
+
+    def test_main_outermost_json_error_boundary_and_help_exit_codes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("synthetic fetch crash")
+
+        monkeypatch.setattr(fetch_release, "fetch_release", _boom)
+        code = fetch_release.main(["01234567", "--output-dir", str(tmp_path)])
+        captured = capsys.readouterr()
+
+        assert code == 1
+        assert "RuntimeError: synthetic fetch crash" in captured.err
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert payload["error_type"] == "RuntimeError"
+        assert "synthetic fetch crash" in payload["error"]
+
+        help_text = fetch_release.build_parser().format_help()
+        assert "exit codes" in help_text.lower()
