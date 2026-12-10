@@ -134,13 +134,14 @@ fn main() -> ExitCode {
         logging::error("workspace.init_failed", &[("error", json!(err))]);
         return ExitCode::FAILURE;
     }
-    rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+    let initial_rescue = rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
 
     let stop = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop));
 
     let health = HealthState::new_from_config(&cfg);
+    health.record_rescue_report(&initial_rescue);
     let stats = Arc::new(RecordingStats::new(
         cfg.log_startup_s,
         cfg.log_summary_interval_s,
@@ -188,7 +189,8 @@ fn main() -> ExitCode {
     let mut first_attempt = true;
     let exit_code = match run_watchdog_loop(&cfg, &health, &stats, &stop, || {
         if !first_attempt {
-            rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+            let r = rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+            health.record_rescue_report(&r);
         }
         first_attempt = false;
         run_pipeline_once(&cfg, &health, &stats, &stop)

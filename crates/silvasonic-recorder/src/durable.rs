@@ -23,7 +23,7 @@ use serde_json::json;
 
 use crate::clock::{format_segment_stamp, now_utc_parts, parse_rfc3339_unix_secs};
 use crate::config::OutputFormat;
-use crate::ffi_flac::{verify_or_rescue_flac, FlacHeaderInfo, FlacRescueResult};
+use crate::ffi_flac::{verify_or_rescue_flac, FlacHeaderInfo, FlacRescueDamage, FlacRescueResult};
 use crate::logging;
 
 /// Maximum time a promotion waits for `fsync(file)` + `rename` + `fsync(dir)`
@@ -543,6 +543,29 @@ fn move_to_unique_collision(
     ))
 }
 
+/// Summary of startup/restart orphan rescue and pending-sync verification (C-1 / C-2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RescueReport {
+    pub rescued_damaged_segments: u64,
+    pub rescued_replaced_frames: u64,
+    pub rescued_replaced_ms: u64,
+}
+
+impl RescueReport {
+    pub fn record_damage(&mut self, damage: FlacRescueDamage, sample_rate_hz: u32) {
+        if damage.is_damaged() {
+            self.rescued_damaged_segments = self.rescued_damaged_segments.saturating_add(1);
+            self.rescued_replaced_frames = self
+                .rescued_replaced_frames
+                .saturating_add(damage.replaced_frames);
+            let ms = ((damage.replaced_frames as f64 * 1000.0) / f64::from(sample_rate_hz.max(1)))
+                .round() as u64;
+            self.rescued_replaced_ms = self.rescued_replaced_ms.saturating_add(ms);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn promote_or_preserve_collision(
     src_to_move: &Path,
     orig_path: &Path,
@@ -551,6 +574,8 @@ fn promote_or_preserve_collision(
     file_name: &str,
     target_name: &str,
     remove_orig_on_success: bool,
+    damage: Option<(FlacRescueDamage, u32)>,
+    report: &mut RescueReport,
 ) {
     let dst = data_dir.join(target_name);
     match move_without_overwrite(src_to_move, &dst) {
@@ -560,16 +585,35 @@ fn promote_or_preserve_collision(
             if remove_orig_on_success && orig_path != src_to_move {
                 let _ = fs::remove_file(orig_path);
             }
-            logging::info(
-                "workspace.orphan_rescued",
-                &[("stream", json!(stream)), ("filename", json!(target_name))],
-            );
+            if let Some((dmg, sr)) = damage.filter(|(d, _)| d.is_damaged()) {
+                report.record_damage(dmg, sr);
+                let replaced_s =
+                    ((dmg.replaced_frames as f64 / f64::from(sr.max(1))) * 1000.0).round() / 1000.0;
+                logging::warning(
+                    "workspace.orphan_rescued_damaged",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(target_name)),
+                        ("decode_errors", json!(dmg.decode_errors)),
+                        ("replaced_frames", json!(dmg.replaced_frames)),
+                        ("replaced_s", json!(replaced_s)),
+                    ],
+                );
+            } else {
+                logging::info(
+                    "workspace.orphan_rescued",
+                    &[("stream", json!(stream)), ("filename", json!(target_name))],
+                );
+            }
         }
         MoveNoOverwrite::AlreadyExists => {
             match move_to_unique_collision(src_to_move, orig_path, file_name) {
                 Ok(kept) => {
                     if remove_orig_on_success && orig_path != src_to_move {
                         let _ = fs::remove_file(orig_path);
+                    }
+                    if let Some((dmg, sr)) = damage.filter(|(d, _)| d.is_damaged()) {
+                        report.record_damage(dmg, sr);
                     }
                     logging::warning(
                         "workspace.orphan_name_taken",
@@ -615,24 +659,32 @@ fn promote_or_preserve_collision(
 
 /// Rescue leftover files in `.buffer/{raw,processed}` on startup.
 ///
-/// Data Capture Integrity (A1-F1):
+/// Data Capture Integrity (A1-F1, C-1, C-3):
 /// - Removes ONLY 0-byte empty files.
 /// - Preserves `.collision` files untouched for human inspection.
 /// - Any non-empty unfinished FLAC segment is finished (re-encoded into a valid
 ///   FLAC with exact `STREAMINFO.total_samples` and MD5) and promoted under the
 ///   segment name it would have had (via xattr, Vorbis tags, or mtime minus
 ///   decoded audio duration). Already-valid FLACs are promoted without re-encoding.
+/// - Damaged FLACs keep their exact timeline via zero-filled stretches, carry
+///   `SILVASONIC_RESCUED_REPLACED_FRAMES=<N>`, log a warning, and increment the
+///   returned [`RescueReport`] damage counters.
 /// - Unfinished WAV orphans have their RIFF/data headers finalized and are promoted.
 /// - Any non-empty file whose segment name cannot be derived, or that cannot be
 ///   decoded as audio, is NEVER deleted: it is preserved under a unique name in
 ///   `<workspace>/data/recovered/` beside the stream data directories.
-pub fn rescue_orphans(workspace: &Path) {
-    rescue_orphans_with_duration(workspace, None);
+/// - Storage I/O errors during rescue keep the orphan in `.buffer/` for next start.
+pub fn rescue_orphans(workspace: &Path) -> RescueReport {
+    rescue_orphans_with_duration(workspace, None)
 }
 
 /// Like [`rescue_orphans`], using `configured_segment_duration_s` when deriving
 /// segment names for orphans that carry no target xattr.
-pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duration_s: Option<u32>) {
+pub fn rescue_orphans_with_duration(
+    workspace: &Path,
+    configured_segment_duration_s: Option<u32>,
+) -> RescueReport {
+    let mut report = RescueReport::default();
     let recovered_dir = workspace.join("data").join("recovered");
     let mut shared_stamps: HashMap<(String, u64), (i64, bool)> = HashMap::new();
     let pid = std::process::id();
@@ -741,6 +793,8 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                                 &file_name,
                                 &target_name,
                                 false,
+                                None,
+                                &mut report,
                             );
                         } else {
                             match move_to_recovered(
@@ -770,7 +824,11 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                         }
                         continue;
                     }
-                    Ok(FlacRescueResult::Reencoded { info, frames }) => {
+                    Ok(FlacRescueResult::Reencoded {
+                        info,
+                        frames,
+                        damage,
+                    }) => {
                         if let Some(target_name) = derive_rescued_target_name(
                             orig_mtime_s,
                             &file_name,
@@ -790,6 +848,8 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                                 &file_name,
                                 &target_name,
                                 true,
+                                Some((damage, info.sample_rate_hz)),
+                                &mut report,
                             );
                         } else {
                             match move_to_recovered(
@@ -801,12 +861,17 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                             ) {
                                 Ok(rec) => {
                                     let _ = fs::remove_file(&path);
+                                    if damage.is_damaged() {
+                                        report.record_damage(damage, info.sample_rate_hz);
+                                    }
                                     logging::warning(
                                         "workspace.orphan_recovered",
                                         &[
                                             ("stream", json!(stream)),
                                             ("original", json!(file_name)),
                                             ("recovered", json!(rec.display().to_string())),
+                                            ("decode_errors", json!(damage.decode_errors)),
+                                            ("replaced_frames", json!(damage.replaced_frames)),
                                         ],
                                     );
                                 }
@@ -866,6 +931,8 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                                 &file_name,
                                 &target_name,
                                 false,
+                                None,
+                                &mut report,
                             );
                         } else {
                             match move_to_recovered(
@@ -933,6 +1000,7 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
             }
         }
     }
+    report
 }
 
 pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
@@ -1796,6 +1864,7 @@ mod tests {
         fs::write(&orig, b"precious-original-audio").unwrap();
         let blocker_dir = buf_raw.join("1a2b3c4d_00000004.part.flac.collision");
         fs::create_dir_all(&blocker_dir).unwrap();
+        let mut report = RescueReport::default();
         promote_or_preserve_collision(
             &src_tmp,
             &orig,
@@ -1804,6 +1873,8 @@ mod tests {
             "1a2b3c4d_00000004.part.flac",
             existing_dst,
             true,
+            None,
+            &mut report,
         );
         let fallback_collision = buf_raw.join("1a2b3c4d_00000004.part.flac.1.collision");
         assert!(
@@ -1827,6 +1898,8 @@ mod tests {
             "1a2b3c4d_00000005.part.flac",
             existing_dst_err,
             true,
+            None,
+            &mut report,
         );
         assert!(
             orig_err.is_file(),
@@ -1871,6 +1944,8 @@ mod tests {
                 "1a2b3c4d_00000006.part.flac",
                 existing_dst_ro,
                 true,
+                None,
+                &mut report,
             );
             assert!(
                 orig_ro.is_file(),
