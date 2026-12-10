@@ -43,6 +43,7 @@ from silvasonic.api.auth.policy import (
 from silvasonic.api.auth.retention import (
     AUDIT_LOG_MAX_AGE,
     AUDIT_LOG_MAX_ROWS,
+    DEFAULT_PRUNE_BATCH_PAUSE_S,
     DEFAULT_PRUNE_BATCH_SIZE,
     THROTTLE_RETENTION,
     PruneResult,
@@ -101,6 +102,7 @@ __all__ = [
     "AUDIT_LOG_MAX_AGE",
     "AUDIT_LOG_MAX_ROWS",
     "COMMON_PASSWORDS",
+    "DEFAULT_PRUNE_BATCH_PAUSE_S",
     "DEFAULT_PRUNE_BATCH_SIZE",
     "FLEET_AGENT_TOKEN_NAME",
     "LAST_USED_TOUCH_INTERVAL",
