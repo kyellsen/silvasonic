@@ -526,6 +526,7 @@ fn derive_rescued_target_name(
     flac_info: Option<&FlacHeaderInfo>,
     configured_segment_duration_s: Option<u32>,
     shared_stamps: &mut HashMap<(String, u64), (i64, bool)>,
+    _host_clock_synced: &dyn Fn() -> bool,
 ) -> Option<String> {
     let expected_suffix = format!(".{}", format.extension());
     if let Some(xattr) = valid_xattr {
@@ -1123,6 +1124,20 @@ pub(crate) fn rescue_orphans_with_opener(
     configured_segment_duration_s: Option<u32>,
     open_reader: &ReaderOpener,
 ) -> RescueReport {
+    rescue_orphans_with_hooks(
+        workspace,
+        configured_segment_duration_s,
+        open_reader,
+        &crate::clock::is_clock_synced,
+    )
+}
+
+fn rescue_orphans_with_hooks(
+    workspace: &Path,
+    configured_segment_duration_s: Option<u32>,
+    open_reader: &ReaderOpener,
+    host_clock_synced: &dyn Fn() -> bool,
+) -> RescueReport {
     let mut report = RescueReport::default();
     // Verify promoted files whose data sync had not finished before crash first (O(M), C-2).
     verify_pending_sync_markers(workspace, &mut report, open_reader);
@@ -1229,6 +1244,7 @@ pub(crate) fn rescue_orphans_with_opener(
                             Some(&info),
                             configured_segment_duration_s,
                             &mut shared_stamps,
+                            host_clock_synced,
                         ) {
                             promote_or_preserve_collision(
                                 &path,
@@ -1284,6 +1300,7 @@ pub(crate) fn rescue_orphans_with_opener(
                             Some(&info),
                             configured_segment_duration_s,
                             &mut shared_stamps,
+                            host_clock_synced,
                         ) {
                             promote_or_preserve_collision(
                                 &tmp_rescued,
@@ -1368,6 +1385,7 @@ pub(crate) fn rescue_orphans_with_opener(
                             None,
                             configured_segment_duration_s,
                             &mut shared_stamps,
+                            host_clock_synced,
                         ) {
                             promote_or_preserve_collision(
                                 &path,
@@ -2524,30 +2542,105 @@ mod tests {
 
     #[test]
     fn c5_wav_orphan_without_xattr_is_marked_unsynced() {
+        use crate::ffi_flac::FlacEncoder;
+
+        // Explicitly simulate a host whose clock IS synced (`|| true`), completely independent
+        // of the test machine's real NTP/adjtimex state (T-1): any revert to host clock sync
+        // fails deterministically even on an unsynced host.
+        let simulated_synced_host = || true;
+
         let tmp = tempfile::tempdir().unwrap();
         init_workspace(tmp.path()).unwrap();
         let buf_raw = tmp.path().join(".buffer/raw");
         let data_raw = tmp.path().join("data/raw");
 
-        let part = buf_raw.join("1a2b3c4d_00000005.part.wav");
+        let part_wav = buf_raw.join("1a2b3c4d_00000005.part.wav");
         let mut wav =
-            crate::wav::WavWriter::create(&part, 48_000, 1, crate::config::SampleFormat::S16LE)
+            crate::wav::WavWriter::create(&part_wav, 48_000, 1, crate::config::SampleFormat::S16LE)
                 .unwrap();
         wav.write_interleaved(&vec![100i32; 48_000]).unwrap();
         wav.finish().unwrap();
 
-        rescue_orphans_with_duration(tmp.path(), Some(10));
+        // Also a FLAC orphan carrying NO SILVASONIC_CLOCK_SYNCED Vorbis tag.
+        let part_flac_untagged = buf_raw.join("1a2b3c4d_00000006.part.flac");
+        let mut enc_u = FlacEncoder::create(
+            &part_flac_untagged,
+            48_000,
+            1,
+            16,
+            5,
+            48_000,
+            &[("SILVASONIC_RUN_ID", "1a2b3c4d")],
+        )
+        .unwrap();
+        enc_u.write_interleaved(&vec![200i32; 48_000]).unwrap();
+        enc_u.finish().unwrap();
 
-        let promoted: Vec<String> = fs::read_dir(&data_raw)
+        rescue_orphans_with_hooks(
+            tmp.path(),
+            Some(10),
+            &open_file_reader,
+            &simulated_synced_host,
+        );
+
+        let mut promoted: Vec<String> = fs::read_dir(&data_raw)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(promoted.len(), 1, "expected 1 rescued wav: {promoted:?}");
+        promoted.sort();
+        assert_eq!(promoted.len(), 2, "expected 2 rescued files: {promoted:?}");
         assert!(
-            promoted[0].ends_with("_unsynced.wav"),
-            "WAV orphan without xattr has unknown clock sync at capture time and must carry _unsynced, got {}",
-            promoted[0]
+            promoted
+                .iter()
+                .any(|n| n.ends_with("1a2b3c4d_00000005_unsynced.wav")),
+            "WAV orphan without xattr must carry _unsynced even on a synced host: {promoted:?}"
+        );
+        assert!(
+            promoted
+                .iter()
+                .any(|n| n.ends_with("1a2b3c4d_00000006_unsynced.flac")),
+            "FLAC orphan without clock-sync tag must carry _unsynced even on a synced host: {promoted:?}"
+        );
+
+        // Conversely, a FLAC orphan WITH `SILVASONIC_CLOCK_SYNCED=true` stays synced even
+        // when the rescue-time host clock is explicitly simulated as unsynced (`|| false`).
+        let tmp2 = tempfile::tempdir().unwrap();
+        init_workspace(tmp2.path()).unwrap();
+        let part_flac_synced = tmp2.path().join(".buffer/raw/1a2b3c4d_00000007.part.flac");
+        let mut enc_s = FlacEncoder::create(
+            &part_flac_synced,
+            48_000,
+            1,
+            16,
+            5,
+            48_000,
+            &[
+                ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ],
+        )
+        .unwrap();
+        enc_s.write_interleaved(&vec![300i32; 48_000]).unwrap();
+        enc_s.finish().unwrap();
+
+        let simulated_unsynced_host = || false;
+        rescue_orphans_with_hooks(
+            tmp2.path(),
+            Some(10),
+            &open_file_reader,
+            &simulated_unsynced_host,
+        );
+        let promoted2: Vec<String> = fs::read_dir(tmp2.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            promoted2,
+            vec!["2026-12-10T10-00-00Z_10s_1a2b3c4d_00000007.flac"],
+            "FLAC orphan tagged SILVASONIC_CLOCK_SYNCED=true must not gain _unsynced on an unsynced host"
         );
     }
 
