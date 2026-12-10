@@ -205,45 +205,33 @@ function onkeydown(event: KeyboardEvent): void {
       {#if grid && grid.rows.length > 0}
         {@const shown = grid}
         <p id="coverage-keys" class="sr-only">{m.coverage_keys_hint()}</p>
-        <div class="relative">
-          {#if canScrollLeft}
-            <span
-              aria-hidden="true"
-              data-scroll-cue="visible"
-              class="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-card to-transparent"
-            ></span>
-          {/if}
-          {#if canScrollRight}
-            <span
-              aria-hidden="true"
-              data-scroll-cue="visible"
-              class="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card to-transparent"
-            ></span>
-          {/if}
+        <div
+          bind:this={scroller}
+          bind:clientWidth={width}
+          onscroll={updateScrollCues}
+          class="overflow-x-auto pb-1"
+        >
+          <!-- The arrow keys move between the cells, which are the controls. -->
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
-            bind:this={scroller}
-            bind:clientWidth={width}
-            onscroll={updateScrollCues}
-            class="overflow-x-auto pb-1"
+            role="group"
+            aria-label={m.coverage_title()}
+            aria-describedby="coverage-keys"
+            class="space-y-3"
+            style:min-width="{gridMinWidth}px"
+            data-testid="coverage-grid"
+            {onkeydown}
           >
-            <!-- The arrow keys move between the cells, which are the controls. -->
-            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-            <div
-              role="group"
-              aria-label={m.coverage_title()}
-              aria-describedby="coverage-keys"
-              class="space-y-3"
-              style:min-width="{gridMinWidth}px"
-              data-testid="coverage-grid"
-              {onkeydown}
-            >
-              {#each shown.rows as row, rowIndex (row.microphoneId)}
-                {@const text = rowText(row.cells)}
-                <div data-testid="coverage-row">
-                  <p class="sticky left-0 z-20 mb-1 w-fit max-w-full text-sm">
-                    <span class="font-medium">{name(row.microphoneId)}</span>
-                    {#if text}<span class="num ml-1.5 text-muted-foreground">{text}</span>{/if}
-                  </p>
+            {#each shown.rows as row, rowIndex (row.microphoneId)}
+              {@const text = rowText(row.cells)}
+              <div data-testid="coverage-row">
+                <p
+                  class="sticky left-0 mb-1 w-fit max-w-full text-sm"
+                  style:max-width={width > 0 ? `${width}px` : undefined}
+                >
+                  <span class="font-medium">{name(row.microphoneId)}</span>
+                  {#if text}<span class="num ml-1.5 text-muted-foreground">{text}</span>{/if}
+                </p>
                 <div
                   class="grid gap-px"
                   style:grid-template-columns="repeat({columns}, minmax(0, 1fr))"
@@ -266,6 +254,26 @@ function onkeydown(event: KeyboardEvent): void {
                     </button>
                   {/each}
                 </div>
+                {#if canScrollLeft || canScrollRight}
+                  <div
+                    aria-hidden="true"
+                    class="pointer-events-none sticky left-0 z-10 -mt-11 flex h-11 justify-between"
+                    style:width={width > 0 ? `${width}px` : "100%"}
+                  >
+                    <span
+                      data-scroll-cue={canScrollLeft ? "visible" : undefined}
+                      class="h-full w-6 bg-gradient-to-r from-card to-transparent {canScrollLeft
+                        ? ''
+                        : 'opacity-0'}"
+                    ></span>
+                    <span
+                      data-scroll-cue={canScrollRight ? "visible" : undefined}
+                      class="h-full w-6 bg-gradient-to-l from-card to-transparent {canScrollRight
+                        ? ''
+                        : 'opacity-0'}"
+                    ></span>
+                  </div>
+                {/if}
               </div>
             {/each}
             <div
@@ -280,10 +288,9 @@ function onkeydown(event: KeyboardEvent): void {
                 >
                   {label.text}
                 </span>
-                {/each}
+              {/each}
             </div>
           </div>
-        </div>
         </div>
         <ul class="mt-3 flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
           {#each STATES as state (state)}
