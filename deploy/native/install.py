@@ -918,24 +918,31 @@ def _verify_restarted_unit(
                 try:
                     st = status_path.stat()
                     doc = json.loads(status_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     last_reason = f"status_unreadable ({exc})"
                 else:
-                    written_after = (
-                        st.st_mtime_ns > before_mtime_ns
-                        if before_mtime_ns > 0
-                        else float(doc.get("timestamp", 0.0)) >= before_wall_s - 2.0
-                        or st.st_mtime >= before_wall_s - 2.0
-                    )
-                    if not written_after:
-                        last_reason = "status_not_updated_after_restart"
-                    elif doc.get("version") != release_id:
-                        last_reason = (
-                            f"version_mismatch (got={doc.get('version')!r}, "
-                            f"expected={release_id!r})"
-                        )
+                    if not isinstance(doc, dict):
+                        last_reason = f"status_not_json_object (got {type(doc).__name__})"
                     else:
-                        return True, "ok"
+                        ts_raw = doc.get("timestamp")
+                        if not isinstance(ts_raw, (int, float)) or isinstance(ts_raw, bool):
+                            last_reason = f"status_invalid_timestamp ({ts_raw!r})"
+                        else:
+                            written_after = (
+                                st.st_mtime_ns > before_mtime_ns
+                                if before_mtime_ns > 0
+                                else float(ts_raw) >= before_wall_s - 2.0
+                                or st.st_mtime >= before_wall_s - 2.0
+                            )
+                            if not written_after:
+                                last_reason = "status_not_updated_after_restart"
+                            elif doc.get("version") != release_id:
+                                last_reason = (
+                                    f"version_mismatch (got={doc.get('version')!r}, "
+                                    f"expected={release_id!r})"
+                                )
+                            else:
+                                return True, "ok"
 
         if time.monotonic() >= deadline:
             return False, last_reason
