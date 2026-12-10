@@ -1837,4 +1837,99 @@ mod tests {
         }
         st.samples
     }
+
+    #[test]
+    fn l1_flipped_streaminfo_sample_rate_and_bps_rejected_and_repaired_from_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orig = dir.path().join("orig.flac");
+        let sr = 48_000u32;
+        let frames = 48_000u64;
+        let samples: Vec<i32> = (0..frames)
+            .map(|i| ((2.0 * PI * 440.0 * (i as f64) / f64::from(sr)).sin() * 12_000.0) as i32)
+            .collect();
+        {
+            let mut enc = FlacEncoder::create(
+                &orig,
+                sr,
+                1,
+                16,
+                5,
+                frames,
+                &[("SILVASONIC_RUN_ID", "11223344")],
+            )
+            .unwrap();
+            enc.write_interleaved(&samples).unwrap();
+            enc.finish().unwrap();
+        }
+        let orig_bytes = std::fs::read(&orig).unwrap();
+
+        // Case A: bit flip in STREAMINFO sample rate (48000 -> 43904 Hz).
+        let mut bad_sr_bytes = orig_bytes.clone();
+        bad_sr_bytes[8 + 11] ^= 0x10;
+        let bad_sr = dir.path().join("bad_sr.flac");
+        let dst_sr = dir.path().join("repaired_sr.flac");
+        std::fs::write(&bad_sr, &bad_sr_bytes).unwrap();
+        let corrupt_hdr = parse_flac_header(&bad_sr).expect("corrupt header parses");
+        assert_ne!(corrupt_hdr.sample_rate_hz, sr);
+
+        match verify_or_rescue_flac(&bad_sr, &dst_sr, 5).expect("rescue bad sr") {
+            FlacRescueResult::Reencoded {
+                info,
+                frames: got_frames,
+                damage,
+            } => {
+                assert_eq!(got_frames, frames);
+                assert_eq!(info.sample_rate_hz, sr);
+                assert_eq!(info.bits_per_sample, 16);
+                assert!(
+                    damage.is_damaged(),
+                    "STREAMINFO sample-rate mismatch must be flagged as damage"
+                );
+            }
+            other => panic!("flipped STREAMINFO sample rate must be re-encoded, got {other:?}"),
+        }
+        let fixed_sr = parse_flac_header(&dst_sr).expect("repaired header");
+        assert_eq!(fixed_sr.sample_rate_hz, sr);
+        assert_eq!(fixed_sr.bits_per_sample, 16);
+        assert_eq!(fixed_sr.total_samples, frames);
+        assert_eq!(decode_pcm_for_test(&dst_sr), samples);
+        assert!(matches!(
+            verify_or_rescue_flac(&dst_sr, &dir.path().join("check_sr.tmp"), 5).unwrap(),
+            FlacRescueResult::AlreadyValid { .. }
+        ));
+
+        // Case B: bit flip in STREAMINFO bits-per-sample (16 -> 14 bit).
+        let mut bad_bps_bytes = orig_bytes;
+        bad_bps_bytes[8 + 13] ^= 0x20;
+        let bad_bps = dir.path().join("bad_bps.flac");
+        let dst_bps = dir.path().join("repaired_bps.flac");
+        std::fs::write(&bad_bps, &bad_bps_bytes).unwrap();
+        let corrupt_bps = parse_flac_header(&bad_bps).expect("corrupt bps header parses");
+        assert_ne!(corrupt_bps.bits_per_sample, 16);
+
+        match verify_or_rescue_flac(&bad_bps, &dst_bps, 5).expect("rescue bad bps") {
+            FlacRescueResult::Reencoded {
+                info,
+                frames: got_frames,
+                damage,
+            } => {
+                assert_eq!(got_frames, frames);
+                assert_eq!(info.sample_rate_hz, sr);
+                assert_eq!(info.bits_per_sample, 16);
+                assert!(
+                    damage.is_damaged(),
+                    "STREAMINFO bps mismatch must be flagged as damage"
+                );
+            }
+            other => panic!("flipped STREAMINFO bps must be re-encoded, got {other:?}"),
+        }
+        let fixed_bps = parse_flac_header(&dst_bps).expect("repaired bps header");
+        assert_eq!(fixed_bps.sample_rate_hz, sr);
+        assert_eq!(fixed_bps.bits_per_sample, 16);
+        assert_eq!(decode_pcm_for_test(&dst_bps), samples);
+        assert!(matches!(
+            verify_or_rescue_flac(&dst_bps, &dir.path().join("check_bps.tmp"), 5).unwrap(),
+            FlacRescueResult::AlreadyValid { .. }
+        ));
+    }
 }
