@@ -2561,4 +2561,138 @@ mod tests {
             FlacRescueResult::AlreadyValid { .. }
         ));
     }
+
+    #[test]
+    fn t1_real_rescue_preserves_sample_exact_positions_on_first_and_middle_frame_damage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr = 48_000u32;
+        let total_frames = 192_000usize; // 4 s = 46 * 4096 + 3584
+
+        // Position-checkable signal: every sample carries a non-zero frame-unique ramp + click
+        // so shifting the timeline by even 1 sample or 1 block (4096/8192 frames) is caught.
+        let orig: Vec<i32> = (0..total_frames)
+            .map(|i| {
+                let frame_idx = (i / 4096) as i32;
+                let in_frame = (i % 4096) as i32;
+                let click = if in_frame == 128 { 18_000 } else { 0 };
+                let ramp = ((i % 251) as i32) * 37 - 4_600 + frame_idx * 97;
+                let val = (ramp + click).clamp(-30_000, 30_000);
+                if val == 0 {
+                    1
+                } else {
+                    val
+                }
+            })
+            .collect();
+
+        let src_ok = dir.path().join("ramp_orig.flac");
+        {
+            let mut enc = FlacEncoder::create(
+                &src_ok,
+                sr,
+                1,
+                16,
+                5,
+                total_frames as u64,
+                &[("SILVASONIC_RUN_ID", "778899aa")],
+            )
+            .unwrap();
+            enc.write_interleaved(&orig).unwrap();
+            enc.finish().unwrap();
+        }
+        let orig_bytes = std::fs::read(&src_ok).unwrap();
+
+        // 1. Damaged FIRST frames: zero 2000 bytes right at the first frame sync (`0xFF 0xF8`).
+        //    Through the REAL `verify_or_rescue_flac` path, Pass 2 MUST emit leading zero fill
+        //    so every surviving sample lands at its exact original index (catches M2 mutation).
+        let first_sync = (8..orig_bytes.len() - 1)
+            .find(|&i| orig_bytes[i] == 0xFF && (orig_bytes[i + 1] & 0xFE) == 0xF8)
+            .expect("find first FLAC frame sync");
+        let mut first_damaged = orig_bytes.clone();
+        first_damaged[first_sync..first_sync + 2000].fill(0);
+        let src_first = dir.path().join("first_damaged.part.flac");
+        let dst_first = dir.path().join("first_rescued.flac");
+        std::fs::write(&src_first, &first_damaged).unwrap();
+
+        match verify_or_rescue_flac(&src_first, &dst_first, 5).expect("rescue first-frame damage") {
+            FlacRescueResult::Reencoded { frames, damage, .. } => {
+                assert_eq!(frames, total_frames as u64);
+                assert!(damage.is_damaged());
+                assert!(
+                    damage.replaced_frames >= 4096,
+                    "expected >= 1 block replaced, got {}",
+                    damage.replaced_frames
+                );
+                let hdr = parse_flac_header(&dst_first).unwrap();
+                assert_eq!(hdr.total_samples, total_frames as u64);
+                assert_eq!(
+                    hdr.tag(RESCUED_REPLACED_FRAMES_TAG),
+                    Some(damage.replaced_frames.to_string().as_str())
+                );
+                let dec = decode_pcm_for_test(&dst_first);
+                assert_eq!(dec.len(), total_frames);
+                let rep = damage.replaced_frames as usize;
+                assert!(
+                    dec[..rep].iter().all(|&s| s == 0),
+                    "leading replaced stretch [0..{rep}) must be exact zeros"
+                );
+                assert_eq!(
+                    &dec[rep..],
+                    &orig[rep..],
+                    "every surviving sample after damaged first frames must sit at its exact original index"
+                );
+            }
+            other => panic!("expected Reencoded for first-frame damage, got {other:?}"),
+        }
+
+        // 2. Damaged MIDDLE frames: zero a 4 KiB stretch in the middle of the audio payload.
+        let mut mid_damaged = orig_bytes;
+        let mid_off = (mid_damaged.len() / 2) & !4095;
+        mid_damaged[mid_off..mid_off + 4096].fill(0);
+        let src_mid = dir.path().join("mid_damaged.part.flac");
+        let dst_mid = dir.path().join("mid_rescued.flac");
+        std::fs::write(&src_mid, &mid_damaged).unwrap();
+
+        match verify_or_rescue_flac(&src_mid, &dst_mid, 5).expect("rescue mid-frame damage") {
+            FlacRescueResult::Reencoded { frames, damage, .. } => {
+                assert_eq!(frames, total_frames as u64);
+                assert!(damage.is_damaged());
+                assert!(damage.replaced_frames >= 4096);
+                let hdr = parse_flac_header(&dst_mid).unwrap();
+                assert_eq!(hdr.total_samples, total_frames as u64);
+                assert_eq!(
+                    hdr.tag(RESCUED_REPLACED_FRAMES_TAG),
+                    Some(damage.replaced_frames.to_string().as_str())
+                );
+                let dec = decode_pcm_for_test(&dst_mid);
+                assert_eq!(dec.len(), total_frames);
+                // First block and last block must match original sample-for-sample.
+                assert_eq!(&dec[..4096], &orig[..4096]);
+                assert_eq!(
+                    &dec[total_frames - 4096..],
+                    &orig[total_frames - 4096..],
+                    "post-hole audio must remain aligned at exact original indices"
+                );
+                // Every sample across the entire file must be either exact original or zero,
+                // and total zeroed samples must exactly equal `damage.replaced_frames`.
+                let mut zeroed = 0u64;
+                let mut wrong_nonzero = 0u64;
+                for i in 0..total_frames {
+                    if dec[i] != orig[i] {
+                        if dec[i] == 0 {
+                            zeroed += 1;
+                        } else {
+                            wrong_nonzero += 1;
+                        }
+                    }
+                }
+                assert_eq!(wrong_nonzero, 0, "no surviving sample may be corrupted or shifted");
+                assert_eq!(
+                    zeroed, damage.replaced_frames,
+                    "actual zero-filled frame count must match reported replaced_frames"
+                );
+            }
+            other => panic!("expected Reencoded for middle-frame damage, got {other:?}"),
+        }
+    }
 }
