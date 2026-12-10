@@ -106,9 +106,13 @@ async def test_uploads_into_the_share(sftp_server: DockerContainer, tmp_path: Pa
 
 @pytest.mark.integration
 async def test_wrong_password_is_a_failure_at_the_target(
-    sftp_server: DockerContainer, tmp_path: Path
+    sftp_server: DockerContainer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A refused login reached the remote: it counts against the recording, never quoting it."""
+    # Avoid rclone's default 3x10 auth-retry loop against OpenSSH in this test.
+    monkeypatch.setenv("RCLONE_RETRIES", "1")
+    monkeypatch.setenv("RCLONE_LOW_LEVEL_RETRIES", "1")
+    monkeypatch.setenv("RCLONE_RETRIES_SLEEP", "0s")
     local = tmp_path / "b.flac"
     local.write_bytes(b"x")
     key = generate_key().encode()
