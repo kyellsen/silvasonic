@@ -12,28 +12,28 @@
         <meta name="author" content="Silvasonic Team">
       
       
-        <link rel="canonical" href="https://docs.silvasonic.de/adr/0030-logging-cadence-and-stats/">
+        <link rel="canonical" href="https://docs.silvasonic.de/arch/contracts/segment_journal/">
       
       
-        <link rel="prev" href="../0030-database-resilience/">
+        <link rel="prev" href="../service_status/">
       
       
-        <link rel="next" href="../0031-runtime-tuning-snapshot-refresh/">
+        <link rel="next" href="../release_manifest/">
       
       
         
       
       
-      <link rel="icon" href="../../assets/images/favicon.png">
+      <link rel="icon" href="../../../assets/images/favicon.png">
       <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
-        <title>ADR-0030: Logging Cadence & Stats - Silvasonic</title>
+        <title>Segment Journal - Silvasonic</title>
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      <link rel="stylesheet" href="../../../assets/stylesheets/main.57a0d79d.min.css">
       
       
 
@@ -52,7 +52,7 @@
       
     
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -70,7 +70,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#adr-0030-logging-cadence-stats-extensibility" class="md-skip">
+        <a href="#contract-segment-journal" class="md-skip">
           Skip to content
         </a>
       
@@ -86,7 +86,7 @@
 
 <header class="md-header md-header--shadow" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href="../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+    <a href="../../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -106,7 +106,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              ADR-0030: Logging Cadence & Stats
+              Segment Journal
             
           </span>
         </div>
@@ -196,7 +196,7 @@
 
 <nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href="../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+    <a href="../../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -226,7 +226,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../.." class="md-nav__link">
+      <a href="../../.." class="md-nav__link">
         
   
   
@@ -253,7 +253,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../AGENTS/" class="md-nav__link">
+      <a href="../../../AGENTS/" class="md-nav__link">
         
   
   
@@ -280,7 +280,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../VISION/" class="md-nav__link">
+      <a href="../../../VISION/" class="md-nav__link">
         
   
   
@@ -307,7 +307,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../ROADMAP/" class="md-nav__link">
+      <a href="../../../ROADMAP/" class="md-nav__link">
         
   
   
@@ -334,7 +334,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../STRUCTURE/" class="md-nav__link">
+      <a href="../../../STRUCTURE/" class="md-nav__link">
         
   
   
@@ -358,18 +358,20 @@
       
   
   
+    
   
   
+  
     
     
     
     
     
-    <li class="md-nav__item md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" checked>
         
           
           <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
@@ -390,7 +392,7 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="true">
           <label class="md-nav__title" for="__nav_6">
             <span class="md-nav__icon md-icon"></span>
             
@@ -408,7 +410,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/filesystem_governance/" class="md-nav__link">
+      <a href="../../filesystem_governance/" class="md-nav__link">
         
   
   
@@ -436,7 +438,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/messaging_patterns/" class="md-nav__link">
+      <a href="../../messaging_patterns/" class="md-nav__link">
         
   
   
@@ -464,7 +466,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/port_allocation/" class="md-nav__link">
+      <a href="../../port_allocation/" class="md-nav__link">
         
   
   
@@ -492,7 +494,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/microphone_profiles/" class="md-nav__link">
+      <a href="../../microphone_profiles/" class="md-nav__link">
         
   
   
@@ -520,7 +522,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/lite_station/" class="md-nav__link">
+      <a href="../../lite_station/" class="md-nav__link">
         
   
   
@@ -548,7 +550,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/lifecycle-configuration/" class="md-nav__link">
+      <a href="../../lifecycle-configuration/" class="md-nav__link">
         
   
   
@@ -576,7 +578,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../api/" class="md-nav__link">
+      <a href="../../../api/" class="md-nav__link">
         
   
   
@@ -592,6 +594,333 @@
   
 
       </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-purpose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Purpose
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-file-layout-framing-crash-rules-to-be-b-7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. File Layout, Framing &amp; Crash Rules (TO-BE, B-7)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-segment-name-grammar-vectors-b-7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Segment Name Grammar &amp; Vectors (B-7)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-semantics-of-key-fields-b-7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Semantics of Key Fields (B-7)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-compatibility-b-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Compatibility (B-2)
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -658,7 +987,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/controller/" class="md-nav__link">
+      <a href="../../../services/controller/" class="md-nav__link">
         
   
   
@@ -686,7 +1015,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/database/" class="md-nav__link">
+      <a href="../../../services/database/" class="md-nav__link">
         
   
   
@@ -714,7 +1043,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/db_viewer/" class="md-nav__link">
+      <a href="../../../services/db_viewer/" class="md-nav__link">
         
   
   
@@ -742,7 +1071,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/recorder/" class="md-nav__link">
+      <a href="../../../services/recorder/" class="md-nav__link">
         
   
   
@@ -770,7 +1099,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/redis/" class="md-nav__link">
+      <a href="../../../services/redis/" class="md-nav__link">
         
   
   
@@ -798,7 +1127,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/processor/" class="md-nav__link">
+      <a href="../../../services/processor/" class="md-nav__link">
         
   
   
@@ -826,7 +1155,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/gateway/" class="md-nav__link">
+      <a href="../../../services/gateway/" class="md-nav__link">
         
   
   
@@ -854,7 +1183,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/api/" class="md-nav__link">
+      <a href="../../../services/api/" class="md-nav__link">
         
   
   
@@ -882,7 +1211,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/web_interface/" class="md-nav__link">
+      <a href="../../../services/web_interface/" class="md-nav__link">
         
   
   
@@ -910,7 +1239,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/frontend_design_system/" class="md-nav__link">
+      <a href="../../frontend_design_system/" class="md-nav__link">
         
   
   
@@ -938,7 +1267,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/frontend_features/" class="md-nav__link">
+      <a href="../../frontend_features/" class="md-nav__link">
         
   
   
@@ -966,7 +1295,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../arch/web_interface_shell/" class="md-nav__link">
+      <a href="../../web_interface_shell/" class="md-nav__link">
         
   
   
@@ -994,7 +1323,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/icecast/" class="md-nav__link">
+      <a href="../../../services/icecast/" class="md-nav__link">
         
   
   
@@ -1022,7 +1351,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/birdnet/" class="md-nav__link">
+      <a href="../../../services/birdnet/" class="md-nav__link">
         
   
   
@@ -1050,7 +1379,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/weather/" class="md-nav__link">
+      <a href="../../../services/weather/" class="md-nav__link">
         
   
   
@@ -1078,7 +1407,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/bats/" class="md-nav__link">
+      <a href="../../../services/bats/" class="md-nav__link">
         
   
   
@@ -1106,7 +1435,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/tailscale/" class="md-nav__link">
+      <a href="../../../services/tailscale/" class="md-nav__link">
         
   
   
@@ -1134,7 +1463,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/fleet_agent/" class="md-nav__link">
+      <a href="../../../services/fleet_agent/" class="md-nav__link">
         
   
   
@@ -1162,7 +1491,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../services/fleet/" class="md-nav__link">
+      <a href="../../../services/fleet/" class="md-nav__link">
         
   
   
@@ -1244,7 +1573,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../deployment/" class="md-nav__link">
+      <a href="../../../deployment/" class="md-nav__link">
         
   
   
@@ -1272,7 +1601,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../deployment/fleet_server/" class="md-nav__link">
+      <a href="../../../deployment/fleet_server/" class="md-nav__link">
         
   
   
@@ -1304,20 +1633,18 @@
       
   
   
-    
   
   
-  
     
     
     
     
     
-    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+    <li class="md-nav__item md-nav__item--nested">
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
         
           
           <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
@@ -1338,7 +1665,7 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
           <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
@@ -1356,7 +1683,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0001-use-uv/" class="md-nav__link">
+      <a href="../../../adr/0001-use-uv/" class="md-nav__link">
         
   
   
@@ -1384,7 +1711,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0002-use-pyproject-toml/" class="md-nav__link">
+      <a href="../../../adr/0002-use-pyproject-toml/" class="md-nav__link">
         
   
   
@@ -1412,7 +1739,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0003-frontend-architecture/" class="md-nav__link">
+      <a href="../../../adr/0003-frontend-architecture/" class="md-nav__link">
         
   
   
@@ -1440,7 +1767,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0004-use-podman/" class="md-nav__link">
+      <a href="../../../adr/0004-use-podman/" class="md-nav__link">
         
   
   
@@ -1468,7 +1795,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0005-two-worlds-separation/" class="md-nav__link">
+      <a href="../../../adr/0005-two-worlds-separation/" class="md-nav__link">
         
   
   
@@ -1496,7 +1823,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0006-bind-mounts-over-volumes/" class="md-nav__link">
+      <a href="../../../adr/0006-bind-mounts-over-volumes/" class="md-nav__link">
         
   
   
@@ -1524,7 +1851,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0007-rootless-os-compliance/" class="md-nav__link">
+      <a href="../../../adr/0007-rootless-os-compliance/" class="md-nav__link">
         
   
   
@@ -1552,7 +1879,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0008-domain-driven-isolation/" class="md-nav__link">
+      <a href="../../../adr/0008-domain-driven-isolation/" class="md-nav__link">
         
   
   
@@ -1580,7 +1907,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0009-zero-trust-data-sharing/" class="md-nav__link">
+      <a href="../../../adr/0009-zero-trust-data-sharing/" class="md-nav__link">
         
   
   
@@ -1608,7 +1935,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0010-naming-conventions/" class="md-nav__link">
+      <a href="../../../adr/0010-naming-conventions/" class="md-nav__link">
         
   
   
@@ -1636,7 +1963,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0011-audio-recording-strategy/" class="md-nav__link">
+      <a href="../../../adr/0011-audio-recording-strategy/" class="md-nav__link">
         
   
   
@@ -1664,7 +1991,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0012-use-pydantic/" class="md-nav__link">
+      <a href="../../../adr/0012-use-pydantic/" class="md-nav__link">
         
   
   
@@ -1692,7 +2019,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0013-tier2-container-management/" class="md-nav__link">
+      <a href="../../../adr/0013-tier2-container-management/" class="md-nav__link">
         
   
   
@@ -1720,7 +2047,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0014-dual-deployment-strategy/" class="md-nav__link">
+      <a href="../../../adr/0014-dual-deployment-strategy/" class="md-nav__link">
         
   
   
@@ -1748,7 +2075,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0015-nvme-only-storage/" class="md-nav__link">
+      <a href="../../../adr/0015-nvme-only-storage/" class="md-nav__link">
         
   
   
@@ -1776,7 +2103,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+      <a href="../../../adr/0016-hybrid-yaml-db-profiles/" class="md-nav__link">
         
   
   
@@ -1804,7 +2131,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0017-service-state-management/" class="md-nav__link">
+      <a href="../../../adr/0017-service-state-management/" class="md-nav__link">
         
   
   
@@ -1832,7 +2159,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0018-worker-pull-orchestration/" class="md-nav__link">
+      <a href="../../../adr/0018-worker-pull-orchestration/" class="md-nav__link">
         
   
   
@@ -1860,7 +2187,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0019-unified-service-infrastructure/" class="md-nav__link">
+      <a href="../../../adr/0019-unified-service-infrastructure/" class="md-nav__link">
         
   
   
@@ -1888,7 +2215,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0020-resource-limits-qos/" class="md-nav__link">
+      <a href="../../../adr/0020-resource-limits-qos/" class="md-nav__link">
         
   
   
@@ -1916,7 +2243,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0021-frontend-design-system/" class="md-nav__link">
+      <a href="../../../adr/0021-frontend-design-system/" class="md-nav__link">
         
   
   
@@ -1944,7 +2271,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0022-live-log-streaming/" class="md-nav__link">
+      <a href="../../../adr/0022-live-log-streaming/" class="md-nav__link">
         
   
   
@@ -1972,7 +2299,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0023-configuration-management/" class="md-nav__link">
+      <a href="../../../adr/0023-configuration-management/" class="md-nav__link">
         
   
   
@@ -2000,7 +2327,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0024-ffmpeg-audio-engine/" class="md-nav__link">
+      <a href="../../../adr/0024-ffmpeg-audio-engine/" class="md-nav__link">
         
   
   
@@ -2028,7 +2355,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0025-recordings-standard-table/" class="md-nav__link">
+      <a href="../../../adr/0025-recordings-standard-table/" class="md-nav__link">
         
   
   
@@ -2056,7 +2383,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0026-timescaledb-edge-analytics/" class="md-nav__link">
+      <a href="../../../adr/0026-timescaledb-edge-analytics/" class="md-nav__link">
         
   
   
@@ -2084,7 +2411,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0027-birdnet-inference-engine/" class="md-nav__link">
+      <a href="../../../adr/0027-birdnet-inference-engine/" class="md-nav__link">
         
   
   
@@ -2112,7 +2439,35 @@
   
   
     <li class="md-nav__item">
-      <a href="../0029-system-worker-orchestration/" class="md-nav__link">
+      <a href="../../../adr/0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0029-system-worker-orchestration/" class="md-nav__link">
         
   
   
@@ -2140,7 +2495,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0030-database-resilience/" class="md-nav__link">
+      <a href="../../../adr/0030-database-resilience/" class="md-nav__link">
         
   
   
@@ -2165,168 +2520,10 @@
                 
   
   
-    
-  
-  
-  
-    <li class="md-nav__item md-nav__item--active">
-      
-      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
-      
-      
-        
-      
-      
-        <label class="md-nav__link md-nav__link--active" for="__toc">
-          
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    ADR-0030: Logging Cadence & Stats
-  
-
-    
-  </span>
-  
-  
-
-          <span class="md-nav__icon md-icon"></span>
-        </label>
-      
-      <a href="./" class="md-nav__link md-nav__link--active">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    ADR-0030: Logging Cadence & Stats
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-      
-        
-
-<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
-  
-  
-  
-    
-  
-  
-    <label class="md-nav__title" for="__toc">
-      <span class="md-nav__icon md-icon"></span>
-      Table of contents
-    </label>
-    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
-      
-        <li class="md-nav__item">
-  <a href="#1-context-problem" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        1. Context &amp; Problem
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#2-decision" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2. Decision
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="2. Decision">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#21-composition-with-twophasewindow" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2.1. Composition with TwoPhaseWindow
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#22-the-structured-logging-contract" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2.2. The Structured Logging Contract
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#23-configuration-tier" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2.3. Configuration Tier
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#3-options-considered" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        3. Options Considered
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#4-consequences" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        4. Consequences
-      
-    </span>
-  </a>
-  
-</li>
-      
-    </ul>
-  
-</nav>
-      
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
   
   
     <li class="md-nav__item">
-      <a href="../0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+      <a href="../../../adr/0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
         
   
   
@@ -2354,7 +2551,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0032-api-first-station-contract/" class="md-nav__link">
+      <a href="../../../adr/0032-api-first-station-contract/" class="md-nav__link">
         
   
   
@@ -2382,7 +2579,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+      <a href="../../../adr/0033-unified-naming-and-global-identifiers/" class="md-nav__link">
         
   
   
@@ -2410,7 +2607,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0034-authentication-and-authorization/" class="md-nav__link">
+      <a href="../../../adr/0034-authentication-and-authorization/" class="md-nav__link">
         
   
   
@@ -2438,7 +2635,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0035-https-and-certificates/" class="md-nav__link">
+      <a href="../../../adr/0035-https-and-certificates/" class="md-nav__link">
         
   
   
@@ -2466,7 +2663,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0036-svelte-spa-frontend/" class="md-nav__link">
+      <a href="../../../adr/0036-svelte-spa-frontend/" class="md-nav__link">
         
   
   
@@ -2494,7 +2691,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0037-sqlite-station-database/" class="md-nav__link">
+      <a href="../../../adr/0037-sqlite-station-database/" class="md-nav__link">
         
   
   
@@ -2522,7 +2719,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0038-connection-classes-and-upload-path/" class="md-nav__link">
+      <a href="../../../adr/0038-connection-classes-and-upload-path/" class="md-nav__link">
         
   
   
@@ -2550,7 +2747,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0039-schema-migrations/" class="md-nav__link">
+      <a href="../../../adr/0039-schema-migrations/" class="md-nav__link">
         
   
   
@@ -2578,7 +2775,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0040-storage-classes/" class="md-nav__link">
+      <a href="../../../adr/0040-storage-classes/" class="md-nav__link">
         
   
   
@@ -2606,7 +2803,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0041-service-status-and-logs-without-redis/" class="md-nav__link">
+      <a href="../../../adr/0041-service-status-and-logs-without-redis/" class="md-nav__link">
         
   
   
@@ -2634,7 +2831,35 @@
   
   
     <li class="md-nav__item">
-      <a href="../0043-python-3-14/" class="md-nav__link">
+      <a href="../../../adr/0042-native-units-rust-first/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0043-python-3-14/" class="md-nav__link">
         
   
   
@@ -2662,7 +2887,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0044-rollout-and-updates/" class="md-nav__link">
+      <a href="../../../adr/0044-rollout-and-updates/" class="md-nav__link">
         
   
   
@@ -2690,7 +2915,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0045-rust-signal-kernels/" class="md-nav__link">
+      <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
         
   
   
@@ -2718,7 +2943,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0046-permissive-analysis-models/" class="md-nav__link">
+      <a href="../../../adr/0046-permissive-analysis-models/" class="md-nav__link">
         
   
   
@@ -2746,7 +2971,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0047-fleet-stage-1-status-reports/" class="md-nav__link">
+      <a href="../../../adr/0047-fleet-stage-1-status-reports/" class="md-nav__link">
         
   
   
@@ -2774,7 +2999,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0048-network-setup-wifi/" class="md-nav__link">
+      <a href="../../../adr/0048-network-setup-wifi/" class="md-nav__link">
         
   
   
@@ -2802,7 +3027,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+      <a href="../../../adr/0049-reference-hardware-media-and-platforms/" class="md-nav__link">
         
   
   
@@ -2830,7 +3055,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+      <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
         
   
   
@@ -2912,7 +3137,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_1_0/" class="md-nav__link">
         
   
   
@@ -2940,7 +3165,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_2_0/" class="md-nav__link">
         
   
   
@@ -2968,7 +3193,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_3_0/" class="md-nav__link">
         
   
   
@@ -2996,7 +3221,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_4_0/" class="md-nav__link">
         
   
   
@@ -3024,7 +3249,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_5_0/" class="md-nav__link">
         
   
   
@@ -3052,7 +3277,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_6_0/" class="md-nav__link">
         
   
   
@@ -3080,7 +3305,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_7_0/" class="md-nav__link">
         
   
   
@@ -3108,7 +3333,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_7_1/" class="md-nav__link">
         
   
   
@@ -3136,7 +3361,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_8_0/" class="md-nav__link">
         
   
   
@@ -3164,7 +3389,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_8_1/" class="md-nav__link">
         
   
   
@@ -3192,7 +3417,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_9_0/" class="md-nav__link">
         
   
   
@@ -3220,7 +3445,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_9_1/" class="md-nav__link">
         
   
   
@@ -3248,7 +3473,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_9_2/" class="md-nav__link">
         
   
   
@@ -3276,7 +3501,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_10_0/" class="md-nav__link">
         
   
   
@@ -3304,7 +3529,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_11_0/" class="md-nav__link">
         
   
   
@@ -3332,7 +3557,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_12_0/" class="md-nav__link">
         
   
   
@@ -3360,7 +3585,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_13_0/" class="md-nav__link">
         
   
   
@@ -3388,7 +3613,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_14_0/" class="md-nav__link">
         
   
   
@@ -3416,7 +3641,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_0_15_0/" class="md-nav__link">
         
   
   
@@ -3444,7 +3669,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_1_0_0/" class="md-nav__link">
         
   
   
@@ -3472,7 +3697,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+      <a href="../../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
         
   
   
@@ -3500,7 +3725,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/milestones/_template/" class="md-nav__link">
+      <a href="../../../development/milestones/_template/" class="md-nav__link">
         
   
   
@@ -3528,7 +3753,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/commit/" class="md-nav__link">
+      <a href="../../../development/commit/" class="md-nav__link">
         
   
   
@@ -3556,7 +3781,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/service_blueprint/" class="md-nav__link">
+      <a href="../../../development/service_blueprint/" class="md-nav__link">
         
   
   
@@ -3584,7 +3809,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/testing/" class="md-nav__link">
+      <a href="../../../development/testing/" class="md-nav__link">
         
   
   
@@ -3612,7 +3837,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/release_checklist/" class="md-nav__link">
+      <a href="../../../development/release_checklist/" class="md-nav__link">
         
   
   
@@ -3640,7 +3865,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/research/prior_art_2026_11/" class="md-nav__link">
+      <a href="../../../development/research/prior_art_2026_11/" class="md-nav__link">
         
   
   
@@ -3668,7 +3893,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+      <a href="../../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
         
   
   
@@ -3750,7 +3975,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/controller/" class="md-nav__link">
+      <a href="../../../user_stories/controller/" class="md-nav__link">
         
   
   
@@ -3778,7 +4003,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/recorder/" class="md-nav__link">
+      <a href="../../../user_stories/recorder/" class="md-nav__link">
         
   
   
@@ -3806,7 +4031,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/birdnet/" class="md-nav__link">
+      <a href="../../../user_stories/birdnet/" class="md-nav__link">
         
   
   
@@ -3834,7 +4059,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/bats/" class="md-nav__link">
+      <a href="../../../user_stories/bats/" class="md-nav__link">
         
   
   
@@ -3862,7 +4087,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/processor/" class="md-nav__link">
+      <a href="../../../user_stories/processor/" class="md-nav__link">
         
   
   
@@ -3890,7 +4115,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/gateway/" class="md-nav__link">
+      <a href="../../../user_stories/gateway/" class="md-nav__link">
         
   
   
@@ -3918,7 +4143,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/icecast/" class="md-nav__link">
+      <a href="../../../user_stories/icecast/" class="md-nav__link">
         
   
   
@@ -3946,7 +4171,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/cloud_sync/" class="md-nav__link">
+      <a href="../../../user_stories/cloud_sync/" class="md-nav__link">
         
   
   
@@ -3974,7 +4199,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/web_interface/" class="md-nav__link">
+      <a href="../../../user_stories/web_interface/" class="md-nav__link">
         
   
   
@@ -4002,7 +4227,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/dashboard/" class="md-nav__link">
+      <a href="../../../user_stories/dashboard/" class="md-nav__link">
         
   
   
@@ -4030,7 +4255,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../user_stories/api/" class="md-nav__link">
+      <a href="../../../user_stories/api/" class="md-nav__link">
         
   
   
@@ -4065,7 +4290,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../hardware/" class="md-nav__link">
+      <a href="../../../hardware/" class="md-nav__link">
         
   
   
@@ -4092,7 +4317,7 @@
   
   
     <li class="md-nav__item">
-      <a href="../../glossary/" class="md-nav__link">
+      <a href="../../../glossary/" class="md-nav__link">
         
   
   
@@ -4139,10 +4364,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-context-problem" class="md-nav__link">
+  <a href="#1-purpose" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Context &amp; Problem
+        1. Purpose
       
     </span>
   </a>
@@ -4150,60 +4375,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-decision" class="md-nav__link">
+  <a href="#2-file-layout-framing-crash-rules-to-be-b-7" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Decision
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="2. Decision">
-      <ul class="md-nav__list">
-        
-          <li class="md-nav__item">
-  <a href="#21-composition-with-twophasewindow" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2.1. Composition with TwoPhaseWindow
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#22-the-structured-logging-contract" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2.2. The Structured Logging Contract
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
-  <a href="#23-configuration-tier" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        2.3. Configuration Tier
-      
-    </span>
-  </a>
-  
-</li>
-        
-      </ul>
-    </nav>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#3-options-considered" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        3. Options Considered
+        2. File Layout, Framing &amp; Crash Rules (TO-BE, B-7)
       
     </span>
   </a>
@@ -4211,10 +4386,32 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-consequences" class="md-nav__link">
+  <a href="#3-segment-name-grammar-vectors-b-7" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Consequences
+        3. Segment Name Grammar &amp; Vectors (B-7)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-semantics-of-key-fields-b-7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Semantics of Key Fields (B-7)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-compatibility-b-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Compatibility (B-2)
       
     </span>
   </a>
@@ -4241,45 +4438,72 @@
   
 
 
-<h1 id="adr-0030-logging-cadence-stats-extensibility">ADR-0030: Logging Cadence &amp; Stats Extensibility<a class="headerlink" href="#adr-0030-logging-cadence-stats-extensibility" title="Permanent link">&para;</a></h1>
+<h1 id="contract-segment-journal">Contract: <code>segment-journal</code><a class="headerlink" href="#contract-segment-journal" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-04-06</p>
+<p><strong>Status:</strong> Normative (<strong>TO-BE</strong>, Stage 1–2) · <strong>Version:</strong> <code>1.0.0</code>
+<strong>Source Model:</strong> <code>silvasonic.core.schemas.segment_journal.SegmentJournalEntry</code>
+<strong>JSON Schema:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/schema.json"><code>contracts/segment-journal/schema.json</code></a>
+<strong>Name Vectors:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/examples/segment_name_vectors.json"><code>contracts/segment-journal/examples/segment_name_vectors.json</code></a>
+<strong>Authority:</strong> <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a> (D-8, B-2, B-7), <a href="../../../adr/0011-audio-recording-strategy/">ADR-0011</a></p>
 </blockquote>
-<h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
-<p>Silvasonic's backend consists of a Controller and various Tier-2 or Background Workers (Recorder, UploadWorker, Indexer, BirdNET). These services operate continuously and process thousands of discrete events over time (audio files, log lines, uploads).</p>
-<p>Currently, logging behavior is fragmented and prone to spam:
-- <code>ControllerStats</code>, <code>RecordingStats</code> and <code>UploadStats</code> implemented a "Two-Phase" logging pattern (5 minutes of verbose startup logging followed by periodic 5-minute summaries). While effective in reducing log-spam (Loki/Promtail), this lead to duplicated boilerplate for time measurement (<code>time.monotonic()</code>) and edge-case transitions.
-- Conversely, modules like the <code>Indexer</code>, <code>Janitor</code>, and <code>BirdNET</code> log indiscriminately <em>per action</em>, flooding the SIEM view and slowing down log rotation.</p>
-<p>A forced abstract base class (<code>ABC</code>) to handle stats tracking across the board was considered but discarded due to the risk of "False Abstraction". The tracker instances operate under vastly different concurrency assumptions (multi-threaded GIL locks in <code>RecordingStats</code>, asynchronous loop snapshots in <code>ControllerStats</code>, lock-free async runs in <code>UploadStats</code>).</p>
-<h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
-<p>We mandate a unified <strong>Two-Phase Logging Pattern</strong> ("Logging Contract") via <strong>Composition</strong> instead of inheritance, to eliminate log spam while acknowledging the diverse concurrency models. This contract becomes an integral extension of the <code>SilvaService</code> blueprint.</p>
-<h3 id="21-composition-with-twophasewindow">2.1. Composition with <code>TwoPhaseWindow</code><a class="headerlink" href="#21-composition-with-twophasewindow" title="Permanent link">&para;</a></h3>
-<p>We introduce <code>packages/core/src/silvasonic/core/logging/two_phase.py</code> (<code>TwoPhaseWindow</code>).
-This helper strictly encapsulates the math of time comparisons (<code>time.monotonic()</code>) and phase transitions (evaluating whether a system is in startup phase or steady state). It performs no logging, maintains no thread-locks, and has no domain-metrics counters. Services instantiate it to safely trigger their domain-specific logs under their required concurrency model.</p>
-<h3 id="22-the-structured-logging-contract">2.2. The Structured Logging Contract<a class="headerlink" href="#22-the-structured-logging-contract" title="Permanent link">&para;</a></h3>
-<p>When logging summary metrics in structured format (<code>structlog</code>), services MUST adhere to the following event names to allow uniform Promtail/Loki dashboarding:
-- <code>&lt;service/module&gt;.startup_phase_complete</code>: Logs exactly once when transitioning to steady state.
-- <code>&lt;service/module&gt;.summary</code>: Emitted periodically during steady state.
-- <code>&lt;service/module&gt;.final_summary</code>: Emitted when the service gracefully shuts down.</p>
-<p>Additionally, every summary JSON payload MUST include at the top level:
-- <code>uptime_s</code>: (float) Precision time since instantiation.
-- <code>interval_s</code>: (float) Precision time since the last summary.</p>
-<h3 id="23-configuration-tier">2.3. Configuration Tier<a class="headerlink" href="#23-configuration-tier" title="Permanent link">&para;</a></h3>
-<p>Following <strong>ADR-0023</strong>, the intervals for logging cadence are considered <strong>Operational Infrastructure</strong> state, not Business Domain state.
-- Fallback defaults (<code>DEFAULT_LOG_STARTUP_S</code>, <code>DEFAULT_LOG_SUMMARY_INTERVAL_S</code>) reside in <code>packages/core/src/silvasonic/core/logging/constants.py</code>.
-- Service-specific configuration continues to use Environment overrides (<code>.env</code> -&gt; <code>BaseSettings</code>, e.g., <code>SILVASONIC_PROCESSOR_LOG_STARTUP_S</code>).
-- There is no central database configuration table for logging rhythms.</p>
-<h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
+<h2 id="1-purpose">1. Purpose<a class="headerlink" href="#1-purpose" title="Permanent link">&para;</a></h2>
+<p><strong>AS-IS:</strong> The Processor Indexer scans <code>data/raw/</code> and <code>data/processed/</code> directories and opens every new audio file with <code>soundfile</code> to probe sample rate, channels, duration, and size, parsing timestamps and clock state from filenames.</p>
+<p><strong>TO-BE:</strong> One journal per microphone records <strong>one JSON line per promoted segment</strong> after every enabled stream of that segment has been promoted into <code>data/&lt;stream&gt;/</code>. One journal line corresponds to <strong>exactly one <code>recordings</code> row</strong> in SQLite. The Processor Indexer tails the journal to ingest segments without probing audio headers, while gaining exact frame counts, per-file SHA-256 checksums, and integer capture-frame gaps.</p>
+<h2 id="2-file-layout-framing-crash-rules-to-be-b-7">2. File Layout, Framing &amp; Crash Rules (TO-BE, B-7)<a class="headerlink" href="#2-file-layout-framing-crash-rules-to-be-b-7" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Abstract Base Class (<code>TwoPhaseTracker</code>)</strong>: Rejected. Would force identical thread-locking paradigms onto all services, creating overhead for lock-free services and preventing <code>async</code> snapshot injection for services like the Controller.</li>
-<li><strong><code>settings</code> Database Table</strong>: Rejected. Dynamically changeable JSON intervals for system logging violate the immutable-container directive and overcomplicate the database settings tier. Overrides belong in <code>.env</code>.</li>
-<li><strong>Ignore spammy services:</strong> Rejected. Technical debt in the logging sphere causes real-world pain for deployments over cellular/LTE connections.</li>
+<li><strong>Location:</strong> One daily UTC JSON Lines (NDJSON) file per microphone workspace, <strong>not</strong> inside <code>data/&lt;stream&gt;/</code>:
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&lt;data_root&gt;/recorder/&lt;workspace_name&gt;/journal/segments-YYYY-MM-DD.jsonl
+</code></pre></div>
+    where <code>YYYY-MM-DD</code> is the UTC date of <code>started_at</code>.</li>
+<li><strong>Write order (file before line):</strong><ol>
+<li>Recorder finishes writing each enabled stream (<code>raw</code>, and <code>processed</code> if enabled) in <code>.buffer/&lt;stream&gt;/</code>, computing each file's SHA-256 digest while encoding, and fsyncs the audio files.</li>
+<li>Recorder atomically renames every enabled stream file into <code>data/&lt;stream&gt;/&lt;name&gt;</code> and fsyncs the target directories.</li>
+<li>Recorder appends <strong>one</strong> compact single-line JSON object + <code>\n</code> to <code>journal/segments-YYYY-MM-DD.jsonl</code> using <code>O_APPEND</code>. <strong>No <code>fsync</code> is performed per journal line</strong> (B-7).</li>
+</ol>
+</li>
+<li><strong>Crash &amp; rescue rules (B-7):</strong><ul>
+<li>Because all audio files are promoted <em>before</em> the journal line is appended, a power cut after step 2 leaves valid audio files in <code>data/&lt;stream&gt;/</code> without a journal line.</li>
+<li>On next start, the Recorder's orphan rescue promotes any valid <code>.buffer/</code> files and <strong>writes missing journal lines</strong> for promoted segments that lack one.</li>
+<li>A trailing incomplete line without <code>\n</code> is ignored by the Indexer.</li>
+<li><strong>Authority split:</strong> The <code>data/&lt;stream&gt;/</code> directory stays the truth for file existence; the journal is the truth for segment metadata (with directory header probing remaining as fallback for unjournaled legacy files).</li>
 </ul>
-<h2 id="4-consequences">4. Consequences<a class="headerlink" href="#4-consequences" title="Permanent link">&para;</a></h2>
+</li>
+<li><strong>Rotation &amp; cleanup:</strong> The Recorder rolls to a new file at UTC midnight. Past-day journal pruning by the Processor Janitor is tracked in <a href="../../../adr/0042-native-units-rust-first/#5-open-points">ADR-0042 §5</a>.</li>
+</ul>
+<h2 id="3-segment-name-grammar-vectors-b-7">3. Segment Name Grammar &amp; Vectors (B-7)<a class="headerlink" href="#3-segment-name-grammar-vectors-b-7" title="Permanent link">&para;</a></h2>
+<p>Taken directly from the existing Python Recorder (<code>services/recorder/src/silvasonic/recorder/ffmpeg_pipeline.py</code>, <code>durable.py</code>, <code>workspace.py</code>) and Processor Indexer (<code>services/processor/src/silvasonic/processor/indexer.py</code>), extended for <code>.flac</code> alongside <code>.wav</code> (B-1):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nc">segment-stem</span><span class="w">     </span><span class="o">=</span><span class="w"> </span><span class="nc">utc-timestamp</span><span class="w"> </span><span class="l">"_"</span><span class="w"> </span><span class="nc">duration-s</span><span class="w"> </span><span class="l">"s_"</span><span class="w"> </span><span class="nc">run-id</span><span class="w"> </span><span class="l">"_"</span><span class="w"> </span><span class="nc">sequence</span><span class="w"> </span><span class="p">[</span><span class="w"> </span><span class="l">"_unsynced"</span><span class="w"> </span><span class="p">]</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nc">segment-filename</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">segment-stem</span><span class="w"> </span><span class="l">"."</span><span class="w"> </span><span class="p">(</span><span class="w"> </span><span class="l">"flac"</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="l">"wav"</span><span class="w"> </span><span class="p">)</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="nc">utc-timestamp</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="o">4</span><span class="k">DIGIT</span><span class="w"> </span><span class="l">"-"</span><span class="w"> </span><span class="o">2</span><span class="k">DIGIT</span><span class="w"> </span><span class="l">"-"</span><span class="w"> </span><span class="o">2</span><span class="k">DIGIT</span><span class="w"> </span><span class="l">"T"</span><span class="w"> </span><span class="o">2</span><span class="k">DIGIT</span><span class="w"> </span><span class="l">"-"</span><span class="w"> </span><span class="o">2</span><span class="k">DIGIT</span><span class="w"> </span><span class="l">"-"</span><span class="w"> </span><span class="o">2</span><span class="k">DIGIT</span><span class="w"> </span><span class="l">"Z"</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="nc">duration-s</span><span class="w">       </span><span class="o">=</span><span class="w"> </span><span class="l">%x31-39</span><span class="w"> </span><span class="o">*</span><span class="k">DIGIT</span><span class="w">       </span><span class="c1">; positive integer nominal seconds, no leading zero</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="nc">run-id</span><span class="w">           </span><span class="o">=</span><span class="w"> </span><span class="o">8</span><span class="p">(</span><span class="w"> </span><span class="k">DIGIT</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="l">%x61-66</span><span class="w"> </span><span class="p">)</span><span class="w"> </span><span class="c1">; 8 lowercase hex digits</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="nc">sequence</span><span class="w">         </span><span class="o">=</span><span class="w"> </span><span class="o">8</span><span class="k">DIGIT</span><span class="w">               </span><span class="c1">; zero-padded 8-digit decimal counter</span>
+</code></pre></div>
+<p>Regex patterns (ASCII <code>[0-9]</code> only, portable across Python, Rust <code>regex</code>, and JSON Schema ECMA-262):</p>
 <ul>
-<li><strong>Positive:</strong> Massive reduction in log spam for remote edge devices. Unified SIEM parsing via <code>interval_s</code> and <code>uptime_s</code> metadata. Clear decoupled API boundaries for future services (e.g. BatDetect, Weather worker) without locking constraints.</li>
-<li><strong>Negative:</strong> Existing services (BirdNET, Indexer) require immediate refactoring to align with this standard, shifting their logs from per-action prints to bundled counters.</li>
+<li><strong>Segment stem (<code>segment</code>):</strong> <code>^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?$</code></li>
+<li><strong>Promoted filename (<code>files.&lt;stream&gt;.name</code>):</strong> <code>^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?\.(?:flac|wav)$</code></li>
 </ul>
+<p>Both streams of a dual-stream segment carry the exact same <code>segment</code> stem and filename (including <code>_unsynced</code> when <code>clock_synced</code> is <code>false</code>). Shared parse/produce vectors live in <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/examples/segment_name_vectors.json"><code>contracts/segment-journal/examples/segment_name_vectors.json</code></a>, verified against the live Python Indexer and Recorder parsers.</p>
+<h2 id="4-semantics-of-key-fields-b-7">4. Semantics of Key Fields (B-7)<a class="headerlink" href="#4-semantics-of-key-fields-b-7" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong><code>v</code></strong> (optional integer <code>&gt;= 1</code>, default <code>1</code>): Major version of the journal line format (absent means <code>1</code>). Readers refuse only <code>v &gt; 1</code>.</li>
+<li><strong><code>segment</code></strong>: Canonical segment stem matching the grammar above (no <code>.flac</code>/<code>.wav</code> extension, no directory prefix).</li>
+<li><strong><code>run_id</code></strong>: 8-character lowercase hex Recorder process run identifier matching <code>{run_id}</code> in <code>segment</code>.</li>
+<li><strong><code>sequence</code></strong>: Zero-based integer sequence counter (<code>&gt;= 0</code>) matching <code>{seq:08d}</code> in <code>segment</code>.</li>
+<li><strong><code>started_at</code></strong>: UTC RFC 3339 timestamp of the first audio sample frame in this segment.</li>
+<li><strong><code>clock_synced</code></strong>: Boolean indicating whether the host system clock was synchronised (<code>adjtimex</code>) at segment start (<code>false</code> corresponds to the <code>_unsynced</code> suffix).</li>
+<li><strong><code>frames_lost_before</code></strong> (integer <code>&gt;= 0</code>): Whole audio frames lost at the capture sample rate between the end of the preceding segment in this run and this segment's start (<code>0</code> when contiguous or at the start of a run; <code>&gt; 0</code> after ALSA xruns or ring-buffer overruns). Gaps are <strong>never</strong> expressed in floating-point seconds, and <strong><code>duration_s</code> is omitted</strong> (exact duration is <code>frames / sample_rate_hz</code>).</li>
+<li><strong><code>files</code></strong>: Object keyed by stream name:<ul>
+<li><code>raw</code> (<strong>required</strong>, <a href="../../../adr/0011-audio-recording-strategy/">ADR-0011</a>): <code>SegmentFileEntry</code> for <code>data/raw/&lt;name&gt;</code>.</li>
+<li><code>processed</code> (optional / nullable): <code>SegmentFileEntry</code> for <code>data/processed/&lt;name&gt;</code> when enabled.</li>
+<li>Each <code>SegmentFileEntry</code> carries <code>name</code> (filename with <code>.flac</code> or <code>.wav</code>), <code>sample_rate_hz</code> (<code>&gt;= 1</code>), <code>channels</code> (<code>&gt;= 1</code>), <code>frames</code> (<code>&gt;= 1</code>), <code>size_bytes</code> (<code>&gt;= 1</code>, empty files are never promoted), and <code>sha256</code> (64 lowercase hex digits).</li>
+</ul>
+</li>
+</ul>
+<h2 id="5-compatibility-b-2">5. Compatibility (B-2)<a class="headerlink" href="#5-compatibility-b-2" title="Permanent link">&para;</a></h2>
+<p>Each line is an independent JSON object. Within major version <code>1</code>, readers in both Python and Rust ignore unknown fields at every level (<code>SegmentJournalEntry</code>, <code>files</code>, and each <code>SegmentFileEntry</code>) and refuse only <code>v &gt; 1</code>. Both languages validate <code>valid_unknown_top_level_field.json</code> and <code>valid_unknown_nested_field.json</code>.</p>
 
 
 
@@ -4329,10 +4553,10 @@ This helper strictly encapsulates the math of time comparisons (<code>time.monot
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": [], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../../..", "features": [], "search": "../../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      <script src="../../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>
