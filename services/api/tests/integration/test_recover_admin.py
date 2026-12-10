@@ -1084,3 +1084,98 @@ class TestRecoverAdminLockAndSchemaGuards:
             assert wal_conn.execute("PRAGMA synchronous").fetchone()[0] == 1
         finally:
             wal_conn.close()
+
+    async def test_issue_setup_code_checks_db_lock_before_staging_or_creating_parent_dir(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Locked DB exits EXIT_LOCKED even with unwritable/missing parent dirs (L-4)."""
+        db_path, _, _ = db_pair
+        missing_parent = tmp_path / "must_not_exist_locked"
+        nested_code = missing_parent / "sub" / "setup.code"
+
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+
+            rc_missing = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "--lock-timeout",
+                    "0.15",
+                    "issue-setup-code",
+                    "--setup-code-path",
+                    str(nested_code),
+                ]
+            )
+            assert rc_missing == recover_admin.EXIT_LOCKED
+            assert not missing_parent.exists()
+
+            if os.geteuid() != 0:
+                ro_dir = tmp_path / "readonly_parent"
+                ro_dir.mkdir()
+                ro_dir.chmod(0o555)
+                try:
+                    rc_ro_dir = recover_admin.main(
+                        [
+                            "--database",
+                            str(db_path),
+                            "--lock-timeout",
+                            "0.15",
+                            "issue-setup-code",
+                            "--setup-code-path",
+                            str(ro_dir / "setup.code"),
+                        ]
+                    )
+                    assert rc_ro_dir == recover_admin.EXIT_LOCKED
+                finally:
+                    ro_dir.chmod(0o755)
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+
+    async def test_issue_setup_code_refused_preconditions_never_create_parent_dir(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Active-admin and schema-version refusals happen before mkdir or staging (L-4)."""
+        db_path, _, writers = db_pair
+        await _add_user(writers, username="alice", password="fake-alice-pass-1234", role="admin")
+
+        admin_parent = tmp_path / "must_not_exist_admin"
+        rc_admin = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(admin_parent / "nested" / "setup.code"),
+            ]
+        )
+        assert rc_admin == recover_admin.EXIT_FAILED
+        assert not admin_parent.exists()
+
+        bad_schema_db = tmp_path / "future_schema.db"
+        con = sqlite3.connect(bad_schema_db, isolation_level=None)
+        try:
+            con.execute("PRAGMA journal_mode = WAL").fetchall()
+            migrate(con)
+            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        finally:
+            con.close()
+
+        schema_parent = tmp_path / "must_not_exist_schema"
+        rc_schema = recover_admin.main(
+            [
+                "--database",
+                str(bad_schema_db),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(schema_parent / "nested" / "setup.code"),
+            ]
+        )
+        assert rc_schema == recover_admin.EXIT_FAILED
+        assert not schema_parent.exists()
