@@ -35,7 +35,8 @@ HTTP APIs remain specified in OpenAPI 3.1 under `docs/api/openapi.yaml` and `doc
 1. **Python (`packages/core`):** Pydantic v2 models are the single source of truth.
 2. **JSON Schema export:** Run `scripts/export_contracts.py` to regenerate `contracts/<name>/schema.json`. CI and unit tests (`tests/unit/test_contracts.py`) run the exporter in `--check` mode and fail if any checked-in `schema.json` differs from the Pydantic models.
 3. **Rust:** Rust crates generate or validate their `serde` types from `contracts/<name>/schema.json` and run contract tests verifying every `examples/valid_*.json` passes and every `examples/invalid_*.json` fails.
-4. **Regex portability:** Patterns in contract models avoid regex lookarounds so both JSON Schema (ECMA-262) / Python and Rust `regex` engines accept them identically.
+4. **Regex portability:** Patterns in contract models avoid regex lookarounds and Unicode shorthand classes (`\d`, `\w`, `\s`) so JSON Schema (ECMA-262), Python, and Rust `regex` engines accept and reject inputs identically.
+5. **Cross-field rules:** Whenever a Pydantic contract model enforces a cross-field rule that JSON Schema Draft 2020-12 cannot express, that rule must be documented explicitly in the contract's prose specification under `docs/arch/contracts/` and proven by an invalid example rejected by both Python and Rust implementations.
 
 ## Versioning & Compatibility Rules
 

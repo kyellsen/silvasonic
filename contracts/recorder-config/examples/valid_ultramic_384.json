@@ -30,7 +30,5 @@
   "flac_compression_level": 5,
   "heartbeat_interval_s": 10.0,
   "ring_buffer_s": 25,
-  "watchdog_stall_timeout_s": 60.0,
-  "log_startup_s": 300.0,
-  "log_summary_interval_s": 300.0
+  "stall_timeout_s": 10.0
 }

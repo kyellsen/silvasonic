@@ -23,7 +23,6 @@ ArtifactKind = Literal[
     "systemd_unit",
     "udev_rule",
     "tmpfiles_conf",
-    "polkit_rule",
     "migration",
     "config",
     "contract",

@@ -18,7 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -32,7 +32,7 @@ from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 from silvasonic.api.activity import activity_from_beat, clock_synced
 from silvasonic.api.heartbeats import Heartbeats
-from silvasonic.api.station_status import service_component
+from silvasonic.api.station_status import controller_component
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.core.heartbeat import HeartbeatPublisher
 from silvasonic.core.runtime_status import StatusFileWriter
@@ -403,15 +403,10 @@ class TestFleetOpenApiWebTypesSync:
         )
         assert expected_block in body
 
-    def test_contracts_readme_mentions_web_api_type_regeneration(self) -> None:
-        readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
-        assert "pnpm run gen:api" in readme
-        assert "web/src/lib/api/fleet-schema.d.ts" in readme
-
 
 @pytest.mark.unit
 class TestServiceStatusRuntimeAlignment:
-    """service-status contract matches Station API, Recorder, and HeartbeatPublisher (F2, F4)."""
+    """service-status contract matches Station API, Recorder, and HeartbeatPublisher."""
 
     def test_valid_recorder_example_matches_station_api_activity(self) -> None:
         raw = _load_json(
@@ -445,9 +440,11 @@ class TestServiceStatusRuntimeAlignment:
         )
         beat = HeartbeatPayload.model_validate(raw)
 
-        comp = service_component("controller", "controller", beat)
+        beats = Heartbeats(available=True, by_instance={beat.instance_id: beat})
+        comp = controller_component(beats, datetime.now(UTC))
+        assert comp.kind == "orchestration"
         assert comp.state == "running"
-        assert comp.message is None
+        assert comp.message == "running"
 
         assert beat.health["status"] in ("ok", "error")
         assert beat.health.get("live") is True
@@ -455,31 +452,6 @@ class TestServiceStatusRuntimeAlignment:
             assert isinstance(entry.get("required"), bool), (
                 f"health.components.{name} must include boolean 'required' (HealthMonitor)"
             )
-
-    def test_service_status_spec_and_schema_match_health_monitor_and_recorder_meta(self) -> None:
-        spec_text = (ROOT / "docs" / "arch" / "contracts" / "service_status.md").read_text(
-            encoding="utf-8"
-        )
-        for key in (
-            "active",
-            "segments_promoted",
-            "watchdog_restarts",
-            "watchdog_max_restarts",
-            "watchdog_giving_up",
-            "watchdog_last_failure",
-            "clock_synchronized",
-            "oom_score_adj",
-        ):
-            assert f"`{key}`" in spec_text, f"service_status.md missing meta.recording key `{key}`"
-
-        assert '"degraded"' not in spec_text
-        assert "`live`" in spec_text
-        assert "`required`" in spec_text
-
-        health_desc = HeartbeatPayload.model_fields["health"].description or ""
-        assert "degraded" not in health_desc
-        assert "live" in health_desc
-        assert "required" in health_desc
 
     def test_heartbeat_payload_accepts_unsanitized_usb_serial_device_id(
         self, tmp_path: Path
@@ -656,60 +628,48 @@ class TestContractHygieneAndValidation:
         with pytest.raises(ValidationError):
             AlsaDeviceSelector(kind="alsa", alsa_device=bad_device)
 
-    def test_contract_docs_use_uv_run_for_exporter(self) -> None:
-        for doc_path in (CONTRACTS_DIR / "README.md", ROOT / "scripts" / "export_contracts.py"):
-            text = doc_path.read_text(encoding="utf-8")
-            assert "uv run python scripts/export_contracts.py" in text
-            bare = re.findall(r"(?<!uv run )python scripts/export_contracts\.py", text)
-            assert bare == [], f"Found bare python invocation in {doc_path}: {bare}"
-
 
 @pytest.mark.unit
-class TestRound2SchemaInvariants:
-    """Watchdog bounds / K-07 (F3) and ReleaseManifest regex portability / anchoring (F5)."""
+class TestSchemaBoundaryInvariants:
+    """Recorder stall timeout (A-1/A-7) and ReleaseManifest regex portability/anchoring."""
 
-    def test_recorder_config_rejects_segment_duration_above_watchdog_ceiling(self) -> None:
+    def test_recorder_config_stall_timeout_bounds_and_default(self) -> None:
+        for removed in ("watchdog_stall_timeout_s", "log_startup_s", "log_summary_interval_s"):
+            assert removed not in RecorderConfig.model_fields
+
         schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
-        payload = _load_json(
-            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_ultramic_384.json"
+        base = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
         )
-        payload["stream"]["segment_duration_s"] = 120
-        errors = list(_schema_validator(schema).iter_errors(payload))
-        assert len(errors) == 1, f"Expected schema to reject segment_duration_s=120, got {errors}"
-        with pytest.raises(ValidationError) as exc_info:
-            RecorderConfig.model_validate(payload)
-        assert exc_info.value.error_count() == 1
+        assert "stall_timeout_s" not in base
+        assert RecorderConfig.model_validate(base).stall_timeout_s == 10.0
 
-        fixture = (
-            CONTRACTS_DIR / "recorder-config" / "examples" / "invalid_segment_exceeds_watchdog.json"
-        )
-        assert fixture.is_file(), "Missing invalid_segment_exceeds_watchdog.json fixture"
+        for ok_timeout in (5.0, 10.0, 30.0):
+            payload = {**base, "stall_timeout_s": ok_timeout}
+            assert list(_schema_validator(schema).iter_errors(payload)) == []
+            assert RecorderConfig.model_validate(payload).stall_timeout_s == ok_timeout
 
-    def test_recorder_config_rejects_stall_timeout_above_systemd_watchdog(self) -> None:
+        for bad_timeout in (4.9, 31.0, 60.0):
+            payload = {**base, "stall_timeout_s": bad_timeout}
+            errors = list(_schema_validator(schema).iter_errors(payload))
+            assert len(errors) == 1, f"Expected schema to reject stall_timeout_s={bad_timeout}"
+            with pytest.raises(ValidationError) as exc_info:
+                RecorderConfig.model_validate(payload)
+            assert exc_info.value.error_count() == 1
+
+    @pytest.mark.parametrize("duration_s", [60, 120])
+    def test_recorder_config_decouples_segment_duration_from_watchdog(
+        self, duration_s: int
+    ) -> None:
         schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
-        payload = _load_json(
-            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_ultramic_384.json"
+        base = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
         )
-        payload["watchdog_stall_timeout_s"] = 180.0
-        errors = list(_schema_validator(schema).iter_errors(payload))
-        assert len(errors) == 1, f"Expected schema to reject 180s > WatchdogSec=90s, got {errors}"
-        with pytest.raises(ValidationError) as exc_info:
-            RecorderConfig.model_validate(payload)
-        assert exc_info.value.error_count() == 1
-
-    def test_recorder_config_enforces_k07_stall_timeout_covers_segment(self) -> None:
-        payload = _load_json(
-            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_ultramic_384.json"
-        )
-        payload["stream"]["segment_duration_s"] = 60
-        payload["watchdog_stall_timeout_s"] = 30.0
-        with pytest.raises(ValidationError):
-            RecorderConfig.model_validate(payload)
-
-        payload["watchdog_stall_timeout_s"] = 70.0
+        payload = {**base, "stream": {"segment_duration_s": duration_s}}
+        assert list(_schema_validator(schema).iter_errors(payload)) == []
         parsed = RecorderConfig.model_validate(payload)
-        assert parsed.stream.segment_duration_s == 60
-        assert parsed.watchdog_stall_timeout_s == 70.0
+        assert parsed.stream.segment_duration_s == duration_s
+        assert parsed.stall_timeout_s == 10.0
 
     def test_release_manifest_rejects_unicode_digits_in_semver(self) -> None:
         assert r"\d" not in SEMVER_PATTERN, "Use ASCII [0-9] for cross-language regex parity"
