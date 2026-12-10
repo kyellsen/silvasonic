@@ -108,7 +108,12 @@ def _is_safe_relpath(rel_path: str) -> bool:
     return all(part not in ("", ".", "..") for part in parts)
 
 
-def verify_tarball_manifest(tarball_path: Path, *, expected_commit: str) -> dict[str, Any]:
+def verify_tarball_manifest(
+    tarball_path: Path,
+    *,
+    expected_commit: str,
+    expected_arch: str | None = None,
+) -> dict[str, Any]:
     """Verify ``tarball_path`` against its embedded ``manifest.json`` and ``expected_commit``.
 
     Returns summary metadata for the verified tarball.
@@ -190,6 +195,12 @@ def verify_tarball_manifest(tarball_path: Path, *, expected_commit: str) -> dict
         raise FetchReleaseError(f"manifest built_at must include timezone offset: {built_at!r}")
     if not isinstance(target_arch, str) or target_arch not in _TARGET_TO_ARCH:
         raise FetchReleaseError(f"unsupported manifest target_arch: {target_arch!r}")
+    mapped_arch = _TARGET_TO_ARCH[target_arch]
+    if expected_arch is not None and mapped_arch != expected_arch:
+        raise FetchReleaseError(
+            f"manifest target_arch {target_arch!r} ({mapped_arch!r}) in {tarball_path.name} "
+            f"does not match requested arch {expected_arch!r}"
+        )
     if "target_os" in manifest:
         target_os = manifest["target_os"]
         if not isinstance(target_os, str) or not target_os.strip():
@@ -383,8 +394,11 @@ def fetch_release(
             )
 
         verified_entries: list[tuple[Path, dict[str, Any]]] = []
+        req_arch = None if arch == "all" else arch
         for tarball in downloaded:
-            meta = verify_tarball_manifest(tarball, expected_commit=full_sha)
+            meta = verify_tarball_manifest(
+                tarball, expected_commit=full_sha, expected_arch=req_arch
+            )
             verified_entries.append((tarball, meta))
 
         output_dir.mkdir(parents=True, exist_ok=True)
