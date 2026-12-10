@@ -1138,3 +1138,41 @@ test("an info-only alert strip stays neutral instead of styling as a warning", a
   await expect(badge).toHaveText("1");
   await expect(badge).toHaveAttribute("data-severity", "info");
 });
+
+test("a partial failure of GET /alerts alone is reported on overview instead of silently omitted", async ({
+  page,
+}) => {
+  await playBack(page, reported);
+  await page.route("**/api/v1/alerts*", (route) =>
+    route.fulfill({
+      status: 500,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#internal_error",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+        detail: "alerts table unavailable",
+      }),
+    }),
+  );
+  await page.goto("/");
+
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  const errorStrip = page.getByTestId("overview-alerts-error");
+  await expect(errorStrip).toBeVisible();
+  await expect(errorStrip).toHaveAttribute("role", "alert");
+  await expect(errorStrip).toContainText("Active alerts");
+  await expect(errorStrip.getByRole("link")).toHaveAttribute("href", /\/station\/diagnostics/);
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.unroute("**/api/v1/alerts*");
+  await page.route("**/api/v1/alerts*", (route) => route.abort("connectionrefused"));
+  await page.reload();
+
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(errorStrip).toBeVisible();
+  await expect(errorStrip).toContainText("The station does not answer");
+  await expect(page.getByRole("alert")).toHaveCount(1);
+});
