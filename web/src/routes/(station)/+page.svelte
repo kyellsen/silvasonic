@@ -8,6 +8,7 @@ import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import PageHead from "#lib/components/PageHead.svelte";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
+import AlertsStrip from "#lib/overview/AlertsStrip.svelte";
 import Glance from "#lib/overview/Glance.svelte";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import LatestDetections from "#lib/overview/LatestDetections.svelte";
@@ -27,8 +28,9 @@ const timeline = new Query<Schemas["DetectionTimeline"]>();
 const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const coverage = new Query<Schemas["RecordingCoverage"]>();
 const storage = new Query<Schemas["Storage"]>({ within: REFRESH_MS });
+const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 
-const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage];
+const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage, alerts];
 
 /**
  * Reads every card: `anew` for another window (a read still under way is
@@ -96,6 +98,11 @@ function load(how: "anew" | "again"): void {
     );
   }
   read(storage, (signal) => call(api.GET("/storage", { signal })));
+  if (alerts.state.kind !== "unavailable") {
+    read(alerts, (signal) =>
+      call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
+    );
+  }
 }
 
 const pace = new ReadPace();
@@ -123,12 +130,17 @@ $effect(() =>
   }),
 );
 
-// Keep storage refreshed alongside live status so stale detection never leaves
-// an old green state mark on screen when the station stops answering.
+// Keep storage and open alerts refreshed alongside live status so stale
+// detection never leaves an old green state mark on screen when the station
+// stops answering.
 $effect(() => {
   const timer = setInterval(() => {
-    if (document.visibilityState === "visible") {
-      void storage.refresh((signal) => call(api.GET("/storage", { signal })));
+    if (document.visibilityState !== "visible") return;
+    void storage.refresh((signal) => call(api.GET("/storage", { signal })));
+    if (alerts.state.kind !== "unavailable") {
+      void alerts.refresh((signal) =>
+        call(api.GET("/alerts", { params: { query: { state: ["active"] } }, signal })),
+      );
     }
   }, REFRESH_MS);
   return () => clearInterval(timer);
@@ -149,7 +161,10 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
   {#if name && viewport.wide}<p class="text-muted-foreground">{name}</p>{/if}
 </PageHead>
 
-<div class="space-y-5 sm:space-y-7">
+<div class="space-y-4 sm:space-y-7">
+  {#if alerts.state.kind === "ok" && alerts.state.data.items.length > 0}
+    <AlertsStrip alerts={alerts.state.data.items} />
+  {/if}
   <Glance summary={summary.state} storage={storage.state} />
   <div class="grid gap-3.5 lg:grid-cols-2">
     <LatestDetections detections={latest.state} />

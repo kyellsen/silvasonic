@@ -36,6 +36,7 @@ $effect(() => {
 });
 
 let count = $derived(alerts.data?.items.length ?? 0);
+let critical = $derived(alerts.data?.items.some((alert) => alert.severity === "critical") ?? false);
 
 // Shown from the first answer on, and kept while a later read is under way.
 let shown = $state(false);
@@ -62,7 +63,11 @@ $effect(() => {
     <Bell aria-hidden="true" />
     {#if count > 0}
       <span
-        class="num absolute top-1.5 right-1.5 min-w-4 rounded-full bg-warning px-1 text-center text-[0.65rem] leading-4 font-semibold text-warning-foreground"
+        class="num absolute top-1.5 right-1.5 min-w-4 rounded-full px-1 text-center text-[0.65rem] leading-4 font-semibold {critical
+          ? 'bg-destructive text-(--arbo-danger-ink)'
+          : 'bg-warning text-warning-foreground'}"
+        data-testid="notifications-badge"
+        data-severity={critical ? "critical" : "warning"}
       >
         {count}
       </span>
