@@ -108,6 +108,7 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
         both_started = asyncio.Event()
         finished = 0
         both_finished = asyncio.Event()
+        claimed_ids: list[Any] = []
         real_finish = BirdNETService._finish_recording
 
         # Mock the entire _process_recording function strictly to return 1 dummy Detection
@@ -118,6 +119,7 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
             from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 
             # Hold the first worker until the second has also claimed a recording
+            claimed_ids.append(recording.id)
             started += 1
             if started >= 2:
                 both_started.set()
@@ -166,6 +168,9 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
                 w1._shutdown_event.set()
                 w2._shutdown_event.set()
                 await asyncio.gather(task1, task2)
+
+    assert len(claimed_ids) == 2, f"Expected 2 claims, got {len(claimed_ids)}"
+    assert len(set(claimed_ids)) == 2, "Concurrent workers claimed the same recording"
 
     # Verification: Both recordings must be done, exactly 2 detections inserted
     async with get_session() as session:
