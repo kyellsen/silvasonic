@@ -159,6 +159,87 @@ class TestWaitForMarker:
 
 
 @pytest.mark.unit
+class TestWaitForMarkerRemoval:
+    """Async wait helper wakes promptly on marker removal or shutdown."""
+
+    async def test_returns_true_immediately_when_marker_already_absent(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.core.worker_marker import wait_for_marker_removal
+
+        marker = tmp_path / "bats.enabled"
+        shutdown = asyncio.Event()
+        ticks: list[int] = []
+
+        assert (
+            await wait_for_marker_removal(
+                marker, shutdown, poll_interval_s=60.0, on_tick=lambda: ticks.append(1)
+            )
+            is True
+        )
+        assert len(ticks) == 1
+
+    async def test_returns_false_immediately_when_shutdown_already_set(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.core.worker_marker import wait_for_marker_removal
+
+        marker = tmp_path / "bats.enabled"
+        marker.write_bytes(b"")
+        shutdown = asyncio.Event()
+        shutdown.set()
+
+        started = time.monotonic()
+        assert await wait_for_marker_removal(marker, shutdown, poll_interval_s=60.0) is False
+        assert time.monotonic() - started < 0.5
+
+    async def test_wakes_promptly_on_marker_removal_and_invokes_on_tick(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.core.worker_marker import wait_for_marker_removal
+
+        marker = tmp_path / "bats.enabled"
+        marker.write_bytes(b"")
+        shutdown = asyncio.Event()
+        ticks: list[int] = []
+
+        async def remove_later() -> None:
+            await asyncio.sleep(0.05)
+            marker.unlink()
+
+        remover = asyncio.create_task(remove_later())
+        try:
+            removed = await asyncio.wait_for(
+                wait_for_marker_removal(
+                    marker, shutdown, poll_interval_s=0.01, on_tick=lambda: ticks.append(1)
+                ),
+                timeout=2.0,
+            )
+        finally:
+            await remover
+
+        assert removed is True
+        assert len(ticks) >= 2
+
+    async def test_wakes_immediately_on_shutdown_while_marker_present(self, tmp_path: Path) -> None:
+        from silvasonic.core.worker_marker import wait_for_marker_removal
+
+        marker = tmp_path / "bats.enabled"
+        marker.write_bytes(b"")
+        shutdown = asyncio.Event()
+
+        asyncio.get_running_loop().call_later(0.03, shutdown.set)
+        started = time.monotonic()
+        removed = await asyncio.wait_for(
+            wait_for_marker_removal(marker, shutdown, poll_interval_s=60.0),
+            timeout=2.0,
+        )
+
+        assert removed is False
+        assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.unit
 class TestWorkerMarkerZeroHeavyImports:
     """Idle workers importing core.worker_marker load zero ML or numeric libraries."""
 
