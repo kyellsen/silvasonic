@@ -189,25 +189,38 @@ fn marker_path_for_promotion(data_dir: &Path, final_name: &str) -> Option<PathBu
     Some(pending_sync_dir(workspace, stream).join(final_name))
 }
 
-fn create_pending_sync_marker(marker: &Path) {
+fn create_pending_sync_marker(marker: &Path) -> Result<(), std::io::Error> {
     if let Some(parent) = marker.parent() {
         if !parent.is_dir() {
-            let _ = fs::create_dir_all(parent);
+            if let Err(err) = fs::create_dir_all(parent) {
+                logging::warning(
+                    "durable.pending_sync_marker_failed",
+                    &[
+                        ("marker", json!(marker.display().to_string())),
+                        ("error", json!(err.to_string())),
+                    ],
+                );
+                return Err(err);
+            }
         }
     }
-    if let Err(err) = OpenOptions::new()
+    match OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(marker)
     {
-        logging::warning(
-            "durable.pending_sync_marker_failed",
-            &[
-                ("marker", json!(marker.display().to_string())),
-                ("error", json!(err.to_string())),
-            ],
-        );
+        Ok(_) => Ok(()),
+        Err(err) => {
+            logging::warning(
+                "durable.pending_sync_marker_failed",
+                &[
+                    ("marker", json!(marker.display().to_string())),
+                    ("error", json!(err.to_string())),
+                ],
+            );
+            Err(err)
+        }
     }
 }
 
@@ -1923,9 +1936,14 @@ impl DurableMover {
         let Some(job) = job else {
             // C-2: create marker BEFORE `rename` so on journalled FS (ext4 `data=ordered`),
             // a crash can never commit the rename without the marker also surviving.
+            // L-5: if the marker cannot be created, do not promote an unsynced file unmarked.
             let marker = marker_path_for_promotion(data_dir, final_name);
             if let Some(ref mp) = marker {
-                create_pending_sync_marker(mp);
+                if let Err(err) = create_pending_sync_marker(mp) {
+                    return Err(format!(
+                        "cannot promote unsynced {final_name} without pending_sync marker: {err}"
+                    ));
+                }
             }
             if let Err(err) = fs::rename(src, &dst) {
                 if let Some(ref mp) = marker {
@@ -1982,14 +2000,44 @@ impl DurableMover {
         // C-2: If data sync did not complete successfully before rename (timeout or error),
         // create the pending_sync marker BEFORE `rename`. The helper thread removes it ONLY
         // after both destination file fsync and destination dir fsync succeed.
+        // L-5: If marker creation fails, never promote an unsynced file unmarked — keep it
+        // in `.buffer/` until file sync finishes, or return Err if sync fails.
+        let mut waited_for_unmarked_sync = false;
         let marker = if !(file_done_before_rename && file_ok_before_rename) {
             let m = marker_path_for_promotion(data_dir, final_name);
             if let Some(ref mp) = m {
-                create_pending_sync_marker(mp);
-                let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                js.marker = Some(mp.clone());
+                match create_pending_sync_marker(mp) {
+                    Ok(()) => {
+                        let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                        js.marker = Some(mp.clone());
+                        m
+                    }
+                    Err(err) => {
+                        let file_ok_after_wait = if file_done_before_rename {
+                            file_ok_before_rename
+                        } else {
+                            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while !js.file_done {
+                                js = job.cv.wait(js).unwrap_or_else(|e| e.into_inner());
+                            }
+                            js.file_ok
+                        };
+                        if !file_ok_after_wait {
+                            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                            js.rename_failed = true;
+                            js.renamed = true;
+                            job.cv.notify_all();
+                            return Err(format!(
+                                "cannot promote unsynced {final_name} without pending_sync marker: {err}"
+                            ));
+                        }
+                        waited_for_unmarked_sync = true;
+                        None
+                    }
+                }
+            } else {
+                None
             }
-            m
         } else {
             None
         };
@@ -2015,10 +2063,14 @@ impl DurableMover {
             job.cv.notify_all();
         }
 
-        // 3. Wait remaining budget for fsync(dir)
+        // 3. Wait remaining budget for fsync(dir) (or full completion when unmarked fallback waited)
         let (dir_done, file_ok, dir_ok) = {
             let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
             while !js.dir_done {
+                if waited_for_unmarked_sync {
+                    js = job.cv.wait(js).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     break;
