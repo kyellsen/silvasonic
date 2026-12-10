@@ -76,6 +76,28 @@ export function reviewProblemText(problem: Problem): string {
   return problemText(problem);
 }
 
+/** Localized summary when a sequential bulk review stops on a failure. */
+export function bulkFailureText(params: {
+  done: number;
+  total: number;
+  remaining: number;
+  reason: string;
+}): string {
+  if (params.remaining === 1) {
+    return m.review_bulk_failed_one({
+      done: String(params.done),
+      total: String(params.total),
+      reason: params.reason,
+    });
+  }
+  return m.review_bulk_failed({
+    done: String(params.done),
+    total: String(params.total),
+    remaining: String(params.remaining),
+    reason: params.reason,
+  });
+}
+
 /** Sends one review patch to the Station API and returns the typed outcome. */
 export function submitDetectionReview(
   detectionId: string,

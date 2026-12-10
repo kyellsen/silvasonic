@@ -674,6 +674,7 @@
   "review_bulk_done_confirmed": "{done} von {total} bestätigt.",
   "review_bulk_done_rejected": "{done} von {total} verworfen.",
   "review_bulk_failed": "Nach {done} von {total} angehalten: {reason} Die übrigen {remaining} blieben unverändert.",
+  "review_bulk_failed_one": "Nach {done} von {total} angehalten: {reason} 1 Erkennung blieb unverändert.",
   "review_bulk_progress": "Aktualisiere {done} von {total}…",
   "review_bulk_reject": "Verwerfen ({count})",
   "review_bulk_reject_confirm_action": "{count} Erkennungen verwerfen",

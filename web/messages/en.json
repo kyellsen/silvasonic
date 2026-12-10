@@ -674,6 +674,7 @@
   "review_bulk_done_confirmed": "Confirmed {done} of {total}.",
   "review_bulk_done_rejected": "Rejected {done} of {total}.",
   "review_bulk_failed": "Stopped after {done} of {total}: {reason} The remaining {remaining} are unchanged.",
+  "review_bulk_failed_one": "Stopped after {done} of {total}: {reason} 1 detection remains unchanged.",
   "review_bulk_progress": "Updating {done} of {total}…",
   "review_bulk_reject": "Reject ({count})",
   "review_bulk_reject_confirm_action": "Reject {count} detections",

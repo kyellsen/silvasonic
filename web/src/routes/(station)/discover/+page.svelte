@@ -51,7 +51,12 @@ import {
   bulkNeedsConfirmation,
   runBulkReview,
 } from "#lib/review/bulk.ts";
-import { buildReviewPatch, reviewProblemText, submitDetectionReview } from "#lib/review/review.ts";
+import {
+  buildReviewPatch,
+  bulkFailureText,
+  reviewProblemText,
+  submitDetectionReview,
+} from "#lib/review/review.ts";
 import {
   publishDetectionUpdate,
   rememberSpecies,
@@ -309,10 +314,10 @@ async function executeBulk(action: BulkAction, ids: string[]): Promise<void> {
     }
     bulkNotice = {
       tone: "error",
-      text: m.review_bulk_failed({
-        done: String(outcome.done),
-        total: String(outcome.total),
-        remaining: String(outcome.remaining),
+      text: bulkFailureText({
+        done: outcome.done,
+        total: outcome.total,
+        remaining: outcome.remaining,
         reason,
       }),
     };
