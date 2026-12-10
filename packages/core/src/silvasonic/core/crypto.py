@@ -1,8 +1,9 @@
 """Fernet encryption helpers for cloud storage credentials (v0.6.0).
 
 Sensitive values (user, pass) in the ``settings`` JSONB (section ``sync``) are stored with
-an ``enc:`` prefix.  The decryption key lives in ``.env`` as
-``SILVASONIC_ENCRYPTION_KEY``.
+an ``enc:`` prefix.  The decryption key is loaded from systemd's
+``LoadCredential=encryption-key`` (``<CREDENTIALS_DIRECTORY>/encryption-key``) when present,
+falling back to ``SILVASONIC_ENCRYPTION_KEY`` in the environment.
 
 Usage::
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import structlog
 from cryptography.fernet import Fernet
@@ -33,6 +35,8 @@ log = structlog.get_logger()
 ENCRYPTED_PREFIX = "enc:"
 _ENC_PREFIX = ENCRYPTED_PREFIX
 _ENV_VAR = "SILVASONIC_ENCRYPTION_KEY"
+_CREDENTIALS_DIR_ENV = "CREDENTIALS_DIRECTORY"
+_CREDENTIAL_NAME = "encryption-key"
 
 
 def encrypt_value(plaintext: str, key: bytes) -> str:
@@ -52,15 +56,44 @@ def decrypt_value(value: str, key: bytes) -> str:
 
 
 def load_encryption_key() -> bytes:
-    """Read ``SILVASONIC_ENCRYPTION_KEY`` from environment.
+    """Load the Fernet encryption key from systemd credentials or the environment.
+
+    Resolution order (ADR-0042 §2.4, Ruling E-4):
+        1. ``<CREDENTIALS_DIRECTORY>/encryption-key`` when ``CREDENTIALS_DIRECTORY``
+           is set and the file exists (trailing newline and surrounding whitespace
+           stripped).
+        2. ``SILVASONIC_ENCRYPTION_KEY`` in the environment (E-5 container /
+           local development fallback).
 
     Raises:
-        RuntimeError: If the environment variable is not set or empty.
+        RuntimeError: If the credential file cannot be read or decoded, or if
+            neither source provides a non-empty key.  Raw key bytes and
+            credential file contents are never included in errors or logs.
     """
+    cred_dir = os.environ.get(_CREDENTIALS_DIR_ENV, "").strip()
+    if cred_dir:
+        cred_file = Path(cred_dir) / _CREDENTIAL_NAME
+        try:
+            is_file = cred_file.is_file()
+        except OSError:
+            msg = f"Failed to access encryption key at {_CREDENTIALS_DIR_ENV}/{_CREDENTIAL_NAME}."
+            raise RuntimeError(msg) from None
+        if is_file:
+            try:
+                raw = cred_file.read_text(encoding="utf-8").strip()
+            except OSError, UnicodeDecodeError:
+                msg = (
+                    f"Failed to read encryption key from {_CREDENTIALS_DIR_ENV}/{_CREDENTIAL_NAME}."
+                )
+                raise RuntimeError(msg) from None
+            if raw:
+                return raw.encode("utf-8")
+
     raw = os.environ.get(_ENV_VAR, "").strip()
     if not raw:
         msg = (
-            f"Environment variable {_ENV_VAR} is not set or empty. "
+            f"Encryption key is not set or empty in "
+            f"{_CREDENTIALS_DIR_ENV}/{_CREDENTIAL_NAME} or environment variable {_ENV_VAR}. "
             "Generate one with: python -m silvasonic.core.crypto generate-key"
         )
         raise RuntimeError(msg)
