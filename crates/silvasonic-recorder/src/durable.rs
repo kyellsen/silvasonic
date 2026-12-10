@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::json;
 
-use crate::clock::{format_segment_stamp, is_clock_synced, now_utc_parts, parse_rfc3339_unix_secs};
+use crate::clock::{format_segment_stamp, now_utc_parts, parse_rfc3339_unix_secs};
 use crate::config::OutputFormat;
 use crate::ffi_flac::{verify_or_rescue_flac, FlacHeaderInfo, FlacRescueResult};
 use crate::logging;
@@ -462,7 +462,9 @@ fn derive_rescued_target_name(
             let mtime = file_mtime_unix_s(orig_path);
             (mtime - audio_dur_s).round() as i64
         });
-        let synced = tag_synced.unwrap_or_else(is_clock_synced);
+        // Unknown capture-time clock sync fails closed as `_unsynced` (C-5):
+        // never label an orphan by the rescue-time host clock state.
+        let synced = tag_synced.unwrap_or(false);
         shared_stamps.insert(key, (start, synced));
         (start, synced)
     };
