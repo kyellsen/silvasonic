@@ -8,11 +8,17 @@ and retention query seeks its intended index without a full scan or ``TEMP B-TRE
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 
 import pytest
+from silvasonic.api import recover_admin
+from silvasonic.api.auth.tokens import revoke_user_tokens
 from silvasonic.core.database.schema import migrate
+from silvasonic.core.ids import uuid7
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
 @pytest.fixture
@@ -27,9 +33,9 @@ def auth_db(tmp_path: Path) -> Path:
     return path
 
 
-def _plan(path: Path, sql: str) -> str:
+def _plan(path: Path, sql: str, params: Sequence[object] = ()) -> str:
     with closing(sqlite3.connect(path)) as con:
-        return "\n".join(row[3] for row in con.execute("EXPLAIN QUERY PLAN " + sql))
+        return "\n".join(row[3] for row in con.execute("EXPLAIN QUERY PLAN " + sql, params))
 
 
 @pytest.mark.unit
@@ -105,4 +111,74 @@ class TestAuthQueryPlans:
         """Each auth and retention query uses its dedicated index with zero sorting overhead."""
         plan = _plan(auth_db, sql)
         assert expected_index in plan, f"Expected {expected_index} in plan:\n{plan}"
+        assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE in plan:\n{plan}"
+
+    async def test_revoke_user_tokens_query_plan_uses_user_id_index(self, auth_db: Path) -> None:
+        """revoke_user_tokens() emits an UPDATE whose SQLite plan seeks ix_api_tokens_user_id."""
+        engine = create_async_engine(f"sqlite+aiosqlite:///{auth_db}")
+        captured: list[tuple[str, Sequence[object]]] = []
+
+        def _record_sql(
+            _conn: object,
+            _cursor: object,
+            statement: str,
+            parameters: object,
+            _context: object,
+            _executemany: bool,
+        ) -> None:
+            if statement.lstrip().upper().startswith("UPDATE API_TOKENS"):
+                params = list(parameters) if isinstance(parameters, (list, tuple)) else []
+                captured.append((statement, params))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _record_sql)
+        try:
+            maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with maker() as db:
+                await revoke_user_tokens(db, uuid7())
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _record_sql)
+            await engine.dispose()
+
+        assert len(captured) == 1
+        sql, params = captured[0]
+        plan = _plan(auth_db, sql, params)
+        assert "ix_api_tokens_user_id" in plan, f"Expected ix_api_tokens_user_id in plan:\n{plan}"
+        assert "ix_api_tokens_owner_type" not in plan, (
+            f"Redundant owner_type predicate misled SQLite planner:\n{plan}"
+        )
+        assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE in plan:\n{plan}"
+
+    def test_recover_admin_token_revocation_query_plan_uses_user_id_index(
+        self, auth_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """recover_reset_admin_password() revokes personal tokens via ix_api_tokens_user_id."""
+        admin_id = uuid7().hex
+        with closing(sqlite3.connect(auth_db)) as con:
+            con.execute(
+                "INSERT INTO users (id, username, password_hash, role, active) "
+                "VALUES (?, 'admin', '$argon2id$v=19$m=65536,t=3,p=4$salt$hash', 'admin', 1)",
+                (admin_id,),
+            )
+            con.commit()
+
+        traced: list[str] = []
+        real_open = recover_admin._open_for_recovery
+
+        def _tracing_open(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+            conn = real_open(database, lock_timeout_s=lock_timeout_s)
+            conn.set_trace_callback(traced.append)
+            return conn
+
+        monkeypatch.setattr(recover_admin, "_open_for_recovery", _tracing_open)
+        recover_admin.recover_reset_admin_password(auth_db, "admin", "new-admin-passphrase-2026")
+
+        token_updates = [
+            stmt for stmt in traced if stmt.lstrip().upper().startswith("UPDATE API_TOKENS")
+        ]
+        assert len(token_updates) == 1
+        plan = _plan(auth_db, token_updates[0])
+        assert "ix_api_tokens_user_id" in plan, f"Expected ix_api_tokens_user_id in plan:\n{plan}"
+        assert "ix_api_tokens_owner_type" not in plan, (
+            f"Redundant owner_type predicate misled SQLite planner:\n{plan}"
+        )
         assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE in plan:\n{plan}"
