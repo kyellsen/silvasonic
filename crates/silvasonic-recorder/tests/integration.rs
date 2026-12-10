@@ -3738,11 +3738,13 @@ fn f3_blocked_journal_append_never_stalls_writer_or_blocks_promotion() {
     stop.store(true, Ordering::Release);
     let out = handle.join().expect("join F3 session");
 
-    // Unblock any thread still waiting on FIFO open so cleanup completes cleanly.
+    // Unblock the journal writer waiting on FIFO open, then unlink the FIFO while keeping
+    // the read/write handle open so any queued journal writes finish cleanly and exit.
     let _unblock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&fifo_path);
+    let _ = std::fs::remove_file(&fifo_path);
 
     let promoted = std::fs::read_dir(ws.join("data/raw"))
         .map(|rd| rd.flatten().count())
