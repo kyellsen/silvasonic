@@ -1184,7 +1184,13 @@ class TestNativeInstaller:
 
     @pytest.mark.parametrize(
         "defect",
-        ["forbidden_kind", "missing_built_at", "empty_contracts", "missing_binary"],
+        [
+            "forbidden_kind",
+            "missing_built_at",
+            "empty_contracts",
+            "missing_binary",
+            "empty_target_os",
+        ],
     )
     def test_refuses_schema_invalid_manifest_or_missing_binary_before_unpacking(
         self, tmp_path: Path, defect: str
@@ -1245,6 +1251,8 @@ class TestNativeInstaller:
             del manifest["built_at"]
         elif defect == "empty_contracts":
             manifest["contracts"] = {}
+        elif defect == "empty_target_os":
+            manifest["target_os"] = ""
 
         tar_buf = io.BytesIO()
         with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
@@ -1494,6 +1502,20 @@ class TestNativeInstaller:
                 "interval_s": 10.0,
                 "version": rel_id,
             },
+            {
+                "contract_version": 1,
+                "instance_id": "0869-0389-00000001",
+                "timestamp": time.time(),
+                "interval_s": 10.0,
+                "version": rel_id,
+                "recorder": {
+                    "state": "stopped",
+                    "reason": "crashed",
+                    "start_count": 2,
+                    "frames_dropped": 0,
+                    "segments_promoted": 0,
+                },
+            },
         ]
         for bad in bad_docs:
             status_file.write_text(json.dumps(bad), encoding="utf-8")
@@ -1536,3 +1558,146 @@ class TestNativeInstaller:
         assert "synthetic install crash" in payload["error"]
         assert payload["exit_code"] == inst_mod.EXIT_ERROR
         assert "exit codes" in inst_mod.build_parser().format_help().lower()
+
+    def test_install_rolls_back_symlinks_and_host_files_when_apply_host_files_fails(
+        self, tmp_path: Path
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        v0_tb, v0_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1010101010101010101010101010101010101010",
+            udev_content="# udev v0\n",
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.1",
+            commit="2020202020202020202020202020202020202020",
+            udev_content="# udev v1\n",
+        )
+        v2_tb, v2_id = _build_test_tarball(
+            tmp_path,
+            version="0.13.2",
+            commit="3030303030303030303030303030303030303030",
+            udev_content="# udev v2\n",
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v0_tb)]
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+
+        # Make systemd-tmpfiles fail once (when marker file exists), then succeed on rollback/retry.
+        fail_once = tmp_path / "fail-tmpfiles-once"
+        fail_once.write_text("1", encoding="utf-8")
+        tmpfiles_tool = bin_dir / "systemd-tmpfiles"
+        tmpfiles_tool.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"flag = Path({str(fail_once)!r})\n"
+            "if flag.exists():\n"
+            "    flag.unlink()\n"
+            "    sys.stderr.write('simulated tmpfiles failure\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        tmpfiles_tool.chmod(0o755)
+
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert code == 1, out
+        assert out["ok"] is False
+        assert out.get("rolled_back") is True
+        # Symlinks and /etc/ host files must be back at v1, with previous still at v0!
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == v0_id
+        udev_path = root / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules"
+        assert udev_path.read_text(encoding="utf-8") == "# udev v1\n"
+
+        # Now retrying `install v2` must perform the full upgrade and rolling restart!
+        retry_code, retry_out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert retry_code == 0, retry_out
+        assert retry_out["ok"] is True
+        assert retry_out["already_current"] is False
+        assert retry_out["restarted_units"] == units
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == v2_id
+        assert (root / "opt" / "silvasonic" / "previous").resolve().name == v1_id
+
+        _, st_out = _run_installer(bin_dir, ["--root", str(root), "status"])
+        assert st_out["active_recorders"][0]["release"] == v2_id
+
+    def test_decompress_zstd_cli_fallback_when_stdlib_zstd_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        spec = importlib.util.spec_from_file_location("silvasonic_install_zstd", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        real_import = inst_mod.importlib.import_module
+
+        def _no_stdlib_zstd(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "compression.zstd":
+                raise ImportError("simulated Python 3.13 without compression.zstd")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(inst_mod.importlib, "import_module", _no_stdlib_zstd)
+
+        # 1. Missing zstd binary raises EXIT_PRECONDITION.
+        monkeypatch.setattr(inst_mod.shutil, "which", lambda _cmd: None)
+        with pytest.raises(inst_mod.InstallerError) as missing_exc:
+            inst_mod._decompress_zstd(b"frame")
+        assert missing_exc.value.code == inst_mod.EXIT_PRECONDITION
+
+        # 2. Working fake zstd CLI returns decoded stdout.
+        fake_zstd = tmp_path / "zstd"
+        fake_zstd.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "data = sys.stdin.buffer.read()\n"
+            "assert sys.argv[1:] == ['-dc']\n"
+            "sys.stdout.buffer.write(data.removeprefix(b'ZSTD:'))\n",
+            encoding="utf-8",
+        )
+        fake_zstd.chmod(0o755)
+        monkeypatch.setattr(inst_mod.shutil, "which", lambda _cmd: str(fake_zstd))
+        assert inst_mod._decompress_zstd(b"ZSTD:tarbytes") == b"tarbytes"
+
+        # 3. Failing zstd CLI raises EXIT_VERIFICATION.
+        bad_zstd = tmp_path / "zstd-fail"
+        bad_zstd.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stderr.write('bad frame\\n')\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        bad_zstd.chmod(0o755)
+        monkeypatch.setattr(inst_mod.shutil, "which", lambda _cmd: str(bad_zstd))
+        with pytest.raises(inst_mod.InstallerError) as bad_exc:
+            inst_mod._decompress_zstd(b"bad")
+        assert bad_exc.value.code == inst_mod.EXIT_VERIFICATION
