@@ -10,6 +10,7 @@ import tempfile
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -138,6 +139,36 @@ class TestSdNotifyNoOp:
         monkeypatch.setenv("NOTIFY_SOCKET", missing)
 
         assert sd_notify.ready() is False
+
+    def test_notify_uses_bounded_blocking_send_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Send uses a short blocking timeout rather than non-blocking drop on full queue."""
+        from silvasonic.core import sd_notify
+
+        monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+        mock_sock = MagicMock()
+        mock_sock.__enter__.return_value = mock_sock
+
+        with patch("silvasonic.core.sd_notify.socket.socket", return_value=mock_sock):
+            assert sd_notify.ready() is True
+
+        mock_sock.setblocking.assert_not_called()
+        mock_sock.settimeout.assert_called_once_with(sd_notify.SEND_TIMEOUT_S)
+        assert 0.0 < sd_notify.SEND_TIMEOUT_S <= 2.0
+        mock_sock.sendto.assert_called_once_with(b"READY=1", "/run/systemd/notify")
+
+    def test_notify_returns_false_on_send_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A timed-out send returns False cleanly without raising."""
+        from silvasonic.core import sd_notify
+
+        monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+        mock_sock = MagicMock()
+        mock_sock.__enter__.return_value = mock_sock
+        mock_sock.sendto.side_effect = TimeoutError("timed out")
+
+        with patch("silvasonic.core.sd_notify.socket.socket", return_value=mock_sock):
+            assert sd_notify.ready() is False
 
 
 @pytest.mark.unit
