@@ -3197,3 +3197,68 @@ class TestNativeAcceptRecorder:
             assert win_b["ok"] is False
             joined = "\n".join(win_b["issues"])
             assert expected_field in joined, joined
+
+    def test_review_f6_fault_config_change_restores_original_config_on_signal(
+        self, tmp_path: Path
+    ) -> None:
+        """Review F-6: --fault config-change restores the original config on SIGTERM/SIGHUP."""
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            env_sig = _FakeStationEnv(tmp_path / f"cfg-change-{sig.name}", processed_enabled=False)
+            es = _write_segment(
+                env_sig.workspace, start=t0, duration_s=10, seq=0, processed_enabled=False
+            )
+            _init_recordings_db(
+                env_sig.db_path,
+                [f"{env_sig.workspace_name}/data/raw/{es['files']['raw']['name']}"],
+            )
+            orig_sig_text = env_sig.config_file.read_text(encoding="utf-8")
+            sig_env = {
+                **os.environ,
+                "PATH": f"{env_sig.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            proc_sig = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(_ACCEPT_SCRIPT),
+                    "--root",
+                    str(env_sig.root),
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault",
+                    "config-change",
+                    "--fault-timeout",
+                    "10",
+                ],
+                env=sig_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                bumped_seen = False
+                while time.monotonic() < deadline:
+                    try:
+                        cur_doc = json.loads(env_sig.config_file.read_text(encoding="utf-8"))
+                        if cur_doc.get("revision") == 2:
+                            bumped_seen = True
+                            break
+                    except OSError, json.JSONDecodeError:
+                        pass
+                    time.sleep(0.05)
+                assert bumped_seen, "config revision was not bumped to 2 during fault"
+                proc_sig.send_signal(sig)
+                proc_sig.wait(timeout=10)
+            finally:
+                if proc_sig.poll() is None:
+                    proc_sig.kill()
+                    proc_sig.wait(timeout=5)
+            assert proc_sig.returncode != 0
+            assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
+                f"config not restored byte-for-byte after {sig.name}"
+            )
