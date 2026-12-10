@@ -197,6 +197,23 @@ async def get_setup_status(db: AsyncSession, setup_code_path: Path | None) -> Se
     return SetupStatus(setup_required=True, code_state=state, detail=detail)
 
 
+def _require_setup_code(setup_code_path: Path | None) -> str:
+    """Return the normalized setup code from *setup_code_path* or raise ``503`` + log."""
+    state, expected, detail = _inspect_setup_code_file(setup_code_path)
+    if state is not SetupCodeState.READY or expected is None or setup_code_path is None:
+        log.warning(
+            "auth.setup_code_unavailable",
+            reason=state.value,
+            path=str(setup_code_path) if setup_code_path is not None else None,
+        )
+        raise ApiError(
+            503,
+            "setup_code_unavailable",
+            detail or "Station setup code file is missing or unreadable.",
+        )
+    return expected
+
+
 async def verify_setup_code(
     db: AsyncSession,
     provided_code: str,
@@ -204,14 +221,14 @@ async def verify_setup_code(
 ) -> bool:
     """Compare *provided_code* against *setup_code_path* in constant time while setup is needed.
 
-    Returns ``False`` when setup is no longer needed, the code file is unavailable,
-    or the normalized code does not match.  Never logs either code.
+    Returns ``False`` when setup is no longer needed or the normalized code does
+    not match.  Raises ``ApiError(503, "setup_code_unavailable")`` and logs
+    ``auth.setup_code_unavailable`` when setup is required but the setup code
+    file is unconfigured, missing, or unreadable (S-2).  Never logs either code.
     """
     if not await is_setup_required(db):
         return False
-    state, expected, _ = _inspect_setup_code_file(setup_code_path)
-    if state is not SetupCodeState.READY or expected is None:
-        return False
+    expected = _require_setup_code(setup_code_path)
     candidate = normalize_setup_code(provided_code)
     if not candidate:
         return False
@@ -305,18 +322,8 @@ async def claim_station(
         if not await is_setup_required(read_db):
             raise ApiError(409, "setup_completed", "This station has already been set up.")
 
-    state, expected_code, detail = _inspect_setup_code_file(setup_code_path)
-    if state is not SetupCodeState.READY or expected_code is None or setup_code_path is None:
-        log.warning(
-            "auth.setup_code_unavailable",
-            reason=state.value,
-            path=str(setup_code_path) if setup_code_path is not None else None,
-        )
-        raise ApiError(
-            503,
-            "setup_code_unavailable",
-            detail or "Station setup code file is missing or unreadable.",
-        )
+    expected_code = _require_setup_code(setup_code_path)
+    assert setup_code_path is not None
 
     candidate = normalize_setup_code(setup_code)
     if not candidate or not constant_time_equal(candidate, expected_code):
