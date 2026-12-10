@@ -658,3 +658,64 @@ test("401 on a read still redirects to login and explains the ended session", as
   await expect(page).toHaveURL(/\/login\?next=%2Fsettings/);
   await expect(page.getByTestId("login-expired")).toBeVisible();
 });
+
+test("failed sign-out reports an error and keeps the session instead of showing login", async ({
+  page,
+}, testInfo) => {
+  const session = makeSession(ADMIN_USER);
+  const state = await setupAuthPlayback(page, { session, writesEnabled: true });
+  let mode: "500" | "unreachable" | "ok" = "500";
+
+  await page.route("**/api/v1/auth/sessions", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [session], next_cursor: null }),
+    });
+  });
+  await page.route("**/api/v1/auth/tokens**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    if (mode === "500") {
+      await route.fulfill(problemJson(500, "internal_error", "Internal Server Error"));
+      return;
+    }
+    if (mode === "unreachable") {
+      await route.abort();
+      return;
+    }
+    state.setSession(null);
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/account");
+  await expect(page.getByTestId("account-page")).toBeVisible();
+
+  // 500 server failure keeps the user on /account and reports the failed sign-out.
+  await page.getByTestId("account-logout").click();
+  await expect(page).toHaveURL(/\/account$/);
+  await expect(page.getByTestId("logout-error")).toBeVisible();
+  await expect(page.getByTestId("account-page")).toBeVisible();
+
+  // Unreachable server via header account menu (desktop) or account button (phone) also stays signed in.
+  mode = "unreachable";
+  if (!onPhone(testInfo.project.name)) {
+    await page.getByTestId("account-menu-trigger").click();
+    await page.getByTestId("account-menu-logout").click();
+  } else {
+    await page.getByTestId("account-logout").click();
+  }
+  await expect(page).toHaveURL(/\/account$/);
+  await expect(page.getByTestId("logout-error")).toBeVisible();
+
+  // Once sign-out succeeds, the app clears the session and moves to /login.
+  mode = "ok";
+  await page.getByTestId("account-logout").click();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByTestId("logout-error")).toHaveCount(0);
+});
