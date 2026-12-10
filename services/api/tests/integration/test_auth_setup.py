@@ -7,6 +7,7 @@ real SQLite database file with recordings (S-3, B1-F2).
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import sqlite3
@@ -259,6 +260,68 @@ class TestStationClaimAndRace:
             )
         assert second_exc.value.status == 409
         assert second_exc.value.code == "setup_completed"
+
+    @pytest.mark.parametrize(
+        "err_no",
+        [errno.EBUSY, errno.EROFS, errno.EACCES, errno.EPERM],
+        ids=["EBUSY-bind-mount", "EROFS", "EACCES", "EPERM"],
+    )
+    async def test_claim_survives_post_commit_unlink_oserror_including_ebusy(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        err_no: int,
+    ) -> None:
+        """Linux single-file bind mounts fail unlink with EBUSY; claim must still succeed (F2)."""
+        _, _, writers = db_pair
+        code_path = tmp_path / "bind_mounted_setup.code"
+        code = create_setup_code_file(code_path)
+
+        real_unlink = Path.unlink
+
+        def failing_unlink(self: Path, missing_ok: bool = False) -> None:
+            if self == code_path:
+                raise OSError(err_no, os.strerror(err_no), str(self))
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+        with structlog.testing.capture_logs() as captured:
+            claimed = await claim_station(
+                writers,
+                setup_code=code,
+                setup_code_path=code_path,
+                username="admin",
+                password="fake-bindmount-pass-1234",
+                now=T0,
+            )
+
+        assert claimed.user.role == "admin"
+        assert any(
+            e.get("event") == "auth.setup_code_delete_failed" and e.get("errno") == err_no
+            for e in captured
+        )
+        for event in captured:
+            assert code not in repr(event)
+            assert normalize_setup_code(code) not in repr(event)
+
+        async with writers() as db:
+            assert await is_setup_required(db) is False
+            principal = await verify_session(db, claimed.raw_session_token, now=T0)
+            assert principal.user_id == claimed.user.id
+
+        with pytest.raises(ApiError) as retry_exc:
+            await claim_station(
+                writers,
+                setup_code=code,
+                setup_code_path=code_path,
+                username="second-admin",
+                password="fake-second-pass-1234",
+                now=T0,
+            )
+        assert retry_exc.value.status == 409
+        assert retry_exc.value.code == "setup_completed"
 
     async def test_two_concurrent_claims_on_two_connections_leave_exactly_one_admin(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
