@@ -21,12 +21,21 @@ let {
   visibleCount?: number;
 } = $props();
 
-let count = $derived(formatNumber(visibleCount ?? shown.items.length, i18n.locale));
+let visible = $derived(visibleCount ?? shown.items.length);
+let count = $derived(formatNumber(visible, i18n.locale));
+let checked = $derived(formatNumber(shown.items.length, i18n.locale));
+let narrowed = $derived(visibleCount !== undefined && visibleCount < shown.items.length);
 </script>
 
 <div class="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
-  <p class="num mr-auto" data-testid="list-shown">
-    {shown.next === null ? m.list_shown_all({ count }) : m.list_shown({ count })}
+  <p class="num mr-auto" data-testid="list-shown" aria-live="polite">
+    {#if narrowed}
+      {shown.next === null
+        ? m.list_shown_all_checked({ count, checked })
+        : m.list_shown_checked({ count, checked })}
+    {:else}
+      {shown.next === null ? m.list_shown_all({ count }) : m.list_shown({ count })}
+    {/if}
   </p>
   {#if listing.adding === "failed"}<p role="alert">{failed}</p>{/if}
   {#if shown.next !== null}
