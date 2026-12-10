@@ -25,8 +25,15 @@ from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import BaseModel, ValidationError
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
+from silvasonic.api.activity import activity_from_beat, clock_synced
+from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.station_status import service_component
+from silvasonic.controller.device_scanner import DeviceInfo
+from silvasonic.core.heartbeat import HeartbeatPublisher
+from silvasonic.core.runtime_status import StatusFileWriter
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import FLEET_PROTOCOL_VERSION, StationReport
+from silvasonic.core.schemas.status import HeartbeatPayload
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS_DIR = ROOT / "contracts"
@@ -303,3 +310,93 @@ class TestFleetOpenApiWebTypesSync:
         readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
         assert "pnpm run gen:api" in readme
         assert "web/src/lib/api/fleet-schema.d.ts" in readme
+
+
+@pytest.mark.unit
+class TestServiceStatusRuntimeAlignment:
+    """service-status contract matches Station API, Recorder, and HeartbeatPublisher (F2, F4)."""
+
+    def test_valid_recorder_example_matches_station_api_activity(self) -> None:
+        raw = _load_json(
+            CONTRACTS_DIR / "service-status" / "examples" / "valid_recorder_recording.json"
+        )
+        beat = HeartbeatPayload.model_validate(raw)
+
+        activity = activity_from_beat(beat, last_segment_at=None)
+        assert activity.state == "recording"
+        assert activity.segment_count == 420
+        assert activity.restart_count == 0
+        assert activity.restart_limit == 5
+        assert activity.failure_reason is None
+
+        beats = Heartbeats(available=True, by_instance={beat.instance_id: beat})
+        assert clock_synced(beats) is True
+
+        assert beat.health["status"] in ("ok", "error")
+        assert beat.health.get("live") is True
+        for name, comp in beat.health.get("components", {}).items():
+            assert isinstance(comp.get("required"), bool), (
+                f"health.components.{name} must include boolean 'required' (HealthMonitor)"
+            )
+
+    def test_valid_controller_example_matches_station_api_status(self) -> None:
+        raw = _load_json(
+            CONTRACTS_DIR
+            / "service-status"
+            / "examples"
+            / "valid_controller_with_host_resources.json"
+        )
+        beat = HeartbeatPayload.model_validate(raw)
+
+        comp = service_component("controller", "controller", beat)
+        assert comp.state == "running"
+        assert comp.message is None
+
+        assert beat.health["status"] in ("ok", "error")
+        assert beat.health.get("live") is True
+        for name, entry in beat.health.get("components", {}).items():
+            assert isinstance(entry.get("required"), bool), (
+                f"health.components.{name} must include boolean 'required' (HealthMonitor)"
+            )
+
+    def test_service_status_spec_and_schema_match_health_monitor_and_recorder_meta(self) -> None:
+        spec_text = (ROOT / "docs" / "arch" / "contracts" / "service_status.md").read_text(
+            encoding="utf-8"
+        )
+        for key in (
+            "active",
+            "segments_promoted",
+            "watchdog_restarts",
+            "watchdog_max_restarts",
+            "watchdog_giving_up",
+            "watchdog_last_failure",
+            "clock_synchronized",
+            "oom_score_adj",
+        ):
+            assert f"`{key}`" in spec_text, f"service_status.md missing meta.recording key `{key}`"
+
+        assert '"degraded"' not in spec_text
+        assert "`live`" in spec_text
+        assert "`required`" in spec_text
+
+        health_desc = HeartbeatPayload.model_fields["health"].description or ""
+        assert "degraded" not in health_desc
+        assert "live" in health_desc
+        assert "required" in health_desc
+
+    def test_heartbeat_payload_accepts_unsanitized_usb_serial_device_id(
+        self, tmp_path: Path
+    ) -> None:
+        device = DeviceInfo(
+            alsa_card_index=1,
+            alsa_name="UltraMic",
+            alsa_device="hw:1,0",
+            usb_vendor_id="0869",
+            usb_product_id="0389",
+            usb_serial="SN:00 12",
+        )
+        assert StatusFileWriter.for_instance(tmp_path, device.stable_device_id) is None
+
+        publisher = HeartbeatPublisher(None, "recorder", instance_id=device.stable_device_id)
+        payload = publisher._build_payload({})
+        assert payload.instance_id == "0869-0389-SN:00 12"
