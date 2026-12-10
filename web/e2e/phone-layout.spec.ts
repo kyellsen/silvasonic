@@ -664,8 +664,15 @@ test.describe("phone layout invariants (de)", () => {
     await expect(page.getByTestId("fleet-station")).toHaveCount(2);
 
     const violations: string[] = [];
-    for (const width of PHONE_WIDTHS) {
-      await page.setViewportSize({ width, height: 844 });
+    const viewports = [
+      ...PHONE_WIDTHS.map((width) => ({ width, height: 844 })),
+      { width: 768, height: 1024 },
+      { width: 844, height: 390 },
+      { width: 915, height: 412 },
+      { width: 1024, height: 768 },
+    ];
+    for (const vp of viewports) {
+      await page.setViewportSize(vp);
       await settleLayout(page);
 
       const rows = await page.evaluate(() => {
@@ -706,7 +713,7 @@ test.describe("phone layout invariants (de)", () => {
         // or the name text itself keeps >= 60% of the row width without being crushed.
         if (!row.wrapped && row.share < 60) {
           violations.push(
-            `@ ${width}px "${row.name}": ${row.roomW}/${row.rowW}px (${row.share}% < 60%, truncated=${row.truncated})`,
+            `@ ${vp.width}x${vp.height} "${row.name}": ${row.roomW}/${row.rowW}px (${row.share}% < 60%, truncated=${row.truncated})`,
           );
         }
       }
