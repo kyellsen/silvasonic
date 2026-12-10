@@ -6,6 +6,7 @@ import errno
 import io
 import json
 import os
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -23,6 +24,12 @@ from silvasonic.api.auth.setup import (
     claim_station,
     create_setup_code_file,
     normalize_setup_code,
+)
+from silvasonic.api.auth.throttle import (
+    acquire_login_throttle,
+    acquire_setup_throttle,
+    issue_trusted_device,
+    verify_trusted_device,
 )
 from silvasonic.api.auth.tokens import (
     create_personal_token,
@@ -237,6 +244,111 @@ class TestRecoverAdminIssueSetupCode:
         assert proc.stdout.splitlines()[-1].strip() == stored
         assert stored not in proc.stderr
 
+    async def test_issue_setup_code_allows_recovery_when_only_legacy_non_argon2id_admin_exists(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """An active admin without an $argon2id$ hash cannot sign in, so recovery proceeds (L-2)."""
+        db_path, _, writers = db_pair
+        async with write(writers) as db:
+            db.add(
+                User(
+                    username="legacy-admin",
+                    password_hash="$2b$12$fakelegacybcrypthashvalue0000000000000000000000000000",
+                    role="admin",
+                    active=True,
+                    created_at=T0,
+                    updated_at=T0,
+                )
+            )
+        code_path = tmp_path / "legacy_recovery.code"
+        rc = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+            ]
+        )
+        assert rc == recover_admin.EXIT_OK
+        assert code_path.is_file()
+
+    async def test_issue_setup_code_clears_setup_throttle_rows_in_same_tx(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Issuing a recovery setup code clears __setup__ throttle rows atomically (L-3 / M8)."""
+        db_path, _, writers = db_pair
+        # Saturate the setup per-IP throttle (20 attempts) AND record an unrelated login throttle.
+        for _ in range(20):
+            await acquire_setup_throttle(writers, client_ip="192.0.2.50", now=T0)
+        with pytest.raises(ApiError) as blocked_exc:
+            await acquire_setup_throttle(writers, client_ip="192.0.2.50", now=T0)
+        assert blocked_exc.value.status == 429
+
+        await acquire_login_throttle(
+            writers, username="unrelated-user", client_ip="192.0.2.99", now=T0
+        )
+
+        # If the recovery transaction fails (audit trigger abort), setup throttle rows stay intact.
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_setup_audit BEFORE INSERT ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'injected setup audit failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        code_path = tmp_path / "cleared.code"
+        try:
+            rc_fail = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "issue-setup-code",
+                    "--setup-code-path",
+                    str(code_path),
+                ]
+            )
+        finally:
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("DROP TRIGGER IF EXISTS fail_setup_audit")
+                con.commit()
+            finally:
+                con.close()
+        assert rc_fail == recover_admin.EXIT_FAILED
+        with pytest.raises(ApiError) as still_blocked:
+            await acquire_setup_throttle(writers, client_ip="192.0.2.50", now=T0)
+        assert still_blocked.value.status == 429
+
+        # Clean run clears all __setup__ rows while keeping login account/ip rows intact.
+        rc_ok = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+            ]
+        )
+        assert rc_ok == recover_admin.EXIT_OK
+
+        # Owner can claim immediately from the previously throttled IP.
+        await acquire_setup_throttle(writers, client_ip="192.0.2.50", now=T0)
+
+        con = sqlite3.connect(db_path)
+        try:
+            scopes = {row[0] for row in con.execute("SELECT scope FROM auth_throttle").fetchall()}
+        finally:
+            con.close()
+        assert {"account", "ip"} <= scopes
+
 
 @pytest.mark.integration
 class TestRecoverAdminResetPassword:
@@ -327,8 +439,158 @@ class TestRecoverAdminResetPassword:
             "success",
         )
         changes = json.loads(changes_raw)
-        assert changes == {"username": "alice", "sessions_revoked": 2, "tokens_revoked": 2}
+        assert changes == {
+            "username": "alice",
+            "sessions_revoked": 2,
+            "tokens_revoked": 2,
+            "trusted_devices_revoked": 0,
+        }
         assert new_password not in changes_raw
+
+    async def test_reset_password_revokes_trusted_devices_atomically(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """reset-password deletes the admin's trusted_devices in the same tx (R2.7)."""
+        db_path, _, writers = db_pair
+        admin = await _add_user(writers, username="alice", password=f"pw-{secrets.token_hex(12)}")
+        other = await _add_user(
+            writers, username="bob", password=f"pw-{secrets.token_hex(12)}", role="operator"
+        )
+
+        async with write(writers) as db:
+            _, alice_dev1 = await issue_trusted_device(db, admin.id, now=T0)
+            _, alice_dev2 = await issue_trusted_device(db, admin.id, now=T0)
+            _, bob_dev = await issue_trusted_device(db, other.id, now=T0)
+
+        # Verify rollback atomicity when a trigger aborts DELETE ON trusted_devices.
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_td_delete BEFORE DELETE ON trusted_devices "
+                "BEGIN SELECT RAISE(ABORT, 'injected trusted_devices failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        new_password = f"pw-{secrets.token_hex(12)}"
+        monkeypatch.setattr("sys.stdin", io.StringIO(new_password + "\n"))
+        try:
+            rc_fail = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "alice",
+                    "--password-stdin",
+                ]
+            )
+        finally:
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("DROP TRIGGER IF EXISTS fail_td_delete")
+                con.commit()
+            finally:
+                con.close()
+        assert rc_fail == recover_admin.EXIT_FAILED
+
+        async with writers() as db:
+            assert await verify_trusted_device(db, alice_dev1, admin.id, now=T0) is not None
+            assert await verify_trusted_device(db, alice_dev2, admin.id, now=T0) is not None
+
+        # Clean run revokes Alice's trusted devices and leaves Bob's untouched.
+        monkeypatch.setattr("sys.stdin", io.StringIO(new_password + "\n"))
+        rc_ok = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "reset-password",
+                "--username",
+                "alice",
+                "--password-stdin",
+            ]
+        )
+        assert rc_ok == recover_admin.EXIT_OK
+
+        async with writers() as db:
+            assert await verify_trusted_device(db, alice_dev1, admin.id, now=T0) is None
+            assert await verify_trusted_device(db, alice_dev2, admin.id, now=T0) is None
+            assert await verify_trusted_device(db, bob_dev, other.id, now=T0) is not None
+
+    async def test_lone_surrogate_inputs_exit_usage_without_traceback(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Lone UTF-16 surrogates and invalid UTF-8 bytes exit with code 2 cleanly (R1.1)."""
+        db_path, _, writers = db_pair
+        original_pw = f"pw-{secrets.token_hex(12)}"
+        admin = await _add_user(writers, username="alice", password=original_pw)
+
+        # 1. Lone surrogate in password via stdin -> EXIT_USAGE (2), no traceback.
+        bad_pw = f"pw-{secrets.token_hex(8)}-\ud800-tail"
+        monkeypatch.setattr("sys.stdin", io.StringIO(bad_pw + "\n"))
+        rc_pw = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "reset-password",
+                "--username",
+                "alice",
+                "--password-stdin",
+            ]
+        )
+        err_pw = capsys.readouterr().err
+        assert rc_pw == recover_admin.EXIT_USAGE
+        assert "Traceback" not in err_pw
+        assert err_pw.strip() != ""
+
+        # 2. Lone surrogate in --username -> EXIT_USAGE (2), no traceback.
+        monkeypatch.setattr("sys.stdin", io.StringIO(f"pw-{secrets.token_hex(12)}\n"))
+        rc_user = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "reset-password",
+                "--username",
+                "alice\udc80",
+                "--password-stdin",
+            ]
+        )
+        err_user = capsys.readouterr().err
+        assert rc_user == recover_admin.EXIT_USAGE
+        assert "Traceback" not in err_user
+
+        # 3. Subprocess with raw non-UTF-8 bytes on stdin -> exit 2, no traceback.
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "silvasonic.api.recover_admin",
+                "--database",
+                str(db_path),
+                "reset-password",
+                "--username",
+                "alice",
+                "--password-stdin",
+            ],
+            input=secrets.token_hex(8).encode("ascii") + b"\x80\xff" + b"\n",
+            capture_output=True,
+            env=dict(os.environ),
+            check=False,
+        )
+        assert proc.returncode == recover_admin.EXIT_USAGE
+        assert b"Traceback" not in proc.stderr
+
+        # Password hash was untouched across all rejected attempts.
+        async with writers() as db:
+            refreshed = await db.get(User, admin.id)
+            assert refreshed is not None
+            assert await verify_password(refreshed.password_hash, original_pw) is True
 
     async def test_refuses_non_admin_unknown_user_and_weak_password(
         self,

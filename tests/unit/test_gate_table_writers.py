@@ -63,9 +63,9 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     # api.auth.audit appends entries (async and sync recovery);
     # api.auth.retention prunes entries past the 365-day age or 100,000-row cap.
     "audit_log": frozenset({"api.auth.audit", "api.auth.retention"}),
-    # api.auth.retention prunes stale throttle buckets older than 24 hours;
-    # sign-in rate-limit writers follow in part 2.
-    "auth_throttle": frozenset({"api.auth.retention"}),
+    # api.auth.throttle records sliding-window failures and clears setup buckets;
+    # api.auth.retention prunes stale throttle buckets (24 h) and enforces the row cap.
+    "auth_throttle": frozenset({"api.auth.retention", "api.auth.throttle"}),
     "daily_counts": frozenset({"fleet.reports"}),
     "detection_rollups": frozenset({"core.database.rollups"}),
     # The analyzers build the rows; core.database.rollups adds them in the
@@ -114,6 +114,10 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "spent_setup_codes": frozenset({"api.auth.setup"}),
     "station_tokens": frozenset({"fleet.reports", "fleet.tokens"}),
     "stations": frozenset({"fleet.reports", "fleet.routes.stations"}),
+    # api.auth.throttle issues, updates failure counters, deletes on 10th failure,
+    # and revokes per user (called by credentials.py and recover_admin.py);
+    # api.auth.retention prunes expired devices and enforces the 5,000-row cap.
+    "trusted_devices": frozenset({"api.auth.retention", "api.auth.throttle"}),
     "uploads": frozenset({"processor.modules.audit_logger"}),
     # api.auth.setup creates the first administrator on claim;
     # api.auth.credentials updates password_hash on password change/reset;
