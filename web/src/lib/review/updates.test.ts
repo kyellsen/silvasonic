@@ -144,6 +144,34 @@ describe("species name resolution and detection display", () => {
     expect(cachedRow).toContain(">Feuer</span>");
     expect(cachedRow).not.toContain("Fire");
     expect(cachedRow).not.toMatch(/\bitalic\b/);
+
+    // Positive control: a biological bird with distinct names shows italic Latin once cached
+    // or when the caller's list is already known to be animal species (`soundClass: false`).
+    const blackbird = detectionOf({
+      species_id: "turdus-merula",
+      common_name: "Amsel",
+      scientific_name: "Turdus merula",
+    });
+    const animalListRow = render(DetectionRow, {
+      props: { detection: blackbird, scientific: true, soundClass: false },
+    }).body;
+    expect(animalListRow).toContain("Amsel");
+    expect(animalListRow).toContain("Turdus merula");
+
+    rememberSpecies(
+      [
+        {
+          id: "turdus-merula",
+          common_name: "Amsel",
+          scientific_name: "Turdus merula",
+          category: "bird",
+        },
+      ],
+      "en",
+    );
+    const birdDetails = render(DetectionDetails, { props: { detection: blackbird } }).body;
+    expect(birdDetails).toContain(">Amsel</h3>");
+    expect(birdDetails).toMatch(/<p[^>]*\bitalic\b[^>]*>Turdus merula<\/p>/);
   });
 
   it("deduplicates concurrent resolveSpeciesName calls and keeps the request alive if one waiter aborts", async () => {
