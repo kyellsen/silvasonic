@@ -18,6 +18,7 @@ import io
 import json
 import os
 import pwd
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -2707,3 +2708,146 @@ class TestNativeAcceptRecorder:
         joined_issues = "\n".join(win["issues"])
         assert expected_field in joined_issues, joined_issues
         assert expected_line in joined_issues, joined_issues
+
+    def test_o7_fault_config_remove_moves_aside_on_disk_and_restores_on_signal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """O-7: --fault config-remove moves config aside on disk (as owner) and restores on exit."""
+        # 1. SIGKILL mid-fault leaves the aside copy on disk instead of losing it in memory.
+        env_kill = _FakeStationEnv(tmp_path / "sigkill", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e1 = _write_segment(
+            env_kill.workspace, start=t0, duration_s=10, seq=0, processed_enabled=False
+        )
+        _init_recordings_db(
+            env_kill.db_path, [f"{env_kill.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
+        )
+        orig_text = env_kill.config_file.read_text(encoding="utf-8")
+        proc_env = {
+            **os.environ,
+            "PATH": f"{env_kill.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
+        proc_kill = subprocess.Popen(
+            [
+                sys.executable,
+                str(_ACCEPT_SCRIPT),
+                "--root",
+                str(env_kill.root),
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--fault",
+                "config-remove",
+                "--fault-timeout",
+                "10",
+            ],
+            env=proc_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and env_kill.config_file.exists():
+                time.sleep(0.05)
+            assert not env_kill.config_file.exists(), "config was not moved aside during fault"
+            aside_files = [
+                p
+                for p in env_kill.config_file.parent.iterdir()
+                if p.name.startswith(f"{env_kill.config_file.name}.accept-fault.")
+            ]
+            assert len(aside_files) == 1, f"expected aside backup on disk, got {aside_files}"
+            assert aside_files[0].read_text(encoding="utf-8") == orig_text
+            proc_kill.send_signal(signal.SIGKILL)
+            proc_kill.wait(timeout=5)
+        finally:
+            if proc_kill.poll() is None:
+                proc_kill.kill()
+                proc_kill.wait(timeout=5)
+        assert aside_files[0].is_file()
+        assert aside_files[0].read_text(encoding="utf-8") == orig_text
+
+        # 2. SIGTERM and SIGHUP mid-fault restore the original config atomically before exiting.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            env_sig = _FakeStationEnv(tmp_path / f"sig-{sig.name}", processed_enabled=False)
+            es = _write_segment(
+                env_sig.workspace, start=t0, duration_s=10, seq=0, processed_enabled=False
+            )
+            _init_recordings_db(
+                env_sig.db_path,
+                [f"{env_sig.workspace_name}/data/raw/{es['files']['raw']['name']}"],
+            )
+            orig_sig_text = env_sig.config_file.read_text(encoding="utf-8")
+            sig_env = {
+                **os.environ,
+                "PATH": f"{env_sig.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+            proc_sig = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(_ACCEPT_SCRIPT),
+                    "--root",
+                    str(env_sig.root),
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault",
+                    "config-remove",
+                    "--fault-timeout",
+                    "10",
+                ],
+                env=sig_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and env_sig.config_file.exists():
+                    time.sleep(0.05)
+                assert not env_sig.config_file.exists()
+                proc_sig.send_signal(sig)
+                proc_sig.wait(timeout=5)
+            finally:
+                if proc_sig.poll() is None:
+                    proc_sig.kill()
+                    proc_sig.wait(timeout=5)
+            assert proc_sig.returncode != 0
+            assert env_sig.config_file.is_file(), f"config not restored on {sig.name}"
+            assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text
+            leftovers = [
+                p for p in env_sig.config_file.parent.iterdir() if ".accept-fault." in p.name
+            ]
+            assert leftovers == [], f"leftover aside file after {sig.name}: {leftovers}"
+
+        # 3. Running as root delegates rename_file (never unlink_file) to data-root owner.
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_o7", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env_root = _FakeStationEnv(tmp_path / "root-owner")
+        target = accept_mod._load_targets(env_root.data_root, None)[0]
+        seen_ops: list[str] = []
+        orig_fs_op = accept_mod._data_root_fs_op
+
+        def _spy_fs_op(data_root_dir: Path, op: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            seen_ops.append(str(op.get("op")))
+            return orig_fs_op(data_root_dir, op, **kwargs)
+
+        _forbid_root_writes_below(monkeypatch, env_root.data_root)
+        monkeypatch.setattr(accept_mod, "_data_root_fs_op", _spy_fs_op)
+        monkeypatch.setenv("PATH", f"{env_root.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        res = accept_mod._run_fault_config_remove(
+            env_root.root / "run" / "silvasonic", target, timeout_s=0.1
+        )
+        assert res["name"] == "fault_config_remove"
+        assert target.config_path.is_file()
+        assert seen_ops == ["rename_file", "rename_file"], seen_ops
