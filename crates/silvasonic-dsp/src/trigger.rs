@@ -110,12 +110,13 @@ pub fn sounding(mel: &MelSpectrogram) -> Result<MelSpectrogram, DspError> {
     Ok(MelSpectrogram::from_raw(out, out_frames, n_mels))
 }
 
-fn slice_band_sounding(mel: &MelSpectrogram, start_bin: usize) -> MelSpectrogram {
+fn background_band_from_mel(mel: &MelSpectrogram, start_bin: usize) -> (Vec<f32>, Vec<f32>) {
     let n_frames = mel.n_frames();
     let n_mels = mel.n_mels();
     let n_band = n_mels - start_bin;
     let data = mel.as_slice();
 
+    // Collect non-silent frame indices in the trigger band.
     let mut heard_indices = Vec::with_capacity(n_frames);
     for f in 0..n_frames {
         let row = &data[f * n_mels + start_bin..(f + 1) * n_mels];
@@ -123,25 +124,98 @@ fn slice_band_sounding(mel: &MelSpectrogram, start_bin: usize) -> MelSpectrogram
             heard_indices.push(f);
         }
     }
+    let all_heard = heard_indices.is_empty() || heard_indices.len() == n_frames;
+    let n_heard = if all_heard {
+        n_frames
+    } else {
+        heard_indices.len()
+    };
 
-    let mut out = Vec::with_capacity(
-        if heard_indices.is_empty() {
-            n_frames
-        } else {
-            heard_indices.len()
-        } * n_band,
-    );
-    if heard_indices.is_empty() {
-        for f in 0..n_frames {
-            out.extend_from_slice(&data[f * n_mels + start_bin..(f + 1) * n_mels]);
+    // Transpose the band's heard frames into column-major layout (n_band x n_heard) in
+    // cache-friendly tiles so every bin's quantile, running-sum, and periodicity run
+    // over contiguous L1-resident slices.
+    let mut cols = vec![0.0_f32; n_band * n_heard];
+    const TILE: usize = 64;
+    if all_heard {
+        for f0 in (0..n_frames).step_by(TILE) {
+            let f1 = (f0 + TILE).min(n_frames);
+            for b in 0..n_band {
+                let dst = &mut cols[b * n_heard + f0..b * n_heard + f1];
+                for (df, slot) in dst.iter_mut().enumerate() {
+                    *slot = data[(f0 + df) * n_mels + start_bin + b];
+                }
+            }
         }
     } else {
-        for f in heard_indices {
-            out.extend_from_slice(&data[f * n_mels + start_bin..(f + 1) * n_mels]);
+        for i0 in (0..n_heard).step_by(TILE) {
+            let i1 = (i0 + TILE).min(n_heard);
+            for b in 0..n_band {
+                let dst = &mut cols[b * n_heard + i0..b * n_heard + i1];
+                for (di, slot) in dst.iter_mut().enumerate() {
+                    let f = heard_indices[i0 + di];
+                    *slot = data[f * n_mels + start_bin + b];
+                }
+            }
         }
     }
-    let out_frames = out.len() / n_band;
-    MelSpectrogram::from_raw(out, out_frames, n_band)
+
+    let k_floor = (FLOOR_QUANTILE * ((n_heard - 1) as f64)) as usize;
+    let k_gap = (GAP_QUANTILE * ((n_heard - 1) as f64)) as usize;
+    let gap_factor = gap_rise_factor();
+    let avg_factor = averaged_rise_factor();
+
+    let block = FLOOR_BLOCK_FRAMES.min(n_heard);
+    let n_runs = n_heard - block + 1;
+    let k_avg = (FLOOR_QUANTILE * ((n_runs - 1) as f64)) as usize;
+    let block_f64 = block as f64;
+
+    let mut scratch = vec![0.0_f32; n_heard];
+    let mut cumsum = vec![0.0_f64; n_heard];
+    let mut runs = vec![0.0_f64; n_runs];
+
+    let mut floor = Vec::with_capacity(n_band);
+    let mut held = Vec::with_capacity(n_band);
+
+    for b in 0..n_band {
+        let col = &cols[b * n_heard..(b + 1) * n_heard];
+
+        // Plain floor (lower quartile bounded above GAP_QUANTILE).
+        scratch.copy_from_slice(col);
+        let (left, q_floor_ref, _) = scratch.select_nth_unstable_by(k_floor, f32::total_cmp);
+        let q_floor = *q_floor_ref;
+        let q_gap = if k_gap == k_floor {
+            q_floor
+        } else {
+            let (_, q_gap_ref, _) = left.select_nth_unstable_by(k_gap, f32::total_cmp);
+            *q_gap_ref
+        };
+        let plain_b = q_floor.min(q_gap * gap_factor);
+
+        // Averaged floor (running sums in f64 over FLOOR_BLOCK_FRAMES).
+        let mut acc = 0.0_f64;
+        for (dst, &v) in cumsum.iter_mut().zip(col.iter()) {
+            acc += f64::from(v);
+            *dst = acc;
+        }
+        runs[0] = cumsum[block - 1];
+        for r in 1..n_runs {
+            runs[r] = cumsum[r + block - 1] - cumsum[r - 1];
+        }
+        let (_, kth, _) = runs.select_nth_unstable_by(k_avg, f64::total_cmp);
+        let avg_b = (*kth / block_f64) as f32;
+
+        let mut fl_b = avg_b.min(plain_b * avg_factor);
+        let mut hd_b = plain_b;
+        if fl_b < avg_b && periodicity_unchecked(col, f64::from(plain_b)) >= PERIODICITY_MIN {
+            fl_b = avg_b;
+            hd_b = avg_b;
+        }
+
+        floor.push(fl_b.max(LOG_FLOOR));
+        held.push(hd_b.max(LOG_FLOOR));
+    }
+
+    (floor, held)
 }
 
 fn quantile_per_bin(mel: &MelSpectrogram, quantile: f64) -> Vec<f32> {
@@ -353,45 +427,6 @@ pub fn periodicity(column: &[f32], floor: f64) -> Result<f64, DspError> {
     Ok(periodicity_unchecked(column, floor))
 }
 
-fn background_on_heard(heard: &MelSpectrogram) -> (Vec<f32>, Vec<f32>) {
-    let plain = plain_floor_unchecked(heard);
-    let averaged = averaged_floor_unchecked(heard);
-    let factor = averaged_rise_factor();
-    let n_frames = heard.n_frames();
-    let n_mels = heard.n_mels();
-    let data = heard.as_slice();
-
-    let mut floor: Vec<f32> = averaged
-        .iter()
-        .zip(&plain)
-        .map(|(&a, &p)| a.min(p * factor))
-        .collect();
-    let mut held = plain.clone();
-
-    let mut col = Vec::new();
-    for b in 0..n_mels {
-        if floor[b] < averaged[b] {
-            col.clear();
-            col.reserve(n_frames);
-            for f in 0..n_frames {
-                col.push(data[f * n_mels + b]);
-            }
-            if periodicity_unchecked(&col, f64::from(plain[b])) >= PERIODICITY_MIN {
-                floor[b] = averaged[b];
-                held[b] = averaged[b];
-            }
-        }
-    }
-
-    for v in &mut floor {
-        *v = v.max(LOG_FLOOR);
-    }
-    for v in &mut held {
-        *v = v.max(LOG_FLOOR);
-    }
-    (floor, held)
-}
-
 /// Return each mel bin's `(floor, held)` background floors, raised to at least `LOG_FLOOR`.
 ///
 /// Both floors are estimated over the non-silent frames ([`sounding`]).
@@ -408,8 +443,10 @@ pub fn background(mel: &MelSpectrogram) -> Result<(Vec<f32>, Vec<f32>), DspError
             "spectrogram must have at least one frame",
         ));
     }
-    let heard = sounding(mel)?;
-    Ok(background_on_heard(&heard))
+    if mel.n_mels() == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    Ok(background_band_from_mel(mel, 0))
 }
 
 /// Return for each frame how far it rises above the per-bin background in decibels.
@@ -430,8 +467,13 @@ pub fn frame_levels(mel: &MelSpectrogram, min_frequency_hz: f64) -> Result<Vec<f
             actual: mel.n_mels(),
         });
     }
-    if !mel.is_finite() {
-        return Err(DspError::NonFiniteInput);
+    let data = mel.as_slice();
+    let mut all_safe_scale = true;
+    for &v in data {
+        if !v.is_finite() {
+            return Err(DspError::NonFiniteInput);
+        }
+        all_safe_scale &= v.abs() <= 1e30_f32;
     }
 
     let n_frames = mel.n_frames();
@@ -439,10 +481,8 @@ pub fn frame_levels(mel: &MelSpectrogram, min_frequency_hz: f64) -> Result<Vec<f
         return Ok(Vec::new());
     }
 
-    let heard_band = slice_band_sounding(mel, start_bin);
-    let (floor, held) = background_on_heard(&heard_band);
+    let (floor, held) = background_band_from_mel(mel, start_bin);
     let n_band = N_MELS - start_bin;
-    let data = mel.as_slice();
     let mut levels = Vec::with_capacity(n_frames);
 
     if n_frames < SUSTAINED_FRAMES {
@@ -451,10 +491,11 @@ pub fn frame_levels(mel: &MelSpectrogram, min_frequency_hz: f64) -> Result<Vec<f
             let mut max1 = f32::NEG_INFINITY;
             let mut max2 = f32::NEG_INFINITY;
             for b in 0..n_band {
-                let ratio = (row[b] / floor[b]).max(0.0_f32);
-                if !ratio.is_finite() {
+                let raw = row[b] / floor[b];
+                if !all_safe_scale && !raw.is_finite() {
                     return Err(DspError::NonFiniteOutput);
                 }
+                let ratio = raw.max(0.0_f32);
                 if ratio >= max1 {
                     max2 = max1;
                     max1 = ratio;
@@ -467,73 +508,82 @@ pub fn frame_levels(mel: &MelSpectrogram, min_frequency_hz: f64) -> Result<Vec<f
         return Ok(levels);
     }
 
-    // Rolling morphological opening over SUSTAINED_FRAMES (8) frames: keeps extra
-    // memory O(SUSTAINED_FRAMES * n_band) (~8 KB) regardless of recording length.
-    let k = SUSTAINED_FRAMES;
-    let runs = n_frames - k + 1;
-    let mut ratio_ring = vec![vec![0.0_f32; n_band]; k];
-    let mut minima_ring = vec![vec![0.0_f32; n_band]; k];
+    // Stack-allocated rolling morphological opening over SUSTAINED_FRAMES (8) frames:
+    // keeps extra memory constant (~8 KB in L1 cache) and inner loops contiguous for SIMD.
+    const K: usize = SUSTAINED_FRAMES;
+    let runs = n_frames - K + 1;
+    let mut ratio_ring = [[0.0_f32; N_MELS]; K];
+    let mut minima_ring = [[0.0_f32; N_MELS]; K];
+    let mut sustained_row = [0.0_f32; N_MELS];
+    let mut eff_row = [0.0_f32; N_MELS];
 
-    // Pre-fill the first k - 1 frames of `band / held`.
-    for (f, slot) in ratio_ring.iter_mut().enumerate().take(k - 1) {
+    // Pre-fill the first K - 1 frames of `band / held`.
+    for (f, slot) in ratio_ring.iter_mut().enumerate().take(K - 1) {
         let row = &data[f * N_MELS + start_bin..(f + 1) * N_MELS];
-        for b in 0..n_band {
-            let r = row[b] / held[b];
-            if !r.is_finite() {
-                return Err(DspError::NonFiniteOutput);
-            }
-            slot[b] = r;
+        for ((dst, &val), &h) in slot[..n_band].iter_mut().zip(row).zip(&held) {
+            *dst = val / h;
+        }
+        if !all_safe_scale && !slot[..n_band].iter().all(|v| v.is_finite()) {
+            return Err(DspError::NonFiniteOutput);
         }
     }
 
     for t in 0..n_frames {
         if t < runs {
-            let f_new = t + k - 1;
+            let f_new = t + K - 1;
             let new_row = &data[f_new * N_MELS + start_bin..(f_new + 1) * N_MELS];
-            let dst = &mut ratio_ring[f_new % k];
-            for b in 0..n_band {
-                let r = new_row[b] / held[b];
-                if !r.is_finite() {
-                    return Err(DspError::NonFiniteOutput);
-                }
-                dst[b] = r;
+            let dst = &mut ratio_ring[f_new % K][..n_band];
+            for ((d, &val), &h) in dst.iter_mut().zip(new_row).zip(&held) {
+                *d = val / h;
+            }
+            if !all_safe_scale && !dst.iter().all(|v| v.is_finite()) {
+                return Err(DspError::NonFiniteOutput);
             }
 
-            let min_slot = &mut minima_ring[t % k];
-            min_slot.copy_from_slice(&ratio_ring[0]);
+            let min_slot = &mut minima_ring[t % K][..n_band];
+            min_slot.copy_from_slice(&ratio_ring[0][..n_band]);
             for ring_row in &ratio_ring[1..] {
-                for (m, &val) in min_slot.iter_mut().zip(ring_row.iter()) {
-                    if val < *m {
-                        *m = val;
-                    }
+                for (m, &val) in min_slot.iter_mut().zip(&ring_row[..n_band]) {
+                    *m = m.min(val);
                 }
             }
         }
 
-        let r_start = (t + 1).saturating_sub(k);
+        let r_start = (t + 1).saturating_sub(K);
         let r_end = (t + 1).min(runs);
+        let sus = &mut sustained_row[..n_band];
+        sus.fill(0.0_f32);
+        for r in r_start..r_end {
+            let m_row = &minima_ring[r % K][..n_band];
+            for (s, &v) in sus.iter_mut().zip(m_row) {
+                *s = s.max(v);
+            }
+        }
+
         let row = &data[t * N_MELS + start_bin..(t + 1) * N_MELS];
+        let eff = &mut eff_row[..n_band];
+        if !all_safe_scale {
+            for (((dst, &val), &fl), &s) in eff.iter_mut().zip(row).zip(&floor).zip(sus.iter()) {
+                let r = val / fl;
+                if !r.is_finite() {
+                    return Err(DspError::NonFiniteOutput);
+                }
+                *dst = r.max(s);
+            }
+        } else {
+            for (((dst, &val), &fl), &s) in eff.iter_mut().zip(row).zip(&floor).zip(sus.iter()) {
+                *dst = (val / fl).max(s);
+            }
+        }
 
         let mut max1 = f32::NEG_INFINITY;
         let mut max2 = f32::NEG_INFINITY;
-        for b in 0..n_band {
-            let mut sustained = 0.0_f32;
-            for r in r_start..r_end {
-                let v = minima_ring[r % k][b];
-                if v > sustained {
-                    sustained = v;
-                }
-            }
-            let ratio = row[b] / floor[b];
-            if !ratio.is_finite() {
-                return Err(DspError::NonFiniteOutput);
-            }
-            let eff = ratio.max(sustained);
-            if eff >= max1 {
+        for &val in eff.iter() {
+            if val >= max1 {
                 max2 = max1;
-                max1 = eff;
-            } else if eff > max2 {
-                max2 = eff;
+                max1 = val;
+            } else if val > max2 {
+                max2 = val;
             }
         }
         levels.push(ratio_to_db(max2));

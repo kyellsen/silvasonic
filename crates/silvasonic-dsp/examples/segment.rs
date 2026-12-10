@@ -147,9 +147,10 @@ fn stream_wav_to_mel(path: &Path) -> Result<(MelSpectrogram, usize, u32), String
     let bytes_per_frame = fmt.channels * usize::from(fmt.bits_per_sample / 8);
 
     let mut remaining = usize::try_from(data_bytes).unwrap_or(usize::MAX);
+    let expected_samples = remaining / bytes_per_frame;
     let mut raw_buf = vec![0_u8; BLOCK_FRAMES * bytes_per_frame];
     let mut mono_buf = Vec::with_capacity(BLOCK_FRAMES);
-    let mut stream = MelStream::new();
+    let mut stream = MelStream::with_capacity_samples(expected_samples);
     let scale = 1.0_f32 / 32_768.0_f32;
     let inv_channels = 1.0_f32 / (fmt.channels as f32);
 
