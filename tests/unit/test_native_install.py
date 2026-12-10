@@ -2307,3 +2307,150 @@ class TestNativeInstaller:
         assert not (root2 / "etc" / "systemd" / "system" / "silvasonic-recorder@.service").exists()
         assert not (root2 / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules").exists()
         assert not (root2 / "etc" / "tmpfiles.d" / "silvasonic.conf").exists()
+
+    def test_f2_rollback_is_converging_idempotent_and_retries_cleanly(self, tmp_path: Path) -> None:
+        """F-2: rollback leaves previous intact, converges idempotently, and retries safely."""
+        # Case 2a: Repeated rollback twice stays on v1 with changed=False and never rolls forward.
+        c1 = tmp_path / "repeat"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        units1 = [
+            "silvasonic-recorder@0869-0389-00000001.service",
+            "silvasonic-recorder@0869-0389-00000002.service",
+        ]
+        bin_dir1, _, _ = _install_fake_tools(c1, root=root1, active_units=units1)
+        assert (
+            _run_installer(
+                bin_dir1,
+                [
+                    "--root",
+                    str(root1),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            c1 / "v1", version="0.13.0", commit="1111111111111111111111111111111111111111"
+        )
+        v2_tb, v2_id = _build_test_tarball(
+            c1 / "v2", version="0.13.1", commit="2222222222222222222222222222222222222222"
+        )
+        assert (
+            _run_installer(
+                bin_dir1, ["--root", str(root1), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir1, ["--root", str(root1), "install", "--check-timeout", "3", str(v2_tb)]
+            )[0]
+            == 0
+        )
+
+        rb1_code, rb1_out = _run_installer(
+            bin_dir1, ["--root", str(root1), "rollback", "--check-timeout", "3"]
+        )
+        assert rb1_code == 0, rb1_out
+        assert rb1_out["current"] == v1_id
+        assert rb1_out["changed"] is True
+        assert rb1_out["restarted_units"] == units1
+        assert (root1 / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert (root1 / "opt" / "silvasonic" / "previous").resolve().name == v1_id
+
+        # Second rollback: converging no-op, stays on v1, changed=False, restarted_units=[].
+        rb2_code, rb2_out = _run_installer(
+            bin_dir1, ["--root", str(root1), "rollback", "--check-timeout", "3"]
+        )
+        assert rb2_code == 0, rb2_out
+        assert rb2_out["current"] == v1_id
+        assert rb2_out["changed"] is False
+        assert rb2_out["restarted_units"] == []
+        assert (root1 / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        assert (root1 / "opt" / "silvasonic" / "previous").resolve().name == v1_id
+
+        # Case 2b: Transient systemd-tmpfiles failure during first rollback; retry converges on v1.
+        c2 = tmp_path / "retry"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        units2 = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir2, _, _ = _install_fake_tools(c2, root=root2, active_units=units2)
+        assert (
+            _run_installer(
+                bin_dir2,
+                [
+                    "--root",
+                    str(root2),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb2, v1_id2 = _build_test_tarball(
+            c2 / "v1",
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            udev_content="# udev v1\n",
+        )
+        v2_tb2, _v2_id2 = _build_test_tarball(
+            c2 / "v2",
+            version="0.13.1",
+            commit="2222222222222222222222222222222222222222",
+            udev_content="# udev v2\n",
+        )
+        assert (
+            _run_installer(
+                bin_dir2, ["--root", str(root2), "install", "--check-timeout", "3", str(v1_tb2)]
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir2, ["--root", str(root2), "install", "--check-timeout", "3", str(v2_tb2)]
+            )[0]
+            == 0
+        )
+
+        fail_flag = c2 / "fail-tmpfiles-once"
+        fail_flag.write_text("1", encoding="utf-8")
+        tf2 = bin_dir2 / "systemd-tmpfiles"
+        tf2.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"flag = Path({str(fail_flag)!r})\n"
+            "if flag.exists():\n"
+            "    flag.unlink()\n"
+            "    sys.stderr.write('transient tmpfiles failure\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        tf2.chmod(0o755)
+
+        rb_fail_code, _ = _run_installer(
+            bin_dir2, ["--root", str(root2), "rollback", "--check-timeout", "3"]
+        )
+        assert rb_fail_code == 1
+        assert (root2 / "opt" / "silvasonic" / "previous").resolve().name == v1_id2
+
+        # Retry rollback: completes on v1 (never switches back forward to v2!).
+        rb_retry_code, rb_retry_out = _run_installer(
+            bin_dir2, ["--root", str(root2), "rollback", "--check-timeout", "3"]
+        )
+        assert rb_retry_code == 0, rb_retry_out
+        assert rb_retry_out["current"] == v1_id2
+        assert rb_retry_out["restarted_units"] == units2
+        assert (root2 / "opt" / "silvasonic" / "current").resolve().name == v1_id2
+        _, st2 = _run_installer(bin_dir2, ["--root", str(root2), "status"])
+        assert st2["active_recorders"][0]["release"] == v1_id2
+        assert v2_id != v1_id
