@@ -54,12 +54,17 @@ _EN: Mapping[str, str] = {
     "silent.restarted": "The station restarted {uptime} ago.",
     "stalled.raised.title": "{station}: {microphone} records nothing",
     "stalled.raised.body": "No segment since {last_segment}.",
+    "stalled.raised.never.body": "It has not recorded a segment yet.",
     "stalled.recording.title": "{station}: {microphone} records again",
     "stalled.recording.body": "It recorded nothing for {duration}, since {last_segment}.",
+    "stalled.recording.never.body": "It recorded nothing for {duration}.",
     "stalled.not_expected.title": "{station}: {microphone} is no longer meant to record",
     "stalled.not_expected.body": (
         "It was switched off, removed or is no longer enrolled. "
         "It had recorded nothing since {last_segment}."
+    ),
+    "stalled.not_expected.never.body": (
+        "It was switched off, removed or is no longer enrolled. It had not recorded a segment."
     ),
     "other.raised.title": "{station}: {code}",
     "other.raised.body": "Raised at {raised}.",
@@ -86,12 +91,18 @@ _DE: Mapping[str, str] = {
     "silent.restarted": "Die Station ist vor {uptime} neu gestartet.",
     "stalled.raised.title": "{station}: {microphone} nimmt nicht auf",
     "stalled.raised.body": "Kein Segment seit {last_segment}.",
+    "stalled.raised.never.body": "Es hat noch kein Segment aufgenommen.",
     "stalled.recording.title": "{station}: {microphone} nimmt wieder auf",
     "stalled.recording.body": "Es hat {duration} nichts aufgenommen, seit {last_segment}.",
+    "stalled.recording.never.body": "Es hat {duration} nichts aufgenommen.",
     "stalled.not_expected.title": "{station}: {microphone} soll nicht mehr aufnehmen",
     "stalled.not_expected.body": (
         "Es wurde abgeschaltet, entfernt oder ist nicht mehr angemeldet. "
         "Seit {last_segment} hatte es nichts aufgenommen."
+    ),
+    "stalled.not_expected.never.body": (
+        "Es wurde abgeschaltet, entfernt oder ist nicht mehr angemeldet. "
+        "Es hatte noch kein Segment aufgenommen."
     ),
     "other.raised.title": "{station}: {code}",
     "other.raised.body": "Ausgelöst um {raised}.",
@@ -216,6 +227,7 @@ def _silent(notice: Notice, words: _Words) -> tuple[str, str]:
 
 def _stalled(notice: Notice, words: _Words) -> tuple[str, str]:
     params = notice.params
+    has_segment_time = params.get("last_segment_at") is not None
     values = {
         "station": notice.station_name,
         "microphone": params.get("microphone_name") or words.text("microphone"),
@@ -228,9 +240,10 @@ def _stalled(notice: Notice, words: _Words) -> tuple[str, str]:
         kind = NOT_EXPECTED
     else:
         kind = RECORDING
+    body_key = f"stalled.{kind}.body" if has_segment_time else f"stalled.{kind}.never.body"
     return (
         words.text(f"stalled.{kind}.title", **values),
-        words.text(f"stalled.{kind}.body", **values),
+        words.text(body_key, **values),
     )
 
 

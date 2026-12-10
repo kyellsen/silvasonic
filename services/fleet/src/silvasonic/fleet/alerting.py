@@ -46,7 +46,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger()
 
-#: The codes this server judges; an alert with another code is left alone.
+#: The codes this server judges itself.  ``station.silent`` is fleet-only;
+#: ``recording.stalled`` has two witnesses (fleet segment age and the station's
+#: own critical alert) unified into one condition.
 JUDGED = frozenset({AlertCode.STATION_SILENT.value, AlertCode.RECORDING_STALLED.value})
 
 #: ``subject.type`` of a ``recording.stalled`` alert.
@@ -98,9 +100,9 @@ class Condition:
     @property
     def key(self) -> tuple[str, str]:
         """What makes two conditions of one station the same."""
-        if self.source_alert_id is not None:
-            return (STATION_ALERT_KEY, str(self.source_alert_id))
         code = self.code.value if isinstance(self.code, AlertCode) else self.code
+        if self.source_alert_id is not None and code != AlertCode.RECORDING_STALLED.value:
+            return (STATION_ALERT_KEY, str(self.source_alert_id))
         return (code, self.subject_id or "")
 
 
@@ -159,9 +161,12 @@ def verdict_of(
         params = {"last_report_at": timestamp(station.last_report_at)}
         conditions.append(Condition(AlertCode.STATION_SILENT, None, params))
 
+    fleet_stalls: dict[str, Condition] = {}
+    mics_by_id: dict[str, Any] = {}
     if report is None or report.microphones is None:
         unknown.add(AlertCode.RECORDING_STALLED.value)
     else:
+        mics_by_id = {str(microphone.id): microphone for microphone in report.microphones}
         for microphone in stalled_microphones(report, stalled_after):
             # stalled_microphones() only returns microphones that recorded once
             assert microphone.recording.last_segment_at is not None
@@ -169,16 +174,15 @@ def verdict_of(
                 "microphone_name": short_name(microphone.name),
                 "last_segment_at": timestamp(microphone.recording.last_segment_at),
             }
-            conditions.append(
-                Condition(
-                    AlertCode.RECORDING_STALLED,
-                    str(microphone.id),
-                    params,
-                    severity=ALERT_SEVERITY[AlertCode.RECORDING_STALLED],
-                    subject_type=MICROPHONE,
-                )
+            fleet_stalls[str(microphone.id)] = Condition(
+                AlertCode.RECORDING_STALLED,
+                str(microphone.id),
+                params,
+                severity=ALERT_SEVERITY[AlertCode.RECORDING_STALLED],
+                subject_type=MICROPHONE,
             )
 
+    station_conditions: list[Condition] = []
     station_alerts_unknown = report is None or report.alerts is None
     if report is not None and report.alerts is not None:
         seen_ids: set[uuid.UUID] = set()
@@ -189,7 +193,7 @@ def verdict_of(
                 continue
             if alert_bound_violation(item) is not None:
                 continue
-            if item.code in JUDGED or item.id in seen_ids:
+            if item.code == AlertCode.STATION_SILENT.value or item.id in seen_ids:
                 continue
             subject_type = item.subject.type if item.subject is not None else None
             subject_id = item.subject.id if item.subject is not None else None
@@ -198,20 +202,51 @@ def verdict_of(
                 continue
             seen_ids.add(item.id)
             seen_tuples.add(tuple_key)
-            conditions.append(
-                Condition(
-                    code=item.code,
-                    subject_id=subject_id,
-                    params=dict(item.params),
-                    severity=item.severity,
-                    subject_type=subject_type,
-                    source_alert_id=item.id,
+            if item.code == AlertCode.RECORDING_STALLED.value:
+                if subject_id is not None and subject_id in fleet_stalls:
+                    existing = fleet_stalls[subject_id]
+                    fleet_stalls[subject_id] = Condition(
+                        AlertCode.RECORDING_STALLED,
+                        subject_id,
+                        {**dict(item.params), **existing.params},
+                        severity=ALERT_SEVERITY[AlertCode.RECORDING_STALLED],
+                        subject_type=MICROPHONE,
+                        source_alert_id=item.id,
+                    )
+                else:
+                    params = dict(item.params)
+                    mic = mics_by_id.get(subject_id) if subject_id is not None else None
+                    if mic is not None:
+                        params["microphone_name"] = short_name(mic.name)
+                        if mic.recording.last_segment_at is not None:
+                            params["last_segment_at"] = timestamp(mic.recording.last_segment_at)
+                    station_conditions.append(
+                        Condition(
+                            AlertCode.RECORDING_STALLED,
+                            subject_id,
+                            params,
+                            severity=ALERT_SEVERITY[AlertCode.RECORDING_STALLED],
+                            subject_type=subject_type,
+                            source_alert_id=item.id,
+                        )
+                    )
+            else:
+                station_conditions.append(
+                    Condition(
+                        code=item.code,
+                        subject_id=subject_id,
+                        params=dict(item.params),
+                        severity=item.severity,
+                        subject_type=subject_type,
+                        source_alert_id=item.id,
+                    )
                 )
-            )
             kept += 1
             if kept >= JUDGED_STATION_ALERTS:
                 break
 
+    conditions.extend(fleet_stalls.values())
+    conditions.extend(station_conditions)
     return Verdict(conditions, frozenset(unknown), station_alerts_unknown=station_alerts_unknown)
 
 
@@ -242,12 +277,6 @@ def resolution_of(
     and how long it wrote no segment, by the station's clock.
     A station-reported critical alert: cleared when absent from a later report.
     """
-    if alert.source_alert_id is not None:
-        ended = now if now is not None else station.last_report_at
-        return {
-            "resolution": CLEARED,
-            "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
-        }
     if alert.code == AlertCode.STATION_SILENT.value:
         return {
             "resolution": REPORTED,
@@ -257,23 +286,35 @@ def resolution_of(
             "uptime_s": dig(station.report, "status", "uptime_s"),
             "dropped_count": dig(station.report, "dropped_count"),
         }
-    microphone = next(
-        (
-            item
-            for item in (judged_microphones(report) if report else [])
-            if str(item.id) == alert.subject_id
-        ),
-        None,
-    )
-    if microphone is None:
-        return {"resolution": NOT_EXPECTED}
-    last_segment_at = microphone.recording.last_segment_at
-    duration_s = (
-        _seconds_since(alert.params.get("last_segment_at"), last_segment_at)
-        if last_segment_at is not None
-        else None
-    )
-    return {"resolution": RECORDING, "duration_s": duration_s}
+    if alert.code == AlertCode.RECORDING_STALLED.value:
+        if alert.subject_id is None:
+            ended = now if now is not None else station.last_report_at
+            return {
+                "resolution": CLEARED,
+                "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
+            }
+        microphone = next(
+            (
+                item
+                for item in (judged_microphones(report) if report else [])
+                if str(item.id) == alert.subject_id
+            ),
+            None,
+        )
+        if microphone is None:
+            return {"resolution": NOT_EXPECTED}
+        last_segment_at = microphone.recording.last_segment_at
+        if alert.params.get("last_segment_at") is not None and last_segment_at is not None:
+            duration_s = _seconds_since(alert.params.get("last_segment_at"), last_segment_at)
+        else:
+            ended = now if now is not None else station.last_report_at
+            duration_s = max(0, int((ended - alert.raised_at).total_seconds()))
+        return {"resolution": RECORDING, "duration_s": duration_s}
+    ended = now if now is not None else station.last_report_at
+    return {
+        "resolution": CLEARED,
+        "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
+    }
 
 
 async def judge(
@@ -307,7 +348,9 @@ async def judge(
     )
     current: dict[uuid.UUID, dict[tuple[str, str], models.Alert]] = defaultdict(dict)
     for alert in active:
-        if alert.source_alert_id is not None:
+        if alert.code == AlertCode.RECORDING_STALLED.value:
+            current[alert.station_id][(alert.code, alert.subject_id or "")] = alert
+        elif alert.source_alert_id is not None:
             current[alert.station_id][(STATION_ALERT_KEY, str(alert.source_alert_id))] = alert
         elif alert.code in JUDGED:
             current[alert.station_id][(alert.code, alert.subject_id or "")] = alert
@@ -327,7 +370,7 @@ async def judge(
     for station in stations:
         raised_before = current.get(station.id, {})
         try:
-            ending, starting, absent_updates, held_stalls = _changes_of(
+            ending, starting, absent_updates, source_updates, held_stalls = _changes_of(
                 station,
                 raised_before,
                 now=now,
@@ -347,6 +390,8 @@ async def judge(
                     stalls_held.add(station.id)
         elif stalls_held is not None:
             stalls_held.discard(station.id)
+        for alert, source_id in source_updates:
+            alert.source_alert_id = source_id
         for alert, absent_at in absent_updates:
             alert.absent_since = absent_at
         for alert, params in ending:
@@ -396,9 +441,10 @@ def _changes_of(
     list[tuple[models.Alert, dict[str, Any]]],
     list[Condition],
     list[tuple[models.Alert, datetime | None]],
+    list[tuple[models.Alert, uuid.UUID]],
     int,
 ]:
-    """The alerts of one station that end, conditions to raise, hold updates, and held stalls.
+    """The alerts of one station that end, conditions to raise, hold/source updates, held stalls.
 
     Nothing is changed here, so a station whose state cannot be judged
     leaves its alerts as they were.
@@ -408,12 +454,31 @@ def _changes_of(
     wanted = {condition.key: condition for condition in verdict.conditions}
     ending: list[tuple[models.Alert, dict[str, Any]]] = []
     absent_updates: list[tuple[models.Alert, datetime | None]] = []
+    source_updates: list[tuple[models.Alert, uuid.UUID]] = []
+    active_source_ids = {
+        alert.source_alert_id
+        for alert in raised_before.values()
+        if alert.source_alert_id is not None
+    }
     for key, alert in raised_before.items():
         if key in wanted:
             if alert.absent_since is not None:
                 absent_updates.append((alert, None))
+            matched = wanted[key]
+            if (
+                alert.code == AlertCode.RECORDING_STALLED.value
+                and alert.source_alert_id is None
+                and matched.source_alert_id is not None
+                and matched.source_alert_id not in active_source_ids
+            ):
+                source_updates.append((alert, matched.source_alert_id))
+                active_source_ids.add(matched.source_alert_id)
             continue
-        if alert.source_alert_id is not None:
+        if alert.code == AlertCode.RECORDING_STALLED.value:
+            is_unknown = AlertCode.RECORDING_STALLED.value in verdict.unknown or (
+                alert.source_alert_id is not None and verdict.station_alerts_unknown
+            )
+        elif alert.source_alert_id is not None:
             is_unknown = verdict.station_alerts_unknown
         else:
             is_unknown = alert.code in verdict.unknown
@@ -440,6 +505,12 @@ def _changes_of(
         for alert in raised_before.values()
         if alert.id not in ending_ids
     }
+    still_active_source_ids = {
+        alert.source_alert_id
+        for alert in raised_before.values()
+        if alert.id not in ending_ids and alert.source_alert_id is not None
+    }
+    still_active_source_ids.update(source_id for _, source_id in source_updates)
 
     starting: list[Condition] = []
     held_stalls = 0
@@ -452,11 +523,18 @@ def _changes_of(
         tuple_key = (code_value, condition.subject_id or "")
         if tuple_key in still_active_tuples:
             continue
+        if (
+            condition.source_alert_id is not None
+            and condition.source_alert_id in still_active_source_ids
+        ):
+            continue
         if condition.code == AlertCode.RECORDING_STALLED:
             if stall_budget <= 0:
                 held_stalls += 1
                 continue
             stall_budget -= 1
         still_active_tuples.add(tuple_key)
+        if condition.source_alert_id is not None:
+            still_active_source_ids.add(condition.source_alert_id)
         starting.append(condition)
-    return ending, starting, absent_updates, held_stalls
+    return ending, starting, absent_updates, source_updates, held_stalls
