@@ -54,6 +54,7 @@ from silvasonic.core.schemas.recorder import (
     RecorderStreamConfig,
 )
 from silvasonic.core.schemas.release import (
+    RELEASE_VERSION_PATTERN,
     SEMVER_PATTERN,
     ArtifactKind,
     ModelAsset,
@@ -732,6 +733,24 @@ class TestServiceStatusRuntimeAlignment:
         payload = publisher._build_payload({})
         assert payload.instance_id == "0869-0389-SN:00 12"
 
+    @pytest.mark.parametrize("bad_float", [float("nan"), float("inf"), float("-inf")])
+    @pytest.mark.parametrize("field_name", ["timestamp", "interval_s"])
+    def test_heartbeat_payload_rejects_non_finite_floats(
+        self, field_name: str, bad_float: float
+    ) -> None:
+        payload: dict[str, Any] = {
+            "service": "recorder",
+            "instance_id": "0869-0389-00000000CAFE",
+            "timestamp": 1798785000.0,
+            "health": {"status": "ok", "live": True, "components": {}},
+            "activity": "recording",
+            "meta": {},
+            "interval_s": 10.0,
+        }
+        payload[field_name] = bad_float
+        with pytest.raises(ValidationError):
+            HeartbeatPayload.model_validate(payload)
+
 
 @pytest.mark.unit
 class TestContractVectors:
@@ -1135,6 +1154,63 @@ class TestSchemaBoundaryInvariants:
         parsed = ReleaseManifest.model_validate(payload)
         release_id = f"{parsed.version}+{parsed.commit[:8]}"
         assert re.fullmatch(SEMVER_PATTERN, release_id) is not None
+
+    @pytest.mark.parametrize(
+        "bad_semver",
+        [
+            "01.0.0",
+            "0.01.0",
+            "0.13.00",
+            "0.13.0-..",
+            "0.13.0-01",
+            "0.13.0-",
+            "0.13.0-rc..1",
+            "0.13.0+",
+            "0.13.0+a..b",
+        ],
+    )
+    def test_semver_and_release_version_patterns_reject_invalid_semver_2_0_0(
+        self, bad_semver: str
+    ) -> None:
+        assert re.fullmatch(SEMVER_PATTERN, bad_semver) is None
+        assert re.fullmatch(RELEASE_VERSION_PATTERN, bad_semver) is None
+
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        validator = _schema_validator(schema)
+        base = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+
+        bad_ver_payload = {**base, "version": bad_semver}
+        assert len(list(validator.iter_errors(bad_ver_payload))) == 1
+        with pytest.raises(ValidationError) as ver_exc:
+            ReleaseManifest.model_validate(bad_ver_payload)
+        assert ver_exc.value.error_count() == 1
+
+        bad_contract_payload = {
+            **base,
+            "contracts": {**base["contracts"], "recorder-config": bad_semver},
+        }
+        assert len(list(validator.iter_errors(bad_contract_payload))) == 1
+        with pytest.raises(ValidationError) as contract_exc:
+            ReleaseManifest.model_validate(bad_contract_payload)
+        assert contract_exc.value.error_count() == 1
+
+    @pytest.mark.parametrize(
+        "valid_semver",
+        [
+            "0.0.0",
+            "0.13.0-0",
+            "0.13.0-0a",
+            "0.13.0-0-1",
+            "0.13.0+01234567",
+            "0.13.0-rc.1+01234567",
+        ],
+    )
+    def test_semver_pattern_accepts_valid_semver_2_0_0_edge_cases(self, valid_semver: str) -> None:
+        assert re.fullmatch(SEMVER_PATTERN, valid_semver) is not None
+        if "+" not in valid_semver:
+            assert re.fullmatch(RELEASE_VERSION_PATTERN, valid_semver) is not None
 
     @pytest.mark.parametrize(
         "bad_url",
