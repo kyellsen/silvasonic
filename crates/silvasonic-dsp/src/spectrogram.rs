@@ -304,6 +304,12 @@ impl MelStream {
         Self::with_capacity_frames(0)
     }
 
+    /// Start an empty stream with output pre-allocated for `expected_samples` audio samples.
+    #[must_use]
+    pub fn with_capacity_samples(expected_samples: usize) -> Self {
+        Self::with_capacity_frames(frame_count(expected_samples))
+    }
+
     fn with_capacity_frames(expected_frames: usize) -> Self {
         let k = kernel();
         // Maximum pending length occurs in `finish()` when up to `N_FFT - 1` leftover
@@ -435,13 +441,12 @@ impl MelStream {
             .process_with_scratch(&mut self.fft_in, &mut self.fft_out, &mut self.fft_scratch)
             .map_err(|_| DspError::NonFiniteOutput)?;
 
+        let mut any_non_finite = false;
         for (p, c) in self.power.iter_mut().zip(self.fft_out.iter()) {
             let re = c.re as f32;
             let im = c.im as f32;
-            let mag_sq = re.mul_add(re, im * im);
-            if !mag_sq.is_finite() {
-                return Err(DspError::NonFiniteOutput);
-            }
+            let mag_sq = re * re + im * im;
+            any_non_finite |= !mag_sq.is_finite();
             *p = mag_sq;
         }
 
@@ -452,12 +457,13 @@ impl MelStream {
             let slice = &self.power[filter.start..filter.start + filter.weights.len()];
             let mut acc = 0.0_f32;
             for (&p, &w) in slice.iter().zip(filter.weights.iter()) {
-                acc = p.mul_add(w, acc);
+                acc += p * w;
             }
-            if !acc.is_finite() {
-                return Err(DspError::NonFiniteOutput);
-            }
+            any_non_finite |= !acc.is_finite();
             *dst = acc;
+        }
+        if any_non_finite {
+            return Err(DspError::NonFiniteOutput);
         }
 
         Ok(())
