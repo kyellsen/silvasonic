@@ -49,8 +49,14 @@ from silvasonic.api.auth.setup import (
 from silvasonic.api.settings import ApiSettings
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.location import DB_PATH_ENV, database_path
+from silvasonic.core.database.models.auth import ApiToken, AuthSession, SpentSetupCode
+from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError, check_version
-from silvasonic.core.database.types import to_epoch_us
+from sqlalchemy import create_engine, delete, event, func, select, update
+from sqlalchemy.engine import Connection, CursorResult
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.orm import Session as SyncSession
+from sqlalchemy.pool import NullPool
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -108,6 +114,16 @@ def _translate_sqlite_error(
     return RecoveryError(f"Database error on {database}: {error}")
 
 
+def _translate_db_error(
+    error: sqlite3.Error | SQLAlchemyError, database: Path, lock_timeout_s: float
+) -> RecoveryError:
+    if isinstance(error, DBAPIError) and isinstance(error.orig, sqlite3.Error):
+        return _translate_sqlite_error(error.orig, database, lock_timeout_s)
+    if isinstance(error, sqlite3.Error):
+        return _translate_sqlite_error(error, database, lock_timeout_s)
+    return RecoveryError(f"Database error on {database}: {error}")
+
+
 def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
     if not math.isfinite(lock_timeout_s) or lock_timeout_s <= 0:
         raise RecoveryError("Lock timeout must be a finite positive number.")
@@ -133,19 +149,55 @@ def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Conn
         raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
 
 
-def _begin_immediate(cursor: sqlite3.Cursor, database: Path, lock_timeout_s: float) -> None:
+@contextlib.contextmanager
+def _recovery_session(database: Path, *, lock_timeout_s: float) -> Generator[SyncSession]:
+    """Open a synchronous SQLAlchemy session inside a ``BEGIN IMMEDIATE`` transaction.
+
+    Validates the database schema version under the write lock, commits on
+    clean exit, and translates every SQLite/SQLAlchemy error into
+    :class:`RecoveryLockedError` or :class:`RecoveryError`.
+    """
+    engine = create_engine(
+        "sqlite://",
+        creator=lambda: _open_for_recovery(database, lock_timeout_s=lock_timeout_s),
+        poolclass=NullPool,
+    )
+
+    def _on_begin(conn: Connection) -> None:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    event.listen(engine, "begin", _on_begin)
     try:
-        cursor.execute("BEGIN IMMEDIATE")
-    except sqlite3.Error as exc:
-        raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
+        with engine.connect() as sa_conn:
+            tx = sa_conn.begin()
+            try:
+                raw_cursor = sa_conn.connection.cursor()
+                try:
+                    check_version(raw_cursor)
+                except SchemaVersionError as exc:
+                    raise RecoveryError(str(exc)) from exc
+                finally:
+                    raw_cursor.close()
+                with SyncSession(bind=sa_conn, autoflush=False, expire_on_commit=False) as db:
+                    yield db
+                    db.flush()
+                tx.commit()
+            except BaseException:
+                if tx.is_active:
+                    with contextlib.suppress(sqlite3.Error, SQLAlchemyError):
+                        tx.rollback()
+                raise
+    except (sqlite3.Error, SQLAlchemyError) as exc:
+        raise _translate_db_error(exc, database, lock_timeout_s) from exc
+    finally:
+        engine.dispose()
 
 
-def _is_spent_code_hash(cursor: sqlite3.Cursor, code_hash: str) -> bool:
-    cursor.execute("SELECT 1 FROM spent_setup_codes WHERE code_hash = ?", (code_hash,))
-    return cursor.fetchone() is not None
+def _is_spent_code_hash(db: SyncSession, code_hash: str) -> bool:
+    return db.get(SpentSetupCode, code_hash) is not None
 
 
-def _file_holds_spent_code(cursor: sqlite3.Cursor, path: Path) -> bool:
+def _file_holds_spent_code(db: SyncSession, path: Path) -> bool:
     """Return ``True`` if *path* is a regular file containing a spent setup code."""
     if path.is_symlink() or not path.is_file():
         return False
@@ -159,14 +211,14 @@ def _file_holds_spent_code(cursor: sqlite3.Cursor, path: Path) -> bool:
     normalized = normalize_setup_code(raw)
     if not normalized:
         return False
-    return _is_spent_code_hash(cursor, hash_token(normalized))
+    return _is_spent_code_hash(db, hash_token(normalized))
 
 
-def _generate_unspent_setup_code(cursor: sqlite3.Cursor) -> str:
+def _generate_unspent_setup_code(db: SyncSession) -> str:
     """Generate a fresh 100-bit setup code guaranteed not to be in ``spent_setup_codes``."""
     while True:
         code = generate_setup_code()
-        if not _is_spent_code_hash(cursor, hash_token(normalize_setup_code(code))):
+        if not _is_spent_code_hash(db, hash_token(normalize_setup_code(code))):
             return code
 
 
@@ -230,13 +282,13 @@ def recover_issue_setup_code(
 ) -> RecoverySetupCodeResult:
     """Issue a fresh setup code file for a station that has no active administrator (S-4).
 
-    Never overwrites an existing code file unless *replace* is explicitly ``True``.
+    Automatically replaces a regular file holding a spent setup code; otherwise
+    refuses to overwrite an existing file or symlink unless *replace* is ``True``.
     """
     if setup_code_path.is_dir():
         raise RecoveryError(f"Setup code path is a directory: {setup_code_path}")
 
     ts = now or datetime.now(UTC)
-    conn = _open_for_recovery(database, lock_timeout_s=lock_timeout_s)
     created_new_file = False
     replaced_on_disk = False
     staged_tmp: str | None = None
@@ -244,16 +296,14 @@ def recover_issue_setup_code(
     backup_bytes: bytes | None = None
     backup_mode = 0o600
     try:
-        cursor = conn.cursor()
-        try:
-            _begin_immediate(cursor, database, lock_timeout_s)
-            try:
-                check_version(cursor)
-            except SchemaVersionError as exc:
-                raise RecoveryError(str(exc)) from exc
-
-            cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1")
-            active_admins = int(cursor.fetchone()[0])
+        with _recovery_session(database, lock_timeout_s=lock_timeout_s) as db:
+            active_admins = int(
+                db.execute(
+                    select(func.count())
+                    .select_from(User)
+                    .where(User.role == "admin", User.active.is_(True))
+                ).scalar_one()
+            )
             if active_admins > 0:
                 raise RecoveryError(
                     f"Station already has {active_admins} active administrator(s); "
@@ -263,7 +313,7 @@ def recover_issue_setup_code(
             existed_before = os.path.lexists(setup_code_path)
             replaced_spent = False
             if existed_before and not replace:
-                if _file_holds_spent_code(cursor, setup_code_path):
+                if _file_holds_spent_code(db, setup_code_path):
                     replaced_spent = True
                 else:
                     raise RecoveryError(
@@ -280,7 +330,7 @@ def recover_issue_setup_code(
                 audit_changes["replaced_spent"] = True
 
             audit_id = record_audit_sync(
-                cursor,
+                db,
                 actor_type="system",
                 actor_id=None,
                 actor_name="recover_admin",
@@ -292,7 +342,7 @@ def recover_issue_setup_code(
                 occurred_at=ts,
             )
 
-            fresh_code = _generate_unspent_setup_code(cursor)
+            fresh_code = _generate_unspent_setup_code(db)
             if replacing_existing:
                 if setup_code_path.is_symlink():
                     backup_symlink = os.readlink(setup_code_path)
@@ -318,7 +368,7 @@ def recover_issue_setup_code(
             else:
                 try:
                     code = create_setup_code_file(setup_code_path)
-                    while _is_spent_code_hash(cursor, hash_token(normalize_setup_code(code))):
+                    while _is_spent_code_hash(db, hash_token(normalize_setup_code(code))):
                         setup_code_path.unlink(missing_ok=True)
                         code = create_setup_code_file(setup_code_path)
                     created_new_file = True
@@ -327,37 +377,28 @@ def recover_issue_setup_code(
                         f"Failed to write setup code file {setup_code_path}: {exc}"
                     ) from exc
 
-            cursor.execute("COMMIT")
-            return RecoverySetupCodeResult(
-                setup_code_path=setup_code_path,
-                setup_code=code,
-                replaced=replacing_existing,
-                audit_id=audit_id,
-            )
-        except BaseException as exc:
-            with contextlib.suppress(sqlite3.Error):
-                cursor.execute("ROLLBACK")
-            if staged_tmp is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(staged_tmp)
-            if replaced_on_disk:
-                with contextlib.suppress(OSError):
-                    _restore_setup_code_file(
-                        setup_code_path,
-                        backup_bytes=backup_bytes,
-                        backup_mode=backup_mode,
-                        backup_symlink=backup_symlink,
-                    )
-            if created_new_file:
-                with contextlib.suppress(OSError):
-                    setup_code_path.unlink(missing_ok=True)
-            if isinstance(exc, sqlite3.Error):
-                raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
-            raise
-        finally:
-            cursor.close()
-    finally:
-        conn.close()
+        return RecoverySetupCodeResult(
+            setup_code_path=setup_code_path,
+            setup_code=code,
+            replaced=replacing_existing,
+            audit_id=audit_id,
+        )
+    except BaseException:
+        if staged_tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(staged_tmp)
+        if replaced_on_disk:
+            with contextlib.suppress(OSError):
+                _restore_setup_code_file(
+                    setup_code_path,
+                    backup_bytes=backup_bytes,
+                    backup_mode=backup_mode,
+                    backup_symlink=backup_symlink,
+                )
+        if created_new_file:
+            with contextlib.suppress(OSError):
+                setup_code_path.unlink(missing_ok=True)
+        raise
 
 
 def recover_reset_admin_password(
@@ -381,95 +422,79 @@ def recover_reset_admin_password(
     # Hash before acquiring the write lock so SQLite is held only for the fast UPDATE/DELETE.
     new_hash = hash_password_sync(new_password)
     ts = now or datetime.now(UTC)
-    ts_us = to_epoch_us(ts)
 
-    conn = _open_for_recovery(database, lock_timeout_s=lock_timeout_s)
-    try:
-        cursor = conn.cursor()
-        try:
-            _begin_immediate(cursor, database, lock_timeout_s)
-            try:
-                check_version(cursor)
-            except SchemaVersionError as exc:
-                raise RecoveryError(str(exc)) from exc
+    with _recovery_session(database, lock_timeout_s=lock_timeout_s) as db:
+        user = db.execute(select(User).where(User.username == clean_username)).scalar_one_or_none()
+        if user is None:
+            raise RecoveryError(f"Administrator account {clean_username!r} was not found.")
 
-            cursor.execute(
-                "SELECT id, role, active FROM users WHERE username = ?",
-                (clean_username,),
+        if user.role != "admin":
+            raise RecoveryError(
+                f"Account {clean_username!r} has role {user.role!r}, not 'admin'; "
+                "admin recovery resets administrator accounts only."
             )
-            row = cursor.fetchone()
-            if row is None:
-                raise RecoveryError(f"Administrator account {clean_username!r} was not found.")
-
-            user_id_hex, role, active_int = str(row[0]), str(row[1]), int(row[2])
-            if role != "admin":
-                raise RecoveryError(
-                    f"Account {clean_username!r} has role {role!r}, not 'admin'; "
-                    "admin recovery resets administrator accounts only."
-                )
-            if active_int == 0 and not reactivate:
-                raise RecoveryError(
-                    f"Administrator account {clean_username!r} is inactive; "
-                    "pass --reactivate to re-enable it or use `issue-setup-code`."
-                )
-
-            was_reactivated = active_int == 0 and reactivate
-            cursor.execute(
-                "UPDATE users SET password_hash = ?, active = 1, updated_at = ? WHERE id = ?",
-                (new_hash, ts_us, user_id_hex),
+        if not user.active and not reactivate:
+            raise RecoveryError(
+                f"Administrator account {clean_username!r} is inactive; "
+                "pass --reactivate to re-enable it or use `issue-setup-code`."
             )
-            cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id_hex,))
-            sessions_revoked = max(0, int(cursor.rowcount))
 
-            # Filter on user_id directly so SQLite seeks ix_api_tokens_user_id;
-            # CONSTRAINT api_tokens_owner_user guarantees non-NULL user_id implies
-            # owner_type = 'user' (station tokens have NULL user_id).
-            cursor.execute(
-                "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-                (ts_us, user_id_hex),
-            )
-            tokens_revoked = max(0, int(cursor.rowcount))
+        was_reactivated = not user.active and reactivate
+        db.execute(
+            update(User)
+            .where(User.id == user.id)
+            .values(password_hash=new_hash, active=True, updated_at=ts),
+            execution_options={"synchronize_session": False},
+        )
+        sessions_result = db.execute(
+            delete(AuthSession).where(AuthSession.user_id == user.id),
+            execution_options={"synchronize_session": False},
+        )
+        assert isinstance(sessions_result, CursorResult)
+        sessions_revoked = max(0, int(sessions_result.rowcount or 0))
 
-            user_uuid = uuid.UUID(user_id_hex)
-            changes: dict[str, object] = {
-                "username": clean_username,
-                "sessions_revoked": sessions_revoked,
-                "tokens_revoked": tokens_revoked,
-            }
-            if was_reactivated:
-                changes["reactivated"] = True
+        # Filter on user_id directly so SQLite seeks ix_api_tokens_user_id;
+        # CONSTRAINT api_tokens_owner_user guarantees non-NULL user_id implies
+        # owner_type = 'user' (station tokens have NULL user_id).
+        tokens_result = db.execute(
+            update(ApiToken)
+            .where(ApiToken.user_id == user.id, ApiToken.revoked_at.is_(None))
+            .values(revoked_at=ts),
+            execution_options={"synchronize_session": False},
+        )
+        assert isinstance(tokens_result, CursorResult)
+        tokens_revoked = max(0, int(tokens_result.rowcount or 0))
 
-            audit_id = record_audit_sync(
-                cursor,
-                actor_type="system",
-                actor_id=None,
-                actor_name="recover_admin",
-                action="auth.recovery_password_reset",
-                target_type="user",
-                target_id=str(user_uuid),
-                outcome="success",
-                changes=changes,
-                occurred_at=ts,
-            )
-            cursor.execute("COMMIT")
-            return RecoveryPasswordResetResult(
-                user_id=user_uuid,
-                username=clean_username,
-                sessions_revoked=sessions_revoked,
-                tokens_revoked=tokens_revoked,
-                reactivated=was_reactivated,
-                audit_id=audit_id,
-            )
-        except BaseException as exc:
-            with contextlib.suppress(sqlite3.Error):
-                cursor.execute("ROLLBACK")
-            if isinstance(exc, sqlite3.Error):
-                raise _translate_sqlite_error(exc, database, lock_timeout_s) from exc
-            raise
-        finally:
-            cursor.close()
-    finally:
-        conn.close()
+        user_uuid = user.id
+        changes: dict[str, object] = {
+            "username": clean_username,
+            "sessions_revoked": sessions_revoked,
+            "tokens_revoked": tokens_revoked,
+        }
+        if was_reactivated:
+            changes["reactivated"] = True
+
+        audit_id = record_audit_sync(
+            db,
+            actor_type="system",
+            actor_id=None,
+            actor_name="recover_admin",
+            action="auth.recovery_password_reset",
+            target_type="user",
+            target_id=str(user_uuid),
+            outcome="success",
+            changes=changes,
+            occurred_at=ts,
+        )
+
+    return RecoveryPasswordResetResult(
+        user_id=user_uuid,
+        username=clean_username,
+        sessions_revoked=sessions_revoked,
+        tokens_revoked=tokens_revoked,
+        reactivated=was_reactivated,
+        audit_id=audit_id,
+    )
 
 
 def _positive_seconds(value: str) -> float:
