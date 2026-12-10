@@ -123,6 +123,17 @@ $effect(() =>
   }),
 );
 
+// Keep storage refreshed alongside live status so stale detection never leaves
+// an old green state mark on screen when the station stops answering.
+$effect(() => {
+  const timer = setInterval(() => {
+    if (document.visibilityState === "visible") {
+      void storage.refresh((signal) => call(api.GET("/storage", { signal })));
+    }
+  }, REFRESH_MS);
+  return () => clearInterval(timer);
+});
+
 // Leaving the page calls off what is still on its way.
 $effect(() => () => {
   for (const query of QUERIES) query.abort();
