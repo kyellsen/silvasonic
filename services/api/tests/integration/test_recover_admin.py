@@ -492,3 +492,61 @@ class TestRecoverAdminLockAndSchemaGuards:
         )
         assert rc == recover_admin.EXIT_FAILED
         assert not (tmp_path / "setup.code").exists()
+
+    @pytest.mark.parametrize("bad_timeout", ["nan", "inf", "-inf"])
+    def test_non_finite_lock_timeout_exits_with_usage_error(
+        self, tmp_path: Path, bad_timeout: str
+    ) -> None:
+        """Non-finite --lock-timeout values fail argparse with EXIT_USAGE (2), not crash (F7)."""
+        db_path = tmp_path / "station.db"
+        db_path.write_bytes(b"")
+        with pytest.raises(SystemExit) as exc:
+            recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "--lock-timeout",
+                    bad_timeout,
+                    "issue-setup-code",
+                    "--setup-code-path",
+                    str(tmp_path / "setup.code"),
+                ]
+            )
+        assert exc.value.code == recover_admin.EXIT_USAGE
+
+    async def test_replace_setup_code_keeps_existing_file_when_audit_commit_fails(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Replacing a code file must not overwrite it if audit insert/COMMIT fails (F7)."""
+        db_path, _, _ = db_pair
+        code_path = tmp_path / "existing.code"
+        first = recover_admin.recover_issue_setup_code(db_path, code_path)
+        original_content = code_path.read_text(encoding="utf-8")
+        assert original_content.strip() == first.setup_code
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_audit_insert BEFORE INSERT ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        try:
+            with pytest.raises(sqlite3.Error, match="injected audit failure"):
+                recover_admin.recover_issue_setup_code(db_path, code_path, replace=True)
+        finally:
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("DROP TRIGGER fail_audit_insert")
+                con.commit()
+            finally:
+                con.close()
+
+        # Pre-existing file must be intact and no stray temp files left behind.
+        assert code_path.read_text(encoding="utf-8") == original_content
+        assert list(tmp_path.glob(".setup-code.*")) == []
