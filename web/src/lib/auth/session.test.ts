@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, call, isWriteResponse, type Schemas } from "#lib/api/client.ts";
+import { Query } from "#lib/api/query.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { AUTH_CHECK_RETRY_DELAYS_MS, auth } from "./session.svelte.ts";
 
@@ -297,5 +298,65 @@ describe("auth session check recovery", () => {
     expect(auth.status).toBe("unauthenticated");
     expect(auth.session).toBeNull();
     expect(auth.logoutError).toBeNull();
+  });
+
+  it("pauses Query.refresh and preserves cached data on in-flight 401 while holding a write draft", async () => {
+    const query = new Query<{ name: string }>();
+    await query.load(async () => ({
+      kind: "ok",
+      data: { name: "Mic 1" },
+      response: new Response(null, { status: 200 }),
+    }));
+    expect(query.data).toEqual({ name: "Mic 1" });
+
+    // Start an in-flight refresh BEFORE the write 401 arrives.
+    let resolveInFlight!: (res: Awaited<ReturnType<typeof call<{ name: string }>>>) => void;
+    const inFlight = query.refresh(
+      () =>
+        new Promise((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    );
+
+    auth.setSession(SESSION);
+    auth.handleUnauthenticated(true);
+    expect(auth.expiredOnWrite).toBe(true);
+
+    // The in-flight refresh completes with 401: data must stay mounted instead of unmounting the form.
+    resolveInFlight({
+      kind: "problem",
+      problem: { title: "Unauthenticated", status: 401, code: "unauthenticated" },
+      response: new Response(null, { status: 401 }),
+    });
+    await inFlight;
+    expect(query.state.kind).toBe("ok");
+    expect(query.data).toEqual({ name: "Mic 1" });
+
+    // Subsequent periodic refreshes are skipped while the write draft is held.
+    let refreshCalls = 0;
+    await query.refresh(async () => {
+      refreshCalls += 1;
+      return {
+        kind: "problem",
+        problem: { title: "Unauthenticated", status: 401, code: "unauthenticated" },
+        response: new Response(null, { status: 401 }),
+      };
+    });
+    expect(refreshCalls).toBe(0);
+    expect(query.data).toEqual({ name: "Mic 1" });
+
+    // Once the user chooses to sign in, Query.refresh resumes normal 401 handling.
+    auth.beginReauth();
+    await query.refresh(async () => {
+      refreshCalls += 1;
+      return {
+        kind: "problem",
+        problem: { title: "Unauthenticated", status: 401, code: "unauthenticated" },
+        response: new Response(null, { status: 401 }),
+      };
+    });
+    expect(refreshCalls).toBe(1);
+    expect(query.state.kind).toBe("problem");
+    expect(query.data).toBeNull();
   });
 });
