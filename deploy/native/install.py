@@ -1398,9 +1398,12 @@ def _execute_rollback(
         raise InstallerError(EXIT_PRECONDITION, f"previous release directory missing: {prev_dir}")
 
     cur_id = _read_symlink_release(root, _CURRENT_REL)
-    actions.append(f"switch current -> releases/{prev_id}")
+    symlink_changed = cur_id != prev_id
+    if symlink_changed:
+        actions.append(f"switch current -> releases/{prev_id}")
     if not dry_run:
-        _atomic_symlink(root / _CURRENT_REL, f"releases/{prev_id}")
+        if symlink_changed:
+            _atomic_symlink(root / _CURRENT_REL, f"releases/{prev_id}")
         if restore_previous_on_failure:
             if previous_before is not None and previous_before != prev_id:
                 _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}")
@@ -1408,10 +1411,8 @@ def _execute_rollback(
                 prev_link = root / _PREVIOUS_REL
                 if prev_link.exists() or prev_link.is_symlink():
                     prev_link.unlink()
-        elif cur_id is not None and cur_id != prev_id:
-            _atomic_symlink(root / _PREVIOUS_REL, f"releases/{cur_id}")
 
-    apply_host_files(
+    host_changed = apply_host_files(
         root,
         env,
         owner,
@@ -1420,7 +1421,13 @@ def _execute_rollback(
         release_id_override=prev_id if dry_run else None,
     )
 
-    units = target_units if target_units is not None else _list_active_recorder_units()
+    if target_units is not None:
+        units = target_units
+    else:
+        active_units = _list_active_recorder_units()
+        units = [
+            unit for unit in active_units if not _unit_matches_release(root, env, unit, prev_id)
+        ]
     restarted, failure = _restart_recorders_rolling(
         root,
         env,
@@ -1440,6 +1447,7 @@ def _execute_rollback(
     return {
         "previous_current": cur_id,
         "current": prev_id,
+        "changed": bool(symlink_changed or host_changed or restarted),
         "restarted_units": restarted,
     }
 
