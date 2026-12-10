@@ -197,3 +197,217 @@ fn truncated_wav_with_max_data_size_and_huge_channels_do_not_oom() {
         );
     }
 }
+
+fn write_data_before_fmt_wav(path: &PathBuf, pcm: &[i16]) {
+    let data_len = (pcm.len() * 2) as u32;
+    let riff_size = 4 + (8 + data_len) + (8 + 16);
+    let mut f = File::create(path).expect("create data-before-fmt wav");
+    f.write_all(b"RIFF").unwrap();
+    f.write_all(&riff_size.to_le_bytes()).unwrap();
+    f.write_all(b"WAVE").unwrap();
+
+    // data chunk FIRST
+    f.write_all(b"data").unwrap();
+    f.write_all(&data_len.to_le_bytes()).unwrap();
+    for &s in pcm {
+        f.write_all(&s.to_le_bytes()).unwrap();
+    }
+
+    // fmt chunk AFTER data
+    f.write_all(b"fmt ").unwrap();
+    f.write_all(&16_u32.to_le_bytes()).unwrap();
+    f.write_all(&1_u16.to_le_bytes()).unwrap();
+    f.write_all(&1_u16.to_le_bytes()).unwrap();
+    f.write_all(&SAMPLE_RATE.to_le_bytes()).unwrap();
+    f.write_all(&(SAMPLE_RATE * 2).to_le_bytes()).unwrap();
+    f.write_all(&2_u16.to_le_bytes()).unwrap();
+    f.write_all(&16_u16.to_le_bytes()).unwrap();
+}
+
+#[test]
+fn data_before_fmt_wav_parses_identically() {
+    let samples = common::lcg_noise(40_000, 303, 0.02);
+    let pcm: Vec<i16> = samples
+        .iter()
+        .map(|&s| (s * 32_768.0_f32).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    let wav_path = std::env::temp_dir().join(format!(
+        "silvasonic_dsp_data_before_fmt_{}.wav",
+        std::process::id()
+    ));
+    write_data_before_fmt_wav(&wav_path, &pcm);
+
+    let line = segment_example::process_file(&wav_path.to_string_lossy(), 15_000.0, 23.0)
+        .expect("valid RIFF/WAVE with data before fmt must parse");
+    let _ = std::fs::remove_file(&wav_path);
+
+    let parsed: SegmentOutput = serde_json::from_str(&line).expect("valid JSON");
+    assert_eq!(parsed.n_samples, pcm.len());
+    let direct_samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32_768.0_f32).collect();
+    let mel = mel_power(&direct_samples).unwrap();
+    let starts = window_starts(mel.n_frames(), STEP_FRAMES).unwrap();
+    let fl = frame_levels(&mel, 15_000.0).unwrap();
+    let wl = window_levels(&fl, &starts).unwrap();
+    for (got, exp) in parsed.window_levels_db.iter().zip(&wl) {
+        assert!((got - exp).abs() < 1e-5, "got {got}, exp {exp}");
+    }
+}
+
+#[test]
+fn stereo_extensible_empty_and_invalid_wavs_are_handled() {
+    // 1. 0-byte data WAV
+    let empty_path = std::env::temp_dir().join(format!(
+        "silvasonic_dsp_empty_data_{}.wav",
+        std::process::id()
+    ));
+    write_header_only_wav(&empty_path, 1, 0);
+    let line = segment_example::process_file(&empty_path.to_string_lossy(), 15_000.0, 23.0)
+        .expect("0-byte data WAV succeeds");
+    let _ = std::fs::remove_file(&empty_path);
+    let parsed: SegmentOutput = serde_json::from_str(&line).expect("valid JSON");
+    assert_eq!(parsed.n_samples, 0);
+    assert_eq!(parsed.n_frames, 1);
+    assert_eq!(parsed.activity_db, -120.0);
+
+    // 2. Stereo 16-bit PCM downmix matches mel_power on channel mean
+    let left = common::lcg_noise(20_000, 401, 0.05);
+    let right = common::lcg_noise(20_000, 402, 0.05);
+    let left_i16: Vec<i16> = left
+        .iter()
+        .map(|&s| (s * 32_768.0_f32).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    let right_i16: Vec<i16> = right
+        .iter()
+        .map(|&s| (s * 32_768.0_f32).round().clamp(-32768.0, 32767.0) as i16)
+        .collect();
+    let stereo_path =
+        std::env::temp_dir().join(format!("silvasonic_dsp_stereo_{}.wav", std::process::id()));
+    {
+        let data_len = (left_i16.len() * 4) as u32;
+        let riff_size = 4 + 24 + 8 + data_len;
+        let mut f = File::create(&stereo_path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&riff_size.to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16_u32.to_le_bytes()).unwrap();
+        f.write_all(&1_u16.to_le_bytes()).unwrap();
+        f.write_all(&2_u16.to_le_bytes()).unwrap();
+        f.write_all(&SAMPLE_RATE.to_le_bytes()).unwrap();
+        f.write_all(&(SAMPLE_RATE * 4).to_le_bytes()).unwrap();
+        f.write_all(&4_u16.to_le_bytes()).unwrap();
+        f.write_all(&16_u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_len.to_le_bytes()).unwrap();
+        for (&l, &r) in left_i16.iter().zip(&right_i16) {
+            f.write_all(&l.to_le_bytes()).unwrap();
+            f.write_all(&r.to_le_bytes()).unwrap();
+        }
+    }
+    let stereo_line = segment_example::process_file(&stereo_path.to_string_lossy(), 15_000.0, 23.0)
+        .expect("stereo WAV succeeds");
+    let _ = std::fs::remove_file(&stereo_path);
+    let stereo_out: SegmentOutput = serde_json::from_str(&stereo_line).unwrap();
+    let mono_expected: Vec<f32> = left_i16
+        .iter()
+        .zip(&right_i16)
+        .map(|(&l, &r)| (f32::from(l) / 32_768.0 + f32::from(r) / 32_768.0) * 0.5)
+        .collect();
+    let mel = mel_power(&mono_expected).unwrap();
+    let starts = window_starts(mel.n_frames(), STEP_FRAMES).unwrap();
+    let wl = window_levels(&frame_levels(&mel, 15_000.0).unwrap(), &starts).unwrap();
+    assert_eq!(stereo_out.n_samples, mono_expected.len());
+    assert!((stereo_out.window_levels_db[0] - wl[0]).abs() < 1e-5);
+
+    // 3. WAVE_FORMAT_EXTENSIBLE (0xFFFE) with PCM subformat GUID
+    let ext_path = std::env::temp_dir().join(format!(
+        "silvasonic_dsp_extensible_{}.wav",
+        std::process::id()
+    ));
+    {
+        let pcm = &left_i16[..4096];
+        let data_len = (pcm.len() * 2) as u32;
+        let riff_size = 4 + (8 + 40) + (8 + data_len);
+        let pcm_guid: [u8; 16] = [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38,
+            0x9B, 0x71,
+        ];
+        let mut f = File::create(&ext_path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&riff_size.to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&40_u32.to_le_bytes()).unwrap();
+        f.write_all(&0xFFFE_u16.to_le_bytes()).unwrap();
+        f.write_all(&1_u16.to_le_bytes()).unwrap();
+        f.write_all(&SAMPLE_RATE.to_le_bytes()).unwrap();
+        f.write_all(&(SAMPLE_RATE * 2).to_le_bytes()).unwrap();
+        f.write_all(&2_u16.to_le_bytes()).unwrap();
+        f.write_all(&16_u16.to_le_bytes()).unwrap();
+        f.write_all(&22_u16.to_le_bytes()).unwrap(); // cbSize
+        f.write_all(&16_u16.to_le_bytes()).unwrap(); // valid bits
+        f.write_all(&4_u32.to_le_bytes()).unwrap(); // channel mask
+        f.write_all(&pcm_guid).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_len.to_le_bytes()).unwrap();
+        for &s in pcm {
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
+    }
+    let ext_line = segment_example::process_file(&ext_path.to_string_lossy(), 15_000.0, 23.0)
+        .expect("extensible PCM WAV succeeds");
+    let _ = std::fs::remove_file(&ext_path);
+    let ext_out: SegmentOutput = serde_json::from_str(&ext_line).unwrap();
+    assert_eq!(ext_out.n_samples, 4096);
+
+    // 4. Error paths: wrong sample rate, wrong bit depth, non-RIFF file
+    let bad_sr =
+        std::env::temp_dir().join(format!("silvasonic_dsp_bad_sr_{}.wav", std::process::id()));
+    {
+        let mut f = File::create(&bad_sr).unwrap();
+        f.write_all(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")
+            .unwrap();
+        f.write_all(&1_u16.to_le_bytes()).unwrap();
+        f.write_all(&1_u16.to_le_bytes()).unwrap();
+        f.write_all(&48_000_u32.to_le_bytes()).unwrap();
+        f.write_all(&96_000_u32.to_le_bytes()).unwrap();
+        f.write_all(&2_u16.to_le_bytes()).unwrap();
+        f.write_all(&16_u16.to_le_bytes()).unwrap();
+        f.write_all(b"data\x00\x00\x00\x00").unwrap();
+    }
+    let err_sr = segment_example::process_file(&bad_sr.to_string_lossy(), 15_000.0, 23.0)
+        .expect_err("48 kHz WAV must be rejected");
+    let _ = std::fs::remove_file(&bad_sr);
+    assert!(err_sr.contains("48000"), "unexpected error: {err_sr}");
+
+    let bad_bits = std::env::temp_dir().join(format!(
+        "silvasonic_dsp_bad_bits_{}.wav",
+        std::process::id()
+    ));
+    {
+        let mut f = File::create(&bad_bits).unwrap();
+        f.write_all(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")
+            .unwrap();
+        f.write_all(&1_u16.to_le_bytes()).unwrap();
+        f.write_all(&1_u16.to_le_bytes()).unwrap();
+        f.write_all(&SAMPLE_RATE.to_le_bytes()).unwrap();
+        f.write_all(&(SAMPLE_RATE * 3).to_le_bytes()).unwrap();
+        f.write_all(&3_u16.to_le_bytes()).unwrap();
+        f.write_all(&24_u16.to_le_bytes()).unwrap();
+        f.write_all(b"data\x00\x00\x00\x00").unwrap();
+    }
+    let err_bits = segment_example::process_file(&bad_bits.to_string_lossy(), 15_000.0, 23.0)
+        .expect_err("24-bit WAV must be rejected");
+    let _ = std::fs::remove_file(&bad_bits);
+    assert!(err_bits.contains("24"), "unexpected error: {err_bits}");
+
+    let non_riff = std::env::temp_dir().join(format!(
+        "silvasonic_dsp_non_riff_{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&non_riff, b"NOT_A_WAV_FILE_HEADER").unwrap();
+    let err_riff = segment_example::process_file(&non_riff.to_string_lossy(), 15_000.0, 23.0)
+        .expect_err("non-RIFF file must be rejected");
+    let _ = std::fs::remove_file(&non_riff);
+    assert!(err_riff.contains("RIFF"), "unexpected error: {err_riff}");
+}
