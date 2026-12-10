@@ -1738,3 +1738,64 @@ test("inspector details opened from Overview keep sound classes upright and ital
   await expect(heading).toHaveText("Gryllus campestris");
   await expect(heading).toHaveClass(/\bitalic\b/);
 });
+
+test("resolving several one-name detections requests each species once without aborting", async ({
+  page,
+}) => {
+  await playBack(page);
+  const template = recorded.detections.season.items[0];
+  if (!template) throw new Error("the recording holds no detection");
+  const speciesCount = 6;
+  const items = Array.from({ length: speciesCount }, (_, index) => ({
+    ...template,
+    id: `01a2474d-2dff-7f46-9f1c-a94fdfad4${100 + index}`,
+    species_id: `insect-${index}`,
+    common_name: `Insectus no${index}`,
+    scientific_name: `Insectus no${index}`,
+  }));
+  await page.route("**/api/v1/detections?*", (route) =>
+    route.fulfill({ json: { items, next_cursor: null } }),
+  );
+
+  let totalRequests = 0;
+  let abortedRequests = 0;
+  const perSpecies = new Map<string, number>();
+  page.on("request", (request) => {
+    const match = /\/api\/v1\/species\/(insect-\d+)$/.exec(new URL(request.url()).pathname);
+    if (!match?.[1]) return;
+    totalRequests += 1;
+    perSpecies.set(match[1], (perSpecies.get(match[1]) ?? 0) + 1);
+  });
+  page.on("requestfailed", (request) => {
+    if (/\/api\/v1\/species\/insect-\d+$/.test(new URL(request.url()).pathname)) {
+      abortedRequests += 1;
+    }
+  });
+
+  // Stagger answers so each resolved species arrives while the rest are still in flight.
+  await page.route(/\/api\/v1\/species\/insect-\d+$/, async (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").pop() ?? "";
+    const index = Number(id.split("-")[1] ?? 0);
+    await new Promise((resolve) => setTimeout(resolve, 60 + 30 * index));
+    await route
+      .fulfill({
+        json: {
+          ...recorded.portrait,
+          id,
+          common_name: `Insectus no${index}`,
+          scientific_name: `Insectus no${index}`,
+          category: "insect",
+        },
+      })
+      .catch(() => {});
+  });
+
+  await page.goto("/?range=season");
+  const latest = page.getByTestId("latest-detections");
+  await expect(latest.getByRole("button")).toHaveCount(speciesCount);
+  await expect(latest.locator("span.italic")).toHaveCount(speciesCount);
+
+  expect(totalRequests).toBe(speciesCount);
+  expect(abortedRequests).toBe(0);
+  expect(Array.from(perSpecies.values())).toEqual(Array(speciesCount).fill(1));
+});
