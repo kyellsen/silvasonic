@@ -15,6 +15,7 @@
 pub mod capture;
 pub mod clock;
 pub mod config;
+pub mod contracts;
 pub mod dsp;
 pub mod durable;
 pub mod ffi_flac;
@@ -23,5 +24,7 @@ pub mod health;
 pub mod logging;
 pub mod pipeline;
 pub mod ring;
+pub mod sha256;
 pub mod stats;
+pub mod version;
 pub mod wav;
