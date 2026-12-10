@@ -40,8 +40,9 @@ import structlog
 from silvasonic.api.auth.audit import record_audit_sync
 from silvasonic.api.auth.crypto import hash_password_sync, hash_token, validate_password_policy
 from silvasonic.api.auth.setup import (
-    SETUP_CODE_MAX_LENGTH,
+    SetupCodeState,
     generate_setup_code,
+    inspect_setup_code_file,
     normalize_setup_code,
 )
 from silvasonic.api.settings import ApiSettings
@@ -201,21 +202,8 @@ def _is_spent_code_hash(db: SyncSession, code_hash: str) -> bool:
 
 def _read_setup_code_hash(path: Path) -> str | None:
     """Return the normalized setup code hash from a regular non-symlink *path*, else ``None``."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    try:
-        with path.open("r", encoding="utf-8") as handle:
-            raw = handle.read(SETUP_CODE_MAX_LENGTH + 1)
-    except OSError, UnicodeDecodeError:
-        return None
-    if len(raw) > SETUP_CODE_MAX_LENGTH:
-        return None
-    normalized = normalize_setup_code(raw)
-    if not normalized:
+    state, normalized, _ = inspect_setup_code_file(path)
+    if state is not SetupCodeState.READY or normalized is None:
         return None
     return hash_token(normalized)
 
