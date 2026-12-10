@@ -10,6 +10,7 @@ than the Recorder's 48 kHz hears the same audio, resampled.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import weakref
 from collections.abc import Callable
@@ -684,6 +685,50 @@ class TestLockedDatabaseAtRegistration:
         wait.assert_awaited_once_with(
             service._shutdown_event, service.env_settings.DB_RETRY_INTERVAL_S
         )
+
+    async def test_shutdown_during_switch_registration_retry_exits_cleanly(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+    ) -> None:
+        """Shutdown during a switch's DB retry wait ends run() without failing the model."""
+        service.env_settings.DB_RETRY_INTERVAL_S = 30.0
+        switch_locked = asyncio.Event()
+        calls = 0
+
+        async def register(_model: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                switch_locked.set()
+                raise LOCKED
+
+        model_registration.side_effect = register
+
+        async def run_switch() -> None:
+            await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
+
+        with patch("silvasonic.birdnet.service.log") as log:
+            task = asyncio.create_task(run_switch())
+            try:
+                await asyncio.wait_for(switch_locked.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+                assert not task.done(), "run() should wait to retry the switch registration"
+                service._shutdown_event.set()
+                await asyncio.wait_for(task, timeout=0.5)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+        assert service.failed_model is None
+        error_events = [call.args[0] for call in log.error.call_args_list]
+        assert "birdnet.model_change_failed" not in error_events
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert birdnet["details"] == "database_unavailable"
 
     async def test_a_fault_of_the_code_is_not_retried(
         self,
