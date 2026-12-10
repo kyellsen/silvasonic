@@ -260,6 +260,11 @@ fn a3_process_counters_survive_in_process_reinitialization() {
         Some(sample_cfg_meta(1)),
     );
     tracker.set_recording(sample_cfg_meta(2));
+    // Fresh session reports 0 ring fill / 0 overruns / 0 gap markers, then +2 overruns & +1 gap.
+    tracker.set_ring_metrics(0.0, 0);
+    tracker.set_dropped_gap_markers(0);
+    tracker.add_ring_overruns(2);
+    tracker.add_dropped_gap_markers(1);
 
     let doc = tracker.build_status_doc(&stats, json!({}), 1_798_785_100.0, true, None);
     let rec = doc.recorder.as_ref().unwrap();
@@ -270,8 +275,8 @@ fn a3_process_counters_survive_in_process_reinitialization() {
     let meta_rec = doc.meta["recording"].as_object().unwrap();
     assert_eq!(meta_rec["segments_promoted"], 2);
     assert_eq!(meta_rec["overruns"], 2);
-    assert_eq!(meta_rec["ring_overruns"], 3);
-    assert_eq!(meta_rec["dropped_gap_markers"], 1);
+    assert_eq!(meta_rec["ring_overruns"], 5);
+    assert_eq!(meta_rec["dropped_gap_markers"], 2);
     assert_eq!(meta_rec["not_durable_promotions"], 1);
     assert_eq!(meta_rec["pending_sync_files"], 1);
     assert_eq!(meta_rec["rescued_damaged_segments"], 1);

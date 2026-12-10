@@ -480,6 +480,7 @@ struct StreamWriter {
     flac_level: u32,
     segment_duration_s: u32,
     run_id: String,
+    workspace: PathBuf,
     buffer_dir: PathBuf,
     data_dir: PathBuf,
     seq: u64,
@@ -518,6 +519,7 @@ impl StreamWriter {
             flac_level,
             segment_duration_s,
             run_id,
+            workspace: workspace.to_path_buf(),
             buffer_dir: workspace.join(".buffer").join(stream_name),
             data_dir: workspace.join("data").join(stream_name),
             seq: 0,
@@ -780,8 +782,8 @@ impl StreamWriter {
                     outcome.sync_s,
                     outcome.durable,
                 );
-                if !outcome.durable {
-                    status.inc_pending_sync_files();
+                if !outcome.durable || status.pending_sync_files() > 0 {
+                    status.sync_pending_sync_files_from_workspace(&self.workspace);
                 }
                 let promoted_seq = self.seq;
                 self.seq += 1;
@@ -847,6 +849,8 @@ pub fn run_pipeline_session(
     status: &Arc<StatusTracker>,
     stats: &Arc<RecordingStats>,
     session_stop: &Arc<AtomicBool>,
+    global_stop: Option<&Arc<AtomicBool>>,
+    stopping_sent: Option<&Arc<AtomicBool>>,
     on_capture_started: Option<Box<dyn FnOnce()>>,
     presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     fault: Option<PipelineFault>,
@@ -983,7 +987,20 @@ pub fn run_pipeline_session(
     let mut last_wd_ping: Option<Instant> = None;
     let mut stalled_err: Option<String> = None;
 
+    let notify_stopping_once = || {
+        let already = stopping_sent
+            .map(|flag| flag.swap(true, Ordering::AcqRel))
+            .unwrap_or(false);
+        if !already {
+            sd_notify("STOPPING=1");
+        }
+    };
+
     loop {
+        if global_stop.is_some_and(|g| g.load(Ordering::Acquire)) {
+            notify_stopping_once();
+            run_stop.store(true, Ordering::Release);
+        }
         if session_stop.load(Ordering::Acquire) {
             run_stop.store(true, Ordering::Release);
         }
@@ -1029,11 +1046,23 @@ pub fn run_pipeline_session(
         }
     }
 
-    // A-2: One bounded exit deadline for joining capture + draining/joining writer.
+    // A-2 + Finding 2: Before draining the ring buffer (bounded by `exit_deadline_ms`, up to 35 s),
+    // release systemd's narrowed recording watchdog (`2 * stall_timeout_s`, down to 10 s):
+    // - On termination signal or fatal stall, announce `STOPPING=1` immediately before drain.
+    // - On in-process reload, config removal, or device unplug/busy, restore the 60 s standby
+    //   watchdog and emit `WATCHDOG=1` immediately before drain.
+    const DRAIN_WATCHDOG_USEC: u64 = 60_000_000;
     run_stop.store(true, Ordering::Release);
+    if global_stop.is_some_and(|g| g.load(Ordering::Acquire)) || stalled_err.is_some() {
+        notify_stopping_once();
+    } else {
+        sd_notify(&format!("WATCHDOG_USEC={DRAIN_WATCHDOG_USEC}"));
+        sd_notify("WATCHDOG=1");
+    }
     let exit_deadline = Instant::now() + Duration::from_millis(cfg.exit_deadline_ms);
 
-    let (cap_finished, writer_finished) = wait_both_threads_until(&exit_notify, exit_deadline);
+    let (cap_finished, writer_finished) =
+        wait_both_threads_until(&exit_notify, exit_deadline, global_stop, stopping_sent);
 
     let cap_res = if cap_finished {
         match cap_handle.join() {
@@ -1122,9 +1151,26 @@ pub fn run_pipeline_session(
 fn wait_both_threads_until(
     exit_notify: &Arc<(Mutex<ThreadExitState>, Condvar)>,
     deadline: Instant,
+    global_stop: Option<&Arc<AtomicBool>>,
+    stopping_sent: Option<&Arc<AtomicBool>>,
 ) -> (bool, bool) {
+    const DRAIN_PING_INTERVAL: Duration = Duration::from_secs(10);
+    let mut last_ping = Instant::now();
     let mut g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
     while !(g.cap_done && g.writer_done) {
+        if global_stop.is_some_and(|gs| gs.load(Ordering::Acquire)) {
+            let already = stopping_sent
+                .map(|flag| flag.swap(true, Ordering::AcqRel))
+                .unwrap_or(false);
+            if !already {
+                sd_notify("STOPPING=1");
+            }
+        } else if last_ping.elapsed() >= DRAIN_PING_INTERVAL
+            && !stopping_sent.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            sd_notify("WATCHDOG=1");
+            last_ping = Instant::now();
+        }
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -1177,6 +1223,8 @@ pub fn run_pipeline_once_with_hooks(
         status,
         stats,
         global_stop,
+        None,
+        None,
         None,
         None,
         fault,
@@ -1410,13 +1458,25 @@ fn run_writer_loop(
         Ok(())
     };
 
+    let mut last_ring_overruns: u64 = 0;
+    let mut last_dropped_gap_markers: u64 = 0;
+
     loop {
         let avail_samples = consumer.buffered_samples();
         while let Some(gap) = consumer.pop_gap() {
             pending_gaps.push_back(gap);
         }
-        status.set_ring_metrics(consumer.fill_percent(), consumer.dropped_samples());
-        status.set_dropped_gap_markers(consumer.dropped_gap_markers());
+        status.set_ring_fill_pct(consumer.fill_percent());
+        let cur_overruns = consumer.dropped_samples();
+        if cur_overruns > last_ring_overruns {
+            status.add_ring_overruns(cur_overruns - last_ring_overruns);
+            last_ring_overruns = cur_overruns;
+        }
+        let cur_dropped_gaps = consumer.dropped_gap_markers();
+        if cur_dropped_gaps > last_dropped_gap_markers {
+            status.add_dropped_gap_markers(cur_dropped_gaps - last_dropped_gap_markers);
+            last_dropped_gap_markers = cur_dropped_gaps;
+        }
 
         let mut handled_gap = false;
         while let Some(&front) = pending_gaps.front() {
@@ -1459,7 +1519,10 @@ fn run_writer_loop(
                 while let Some(gap) = consumer.pop_gap() {
                     pending_gaps.push_back(gap);
                 }
-                status.set_dropped_gap_markers(consumer.dropped_gap_markers());
+                let cur_dropped_gaps = consumer.dropped_gap_markers();
+                if cur_dropped_gaps > last_dropped_gap_markers {
+                    status.add_dropped_gap_markers(cur_dropped_gaps - last_dropped_gap_markers);
+                }
                 while let Some(gap) = pending_gaps.pop_front() {
                     flush_and_cut_at_gap(
                         gap,
@@ -1627,7 +1690,18 @@ mod tests {
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let outcome = run_pipeline_session(&cfg, &status, &stats, &stop, None, None, None, &[]);
+        let outcome = run_pipeline_session(
+            &cfg,
+            &status,
+            &stats,
+            &stop,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        );
         assert!(
             matches!(outcome, PipelineOutcome::Stall(_)),
             "expected Stall when no frames arrive, got {outcome:?}"
@@ -1718,6 +1792,8 @@ mod tests {
                     &status,
                     &stats,
                     &stop,
+                    None,
+                    None,
                     None,
                     None,
                     Some(PipelineFault { stream, kind }),

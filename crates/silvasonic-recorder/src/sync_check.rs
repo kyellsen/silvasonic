@@ -307,6 +307,18 @@ pub fn spawn_pending_sync_checker(
     status: Arc<StatusTracker>,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
+    spawn_pending_sync_checker_with_delay(workspace, markers, status, stop, 0)
+}
+
+/// Like [`spawn_pending_sync_checker`], with an optional test-only interruptible startup delay
+/// (`SILVASONIC_RECORDER_TEST_SYNC_CHECK_DELAY_MS`) before processing the first marker.
+pub fn spawn_pending_sync_checker_with_delay(
+    workspace: PathBuf,
+    markers: Vec<(String, String)>,
+    status: Arc<StatusTracker>,
+    stop: Arc<AtomicBool>,
+    initial_delay_ms: u64,
+) -> Option<JoinHandle<()>> {
     if markers.is_empty() {
         return None;
     }
@@ -318,6 +330,20 @@ pub fn spawn_pending_sync_checker(
             unsafe {
                 let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
+            if initial_delay_ms > 0 {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(initial_delay_ms);
+                while !stop.load(Ordering::Acquire) {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let step = deadline
+                        .saturating_duration_since(now)
+                        .min(std::time::Duration::from_millis(25));
+                    thread::sleep(step);
+                }
+            }
             for (stream, filename) in markers {
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -326,7 +352,7 @@ pub fn spawn_pending_sync_checker(
                     verify_one_pending_sync_marker(&workspace, &stream, &filename);
                 status.record_rescue_report(&report);
                 if cleared {
-                    status.dec_pending_sync_files();
+                    status.sync_pending_sync_files_from_workspace(&workspace);
                 }
             }
         })

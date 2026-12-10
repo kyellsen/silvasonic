@@ -32,6 +32,7 @@ pub const ENV_TEST_STALL_FILE: &str = "SILVASONIC_RECORDER_TEST_STALL_FILE";
 pub const ENV_TEST_CAPTURE_ERROR_FILE: &str = "SILVASONIC_RECORDER_TEST_CAPTURE_ERROR_FILE";
 pub const ENV_TEST_EXIT_DEADLINE_MS: &str = "SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS";
 pub const ENV_TEST_ONESHOT_SEGMENTS: &str = "SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS";
+pub const ENV_TEST_SYNC_CHECK_DELAY_MS: &str = "SILVASONIC_RECORDER_TEST_SYNC_CHECK_DELAY_MS";
 
 /// Default data root matching ADR-0042.
 pub const DEFAULT_DATA_ROOT: &str = "/var/lib/silvasonic";
@@ -149,6 +150,7 @@ pub struct TestOverrides {
     pub capture_error_file: Option<PathBuf>,
     pub exit_deadline_ms: u64,
     pub oneshot_segments: Option<u64>,
+    pub sync_check_delay_ms: u64,
 }
 
 impl Default for TestOverrides {
@@ -165,6 +167,7 @@ impl Default for TestOverrides {
             capture_error_file: None,
             exit_deadline_ms: DEFAULT_EXIT_DEADLINE_MS,
             oneshot_segments: None,
+            sync_check_delay_ms: 0,
         }
     }
 }
@@ -220,6 +223,8 @@ impl TestOverrides {
             .clamp(100, 120_000),
             oneshot_segments: env_str(&get_env, ENV_TEST_ONESHOT_SEGMENTS)
                 .and_then(|v| v.trim().parse::<u64>().ok()),
+            sync_check_delay_ms: env_u64(&get_env, ENV_TEST_SYNC_CHECK_DELAY_MS, 0)
+                .clamp(0, 60_000),
         }
     }
 }

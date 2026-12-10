@@ -2378,11 +2378,11 @@ fn c2_pending_sync_status_counter_and_startup_in_place_rescue_end_to_end() {
     let marker = marker_dir.join(marked_name);
     std::fs::write(&marker, b"").unwrap();
 
-    // Before background check runs, snapshot + status must report pending_sync_files == 1.
+    // Before background check runs, live workspace marker count must report pending_sync_files == 1.
     let pre_markers = snapshot_pending_sync_markers(&ws);
     assert_eq!(pre_markers.len(), 1);
     let tracker = StatusTracker::new("mic-c2".to_string(), 1);
-    tracker.set_pending_sync_files(pre_markers.len() as u64);
+    tracker.sync_pending_sync_files_from_workspace(&ws);
     let stats = Arc::new(RecordingStats::new(300.0, 300.0));
     let beat_before = tracker.build_status_doc(&stats, json!({}), 1_798_785_000.0, true, None);
     let beat_val = serde_json::to_value(&beat_before).unwrap();

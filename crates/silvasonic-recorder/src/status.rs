@@ -11,7 +11,7 @@ use crate::version::effective_version;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -71,6 +71,7 @@ struct StatusInner {
     last_promoted_at: Option<Instant>,
     last_segment_at: Option<String>,
     level_dbfs: Option<f64>,
+    active_workspace: Option<PathBuf>,
 }
 
 /// Thread-safe, single-mutex status state guaranteeing every `status.json` comes from one snapshot (A-4).
@@ -103,6 +104,7 @@ impl StatusTracker {
                 last_promoted_at: None,
                 last_segment_at: None,
                 level_dbfs: None,
+                active_workspace: None,
             }),
         })
     }
@@ -169,20 +171,66 @@ impl StatusTracker {
         g.frames_dropped = g.frames_dropped.saturating_add(frames);
     }
 
+    pub fn set_ring_fill_pct(&self, fill_pct: f32) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.ring_fill_pct = (f64::from(fill_pct) * 10.0).round().max(0.0) / 10.0;
+    }
+
+    pub fn add_ring_overruns(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.ring_overruns = g.ring_overruns.saturating_add(delta);
+    }
+
+    pub fn add_dropped_gap_markers(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.dropped_gap_markers = g.dropped_gap_markers.saturating_add(delta);
+    }
+
     pub fn set_ring_metrics(&self, fill_pct: f32, ring_overruns: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.ring_fill_pct = (f64::from(fill_pct) * 10.0).round().max(0.0) / 10.0;
-        g.ring_overruns = ring_overruns;
+        g.ring_overruns = g.ring_overruns.max(ring_overruns);
     }
 
     pub fn set_dropped_gap_markers(&self, dropped: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.dropped_gap_markers = dropped;
+        g.dropped_gap_markers = g.dropped_gap_markers.max(dropped);
+    }
+
+    pub fn set_active_workspace(&self, workspace: Option<PathBuf>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_workspace = workspace;
+    }
+
+    pub fn active_workspace(&self) -> Option<PathBuf> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_workspace.clone()
+    }
+
+    pub fn pending_sync_files(&self) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending_sync_files
     }
 
     pub fn set_pending_sync_files(&self, count: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.pending_sync_files = count;
+    }
+
+    /// Reconcile `pending_sync_files` against the live `.buffer/pending_sync/` directory count.
+    ///
+    /// Must NOT be called on the exit path (A-2 forbids directory scans during shutdown).
+    pub fn sync_pending_sync_files_from_workspace(&self, workspace: &Path) -> u64 {
+        let count = crate::durable::count_pending_sync_markers(workspace);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending_sync_files = count;
+        count
     }
 
     pub fn inc_pending_sync_files(&self) {
