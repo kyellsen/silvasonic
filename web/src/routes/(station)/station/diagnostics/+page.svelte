@@ -173,7 +173,7 @@ const STATUS_UNAVAILABLE = {
                       {componentName(component, (id) => station.microphoneName(id))}
                     </span>
                     {#if component.message}
-                      <span class="block truncate text-sm text-muted-foreground">
+                      <span class="block text-sm text-muted-foreground [overflow-wrap:anywhere]">
                         {componentMessage(component.message)}
                       </span>
                     {/if}
