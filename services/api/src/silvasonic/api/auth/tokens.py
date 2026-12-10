@@ -111,12 +111,19 @@ def create_personal_token(
             "too_long",
             f"Token name must be at most {API_TOKEN_NAME_MAX_LENGTH} characters long.",
         )
-    if expires_at is not None and expires_at <= ts:
-        raise invalid_parameter(
-            "/expires_at",
-            "invalid_value",
-            "Token expiry must be in the future.",
-        )
+    if expires_at is not None:
+        if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+            raise invalid_parameter(
+                "/expires_at",
+                "timezone_required",
+                "Token expiry must include a timezone offset.",
+            )
+        if expires_at <= ts:
+            raise invalid_parameter(
+                "/expires_at",
+                "invalid_value",
+                "Token expiry must be in the future.",
+            )
     clean_scopes = normalize_token_scopes(scopes)
 
     raw_token, prefix, token_hash = generate_api_token()
