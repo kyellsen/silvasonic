@@ -27,6 +27,7 @@ from silvasonic.core.database.schema import (
 RELEASED_SHA256 = {
     1: "9ac07054fcbb3b81ce510efc40473c13438512456c1d21409cd15c59fcb49f77",
     2: "cf1c0ffc828f9a34b025a7bf827eafd355d26e7e1ac205eec728ec08222a442d",
+    3: "c69b0d28b70e06dc0c93627c60a90c94f87a5c12db4729fd868d1a7a11f4a097",
 }
 
 

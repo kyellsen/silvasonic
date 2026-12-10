@@ -736,7 +736,7 @@ class TestHandle:
         state = pull.finish.await_args.args[2]
         assert state.ultrasonic_activity is False
         assert 16.0 < state.activity_db < 60.0
-        assert state.trigger_min_frequency_hz == 9000.0
+        assert state.trigger_min_frequency_hz == 15000.0
         assert model.windows == 0
 
     async def test_band_edge_in_force_is_recorded(
