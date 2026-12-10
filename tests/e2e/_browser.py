@@ -8,7 +8,8 @@ there, so both runs use one image and a new pin reaches both.
   read-only.
 - ``run_recorded_playwright`` runs ``web/playwright.config.ts`` (all recorded
   specs, desktop and phone) with ``network_mode="none"`` against ``vite
-  preview`` of ``web/build/``, building ``web/build/`` first when missing.
+  preview`` of ``web/build/``, building ``web/build/`` first when missing or
+  older than its source inputs.
 
 Nothing is installed on the host: ``node_modules`` comes from the Web Gate's
 ``pnpm install``, and Playwright writes its results into a directory of the
@@ -36,6 +37,20 @@ RECORDED_CONFIG = "playwright.config.ts"
 MEMORY_LIMIT = "2g"
 #: Where Homebrew installs ``pnpm``/``node`` when PATH omits it (appended, never prepended).
 EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
+#: Directories under ``web/`` whose files feed into ``pnpm run build``.
+WEB_BUILD_INPUT_DIRS: tuple[str, ...] = ("src", "messages", "static", "vendor", "project.inlang")
+#: Top-level files under ``web/`` that feed into ``pnpm run build``.
+WEB_BUILD_INPUT_FILES: tuple[str, ...] = (
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "paraglide.config.ts",
+    "svelte.config.js",
+    "tsconfig.json",
+    "vite.config.ts",
+)
+#: Generated subtrees refreshed by ``pnpm run gate`` without changing sources.
+WEB_BUILD_GENERATED_SUBTREES: tuple[Path, ...] = (Path("src") / "lib" / "paraglide",)
 
 
 def playwright_image() -> str:
@@ -146,14 +161,43 @@ def _find_tool(name: str) -> str | None:
     return shutil.which(name) or shutil.which(name, path=os.pathsep.join(EXTRA_TOOL_DIRS))
 
 
+def _is_build_fresh(web_dir: Path) -> bool:
+    """Return True iff ``web/build/index.html`` exists and is no older than build inputs."""
+    index = web_dir / "build" / "index.html"
+    if not index.is_file():
+        return False
+    build_mtime_ns = index.stat().st_mtime_ns
+
+    for rel in WEB_BUILD_INPUT_FILES:
+        candidate = web_dir / rel
+        if candidate.is_file() and candidate.stat().st_mtime_ns > build_mtime_ns:
+            return False
+
+    generated_roots = {web_dir / subtree for subtree in WEB_BUILD_GENERATED_SUBTREES}
+    for rel_dir in WEB_BUILD_INPUT_DIRS:
+        root = web_dir / rel_dir
+        if not root.is_dir():
+            continue
+        for current, dirnames, filenames in os.walk(root):
+            current_path = Path(current)
+            dirnames[:] = [d for d in dirnames if (current_path / d) not in generated_roots]
+            if current_path.stat().st_mtime_ns > build_mtime_ns:
+                return False
+            for name in filenames:
+                if (current_path / name).stat().st_mtime_ns > build_mtime_ns:
+                    return False
+
+    return True
+
+
 def ensure_web_build(web_dir: Path = WEB) -> None:
-    """Build ``web/build/`` when the stage does not have a built app yet.
+    """Build ``web/build/`` when missing or older than the app's source inputs.
 
     Uses ``pnpm run build`` with ``web_dir``'s already-installed ``node_modules``
     (offline, no install step). Fails loudly when ``pnpm`` is missing or the
     build fails.
     """
-    if (web_dir / "build" / "index.html").is_file():
+    if _is_build_fresh(web_dir):
         return
     pnpm = _find_tool("pnpm")
     if pnpm is None:
