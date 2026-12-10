@@ -79,6 +79,51 @@ pub fn format_hms(unix_secs: i64) -> String {
     format!("{h:02}:{mi:02}:{s:02}")
 }
 
+/// Convert `(year, month, day)` in the proleptic Gregorian calendar to Unix days
+/// since 1970-01-01 (Howard Hinnant's days-from-civil algorithm).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`) into Unix seconds.
+pub fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
+    let core = s.strip_suffix('Z')?;
+    let base = core.split('.').next()?;
+    let b = base.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i32 = base[0..4].parse().ok()?;
+    let month: u32 = base[5..7].parse().ok()?;
+    let day: u32 = base[8..10].parse().ok()?;
+    let hour: u32 = base[11..13].parse().ok()?;
+    let minute: u32 = base[14..16].parse().ok()?;
+    let second: u32 = base[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+}
+
 /// Current UTC time formatted as RFC 3339 with microsecond precision.
 pub fn now_rfc3339() -> String {
     let (secs, micros) = now_utc_parts();
@@ -101,6 +146,19 @@ mod tests {
         );
         assert_eq!(format_hms(1_709_251_199), "23:59:59");
         assert_eq!(format_hms(3661), "01:01:01");
+        assert_eq!(
+            parse_rfc3339_unix_secs("1970-01-01T00:00:00.000000Z"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2025-12-09T20:00:00.000000Z"),
+            Some(1_765_310_400)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2024-02-29T23:59:59.000042Z"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
     }
 
     #[test]

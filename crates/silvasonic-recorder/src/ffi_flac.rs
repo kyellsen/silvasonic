@@ -5,6 +5,8 @@
 //! comment provenance tags.
 
 use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::Read;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;
@@ -12,6 +14,18 @@ use std::ptr;
 #[repr(C)]
 struct FlacStreamEncoder {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+struct FlacStreamDecoder {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct FlacFrameHeaderPrefix {
+    blocksize: c_uint,
+    sample_rate: c_uint,
+    channels: c_uint,
 }
 
 #[repr(C)]
@@ -27,6 +41,25 @@ struct FlacVorbisCommentEntry {
 
 const FLAC_METADATA_TYPE_VORBIS_COMMENT: c_int = 4;
 const FLAC_INIT_STATUS_OK: c_int = 0;
+const FLAC_DECODER_INIT_STATUS_OK: c_int = 0;
+const FLAC_DECODER_WRITE_STATUS_CONTINUE: c_int = 0;
+const FLAC_DECODER_WRITE_STATUS_ABORT: c_int = 1;
+
+type FlacDecoderWriteCb = extern "C" fn(
+    decoder: *const FlacStreamDecoder,
+    frame: *const FlacFrameHeaderPrefix,
+    buffer: *const *const i32,
+    client_data: *mut c_void,
+) -> c_int;
+
+type FlacDecoderMetadataCb = extern "C" fn(
+    decoder: *const FlacStreamDecoder,
+    metadata: *const FlacStreamMetadata,
+    client_data: *mut c_void,
+);
+
+type FlacDecoderErrorCb =
+    extern "C" fn(decoder: *const FlacStreamDecoder, status: c_int, client_data: *mut c_void);
 
 extern "C" {
     fn FLAC__stream_encoder_new() -> *mut FlacStreamEncoder;
@@ -79,6 +112,23 @@ extern "C" {
         entry: FlacVorbisCommentEntry,
         copy: c_int,
     ) -> c_int;
+
+    fn FLAC__stream_decoder_new() -> *mut FlacStreamDecoder;
+    fn FLAC__stream_decoder_delete(decoder: *mut FlacStreamDecoder);
+    fn FLAC__stream_decoder_set_md5_checking(
+        decoder: *mut FlacStreamDecoder,
+        value: c_int,
+    ) -> c_int;
+    fn FLAC__stream_decoder_init_file(
+        decoder: *mut FlacStreamDecoder,
+        filename: *const c_char,
+        write_callback: FlacDecoderWriteCb,
+        metadata_callback: Option<FlacDecoderMetadataCb>,
+        error_callback: FlacDecoderErrorCb,
+        client_data: *mut c_void,
+    ) -> c_int;
+    fn FLAC__stream_decoder_process_until_end_of_stream(decoder: *mut FlacStreamDecoder) -> c_int;
+    fn FLAC__stream_decoder_finish(decoder: *mut FlacStreamDecoder) -> c_int;
 }
 
 /// Per-segment native FLAC encoder backed by `libFLAC`.
@@ -274,6 +324,366 @@ impl Drop for FlacEncoder {
     }
 }
 
+/// Parsed FLAC STREAMINFO + Vorbis comments (pure Rust, RFC 9639).
+#[derive(Debug, Clone)]
+pub struct FlacHeaderInfo {
+    pub sample_rate_hz: u32,
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub total_samples: u64,
+    pub md5: [u8; 16],
+    pub tags: Vec<(String, String)>,
+}
+
+impl FlacHeaderInfo {
+    pub fn tag(&self, key: &str) -> Option<&str> {
+        self.tags
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Parse STREAMINFO and VORBIS_COMMENT metadata blocks from a FLAC file without
+/// relying on C struct layouts. Works on truncated / unfinished FLAC files.
+pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
+    let mut file = File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"fLaC" {
+        return None;
+    }
+
+    let mut streaminfo: Option<(u32, u32, u32, u64, [u8; 16])> = None;
+    let mut tags: Vec<(String, String)> = Vec::new();
+    let mut total_meta_bytes: usize = 0;
+
+    for _ in 0..256 {
+        let mut hdr = [0u8; 4];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        total_meta_bytes = total_meta_bytes.saturating_add(len);
+        if total_meta_bytes > 4 * 1024 * 1024 {
+            break;
+        }
+
+        let mut payload = vec![0u8; len];
+        if file.read_exact(&mut payload).is_err() {
+            break;
+        }
+
+        if block_type == 0 && len == 34 {
+            let sr = (u32::from(payload[10]) << 12)
+                | (u32::from(payload[11]) << 4)
+                | (u32::from(payload[12]) >> 4);
+            let ch = ((u32::from(payload[12]) >> 1) & 0x07) + 1;
+            let bps = (((u32::from(payload[12]) & 0x01) << 4) | (u32::from(payload[13]) >> 4)) + 1;
+            let total = ((u64::from(payload[13]) & 0x0F) << 32)
+                | u64::from(u32::from_be_bytes([
+                    payload[14],
+                    payload[15],
+                    payload[16],
+                    payload[17],
+                ]));
+            let mut md5 = [0u8; 16];
+            md5.copy_from_slice(&payload[18..34]);
+            streaminfo = Some((sr, ch, bps, total, md5));
+        } else if block_type == 4 && len >= 8 {
+            parse_vorbis_comment_block(&payload, &mut tags);
+        }
+
+        if is_last {
+            break;
+        }
+    }
+
+    let (sample_rate_hz, channels, bits_per_sample, total_samples, md5) = streaminfo?;
+    if sample_rate_hz == 0 || !(1..=8).contains(&channels) || !(4..=32).contains(&bits_per_sample) {
+        return None;
+    }
+    Some(FlacHeaderInfo {
+        sample_rate_hz,
+        channels,
+        bits_per_sample,
+        total_samples,
+        md5,
+        tags,
+    })
+}
+
+fn parse_vorbis_comment_block(payload: &[u8], out: &mut Vec<(String, String)>) {
+    if payload.len() < 4 {
+        return;
+    }
+    let vendor_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let mut pos = match 4usize.checked_add(vendor_len) {
+        Some(p) if p + 4 <= payload.len() => p,
+        _ => return,
+    };
+    let count = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    for _ in 0..count.min(256) {
+        if pos + 4 > payload.len() {
+            break;
+        }
+        let item_len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos.saturating_add(item_len) > payload.len() {
+            break;
+        }
+        if let Ok(entry) = std::str::from_utf8(&payload[pos..pos + item_len]) {
+            if let Some((k, v)) = entry.split_once('=') {
+                out.push((k.to_string(), v.to_string()));
+            }
+        }
+        pos += item_len;
+    }
+}
+
+/// Outcome of verifying or rescuing a buffered FLAC file on startup.
+#[derive(Debug)]
+pub enum FlacRescueResult {
+    /// Source file is already a complete, MD5-verified FLAC stream.
+    AlreadyValid { info: FlacHeaderInfo, frames: u64 },
+    /// Partial/unfinished FLAC had decodable frames re-encoded into `dst_path`
+    /// with exact `STREAMINFO.total_samples` and a valid 128-bit PCM MD5.
+    Reencoded { info: FlacHeaderInfo, frames: u64 },
+    /// Not a FLAC file, or contains zero decodable audio frames.
+    Unrecoverable,
+}
+
+struct VerifyDecodeState {
+    frames: u64,
+    had_error: bool,
+}
+
+extern "C" fn verify_write_cb(
+    _decoder: *const FlacStreamDecoder,
+    frame: *const FlacFrameHeaderPrefix,
+    _buffer: *const *const i32,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `frame` and `client_data` are valid pointers supplied by libFLAC / caller.
+    unsafe {
+        let state = &mut *(client_data as *mut VerifyDecodeState);
+        let hdr = &*frame;
+        state.frames = state.frames.saturating_add(u64::from(hdr.blocksize));
+    }
+    FLAC_DECODER_WRITE_STATUS_CONTINUE
+}
+
+extern "C" fn verify_error_cb(
+    _decoder: *const FlacStreamDecoder,
+    _status: c_int,
+    client_data: *mut c_void,
+) {
+    // SAFETY: `client_data` points to caller's `VerifyDecodeState`.
+    unsafe {
+        let state = &mut *(client_data as *mut VerifyDecodeState);
+        state.had_error = true;
+    }
+}
+
+fn verify_complete_flac(path: &Path, expected_frames: u64) -> Option<u64> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let mut state = VerifyDecodeState {
+        frames: 0,
+        had_error: false,
+    };
+    // SAFETY: standard libFLAC stream decoder lifecycle on stack-pinned `state`.
+    unsafe {
+        let dec = FLAC__stream_decoder_new();
+        if dec.is_null() {
+            return None;
+        }
+        let _ = FLAC__stream_decoder_set_md5_checking(dec, 1);
+        let status = FLAC__stream_decoder_init_file(
+            dec,
+            c_path.as_ptr(),
+            verify_write_cb,
+            None,
+            verify_error_cb,
+            (&mut state as *mut VerifyDecodeState) as *mut c_void,
+        );
+        if status != FLAC_DECODER_INIT_STATUS_OK {
+            FLAC__stream_decoder_delete(dec);
+            return None;
+        }
+        let proc_ok = FLAC__stream_decoder_process_until_end_of_stream(dec) != 0;
+        let finish_ok = FLAC__stream_decoder_finish(dec) != 0;
+        FLAC__stream_decoder_delete(dec);
+        if proc_ok
+            && finish_ok
+            && !state.had_error
+            && state.frames == expected_frames
+            && state.frames > 0
+        {
+            Some(state.frames)
+        } else {
+            None
+        }
+    }
+}
+
+struct ReencodeDecodeState<'a> {
+    dst_path: &'a Path,
+    info: &'a FlacHeaderInfo,
+    compression_level: u32,
+    encoder: Option<FlacEncoder>,
+    interleaved: Vec<i32>,
+    frames: u64,
+    encode_err: Option<String>,
+}
+
+extern "C" fn reencode_write_cb(
+    _decoder: *const FlacStreamDecoder,
+    frame: *const FlacFrameHeaderPrefix,
+    buffer: *const *const i32,
+    client_data: *mut c_void,
+) -> c_int {
+    // SAFETY: `frame`, `buffer`, and `client_data` are valid pointers for this callback.
+    unsafe {
+        let state = &mut *(client_data as *mut ReencodeDecodeState<'_>);
+        let hdr = &*frame;
+        let blocksize = hdr.blocksize as usize;
+        let channels = hdr.channels as usize;
+        if blocksize == 0 || channels != state.info.channels as usize {
+            return FLAC_DECODER_WRITE_STATUS_ABORT;
+        }
+
+        if state.encoder.is_none() {
+            let tag_refs: Vec<(&str, &str)> = state
+                .info
+                .tags
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            match FlacEncoder::create(
+                state.dst_path,
+                state.info.sample_rate_hz,
+                state.info.channels,
+                state.info.bits_per_sample,
+                state.compression_level,
+                0,
+                &tag_refs,
+            ) {
+                Ok(enc) => state.encoder = Some(enc),
+                Err(err) => {
+                    state.encode_err = Some(err);
+                    return FLAC_DECODER_WRITE_STATUS_ABORT;
+                }
+            }
+        }
+
+        state.interleaved.clear();
+        state.interleaved.reserve(blocksize * channels);
+        for i in 0..blocksize {
+            for c in 0..channels {
+                let chan_ptr = *buffer.add(c);
+                state.interleaved.push(*chan_ptr.add(i));
+            }
+        }
+
+        if let Some(ref mut enc) = state.encoder {
+            if let Err(err) = enc.write_interleaved(&state.interleaved) {
+                state.encode_err = Some(err);
+                return FLAC_DECODER_WRITE_STATUS_ABORT;
+            }
+        }
+        state.frames = state.frames.saturating_add(blocksize as u64);
+    }
+    FLAC_DECODER_WRITE_STATUS_CONTINUE
+}
+
+extern "C" fn reencode_error_cb(
+    _decoder: *const FlacStreamDecoder,
+    _status: c_int,
+    _client_data: *mut c_void,
+) {
+    // Truncated trailing frames in a killed `.part.flac` trigger decode errors at EOF;
+    // keep all valid frames decoded so far.
+}
+
+/// Inspect a FLAC file; if already complete and MD5-valid, report `AlreadyValid`.
+/// Otherwise decode every valid frame and re-encode into `dst_path` as a finalized
+/// FLAC file with exact `STREAMINFO.total_samples`, valid MD5, and preserved tags.
+pub fn verify_or_rescue_flac(
+    src_path: &Path,
+    dst_path: &Path,
+    compression_level: u32,
+) -> Result<FlacRescueResult, String> {
+    let Some(info) = parse_flac_header(src_path) else {
+        return Ok(FlacRescueResult::Unrecoverable);
+    };
+
+    if info.total_samples > 0 && info.md5 != [0u8; 16] {
+        if let Some(frames) = verify_complete_flac(src_path, info.total_samples) {
+            return Ok(FlacRescueResult::AlreadyValid { info, frames });
+        }
+    }
+
+    let c_path = CString::new(src_path.to_string_lossy().as_bytes())
+        .map_err(|_| format!("invalid path for FLAC rescue: {}", src_path.display()))?;
+
+    let mut state = ReencodeDecodeState {
+        dst_path,
+        info: &info,
+        compression_level,
+        encoder: None,
+        interleaved: Vec::new(),
+        frames: 0,
+        encode_err: None,
+    };
+
+    // SAFETY: valid C path and stack-pinned callback state for synchronous decode.
+    unsafe {
+        let dec = FLAC__stream_decoder_new();
+        if dec.is_null() {
+            return Err("FLAC__stream_decoder_new returned null".to_string());
+        }
+        let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
+        let status = FLAC__stream_decoder_init_file(
+            dec,
+            c_path.as_ptr(),
+            reencode_write_cb,
+            None,
+            reencode_error_cb,
+            (&mut state as *mut ReencodeDecodeState<'_>) as *mut c_void,
+        );
+        if status != FLAC_DECODER_INIT_STATUS_OK {
+            FLAC__stream_decoder_delete(dec);
+            return Ok(FlacRescueResult::Unrecoverable);
+        }
+        let _ = FLAC__stream_decoder_process_until_end_of_stream(dec);
+        let _ = FLAC__stream_decoder_finish(dec);
+        FLAC__stream_decoder_delete(dec);
+    }
+
+    if let Some(err) = state.encode_err {
+        drop(state.encoder);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(err);
+    }
+
+    if let Some(encoder) = state.encoder.take() {
+        if state.frames > 0 {
+            let written = encoder.finish()?;
+            return Ok(FlacRescueResult::Reencoded {
+                info,
+                frames: written,
+            });
+        }
+        drop(encoder);
+        let _ = std::fs::remove_file(dst_path);
+    }
+
+    Ok(FlacRescueResult::Unrecoverable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +778,61 @@ mod tests {
             &[],
         );
         assert!(bad_dir.is_err());
+    }
+
+    #[test]
+    fn verify_or_rescue_handles_already_valid_and_killed_stereo_24bit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_path = dir.path().join("valid.flac");
+        let valid_tmp = dir.path().join("valid_rescue.tmp");
+        let tags = [
+            ("SILVASONIC_STREAM", "raw"),
+            ("SILVASONIC_STARTED_AT", "2025-12-09T20:00:00.000000Z"),
+        ];
+        let mut enc = FlacEncoder::create(&valid_path, 48_000, 2, 24, 5, 16_384, &tags).unwrap();
+        let stereo_samples: Vec<i32> = (0..16_384 * 2)
+            .map(|i| if i % 2 == 0 { 100_000 } else { -200_000 })
+            .collect();
+        enc.write_interleaved(&stereo_samples).unwrap();
+        enc.finish().unwrap();
+
+        let res = verify_or_rescue_flac(&valid_path, &valid_tmp, 5).expect("verify valid");
+        match res {
+            FlacRescueResult::AlreadyValid { info, frames } => {
+                assert_eq!(frames, 16_384);
+                assert_eq!(info.channels, 2);
+                assert_eq!(info.bits_per_sample, 24);
+                assert_eq!(
+                    info.tag("SILVASONIC_STARTED_AT"),
+                    Some("2025-12-09T20:00:00.000000Z")
+                );
+            }
+            other => panic!("expected AlreadyValid, got {other:?}"),
+        }
+        assert!(!valid_tmp.exists());
+
+        // Killed mid-write stereo 24-bit file -> re-encoded cleanly
+        let partial = dir.path().join("partial.part.flac");
+        let rescued = dir.path().join("rescued.flac");
+        let mut enc2 = FlacEncoder::create(&partial, 48_000, 2, 24, 5, 480_000, &tags).unwrap();
+        let many: Vec<i32> = (0..65_536 * 2).map(|i| (i * 37) % 1_000_000).collect();
+        enc2.write_interleaved(&many).unwrap();
+        std::mem::forget(enc2);
+
+        let res2 = verify_or_rescue_flac(&partial, &rescued, 5).expect("rescue partial");
+        match res2 {
+            FlacRescueResult::Reencoded { info, frames } => {
+                assert!(frames > 40_000, "got frames={frames}");
+                assert_eq!(info.channels, 2);
+                assert_eq!(info.bits_per_sample, 24);
+            }
+            other => panic!("expected Reencoded, got {other:?}"),
+        }
+        // The rescued file must now verify as AlreadyValid!
+        let check_tmp = dir.path().join("check.tmp");
+        assert!(matches!(
+            verify_or_rescue_flac(&rescued, &check_tmp, 5).unwrap(),
+            FlacRescueResult::AlreadyValid { .. }
+        ));
     }
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::json;
 
 use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
-use silvasonic_recorder::durable::{init_workspace, rescue_orphans};
+use silvasonic_recorder::durable::{init_workspace, rescue_orphans_with_duration};
 use silvasonic_recorder::health::{
     read_oom_score_adj, sd_notify, spawn_health_server, spawn_heartbeat_thread, HealthState,
 };
@@ -127,7 +127,7 @@ fn main() -> ExitCode {
         logging::error("workspace.init_failed", &[("error", json!(err))]);
         return ExitCode::FAILURE;
     }
-    rescue_orphans(&cfg.workspace);
+    rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
 
     let stop = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop));
@@ -177,7 +177,12 @@ fn main() -> ExitCode {
     );
     sd_notify("READY=1");
 
+    let mut first_attempt = true;
     let exit_code = match run_watchdog_loop(&cfg, &health, &stats, &stop, || {
+        if !first_attempt {
+            rescue_orphans_with_duration(&cfg.workspace, Some(cfg.segment_duration_s));
+        }
+        first_attempt = false;
         run_pipeline_once(&cfg, &health, &stats, &stop)
     }) {
         Ok(()) => ExitCode::SUCCESS,
