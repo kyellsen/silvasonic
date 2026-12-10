@@ -1772,23 +1772,26 @@ pub(crate) fn run_pipeline_session_with_workspace(
         }
     };
 
-    // R7: Reserve a small join/flush margin below `exit_deadline` so the writer's
+    // R7 / M1: Reserve a small join/flush margin below `exit_deadline` so the writer's
     // mover drain returns cleanly and joins BEFORE `wait_both_threads_until` hits
-    // `exit_deadline`.
+    // `exit_deadline`. Only write into `shared_exit_deadline` on actual process exit
+    // (`global_stop` / fatal stall), never on an in-process reload, unplug, or config removal.
     let mover_join_margin = Duration::from_millis((cfg.exit_deadline_ms / 10).clamp(15, 250));
     let mut exit_deadline_slot: Option<Instant> = None;
-    let mut publish_exit_deadline = || -> Instant {
+    let mut publish_exit_deadline = |for_process_exit: bool| -> Instant {
+        if for_process_exit {
+            if let Some(ref shared_d) = shared_exit_deadline {
+                let mut g = shared_d.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(Instant::now() + Duration::from_millis(cfg.exit_deadline_ms));
+                }
+            }
+        }
         if let Some(d) = exit_deadline_slot {
             return d;
         }
         let d = Instant::now() + Duration::from_millis(cfg.exit_deadline_ms);
         exit_deadline_slot = Some(d);
-        if let Some(ref shared_d) = shared_exit_deadline {
-            let mut g = shared_d.lock().unwrap_or_else(|e| e.into_inner());
-            if g.is_none() {
-                *g = Some(d);
-            }
-        }
         let mover_d = d.checked_sub(mover_join_margin).unwrap_or(d);
         *drain_deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(mover_d);
         d
@@ -1797,11 +1800,11 @@ pub(crate) fn run_pipeline_session_with_workspace(
     loop {
         if global_stop.is_some_and(|g| g.load(Ordering::Acquire)) {
             notify_stopping_once();
-            let _ = publish_exit_deadline();
+            let _ = publish_exit_deadline(true);
             run_stop.store(true, Ordering::Release);
         }
         if session_stop.load(Ordering::Acquire) {
-            let _ = publish_exit_deadline();
+            let _ = publish_exit_deadline(false);
             run_stop.store(true, Ordering::Release);
         }
 
@@ -1848,7 +1851,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
             );
             logging::error("pipeline.stalled", &[("error", json!(err))]);
             stalled_err = Some(err);
-            let _ = publish_exit_deadline();
+            let _ = publish_exit_deadline(true);
             run_stop.store(true, Ordering::Release);
             break;
         }
@@ -1866,17 +1869,25 @@ pub(crate) fn run_pipeline_session_with_workspace(
     // - On in-process reload, config removal, or device unplug/busy, restore the 60 s standby
     //   watchdog and emit `WATCHDOG=1` immediately before drain.
     const DRAIN_WATCHDOG_USEC: u64 = 60_000_000;
-    let exit_deadline = publish_exit_deadline();
+    let is_process_exit =
+        global_stop.is_some_and(|g| g.load(Ordering::Acquire)) || stalled_err.is_some();
+    let exit_deadline = publish_exit_deadline(is_process_exit);
     run_stop.store(true, Ordering::Release);
-    if global_stop.is_some_and(|g| g.load(Ordering::Acquire)) || stalled_err.is_some() {
+    if is_process_exit {
         notify_stopping_once();
     } else {
         sd_notify(&format!("WATCHDOG_USEC={DRAIN_WATCHDOG_USEC}"));
         sd_notify("WATCHDOG=1");
     }
 
-    let (cap_finished, writer_finished) =
-        wait_both_threads_until(&exit_notify, exit_deadline, global_stop, stopping_sent);
+    let (cap_finished, writer_finished) = wait_both_threads_until(
+        &exit_notify,
+        exit_deadline,
+        global_stop,
+        stopping_sent,
+        shared_exit_deadline.as_ref(),
+        cfg.exit_deadline_ms,
+    );
 
     // If capture finished before the supervisor loop observed the writer's first frames
     // (e.g. a fast oneshot session where `cap_done` woke the loop while the writer was still
@@ -1988,12 +1999,20 @@ fn wait_both_threads_until(
     deadline: Instant,
     global_stop: Option<&Arc<AtomicBool>>,
     stopping_sent: Option<&Arc<AtomicBool>>,
+    shared_exit_deadline: Option<&Arc<Mutex<Option<Instant>>>>,
+    exit_deadline_ms: u64,
 ) -> (bool, bool) {
     const DRAIN_PING_INTERVAL: Duration = Duration::from_secs(10);
     let mut last_ping = Instant::now();
     let mut g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
     while !(g.cap_done && g.writer_done) {
         if global_stop.is_some_and(|gs| gs.load(Ordering::Acquire)) {
+            if let Some(shared_d) = shared_exit_deadline {
+                let mut sg = shared_d.lock().unwrap_or_else(|e| e.into_inner());
+                if sg.is_none() {
+                    *sg = Some(Instant::now() + Duration::from_millis(exit_deadline_ms));
+                }
+            }
             let already = stopping_sent
                 .map(|flag| flag.swap(true, Ordering::AcqRel))
                 .unwrap_or(false);

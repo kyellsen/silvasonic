@@ -1034,6 +1034,7 @@ pub fn run_lifecycle_with_hooks(
     let final_deadline = shared_exit_deadline
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .take()
         .unwrap_or_else(|| Instant::now() + Duration::from_millis(opts.test_opts.exit_deadline_ms));
     let flush_margin = Duration::from_millis((opts.test_opts.exit_deadline_ms / 15).clamp(15, 150));
     let drain_cutoff = final_deadline
