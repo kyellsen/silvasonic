@@ -16,6 +16,7 @@ from silvasonic.api.auth.crypto import (
     COMMON_PASSWORDS,
     PASSWORD_MAX_LENGTH,
     PASSWORD_MIN_LENGTH,
+    PASSWORD_RAW_MAX_LENGTH,
     constant_time_equal,
     generate_api_token,
     generate_device_id,
@@ -84,6 +85,7 @@ from silvasonic.api.auth.setup import (
     verify_setup_code,
 )
 from silvasonic.api.auth.tokens import (
+    API_TOKEN_NAME_MAX_LENGTH,
     FLEET_AGENT_TOKEN_NAME,
     create_personal_token,
     issue_fleet_agent_token,
@@ -95,6 +97,7 @@ from silvasonic.api.auth.tokens import (
 )
 
 __all__ = [
+    "API_TOKEN_NAME_MAX_LENGTH",
     "API_TOKEN_PREFIX",
     "ARGON2_HASH_LEN",
     "ARGON2_MEMORY_COST_KIB",
@@ -111,6 +114,7 @@ __all__ = [
     "LAST_USED_TOUCH_INTERVAL",
     "PASSWORD_MAX_LENGTH",
     "PASSWORD_MIN_LENGTH",
+    "PASSWORD_RAW_MAX_LENGTH",
     "ROLE_RANK",
     "SAFE_METHODS",
     "SESSION_ABSOLUTE_TTL",
