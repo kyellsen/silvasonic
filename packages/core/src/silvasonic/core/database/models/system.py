@@ -112,7 +112,7 @@ class Switch(Base):
 
 
 class User(Base):
-    """Authentication credentials (ADR-0023)."""
+    """Local station user account with role-based access control (ADR-0034)."""
 
     __tablename__ = "users"
 
@@ -126,3 +126,8 @@ class User(Base):
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
     )
+    role: Mapped[str] = mapped_column(Text, default="viewer", nullable=False)
+    display_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    language: Mapped[str | None] = mapped_column(Text, nullable=True)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_login_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

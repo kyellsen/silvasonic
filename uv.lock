@@ -2166,6 +2166,7 @@ requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
 name = "silvasonic-api"
 source = { editable = "services/api" }
 dependencies = [
+    { name = "argon2-cffi" },
     { name = "fastapi" },
     { name = "numpy" },
     { name = "pyyaml" },
@@ -2177,6 +2178,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pyyaml", specifier = ">=6.0" },

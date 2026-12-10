@@ -108,8 +108,13 @@ class TestClipPipeline:
 
         mock_interpreter.invoke.side_effect = mock_infer
 
-        svc._shutdown_event = MagicMock()
-        svc._shutdown_event.is_set.side_effect = [False] * 10 + [True]
+        real_claim = svc._claim_next_recording
+
+        async def claim_until_empty() -> Recording | None:
+            recording = await real_claim()
+            if recording is None:
+                svc._shutdown_event.set()
+            return recording
 
         with (
             patch(
@@ -117,6 +122,7 @@ class TestClipPipeline:
                 return_value=LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
             ),
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=mock_loop),
+            patch.object(svc, "_claim_next_recording", side_effect=claim_until_empty),
             patch.object(
                 svc, "_get_allowed_species_mask", return_value=(np.array([True, True]), False)
             ),

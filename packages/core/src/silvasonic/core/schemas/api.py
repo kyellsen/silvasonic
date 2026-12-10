@@ -39,6 +39,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from silvasonic.core.schemas.alerts import Severity
 from silvasonic.core.schemas.microphones import MicrophoneProfile as ProfileConfig
+from silvasonic.core.schemas.species import SpeciesRecordType
 
 #: ``info.version`` of the contract these shapes implement.
 API_VERSION = "1.0.0-draft.1"
@@ -60,6 +61,10 @@ SyncTargetState = Literal["off", "no_target", "set"]
 AlertState = Literal["active", "acknowledged", "resolved"]
 #: Open enum: ``unknown`` while the services' heartbeats cannot be read.
 ModuleState = Literal["disabled", "starting", "running", "idle", "failed", "unavailable", "unknown"]
+Role = Literal["viewer", "operator", "admin"]
+TokenScope = Literal["read"]
+AuditActorType = Literal["user", "token", "system", "fleet"]
+AuditOutcome = Literal["success", "denied", "failed"]
 
 
 def _is_none(value: object) -> bool:
@@ -490,11 +495,23 @@ class Recording(BaseModel):
 class DetectionReview(BaseModel):
     """Review of a detection (``DetectionReview``)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     state: ReviewState
-    corrected_species_id: str | None
-    note: str | None
-    reviewed_at: AwareDatetime | None
-    reviewed_by: uuid.UUID | None
+    corrected_species_id: str | None = Field(
+        default=None, strict=True, max_length=100, pattern=SLUG_PATTERN
+    )
+    note: str | None = Field(default=None, strict=True, max_length=1000)
+    reviewed_at: AwareDatetime | None = None
+    reviewed_by: uuid.UUID | None = None
+
+
+class DetectionUpdate(BaseModel):
+    """Confirm, reject or correct a detection (``DetectionUpdate``, a merge patch)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    review: DetectionReview
 
 
 class Detection(BaseModel):
@@ -565,6 +582,24 @@ class StatsSummary(BaseModel):
     detection_count: int
     species_count: int
     new_species_count: int
+
+
+class CategoryStats(BaseModel):
+    """Detection and distinct-class figures for one species category (``CategoryStats``)."""
+
+    #: Open enum (``SpeciesCategory``).
+    category: str
+    record_type: SpeciesRecordType
+    detection_count: int
+    species_count: int
+    #: Open enum (``CategoryValidation``).
+    validation: str
+
+
+class CategoryStatsList(BaseModel):
+    """Figures per species category with detections in a window (``CategoryStatsList``)."""
+
+    items: list[CategoryStats]
 
 
 class TimelineBucket(BaseModel):
@@ -820,3 +855,144 @@ class LogLine(BaseModel):
     level: LogLevel
     message: str
     fields: dict[str, Any] = Field(default_factory=dict)
+
+
+# --- Setup, auth, users and audit log (ADR-0034) -------------------------------
+
+
+class SetupAdmin(BaseModel):
+    """Initial administrator account created by ``POST /setup`` (``SetupRequest.admin``)."""
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=12, max_length=256)
+
+
+class SetupRequest(BaseModel):
+    """Claim a fresh station and create its first administrator (``SetupRequest``)."""
+
+    setup_code: str
+    admin: SetupAdmin
+    station: StationUpdate
+
+
+class LoginRequest(BaseModel):
+    """Start a session with username and password (``LoginRequest``)."""
+
+    username: str
+    password: str
+    totp_code: str | None = omitted()
+
+
+class User(BaseModel):
+    """One local station account (``User``)."""
+
+    id: uuid.UUID
+    username: str
+    display_name: str | None = None
+    role: Role
+    active: bool
+    language: str | None = None
+    totp_enabled: bool = False
+    created_at: AwareDatetime
+    last_login_at: AwareDatetime | None = None
+
+
+class UserCreate(BaseModel):
+    """Create a local station account (``UserCreate``)."""
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=12, max_length=256)
+    display_name: str | None = None
+    role: Role
+    language: str | None = omitted()
+
+
+class UserUpdate(BaseModel):
+    """Update role, state, language or reset the password of an account (``UserUpdate``)."""
+
+    display_name: str | None = None
+    role: Role | None = omitted()
+    active: bool | None = omitted()
+    language: str | None = None
+    password: str | None = Field(default=None, min_length=12, max_length=256, exclude_if=_is_none)
+
+
+class SessionClient(BaseModel):
+    """Client metadata of a server-side session (``Session.client``)."""
+
+    user_agent: str | None = None
+    ip: str | None = None
+
+
+class Session(BaseModel):
+    """Server-side browser session (``Session``)."""
+
+    id: uuid.UUID
+    user: User
+    #: Open enum: ``password``, ``totp``, ``passkey``, ``oidc``.
+    auth_method: str
+    created_at: AwareDatetime
+    last_used_at: AwareDatetime | None = None
+    expires_at: AwareDatetime
+    current: bool
+    client: SessionClient = Field(default_factory=SessionClient)
+
+
+class PasswordChange(BaseModel):
+    """Change the signed-in user's password (``PasswordChange``)."""
+
+    current_password: str
+    new_password: str = Field(min_length=12, max_length=256)
+
+
+class ApiToken(BaseModel):
+    """Metadata of a revocable API token without its secret (``ApiToken``)."""
+
+    id: uuid.UUID
+    name: str
+    role: Role
+    token_prefix: str
+    owner_id: uuid.UUID
+    #: ``None`` means full permissions of ``role``; ``["read"]`` restricts to read-only (B1-F12).
+    scopes: list[TokenScope] | None = None
+    created_at: AwareDatetime
+    expires_at: AwareDatetime | None = None
+    last_used_at: AwareDatetime | None = None
+
+
+class ApiTokenCreate(BaseModel):
+    """Create a personal API token (``ApiTokenCreate``)."""
+
+    name: str = Field(min_length=1, max_length=100)
+    role: Role
+    #: ``None`` grants the full permissions of ``role``; ``["read"]`` restricts to read-only.
+    scopes: list[TokenScope] | None = Field(default=None, min_length=1)
+    expires_at: AwareDatetime | None = None
+
+
+class ApiTokenCreated(ApiToken):
+    """Created API token including the one-time secret (``ApiTokenCreated``)."""
+
+    token: str
+
+
+class AuditActor(BaseModel):
+    """Actor of an audit log entry (``AuditEntry.actor``)."""
+
+    type: AuditActorType
+    id: str | None = None
+    name: str | None = None
+
+
+class AuditEntry(BaseModel):
+    """One entry of the station audit log (``AuditEntry``)."""
+
+    id: uuid.UUID
+    time: AwareDatetime
+    actor: AuditActor
+    action: str
+    target: ResourceRef | None = None
+    outcome: AuditOutcome
+    client_ip: str | None = None
+    request_id: str | None = None
+    changes: dict[str, Any] | None = None

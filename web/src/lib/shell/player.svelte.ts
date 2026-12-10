@@ -109,6 +109,13 @@ export class Player {
     return this.failed && this.track?.src === src;
   }
 
+  /** Replaces the held detection snapshot when a review updates it on the server. */
+  updateDetection(detection: Schemas["Detection"]): void {
+    if (this.track?.detection?.id === detection.id) {
+      this.track = { ...this.track, detection };
+    }
+  }
+
   /** Stops the clip; the bar disappears. */
   stop(): void {
     this.#audio?.pause();

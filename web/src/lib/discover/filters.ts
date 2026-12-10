@@ -123,6 +123,31 @@ export function confidenceStart(floor: number, chosen: number | null): number {
 export const SORTS = ["newest", "oldest", "confidence"] as const;
 export type Sort = (typeof SORTS)[number];
 
+/**
+ * Review filter of Discover:
+ * - `active` (default, omitted from URL): hides rejected (`unreviewed,confirmed`)
+ * - `all`: every detection regardless of review state
+ * - `unreviewed` | `confirmed` | `rejected`: only that state
+ */
+export const REVIEW_FILTERS = ["active", "all", "unreviewed", "confirmed", "rejected"] as const;
+export type ReviewFilter = (typeof REVIEW_FILTERS)[number];
+
+/** The `review_state` query parameter for `/detections` and `/detections/export`. */
+export function reviewStateParam(filter: ReviewFilter): Schemas["ReviewState"][] | undefined {
+  switch (filter) {
+    case "active":
+      return ["unreviewed", "confirmed"];
+    case "all":
+      return undefined;
+    case "unreviewed":
+      return ["unreviewed"];
+    case "confirmed":
+      return ["confirmed"];
+    case "rejected":
+      return ["rejected"];
+  }
+}
+
 /** The `sort` of `GET /detections` for each order. */
 export const SORT_PARAM = {
   newest: "-started_at",
@@ -138,6 +163,8 @@ export interface Filters {
   microphone: string | null;
   /** The least confidence, 0 to 1, or null for every detection. */
   confidence: number | null;
+  /** Which review states are shown; `active` hides rejected by default. */
+  review: ReviewFilter;
   sort: Sort;
 }
 
@@ -146,6 +173,7 @@ export const NO_FILTERS: Filters = {
   species: null,
   microphone: null,
   confidence: null,
+  review: "active",
   sort: "newest",
 };
 
@@ -158,6 +186,7 @@ export function parseFilters(params: Params): Filters {
     species: species !== null && species.length <= 100 && SLUG.test(species) ? species : null,
     microphone: uuidOf(params.get("microphone")),
     confidence: confidenceOf(params.get("confidence")),
+    review: oneOf(REVIEW_FILTERS, params.get("review"), NO_FILTERS.review),
     sort: oneOf(SORTS, params.get("sort"), NO_FILTERS.sort),
   };
 }
@@ -169,6 +198,7 @@ export function withFilters(params: Params, filters: Filters): URLSearchParams {
   put(next, "species", filters.species);
   put(next, "microphone", filters.microphone);
   put(next, "confidence", filters.confidence === null ? null : String(filters.confidence));
+  put(next, "review", filters.review === NO_FILTERS.review ? null : filters.review);
   put(next, "sort", filters.sort === NO_FILTERS.sort ? null : filters.sort);
   return next;
 }
@@ -180,16 +210,18 @@ export function filtersKey(filters: Filters): string {
     filters.species ?? "",
     filters.microphone ?? "",
     filters.confidence ?? "",
+    filters.review,
     filters.sort,
   ].join("|");
 }
 
-/** Whether anything narrows the list; the order does not. */
+/** Whether anything narrows the list beyond the default view; order and `all` do not. */
 export function narrows(filters: Filters): boolean {
   return (
     filters.group !== NO_FILTERS.group ||
     filters.species !== null ||
     filters.microphone !== null ||
-    filters.confidence !== null
+    filters.confidence !== null ||
+    (filters.review !== NO_FILTERS.review && filters.review !== "all")
   );
 }

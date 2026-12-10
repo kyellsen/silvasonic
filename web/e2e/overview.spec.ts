@@ -314,12 +314,14 @@ test("a range with nothing in it says so", async ({ page }) => {
   await expect(page.getByTestId("latest-detections")).toHaveCount(0);
 });
 
-test("an unreachable station is told, with the page still there", async ({ page }) => {
+test("an unreachable station is told once, with the page still there", async ({ page }) => {
   await page.clock.setFixedTime(new Date("2026-12-05T18:50:00Z"));
   await page.route("**/api/v1/**", (route) => route.abort("connectionrefused"));
   await page.goto("/");
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(page.getByTestId("tile-detections")).toHaveCount(0);
 });
 
 test("a station without a time zone is shown in the device's, and the page says so", async ({
@@ -465,4 +467,1190 @@ test("a season is read again every quarter of an hour, not every minute", async 
   await page.clock.runFor(10 * 60_000);
   await expect.poll(summary).toBe(2);
   await expect.poll(timeline).toBe(2);
+});
+
+test("operational health tiles come before range counts on every viewport", async ({
+  page,
+}, testInfo) => {
+  await playBack(page, reported);
+  await page.goto("/?range=season");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+
+  const ids = await page
+    .locator('[data-testid^="tile-"]')
+    .evaluateAll((nodes) =>
+      nodes
+        .map((node) => node.getAttribute("data-testid"))
+        .filter((id): id is string => id !== null && !id.endsWith("-label")),
+    );
+  expect(ids).toEqual([
+    "tile-recording",
+    "tile-storage",
+    "tile-upload",
+    "tile-detections",
+    "tile-species",
+    "tile-recorded",
+  ]);
+
+  const recordingBox = await page.getByTestId("tile-recording").boundingBox();
+  const storageBox = await page.getByTestId("tile-storage").boundingBox();
+  const uploadBox = await page.getByTestId("tile-upload").boundingBox();
+  const detectionsBox = await page.getByTestId("tile-detections").boundingBox();
+  expect(recordingBox).not.toBeNull();
+  expect(storageBox).not.toBeNull();
+  expect(uploadBox).not.toBeNull();
+  expect(detectionsBox).not.toBeNull();
+  if (!recordingBox || !storageBox || !uploadBox || !detectionsBox) return;
+
+  expect(recordingBox.y).toBeLessThan(detectionsBox.y);
+  expect(storageBox.y).toBeLessThan(detectionsBox.y);
+  expect(uploadBox.y).toBeLessThan(detectionsBox.y);
+
+  if (onPhone(testInfo.project.name)) {
+    const headBox = await page.getByTestId("phone-head").boundingBox();
+    const tabBox = await page.getByTestId("tab-bar").boundingBox();
+    expect(headBox).not.toBeNull();
+    expect(tabBox).not.toBeNull();
+    if (!headBox || !tabBox) return;
+
+    for (const box of [recordingBox, storageBox, uploadBox]) {
+      expect(box.y).toBeGreaterThanOrEqual(headBox.y + headBox.height - 1);
+      expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(412);
+    }
+  }
+});
+
+test("on a phone in German, all three operational tiles fit in the first viewport", async ({
+  page,
+}, testInfo) => {
+  test.skip(!onPhone(testInfo.project.name), "phone first-viewport check");
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+  await page.goto("/?range=season");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 von 2");
+  await expect(page.getByTestId("tile-storage")).toContainText("%");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+
+  const headBox = await page.getByTestId("phone-head").boundingBox();
+  const tabBox = await page.getByTestId("tab-bar").boundingBox();
+  expect(headBox).not.toBeNull();
+  expect(tabBox).not.toBeNull();
+  if (!headBox || !tabBox) return;
+
+  for (const testid of ["tile-recording", "tile-storage", "tile-upload"] as const) {
+    const box = await page.getByTestId(testid).boundingBox();
+    expect(box).not.toBeNull();
+    if (!box) continue;
+    expect(box.y).toBeGreaterThanOrEqual(headBox.y + headBox.height - 1);
+    expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(412);
+  }
+});
+
+test("operational tiles show state marks and words for warning, ok, critical, neutral and unknown", async ({
+  page,
+}) => {
+  await playBack(page, reported);
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording").locator('[data-tone="warning"]')).toBeVisible();
+  await expect(page.getByTestId("tile-recording")).toContainText("Degraded");
+  await expect(page.getByTestId("tile-storage")).toHaveAttribute("data-tile-state", "ok");
+  await expect(page.getByTestId("tile-storage").locator('[data-tone="success"]')).toBeVisible();
+  await expect(page.getByTestId("tile-storage")).toContainText("Normal");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload").locator('[data-tone="neutral"]')).toBeVisible();
+
+  // Critical states across all three tiles.
+  await page.unrouteAll();
+  await playBack(page, {
+    ...reported,
+    "/station/status": {
+      ...reported["/station/status"],
+      state: "error",
+      recording: {
+        ...reported["/station/status"].recording,
+        recording_count: 0,
+        expected_count: 2,
+      },
+    },
+    "/storage": { ...recorded.storage, used_percent: 85, retention_level: "critical" },
+    "/sync": { ...reported["/sync"], state: "failing" },
+  });
+  await page.reload();
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "critical");
+  await expect(page.getByTestId("tile-recording").locator('[data-tone="danger"]')).toBeVisible();
+  await expect(page.getByTestId("tile-recording")).toContainText("Not recording");
+  await expect(page.getByTestId("tile-storage")).toHaveAttribute("data-tile-state", "critical");
+  await expect(page.getByTestId("tile-storage").locator('[data-tone="danger"]')).toBeVisible();
+  await expect(page.getByTestId("tile-storage")).toContainText("Critical");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "critical");
+  await expect(page.getByTestId("tile-upload").locator('[data-tone="danger"]')).toBeVisible();
+  await expect(page.getByTestId("tile-upload")).toContainText("Failing");
+
+  // Unavailable endpoints show unknown with a hollow dot and a word.
+  await page.unrouteAll();
+  await playBack(page);
+  await page.reload();
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "unknown");
+  await expect(page.getByTestId("tile-recording").locator('[data-tone="unknown"]')).toBeVisible();
+  await expect(page.getByTestId("tile-recording")).toContainText("Unknown");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "unknown");
+  await expect(page.getByTestId("tile-upload").locator('[data-tone="unknown"]')).toBeVisible();
+  await expect(page.getByTestId("tile-upload")).toContainText("Unknown");
+});
+
+test("open alerts appear in a strip above the tiles and colour the bell badge critical", async ({
+  page,
+}, testInfo) => {
+  const secondMic = recorded.microphones.items[1];
+  await playBack(page, {
+    ...reported,
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+          code: "storage.warning",
+          severity: "warning",
+          state: "active",
+          subject: null,
+          params: { used_percent: 72 },
+          raised_at: "2026-12-05T12:00:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfa",
+          code: "analysis.lagging",
+          severity: "warning",
+          state: "active",
+          subject: { type: "module", id: "bats" },
+          params: { oldest_waiting_at: "2026-12-05T17:50:00Z", lagging_count: 18 },
+          raised_at: "2026-12-05T18:20:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfc",
+          code: "storage.critical",
+          severity: "critical",
+          state: "active",
+          subject: null,
+          params: { used_percent: 88 },
+          raised_at: "2026-12-05T18:00:00Z",
+        },
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+          code: "recording.stalled",
+          severity: "critical",
+          state: "active",
+          subject: { type: "microphone", id: secondMic?.id ?? "" },
+          params: {},
+          raised_at: "2026-12-05T18:10:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/?range=season");
+
+  const strip = page.getByTestId("overview-alerts");
+  await expect(strip).toBeVisible();
+  await expect(strip).toHaveAttribute("data-severity", "critical");
+
+  const items = page.getByTestId("overview-alerts-list").getByRole("listitem");
+  await expect(items).toHaveCount(3);
+  await expect(items.nth(0)).toContainText("A microphone is not recording");
+  await expect(items.nth(1)).toContainText("Storage is almost full");
+  await expect(items.nth(2)).toContainText("An analysis is not keeping up");
+
+  // Strip sits above the operational tiles.
+  const stripBox = await strip.boundingBox();
+  const recordingBox = await page.getByTestId("tile-recording").boundingBox();
+  expect(stripBox).not.toBeNull();
+  expect(recordingBox).not.toBeNull();
+  if (stripBox && recordingBox) {
+    expect(stripBox.y + stripBox.height).toBeLessThanOrEqual(recordingBox.y + 1);
+  }
+
+  // On a phone, all three operational tiles still fit above the tab bar with three open alerts.
+  if (onPhone(testInfo.project.name)) {
+    const tabBox = await page.getByTestId("tab-bar").boundingBox();
+    expect(tabBox).not.toBeNull();
+    if (tabBox) {
+      for (const testid of ["tile-recording", "tile-storage", "tile-upload"] as const) {
+        const box = await page.getByTestId(testid).boundingBox();
+        expect(box).not.toBeNull();
+        if (box) expect(box.y + box.height).toBeLessThanOrEqual(tabBox.y);
+      }
+    }
+  }
+
+  // Bell badge takes the critical colour.
+  const badge = page.getByTestId("notifications-badge");
+  await expect(badge).toHaveText("4");
+  await expect(badge).toHaveAttribute("data-severity", "critical");
+  const isDangerBg = await badge.evaluate((el) => {
+    const probe = document.createElement("span");
+    probe.style.backgroundColor = "var(--arbo-danger)";
+    document.body.appendChild(probe);
+    const expected = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return getComputedStyle(el).backgroundColor === expected;
+  });
+  expect(isDangerBg).toBe(true);
+
+  // Link leads to all alerts on Station › Diagnostics.
+  const allLink = page.getByTestId("overview-alerts-all");
+  await expect(allLink).toBeVisible();
+  await allLink.click();
+  await expect(page).toHaveURL(/\/station\/diagnostics\?range=season$/);
+});
+
+test("no alert strip appears when none is open, and warning-only alerts keep the warning bell badge", async ({
+  page,
+}) => {
+  await playBack(page, {
+    ...reported,
+    "/alerts": { items: [], next_cursor: null },
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("overview-alerts")).toHaveCount(0);
+
+  await page.unrouteAll();
+  await playBack(page, {
+    ...reported,
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+          code: "storage.warning",
+          severity: "warning",
+          state: "active",
+          subject: null,
+          params: { used_percent: 72 },
+          raised_at: "2026-12-05T12:00:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.reload();
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "warning");
+  await expect(page.getByTestId("overview-alerts-list").getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute("data-severity", "warning");
+});
+
+test("upload tile never says up to date while files wait in the queue", async ({ page }) => {
+  await playBack(page, reported);
+  await page.goto("/");
+  const tile = page.getByTestId("tile-upload");
+  await expect(tile).toContainText("12");
+  await expect(tile).toContainText("In the queue");
+  await expect(tile).toContainText("Waiting");
+  await expect(tile).toContainText("Last success:");
+  await expect(tile).not.toContainText("Up to date");
+
+  // With an empty queue in idle state it says up to date.
+  await page.unrouteAll();
+  await playBack(page, {
+    ...reported,
+    "/sync": { ...reported["/sync"], state: "idle", pending_count: 0, pending_bytes: 0 },
+  });
+  await page.reload();
+  await expect(tile).toContainText("0");
+  await expect(tile).toContainText("Up to date");
+  await expect(tile).toHaveAttribute("data-tile-state", "ok");
+
+  // Same guarantee in German.
+  await page.unrouteAll();
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+  await page.reload();
+  await expect(tile).toContainText("12");
+  await expect(tile).toContainText("In der Warteschlange");
+  await expect(tile).toContainText("Wartet");
+  await expect(tile).toContainText("Letzter Erfolg:");
+  await expect(tile).not.toContainText("Aktuell");
+});
+
+test("when only some overview requests fail, only the failing card says so", async ({ page }) => {
+  await playBack(page, reported);
+  await page.route("**/api/v1/storage", (route) => route.abort("connectionrefused"));
+  await page.goto("/");
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByTestId("tile-storage").getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.today.detection_count),
+  );
+});
+
+test("an unreachable overview recovers by itself when the station answers again", async ({
+  page,
+}) => {
+  let offline = true;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/?range=season");
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+});
+
+test("navigating to overview while offline shows one unreachable notice even after live status succeeded earlier", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/discover");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+
+  offline = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+});
+
+test("changing time range on overview while offline shows one unreachable notice and recovers", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+
+  offline = true;
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+});
+
+test("out-of-phase recovery from unreachable never floods alerts and restores range cards", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Start on another route and spend 10 s there so station.start()'s 30 s timer
+  // fires out of phase with Overview's own 30 s timer.
+  await page.goto("/discover?range=season");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+  await page.clock.runFor(10_000);
+
+  offline = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.clock.runFor(15_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  // Station recovers at t = 25 s; at t = 30 s station.refresh() fires 10 s before
+  // Overview's timer. Overview must never flash multiple alert cards or leave
+  // range cards stranded broken.
+  offline = false;
+  await page.clock.runFor(5_000);
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+  expect(await page.getByRole("alert").count()).toBeLessThanOrEqual(1);
+
+  await page.clock.runFor(15_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+});
+
+test("overview-first automatic recovery refreshes live tiles and bell without flashing alerts", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const secondMic = recorded.microphones.items[1];
+  const criticalAlert = {
+    id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+    code: "recording.stalled",
+    severity: "critical" as const,
+    state: "active" as const,
+    subject: { type: "microphone", id: secondMic?.id ?? "" },
+    params: {},
+    raised_at: "2026-12-05T18:10:00Z",
+  };
+
+  let offline = true;
+  let statusAfterRecovery = 0;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/station/status") statusAfterRecovery += 1;
+    if (url.pathname === "/api/v1/alerts") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [criticalAlert], next_cursor: null }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Start offline on another route at t = 0 so station.start()'s 30 s timer
+  // ticks at t = 30 s and t = 60 s.
+  await page.goto("/discover?range=season");
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await expect(nav).toBeVisible();
+  await expect(page.getByRole("alert").first()).toBeVisible();
+  await page.clock.runFor(10_000);
+
+  // Navigate to Overview at t = 10 s: Overview's 30 s retry fires at t = 40 s.
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  // Advance past station.start()'s failed t = 30 s tick to t = 35 s, then recover.
+  await page.clock.runFor(25_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  offline = false;
+
+  // At t = 40 s Overview's retry fires 20 s before station.start()'s t = 60 s tick.
+  await page.clock.runFor(5_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("tile-detections")).toContainText(
+    number.format(recorded.summary.season.detection_count),
+  );
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "critical");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+
+  // Live refresh stays bounded to a single recovery check (no reactive loop).
+  await page.clock.runFor(5_000);
+  expect(statusAfterRecovery).toBeLessThanOrEqual(1);
+});
+
+test("cached-online overview-first recovery clears stale live tiles immediately", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let offline = false;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Start online on /discover at t = 0 so live singletons cache fresh ok data.
+  await page.goto("/discover?range=season");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+  await page.clock.runFor(10_000);
+
+  // Go offline at t = 10 s and navigate to Overview (retry fires at t = 40 s).
+  offline = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  // Advance past station.start()'s failed t = 30 s tick to t = 35 s, then recover.
+  await page.clock.runFor(25_000);
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  offline = false;
+
+  // At t = 40 s Overview's retry clears stale live tiles before t = 60 s.
+  await page.clock.runFor(5_000);
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("query-stale")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+});
+
+test("switching range on an unreachable overview after recovery restores live tiles and bell", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const secondMic = recorded.microphones.items[1];
+  const criticalAlert = {
+    id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+    code: "recording.stalled",
+    severity: "critical" as const,
+    state: "active" as const,
+    subject: { type: "microphone", id: secondMic?.id ?? "" },
+    params: {},
+    raised_at: "2026-12-05T18:10:00Z",
+  };
+
+  let offline = true;
+  let statusAfterRecovery = 0;
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/station/status") statusAfterRecovery += 1;
+    if (url.pathname === "/api/v1/alerts") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [criticalAlert], next_cursor: null }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(page.getByTestId("notifications-badge")).toHaveCount(0);
+
+  await page.clock.runFor(5_000);
+  offline = false;
+
+  if (phone) {
+    await page.getByTestId("range-chip").click();
+    await page.getByTestId("range-sheet").getByRole("radio", { name: "7 days" }).click();
+  } else {
+    await page.getByTestId("range-control").getByRole("radio", { name: "7 days" }).click();
+  }
+
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload")).toContainText("12");
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "critical");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+
+  await page.waitForTimeout(500);
+  expect(statusAfterRecovery).toBeLessThanOrEqual(1);
+});
+
+test("live status re-check stays bounded over a simulated minute when all page queries fail and live status answers 200", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const PAGE_PATHS = new Set([
+    "/api/v1/stats/summary",
+    "/api/v1/detections",
+    "/api/v1/species",
+    "/api/v1/stats/detections/timeline",
+    "/api/v1/stats/detections/heatmap",
+    "/api/v1/stats/recordings/coverage",
+    "/api/v1/storage",
+    "/api/v1/alerts",
+  ]);
+  let failPageQueries = false;
+  let statusRequests = 0;
+  let syncRequests = 0;
+
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (failPageQueries && PAGE_PATHS.has(pathname)) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    if (failPageQueries && pathname === "/api/v1/station/status") statusRequests += 1;
+    if (failPageQueries && pathname === "/api/v1/sync") syncRequests += 1;
+    await route.fallback();
+  });
+
+  // Start online on /discover so station.status and station.sync hold fresh ok data.
+  await page.goto("/discover");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+
+  // Fail all Overview page queries while /station/status and /sync keep answering 200 OK.
+  failPageQueries = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+
+  // Wait 500 ms wall-clock to expose any unthrottled reactive microtask storm.
+  await page.waitForTimeout(500);
+  // Advance fake timers across a full simulated minute (60 s).
+  for (let step = 0; step < 6; step++) {
+    await page.clock.runFor(10_000);
+  }
+
+  // Bound: at most 1 edge re-check on entry + 2 regular 30 s station.start() ticks = 3.
+  const MAX_REQUESTS_PER_MINUTE = 3;
+  expect(statusRequests).toBeLessThanOrEqual(MAX_REQUESTS_PER_MINUTE);
+  expect(syncRequests).toBeLessThanOrEqual(MAX_REQUESTS_PER_MINUTE);
+});
+
+test("brief station blip during navigation or range switch triggers at most one live re-check", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const PAGE_PATHS = new Set([
+    "/api/v1/stats/summary",
+    "/api/v1/detections",
+    "/api/v1/species",
+    "/api/v1/stats/detections/timeline",
+    "/api/v1/stats/detections/heatmap",
+    "/api/v1/stats/recordings/coverage",
+    "/api/v1/storage",
+    "/api/v1/alerts",
+  ]);
+  let failOnce = false;
+  let countLive = false;
+  let statusRequests = 0;
+
+  await playBack(page, reported);
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (failOnce && PAGE_PATHS.has(pathname)) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    if (countLive && pathname === "/api/v1/station/status") {
+      statusRequests += 1;
+      // Station recovered right as the live re-check runs.
+      failOnce = false;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/discover");
+  const head = page.getByRole(phone ? "link" : "button", { name: /^Station: / });
+  await expect(head.locator("[data-tone]")).toHaveAttribute("data-tone", "warning");
+
+  failOnce = true;
+  countLive = true;
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(page.getByTestId("tile-detections").getByRole("alert")).toBeVisible();
+  await page.waitForTimeout(500);
+
+  // At most one re-check after the brief blip (no reactive request storm).
+  expect(statusRequests).toBeLessThanOrEqual(1);
+});
+
+test("on a phone, the range chip of every tile stays on the same line as its label", async ({
+  page,
+}, testInfo) => {
+  test.skip(!onPhone(testInfo.project.name), "phone tile header wrapping check");
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+
+  for (const route of ["/?range=season", "/?range=30d"]) {
+    await page.goto(route);
+    await expect(page.getByTestId("tile-detections")).toBeVisible();
+    for (const testid of ["tile-detections", "tile-species", "tile-recorded"] as const) {
+      const tile = page.getByTestId(testid);
+      const heading = tile.locator("h3");
+      const chip = tile.locator('[data-follows="range"]');
+      const [tileBox, headingBox, chipBox] = await Promise.all([
+        tile.boundingBox(),
+        heading.boundingBox(),
+        chip.boundingBox(),
+      ]);
+      expect(tileBox).not.toBeNull();
+      expect(headingBox).not.toBeNull();
+      expect(chipBox).not.toBeNull();
+      if (!tileBox || !headingBox || !chipBox) continue;
+
+      // Chip and heading share one row (never wrapped onto a second line).
+      expect(chipBox.y).toBeLessThan(headingBox.y + headingBox.height);
+      expect(headingBox.y).toBeLessThan(chipBox.y + chipBox.height);
+      expect(chipBox.x).toBeGreaterThanOrEqual(headingBox.x + headingBox.width - 1);
+      expect(chipBox.x + chipBox.width).toBeLessThanOrEqual(tileBox.x + tileBox.width + 1);
+    }
+  }
+});
+
+test("tile headings stay readable and range chips never overflow on custom ranges or 30d", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+
+  const cases: { route: string; testids: readonly string[] }[] = [
+    {
+      route: "/?range=30d",
+      testids: ["tile-detections", "tile-species", "tile-recorded"],
+    },
+    {
+      route: "/?from=2026-11-01T06:00&to=2026-12-05T18:00",
+      testids: ["tile-detections", "tile-species", "tile-recorded"],
+    },
+    {
+      route: "/?from=2026-12-05T23:00&to=2026-12-06T00:00",
+      testids: ["tile-detections", "tile-species", "tile-recorded"],
+    },
+    {
+      route: "/discover/statistics?range=30d",
+      testids: ["statistics-detections", "statistics-species"],
+    },
+    {
+      route: "/discover/statistics?from=2026-11-01T06:00&to=2026-12-05T18:00",
+      testids: ["statistics-detections", "statistics-species"],
+    },
+  ];
+
+  for (const { route, testids } of cases) {
+    await page.goto(route);
+    for (const testid of testids) {
+      const tile = page.getByTestId(testid);
+      await expect(tile).toBeVisible();
+      const heading = tile.locator("h3");
+      const chip = tile.locator('[data-follows="range"]');
+      const [tileBox, headingBox, chipBox, headingOverflow] = await Promise.all([
+        tile.boundingBox(),
+        heading.boundingBox(),
+        chip.boundingBox(),
+        heading.evaluate((el) => el.scrollWidth - el.clientWidth),
+      ]);
+      expect(tileBox, `${route} ${testid} tile`).not.toBeNull();
+      expect(headingBox, `${route} ${testid} heading`).not.toBeNull();
+      expect(chipBox, `${route} ${testid} chip`).not.toBeNull();
+      if (!tileBox || !headingBox || !chipBox) continue;
+
+      expect(headingBox.width, `${route} ${testid} heading width`).toBeGreaterThan(30);
+      expect(headingOverflow, `${route} ${testid} heading truncation`).toBeLessThanOrEqual(1);
+      if (phone) {
+        // U-6: on a phone the range chip never wraps onto a line of its own.
+        expect(chipBox.y, `${route} ${testid} chip top`).toBeLessThan(
+          headingBox.y + headingBox.height,
+        );
+        expect(headingBox.y, `${route} ${testid} heading top`).toBeLessThan(
+          chipBox.y + chipBox.height,
+        );
+        expect(chipBox.x, `${route} ${testid} overlap`).toBeGreaterThanOrEqual(
+          headingBox.x + headingBox.width - 1,
+        );
+      } else {
+        // On desktop, narrow breakpoints or wide custom ranges may wrap cleanly
+        // below the heading instead of truncating, without overlapping it.
+        const sameRow = chipBox.y < headingBox.y + headingBox.height - 1;
+        if (sameRow) {
+          expect(chipBox.x, `${route} ${testid} overlap`).toBeGreaterThanOrEqual(
+            headingBox.x + headingBox.width - 1,
+          );
+        } else {
+          expect(chipBox.y, `${route} ${testid} wrap clearance`).toBeGreaterThanOrEqual(
+            headingBox.y + headingBox.height - 1,
+          );
+        }
+      }
+      expect(chipBox.x + chipBox.width, `${route} ${testid} right overflow`).toBeLessThanOrEqual(
+        tileBox.x + tileBox.width + 1,
+      );
+    }
+  }
+});
+
+test("on a 1280px desktop in German, 30d tile headings and range chips never truncate", async ({
+  page,
+}, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "desktop 1280px breakpoint check");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+  await page.goto("/?range=30d");
+
+  for (const testid of ["tile-detections", "tile-species", "tile-recorded"] as const) {
+    const tile = page.getByTestId(testid);
+    await expect(tile).toBeVisible();
+    const heading = tile.locator("h3");
+    const chip = tile.locator('[data-follows="range"]');
+    const [tileBox, headingBox, chipBox, headingOverflow, chipOverflow] = await Promise.all([
+      tile.boundingBox(),
+      heading.boundingBox(),
+      chip.boundingBox(),
+      heading.evaluate((el) => el.scrollWidth - el.clientWidth),
+      chip.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ]);
+    expect(tileBox, `${testid} tile`).not.toBeNull();
+    expect(headingBox, `${testid} heading`).not.toBeNull();
+    expect(chipBox, `${testid} chip`).not.toBeNull();
+    if (!tileBox || !headingBox || !chipBox) continue;
+
+    expect(headingOverflow, `${testid} heading truncation`).toBeLessThanOrEqual(1);
+    expect(chipOverflow, `${testid} chip truncation`).toBeLessThanOrEqual(1);
+    expect(chipBox.x + chipBox.width, `${testid} right overflow`).toBeLessThanOrEqual(
+      tileBox.x + tileBox.width + 1,
+    );
+  }
+});
+
+test("bell badge recovers with overview after unreachable and updates when new alerts arrive", async ({
+  page,
+}) => {
+  const secondMic = recorded.microphones.items[1];
+  const criticalAlert = {
+    id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+    code: "recording.stalled",
+    severity: "critical" as const,
+    state: "active" as const,
+    subject: { type: "microphone", id: secondMic?.id ?? "" },
+    params: {},
+    raised_at: "2026-12-05T18:10:00Z",
+  };
+
+  let offline = true;
+  let activeAlerts: (typeof criticalAlert)[] = [criticalAlert];
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/**", async (route) => {
+    if (offline) {
+      await route.abort("connectionrefused");
+      return;
+    }
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/alerts") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: activeAlerts, next_cursor: null }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("overview-unreachable")).toBeVisible();
+  await expect(page.getByTestId("notifications-badge")).toHaveCount(0);
+
+  offline = false;
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await expect(page.getByTestId("overview-alerts")).toHaveAttribute("data-severity", "critical");
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+
+  // Clearing alerts hides both strip and badge; a new critical alert raises both again.
+  activeAlerts = [];
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-alerts")).toHaveCount(0);
+  await expect(page.getByTestId("notifications-badge")).toHaveCount(0);
+
+  activeAlerts = [criticalAlert];
+  await page.clock.runFor(30_000);
+  await expect(page.getByTestId("overview-alerts")).toBeVisible();
+  await expect(page.getByTestId("notifications-badge")).toHaveText("1");
+  await expect(page.getByTestId("notifications-badge")).toHaveAttribute(
+    "data-severity",
+    "critical",
+  );
+});
+
+test("an info-only alert strip stays neutral instead of styling as a warning", async ({ page }) => {
+  await playBack(page, {
+    ...reported,
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfd",
+          code: "update.available",
+          severity: "info",
+          state: "active",
+          subject: null,
+          params: {},
+          raised_at: "2026-12-05T18:30:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/");
+
+  const strip = page.getByTestId("overview-alerts");
+  await expect(strip).toBeVisible();
+  await expect(strip).toHaveAttribute("data-severity", "info");
+  await expect(strip.locator("h2 [data-tone]")).toHaveAttribute("data-tone", "neutral");
+  await expect(
+    page.getByTestId("overview-alerts-list").getByRole("listitem").first().locator("[data-tone]"),
+  ).toHaveAttribute("data-tone", "neutral");
+
+  const badge = page.getByTestId("notifications-badge");
+  await expect(badge).toHaveText("1");
+  await expect(badge).toHaveAttribute("data-severity", "info");
+});
+
+test("a partial failure of GET /alerts alone is reported on overview instead of silently omitted", async ({
+  page,
+}) => {
+  await playBack(page, reported);
+  await page.route("**/api/v1/alerts*", (route) =>
+    route.fulfill({
+      status: 500,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#internal_error",
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+        detail: "alerts table unavailable",
+      }),
+    }),
+  );
+  await page.goto("/");
+
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  const errorStrip = page.getByTestId("overview-alerts-error");
+  await expect(errorStrip).toBeVisible();
+  await expect(errorStrip).toHaveAttribute("role", "alert");
+  await expect(errorStrip).toContainText("Active alerts");
+  await expect(errorStrip.getByRole("link")).toHaveAttribute("href", /\/station\/diagnostics/);
+  await expect(page.getByRole("alert")).toHaveCount(1);
+
+  await page.unroute("**/api/v1/alerts*");
+  await page.route("**/api/v1/alerts*", (route) => route.abort("connectionrefused"));
+  await page.reload();
+
+  await expect(page.getByTestId("overview-unreachable")).toHaveCount(0);
+  await expect(errorStrip).toBeVisible();
+  await expect(errorStrip).toContainText("The station does not answer");
+  await expect(page.getByRole("alert")).toHaveCount(1);
+});
+
+test("a failed GET /alerts refresh shows the age of what is still displayed when empty or non-empty", async ({
+  page,
+}) => {
+  // Case A: initially empty alerts, then 500 on 30 s refresh.
+  let failAlerts: "none" | "500" | "abort" = "none";
+  let alertItems: {
+    id: string;
+    code: string;
+    severity: "warning";
+    state: "active";
+    subject: null;
+    params: Record<string, unknown>;
+    raised_at: string;
+  }[] = [];
+
+  await playBack(page, reported, { ticking: true });
+  await page.route("**/api/v1/alerts*", async (route) => {
+    if (failAlerts === "500") {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#internal_error",
+          title: "Internal Server Error",
+          status: 500,
+          code: "internal_error",
+          detail: "alerts table unavailable",
+        }),
+      });
+      return;
+    }
+    if (failAlerts === "abort") {
+      await route.abort("connectionrefused");
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: alertItems, next_cursor: null }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toContainText("1 of 2");
+  await expect(page.getByTestId("overview-alerts")).toHaveCount(0);
+  await expect(page.getByTestId("overview-alerts-stale")).toHaveCount(0);
+
+  failAlerts = "500";
+  await page.clock.runFor(30_000);
+  const staleEmpty = page.getByTestId("overview-alerts-stale");
+  await expect(staleEmpty).toBeVisible();
+  await expect(staleEmpty.getByTestId("query-stale")).toContainText("As of");
+  await expect(staleEmpty).toContainText("No open alerts.");
+
+  // Case B: recovers with 1 active warning alert, then aborts on next 30 s refresh.
+  alertItems = [
+    {
+      id: "270c9a53-e930-52cb-b2eb-994272c73bfb",
+      code: "storage.warning",
+      severity: "warning",
+      state: "active",
+      subject: null,
+      params: { used_percent: 72 },
+      raised_at: "2026-12-05T12:00:00Z",
+    },
+  ];
+  failAlerts = "none";
+  await page.clock.runFor(30_000);
+  const strip = page.getByTestId("overview-alerts");
+  await expect(strip).toBeVisible();
+  await expect(staleEmpty).toHaveCount(0);
+  await expect(strip.getByTestId("query-stale")).toHaveCount(0);
+
+  failAlerts = "abort";
+  await page.clock.runFor(30_000);
+  await expect(strip).toBeVisible();
+  await expect(strip).toContainText("Storage is filling up");
+  await expect(strip.getByTestId("query-stale")).toContainText("As of");
+  await expect(strip.getByTestId("query-stale")).toContainText("The station does not answer");
+
+  // Recovery clears staleness cleanly.
+  failAlerts = "none";
+  await page.clock.runFor(30_000);
+  await expect(strip).toBeVisible();
+  await expect(strip.getByTestId("query-stale")).toHaveCount(0);
+});
+
+test("transient 503 database_busy and calm problems on GET /alerts render as calm status, not role=alert", async ({
+  page,
+}) => {
+  let busyAttempts = 0;
+  await playBack(page, reported);
+  await page.route("**/api/v1/alerts*", async (route) => {
+    busyAttempts += 1;
+    // Respond with 503 database_busy for the first attempts, then recover.
+    if (busyAttempts <= 2) {
+      await route.fulfill({
+        status: 503,
+        headers: { "Retry-After": "1" },
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#database_busy",
+          title: "Database busy",
+          status: 503,
+          code: "database_busy",
+          detail: "SQLite busy",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.getByTestId("query-busy")).toBeVisible();
+  await expect(page.getByTestId("query-busy")).toHaveAttribute("role", "status");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  // Recovers automatically once Retry-After fires and clears the busy notice.
+  await expect(page.getByTestId("query-busy")).toHaveCount(0, { timeout: 5_000 });
+
+  // Calm schema mismatch renders role="status" (query-calm), not role="alert".
+  await page.unroute("**/api/v1/alerts*");
+  await page.route("**/api/v1/alerts*", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/problem+json",
+      body: JSON.stringify({
+        type: "https://docs.silvasonic.de/api/problems#database_schema_mismatch",
+        title: "Database schema mismatch",
+        status: 503,
+        code: "database_schema_mismatch",
+        detail: "migration required",
+      }),
+    }),
+  );
+  await page.reload();
+  await expect(page.getByTestId("query-calm")).toBeVisible();
+  await expect(page.getByTestId("query-calm")).toHaveAttribute("role", "status");
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });

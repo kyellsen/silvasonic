@@ -62,3 +62,49 @@
     font-variant-numeric: tabular-nums;
   }
 }
+
+/* Coarse-pointer hit targets (44 x 44 CSS px minimum) without changing fine-pointer
+   (desktop) density. A hit area may extend beyond the drawn control (switches).
+   Only `min-height` is set on flow/flex controls so Flexbox keeps `min-width: auto`
+   and never crushes text in horizontal rows or tab bars. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),
+  select,
+  textarea,
+  [role="tab"],
+  label:has(> input[type="checkbox"]),
+  label:has(> input[type="radio"]) {
+    min-height: 2.75rem;
+  }
+
+  /* Standalone links outside running text and list-item stretched card links. */
+  a[href]:not(.sr-only):not(:is(p, li, dd, td, figcaption) a) {
+    min-height: 2.75rem;
+  }
+
+  /* Horizontal nav-strip links (e.g. Discover groups/tabs, Station tabs) keep
+     at least a 44 px tap width on coarse pointers. */
+  nav > a[href]:not(.sr-only) {
+    min-width: 2.75rem;
+    justify-content: center;
+  }
+
+  /* Switches and segmented radios keep their visual track while expanding the tap hit box. */
+  [role="switch"],
+  [role="radio"] {
+    position: relative;
+  }
+
+  [role="switch"]::after,
+  [role="radio"]::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    width: 100%;
+    height: 100%;
+  }
+}
