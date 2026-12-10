@@ -74,12 +74,12 @@ export function clockInfo(station: FleetStation): ClockInfo {
 /** Short human-readable summary of a station's clock, or null if unknown. */
 export function formatClockSummary(station: FleetStation, locale: string): string | null {
   const { synced, offsetS, off } = clockInfo(station);
-  if (synced === null && offsetS === null) return null;
   if (off && offsetS !== null) {
     return m.fleet_clock_offset({ seconds: formatNumber(Math.round(Math.abs(offsetS)), locale) });
   }
   if (synced === false) return m.fleet_clock_unsynced();
-  return m.fleet_clock_synced();
+  if (synced === true) return m.fleet_clock_synced();
+  return null;
 }
 
 export interface DayCount {

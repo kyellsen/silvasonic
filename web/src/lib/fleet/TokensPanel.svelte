@@ -1,6 +1,9 @@
 <script lang="ts">
-// Station tokens bound to one station: list, create (showing the secret once),
-// and revoke. Uses the Fleet API's CSRF middleware automatically via fleetApi.
+// Station tokens bound to one station: list, create (showing the secret once
+// with a copy button), and revoke. Uses the Fleet API's CSRF middleware
+// automatically via fleetApi.
+import Check from "@lucide/svelte/icons/check";
+import Copy from "@lucide/svelte/icons/copy";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
@@ -32,7 +35,42 @@ let newName = $state("");
 let creating = $state(false);
 let revokingId = $state<string | null>(null);
 let created = $state<FleetSchemas["StationTokenCreated"] | null>(null);
+let copied = $state(false);
 let actionError = $state<string | null>(null);
+let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearCopyTimer(): void {
+  if (copyTimer !== null) {
+    clearTimeout(copyTimer);
+    copyTimer = null;
+  }
+}
+
+$effect(() => {
+  // Reset transient state when switching stations so a secret is never shown on another station.
+  stationId;
+  newName = "";
+  created = null;
+  copied = false;
+  actionError = null;
+  clearCopyTimer();
+  return () => clearCopyTimer();
+});
+
+async function copySecret(): Promise<void> {
+  if (!created) return;
+  try {
+    await navigator.clipboard.writeText(created.token);
+    copied = true;
+    clearCopyTimer();
+    copyTimer = setTimeout(() => {
+      copied = false;
+      copyTimer = null;
+    }, 2000);
+  } catch {
+    // Clipboard unavailable; the secret remains selectable in the banner.
+  }
+}
 
 async function createToken(event: SubmitEvent): Promise<void> {
   event.preventDefault();
@@ -41,6 +79,8 @@ async function createToken(event: SubmitEvent): Promise<void> {
   creating = true;
   actionError = null;
   created = null;
+  copied = false;
+  clearCopyTimer();
   const result = await call(
     fleetApi.POST("/station-tokens", {
       body: { name: trimmed, station_id: stationId },
@@ -84,16 +124,51 @@ async function revokeToken(tokenId: string): Promise<void> {
     {#if created}
       <div
         class="rounded-lg border border-warning/40 bg-warning-soft p-3 text-sm"
+        role="status"
         data-testid="fleet-token-created"
       >
-        <p class="font-medium text-warning-text">{m.fleet_tokens_created_title()}: {created.name}</p>
-        <p class="mt-1 text-xs text-muted-foreground">{m.fleet_tokens_created_hint()}</p>
-        <p
-          class="mt-2 select-all break-all rounded bg-background px-2.5 py-1.5 font-mono text-xs"
-          data-testid="fleet-token-secret"
-        >
-          {created.token}
-        </p>
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <p class="font-medium text-warning-text">
+              {m.fleet_tokens_created_title()}: {created.name}
+            </p>
+            <p class="mt-1 text-xs text-muted-foreground">{m.fleet_tokens_created_hint()}</p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onclick={() => {
+              created = null;
+              copied = false;
+              clearCopyTimer();
+            }}
+            data-testid="fleet-token-dismiss"
+          >
+            {m.tokens_dismiss()}
+          </Button>
+        </div>
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+          <code
+            class="min-w-0 flex-1 select-all break-all rounded bg-background px-2.5 py-1.5 font-mono text-xs"
+            data-testid="fleet-token-secret"
+          >
+            {created.token}
+          </code>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onclick={copySecret}
+            data-testid="fleet-token-copy"
+          >
+            {#if copied}
+              <Check class="size-4" aria-hidden="true" />{m.tokens_copied()}
+            {:else}
+              <Copy class="size-4" aria-hidden="true" />{m.tokens_copy()}
+            {/if}
+          </Button>
+        </div>
       </div>
     {/if}
 
