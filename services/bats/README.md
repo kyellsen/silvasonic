@@ -93,8 +93,8 @@
 | `clip_padding_s`   | `0.25`         | Audio kept before and after the pass's strongest window in its clip  |
 | `thread_count`     | `1`            | Inference threads (1 to 4), read when the model is opened: a change takes effect at the worker's next start. Above the worker's CPU limit (one CPU) more threads are only throttled |
 | `processing_order` | `oldest_first` | Which waiting recording is analysed next                             |
-| `trigger_threshold_db` | `23.0`     | Level in dB above the background from which a window is active (3 to 60). Lower sends more windows to the model. Provisional: not yet measured on a station's nights |
-| `trigger_min_frequency_hz` | `9000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
+| `trigger_threshold_db` | `23.0`     | Level in dB above each mel bin's background (at least the model's log offset) from which a window is active (3 to 60). Lower sends more windows to the model. Provisional: measured on references, a quiet room and an outdoor winter replay, not yet on active bat nights |
+| `trigger_min_frequency_hz` | `15000.0` | Lower edge of the band the trigger listens in (9 to 100 kHz). Sound below it neither reaches the model nor counts as activity |
 
 ---
 
@@ -211,7 +211,7 @@ A `done` entry of this worker in `recordings.analysis_state` follows `silvasonic
           "detection_count": 0,
           "ultrasonic_activity": true, "activity_db": 27.3,
           "windows": 19, "windows_active": 4,
-          "trigger_min_frequency_hz": 9000.0, "trigger_rule": 3}}
+          "trigger_min_frequency_hz": 15000.0, "trigger_rule": 3}}
 ```
 
 | Key | Meaning |
@@ -245,7 +245,12 @@ GROUP BY night;
 >
 > - **23 dB, provisional.** The weakest bat window of the references reaches 25.9 dB, apart from the tail of one horseshoe-bat recording that triggers anyway. The quiet room's electronics alone reach 17.9 to 20.9 dB. In 26 of its 27 recordings with nothing else in them no window is active; under the plain floor every window was. A synthetic train modelled on them reaches 21.5 dB and holds the threshold in the tests from below; the golden pass attenuated by 20 dB holds it from above. White noise reaches 11 dB. The margins are 2 to 3 dB, measured on references and one room, not on a station's nights outdoors. Until it is measured there, no microphone opts into `sync.archive.release_silent`.
 > - **What 23 dB costs.** Where the level is absolute, a call needs 7 dB more power than under the plain floor at 16 dB: the pipistrelle pass of the golden fixtures still triggers attenuated by 20 dB, with 1.6 dB to spare; under the plain floor at 16 dB it did down to 28 dB. The weakest window of a real reference pass lost 0 to 4 dB of level.
-> - **9 kHz.** It is the lower edge of the model's band, so nothing the model could see is dropped; an edge from 17 kHz on lost bat windows at any threshold.
+> - **15 kHz.** Keeps bird song, wind and other audible sound below 15 kHz out of the trigger while keeping the bat band; the model itself listens from 9 kHz on, and an edge from 17 kHz on lost bat windows at any threshold.
+> - **Outdoor winter replay (`trigger_rule = 3`, `23.0 dB` / `15000 Hz`).** Replayed offline with the shipping trigger across 798 outdoor 384 kHz raw segments from December (15,149 windows total: 496 segments / 9,424 windows that had detections when analysed on the station under rule 1 at `16.0 dB` / `9000 Hz`, plus 302 segments / 5,725 windows sampled proportionally per UTC hour without detections):
+>   - **Rule 3 at `23.0 dB` / `15000 Hz` (default):** 190 / 798 segments triggered (23.81 %), 722 / 15,149 active windows (4.77 %); detection group 176 / 496 (35.48 %, 689 / 9,424 windows), no-detection sample 14 / 302 (4.64 %, 33 / 5,725 windows).
+>   - **Rule 3 at `23.0 dB` / `9000 Hz`:** 221 / 798 segments triggered (27.69 %), 880 / 15,149 active windows (5.81 %); detection group 203 / 496 (40.93 %), no-detection sample 18 / 302 (5.96 %).
+>   - **Rule 3 at `16.0 dB` / `9000 Hz`:** 458 / 798 segments triggered (57.39 %), 2,708 / 15,149 active windows (17.88 %); detection group 393 / 496 (79.23 %), no-detection sample 65 / 302 (21.52 %). (For comparison, the station under rule 1 at `16.0 dB` / `9000 Hz` fired on 769 / 798 segments [96.37 %], 5,740 / 15,149 active windows, including 273 / 302 [90.40 %] of the no-detection sample.)
+>   - Because this December dataset consists of winter ambient sound and unverified detections (no confirmed summer bat passes), outdoor bat-pass recall remains unmeasured and `23.0 dB` / `15000 Hz` stays provisional until measured on active bat nights.
 > - **What gets through.** The trigger is no classifier: clicks, steps and typing in the room trigger, as do a grasshopper and, from July to October, bush-crickets between 10 and 40 kHz. The model is left to reject them.
 
 ### Detections & Provenance
