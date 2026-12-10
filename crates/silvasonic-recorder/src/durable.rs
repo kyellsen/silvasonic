@@ -4799,4 +4799,94 @@ mod tests {
             partial_bytes
         );
     }
+
+    #[test]
+    fn r1_never_renames_unsynced_file_into_data_on_live_and_rescue_paths() {
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_dir = tmp.path().join(".buffer/raw");
+        let data_dir = tmp.path().join("data/raw");
+
+        // Case 1: Slow/blocked sync on live path must NEVER rename into data/ before sync returns Ok.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let events: Arc<Mutex<Vec<(String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_bg = Arc::clone(&events);
+        let data_dir_check = data_dir.clone();
+        let name1 = "2026-12-10T10-00-00Z_1s_aaaa1111_00000000.flac";
+        let dst1 = data_dir.join(name1);
+        let src1 = buf_dir.join("aaaa1111_00000000.part.flac");
+        fs::write(&src1, b"audio-payload-1").unwrap();
+
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(50),
+            16,
+            Arc::new(move |p, is_dir| {
+                if !is_dir {
+                    let _ = entered_tx.send(p.to_path_buf());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                let dst_existed_before_ok = data_dir_check.join(name1).exists();
+                events_bg.lock().unwrap().push((
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    is_dir,
+                    dst_existed_before_ok,
+                ));
+                Ok(())
+            }),
+        );
+
+        let src1_c = src1.clone();
+        let data_dir_c = data_dir.clone();
+        let promote_handle = thread::spawn(move || mover.promote(&src1_c, &data_dir_c, name1));
+
+        // Wait until sync_fn is entered and blocked.
+        let _ = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sync_fn entered");
+        // Wait past the old 50 ms budget while sync_fn is STILL blocked: dst1 MUST NOT exist!
+        thread::sleep(Duration::from_millis(120));
+        let promoted_while_blocked = dst1.exists();
+        let _ = release_tx.send(());
+        let _ = promote_handle.join().unwrap();
+
+        assert!(
+            !promoted_while_blocked,
+            "R1 violation: file was renamed into data/raw/ before fsync returned Ok"
+        );
+        let log = events.lock().unwrap().clone();
+        let file_ev = log
+            .iter()
+            .find(|(_, is_dir, _)| !*is_dir)
+            .expect("file sync recorded");
+        assert!(
+            !file_ev.2,
+            "R1 violation: dst already existed in data/ when file fsync returned: {log:?}"
+        );
+
+        // Case 2: Failing fsync on live path must NEVER rename into data/raw/.
+        let src2 = buf_dir.join("aaaa1111_00000001.part.flac");
+        let name2 = "2026-12-10T10-00-01Z_1s_aaaa1111_00000001.flac";
+        let dst2 = data_dir.join(name2);
+        fs::write(&src2, b"audio-payload-2").unwrap();
+        let err_mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_secs(2),
+            16,
+            Arc::new(|_p, _is_dir| Err("injected EIO".to_string())),
+        );
+        let _ = err_mover.promote(&src2, &data_dir, name2);
+        assert!(
+            !dst2.exists(),
+            "R1 violation: file with failed fsync must NEVER be renamed into data/raw/"
+        );
+        assert!(
+            src2.is_file(),
+            "R1: file with failed fsync must stay in .buffer/raw/"
+        );
+    }
 }
