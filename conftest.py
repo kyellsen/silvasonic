@@ -16,37 +16,37 @@ import pytest
 pytest_plugins = ["silvasonic.test_utils.connection_leaks"]
 
 
+def _delegate_container_fixture(name: str, *args: Any, **kwargs: Any) -> Iterator[Any]:
+    """Lazily import and delegate to ``silvasonic.test_utils.containers.<name>``.
+
+    Keeps ``silvasonic.test_utils.containers`` as the single source of truth
+    without pulling ``testcontainers`` / ``docker`` / ``redis`` into unit-test
+    workers at ``conftest.py`` load time.
+    """
+    import importlib
+    import inspect
+
+    containers = importlib.import_module("silvasonic.test_utils.containers")
+    fixture_fn = inspect.unwrap(getattr(containers, name))
+    yield from fixture_fn(*args, **kwargs)
+
+
 @pytest.fixture(scope="session")
 def shared_network() -> Iterator[Any]:
-    """Provide a shared Docker/Podman network for inter-container communication.
-
-    Lazy-imports ``testcontainers`` so unit-test workers never pull in
-    ``docker`` / ``urllib3`` / ``redis`` at ``conftest.py`` load time.
-    """
-    from testcontainers.core.network import Network
-
-    with Network() as network:
-        yield network
+    """Provide a shared Docker/Podman network for inter-container communication."""
+    yield from _delegate_container_fixture("shared_network")
 
 
 @pytest.fixture(scope="session")
 def station_db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """Provide a session-scoped station database file (SQLite, ADR-0037)."""
-    yield tmp_path_factory.mktemp("database") / "silvasonic.db"
+    yield from _delegate_container_fixture("station_db", tmp_path_factory)
 
 
 @pytest.fixture(scope="session")
 def redis_container(shared_network: Any) -> Iterator[Any]:
     """Provide a session-scoped Redis container on the shared network."""
-    from silvasonic.test_utils.containers import REDIS_IMAGE
-    from testcontainers.community.redis import RedisContainer
-
-    container = RedisContainer(REDIS_IMAGE)
-    container.with_network(shared_network)
-    container.with_network_aliases("silvasonic-redis", "redis")
-
-    with container:
-        yield container
+    yield from _delegate_container_fixture("redis_container", shared_network)
 
 
 def _is_unit_path(arg: str) -> bool:
