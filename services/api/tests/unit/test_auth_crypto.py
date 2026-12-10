@@ -12,14 +12,22 @@ from argon2 import PasswordHasher, Type
 from silvasonic.api.auth import crypto
 from silvasonic.apikit.problems import ApiError
 
-#: Max acceptable event-loop stall during an async Argon2id verification (ms).
-#: A synchronous Argon2id call (64 MiB, t=3, p=4) stalls the loop for ~35-90 ms.
-MAX_ASYNC_LOOP_LAG_MS = 20.0
-MIN_BLOCKING_LOOP_LAG_MS = 25.0
+#: Minimum factor by which off-loop verification must cut worst-case event-loop lag
+#: compared to a synchronous verification measured in the same test run (C-5).
+#: Synchronous verification stalls the loop for ~1x its own wall time (ratio ~1x),
+#: while off-loop execution yields scheduling jitter (~15-50x lower on an idle host);
+#: a 3x margin still fails deterministically on blocking behavior while staying stable
+#: on both fast CPUs and loaded CI gates.
+MIN_LAG_REDUCTION_FACTOR = 3.0
+
+#: A synchronous call on the event loop must stall the 5 ms ticker for at least half
+#: of its own wall time, proving the lag harness observes blocking calls regardless
+#: of host CPU speed.
+MIN_BLOCKING_WALL_SHARE = 0.5
 
 
-async def _measure_max_loop_lag_ms(work: Callable[[], Awaitable[object]]) -> float:
-    """Measure the worst event-loop delay (ms) while *work* runs."""
+async def _measure_loop_lag_ms(work: Callable[[], Awaitable[object]]) -> tuple[float, float]:
+    """Return ``(max_loop_lag_ms, work_wall_ms)`` measured while *work* runs."""
     interval_s = 0.005
     lags_ms: list[float] = []
     done = asyncio.Event()
@@ -34,12 +42,14 @@ async def _measure_max_loop_lag_ms(work: Callable[[], Awaitable[object]]) -> flo
 
     task = asyncio.create_task(ticker())
     await asyncio.sleep(0.015)
+    t0 = time.perf_counter()
     try:
         await work()
     finally:
+        wall_ms = (time.perf_counter() - t0) * 1000.0
         done.set()
         await task
-    return max(lags_ms, default=0.0)
+    return max(lags_ms, default=0.0), wall_ms
 
 
 @pytest.mark.unit
@@ -47,7 +57,7 @@ class TestArgon2NonBlockingAndSerialized:
     """Argon2id runs off the event loop behind a concurrency limit of 1 (B1-F5, R5)."""
 
     async def test_verify_password_does_not_block_event_loop(self) -> None:
-        """Async verify keeps event-loop lag tiny, whereas old sync call stalls the loop."""
+        """Async verify cuts event-loop lag sharply vs the old sync call in the same run."""
         hashed = await crypto.hash_password("fake-test-passphrase-2026")
         assert hashed.startswith("$argon2id$")
 
@@ -58,17 +68,19 @@ class TestArgon2NonBlockingAndSerialized:
         async def run_old_blocking_verification() -> None:
             assert crypto.verify_password_sync(hashed, "fake-test-passphrase-2026") is True
 
-        async_lag_ms = await _measure_max_loop_lag_ms(run_async_verifications)
-        blocking_lag_ms = await _measure_max_loop_lag_ms(run_old_blocking_verification)
-
-        # Prove the harness itself catches the old synchronous behavior (S-5).
-        assert blocking_lag_ms >= MIN_BLOCKING_LOOP_LAG_MS, (
-            f"Expected blocking sync verify to stall loop >= {MIN_BLOCKING_LOOP_LAG_MS} ms, "
-            f"measured {blocking_lag_ms:.1f} ms"
+        async_lag_ms, _ = await _measure_loop_lag_ms(run_async_verifications)
+        blocking_lag_ms, blocking_wall_ms = await _measure_loop_lag_ms(
+            run_old_blocking_verification
         )
-        assert async_lag_ms < MAX_ASYNC_LOOP_LAG_MS, (
-            f"Async verify_password stalled event loop by {async_lag_ms:.1f} ms "
-            f"(limit {MAX_ASYNC_LOOP_LAG_MS} ms)"
+
+        # Prove the harness catches the old synchronous behavior on any host speed (S-5, C-5).
+        assert blocking_lag_ms >= blocking_wall_ms * MIN_BLOCKING_WALL_SHARE, (
+            f"Expected blocking sync verify to stall loop >= {MIN_BLOCKING_WALL_SHARE:.0%} "
+            f"of its {blocking_wall_ms:.1f} ms wall time, measured {blocking_lag_ms:.1f} ms"
+        )
+        assert async_lag_ms * MIN_LAG_REDUCTION_FACTOR < blocking_lag_ms, (
+            f"Expected async verify lag ({async_lag_ms:.1f} ms) to be at least "
+            f"{MIN_LAG_REDUCTION_FACTOR:g}x lower than blocking sync lag ({blocking_lag_ms:.1f} ms)"
         )
 
     async def test_concurrent_verifications_never_run_in_parallel(
