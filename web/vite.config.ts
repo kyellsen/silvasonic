@@ -3,6 +3,8 @@
 // index.html, that the Gateway answers every unknown path with, plus the
 // hashed files under /_app/, precompressed as .br and .gz.
 // vitest reads its settings here too, and svelte-check its Svelte options.
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { paraglideVitePlugin } from "@inlang/paraglide-js";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
@@ -12,10 +14,27 @@ import { paraglideOptions } from "./paraglide.config.ts";
 
 const SRC = `${import.meta.dirname}/src/`;
 
+// During Vitest runs, skip paraglideVitePlugin when `compile-i18n.mjs` has
+// already written fresh output. This avoids a redundant ~3.5 s recompile and
+// prevents Vitest from rewriting `src/lib/paraglide/` while `svelte-check`
+// reads it concurrently during `pnpm run gate`.
+function paraglideFreshForVitest(): boolean {
+  if (!process.env.VITEST) return false;
+  const stamp = join(import.meta.dirname, ".svelte-kit", "paraglide-compiled-from");
+  const messagesJs = join(import.meta.dirname, paraglideOptions.outdir, "messages.js");
+  if (!existsSync(stamp) || !existsSync(messagesJs)) return false;
+  if (process.env.SILVASONIC_I18N_FRESH === "1") return true;
+  const stampMtime = statSync(stamp).mtimeMs;
+  const messagesDir = join(import.meta.dirname, "messages");
+  return readdirSync(messagesDir)
+    .filter((name) => name.endsWith(".json"))
+    .every((name) => statSync(join(messagesDir, name)).mtimeMs <= stampMtime);
+}
+
 export default defineConfig({
   plugins: [
     tailwindcss(),
-    paraglideVitePlugin(paraglideOptions),
+    ...(paraglideFreshForVitest() ? [] : [paraglideVitePlugin(paraglideOptions)]),
     sveltekit({
       // Every component of the app compiles in runes mode, so legacy syntax
       // (`export let`, `$:`, `on:click`, `<slot>`) fails. svelte-check reads
