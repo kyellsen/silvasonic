@@ -163,6 +163,30 @@ class HeartbeatPublisher:
             version=version,
         )
 
+    def _write_status_file(self, json_payload: str) -> None:
+        """Write *json_payload* atomically to the local status file, best-effort."""
+        if self._status_file is None:
+            return
+        # The writer logs its own OS errors; anything else must not cost
+        # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
+        try:
+            self._status_file.write(json_payload)
+        except Exception as exc:
+            logger.warning("status_file_write_error", error=str(exc))
+
+    def write_status_file_once(self, resources: dict[str, Any]) -> None:
+        """Write a single heartbeat payload to the local status file only.
+
+        Performs no Redis I/O so ``ServiceContext.setup()`` can ensure
+        ``status.json`` exists before signalling ``READY=1`` without blocking
+        service startup on a slow or hanging Redis connection.
+        """
+        if self._status_file is None:
+            return
+        payload = self._build_payload(resources)
+        json_payload = json.dumps(payload.model_dump(exclude_none=True))
+        self._write_status_file(json_payload)
+
     async def publish_once(self, resources: dict[str, Any]) -> None:
         """Publish a single heartbeat. Best-effort, fire-and-forget.
 
@@ -173,13 +197,7 @@ class HeartbeatPublisher:
         """
         payload = self._build_payload(resources)
         json_payload = json.dumps(payload.model_dump(exclude_none=True))
-        if self._status_file is not None:
-            # The writer logs its own OS errors; anything else must not cost
-            # the Redis heartbeat the watchdog still reads (ADR-0041 §5).
-            try:
-                self._status_file.write(json_payload)
-            except Exception as exc:
-                logger.warning("status_file_write_error", error=str(exc))
+        self._write_status_file(json_payload)
         if self._redis is None:
             return
         key = f"silvasonic:status:{self._instance_id}"
