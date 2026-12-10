@@ -3212,3 +3212,46 @@ class TestNativeHandover:
             )
         finally:
             h.close()
+
+    @pytest.mark.parametrize("failing_check", ["flac_support", "free_space"])
+    def test_r6_f3_auth_required_does_not_mask_failed_decidable_preconditions(
+        self, tmp_path: Path, failing_check: str
+    ) -> None:
+        """Review-6 F-3: 401/403 must not mask failed flac_support or free_space with exit 6."""
+        kwargs: dict[str, Any] = {"auth_required": True}
+        if failing_check == "flac_support":
+            kwargs["flac_support"] = {"silvasonic-processor": False, "silvasonic-api": True}
+        else:
+            kwargs["warning_percent"] = 1.0
+        h = _HandoverHarness(tmp_path / failing_check, **kwargs)
+        try:
+            c_chk, out_chk = h.run(
+                ["check", "--microphone", h.mic_id, "--config", str(h.config_src)]
+            )
+            assert c_chk == handover.EXIT_PRECONDITION, out_chk
+            assert out_chk["ok"] is False
+            assert out_chk.get("api_auth_required") is True
+            assert "--microphone-is-off" not in str(out_chk.get("error", ""))
+            by_name_chk = {c["name"]: c for c in out_chk["checks"]}
+            assert by_name_chk[failing_check]["ok"] is False
+            assert by_name_chk["microphones_recording"].get("undecided") is True
+
+            c_fwd, out_fwd = h.run(
+                [
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                ]
+            )
+            assert c_fwd == handover.EXIT_PRECONDITION, out_fwd
+            assert out_fwd["ok"] is False
+            assert out_fwd["failed_step"] == "preconditions"
+            assert out_fwd.get("api_auth_required") is True
+            assert "--microphone-is-off" not in str(out_fwd.get("error", ""))
+            by_name_fwd = {c["name"]: c for c in out_fwd["preconditions"]}
+            assert by_name_fwd[failing_check]["ok"] is False
+        finally:
+            h.close()
