@@ -595,3 +595,106 @@ test("the least confidence is a slider from the station's floor, read once it re
   await expect(slider).toHaveValue("0.9");
   await expect(value).toHaveText("90% and above");
 });
+
+test.describe("translated sound classes (de-DE)", () => {
+  test.use({ locale: "de-DE" });
+
+  const baseDetection = season[0];
+  if (!baseDetection) throw new Error("the recording holds no detection");
+  const fireDetection: Schemas["Detection"] = {
+    ...baseDetection,
+    id: "01a2474d-2dff-7f46-9f1c-a94fdfad4901",
+    species_id: "fire",
+    scientific_name: "Fire",
+    common_name: "Feuer",
+  };
+  const blackbirdDetection: Schemas["Detection"] = {
+    ...baseDetection,
+    id: "01a2474d-2dff-7f46-9f1c-a94fdfad4902",
+    species_id: "turdus-merula",
+    scientific_name: "Turdus merula",
+    common_name: "Amsel",
+  };
+  const fireSpecies: Schemas["Species"] = {
+    ...recorded.portrait,
+    id: "fire",
+    scientific_name: "Fire",
+    common_name: "Feuer",
+    common_names: { en: "Fire", de: "Feuer" },
+    category: "environment",
+  };
+  const blackbirdSpecies: Schemas["Species"] = {
+    ...recorded.portrait,
+    id: "turdus-merula",
+    scientific_name: "Turdus merula",
+    common_name: "Amsel",
+    common_names: { en: "Eurasian Blackbird", de: "Amsel" },
+    category: "bird",
+  };
+
+  async function serveTranslated(page: Page): Promise<void> {
+    await playBack(page, {
+      "/species/fire": fireSpecies,
+      "/species/turdus-merula": blackbirdSpecies,
+    });
+    await page.route("**/api/v1/detections?*", (route) =>
+      route.fulfill({ json: { items: [fireDetection, blackbirdDetection], next_cursor: null } }),
+    );
+    await page.route(/\/api\/v1\/species\?/, (route) =>
+      route.fulfill({ json: { items: [fireSpecies], next_cursor: null } }),
+    );
+  }
+
+  async function fireItalics(page: Page, selector: string): Promise<string[]> {
+    const texts = await page.locator(selector).allTextContents();
+    return texts.map((text) => text.trim()).filter((text) => /Fire|Feuer/.test(text));
+  }
+
+  test("never italicizes the English label in details opened from Overview, while birds keep Latin italics", async ({
+    page,
+  }, testInfo) => {
+    const phone = onPhone(testInfo.project.name);
+    await serveTranslated(page);
+    await page.goto("/?range=season");
+    const latest = page.getByTestId("latest-detections");
+
+    const fireLookup = page.waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/v1/species/fire",
+    );
+    await latest.getByRole("button").filter({ hasText: "Feuer" }).click();
+    const inspector = page.getByTestId(phone ? "inspector-sheet" : "inspector");
+    const details = inspector.getByTestId("detection-details");
+    await expect(details.locator("h3")).toHaveText("Feuer");
+    await fireLookup;
+    expect(await fireItalics(page, '[data-testid="detection-details"] .italic')).toEqual([]);
+    await expect(details).not.toContainText("Fire");
+
+    if (phone) {
+      await inspector.getByRole("button", { name: "Schließen" }).click();
+      await expect(inspector).toHaveCount(0);
+    }
+
+    await latest.getByRole("button").filter({ hasText: "Amsel" }).click();
+    await expect(details.locator("h3")).toHaveText("Amsel");
+    await expect(details.locator(".italic", { hasText: "Turdus merula" })).toBeVisible();
+  });
+
+  test("never italicizes the English label on Discover's detection list, species card or species page", async ({
+    page,
+  }) => {
+    await serveTranslated(page);
+
+    await page.goto("/discover?range=season&group=environment");
+    await expect(rows(page).filter({ hasText: "Feuer" })).toBeVisible();
+    expect(await fireItalics(page, '[data-testid="discover-detections"] .italic')).toEqual([]);
+
+    await page.goto("/discover/species?range=season&group=environment");
+    await expect(page.getByTestId("species-card").filter({ hasText: "Feuer" })).toBeVisible();
+    expect(await fireItalics(page, '[data-testid="species-card"] .italic')).toEqual([]);
+
+    await page.goto("/discover/species/fire?range=season");
+    await expect(page.getByRole("heading", { level: 1, name: "Feuer" })).toBeVisible();
+    await expect(page.getByTestId("species-scientific")).toHaveCount(0);
+    expect(await fireItalics(page, "main .italic")).toEqual([]);
+  });
+});

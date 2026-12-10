@@ -107,6 +107,45 @@ describe("species name resolution and detection display", () => {
     );
   });
 
+  it("never italicizes the English label of a translated sound class in rows or details", () => {
+    const fire = detectionOf({
+      species_id: "fire",
+      common_name: "Feuer",
+      scientific_name: "Fire",
+    });
+
+    // Empty cache (before /species/fire answers): no italic "Fire" in details or scientific row.
+    const uncachedDetails = render(DetectionDetails, { props: { detection: fire } }).body;
+    expect(uncachedDetails).toContain(">Feuer</h3>");
+    expect(uncachedDetails).not.toContain("Fire");
+    expect(uncachedDetails).not.toMatch(/\bitalic\b/);
+
+    // Explicit soundClass hint (Discover sound-class list with scientific=true): no italic "Fire".
+    const hintedRow = render(DetectionRow, {
+      props: { detection: fire, scientific: true, soundClass: true },
+    }).body;
+    expect(hintedRow).toContain(">Feuer</span>");
+    expect(hintedRow).not.toContain("Fire");
+    expect(hintedRow).not.toMatch(/\bitalic\b/);
+
+    // After /species/fire caches category="environment": still upright and without "Fire".
+    rememberSpecies(
+      [{ id: "fire", common_name: "Feuer", scientific_name: "Fire", category: "environment" }],
+      "en",
+    );
+    const cachedDetails = render(DetectionDetails, { props: { detection: fire } }).body;
+    expect(cachedDetails).toContain(">Feuer</h3>");
+    expect(cachedDetails).not.toContain("Fire");
+    expect(cachedDetails).not.toMatch(/\bitalic\b/);
+
+    const cachedRow = render(DetectionRow, {
+      props: { detection: fire, scientific: true },
+    }).body;
+    expect(cachedRow).toContain(">Feuer</span>");
+    expect(cachedRow).not.toContain("Fire");
+    expect(cachedRow).not.toMatch(/\bitalic\b/);
+  });
+
   it("deduplicates concurrent resolveSpeciesName calls and keeps the request alive if one waiter aborts", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
