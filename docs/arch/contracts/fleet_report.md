@@ -31,12 +31,13 @@ Unit tests (`tests/unit/test_contracts.py` and `packages/core/tests/unit/test_ap
 
 ## 2. Compatibility & Connectivity Rules (Normative)
 
-Because stations and the fleet server upgrade independently in the field, four rules govern every change:
+Because stations and the fleet server upgrade independently in the field, five rules govern every change:
 
-1.  **Server accepts current and previous protocol versions (`N` and `N - 1`).** When a breaking change requires bumping `protocol_version` from `N - 1` to `N`, the fleet server must continue accepting reports with `protocol_version == N - 1` (and omitted, for version `1`) alongside `N` until all stations have migrated.
-2.  **Additions are optional fields.** Within a major `protocol_version`, every new field in the envelope or any embedded Station API document must be optional or carry a default. Adding a required field breaks older stations (`422`) and is caught by frozen station report replay tests (`services/fleet/tests/fixtures/reports/`).
-3.  **Nothing is removed within a major version.** Fields are neither deleted nor narrowed in type or closed-enum values within a major version. Servers upgrade ahead of stations so newer open-enum values and optional fields are tolerated.
-4.  **Outbound-only connectivity.** A station **only ever connects outwards** to the fleet server (`POST /api/v1/reports` over HTTPS with a station-bound `sft_` bearer token; [ADR-0047 §2.2–§2.3](../../adr/0047-fleet-stage-1-status-reports.md)). The fleet server never initiates a connection to a station and `POST /reports` returns `204 No Content` with no control payload.
+1.  **Server accepts current and previous protocol versions (`N` and `N - 1`).** When a breaking change requires bumping `protocol_version` from `N - 1` to `N`, the fleet server must continue accepting reports with `protocol_version == N - 1` (and omitted, for version `1`) alongside `N` until all stations have migrated. Readers refuse only a higher major `protocol_version` than they support (B-2).
+2.  **Tolerant reading within a major version (B-2).** Readers in both Python and Rust ignore unknown fields at every level (`StationReport` and every embedded Station API document). Both languages validate `valid_unknown_top_level_field.json` and `valid_unknown_nested_field.json`.
+3.  **Additions are optional fields.** Within a major `protocol_version`, every new field in the envelope or any embedded Station API document must be optional or carry a default. Adding a required field breaks older stations (`422`) and is caught by frozen station report replay tests (`services/fleet/tests/fixtures/reports/`).
+4.  **Nothing is removed within a major version.** Fields are neither deleted nor narrowed in type or closed-enum values within a major version. Servers upgrade ahead of stations so newer open-enum values and optional fields are tolerated.
+5.  **Outbound-only connectivity.** A station **only ever connects outwards** to the fleet server (`POST /api/v1/reports` over HTTPS with a station-bound `sft_` bearer token; [ADR-0047 §2.2–§2.3](../../adr/0047-fleet-stage-1-status-reports.md)). The fleet server never initiates a connection to a station and `POST /reports` returns `204 No Content` with no control payload.
 
 ## 3. Bounds Enforced by the Fleet Server (AS-IS)
 

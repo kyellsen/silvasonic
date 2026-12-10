@@ -3,42 +3,68 @@
 > **Status:** Normative (**TO-BE**, Stage 1–2) · **Version:** `1.0.0`
 > **Source Model:** `silvasonic.core.schemas.segment_journal.SegmentJournalEntry`
 > **JSON Schema:** [`contracts/segment-journal/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/schema.json)
-> **Authority:** [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-8), [ADR-0011](../../adr/0011-audio-recording-strategy.md)
+> **Name Vectors:** [`contracts/segment-journal/examples/segment_name_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/examples/segment_name_vectors.json)
+> **Authority:** [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-8, B-2, B-7), [ADR-0011](../../adr/0011-audio-recording-strategy.md)
 
 ## 1. Purpose
 
 **AS-IS:** The Processor Indexer scans `data/raw/` and `data/processed/` directories and opens every new audio file with `soundfile` to probe sample rate, channels, duration, and size, parsing timestamps and clock state from filenames.
 
-**TO-BE:** When the Recorder promotes a finished segment into `data/<stream>/`, it appends one newline-terminated JSON object conforming to `segment-journal` beside the stream. The Processor Indexer tails the journal to ingest segments in O(1) without probing audio headers, while gaining exact frame counts, file SHA-256 checksums, and measured inter-segment gaps.
+**TO-BE:** One journal per microphone records **one JSON line per promoted segment** after every enabled stream of that segment has been promoted into `data/<stream>/`. One journal line corresponds to **exactly one `recordings` row** in SQLite. The Processor Indexer tails the journal to ingest segments without probing audio headers, while gaining exact frame counts, per-file SHA-256 checksums, and integer capture-frame gaps.
 
-## 2. File Layout & Framing (TO-BE)
+## 2. File Layout, Framing & Crash Rules (TO-BE, B-7)
 
-*   **Location:** One daily UTC JSON Lines (NDJSON) file per stream inside the microphone workspace:
+*   **Location:** One daily UTC JSON Lines (NDJSON) file per microphone workspace, **not** inside `data/<stream>/`:
     ```text
-    <data_root>/recorder/<workspace_name>/data/<stream>/segments-YYYY-MM-DD.jsonl
+    <data_root>/recorder/<workspace_name>/journal/segments-YYYY-MM-DD.jsonl
     ```
-    where `<stream>` is `raw` or `processed` and `YYYY-MM-DD` is the UTC date of `started_at`.
-*   **Write order:**
-    1. Recorder finishes writing the audio segment in `.buffer/<stream>/`, computes its SHA-256 digest while encoding/writing, and fsyncs the file.
-    2. Recorder atomically renames the file into `data/<stream>/<name>` and fsyncs the target directory.
-    3. Recorder appends one compact single-line JSON object + `\n` to `segments-YYYY-MM-DD.jsonl` using `O_APPEND`.
-*   **Crash tolerance:** Because the audio file is promoted *before* the journal append, a power cut between steps 2 and 3 leaves a valid audio file in `data/<stream>/` without a journal line (picked up by the Indexer's fallback scan). A power cut mid-append leaves a trailing line without `\n`, which the Indexer ignores until completed or falls back to directory probing.
-*   **Rotation & cleanup:** The Recorder rolls to a new file at UTC midnight. The Processor Janitor removes past-day journal files once all referenced segments have been indexed and aged out (see [ADR-0042 §5](../../adr/0042-native-units-rust-first.md#5-open-points)).
+    where `YYYY-MM-DD` is the UTC date of `started_at`.
+*   **Write order (file before line):**
+    1. Recorder finishes writing each enabled stream (`raw`, and `processed` if enabled) in `.buffer/<stream>/`, computing each file's SHA-256 digest while encoding, and fsyncs the audio files.
+    2. Recorder atomically renames every enabled stream file into `data/<stream>/<name>` and fsyncs the target directories.
+    3. Recorder appends **one** compact single-line JSON object + `\n` to `journal/segments-YYYY-MM-DD.jsonl` using `O_APPEND`. **No `fsync` is performed per journal line** (B-7).
+*   **Crash & rescue rules (B-7):**
+    *   Because all audio files are promoted *before* the journal line is appended, a power cut after step 2 leaves valid audio files in `data/<stream>/` without a journal line.
+    *   On next start, the Recorder's orphan rescue promotes any valid `.buffer/` files and **writes missing journal lines** for promoted segments that lack one.
+    *   A trailing incomplete line without `\n` is ignored by the Indexer.
+    *   **Authority split:** The `data/<stream>/` directory stays the truth for file existence; the journal is the truth for segment metadata (with directory header probing remaining as fallback for unjournaled legacy files).
+*   **Rotation & cleanup:** The Recorder rolls to a new file at UTC midnight. Past-day journal pruning by the Processor Janitor is tracked in [ADR-0042 §5](../../adr/0042-native-units-rust-first.md#5-open-points).
 
-## 3. Semantics of Key Fields
+## 3. Segment Name Grammar & Vectors (B-7)
 
-*   **`name`**: Plain filename inside `data/<stream>/` ending in `.wav` or `.flac` (no directory separator), following [ADR-0011 §2](../../adr/0011-audio-recording-strategy.md).
-*   **`stream`**: `"raw"` or `"processed"`. Both streams of a dual-stream segment carry the same `name` and `run_id`.
-*   **`started_at`**: UTC RFC 3339 timestamp of the first audio sample frame.
-*   **`sample_rate_hz`, `channels`, `frames`, `duration_s`**: Exact audio properties of this file (`duration_s = frames / sample_rate_hz`; `frames >= 1`, empty segments are never promoted).
-*   **`size_bytes`, `sha256`**: Exact file byte length (`>= 1`) and 64-digit lowercase SHA-256 hex digest of the promoted file.
-*   **`gap_before_s`**: Elapsed gap in seconds between the end of the previous promoted segment in the same `run_id` and this segment's start:
-    *   `null` (or omitted): first segment of a new `run_id` (no predecessor in this run).
-    *   `0.0`: contiguous with the preceding segment (zero frames lost).
-    *   `> 0.0`: measured audio gap (e.g., ALSA xrun or ring-buffer overrun).
-*   **`run_id`**: Recorder process run identifier (8 lowercase hex characters matching the filename `{run_id}`, or a lowercase UUID).
-*   **`clock_synced`** (default `true`), **`sequence`** (optional `>= 0`), **`format`** (optional `"wav"` | `"flac"`): Explicit metadata so the Indexer does not rely on filename regexes.
+Taken directly from the existing Python Recorder (`services/recorder/src/silvasonic/recorder/ffmpeg_pipeline.py`, `durable.py`, `workspace.py`) and Processor Indexer (`services/processor/src/silvasonic/processor/indexer.py`), extended for `.flac` alongside `.wav` (B-1):
 
-## 4. Compatibility
+```abnf
+segment-stem     = utc-timestamp "_" duration-s "s_" run-id "_" sequence [ "_unsynced" ]
+segment-filename = segment-stem "." ( "flac" / "wav" )
 
-Each line is an independent JSON object. Within major version `1`, new fields are optional with defaults; the Indexer ignores unknown fields and never drops a valid line because of an additive field.
+utc-timestamp    = 4DIGIT "-" 2DIGIT "-" 2DIGIT "T" 2DIGIT "-" 2DIGIT "-" 2DIGIT "Z"
+duration-s       = %x31-39 *DIGIT       ; positive integer nominal seconds, no leading zero
+run-id           = 8( DIGIT / %x61-66 ) ; 8 lowercase hex digits
+sequence         = 8DIGIT               ; zero-padded 8-digit decimal counter
+```
+
+Regex patterns (ASCII `[0-9]` only, portable across Python, Rust `regex`, and JSON Schema ECMA-262):
+
+*   **Segment stem (`segment`):** `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?$`
+*   **Promoted filename (`files.<stream>.name`):** `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z_[1-9][0-9]*s_[0-9a-f]{8}_[0-9]{8}(?:_unsynced)?\.(?:flac|wav)$`
+
+Both streams of a dual-stream segment carry the exact same `segment` stem and filename (including `_unsynced` when `clock_synced` is `false`). Shared parse/produce vectors live in [`contracts/segment-journal/examples/segment_name_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/segment-journal/examples/segment_name_vectors.json), verified against the live Python Indexer and Recorder parsers.
+
+## 4. Semantics of Key Fields (B-7)
+
+*   **`v`** (optional integer `>= 1`, default `1`): Major version of the journal line format (absent means `1`). Readers refuse only `v > 1`.
+*   **`segment`**: Canonical segment stem matching the grammar above (no `.flac`/`.wav` extension, no directory prefix).
+*   **`run_id`**: 8-character lowercase hex Recorder process run identifier matching `{run_id}` in `segment`.
+*   **`sequence`**: Zero-based integer sequence counter (`>= 0`) matching `{seq:08d}` in `segment`.
+*   **`started_at`**: UTC RFC 3339 timestamp of the first audio sample frame in this segment.
+*   **`clock_synced`**: Boolean indicating whether the host system clock was synchronised (`adjtimex`) at segment start (`false` corresponds to the `_unsynced` suffix).
+*   **`frames_lost_before`** (integer `>= 0`): Whole audio frames lost at the capture sample rate between the end of the preceding segment in this run and this segment's start (`0` when contiguous or at the start of a run; `> 0` after ALSA xruns or ring-buffer overruns). Gaps are **never** expressed in floating-point seconds, and **`duration_s` is omitted** (exact duration is `frames / sample_rate_hz`).
+*   **`files`**: Object keyed by stream name:
+    *   `raw` (**required**, [ADR-0011](../../adr/0011-audio-recording-strategy.md)): `SegmentFileEntry` for `data/raw/<name>`.
+    *   `processed` (optional / nullable): `SegmentFileEntry` for `data/processed/<name>` when enabled.
+    *   Each `SegmentFileEntry` carries `name` (filename with `.flac` or `.wav`), `sample_rate_hz` (`>= 1`), `channels` (`>= 1`), `frames` (`>= 1`), `size_bytes` (`>= 1`, empty files are never promoted), and `sha256` (64 lowercase hex digits).
+
+## 5. Compatibility (B-2)
+
+Each line is an independent JSON object. Within major version `1`, readers in both Python and Rust ignore unknown fields at every level (`SegmentJournalEntry`, `files`, and each `SegmentFileEntry`) and refuse only `v > 1`. Both languages validate `valid_unknown_top_level_field.json` and `valid_unknown_nested_field.json`.
