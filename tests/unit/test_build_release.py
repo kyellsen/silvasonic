@@ -26,6 +26,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -601,3 +602,117 @@ class TestCiReleaseJobAndJustfile:
         text = _JUSTFILE.read_text(encoding="utf-8")
         assert "release-local" in text
         assert "scripts/build_release.py" in text
+
+    def test_r6_f2_refuses_native_build_for_non_host_arch_without_invoking_cargo(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review-6 F-2: native cargo build refuses --arch != host arch without running cargo."""
+        host_arch = build_release._default_arch()
+        other_arch = "arm64" if host_arch == "amd64" else "amd64"
+
+        cargo_called = False
+
+        def _forbid_cargo(*args: Any, **kwargs: Any) -> Any:
+            nonlocal cargo_called
+            cmd = args[0] if args else kwargs.get("args", [])
+            if isinstance(cmd, list) and cmd and cmd[0] == "cargo":
+                cargo_called = True
+                raise AssertionError(f"cargo must not be invoked for mismatched arch: {cmd}")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(build_release.subprocess, "run", _forbid_cargo)
+        monkeypatch.setattr(build_release, "resolve_commit", lambda *_a, **_kw: "a" * 40)
+
+        code = build_release.main(
+            [
+                "--arch",
+                other_arch,
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--allow-missing-r2a-units",
+            ]
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert code == 1, out
+        assert out["ok"] is False
+        assert not cargo_called
+        assert other_arch in out["error"]
+        assert (
+            not list((tmp_path / "out").glob("*.tar.zst")) if (tmp_path / "out").exists() else True
+        )
+
+        # justfile release-local must not hardcode --arch amd64 so arm64 hosts do not mislabel.
+        just_lines = _JUSTFILE.read_text(encoding="utf-8").splitlines()
+        rl_idx = next(i for i, ln in enumerate(just_lines) if ln.startswith("release-local"))
+        rl_body = "\n".join(just_lines[rl_idx : rl_idx + 3])
+        assert "--arch amd64" not in rl_body, rl_body
+
+    def test_r6_f2_package_and_abi_check_refuse_mismatched_elf_architecture(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-6 F-2: package_release and verify_debian13_abi validate ELF e_machine."""
+        repo, _ = _make_fake_repo(tmp_path)
+
+        def _minimal_elf(e_machine: int) -> bytes:
+            # 64-bit little-endian ELF header (EI_CLASS=2, EI_DATA=1, EI_VERSION=1, e_machine at 18)
+            header = bytearray(64)
+            header[0:4] = b"\x7fELF"
+            header[4] = 2
+            header[5] = 1
+            header[6] = 1
+            struct.pack_into("<H", header, 18, e_machine)
+            return bytes(header)
+
+        x86_bin = tmp_path / "recorder-x86_64"
+        x86_bin.write_bytes(_minimal_elf(62))
+        x86_bin.chmod(0o755)
+        arm_bin = tmp_path / "recorder-aarch64"
+        arm_bin.write_bytes(_minimal_elf(183))
+        arm_bin.chmod(0o755)
+
+        out_bad_arm = tmp_path / "out-bad-arm"
+        with pytest.raises(build_release.ReleaseBuildError, match=r"architecture|aarch64|x86_64"):
+            build_release.package_release(
+                repo_root=repo,
+                binary_path=x86_bin,
+                arch="arm64",
+                commit="a" * 40,
+                output_dir=out_bad_arm,
+                built_at="2026-12-10T12:00:00Z",
+            )
+        assert not out_bad_arm.exists() or not list(out_bad_arm.iterdir())
+
+        out_bad_x86 = tmp_path / "out-bad-x86"
+        with pytest.raises(build_release.ReleaseBuildError, match=r"architecture|aarch64|x86_64"):
+            build_release.package_release(
+                repo_root=repo,
+                binary_path=arm_bin,
+                arch="amd64",
+                commit="a" * 40,
+                output_dir=out_bad_x86,
+                built_at="2026-12-10T12:00:00Z",
+            )
+        assert not out_bad_x86.exists() or not list(out_bad_x86.iterdir())
+
+        with pytest.raises(build_release.ReleaseBuildError, match=r"architecture|aarch64|x86_64"):
+            build_release.verify_debian13_abi(x86_bin, expected_arch="arm64")
+
+        # Matching ELF architectures still package cleanly.
+        res_x86 = build_release.package_release(
+            repo_root=repo,
+            binary_path=x86_bin,
+            arch="amd64",
+            commit="a" * 40,
+            output_dir=tmp_path / "out-good-x86",
+            built_at="2026-12-10T12:00:00Z",
+        )
+        assert res_x86.tarball_path.is_file()
+        res_arm = build_release.package_release(
+            repo_root=repo,
+            binary_path=arm_bin,
+            arch="arm64",
+            commit="a" * 40,
+            output_dir=tmp_path / "out-good-arm",
+            built_at="2026-12-10T12:00:00Z",
+        )
+        assert res_arm.tarball_path.is_file()
