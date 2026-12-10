@@ -262,6 +262,7 @@ impl PipelineOutcome {
 struct WriterError {
     stream: Option<&'static str>,
     message: String,
+    internal: bool,
 }
 
 impl WriterError {
@@ -269,6 +270,7 @@ impl WriterError {
         Self {
             stream: Some(stream),
             message,
+            internal: false,
         }
     }
 
@@ -276,6 +278,15 @@ impl WriterError {
         Self {
             stream: None,
             message,
+            internal: false,
+        }
+    }
+
+    fn internal(message: String) -> Self {
+        Self {
+            stream: None,
+            message,
+            internal: true,
         }
     }
 }
@@ -604,7 +615,7 @@ impl StreamWriter {
         status: Arc<StatusTracker>,
         journal_acc: Arc<Mutex<SegmentJournalAccumulator>>,
         written_frames: Arc<AtomicU64>,
-    ) -> Self {
+    ) -> Result<Self, WriterError> {
         let rename_fn: Option<RenameFn> = if injected_fault == Some(WriterFaultKind::RenameFailed) {
             Some(Arc::new(|_src, _dst| {
                 Err(std::io::Error::other("injected rename failure"))
@@ -614,7 +625,7 @@ impl StreamWriter {
         };
         let mover_run_id = run_id.clone();
         let fail_spawn = injected_fault == Some(WriterFaultKind::MoverSpawnFailed);
-        let mover = DurableMover::with_hooks_spawn_fault(
+        let mover = DurableMover::try_with_hooks_spawn_fault(
             stream_name,
             sync_fn,
             rename_fn,
@@ -655,9 +666,12 @@ impl StreamWriter {
                 }
             })),
             fail_spawn,
-        );
+        )
+        .map_err(|e| {
+            WriterError::internal(format!("failed to spawn {stream_name} mover thread: {e}"))
+        })?;
 
-        Self {
+        Ok(Self {
             stream_name,
             sample_rate_hz,
             channels,
@@ -679,7 +693,7 @@ impl StreamWriter {
             injected_fault,
             s24_scratch: Vec::new(),
             written_frames,
-        }
+        })
     }
 
     fn enqueue_skip(&self, seq: u64) {
@@ -1389,6 +1403,10 @@ pub fn run_pipeline_session_with_options(
     // CleanStop (or allow an in-process restart/rescue) if the writer thread could not be
     // joined within the bounded stop deadline (N-8, A-2).
     if let Some(Err(err)) = writer_res {
+        if err.internal {
+            logging::error("pipeline.internal_error", &[("error", json!(err.message))]);
+            return PipelineOutcome::InternalError(err.message);
+        }
         if let Some(stream) = err.stream {
             logging::error(
                 "pipeline.writer_failed",
@@ -1629,7 +1647,7 @@ fn run_writer_loop_with_opts(
             Arc::clone(status),
             Arc::clone(&journal_acc),
             Arc::clone(&written_frames),
-        ))
+        )?)
     } else {
         None
     };
@@ -1667,7 +1685,7 @@ fn run_writer_loop_with_opts(
             Arc::clone(status),
             Arc::clone(&journal_acc),
             written_frames,
-        ))
+        )?)
     } else {
         None
     };
