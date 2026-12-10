@@ -125,6 +125,17 @@ pub fn create_sample_ring_with_stride(
     )
 }
 
+fn sub_pending_gap_samples(counter: &AtomicU64, amount: u64) {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(amount);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 impl SampleProducer {
     pub fn slots(&self) -> usize {
         match &self.samples {
@@ -143,7 +154,12 @@ impl SampleProducer {
 
     fn flush_pending_overflow(&mut self) {
         if let Some(ev) = self.pending_overflow.take() {
-            self.emit_gap(ev);
+            // `ev.lost_samples` was already counted in `pending_gap_samples` on drop
+            // so consumer lag sees unflushed overflow with zero flicker or double-count.
+            // Only subtract if the gap queue is full and the event cannot be delivered.
+            if self.gaps.push(ev).is_err() {
+                sub_pending_gap_samples(&self.metrics.pending_gap_samples, ev.lost_samples);
+            }
         }
     }
 
@@ -155,9 +171,12 @@ impl SampleProducer {
         self.metrics
             .dropped_samples
             .fetch_add(dropped_u64, Ordering::Relaxed);
-        match self.pending_overflow {
+        let added = match self.pending_overflow {
             Some(ref mut ev) if ev.at_sample == self.pushed_samples => {
-                ev.lost_samples = ev.lost_samples.saturating_add(dropped_u64);
+                let next = ev.lost_samples.saturating_add(dropped_u64);
+                let delta = next - ev.lost_samples;
+                ev.lost_samples = next;
+                delta
             }
             _ => {
                 self.flush_pending_overflow();
@@ -166,7 +185,13 @@ impl SampleProducer {
                     lost_samples: dropped_u64,
                     kind: GapKind::RingOverflow,
                 });
+                dropped_u64
             }
+        };
+        if added > 0 {
+            self.metrics
+                .pending_gap_samples
+                .fetch_add(added, Ordering::Release);
         }
     }
 
@@ -293,19 +318,7 @@ impl SampleConsumer {
     }
 
     pub fn ack_gap_processed(&self, lost_samples: u64) {
-        let mut cur = self.metrics.pending_gap_samples.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_sub(lost_samples);
-            match self.metrics.pending_gap_samples.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        sub_pending_gap_samples(&self.metrics.pending_gap_samples, lost_samples);
     }
 
     pub fn pending_gap_samples(&self) -> u64 {
