@@ -9,10 +9,11 @@ import httpx
 import pytest
 from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
-from silvasonic.core.database.models import Microphone, SettingsSection
+from silvasonic.core.database.models import Detection, Microphone, SettingsSection
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.test_utils.analysis_models import TEST_MODEL_ID, add_test_model, other_test_model
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ._factories import T0, Station, detection, microphone, recording, species
@@ -23,6 +24,7 @@ TIMELINE = "/api/v1/stats/detections/timeline"
 HEATMAP = "/api/v1/stats/detections/heatmap"
 CONFIDENCE = "/api/v1/stats/detections/confidence"
 SUMMARY = "/api/v1/stats/summary"
+CATEGORIES = "/api/v1/stats/categories"
 
 
 @dataclass
@@ -394,7 +396,7 @@ class TestMinConfidence:
 
     async def test_inside_a_band_is_refused(self, client: httpx.AsyncClient) -> None:
         """0.75 lies inside band 7: refused, not rounded."""
-        for path in (SUMMARY, TIMELINE, HEATMAP):
+        for path in (SUMMARY, CATEGORIES, TIMELINE, HEATMAP):
             params: dict[str, Any] = {"min_confidence": 0.75, "bucket": "day"}
             response = await client.get(path, params=params)
             assert response.status_code == 422, path
@@ -454,7 +456,7 @@ class TestModels:
             detection(rec, blackbird, 1.0),
             detection(rec, blackbird, 1.0, model_id=newer),
         )
-        for path in (SUMMARY, TIMELINE, HEATMAP, CONFIDENCE):
+        for path in (SUMMARY, CATEGORIES, TIMELINE, HEATMAP, CONFIDENCE):
             response = await client.get(path, params={"bucket": "day"})
             assert response.status_code == 422, path
             error = response.json()["errors"][0]
@@ -463,10 +465,203 @@ class TestModels:
         for model in (TEST_MODEL_ID, newer):
             summary = await _get(client, SUMMARY, model_id=model)
             assert (summary["detection_count"], summary["new_species_count"]) == (1, 1)
+            categories = await _get(client, CATEGORIES, model_id=model)
+            assert [item["detection_count"] for item in categories["items"]] == [1]
             body = await _get(client, HEATMAP, model_id=model)
             assert [cell["detection_count"] for cell in body["items"]] == [1]
             bands = await _get(client, CONFIDENCE, model_id=model)
             assert sum(band["detection_count"] for band in bands["items"]) == 1
+
+
+@pytest.mark.integration
+class TestCategoryStats:
+    """Detection and distinct-class figures per species category (GET /stats/categories)."""
+
+    async def test_empty(self, client: httpx.AsyncClient) -> None:
+        """An empty station answers with an empty items list."""
+        assert await _get(client, CATEGORIES) == {"items": []}
+
+    async def test_three_categories_order_record_type_and_validation(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Counts, record_type and validation in SpeciesCategory order, reading rollups only."""
+        mic = microphone()
+        # Deliberately seed out of SpeciesCategory order: environment, insect, bird.
+        engine = species(
+            "Engine", {"en": "Engine"}, category="environment", record_type="sound_class"
+        )
+        siren = species("Siren", {"en": "Siren"}, category="environment", record_type="sound_class")
+        cricket = species("Gryllus campestris", {"en": "Field Cricket"}, category="insect")
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        robin = species("Erithacus rubecula", {"en": "European Robin"}, category="bird")
+        rec = recording(mic, T0)
+        await station.add(mic, engine, siren, cricket, blackbird, robin)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, engine, 0.5, confidence=0.8),
+            detection(rec, engine, 1.5, confidence=0.9),
+            detection(rec, siren, 2.5, confidence=0.7),
+            detection(rec, cricket, 3.0, confidence=0.6),
+            detection(rec, cricket, 4.0, confidence=0.8),
+            detection(rec, blackbird, 5.0, confidence=0.9),
+            detection(rec, blackbird, 6.0, confidence=0.8, review_state="rejected"),
+            detection(rec, blackbird, 7.0, confidence=0.7),
+            detection(rec, robin, 8.0, confidence=0.85),
+        )
+        expected = {
+            "items": [
+                {
+                    "category": "bird",
+                    "record_type": "species",
+                    "detection_count": 4,
+                    "species_count": 2,
+                    "validation": "benchmarked",
+                },
+                {
+                    "category": "insect",
+                    "record_type": "species",
+                    "detection_count": 2,
+                    "species_count": 1,
+                    "validation": "unvalidated",
+                },
+                {
+                    "category": "environment",
+                    "record_type": "sound_class",
+                    "detection_count": 3,
+                    "species_count": 2,
+                    "validation": "unvalidated",
+                },
+            ]
+        }
+        assert await _get(client, CATEGORIES) == expected
+        # Retention deletes rows from ``detections``; the rollups still answer the same.
+        async with AsyncSession(station.engine) as session:
+            await session.execute(delete(Detection))
+            await session.commit()
+        assert await _get(client, CATEGORIES) == expected
+
+    async def test_window_cuts_out_category_and_sum_matches_summary(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """A window omits categories without detections in it and agrees with /stats/summary."""
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        cricket = species("Gryllus campestris", {"en": "Field Cricket"}, category="insect")
+        engine = species(
+            "Engine", {"en": "Engine"}, category="environment", record_type="sound_class"
+        )
+        rec_day1_early = recording(mic, T0)
+        rec_day1_later = recording(mic, T0 + timedelta(hours=2))
+        rec_day2 = recording(mic, T0 + timedelta(days=1))
+        await station.add(mic, blackbird, cricket, engine)
+        await station.add(rec_day1_early, rec_day1_later, rec_day2)
+        await station.detect(
+            detection(rec_day1_early, blackbird, 1.0, confidence=0.9),
+            detection(rec_day1_early, blackbird, 4.0, confidence=0.8),
+            detection(rec_day1_later, cricket, 2.0, confidence=0.7),
+            detection(rec_day2, engine, 1.0, confidence=0.85),
+        )
+
+        window = {"from": "2026-11-09T06:00:00Z", "to": "2026-11-10T00:00:00Z"}
+        body = await _get(client, CATEGORIES, **window)
+        assert [item["category"] for item in body["items"]] == ["bird", "insect"]
+        summary = await _get(client, SUMMARY, **window)
+        assert sum(item["detection_count"] for item in body["items"]) == summary["detection_count"]
+
+        all_time = await _get(client, CATEGORIES)
+        all_summary = await _get(client, SUMMARY)
+        assert (
+            sum(item["detection_count"] for item in all_time["items"])
+            == all_summary["detection_count"]
+        )
+
+    async def test_min_confidence_narrows_and_refuses_non_tenth(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """``min_confidence=0.5`` narrows counts; ``0.55`` is refused like /stats/summary."""
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        robin = species("Erithacus rubecula", {"en": "European Robin"}, category="bird")
+        cricket = species("Gryllus campestris", {"en": "Field Cricket"}, category="insect")
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird, robin, cricket)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0, confidence=0.8),
+            detection(rec, blackbird, 3.0, confidence=0.5),
+            detection(rec, robin, 5.0, confidence=0.45),
+            detection(rec, cricket, 7.0, confidence=0.35),
+        )
+
+        narrowed = await _get(client, CATEGORIES, min_confidence=0.5)
+        assert narrowed == {
+            "items": [
+                {
+                    "category": "bird",
+                    "record_type": "species",
+                    "detection_count": 2,
+                    "species_count": 1,
+                    "validation": "benchmarked",
+                }
+            ]
+        }
+
+        summary_refused = await client.get(SUMMARY, params={"min_confidence": 0.55})
+        categories_refused = await client.get(CATEGORIES, params={"min_confidence": 0.55})
+        assert categories_refused.status_code == summary_refused.status_code == 422
+        assert categories_refused.json()["errors"] == summary_refused.json()["errors"]
+
+    async def test_two_models_matches_summary(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Two models of one analyzer are refused like /stats/summary; two analyzers merge."""
+        newer, bats_model = await _register(
+            station,
+            other_test_model("2.0"),
+            other_test_model("bats-1").model_copy(update={"analyzer": "bats"}),
+        )
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        pipistrelle = species("Pipistrellus pipistrellus", {"en": "Pipistrelle"}, category="bat")
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird, pipistrelle)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0),
+            detection(rec, blackbird, 2.0, model_id=newer),
+            detection(rec, pipistrelle, 3.0, analyzer="bats", model_id=bats_model),
+        )
+
+        summary_refused = await client.get(SUMMARY)
+        categories_refused = await client.get(CATEGORIES)
+        assert categories_refused.status_code == summary_refused.status_code == 422
+        assert categories_refused.json()["errors"] == summary_refused.json()["errors"]
+
+        # Choosing one model of birdnet alongside bats answers 200 for both endpoints.
+        chosen = await _get(client, CATEGORIES, model_id=f"{newer},{bats_model}")
+        chosen_summary = await _get(client, SUMMARY, model_id=f"{newer},{bats_model}")
+        assert [item["category"] for item in chosen["items"]] == ["bird", "bat"]
+        assert (
+            sum(item["detection_count"] for item in chosen["items"])
+            == chosen_summary["detection_count"]
+        )
+
+    @pytest.mark.parametrize(
+        ("params", "pointer", "code"),
+        [
+            ({"from": "2026-11-10T00:30:00Z"}, "from", "not_on_hour"),
+            ({"to": "2026-11-10T00:00:01Z"}, "to", "not_on_hour"),
+            ({"from": "2026-11-10T06:00:00Z", "to": "2026-11-09T06:00:00Z"}, "to", "out_of_range"),
+        ],
+    )
+    async def test_invalid_window_matches_summary(
+        self, client: httpx.AsyncClient, params: dict[str, Any], pointer: str, code: str
+    ) -> None:
+        """Window checks reuse /stats/summary's rules."""
+        response = await client.get(CATEGORIES, params=params)
+        assert response.status_code == 422
+        assert response.json()["errors"][0]["pointer"] == pointer
+        assert response.json()["errors"][0]["code"] == code
 
 
 @pytest.mark.integration
