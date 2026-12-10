@@ -249,9 +249,8 @@ fn read_magic4(path: &Path) -> [u8; 4] {
     magic
 }
 
-fn file_mtime_unix_s(path: &Path) -> f64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
+fn meta_mtime_unix_s(meta: &fs::Metadata) -> f64 {
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs_f64())
@@ -416,7 +415,7 @@ fn move_to_recovered(
 
 #[allow(clippy::too_many_arguments)]
 fn derive_rescued_target_name(
-    orig_path: &Path,
+    orig_mtime_s: f64,
     file_name: &str,
     valid_xattr: Option<&str>,
     format: OutputFormat,
@@ -458,10 +457,7 @@ fn derive_rescued_target_name(
     } else if let Some(&cached) = shared_stamps.get(&key) {
         cached
     } else {
-        let start = tag_start.unwrap_or_else(|| {
-            let mtime = file_mtime_unix_s(orig_path);
-            (mtime - audio_dur_s).round() as i64
-        });
+        let start = tag_start.unwrap_or_else(|| (orig_mtime_s - audio_dur_s).round() as i64);
         // Unknown capture-time clock sync fails closed as `_unsynced` (C-5):
         // never label an orphan by the rescue-time host clock state.
         let synced = tag_synced.unwrap_or(false);
@@ -665,6 +661,8 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
             if !meta.is_file() {
                 continue;
             }
+            // Capture mtime before any in-place WAV header patch can mutate it (rev3-F3).
+            let orig_mtime_s = meta_mtime_unix_s(&meta);
 
             let valid_xattr = match get_target_xattr(&path) {
                 Some(target_name) if orphan_matches_target(&file_name, &target_name) => {
@@ -689,7 +687,7 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                 match verify_or_rescue_flac(&path, &tmp_rescued, 5) {
                     Ok(FlacRescueResult::AlreadyValid { info, frames }) => {
                         if let Some(target_name) = derive_rescued_target_name(
-                            &path,
+                            orig_mtime_s,
                             &file_name,
                             valid_xattr.as_deref(),
                             OutputFormat::Flac,
@@ -738,7 +736,7 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                     }
                     Ok(FlacRescueResult::Reencoded { info, frames }) => {
                         if let Some(target_name) = derive_rescued_target_name(
-                            &path,
+                            orig_mtime_s,
                             &file_name,
                             valid_xattr.as_deref(),
                             OutputFormat::Flac,
@@ -799,7 +797,7 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
             } else if &magic == b"RIFF" {
                 if let Some((sr, frames)) = finalize_partial_wav(&path) {
                     if let Some(target_name) = derive_rescued_target_name(
-                        &path,
+                        orig_mtime_s,
                         &file_name,
                         valid_xattr.as_deref(),
                         OutputFormat::Wav,
