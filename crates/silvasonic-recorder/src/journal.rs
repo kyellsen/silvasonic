@@ -586,9 +586,10 @@ pub fn reconcile_journal_for_segment(workspace: &Path, filename: &str) -> Result
         let content = fs::read_to_string(&jpath)
             .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
         let mut out_lines: Vec<String> = Vec::new();
-        let mut modified = false;
+        // Drop any unterminated truncated crash tail (Finding 4 / B-7) instead of cementing it.
+        let mut modified = !content.is_empty() && !content.ends_with('\n');
 
-        for raw_line in content.lines() {
+        for raw_line in complete_journal_lines(&content) {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 continue;
