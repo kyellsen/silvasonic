@@ -503,6 +503,49 @@ class TestApiTokensAndScopes:
             assert principal.owner_type == "station"
             assert principal.role == "viewer"
 
+    async def test_create_personal_token_enforces_name_max_length_and_active_owner(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+    ) -> None:
+        """create_personal_token refuses names > 100 chars and inactive owners (Review F5)."""
+        _, _, writers = db_pair
+        active_user = await _add_user(
+            writers,
+            username="tok_active",
+            password="fake-token-owner-pass-2026",
+            role="operator",
+            active=True,
+        )
+        inactive_user = await _add_user(
+            writers,
+            username="tok_inactive",
+            password="fake-token-owner-pass-2026",
+            role="operator",
+            active=False,
+        )
+
+        async with write(writers) as db:
+            # Exact 100-char boundary passes.
+            row, _ = create_personal_token(db, active_user, name="x" * 100, role="viewer", now=T0)
+            assert len(row.name) == 100
+
+            # 101-char name is refused with 422 validation_failed (/name, too_long).
+            with pytest.raises(ApiError) as long_exc:
+                create_personal_token(db, active_user, name="x" * 101, role="viewer", now=T0)
+            assert long_exc.value.status == 422
+            assert long_exc.value.code == "validation_failed"
+            assert long_exc.value.errors
+            assert (long_exc.value.errors[0].pointer, long_exc.value.errors[0].code) == (
+                "/name",
+                "too_long",
+            )
+
+            # Inactive owner is refused with 403 forbidden.
+            with pytest.raises(ApiError) as inactive_exc:
+                create_personal_token(db, inactive_user, name="valid-name", role="viewer", now=T0)
+            assert inactive_exc.value.status == 403
+            assert inactive_exc.value.code == "forbidden"
+
 
 @pytest.mark.integration
 class TestPasswordChangeAndResetAtomicity:
