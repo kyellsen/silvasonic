@@ -29,9 +29,9 @@ Full field types, defaults, and bounds live in the generated schema; this sectio
     *   `usb_serial`: matches sysfs USB vendor ID, product ID, and serial number (`alsa_subdevice` defaults to `0`).
     *   `usb_port`: matches sysfs USB vendor ID, product ID, and physical USB bus path (for microphones without a unique serial).
     *   `alsa`: explicit ALSA capture device string (for non-USB cards and loopback/CI test rigs).
-*   **`audio`, `processing`, `stream`**: Reuse the exact `AudioConfig`, `ProcessingConfig`, and `StreamConfig` sections of `RecorderRuntimeConfig` ([ADR-0016](../../adr/0016-hybrid-yaml-db-profiles.md)).
+*   **`audio`, `processing`, `stream`**: Reuse the exact `AudioConfig`, `ProcessingConfig`, and `StreamConfig` sections of `RecorderRuntimeConfig` ([ADR-0016](../../adr/0016-hybrid-yaml-db-profiles.md)), with `stream.segment_duration_s` capped at `1..60` s so every segment leaves at least 30 s of stall/write headroom inside `silvasonic-recorder@.service`'s `WatchdogSec=90s`.
 *   **`output_format` & `flac_compression_level`**: Choose between `"wav"` (current baseline) and `"flac"` (Rust Recorder / ADR-0051 proposed FLAC-first storage).
-*   **Operational intervals** (`heartbeat_interval_s`, `ring_buffer_s`, `watchdog_stall_timeout_s`, `log_startup_s`, `log_summary_interval_s`): Optional fields carrying the defaults previously passed via `SILVASONIC_RECORDER_*` environment variables.
+*   **Operational intervals & watchdog invariant (K-07)** (`heartbeat_interval_s`, `ring_buffer_s`, `watchdog_stall_timeout_s`, `log_startup_s`, `log_summary_interval_s`): Optional fields carrying the defaults previously passed via `SILVASONIC_RECORDER_*` environment variables. `watchdog_stall_timeout_s` is bounded to `30..90` s (never exceeding systemd's `WatchdogSec=90s` ceiling) and **must satisfy `watchdog_stall_timeout_s >= stream.segment_duration_s + 10.0`** (K-07; enforced by Pydantic's model validator and required in Rust consumers because JSON Schema cannot express cross-field arithmetic). Any future profile needing `segment_duration_s > 60` s requires a per-instance systemd drop-in raising `WatchdogSec`.
 
 ## 4. Compatibility
 

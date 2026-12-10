@@ -9,9 +9,9 @@ the udev-started Recorder unit without database or network access.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from silvasonic.core.schemas.microphones import AudioConfig, ProcessingConfig, StreamConfig
 
 #: Valid stable hardware/instance ID matching ``status_dir_name`` in ``runtime_status``.
@@ -36,6 +36,29 @@ ALSA_DEVICE_PATTERN = (
 
 #: Local audio segment container format.
 RecorderOutputFormat = Literal["wav", "flac"]
+
+#: Minimum headroom (s) between one segment and the stall timeout (K-07).
+STALL_LATENCY_MARGIN_S: float = 10.0
+
+#: Maximum segment duration (s) that leaves >= 30 s headroom inside systemd WatchdogSec=90s.
+MAX_SEGMENT_DURATION_S: int = 60
+
+#: Hard ceiling (s) matching systemd WatchdogSec=90s on silvasonic-recorder@.service (ADR-0042).
+SYSTEMD_WATCHDOG_S: float = 90.0
+
+
+class RecorderStreamConfig(StreamConfig):
+    """Stream settings for native RecorderConfig bounded to fit inside systemd WatchdogSec=90s."""
+
+    segment_duration_s: int = Field(
+        default=10,
+        ge=1,
+        le=MAX_SEGMENT_DURATION_S,
+        description=(
+            "File rotation interval in seconds (1-60 s; bounded so one segment plus stall "
+            "headroom fits inside systemd WatchdogSec=90s)"
+        ),
+    )
 
 
 class RecorderRuntimeConfig(BaseModel):
@@ -170,7 +193,9 @@ class RecorderConfig(BaseModel):
     processing: ProcessingConfig = Field(
         default_factory=ProcessingConfig, description="DSP settings"
     )
-    stream: StreamConfig = Field(default_factory=StreamConfig, description="Output stream settings")
+    stream: RecorderStreamConfig = Field(
+        default_factory=RecorderStreamConfig, description="Output stream settings"
+    )
     output_format: RecorderOutputFormat = Field(
         default="wav",
         description="Audio container format written to local segment files",
@@ -197,9 +222,12 @@ class RecorderConfig(BaseModel):
     watchdog_stall_timeout_s: float = Field(
         default=60.0,
         ge=30.0,
-        le=300.0,
+        le=SYSTEMD_WATCHDOG_S,
         allow_inf_nan=False,
-        description="Seconds without a segment promotion before declaring a capture stall",
+        description=(
+            "Seconds without a segment promotion before declaring a capture stall "
+            "(30-90 s, matching WatchdogSec=90s; must be >= stream.segment_duration_s + 10 s, K-07)"
+        ),
     )
     log_startup_s: float = Field(
         default=300.0,
@@ -215,3 +243,16 @@ class RecorderConfig(BaseModel):
         allow_inf_nan=False,
         description="Interval in seconds between steady-state summary log entries",
     )
+
+    @model_validator(mode="after")
+    def _watchdog_covers_segment(self) -> Self:
+        """Ensure watchdog_stall_timeout_s covers one full segment plus latency margin (K-07)."""
+        floor_s = self.stream.segment_duration_s + STALL_LATENCY_MARGIN_S
+        if self.watchdog_stall_timeout_s < floor_s:
+            msg = (
+                f"watchdog_stall_timeout_s ({self.watchdog_stall_timeout_s}s) must be >= "
+                f"stream.segment_duration_s + {STALL_LATENCY_MARGIN_S:g}s ({floor_s:g}s) "
+                "to avoid K-07 stall-restart loops"
+            )
+            raise ValueError(msg)
+        return self

@@ -157,8 +157,8 @@
       "title": "ProcessingConfig",
       "type": "object"
     },
-    "StreamConfig": {
-      "description": "Stream splitting configuration.",
+    "RecorderStreamConfig": {
+      "description": "Stream settings for native RecorderConfig bounded to fit inside systemd WatchdogSec=90s.",
       "properties": {
         "raw_enabled": {
           "default": true,
@@ -180,13 +180,14 @@
         },
         "segment_duration_s": {
           "default": 10,
-          "description": "File rotation interval in seconds",
-          "exclusiveMinimum": 0,
+          "description": "File rotation interval in seconds (1-60 s; bounded so one segment plus stall headroom fits inside systemd WatchdogSec=90s)",
+          "maximum": 60,
+          "minimum": 1,
           "title": "Segment Duration S",
           "type": "integer"
         }
       },
-      "title": "StreamConfig",
+      "title": "RecorderStreamConfig",
       "type": "object"
     },
     "UsbPortSelector": {
@@ -345,7 +346,7 @@
       "description": "DSP settings"
     },
     "stream": {
-      "$ref": "#/$defs/StreamConfig",
+      "$ref": "#/$defs/RecorderStreamConfig",
       "description": "Output stream settings"
     },
     "output_format": {
@@ -384,8 +385,8 @@
     },
     "watchdog_stall_timeout_s": {
       "default": 60.0,
-      "description": "Seconds without a segment promotion before declaring a capture stall",
-      "maximum": 300.0,
+      "description": "Seconds without a segment promotion before declaring a capture stall (30-90 s, matching WatchdogSec=90s; must be >= stream.segment_duration_s + 10 s, K-07)",
+      "maximum": 90.0,
       "minimum": 30.0,
       "title": "Watchdog Stall Timeout S",
       "type": "number"

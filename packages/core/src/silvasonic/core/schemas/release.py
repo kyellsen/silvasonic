@@ -31,7 +31,8 @@ ArtifactKind = Literal[
 ]
 
 #: Semantic version string (MAJOR.MINOR.PATCH with optional pre-release/build metadata).
-SEMVER_PATTERN = r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+#: Uses ASCII [0-9] rather than \d for Python/Rust/ECMA-262 JSON Schema parity.
+SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 
 #: Full 40-character lowercase Git commit SHA-1.
 COMMIT_SHA_PATTERN = r"^[0-9a-f]{40}$"
@@ -84,8 +85,11 @@ class ModelAsset(BaseModel):
         description="Target path relative to <data_root>/models/",
     )
     source_url: str = Field(
-        pattern=r"^https://.+",
-        description="Pinned HTTPS URL fetched during station installation",
+        pattern=r"^https://[!-~]+$",
+        description=(
+            "Pinned HTTPS URL fetched during station installation "
+            "(printable ASCII without whitespace or newlines)"
+        ),
     )
     size_bytes: int = Field(ge=1, description="Expected downloaded file size in bytes")
     sha256: str = Field(
