@@ -991,3 +991,185 @@ fn n5_measure_config_change_audio_gap_with_default_2s_poll() {
         "in-process reload audio gap must stay well below systemd restart delay (2 s), got {audio_gap_s:.3}s"
     );
 }
+
+#[test]
+fn finding5_check_config_and_live_run_both_reject_overflowing_segment_duration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F5F5";
+    let serial = "00000000F5F5";
+    create_fake_usb_card(&sysfs, 0, "1-5.1", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "f5-ws", serial, 0.0, 10.0),
+    );
+
+    let mut bad_cfg = make_usb_config(id, 2, "f5-ws", serial, 0.0, 10.0);
+    bad_cfg["stream"]["segment_duration_s"] = json!(5_000_000_000u64);
+    let bad_path = tmp.path().join("bad_u32.json");
+    write_atomic_json(&bad_path, &bad_cfg);
+
+    // 1. check-config MUST reject segment_duration_s > u32::MAX (parity with run, N-5).
+    let chk = Command::new(bin_path())
+        .args(["check-config", "--instance", id, bad_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        chk.status.code(),
+        Some(1),
+        "check-config must reject segment_duration_s > u32::MAX, got: {}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    let chk_json: Value = serde_json::from_slice(&chk.stdout).unwrap();
+    assert_eq!(chk_json["ok"], false);
+
+    // 2. Active recording MUST NOT be stopped when bad_cfg is written atomically.
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(1)
+                && r.segments_promoted >= 1
+        })
+    });
+
+    write_atomic_json(&cfg_path, &bad_cfg);
+    let after = wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.reason == Some(RecorderStatusReason::ConfigRejected))
+    });
+    let rec = after.recorder.unwrap();
+    assert_eq!(
+        rec.state,
+        RecorderState::Recording,
+        "bad segment_duration_s must NEVER stop active recording"
+    );
+    assert_eq!(rec.config_revision, Some(1));
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn finding7_duplicate_same_instance_run_refuses_without_corrupting_live_status_or_start_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F7F7";
+    let serial = "00000000F7F7";
+    create_fake_usb_card(&sysfs, 0, "1-7.1", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "f7-ws", serial, 0.0, 10.0),
+    );
+
+    let mut live = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.start_count == 1)
+    });
+
+    // Launch duplicate process with the EXACT SAME --instance while first is live!
+    let dup = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+        .output()
+        .unwrap();
+    assert_eq!(
+        dup.status.code(),
+        Some(2),
+        "duplicate same-instance run must refuse with exit 2"
+    );
+
+    // Live instance's start_count and status.json MUST be untouched!
+    let sc_disk = silvasonic_recorder::status::read_start_count(&runtime, id);
+    assert_eq!(
+        sc_disk, 1,
+        "duplicate same-instance run corrupted live start_count to {sc_disk}"
+    );
+    let live_doc = read_status(&runtime, id).unwrap();
+    let live_rec = live_doc.recorder.unwrap();
+    assert_eq!(
+        live_rec.state,
+        RecorderState::Recording,
+        "duplicate same-instance run overwrote live status.json: {live_rec:?}"
+    );
+    assert_eq!(live_rec.start_count, 1);
+
+    live.send_sigterm();
+    assert_eq!(
+        live.wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
