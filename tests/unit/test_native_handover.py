@@ -188,32 +188,34 @@ def _forbid_root_writes_below(monkeypatch: pytest.MonkeyPatch, data_root: Path) 
     monkeypatch.setattr(Path, "open", _w_path_open)
 
 
+def _forward_argv_for_harness(h: _HandoverHarness) -> list[str]:
+    return [
+        "--root",
+        str(h.root),
+        "--api-url",
+        h.api.url,
+        "--data-root",
+        h.data_root_host,
+        "--install-script",
+        str(_ROOT / "deploy" / "native" / "install.py"),
+        "--accept-script",
+        str(h.fake_accept),
+        "forward",
+        str(h.tarball),
+        "--microphone",
+        h.mic_id,
+        "--config",
+        str(h.config_src),
+        "--accept-window",
+        "0",
+        "--abort-after",
+        "5",
+    ]
+
+
 def _forward_args_for_harness(h: _HandoverHarness) -> Any:
     parser = handover.build_parser()
-    return parser.parse_args(
-        [
-            "--root",
-            str(h.root),
-            "--api-url",
-            h.api.url,
-            "--data-root",
-            h.data_root_host,
-            "--install-script",
-            str(_ROOT / "deploy" / "native" / "install.py"),
-            "--accept-script",
-            str(h.fake_accept),
-            "forward",
-            str(h.tarball),
-            "--microphone",
-            h.mic_id,
-            "--config",
-            str(h.config_src),
-            "--accept-window",
-            "0",
-            "--abort-after",
-            "5",
-        ]
-    )
+    return parser.parse_args(_forward_argv_for_harness(h))
 
 
 def _load_handover_module() -> Any:
@@ -1834,7 +1836,7 @@ class TestNativeHandover:
             h.close()
 
     def test_o1_step6_refuses_symlink_on_config_dir(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """O-1 (repro r1a): symlink at <data-root>/config is refused; target outside untouched."""
         h = _HandoverHarness(tmp_path)
@@ -1852,7 +1854,8 @@ class TestNativeHandover:
             )
             monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
-            code, out = handover.cmd_forward(_forward_args_for_harness(h))
+            code = handover.main(_forward_argv_for_harness(h))
+            out = json.loads(capsys.readouterr().out)
             assert code != 0, out
             assert out["ok"] is False
             assert out["failed_step"] == "place_config"
@@ -1867,7 +1870,7 @@ class TestNativeHandover:
             h.close()
 
     def test_o1_step6_refuses_symlink_on_config_recorder_dir(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """O-1: symlink at <data-root>/config/recorder is refused; target outside untouched."""
         h = _HandoverHarness(tmp_path)
@@ -1886,7 +1889,8 @@ class TestNativeHandover:
             )
             monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
-            code, out = handover.cmd_forward(_forward_args_for_harness(h))
+            code = handover.main(_forward_argv_for_harness(h))
+            out = json.loads(capsys.readouterr().out)
             assert code != 0, out
             assert out["ok"] is False
             assert out["failed_step"] == "place_config"
@@ -1901,7 +1905,7 @@ class TestNativeHandover:
             h.close()
 
     def test_o1_step6_refuses_symlink_at_temp_name_and_ignores_predictable_pid_symlink(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """O-1 (repro r1b + exact tmp symlink + target symlink): unpredictable exclusive tmp."""
         # 1. Repro r1b turned around: predictable .<id>.json.tmp.<pid> symlink is never followed.
@@ -1922,7 +1926,8 @@ class TestNativeHandover:
             )
             monkeypatch.setenv("PATH", f"{h1.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
-            code1, out1 = handover.cmd_forward(_forward_args_for_harness(h1))
+            code1 = handover.main(_forward_argv_for_harness(h1))
+            out1 = json.loads(capsys.readouterr().out)
             assert code1 == 0, out1
             assert chowned1 == []
             assert victim1.read_text(encoding="utf-8") == "root:SECRET-HASH:1\n"
@@ -1959,7 +1964,8 @@ class TestNativeHandover:
                 )
                 mp.setenv("PATH", f"{h2.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
-                code2, out2 = handover.cmd_forward(_forward_args_for_harness(h2))
+                code2 = handover.main(_forward_argv_for_harness(h2))
+                out2 = json.loads(capsys.readouterr().out)
             assert code2 != 0, out2
             assert out2["ok"] is False
             assert out2["failed_step"] == "place_config"
@@ -1990,7 +1996,8 @@ class TestNativeHandover:
                 )
                 mp.setenv("PATH", f"{h3.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
-                code3, out3 = handover.cmd_forward(_forward_args_for_harness(h3))
+                code3 = handover.main(_forward_argv_for_harness(h3))
+                out3 = json.loads(capsys.readouterr().out)
             assert code3 != 0, out3
             assert out3["ok"] is False
             assert out3["failed_step"] == "place_config"

@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import grp
 import hashlib
 import importlib
@@ -35,6 +36,7 @@ import platform
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -437,16 +439,226 @@ def _release_dir_matches_manifest(release_dir: Path, manifest: dict[str, Any]) -
     return True
 
 
-def _run_tool(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+_DATA_ROOT_MKDIR_HELPER = """
+import errno, json, os, stat, sys
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    data_root = req["data_root"]
+    rel_parts = req["rel_parts"]
+    dir_mode = int(req.get("mode", 0o755))
+
+    st_root = os.lstat(data_root)
+    if stat.S_ISLNK(st_root.st_mode):
+        raise RuntimeError(f"refusing symlink data root: {data_root}")
+    cur_fd = os.open(data_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    traversed = []
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\\x00" in part:
+                raise ValueError(f"invalid path component {part!r}")
+            joined = "/".join([*traversed, part])
+            try:
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+                )
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, dir_mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+                    )
+                except OSError as exc2:
+                    try:
+                        st2 = os.lstat(part, dir_fd=cur_fd)
+                        if stat.S_ISLNK(st2.st_mode):
+                            raise RuntimeError(
+                                f"refusing symlink component '{joined}' below data root"
+                            ) from exc2
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"refusing non-directory component '{joined}' below data root: {exc2}"
+                    ) from exc2
+                os.fchmod(next_fd, dir_mode)
+            except OSError as exc:
+                try:
+                    st = os.lstat(part, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink component '{joined}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(
+                        f"refusing non-directory or symlink component '{joined}' below data root"
+                    ) from exc
+                raise RuntimeError(f"cannot open '{joined}' below data root: {exc}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            traversed.append(part)
+    finally:
+        os.close(cur_fd)
+    print(json.dumps({"ok": True}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+
+def _run_tool(
+    cmd: list[str],
+    *,
+    check: bool = True,
+    input_text: str | None = None,
+    env_extra: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Run an external command resolved via ``PATH``."""
     exe = shutil.which(cmd[0])
     if exe is None:
         raise InstallerError(EXIT_ERROR, f"required command not found on PATH: {cmd[0]}")
-    proc = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, check=False)
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [exe, *cmd[1:]],
+        input=input_text,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
     if check and proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise InstallerError(EXIT_ERROR, f"command {' '.join(cmd)} failed: {detail}")
     return proc
+
+
+def _ensure_data_root_dir_as_owner(
+    data_root_dir: Path,
+    rel_parts: list[str],
+    owner: OwnerInfo,
+    *,
+    mode: int = 0o755,
+) -> None:
+    """Ensure ``data_root_dir / rel_parts`` exists strictly as ``owner`` (never as root)."""
+    try:
+        st_root = os.lstat(data_root_dir)
+    except OSError as exc:
+        raise InstallerError(EXIT_ERROR, f"cannot stat data root {data_root_dir}: {exc}") from exc
+    if stat.S_ISLNK(st_root.st_mode):
+        raise InstallerError(EXIT_ERROR, f"refusing symlink data root: {data_root_dir}")
+    if not stat.S_ISDIR(st_root.st_mode):
+        raise InstallerError(EXIT_ERROR, f"data root is not a directory: {data_root_dir}")
+    if st_root.st_uid == 0:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"refusing to create directory below root-owned data root {data_root_dir}",
+        )
+
+    euid = os.geteuid()
+    if euid != st_root.st_uid:
+        payload = json.dumps(
+            {"data_root": str(data_root_dir), "rel_parts": rel_parts, "mode": mode}
+        )
+        env_extra = {
+            "XDG_RUNTIME_DIR": f"/run/user/{owner.uid}",
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{owner.uid}/bus",
+        }
+        proc = _run_tool(
+            [
+                "runuser",
+                "-u",
+                owner.user,
+                "--",
+                sys.executable,
+                "-I",
+                "-c",
+                _DATA_ROOT_MKDIR_HELPER,
+            ],
+            check=False,
+            input_text=payload,
+            env_extra=env_extra,
+            timeout=15.0,
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise InstallerError(
+                EXIT_ERROR,
+                f"failed to ensure {'/'.join(rel_parts)} below {data_root_dir} as {owner.user}: "
+                f"{detail}",
+            )
+        return
+
+    if euid == 0:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"refusing to create directory below {data_root_dir} as root",
+        )
+
+    cur_fd = os.open(data_root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    traversed: list[str] = []
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\x00" in part:
+                raise InstallerError(EXIT_ERROR, f"invalid path component {part!r}")
+            joined = "/".join([*traversed, part])
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                try:
+                    next_fd = os.open(
+                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+                    )
+                except OSError as exc2:
+                    try:
+                        st2 = os.lstat(part, dir_fd=cur_fd)
+                        if stat.S_ISLNK(st2.st_mode):
+                            raise InstallerError(
+                                EXIT_ERROR,
+                                f"refusing symlink component '{joined}' below data root",
+                            ) from exc2
+                    except OSError:
+                        pass
+                    raise InstallerError(
+                        EXIT_ERROR,
+                        f"refusing non-directory component '{joined}' below data root: {exc2}",
+                    ) from exc2
+                os.fchmod(next_fd, mode)
+            except OSError as exc:
+                try:
+                    st = os.lstat(part, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise InstallerError(
+                            EXIT_ERROR,
+                            f"refusing symlink component '{joined}' below data root",
+                        ) from exc
+                except OSError:
+                    pass
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise InstallerError(
+                        EXIT_ERROR,
+                        f"refusing non-directory or symlink component '{joined}' below data root",
+                    ) from exc
+                raise InstallerError(
+                    EXIT_ERROR, f"cannot open '{joined}' below data root: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            traversed.append(part)
+    finally:
+        os.close(cur_fd)
 
 
 def _atomic_write_bytes(
@@ -742,15 +954,25 @@ def apply_host_files(
     obsolete = sorted(previous_managed - set(desired))
     changed = False
 
-    # Ensure <data_root>/recorder exists (empty directory only; never touches recorded data).
-    recorder_dir = under_root(root, f"{env.data_root.rstrip('/')}/recorder")
-    if not recorder_dir.exists():
+    # Ensure <data_root>/recorder exists as owner (never mkdir/chown by root; refuse symlinks).
+    data_root_dir = under_root(root, env.data_root)
+    recorder_dir = data_root_dir / "recorder"
+    try:
+        rec_st: os.stat_result | None = os.lstat(recorder_dir)
+    except FileNotFoundError:
+        rec_st = None
+    if rec_st is not None:
+        if stat.S_ISLNK(rec_st.st_mode):
+            raise InstallerError(EXIT_ERROR, f"refusing symlink '{recorder_dir}' below data root")
+        if not stat.S_ISDIR(rec_st.st_mode):
+            raise InstallerError(
+                EXIT_ERROR, f"refusing non-directory '{recorder_dir}' below data root"
+            )
+    else:
         if actions is not None:
             actions.append(f"mkdir {recorder_dir}")
         if not dry_run:
-            recorder_dir.mkdir(parents=True, exist_ok=True)
-            if os.geteuid() == 0:
-                os.chown(recorder_dir, owner.uid, owner.gid)
+            _ensure_data_root_dir_as_owner(data_root_dir, ["recorder"], owner, mode=0o755)
 
     for rel_path in sorted(desired):
         dest = root / rel_path

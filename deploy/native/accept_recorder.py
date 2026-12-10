@@ -18,15 +18,18 @@ import argparse
 import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import json
 import math
 import os
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -81,6 +84,137 @@ _SQLITE_RO_HELPER = (
 
 SqliteOwnerRunner = Callable[[int, str, list[str], str], subprocess.CompletedProcess[str]]
 
+_DATA_ROOT_FS_HELPER = """
+import contextlib, errno, json, os, secrets, stat, sys
+
+def _check_part(part):
+    if not part or part in (".", "..") or "/" in part or "\\x00" in part:
+        raise ValueError(f"invalid path component {part!r}")
+
+def _open_dir_chain(base_dir, rel_parts):
+    st_root = os.lstat(base_dir)
+    if stat.S_ISLNK(st_root.st_mode):
+        raise RuntimeError(f"refusing symlink directory: {base_dir}")
+    cur_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    traversed = []
+    try:
+        for part in rel_parts:
+            _check_part(part)
+            joined = "/".join([*traversed, part])
+            try:
+                next_fd = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
+                )
+            except OSError as exc:
+                try:
+                    st = os.lstat(part, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink component '{joined}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(
+                        f"refusing non-directory or symlink component '{joined}' below data root"
+                    ) from exc
+                raise RuntimeError(f"cannot open '{joined}' below data root: {exc}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            traversed.append(part)
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    op = req["op"]
+    base_dir = req["base_dir"]
+    dir_parts = req["dir_parts"]
+    filename = req["filename"]
+    _check_part(filename)
+    parent_fd = _open_dir_chain(base_dir, dir_parts)
+    try:
+        joined = "/".join([*dir_parts, filename])
+        if op == "write_file":
+            tmp_name = req.get("tmp_name") or f".{filename}.{secrets.token_hex(12)}.tmp"
+            _check_part(tmp_name)
+            mode = int(req.get("mode", 0o644))
+            content_bytes = req["content"].encode("utf-8")
+            try:
+                tgt_st = os.lstat(filename, dir_fd=parent_fd)
+            except FileNotFoundError:
+                tgt_st = None
+            if tgt_st is not None and stat.S_ISLNK(tgt_st.st_mode):
+                raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+            if tgt_st is not None and not stat.S_ISREG(tgt_st.st_mode):
+                raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
+            try:
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                joined_tmp = "/".join([*dir_parts, tmp_name])
+                try:
+                    tmp_st = os.lstat(tmp_name, dir_fd=parent_fd)
+                    if stat.S_ISLNK(tmp_st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink at temporary path '{joined_tmp}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"refusing existing or invalid temporary path '{joined_tmp}' below data root: "
+                    f"{exc}"
+                ) from exc
+            created_tmp = True
+            try:
+                try:
+                    view = memoryview(content_bytes)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+                    os.fchmod(fd, mode)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                try:
+                    tgt_st2 = os.lstat(filename, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    tgt_st2 = None
+                if tgt_st2 is not None and stat.S_ISLNK(tgt_st2.st_mode):
+                    raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+                os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                created_tmp = False
+            finally:
+                if created_tmp:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_name, dir_fd=parent_fd)
+            print(json.dumps({"ok": True}))
+        elif op == "unlink_file":
+            src_st = os.lstat(filename, dir_fd=parent_fd)
+            if stat.S_ISLNK(src_st.st_mode):
+                raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+            if not stat.S_ISREG(src_st.st_mode):
+                raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
+            os.unlink(filename, dir_fd=parent_fd)
+            print(json.dumps({"ok": True}))
+        else:
+            raise ValueError(f"unsupported op {op!r}")
+    finally:
+        os.close(parent_fd)
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
 
 @dataclasses.dataclass(frozen=True)
 class RecorderTarget:
@@ -98,6 +232,7 @@ class RecorderTarget:
     output_format: str
     heartbeat_interval_s: float
     revision: int
+    data_root_dir: Path | None = None
 
 
 def _under_root(root: Path, host_path: str | Path) -> Path:
@@ -281,6 +416,7 @@ def _load_targets(data_root_dir: Path, config_overrides: list[Path] | None) -> l
                 output_format=str(doc.get("output_format", "flac")),
                 heartbeat_interval_s=float(doc.get("heartbeat_interval_s", 10.0)),
                 revision=int(doc.get("revision", 1)),
+                data_root_dir=data_root_dir,
             )
         )
     return targets
@@ -1000,18 +1136,229 @@ def _check_indexed(
     }
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+def _generate_tmp_name(filename: str) -> str:
+    """Return an unpredictable sibling temporary filename below the data root."""
+    return f".{filename}.{secrets.token_hex(12)}.tmp"
+
+
+def _resolve_base_and_parts(path: Path, data_root_dir: Path | None) -> tuple[Path, list[str], str]:
+    """Lexically split ``path`` under ``data_root_dir`` (never calling ``resolve()``)."""
+    if data_root_dir is not None:
+        try:
+            rel = path.relative_to(data_root_dir)
+        except ValueError:
+            pass
+        else:
+            if rel.parts:
+                return data_root_dir, list(rel.parts[:-1]), rel.parts[-1]
+    return path.parent, [], path.name
+
+
+def _check_rel_part(part: str) -> None:
+    if not part or part in (".", "..") or "/" in part or "\x00" in part:
+        raise RuntimeError(f"invalid path component {part!r}")
+
+
+def _open_dir_chain_local(base_dir: Path, rel_parts: list[str]) -> int:
     try:
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
+        st_root = os.lstat(base_dir)
+    except OSError as exc:
+        raise RuntimeError(f"cannot stat directory {base_dir}: {exc}") from exc
+    if stat.S_ISLNK(st_root.st_mode):
+        raise RuntimeError(f"refusing symlink directory: {base_dir}")
+    cur_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    traversed: list[str] = []
+    try:
+        for part in rel_parts:
+            _check_rel_part(part)
+            joined = "/".join([*traversed, part])
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                try:
+                    st = os.lstat(part, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink component '{joined}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(
+                        f"refusing non-directory or symlink component '{joined}' below data root"
+                    ) from exc
+                raise RuntimeError(f"cannot open '{joined}' below data root: {exc}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            traversed.append(part)
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _data_root_fs_op(
+    base_dir: Path,
+    op: dict[str, Any],
+    *,
+    runner: SqliteOwnerRunner | None = None,
+) -> dict[str, Any]:
+    """Perform a filesystem mutation below ``base_dir`` strictly as its owner (never as root)."""
+    try:
+        st = os.lstat(base_dir)
+    except OSError as exc:
+        raise RuntimeError(f"cannot stat directory {base_dir}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"refusing symlink directory: {base_dir}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"not a directory: {base_dir}")
+    owner_uid = st.st_uid
+    if owner_uid == 0 and os.geteuid() == 0:
+        raise RuntimeError(f"refusing to write below root-owned directory {base_dir} as root")
+    try:
+        owner_user = pwd.getpwuid(owner_uid).pw_name
+    except KeyError:
+        owner_user = str(owner_uid)
+
+    euid = os.geteuid()
+    if euid != owner_uid:
+        exec_runner = runner if runner is not None else _sqlite_owner_runner
+        payload = json.dumps({"base_dir": str(base_dir), **op})
+        try:
+            proc = exec_runner(
+                owner_uid, owner_user, [sys.executable, "-I", "-c", _DATA_ROOT_FS_HELPER], payload
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"timed out modifying {base_dir} as {owner_user}") from exc
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise RuntimeError(detail)
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"invalid JSON from data-root helper on {base_dir}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"unexpected result from data-root helper on {base_dir}")
+        return parsed
+
+    if euid == 0:
+        raise RuntimeError(f"refusing to write below {base_dir} as root")
+
+    dir_parts = list(op["dir_parts"])
+    filename = str(op["filename"])
+    _check_rel_part(filename)
+    parent_fd = _open_dir_chain_local(base_dir, dir_parts)
+    try:
+        joined = "/".join([*dir_parts, filename])
+        if op["op"] == "write_file":
+            tmp_name = str(op.get("tmp_name") or _generate_tmp_name(filename))
+            _check_rel_part(tmp_name)
+            mode = int(op.get("mode", 0o644))
+            content_bytes = str(op["content"]).encode("utf-8")
+            try:
+                tgt_st: os.stat_result | None = os.lstat(filename, dir_fd=parent_fd)
+            except FileNotFoundError:
+                tgt_st = None
+            if tgt_st is not None and stat.S_ISLNK(tgt_st.st_mode):
+                raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+            if tgt_st is not None and not stat.S_ISREG(tgt_st.st_mode):
+                raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
+            try:
+                fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                joined_tmp = "/".join([*dir_parts, tmp_name])
+                try:
+                    tmp_st = os.lstat(tmp_name, dir_fd=parent_fd)
+                    if stat.S_ISLNK(tmp_st.st_mode):
+                        raise RuntimeError(
+                            f"refusing symlink at temporary path '{joined_tmp}' below data root"
+                        ) from exc
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"refusing existing or invalid temporary path '{joined_tmp}' below data root: "
+                    f"{exc}"
+                ) from exc
+            created_tmp = True
+            try:
+                try:
+                    view = memoryview(content_bytes)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+                    os.fchmod(fd, mode)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                try:
+                    tgt_st2: os.stat_result | None = os.lstat(filename, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    tgt_st2 = None
+                if tgt_st2 is not None and stat.S_ISLNK(tgt_st2.st_mode):
+                    raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+                os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                created_tmp = False
+            finally:
+                if created_tmp:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_name, dir_fd=parent_fd)
+            return {"ok": True}
+        if op["op"] == "unlink_file":
+            src_st = os.lstat(filename, dir_fd=parent_fd)
+            if stat.S_ISLNK(src_st.st_mode):
+                raise RuntimeError(f"refusing symlink target '{joined}' below data root")
+            if not stat.S_ISREG(src_st.st_mode):
+                raise RuntimeError(f"refusing non-regular target '{joined}' below data root")
+            os.unlink(filename, dir_fd=parent_fd)
+            return {"ok": True}
+        raise RuntimeError(f"unsupported data-root op {op['op']!r}")
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        os.close(parent_fd)
+
+
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    data_root_dir: Path | None = None,
+    runner: SqliteOwnerRunner | None = None,
+) -> None:
+    base_dir, dir_parts, filename = _resolve_base_and_parts(path, data_root_dir)
+    _data_root_fs_op(
+        base_dir,
+        {
+            "op": "write_file",
+            "dir_parts": dir_parts,
+            "filename": filename,
+            "tmp_name": _generate_tmp_name(filename),
+            "content": text,
+            "mode": 0o644,
+        },
+        runner=runner,
+    )
+
+
+def _unlink_data_root_file(
+    path: Path,
+    *,
+    data_root_dir: Path | None = None,
+    runner: SqliteOwnerRunner | None = None,
+) -> None:
+    base_dir, dir_parts, filename = _resolve_base_and_parts(path, data_root_dir)
+    _data_root_fs_op(
+        base_dir,
+        {
+            "op": "unlink_file",
+            "dir_parts": dir_parts,
+            "filename": filename,
+        },
+        runner=runner,
+    )
 
 
 def _entry_files_verify(target: RecorderTarget, entry: dict[str, Any]) -> tuple[bool, str | None]:
@@ -1309,7 +1656,11 @@ def _run_fault_config_change(
     try:
         updated = dict(original_doc)
         updated["revision"] = bumped_rev
-        _atomic_write_text(target.config_path, json.dumps(updated, indent=2) + "\n")
+        _atomic_write_text(
+            target.config_path,
+            json.dumps(updated, indent=2) + "\n",
+            data_root_dir=target.data_root_dir,
+        )
 
         deadline = time.monotonic() + timeout_s
         applied = False
@@ -1331,7 +1682,7 @@ def _run_fault_config_change(
         if not applied:
             issues.append(f"config revision {bumped_rev} not applied within {timeout_s:.1f}s")
     finally:
-        _atomic_write_text(target.config_path, original_text)
+        _atomic_write_text(target.config_path, original_text, data_root_dir=target.data_root_dir)
 
     # Wait for restored original revision to take effect.
     deadline = time.monotonic() + timeout_s
@@ -1376,7 +1727,7 @@ def _run_fault_config_remove(
     entered_standby = False
     finalised = False
     try:
-        target.config_path.unlink()
+        _unlink_data_root_file(target.config_path, data_root_dir=target.data_root_dir)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
@@ -1406,7 +1757,7 @@ def _run_fault_config_remove(
                 f"open segment was not finalised to journal within {timeout_s:.1f}s after removal"
             )
     finally:
-        _atomic_write_text(target.config_path, original_text)
+        _atomic_write_text(target.config_path, original_text, data_root_dir=target.data_root_dir)
 
     deadline = time.monotonic() + timeout_s
     resumed = False
