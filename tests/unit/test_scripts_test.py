@@ -257,6 +257,10 @@ class TestXdistDistributionAndDurations:
         dist_idx = cmd.index("--dist")
         assert cmd[dist_idx + 1] == "loadfile"
 
+    def test_unit_preserves_collection_order_under_loadfile(self) -> None:
+        """Keep collection order so larger files cannot run before structlog capture_logs tests."""
+        assert "--no-loadscope-reorder" in test_runner.cmd_unit()
+
     @pytest.mark.parametrize(
         "cmd_fn", [test_runner.cmd_smoke, test_runner.cmd_system, test_runner.cmd_e2e]
     )
