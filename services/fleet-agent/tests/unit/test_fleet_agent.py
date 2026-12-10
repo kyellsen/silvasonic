@@ -1,12 +1,15 @@
 """The service around the loop: it keeps reporting, and its health stays ``ok``."""
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import silvasonic.fleet_agent
 from silvasonic.fleet_agent.__main__ import FleetAgentService
 from silvasonic.fleet_agent.agent import Agent
+from silvasonic.fleet_agent.collect import Collector
 from silvasonic.fleet_agent.deliver import Outcome
 from silvasonic.fleet_agent.settings import FleetAgentSettings, load_settings
 from structlog.testing import capture_logs
@@ -84,6 +87,39 @@ class TestService:
             "dropped_count": 4,
             "last_outcome": "busy",
         }
+
+    async def test_station_token_path_is_wired_into_collector(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        settings = SETTINGS.model_copy(update={"STATION_TOKEN_PATH": token_file})
+        service = FleetAgentService(settings)
+        captured_paths: list[Path | None] = []
+        original_init = Collector.__init__
+
+        def spy_init(
+            collector: Collector,
+            client: httpx.AsyncClient,
+            token_path: Path | None = None,
+        ) -> None:
+            captured_paths.append(token_path)
+            original_init(collector, client, token_path=token_path)
+
+        async def stop_after_one_turn(agent: Agent) -> float:
+            agent.last = Outcome(True, "delivered", status=204)
+            service._shutdown_event.set()
+            return 0.0
+
+        async def no_sleep(seconds: float) -> None:
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(Collector, "__init__", spy_init)
+        monkeypatch.setattr(Agent, "turn", stop_after_one_turn)
+        monkeypatch.setattr(service, "_sleep", no_sleep)
+
+        await asyncio.wait_for(service.run(), timeout=5)
+
+        assert captured_paths == [token_file]
 
 
 @pytest.mark.unit

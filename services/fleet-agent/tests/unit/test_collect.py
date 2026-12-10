@@ -1,10 +1,15 @@
 """A report from the Station API: each part, or ``null`` (ADR-0047 §2.1)."""
 
+import os
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from silvasonic.fleet_agent.collect import Collector, coarse, timeline_start
+from structlog.testing import capture_logs
 
 from ..conftest import PATHS, StationApi
 
@@ -188,3 +193,512 @@ class TestTimeline:
 
     def test_a_zone_nobody_knows_is_read_as_utc(self) -> None:
         assert timeline_start("Mars/Olympus", NOW) == datetime(2026, 12, 25, tzinfo=UTC)
+
+
+_TOKEN_A = "sst_" + "a1b2c3d4" * 5 + "xyz"
+_TOKEN_B = "sst_" + "e5f6g7h8" * 5 + "uvw"
+_TOKEN_C = "sst_" + "m9n0p1q2" * 5 + "rst"
+
+
+class _AuthStationApi(StationApi):
+    """Stand-in Station API that enforces a mutable set of accepted Bearer tokens."""
+
+    def __init__(self, example: dict[str, Any], accepted_tokens: set[str] | None = None) -> None:
+        super().__init__(example)
+        self.accepted_tokens = accepted_tokens
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.accepted_tokens is not None:
+            auth = request.headers.get("Authorization")
+            valid = {f"Bearer {token}" for token in self.accepted_tokens}
+            if auth not in valid:
+                self.requests.append(request)
+                return httpx.Response(401, json={"code": "unauthorized"})
+        return super().handle(request)
+
+
+def _assert_no_secret_in_logs(logs: Sequence[Mapping[str, Any]], *secrets: str) -> None:
+    serialized = repr(logs)
+    for secret in secrets:
+        assert secret not in serialized
+        assert secret[:12] not in serialized
+        assert secret[4:16] not in serialized
+
+
+@pytest.mark.unit
+class TestStationTokenAuth:
+    async def test_initial_token_is_sent_on_all_six_endpoints(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"  {_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+
+        with capture_logs() as logs:
+            async with api.client() as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all(parts[part] is not None for part in PATHS)
+        assert len(api.requests) == len(PATHS)
+        for part in PATHS:
+            [request] = api.asked(part)
+            assert request.headers["Authorization"] == f"Bearer {_TOKEN_A}"
+        assert logs == []
+
+    async def test_token_is_cached_in_memory_across_cycles(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+
+        async with api.client() as client:
+            collector = Collector(client, token_path=token_file)
+            first = await collector.collect(NOW)
+            token_file.unlink()
+            api.requests.clear()
+            second = await collector.collect(NOW + timedelta(minutes=1))
+
+        assert first is not None and second is not None
+        assert api.requests
+        assert all(req.headers["Authorization"] == f"Bearer {_TOKEN_A}" for req in api.requests)
+
+    async def test_unset_token_path_omits_authorization_header_without_warning(
+        self, station_api: StationApi
+    ) -> None:
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=None).collect(NOW)
+
+        assert parts is not None
+        assert len(station_api.requests) == len(PATHS)
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert logs == []
+
+    async def test_missing_token_file_omits_authorization_and_logs_warning(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        missing = tmp_path / "missing.token"
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=missing).collect(NOW)
+
+        assert parts is not None
+        assert len(station_api.requests) == len(PATHS)
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["path"] == str(missing)
+        assert logs[0]["reason"] == "missing"
+
+    @pytest.mark.parametrize("content", ["", "   \n\t\r\n"])
+    async def test_empty_token_file_omits_authorization_and_logs_warning(
+        self, station_api: StationApi, tmp_path: Path, content: str
+    ) -> None:
+        token_file = tmp_path / "empty.token"
+        token_file.write_text(content, encoding="utf-8")
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["path"] == str(token_file)
+        assert logs[0]["reason"] == "empty"
+
+    async def test_symlinked_token_file_is_refused_and_never_sends_target_secret(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "real.token"
+        target.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        link = tmp_path / "link.token"
+        link.symlink_to(target)
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=link).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["path"] == str(link)
+        assert logs[0]["reason"] == "symlink"
+        _assert_no_secret_in_logs(logs, _TOKEN_A)
+
+    async def test_fifo_is_refused_without_blocking(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        fifo = tmp_path / "token.fifo"
+        os.mkfifo(fifo)
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=fifo).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["path"] == str(fifo)
+        assert logs[0]["reason"] == "not_regular_file"
+
+    async def test_directory_is_refused_as_non_regular_file(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        token_dir = tmp_path / "token_dir"
+        token_dir.mkdir()
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=token_dir).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["path"] == str(token_dir)
+        assert logs[0]["reason"] == "not_regular_file"
+
+    async def test_oversized_token_file_is_refused_without_leaking_contents(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        oversized = "sst_" + "z" * 4096
+        token_file = tmp_path / "oversized.token"
+        token_file.write_text(oversized, encoding="utf-8")
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["reason"] == "too_large"
+        _assert_no_secret_in_logs(logs, oversized)
+
+    async def test_invalid_utf8_token_file_is_refused_without_leaking_bytes(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "binary.token"
+        token_file.write_bytes(b"\xff\xfe" + _TOKEN_A.encode("ascii"))
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["reason"] == "invalid_utf8"
+        _assert_no_secret_in_logs(logs, _TOKEN_A)
+
+    async def test_token_with_embedded_control_chars_is_refused(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "crlf.token"
+        token_file.write_text(f"{_TOKEN_A}\r\nX-Injected: yes\n", encoding="utf-8")
+
+        with capture_logs() as logs:
+            async with station_api.client() as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["reason"] == "invalid_format"
+        _assert_no_secret_in_logs(logs, _TOKEN_A)
+
+    async def test_unreadable_token_file_is_refused_and_logs_warning(
+        self, station_api: StationApi, tmp_path: Path
+    ) -> None:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores mode 0000 permissions")
+        token_file = tmp_path / "unreadable.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        token_file.chmod(0o000)
+        try:
+            with capture_logs() as logs:
+                async with station_api.client() as client:
+                    parts = await Collector(client, token_path=token_file).collect(NOW)
+        finally:
+            token_file.chmod(0o600)
+
+        assert parts is not None
+        assert all("Authorization" not in req.headers for req in station_api.requests)
+        assert len(logs) == 1
+        assert logs[0]["event"] == "fleet_agent.station_token_unavailable"
+        assert logs[0]["path"] == str(token_file)
+        assert logs[0]["reason"] == "PermissionError"
+        _assert_no_secret_in_logs(logs, _TOKEN_A)
+
+    async def test_exact_max_length_token_file_is_accepted(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        exact = "sst_" + "k" * 4092
+        token_file = tmp_path / "exact.token"
+        token_file.write_text(exact, encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={exact})
+
+        async with api.client() as client:
+            parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert api.asked("station")[0].headers["Authorization"] == f"Bearer {exact}"
+
+
+@pytest.mark.unit
+class TestStationTokenRotation:
+    async def test_401_rereads_atomically_replaced_token_and_retries_once(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+
+        async with api.client() as client:
+            collector = Collector(client, token_path=token_file)
+            first = await collector.collect(NOW)
+            assert first is not None
+
+            staged = tmp_path / ".token.next"
+            staged.write_text(f"{_TOKEN_B}\n", encoding="utf-8")
+            old_inode = token_file.stat().st_ino
+            os.replace(staged, token_file)
+            assert token_file.stat().st_ino != old_inode
+            api.accepted_tokens = {_TOKEN_B}
+            api.requests.clear()
+
+            with capture_logs() as logs:
+                second = await collector.collect(NOW + timedelta(minutes=15))
+
+        assert second is not None
+        assert all(second[part] is not None for part in PATHS)
+        station_reqs = api.asked("station")
+        assert len(station_reqs) == 2
+        assert station_reqs[0].headers["Authorization"] == f"Bearer {_TOKEN_A}"
+        assert station_reqs[1].headers["Authorization"] == f"Bearer {_TOKEN_B}"
+        for part in PATHS:
+            if part != "station":
+                [req] = api.asked(part)
+                assert req.headers["Authorization"] == f"Bearer {_TOKEN_B}"
+        assert len(api.requests) == len(PATHS) + 1
+        assert logs == []
+        _assert_no_secret_in_logs(logs, _TOKEN_A, _TOKEN_B)
+
+    async def test_401_mid_collect_rotates_and_retries_single_endpoint(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+        original_handle = api.handle
+        rotated = False
+
+        def rotating_handle(request: httpx.Request) -> httpx.Response:
+            nonlocal rotated
+            if not rotated and request.url.path == "/api/v1/storage":
+                rotated = True
+                staged = tmp_path / ".token.mid"
+                staged.write_text(f"{_TOKEN_B}\n", encoding="utf-8")
+                os.replace(staged, token_file)
+                api.accepted_tokens = {_TOKEN_B}
+            return original_handle(request)
+
+        with capture_logs() as logs:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(rotating_handle), base_url="http://api:8000"
+            ) as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all(parts[part] is not None for part in PATHS)
+        storage_reqs = api.asked("storage")
+        assert len(storage_reqs) == 2
+        assert storage_reqs[0].headers["Authorization"] == f"Bearer {_TOKEN_A}"
+        assert storage_reqs[1].headers["Authorization"] == f"Bearer {_TOKEN_B}"
+        assert api.asked("alerts")[0].headers["Authorization"] == f"Bearer {_TOKEN_B}"
+        assert logs == []
+
+    async def test_401_retry_preserves_query_params(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+        original_handle = api.handle
+        rotated = False
+
+        def rotate_on_timeline(request: httpx.Request) -> httpx.Response:
+            nonlocal rotated
+            if not rotated and request.url.path == "/api/v1/stats/detections/timeline":
+                rotated = True
+                staged = tmp_path / ".token.timeline"
+                staged.write_text(f"{_TOKEN_B}\n", encoding="utf-8")
+                os.replace(staged, token_file)
+                api.accepted_tokens = {_TOKEN_B}
+            return original_handle(request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(rotate_on_timeline), base_url="http://api:8000"
+        ) as client:
+            parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None and parts["detection_timeline"] is not None
+        timeline_reqs = api.asked("detection_timeline")
+        assert len(timeline_reqs) == 2
+        assert dict(timeline_reqs[0].url.params) == dict(timeline_reqs[1].url.params)
+        assert timeline_reqs[1].url.params["bucket"] == "day"
+        assert timeline_reqs[1].headers["Authorization"] == f"Bearer {_TOKEN_B}"
+
+    async def test_persistent_401_is_bounded_to_two_requests_and_never_leaks_token(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_B})
+
+        with capture_logs() as logs:
+            async with api.client() as client:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is None
+        assert len(api.requests) == 2
+        assert all(req.url.path == "/api/v1/station" for req in api.requests)
+        assert all(req.headers["Authorization"] == f"Bearer {_TOKEN_A}" for req in api.requests)
+        assert [entry["event"] for entry in logs] == ["fleet_agent.read_failed"]
+        _assert_no_secret_in_logs(logs, _TOKEN_A, _TOKEN_B)
+
+    async def test_persistent_401_with_rejected_replacement_token_is_bounded_to_two_requests(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_C})
+        original_handle = api.handle
+        swapped = False
+
+        def swap_to_bad_token(request: httpx.Request) -> httpx.Response:
+            nonlocal swapped
+            response = original_handle(request)
+            if not swapped:
+                swapped = True
+                staged = tmp_path / ".token.bad"
+                staged.write_text(f"{_TOKEN_B}\n", encoding="utf-8")
+                os.replace(staged, token_file)
+            return response
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(swap_to_bad_token), base_url="http://api:8000"
+        ) as client:
+            with capture_logs() as logs:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is None
+        assert len(api.requests) == 2
+        assert api.requests[0].headers["Authorization"] == f"Bearer {_TOKEN_A}"
+        assert api.requests[1].headers["Authorization"] == f"Bearer {_TOKEN_B}"
+        assert [entry["event"] for entry in logs] == ["fleet_agent.read_failed"]
+        _assert_no_secret_in_logs(logs, _TOKEN_A, _TOKEN_B, _TOKEN_C)
+
+    @pytest.mark.parametrize("broken_kind", ["missing", "empty", "symlink"])
+    async def test_401_with_unavailable_file_stops_without_retrying(
+        self, example: dict[str, Any], tmp_path: Path, broken_kind: str
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+
+        async with api.client() as client:
+            collector = Collector(client, token_path=token_file)
+            assert await collector.collect(NOW) is not None
+
+            if broken_kind == "missing":
+                token_file.unlink()
+            elif broken_kind == "empty":
+                token_file.write_text(" \n", encoding="utf-8")
+            else:
+                target = tmp_path / "other.token"
+                target.write_text(f"{_TOKEN_B}\n", encoding="utf-8")
+                token_file.unlink()
+                token_file.symlink_to(target)
+
+            api.accepted_tokens = None
+            api.failing["storage"] = 401
+            api.requests.clear()
+
+            with capture_logs() as logs:
+                second = await collector.collect(NOW + timedelta(minutes=1))
+
+        assert second is not None
+        assert second["storage"] is None
+        assert len(api.asked("storage")) == 1
+        assert api.asked("storage")[0].headers["Authorization"] == f"Bearer {_TOKEN_A}"
+        # After clearing the stale token on failed refresh, later requests omit Authorization.
+        assert "Authorization" not in api.asked("alerts")[0].headers
+        events = [entry["event"] for entry in logs]
+        assert events == ["fleet_agent.station_token_unavailable", "fleet_agent.read_failed"]
+        assert logs[0]["reason"] == broken_kind
+        _assert_no_secret_in_logs(logs, _TOKEN_A, _TOKEN_B)
+
+    async def test_401_with_unset_token_path_does_not_retry(self, example: dict[str, Any]) -> None:
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+
+        with capture_logs() as logs:
+            async with api.client() as client:
+                parts = await Collector(client, token_path=None).collect(NOW)
+
+        assert parts is None
+        assert len(api.requests) == 1
+        assert "Authorization" not in api.requests[0].headers
+        assert [entry["event"] for entry in logs] == ["fleet_agent.read_failed"]
+
+    async def test_401_recovers_when_initially_missing_file_appears_before_retry(
+        self, example: dict[str, Any], tmp_path: Path
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        api = _AuthStationApi(example, accepted_tokens={_TOKEN_A})
+        original_handle = api.handle
+
+        def write_token_on_first_401(request: httpx.Request) -> httpx.Response:
+            response = original_handle(request)
+            if response.status_code == 401 and not token_file.exists():
+                token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+            return response
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(write_token_on_first_401), base_url="http://api:8000"
+        ) as client:
+            with capture_logs() as logs:
+                parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None
+        assert all(parts[part] is not None for part in PATHS)
+        station_reqs = api.asked("station")
+        assert len(station_reqs) == 2
+        assert "Authorization" not in station_reqs[0].headers
+        assert station_reqs[1].headers["Authorization"] == f"Bearer {_TOKEN_A}"
+        assert [entry["event"] for entry in logs] == ["fleet_agent.station_token_unavailable"]
+        _assert_no_secret_in_logs(logs, _TOKEN_A)
+
+    @pytest.mark.parametrize("status", [403, 500])
+    async def test_non_401_errors_do_not_retry(
+        self, station_api: StationApi, tmp_path: Path, status: int
+    ) -> None:
+        token_file = tmp_path / "fleet-agent.token"
+        token_file.write_text(f"{_TOKEN_A}\n", encoding="utf-8")
+        station_api.failing["storage"] = status
+
+        async with station_api.client() as client:
+            parts = await Collector(client, token_path=token_file).collect(NOW)
+
+        assert parts is not None and parts["storage"] is None
+        assert len(station_api.asked("storage")) == 1
