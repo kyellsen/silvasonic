@@ -178,3 +178,38 @@ class TestAuditRedaction:
             ],
             "pairs": ({"secret_key": "[redacted]", "label": "kept"},),
         }
+
+    def test_sanitize_changes_reuses_api_redaction_rules_and_encrypted_values(self) -> None:
+        """Keys and enc: values covered by api.redaction are redacted while benign keys stay."""
+        raw = {
+            "pass": "enc:abc",
+            "api_key": "k",
+            "authorization": "Bearer x",
+            "cookie": "s=1",
+            "passwd": "p1",
+            "passphrase": "p2",
+            "sas_url": "https://example.invalid/?sig=1",
+            "endpoint": "enc:stored-secret",
+            "values": ["plain", "enc:stored-in-list"],
+            "nested": [{"key_file_pass": "p", "high_pass_hz": 15000}],
+            "high_pass_hz": 15000,
+            "sessions_revoked": 2,
+            "tokens_revoked": 1,
+            "password_reset": True,
+        }
+        assert sanitize_changes(raw) == {
+            "pass": "[redacted]",
+            "api_key": "[redacted]",
+            "authorization": "[redacted]",
+            "cookie": "[redacted]",
+            "passwd": "[redacted]",
+            "passphrase": "[redacted]",
+            "sas_url": "[redacted]",
+            "endpoint": "[redacted]",
+            "values": ["plain", "[redacted]"],
+            "nested": [{"key_file_pass": "[redacted]", "high_pass_hz": 15000}],
+            "high_pass_hz": 15000,
+            "sessions_revoked": 2,
+            "tokens_revoked": 1,
+            "password_reset": True,
+        }
