@@ -1,6 +1,8 @@
 """Unit tests for BirdNET worker loops."""
 
 import asyncio
+import contextlib
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -635,3 +637,122 @@ class TestDatabaseErrorsDuringAnAnalysis:
         [call] = finish.await_args_list
         assert call.args[1].state == "failed"
         assert service.stats.total_errors == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestShutdownInterruptsWaits:
+    """Shutdown requested mid-wait ends run() at once instead of waiting out the interval."""
+
+    @staticmethod
+    def _service(
+        tmp_path: Path,
+        *,
+        polling_interval_s: float = 30.0,
+        db_retry_interval_s: float = 30.0,
+    ) -> BirdNETService:
+        with patch.dict(
+            "os.environ",
+            {
+                "SILVASONIC_INSTANCE_ID": "test-bnet",
+                "SILVASONIC_WORKSPACE_DIR": str(tmp_path),
+                "SILVASONIC_POLLING_INTERVAL_S": str(polling_interval_s),
+                "SILVASONIC_DB_RETRY_INTERVAL_S": str(db_retry_interval_s),
+            },
+        ):
+            svc = BirdNETService()
+        svc.birdnet_config = BirdnetSettings()
+        svc.station_config = MagicMock()
+        svc._refresh_config = AsyncMock()
+        return svc
+
+    async def test_shutdown_during_idle_wait_ends_run_within_half_second(
+        self, tmp_path: Path
+    ) -> None:
+        service = self._service(tmp_path, polling_interval_s=30.0)
+        assert service.env_settings.POLLING_INTERVAL_S == 30.0
+        polled = asyncio.Event()
+
+        async def claim_none() -> None:
+            polled.set()
+            return None
+
+        with patch.object(service, "_claim_next_recording", side_effect=claim_none):
+            task = asyncio.create_task(service.run())
+            try:
+                await asyncio.wait_for(polled.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+                assert not task.done(), "run() should still be waiting in the idle poll"
+                started = time.monotonic()
+                service._shutdown_event.set()
+                await asyncio.wait_for(task, timeout=0.5)
+                assert time.monotonic() - started < 0.5
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+    async def test_shutdown_during_db_retry_wait_ends_run_within_half_second(
+        self, tmp_path: Path
+    ) -> None:
+        service = self._service(tmp_path, db_retry_interval_s=30.0)
+        assert service.env_settings.DB_RETRY_INTERVAL_S == 30.0
+        failed = asyncio.Event()
+
+        async def fail_claim() -> None:
+            failed.set()
+            raise _locked()
+
+        with patch.object(service, "_claim_next_recording", side_effect=fail_claim):
+            task = asyncio.create_task(service.run())
+            try:
+                await asyncio.wait_for(failed.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+                assert not task.done(), "run() should still be waiting in the DB retry"
+                assert service.health.get_status()["components"]["birdnet"]["healthy"] is False
+                started = time.monotonic()
+                service._shutdown_event.set()
+                await asyncio.wait_for(task, timeout=0.5)
+                assert time.monotonic() - started < 0.5
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+    async def test_shutdown_during_model_registration_retry_ends_run_within_half_second(
+        self,
+        tmp_path: Path,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+    ) -> None:
+        service = self._service(tmp_path, db_retry_interval_s=30.0)
+        service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
+        assert service.env_settings.DB_RETRY_INTERVAL_S == 30.0
+        failed = asyncio.Event()
+
+        async def fail_register(_model: Any) -> None:
+            failed.set()
+            raise _locked()
+
+        model_registration.side_effect = fail_register
+
+        task = asyncio.create_task(service.run())
+        try:
+            await asyncio.wait_for(failed.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            assert not task.done(), "run() should still be waiting to retry model registration"
+            assert service.health.get_status()["components"]["birdnet"]["healthy"] is False
+            started = time.monotonic()
+            service._shutdown_event.set()
+            await asyncio.wait_for(task, timeout=0.5)
+            assert time.monotonic() - started < 0.5
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        assert model_registration.await_count == 1
+        assert model_runtime.load_engine.call_count == 1
