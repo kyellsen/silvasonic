@@ -176,6 +176,40 @@ class TestSetupStateAndVerification:
         assert status.setup_required is True
         assert status.code_state is SetupCodeState.NOT_CONFIGURED
 
+    async def test_verify_setup_code_raises_503_and_logs_when_file_unavailable(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """verify_setup_code() must never silently return False for missing/unreadable files."""
+        _, _, writers = db_pair
+        missing_path = tmp_path / "missing.code"
+        empty_path = tmp_path / "empty.code"
+        empty_path.write_text("  \n", encoding="utf-8")
+        provided = "AAAA-BBBB-CCCC-DDDD-EEEE"
+
+        cases: list[tuple[Path | None, str]] = [
+            (None, "not_configured"),
+            (missing_path, "missing"),
+            (empty_path, "unreadable"),
+        ]
+        async with writers() as db:
+            for path, expected_reason in cases:
+                with (
+                    structlog.testing.capture_logs() as captured,
+                    pytest.raises(ApiError) as exc,
+                ):
+                    await verify_setup_code(db, provided, path)
+                assert exc.value.status == 503
+                assert exc.value.code == "setup_code_unavailable"
+                assert any(
+                    e.get("event") == "auth.setup_code_unavailable"
+                    and e.get("reason") == expected_reason
+                    for e in captured
+                )
+                for event in captured:
+                    assert provided not in repr(event)
+
 
 @pytest.mark.integration
 class TestStationClaimAndRace:
