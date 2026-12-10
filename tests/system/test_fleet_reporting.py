@@ -157,7 +157,9 @@ def _written_files(container: str) -> list[str]:
 
     The directory ``/etc`` itself is left out: Podman places ``hosts`` and
     ``resolv.conf`` there for every container on a network, one that only
-    sleeps included.  A file the process writes below it still counts.
+    sleeps included.  The read-only token bind-mount stub directories
+    ``/run/silvasonic`` and ``/run/silvasonic/api`` are likewise created by
+    Podman on container startup; any file written beneath them still counts.
     """
     result = subprocess.run(
         ["podman", "diff", "--format", "json", container],
@@ -167,7 +169,10 @@ def _written_files(container: str) -> list[str]:
     )
     assert result.returncode == 0, result.stderr
     changes = json.loads(result.stdout or "{}")
-    return sorted({*changes.get("added", []), *changes.get("changed", [])} - {"/etc"})
+    return sorted(
+        {*changes.get("added", []), *changes.get("changed", [])}
+        - {"/etc", "/run/silvasonic", "/run/silvasonic/api"}
+    )
 
 
 def _unreadable_profiles(api: str) -> list[str]:
