@@ -1,6 +1,6 @@
 //! Dual-stream sample-accurate segment writer and capture-to-disk pipeline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::capture::{run_capture, shift_s32_to_s24, CaptureCounters};
+use crate::capture::{run_capture_with_xruns, shift_s32_to_s24, CaptureCounters, InjectedXrun};
 use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
 use crate::dsp::{select_channels, ProcessedDsp};
@@ -17,7 +17,7 @@ use crate::durable::{build_segment_filename, generate_run_id, set_target_xattr, 
 use crate::ffi_flac::FlacEncoder;
 use crate::health::{sd_notify, HealthState};
 use crate::logging;
-use crate::ring::{create_sample_ring, SampleConsumer};
+use crate::ring::{create_sample_ring_with_stride, GapEvent, GapKind, SampleConsumer};
 use crate::stats::RecordingStats;
 use crate::wav::WavWriter;
 
@@ -177,6 +177,13 @@ impl Drop for ExitNotify {
         }
         self.shared.1.notify_all();
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CloseReason {
+    FullSegment,
+    FinalPartial,
+    Gap { lost_s: f64 },
 }
 
 struct OpenSegment {
@@ -392,7 +399,13 @@ impl StreamWriter {
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
-                self.close_and_promote(false, stats, health, last_promo_ms, epoch)?;
+                self.close_and_promote(
+                    CloseReason::FullSegment,
+                    stats,
+                    health,
+                    last_promo_ms,
+                    epoch,
+                )?;
                 promoted += 1;
             }
         }
@@ -401,13 +414,18 @@ impl StreamWriter {
 
     fn close_and_promote(
         &mut self,
-        is_final_partial: bool,
+        reason: CloseReason,
         stats: &RecordingStats,
         health: &HealthState,
         last_promo_ms: &AtomicU64,
         epoch: Instant,
     ) -> Result<bool, String> {
         let Some(seg) = self.open.take() else {
+            if let CloseReason::Gap { lost_s } = reason {
+                if lost_s > 0.0 {
+                    stats.record_short(self.stream_name, lost_s);
+                }
+            }
             return Ok(false);
         };
         let frames = if let Some(WriterFaultKind::FinishFailed) = self.injected_fault {
@@ -435,6 +453,11 @@ impl StreamWriter {
         };
         if frames == 0 {
             let _ = std::fs::remove_file(&seg.part_path);
+            if let CloseReason::Gap { lost_s } = reason {
+                if lost_s > 0.0 {
+                    stats.record_short(self.stream_name, lost_s);
+                }
+            }
             return Ok(false);
         }
 
@@ -443,18 +466,17 @@ impl StreamWriter {
             thread::sleep(Duration::from_millis(self.inject_write_delay_ms));
         }
 
-        if !is_final_partial && frames < seg.target_frames {
-            let missing_s = ((seg.target_frames - frames) as f64) / f64::from(self.sample_rate_hz);
-            if missing_s > 0.05 {
+        if let CloseReason::Gap { lost_s } = reason {
+            if lost_s > 0.0 || frames < seg.target_frames {
                 logging::warning(
                     "segment.short",
                     &[
                         ("stream", json!(self.stream_name)),
                         ("filename", json!(seg.final_name)),
-                        ("missing_s", json!((missing_s * 1000.0).round() / 1000.0)),
+                        ("missing_s", json!((lost_s * 1000.0).round() / 1000.0)),
                     ],
                 );
-                stats.record_short(self.stream_name, missing_s);
+                stats.record_short(self.stream_name, lost_s);
             }
         }
 
@@ -500,7 +522,7 @@ pub fn run_pipeline_once(
     stats: &Arc<RecordingStats>,
     global_stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    run_pipeline_once_with_fault(cfg, health, stats, global_stop, None)
+    run_pipeline_once_with_hooks(cfg, health, stats, global_stop, None, &[])
 }
 
 /// Like [`run_pipeline_once`], with an optional injectable writer fault for tests.
@@ -510,6 +532,18 @@ pub fn run_pipeline_once_with_fault(
     stats: &Arc<RecordingStats>,
     global_stop: &Arc<AtomicBool>,
     fault: Option<PipelineFault>,
+) -> Result<(), String> {
+    run_pipeline_once_with_hooks(cfg, health, stats, global_stop, fault, &[])
+}
+
+/// Like [`run_pipeline_once`], with injectable writer faults and/or deterministic mock XRUNs.
+pub fn run_pipeline_once_with_hooks(
+    cfg: &RecorderConfig,
+    health: &Arc<HealthState>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+    fault: Option<PipelineFault>,
+    injected_xruns: &[InjectedXrun],
 ) -> Result<(), String> {
     let run_id = generate_run_id();
     let (anchor_unix_secs, _) = now_utc_parts();
@@ -549,7 +583,11 @@ pub fn run_pipeline_once_with_fault(
     let ring_capacity = (cfg.sample_rate_hz as usize)
         * (cfg.capture_channels as usize)
         * (cfg.ring_buffer_s as usize);
-    let (mut producer, consumer) = create_sample_ring(cfg.sample_format, ring_capacity);
+    let (mut producer, consumer) = create_sample_ring_with_stride(
+        cfg.sample_format,
+        ring_capacity,
+        cfg.capture_channels as usize,
+    );
 
     let max_frames = cfg
         .oneshot_segments
@@ -560,6 +598,7 @@ pub fn run_pipeline_once_with_fault(
     let cap_stop = Arc::clone(&run_stop);
     let cap_counters = Arc::clone(&counters);
     let cap_exit = Arc::clone(&exit_notify);
+    let cap_xruns = injected_xruns.to_vec();
     let cap_handle = thread::Builder::new()
         .name("silva-capture".to_string())
         .spawn(move || -> Result<(), String> {
@@ -567,12 +606,13 @@ pub fn run_pipeline_once_with_fault(
                 shared: cap_exit,
                 is_writer: false,
             };
-            run_capture(
+            run_capture_with_xruns(
                 &cap_cfg,
                 &mut producer,
                 &cap_stop,
                 &cap_counters,
                 max_frames,
+                &cap_xruns,
             )
         })
         .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
@@ -834,72 +874,203 @@ fn run_writer_loop(
     let mut raw_in = Vec::with_capacity(batch_samples);
     let mut selected = Vec::with_capacity(cfg.chunk_frames * out_ch);
     let mut proc_out = Vec::with_capacity(cfg.chunk_frames * out_ch);
-    let mut seen_overruns = 0u64;
-    let mut seen_ring_dropped = 0u64;
+    let mut consumed_samples = 0u64;
+    let mut pending_gaps: VecDeque<GapEvent> = VecDeque::new();
     let mut raw_gap = false;
     let mut proc_gap = false;
+    let _ = counters; // Overruns flow sample-accurately via `GapEvent` queue.
+
+    #[allow(clippy::too_many_arguments)]
+    let flush_and_cut_at_gap = |gap: GapEvent,
+                                consumer: &SampleConsumer,
+                                raw_writer: &mut Option<StreamWriter>,
+                                processed_dsp: &mut Option<ProcessedDsp>,
+                                processed_writer: &mut Option<StreamWriter>,
+                                proc_out: &mut Vec<i32>,
+                                raw_gap: &mut bool,
+                                proc_gap: &mut bool|
+     -> Result<(), String> {
+        let missing_s = (gap.lost_samples as f64) / samples_per_sec;
+        match gap.kind {
+            GapKind::AlsaXrun => {
+                stats.record_overrun(1);
+                logging::warning(
+                    "capture.xrun",
+                    &[
+                        ("delta", json!(1)),
+                        ("total_overruns", json!(stats.total_overruns())),
+                        ("lost_samples", json!(gap.lost_samples)),
+                        ("missing_s", json!((missing_s * 1000.0).round() / 1000.0)),
+                    ],
+                );
+            }
+            GapKind::RingOverflow => {
+                logging::warning(
+                    "ring.overrun",
+                    &[
+                        ("dropped_samples", json!(gap.lost_samples)),
+                        ("missing_s", json!((missing_s * 1000.0).round() / 1000.0)),
+                    ],
+                );
+            }
+        }
+
+        // Flush pre-gap resampler filter tail into the pre-gap processed segment
+        // without opening a spurious post-gap segment beyond `raw_writer`'s seq.
+        let gap_buffered_s = || {
+            ((consumer.buffered_samples() as u64 + consumer.pending_gap_samples()) as f64)
+                / samples_per_sec
+        };
+        if let (Some(dsp), Some(pw)) = (processed_dsp.as_mut(), processed_writer.as_mut()) {
+            dsp.flush(proc_out)?;
+            if !proc_out.is_empty() {
+                let capped = if let Some(ref rw) = raw_writer {
+                    let ch = pw.channels as usize;
+                    let max_frames = if rw.open.is_none() {
+                        if pw.seq < rw.seq {
+                            pw.open
+                                .as_ref()
+                                .map(|s| (s.target_frames - s.encoder.frames_written()) as usize)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    } else if pw.seq == rw.seq {
+                        pw.open
+                            .as_ref()
+                            .map(|s| (s.target_frames - s.encoder.frames_written()) as usize)
+                            .unwrap_or(proc_out.len() / ch)
+                    } else {
+                        proc_out.len() / ch
+                    };
+                    &proc_out[..proc_out.len().min(max_frames * ch)]
+                } else {
+                    proc_out.as_slice()
+                };
+                if !capped.is_empty() {
+                    pw.write_samples(
+                        capped,
+                        &gap_buffered_s,
+                        proc_gap,
+                        stats,
+                        health,
+                        last_promo_ms,
+                        epoch,
+                    )?;
+                }
+            }
+            // Reset resampler so pre-gap filter history never bleeds across the gap.
+            *dsp = ProcessedDsp::new(
+                cfg.sample_rate_hz,
+                cfg.output_channels,
+                cfg.sample_format,
+                cfg.gain_db,
+            )?;
+        }
+
+        if let Some(ref mut rw) = raw_writer {
+            rw.close_and_promote(
+                CloseReason::Gap { lost_s: missing_s },
+                stats,
+                health,
+                last_promo_ms,
+                epoch,
+            )?;
+        }
+        if let Some(ref mut pw) = processed_writer {
+            pw.close_and_promote(
+                CloseReason::Gap { lost_s: missing_s },
+                stats,
+                health,
+                last_promo_ms,
+                epoch,
+            )?;
+        }
+        *raw_gap = true;
+        *proc_gap = true;
+        consumer.ack_gap_processed(gap.lost_samples);
+        Ok(())
+    };
 
     loop {
-        let got = consumer.pop_into_i32(&mut raw_in, batch_samples, cap_ch);
-        let cur_dropped = consumer.dropped_samples();
-        health.set_ring_metrics(consumer.fill_percent(), cur_dropped);
+        // Linearizable ordering: observe sample ring availability BEFORE draining gap
+        // queue so any gap published before post-gap samples is guaranteed visible.
+        let avail_samples = consumer.buffered_samples();
+        while let Some(gap) = consumer.pop_gap() {
+            pending_gaps.push_back(gap);
+        }
+        health.set_ring_metrics(consumer.fill_percent(), consumer.dropped_samples());
 
-        let cur_overruns = counters.overruns.load(Ordering::Relaxed);
-        if cur_overruns > seen_overruns {
-            let delta = cur_overruns - seen_overruns;
-            seen_overruns = cur_overruns;
-            raw_gap = true;
-            proc_gap = true;
-            stats.record_overrun(delta);
-            logging::warning(
-                "capture.xrun",
-                &[
-                    ("delta", json!(delta)),
-                    ("total_overruns", json!(cur_overruns)),
-                ],
-            );
-            // Close partial open segments on XRUN so audio discontinuities are never
-            // stitched silently into a nominal-length segment and short_segments reports them.
-            if let Some(ref mut rw) = raw_writer {
-                rw.close_and_promote(false, stats, health, last_promo_ms, epoch)?;
-            }
-            if let Some(ref mut pw) = processed_writer {
-                pw.close_and_promote(false, stats, health, last_promo_ms, epoch)?;
+        while let Some(&front) = pending_gaps.front() {
+            if front.at_sample <= consumed_samples {
+                let mut combined = pending_gaps.pop_front().unwrap();
+                // Coalesce any additional gaps of the same kind at the exact same sample.
+                while let Some(&next) = pending_gaps.front() {
+                    if next.at_sample <= consumed_samples && next.kind == combined.kind {
+                        let extra = pending_gaps.pop_front().unwrap();
+                        combined.lost_samples =
+                            combined.lost_samples.saturating_add(extra.lost_samples);
+                    } else {
+                        break;
+                    }
+                }
+                flush_and_cut_at_gap(
+                    combined,
+                    &consumer,
+                    &mut raw_writer,
+                    &mut processed_dsp,
+                    &mut processed_writer,
+                    &mut proc_out,
+                    &mut raw_gap,
+                    &mut proc_gap,
+                )?;
+            } else {
+                break;
             }
         }
 
-        if cur_dropped > seen_ring_dropped {
-            let delta_samples = cur_dropped - seen_ring_dropped;
-            seen_ring_dropped = cur_dropped;
-            raw_gap = true;
-            proc_gap = true;
-            let missing_s = (delta_samples as f64) / samples_per_sec;
-            logging::warning(
-                "ring.overrun",
-                &[
-                    ("dropped_samples", json!(delta_samples)),
-                    ("missing_s", json!((missing_s * 1000.0).round() / 1000.0)),
-                ],
-            );
-            if raw_writer.is_some() {
-                stats.record_short("raw", missing_s);
-            }
-            if processed_writer.is_some() {
-                stats.record_short("processed", missing_s);
-            }
-        }
-
-        if got == 0 {
+        if avail_samples < cap_ch {
             if consumer.is_abandoned() {
+                while let Some(gap) = consumer.pop_gap() {
+                    pending_gaps.push_back(gap);
+                }
+                while let Some(gap) = pending_gaps.pop_front() {
+                    flush_and_cut_at_gap(
+                        gap,
+                        &consumer,
+                        &mut raw_writer,
+                        &mut processed_dsp,
+                        &mut processed_writer,
+                        &mut proc_out,
+                        &mut raw_gap,
+                        &mut proc_gap,
+                    )?;
+                }
                 break;
             }
             thread::sleep(Duration::from_millis(5));
             continue;
         }
 
+        let max_to_pop = match pending_gaps.front() {
+            Some(gap) if gap.at_sample > consumed_samples => {
+                let until_gap = (gap.at_sample - consumed_samples) as usize;
+                batch_samples.min(until_gap)
+            }
+            _ => batch_samples,
+        };
+        let got = consumer.pop_into_i32(&mut raw_in, max_to_pop, cap_ch);
+        if got == 0 {
+            continue;
+        }
+        consumed_samples += got as u64;
+
         select_channels(&raw_in, cap_ch, out_ch, &mut selected);
 
-        let live_buffered_s = || (consumer.buffered_samples() as f64) / samples_per_sec;
+        let live_buffered_s = || {
+            ((consumer.buffered_samples() as u64 + consumer.pending_gap_samples()) as f64)
+                / samples_per_sec
+        };
         if let Some(ref mut rw) = raw_writer {
             rw.write_samples(
                 &selected,
@@ -944,10 +1115,22 @@ fn run_writer_loop(
         }
     }
     if let Some(ref mut rw) = raw_writer {
-        rw.close_and_promote(true, stats, health, last_promo_ms, epoch)?;
+        rw.close_and_promote(
+            CloseReason::FinalPartial,
+            stats,
+            health,
+            last_promo_ms,
+            epoch,
+        )?;
     }
     if let Some(ref mut pw) = processed_writer {
-        pw.close_and_promote(true, stats, health, last_promo_ms, epoch)?;
+        pw.close_and_promote(
+            CloseReason::FinalPartial,
+            stats,
+            health,
+            last_promo_ms,
+            epoch,
+        )?;
     }
 
     Ok(())
@@ -1057,50 +1240,41 @@ mod tests {
             ..Default::default()
         };
 
-        let (mut prod, cons) = create_sample_ring(SampleFormat::S16LE, 96_000);
+        let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 96_000, 1);
         let stats = Arc::new(RecordingStats::new(300.0, 300.0));
         let health = HealthState::new(OutputFormat::Flac);
         let last_promo = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(CaptureCounters::default());
 
-        // Push 0.5 s of audio, let writer consume it, then signal an ALSA XRUN and close producer
+        // Push 0.5 s of audio, record an ALSA XRUN that lost 0.25 s (12_000 samples),
+        // then close producer. `missing_s` must report the actual 0.25 s lost, NOT the
+        // 1.5 s unused remainder of the truncated 2 s segment (A1-F4).
         prod.push_i16(&vec![1000i16; 24_000]);
-        let counters_w = Arc::clone(&counters);
-        let stats_w = Arc::clone(&stats);
-        let health_w = Arc::clone(&health);
-        let last_w = Arc::clone(&last_promo);
-        let cfg_w = cfg.clone();
-
-        let writer = thread::spawn(move || {
-            run_writer_loop(
-                &cfg_w,
-                cons,
-                "1a2b3c4d".to_string(),
-                1_765_310_400,
-                true,
-                Instant::now(),
-                &stats_w,
-                &health_w,
-                &last_w,
-                &counters_w,
-                None,
-            )
-        });
-
-        thread::sleep(Duration::from_millis(80));
-        counters.overruns.fetch_add(1, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(80));
+        prod.record_xrun(12_000);
         drop(prod);
 
-        writer.join().unwrap().expect("writer exits cleanly");
+        run_writer_loop(
+            &cfg,
+            cons,
+            "1a2b3c4d".to_string(),
+            1_765_310_400,
+            true,
+            Instant::now(),
+            &stats,
+            &health,
+            &last_promo,
+            &counters,
+            None,
+        )
+        .expect("writer exits cleanly");
         assert_eq!(stats.total_overruns(), 1);
         assert_eq!(stats.total_promoted(), 1);
         let short = stats.short_segments_json();
         assert_eq!(short["raw"]["count"], 1);
         let missing_s = short["raw"]["missing_s"].as_f64().unwrap();
         assert!(
-            (missing_s - 1.5).abs() < 0.05,
-            "expected ~1.5s missing, got {missing_s}"
+            (missing_s - 0.25).abs() < 0.005,
+            "expected actual lost 0.25s missing, got {missing_s}"
         );
     }
 
@@ -1273,7 +1447,7 @@ mod tests {
         let lost_frames = 14_400u64;
         let post_frames = 48_000u64;
 
-        let (mut prod, cons) = create_sample_ring(SampleFormat::S16LE, 240_000);
+        let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 240_000, 1);
         let pre_samples: Vec<i16> = (0..pre_frames)
             .map(|i| mock_sine_sample_i16(i, sr))
             .collect();
@@ -1281,6 +1455,7 @@ mod tests {
 
         let counters = Arc::new(CaptureCounters::default());
         counters.overruns.fetch_add(1, Ordering::Relaxed);
+        prod.record_xrun(lost_frames);
 
         let post_samples: Vec<i16> = (pre_frames + lost_frames
             ..pre_frames + lost_frames + post_frames)
@@ -1339,5 +1514,12 @@ mod tests {
                 ))
             );
         }
+        let short = stats.short_segments_json();
+        assert_eq!(short["raw"]["count"], 1);
+        let missing_s = short["raw"]["missing_s"].as_f64().unwrap();
+        assert!(
+            (missing_s - 0.3).abs() < 0.005,
+            "missing_s must equal lost duration 0.3s (14_400/48_000), got {missing_s}"
+        );
     }
 }

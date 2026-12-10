@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alsa::pcm::{Access, Format, HwParams, PCM};
+use alsa::pcm::{Access, Format, HwParams, State, PCM};
 use alsa::{Direction, ValueOr};
 
 use crate::config::{RecorderConfig, SampleFormat};
@@ -28,6 +28,15 @@ const ALSA_WAIT_TIMEOUT_MS: u32 = 250;
 pub struct CaptureCounters {
     pub overruns: AtomicU64,
     pub captured_frames: AtomicU64,
+}
+
+/// Deterministic XRUN injection point for mock-source gap tests (A1-F3/F4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectedXrun {
+    /// Capture frame index at which the XRUN occurs.
+    pub at_frame: u64,
+    /// Number of audio frames lost at the XRUN (mock waveform advances past them).
+    pub lost_frames: u64,
 }
 
 /// Deterministic 440 Hz sine sample value for channel 0 at `frame_idx`.
@@ -105,11 +114,7 @@ pub fn shift_s24_to_s32(samples: &mut [i32]) {
 
 fn wait_for_ring_slots(producer: &SampleProducer, needed: usize, stop: &Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
-        let full = match producer {
-            SampleProducer::I16(p, _) => p.slots() < needed,
-            SampleProducer::I32(p, _) => p.slots() < needed,
-        };
-        if !full {
+        if producer.slots() >= needed {
             break;
         }
         thread::sleep(Duration::from_millis(1));
@@ -125,11 +130,23 @@ pub fn run_capture(
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
 ) -> Result<(), String> {
+    run_capture_with_xruns(cfg, producer, stop, counters, max_frames, &[])
+}
+
+/// Like [`run_capture`], injecting deterministic XRUNs in mock-sine mode for testing.
+pub fn run_capture_with_xruns(
+    cfg: &RecorderConfig,
+    producer: &mut SampleProducer,
+    stop: &Arc<AtomicBool>,
+    counters: &Arc<CaptureCounters>,
+    max_frames: Option<u64>,
+    injected_xruns: &[InjectedXrun],
+) -> Result<(), String> {
     if cfg.mock_source {
         if let Some(ref path) = cfg.mock_file {
             run_mock_file(cfg, path, producer, stop, counters, max_frames)
         } else {
-            run_mock_sine(cfg, producer, stop, counters, max_frames)
+            run_mock_sine(cfg, producer, stop, counters, max_frames, injected_xruns)
         }
     } else {
         run_alsa_capture(cfg, producer, stop, counters, max_frames)
@@ -142,22 +159,43 @@ fn run_mock_sine(
     stop: &Arc<AtomicBool>,
     counters: &Arc<CaptureCounters>,
     max_frames: Option<u64>,
+    injected_xruns: &[InjectedXrun],
 ) -> Result<(), String> {
     let sr = cfg.sample_rate_hz;
     let ch = cfg.capture_channels as usize;
     let chunk_frames = cfg.chunk_frames;
     let mut frame_idx = 0u64;
+    let mut xrun_cursor = 0usize;
+    let mut sorted_xruns = injected_xruns.to_vec();
+    sorted_xruns.sort_by_key(|x| x.at_frame);
     let started = Instant::now();
 
     let mut buf_i16 = vec![0i16; chunk_frames * ch];
     let mut buf_i32 = vec![0i32; chunk_frames * ch];
 
     while !stop.load(Ordering::Relaxed) {
-        let remaining = match max_frames {
+        // Trigger any injected XRUN scheduled at `frame_idx`.
+        while xrun_cursor < sorted_xruns.len() && frame_idx >= sorted_xruns[xrun_cursor].at_frame {
+            let lost = sorted_xruns[xrun_cursor].lost_frames;
+            xrun_cursor += 1;
+            counters.overruns.fetch_add(1, Ordering::Relaxed);
+            producer.record_xrun(lost * (ch as u64));
+            frame_idx += lost;
+            counters.captured_frames.store(frame_idx, Ordering::Relaxed);
+        }
+
+        let mut remaining = match max_frames {
             Some(limit) if frame_idx >= limit => break,
             Some(limit) => (limit - frame_idx).min(chunk_frames as u64) as usize,
             None => chunk_frames,
         };
+        if xrun_cursor < sorted_xruns.len() {
+            let until_xrun = sorted_xruns[xrun_cursor].at_frame.saturating_sub(frame_idx);
+            remaining = remaining.min(until_xrun as usize);
+        }
+        if remaining == 0 {
+            continue;
+        }
 
         if cfg.fast_mock {
             wait_for_ring_slots(producer, remaining * ch, stop);
@@ -327,13 +365,63 @@ fn negotiate_alsa_format(hwp: &HwParams, wanted: SampleFormat) -> Result<Format,
     ))
 }
 
+struct AlsaXrunClock {
+    sample_rate_hz: u32,
+    channels: usize,
+    stream_origin: Instant,
+    frames_since_origin: u64,
+}
+
+impl AlsaXrunClock {
+    fn new(sample_rate_hz: u32, channels: usize) -> Self {
+        Self {
+            sample_rate_hz,
+            channels,
+            stream_origin: Instant::now(),
+            frames_since_origin: 0,
+        }
+    }
+
+    fn note_frames(&mut self, frames: u64) {
+        self.frames_since_origin = self.frames_since_origin.saturating_add(frames);
+    }
+
+    fn recover_and_record_xrun(
+        &mut self,
+        pcm: &PCM,
+        err: alsa::Error,
+        producer: &mut SampleProducer,
+        counters: &Arc<CaptureCounters>,
+    ) -> Result<(), String> {
+        counters.overruns.fetch_add(1, Ordering::Relaxed);
+        pcm.try_recover(err, true)
+            .map_err(|e| format!("ALSA XRUN recovery failed: {e}"))?;
+        // After ESTRPIPE resume, PCM may already be Running; only start when Prepared (A1-F12).
+        if pcm.state() == State::Prepared {
+            pcm.start()
+                .map_err(|e| format!("ALSA restart after XRUN failed: {e}"))?;
+        }
+        let now = Instant::now();
+        let expected_frames = (now.duration_since(self.stream_origin).as_secs_f64()
+            * f64::from(self.sample_rate_hz))
+        .round() as u64;
+        let lost_frames = expected_frames.saturating_sub(self.frames_since_origin);
+        self.stream_origin = now;
+        self.frames_since_origin = 0;
+        producer.record_xrun(lost_frames * (self.channels as u64));
+        Ok(())
+    }
+}
+
 /// Wait for capture frames to become readable with a bounded timeout so `stop`
 /// (SIGTERM or stall watchdog) is always honored promptly even if the USB device hangs.
 /// Returns `Ok(true)` when frames are ready, `Ok(false)` when `stop` was set.
 fn wait_alsa_ready(
     pcm: &PCM,
     stop: &Arc<AtomicBool>,
+    producer: &mut SampleProducer,
     counters: &Arc<CaptureCounters>,
+    xrun_clock: &mut AlsaXrunClock,
 ) -> Result<bool, String> {
     while !stop.load(Ordering::Relaxed) {
         match pcm.wait(Some(ALSA_WAIT_TIMEOUT_MS)) {
@@ -342,11 +430,7 @@ fn wait_alsa_ready(
             Err(err) => {
                 let errno = err.errno();
                 if errno == libc::EPIPE || errno == libc::ESTRPIPE {
-                    counters.overruns.fetch_add(1, Ordering::Relaxed);
-                    pcm.try_recover(err, true)
-                        .map_err(|e| format!("ALSA XRUN recovery failed: {e}"))?;
-                    pcm.start()
-                        .map_err(|e| format!("ALSA restart after XRUN failed: {e}"))?;
+                    xrun_clock.recover_and_record_xrun(pcm, err, producer, counters)?;
                 } else if errno == libc::EINTR {
                     continue;
                 } else {
@@ -361,16 +445,13 @@ fn wait_alsa_ready(
 fn handle_alsa_read_error(
     pcm: &PCM,
     err: alsa::Error,
+    producer: &mut SampleProducer,
     counters: &Arc<CaptureCounters>,
+    xrun_clock: &mut AlsaXrunClock,
 ) -> Result<(), String> {
     let errno = err.errno();
     if errno == libc::EPIPE || errno == libc::ESTRPIPE {
-        counters.overruns.fetch_add(1, Ordering::Relaxed);
-        pcm.try_recover(err, true)
-            .map_err(|e| format!("ALSA XRUN recovery failed: {e}"))?;
-        pcm.start()
-            .map_err(|e| format!("ALSA restart after XRUN failed: {e}"))?;
-        Ok(())
+        xrun_clock.recover_and_record_xrun(pcm, err, producer, counters)
     } else if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
         Ok(())
     } else {
@@ -431,6 +512,7 @@ fn run_alsa_capture(
     let ch = cfg.capture_channels as usize;
     let chunk_frames = cfg.chunk_frames;
     let mut frame_idx = 0u64;
+    let mut xrun_clock = AlsaXrunClock::new(cfg.sample_rate_hz, ch);
 
     if negotiated_fmt == Format::s16() {
         let io = pcm
@@ -443,17 +525,20 @@ fn run_alsa_capture(
                     break;
                 }
             }
-            if !wait_alsa_ready(&pcm, stop, counters)? {
+            if !wait_alsa_ready(&pcm, stop, producer, counters, &mut xrun_clock)? {
                 break;
             }
             match io.readi(&mut buf) {
                 Ok(n) if n > 0 => {
                     producer.push_i16(&buf[..n * ch]);
+                    xrun_clock.note_frames(n as u64);
                     frame_idx += n as u64;
                     counters.captured_frames.store(frame_idx, Ordering::Relaxed);
                 }
                 Ok(_) => {}
-                Err(err) => handle_alsa_read_error(&pcm, err, counters)?,
+                Err(err) => {
+                    handle_alsa_read_error(&pcm, err, producer, counters, &mut xrun_clock)?;
+                }
             }
         }
     } else if negotiated_fmt == Format::s24_3() {
@@ -466,7 +551,7 @@ fn run_alsa_capture(
                     break;
                 }
             }
-            if !wait_alsa_ready(&pcm, stop, counters)? {
+            if !wait_alsa_ready(&pcm, stop, producer, counters, &mut xrun_clock)? {
                 break;
             }
             match io.readi(&mut raw) {
@@ -474,11 +559,14 @@ fn run_alsa_capture(
                     let samples = n * ch;
                     unpack_s24_3le(&raw[..samples * 3], &mut unpacked[..samples]);
                     producer.push_i32(&unpacked[..samples]);
+                    xrun_clock.note_frames(n as u64);
                     frame_idx += n as u64;
                     counters.captured_frames.store(frame_idx, Ordering::Relaxed);
                 }
                 Ok(_) => {}
-                Err(err) => handle_alsa_read_error(&pcm, err, counters)?,
+                Err(err) => {
+                    handle_alsa_read_error(&pcm, err, producer, counters, &mut xrun_clock)?;
+                }
             }
         }
     } else {
@@ -492,7 +580,7 @@ fn run_alsa_capture(
                     break;
                 }
             }
-            if !wait_alsa_ready(&pcm, stop, counters)? {
+            if !wait_alsa_ready(&pcm, stop, producer, counters, &mut xrun_clock)? {
                 break;
             }
             match io.readi(&mut buf) {
@@ -515,11 +603,14 @@ fn run_alsa_capture(
                         _ => {}
                     }
                     producer.push_i32(&buf[..samples]);
+                    xrun_clock.note_frames(n as u64);
                     frame_idx += n as u64;
                     counters.captured_frames.store(frame_idx, Ordering::Relaxed);
                 }
                 Ok(_) => {}
-                Err(err) => handle_alsa_read_error(&pcm, err, counters)?,
+                Err(err) => {
+                    handle_alsa_read_error(&pcm, err, producer, counters, &mut xrun_clock)?;
+                }
             }
         }
     }

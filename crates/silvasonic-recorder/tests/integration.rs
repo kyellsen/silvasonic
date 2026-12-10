@@ -13,13 +13,13 @@ use std::thread;
 use std::time::Duration;
 
 use silvasonic_recorder::capture::{
-    mock_sine_sample_i16, mock_sine_sample_i24, mock_sine_sample_i32,
+    mock_sine_sample_i16, mock_sine_sample_i24, mock_sine_sample_i32, InjectedXrun,
 };
 use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
 use silvasonic_recorder::durable::{init_workspace, is_valid_segment_filename, rescue_orphans};
 use silvasonic_recorder::ffi_flac::FlacEncoder;
 use silvasonic_recorder::health::{spawn_health_server_bound, spawn_heartbeat_thread, HealthState};
-use silvasonic_recorder::pipeline::run_pipeline_once;
+use silvasonic_recorder::pipeline::{run_pipeline_once, run_pipeline_once_with_hooks};
 use silvasonic_recorder::stats::RecordingStats;
 use silvasonic_recorder::wav::read_wav_file;
 
@@ -1326,4 +1326,112 @@ fn r3_ring_overflow_cuts_segment_and_never_splices_audio() {
         (reported_missing_s - expected_missing_s).abs() < 0.05,
         "reported missing_s ({reported_missing_s:.3}s) must equal actual lost audio ({expected_missing_s:.3}s)"
     );
+}
+
+#[test]
+fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
+    // 384 kHz dual-stream (raw 384 kHz + processed 48 kHz), 2 s segments:
+    // Inject an XRUN at exact frame 1.5 * 384_000 = 576_000 losing 0.25 s (96_000 frames).
+    // Also inject an XRUN on an exact segment boundary to verify raw/processed stay 1:1 paired.
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_workspace(dir.path()).expect("init workspace");
+
+    let sr = 384_000u32;
+    let xrun_at = 576_000u64; // 1.5 s into segment 0 (2 s target)
+    let lost = 96_000u64; // 0.25 s lost
+    let cfg = RecorderConfig {
+        workspace: dir.path().to_path_buf(),
+        mock_source: true,
+        fast_mock: true,
+        sample_rate_hz: sr,
+        capture_channels: 1,
+        output_channels: 1,
+        sample_format: SampleFormat::S16LE,
+        gain_db: 6.0,
+        raw_enabled: true,
+        processed_enabled: true,
+        segment_duration_s: 2,
+        output_format: OutputFormat::Flac,
+        oneshot_segments: Some(2), // stops when frame_idx reaches 4.0 s = 1_536_000
+        redis_url: None,
+        ..Default::default()
+    };
+
+    let health = HealthState::new_from_config(&cfg);
+    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop = Arc::new(AtomicBool::new(false));
+    run_pipeline_once_with_hooks(
+        &cfg,
+        &health,
+        &stats,
+        &stop,
+        None,
+        &[InjectedXrun {
+            at_frame: xrun_at,
+            lost_frames: lost,
+        }],
+    )
+    .expect("pipeline with injected XRUN");
+
+    let mut raw_files: Vec<_> = std::fs::read_dir(dir.path().join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    let mut proc_files: Vec<_> = std::fs::read_dir(dir.path().join("data/processed"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    raw_files.sort();
+    proc_files.sort();
+
+    // Pre-gap: 576_000 frames (1.5s) -> seg 0
+    // Post-gap: 1_536_000 - (576_000 + 96_000) = 864_000 frames (2.25s) -> seg 1 (2.0s) + seg 2 (0.25s)
+    assert_eq!(raw_files.len(), 3, "raw_files={raw_files:?}");
+    let raw_names: Vec<_> = raw_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let proc_names: Vec<_> = proc_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        raw_names, proc_names,
+        "raw and processed segment names must stay 1:1 synchronized across XRUN"
+    );
+
+    let seg0 = decode_flac_to_pcm_i16(&raw_files[0]);
+    let seg1 = decode_flac_to_pcm_i16(&raw_files[1]);
+    let seg2 = decode_flac_to_pcm_i16(&raw_files[2]);
+    assert_eq!(seg0.len(), xrun_at as usize);
+    assert_eq!(seg1.len(), (2 * sr) as usize);
+    assert_eq!(seg2.len(), (sr / 4) as usize);
+
+    for (i, &s) in seg0.iter().enumerate() {
+        assert_eq!(s, mock_sine_sample_i16(i as u64, sr));
+    }
+    for (i, &s) in seg1.iter().enumerate() {
+        assert_eq!(s, mock_sine_sample_i16(xrun_at + lost + i as u64, sr));
+    }
+    for (i, &s) in seg2.iter().enumerate() {
+        assert_eq!(
+            s,
+            mock_sine_sample_i16(xrun_at + lost + u64::from(2 * sr) + i as u64, sr)
+        );
+    }
+
+    // Both streams must report exact missing_s = 0.25 s (96_000 / 384_000), NOT 0.5 s remainder!
+    assert_eq!(stats.total_overruns(), 1);
+    let short = stats.short_segments_json();
+    for stream in ["raw", "processed"] {
+        let missing_s = short[stream]["missing_s"]
+            .as_f64()
+            .expect("missing_s must be reported");
+        assert!(
+            (missing_s - 0.25).abs() < 0.005,
+            "{stream}: expected missing_s=0.25, got {missing_s}"
+        );
+    }
 }

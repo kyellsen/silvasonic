@@ -10,12 +10,35 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::config::SampleFormat;
 
+/// Reason for a discontinuity in the audio sample stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapKind {
+    RingOverflow,
+    AlsaXrun,
+}
+
+/// Sample-accurate gap marker passed lock-free from capture to writer alongside
+/// the sample ring so segments are always cut at the exact discontinuity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapEvent {
+    /// Cumulative interleaved sample offset (of samples pushed into the ring) at
+    /// which the gap occurred.
+    pub at_sample: u64,
+    /// Number of interleaved samples actually lost during the gap.
+    pub lost_samples: u64,
+    pub kind: GapKind,
+}
+
+/// Maximum queued gap events before coalescing / dropping extra markers.
+const GAP_QUEUE_CAPACITY: usize = 4096;
+
 /// Shared lock-free telemetry counters for a ring buffer instance.
 #[derive(Debug, Default)]
 pub struct RingMetrics {
     pub capacity_samples: usize,
     pub dropped_samples: AtomicU64,
     pub pushed_samples: AtomicU64,
+    pub pending_gap_samples: AtomicU64,
 }
 
 impl RingMetrics {
@@ -24,116 +47,181 @@ impl RingMetrics {
             capacity_samples,
             dropped_samples: AtomicU64::new(0),
             pushed_samples: AtomicU64::new(0),
+            pending_gap_samples: AtomicU64::new(0),
         })
     }
 }
 
-pub enum SampleProducer {
-    I16(Producer<i16>, Arc<RingMetrics>),
-    I32(Producer<i32>, Arc<RingMetrics>),
+enum ProducerSamples {
+    I16(Producer<i16>),
+    I32(Producer<i32>),
 }
 
-pub enum SampleConsumer {
-    I16(Consumer<i16>, Arc<RingMetrics>),
-    I32(Consumer<i32>, Arc<RingMetrics>),
+enum ConsumerSamples {
+    I16(Consumer<i16>),
+    I32(Consumer<i32>),
 }
 
-/// Allocate a new wait-free SPSC sample ring buffer with the given sample capacity.
+pub struct SampleProducer {
+    samples: ProducerSamples,
+    gaps: Producer<GapEvent>,
+    metrics: Arc<RingMetrics>,
+    stride: usize,
+    pushed_samples: u64,
+    pending_overflow: Option<GapEvent>,
+}
+
+pub struct SampleConsumer {
+    samples: ConsumerSamples,
+    gaps: Consumer<GapEvent>,
+    metrics: Arc<RingMetrics>,
+}
+
+/// Allocate a new wait-free SPSC sample ring buffer with the given sample capacity
+/// and channel stride (`stride = 1`).
 pub fn create_sample_ring(
     format: SampleFormat,
     capacity_samples: usize,
 ) -> (SampleProducer, SampleConsumer) {
-    let cap = capacity_samples.max(4096);
+    create_sample_ring_with_stride(format, capacity_samples, 1)
+}
+
+/// Allocate a new wait-free SPSC sample ring buffer with explicit channel stride so
+/// ring overflows always align on whole audio frames.
+pub fn create_sample_ring_with_stride(
+    format: SampleFormat,
+    capacity_samples: usize,
+    stride: usize,
+) -> (SampleProducer, SampleConsumer) {
+    let stride = stride.max(1);
+    let raw_cap = capacity_samples.max(4096);
+    let cap = (raw_cap / stride).max(1) * stride;
     let metrics = RingMetrics::new(cap);
-    match format {
+    let (gap_p, gap_c) = RingBuffer::<GapEvent>::new(GAP_QUEUE_CAPACITY);
+    let (prod_s, cons_s) = match format {
         SampleFormat::S16LE => {
             let (p, c) = RingBuffer::<i16>::new(cap);
-            (
-                SampleProducer::I16(p, Arc::clone(&metrics)),
-                SampleConsumer::I16(c, metrics),
-            )
+            (ProducerSamples::I16(p), ConsumerSamples::I16(c))
         }
         SampleFormat::S24LE | SampleFormat::S32LE => {
             let (p, c) = RingBuffer::<i32>::new(cap);
-            (
-                SampleProducer::I32(p, Arc::clone(&metrics)),
-                SampleConsumer::I32(c, metrics),
-            )
+            (ProducerSamples::I32(p), ConsumerSamples::I32(c))
         }
-    }
+    };
+    (
+        SampleProducer {
+            samples: prod_s,
+            gaps: gap_p,
+            metrics: Arc::clone(&metrics),
+            stride,
+            pushed_samples: 0,
+            pending_overflow: None,
+        },
+        SampleConsumer {
+            samples: cons_s,
+            gaps: gap_c,
+            metrics,
+        },
+    )
 }
 
 impl SampleProducer {
+    pub fn slots(&self) -> usize {
+        match &self.samples {
+            ProducerSamples::I16(p) => p.slots(),
+            ProducerSamples::I32(p) => p.slots(),
+        }
+    }
+
+    fn emit_gap(&mut self, ev: GapEvent) {
+        if self.gaps.push(ev).is_ok() {
+            self.metrics
+                .pending_gap_samples
+                .fetch_add(ev.lost_samples, Ordering::Release);
+        }
+    }
+
+    fn flush_pending_overflow(&mut self) {
+        if let Some(ev) = self.pending_overflow.take() {
+            self.emit_gap(ev);
+        }
+    }
+
+    fn record_overflow_drop(&mut self, dropped: usize) {
+        if dropped == 0 {
+            return;
+        }
+        let dropped_u64 = dropped as u64;
+        self.metrics
+            .dropped_samples
+            .fetch_add(dropped_u64, Ordering::Relaxed);
+        match self.pending_overflow {
+            Some(ref mut ev) if ev.at_sample == self.pushed_samples => {
+                ev.lost_samples = ev.lost_samples.saturating_add(dropped_u64);
+            }
+            _ => {
+                self.flush_pending_overflow();
+                self.pending_overflow = Some(GapEvent {
+                    at_sample: self.pushed_samples,
+                    lost_samples: dropped_u64,
+                    kind: GapKind::RingOverflow,
+                });
+            }
+        }
+    }
+
+    /// Record an ALSA XRUN discontinuity at the exact current sample position.
+    pub fn record_xrun(&mut self, lost_samples: u64) {
+        self.flush_pending_overflow();
+        self.emit_gap(GapEvent {
+            at_sample: self.pushed_samples,
+            lost_samples,
+            kind: GapKind::AlsaXrun,
+        });
+    }
+
     /// Push interleaved `i16` samples without blocking. Returns dropped sample count.
     pub fn push_i16(&mut self, samples: &[i16]) -> usize {
-        match self {
-            Self::I16(prod, metrics) => {
-                let avail = prod.slots();
-                let to_write = samples.len().min(avail);
-                if to_write > 0 {
+        let avail = (self.slots() / self.stride) * self.stride;
+        let to_write = samples.len().min(avail);
+        if to_write > 0 {
+            // Publish any prior ring-overflow marker BEFORE post-gap samples enter the ring.
+            self.flush_pending_overflow();
+            match &mut self.samples {
+                ProducerSamples::I16(prod) => {
                     if let Ok(chunk) = prod.write_chunk_uninit(to_write) {
                         chunk.fill_from_iter(samples[..to_write].iter().copied());
                     }
-                    metrics
-                        .pushed_samples
-                        .fetch_add(to_write as u64, Ordering::Relaxed);
                 }
-                let dropped = samples.len() - to_write;
-                if dropped > 0 {
-                    metrics
-                        .dropped_samples
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                }
-                dropped
-            }
-            Self::I32(prod, metrics) => {
-                let avail = prod.slots();
-                let to_write = samples.len().min(avail);
-                if to_write > 0 {
+                ProducerSamples::I32(prod) => {
                     if let Ok(chunk) = prod.write_chunk_uninit(to_write) {
                         chunk.fill_from_iter(samples[..to_write].iter().map(|&s| i32::from(s)));
                     }
-                    metrics
-                        .pushed_samples
-                        .fetch_add(to_write as u64, Ordering::Relaxed);
                 }
-                let dropped = samples.len() - to_write;
-                if dropped > 0 {
-                    metrics
-                        .dropped_samples
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                }
-                dropped
             }
+            self.pushed_samples += to_write as u64;
+            self.metrics
+                .pushed_samples
+                .fetch_add(to_write as u64, Ordering::Relaxed);
         }
+        let dropped = samples.len() - to_write;
+        self.record_overflow_drop(dropped);
+        dropped
     }
 
     /// Push interleaved `i32` samples without blocking. Returns dropped sample count.
     pub fn push_i32(&mut self, samples: &[i32]) -> usize {
-        match self {
-            Self::I32(prod, metrics) => {
-                let avail = prod.slots();
-                let to_write = samples.len().min(avail);
-                if to_write > 0 {
+        let avail = (self.slots() / self.stride) * self.stride;
+        let to_write = samples.len().min(avail);
+        if to_write > 0 {
+            self.flush_pending_overflow();
+            match &mut self.samples {
+                ProducerSamples::I32(prod) => {
                     if let Ok(chunk) = prod.write_chunk_uninit(to_write) {
                         chunk.fill_from_iter(samples[..to_write].iter().copied());
                     }
-                    metrics
-                        .pushed_samples
-                        .fetch_add(to_write as u64, Ordering::Relaxed);
                 }
-                let dropped = samples.len() - to_write;
-                if dropped > 0 {
-                    metrics
-                        .dropped_samples
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                }
-                dropped
-            }
-            Self::I16(prod, metrics) => {
-                let avail = prod.slots();
-                let to_write = samples.len().min(avail);
-                if to_write > 0 {
+                ProducerSamples::I16(prod) => {
                     if let Ok(chunk) = prod.write_chunk_uninit(to_write) {
                         chunk.fill_from_iter(
                             samples[..to_write]
@@ -141,19 +229,23 @@ impl SampleProducer {
                                 .map(|&s| s.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
                         );
                     }
-                    metrics
-                        .pushed_samples
-                        .fetch_add(to_write as u64, Ordering::Relaxed);
                 }
-                let dropped = samples.len() - to_write;
-                if dropped > 0 {
-                    metrics
-                        .dropped_samples
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                }
-                dropped
             }
+            self.pushed_samples += to_write as u64;
+            self.metrics
+                .pushed_samples
+                .fetch_add(to_write as u64, Ordering::Relaxed);
         }
+        let dropped = samples.len() - to_write;
+        self.record_overflow_drop(dropped);
+        dropped
+    }
+}
+
+impl Drop for SampleProducer {
+    fn drop(&mut self) {
+        // Flush any trailing overflow marker before `self.samples` drops and signals abandon.
+        self.flush_pending_overflow();
     }
 }
 
@@ -162,8 +254,8 @@ impl SampleConsumer {
     pub fn pop_into_i32(&mut self, out: &mut Vec<i32>, max_samples: usize, stride: usize) -> usize {
         out.clear();
         let stride = stride.max(1);
-        match self {
-            Self::I16(cons, _) => {
+        match &mut self.samples {
+            ConsumerSamples::I16(cons) => {
                 let avail = cons.slots();
                 let n = (avail.min(max_samples) / stride) * stride;
                 if n == 0 {
@@ -178,7 +270,7 @@ impl SampleConsumer {
                 }
                 out.len()
             }
-            Self::I32(cons, _) => {
+            ConsumerSamples::I32(cons) => {
                 let avail = cons.slots();
                 let n = (avail.min(max_samples) / stride) * stride;
                 if n == 0 {
@@ -196,25 +288,47 @@ impl SampleConsumer {
         }
     }
 
+    pub fn pop_gap(&mut self) -> Option<GapEvent> {
+        self.gaps.pop().ok()
+    }
+
+    pub fn ack_gap_processed(&self, lost_samples: u64) {
+        let mut cur = self.metrics.pending_gap_samples.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(lost_samples);
+            match self.metrics.pending_gap_samples.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn pending_gap_samples(&self) -> u64 {
+        self.metrics.pending_gap_samples.load(Ordering::Acquire)
+    }
+
     pub fn is_abandoned(&self) -> bool {
-        match self {
-            Self::I16(c, _) => c.is_abandoned(),
-            Self::I32(c, _) => c.is_abandoned(),
+        match &self.samples {
+            ConsumerSamples::I16(c) => c.is_abandoned(),
+            ConsumerSamples::I32(c) => c.is_abandoned(),
         }
     }
 
     pub fn buffered_samples(&self) -> usize {
-        match self {
-            Self::I16(c, _) => c.slots(),
-            Self::I32(c, _) => c.slots(),
+        match &self.samples {
+            ConsumerSamples::I16(c) => c.slots(),
+            ConsumerSamples::I32(c) => c.slots(),
         }
     }
 
     pub fn fill_percent(&self) -> f32 {
-        let (slots, cap) = match self {
-            Self::I16(c, m) => (c.slots(), m.capacity_samples),
-            Self::I32(c, m) => (c.slots(), m.capacity_samples),
-        };
+        let slots = self.buffered_samples();
+        let cap = self.metrics.capacity_samples;
         if cap == 0 {
             0.0
         } else {
@@ -223,9 +337,7 @@ impl SampleConsumer {
     }
 
     pub fn dropped_samples(&self) -> u64 {
-        match self {
-            Self::I16(_, m) | Self::I32(_, m) => m.dropped_samples.load(Ordering::Relaxed),
-        }
+        self.metrics.dropped_samples.load(Ordering::Relaxed)
     }
 }
 
