@@ -2344,3 +2344,140 @@ fn d2_run_start_never_panics_on_hostile_config_status_or_journal() {
     assert_ne!(exit.code(), Some(101), "D-2: run panicked on hostile input");
     assert_eq!(exit.code(), Some(0));
 }
+
+#[test]
+fn d1_startup_with_25_legacy_wav_files_sends_watchdog_without_polluting_journal_and_verify_config_passes(
+) {
+    use silvasonic_recorder::config::SampleFormat;
+    use silvasonic_recorder::wav::WavWriter;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000D1WV";
+    let serial = "00000000D1WV";
+    create_fake_usb_card(&sysfs, 0, "1-7.2", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/d1-legacy-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    // Seed 25 unjournaled legacy .wav files of another run (no journal/ directory).
+    let samples = vec![100i32; 48_000];
+    for seq in 0..25u64 {
+        let stem = format!("2026-12-09T06-30-{seq:02}Z_1s_0000aaaa_{seq:08}");
+        let mut w = WavWriter::create(
+            &ws.join(format!("data/raw/{stem}.wav")),
+            48_000,
+            1,
+            SampleFormat::S16LE,
+        )
+        .unwrap();
+        w.write_interleaved(&samples).unwrap();
+        w.finish().unwrap();
+    }
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "d1-legacy-ws", serial, 0.0, 10.0),
+    );
+
+    let sock_path = tmp.path().join("notify.sock");
+    let sock = UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_nonblocking(true).unwrap();
+
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+            .env("NOTIFY_SOCKET", &sock_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut msgs: Vec<String> = Vec::new();
+    let mut drain_sock = || {
+        let mut buf = [0u8; 512];
+        while let Ok(n) = sock.recv(&mut buf) {
+            msgs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        drain_sock();
+        if let Some(doc) = read_status(&runtime, id) {
+            if doc
+                .recorder
+                .as_ref()
+                .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+            {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    drain_sock();
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+    drain_sock();
+
+    assert!(
+        msgs.iter().any(|m| m.contains("WATCHDOG=1")),
+        "D-1: expected WATCHDOG=1 ping on NOTIFY_SOCKET; got {msgs:?}"
+    );
+
+    // No journal line may reference any of the 25 legacy .wav files.
+    let jdir = ws.join("journal");
+    assert!(jdir.is_dir(), "expected journal/ created for promoted FLAC");
+    for entry in fs::read_dir(&jdir).unwrap().flatten() {
+        let content = fs::read_to_string(entry.path()).unwrap();
+        assert!(
+            !content.contains(".wav") && !content.contains("0000aaaa"),
+            "D-1: journal must not contain any line for the 25 legacy .wav files: {content}"
+        );
+    }
+
+    // `verify --config <cfg> <ws>` must exit 0 with JSON `ok: true`.
+    let vout = Command::new(bin_path())
+        .args([
+            "verify",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        vout.status.code(),
+        Some(0),
+        "D-1: verify --config must exit 0 on FLAC workspace with 25 legacy .wav files; stdout={} stderr={}",
+        String::from_utf8_lossy(&vout.stdout),
+        String::from_utf8_lossy(&vout.stderr)
+    );
+    let vjson: Value = serde_json::from_slice(&vout.stdout).expect("valid verify JSON");
+    assert_eq!(vjson["ok"], json!(true));
+    assert_eq!(vjson["errors"], json!([]));
+}

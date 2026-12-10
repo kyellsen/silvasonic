@@ -781,3 +781,104 @@ fn d4_flac_tag_uses_effective_version_and_verify_config_cli_exits_0_and_1() {
         serde_json::from_slice(&bad_cfg_out.stdout).expect("valid JSON on stdout");
     assert_eq!(bad_cfg_json["ok"], json!(false));
 }
+
+#[test]
+fn d1_workspace_without_journal_backfills_nothing_and_verify_allows_unjournaled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("legacy-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+
+    for seq in 0..5u64 {
+        let stem = format!("2026-12-09T06-30-{seq:02}Z_1s_00001111_{seq:08}");
+        let path = ws.join(format!("data/raw/{stem}.wav"));
+        write_valid_wav(&path, 48_000, 1, 48_000);
+    }
+
+    let report = backfill_missing_journal_entries(&ws).unwrap();
+    assert_eq!(
+        report.added, 0,
+        "D-1: workspace without a journal must not backfill any files"
+    );
+    assert!(
+        !journal_dir(&ws).exists(),
+        "D-1: workspace without a journal must not create journal/ during rescue"
+    );
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "D-1: verify must not fail on unjournaled files of any format: {v:#?}"
+    );
+}
+
+#[test]
+fn d1_last_run_completion_skips_older_runs_and_older_sequences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("partial-run-ws");
+    setup_workspace(&ws);
+
+    // 5 older files of another run (must not be journaled).
+    for seq in 0..5u64 {
+        let stem = format!("2027-01-01T05-00-{seq:02}Z_1s_00001111_{seq:08}");
+        let p = ws.join(format!("data/raw/{stem}.flac"));
+        write_valid_flac(
+            &p,
+            48_000,
+            1,
+            48_000,
+            &format!("2027-01-01T05:00:{seq:02}Z"),
+        );
+    }
+
+    // Older unjournaled file from the same run (seq 9 <= last_sequence 10: must NOT be journaled).
+    let stem9 = "2027-01-01T06-30-09Z_1s_abcd1234_00000009";
+    write_valid_flac(
+        &ws.join(format!("data/raw/{stem9}.flac")),
+        48_000,
+        1,
+        48_000,
+        "2027-01-01T06:30:09Z",
+    );
+
+    // Journal's last line: run abcd1234 seq 10.
+    let stem10 = "2027-01-01T06-30-10Z_1s_abcd1234_00000010";
+    let p10 = ws.join(format!("data/raw/{stem10}.flac"));
+    write_valid_flac(&p10, 48_000, 1, 48_000, "2027-01-01T06:30:10Z");
+    let e10 = SegmentJournalEntry {
+        v: 1,
+        segment: stem10.to_string(),
+        run_id: "abcd1234".to_string(),
+        sequence: 10,
+        started_at: "2027-01-01T06:30:10Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p10, 48_000, 1, 48_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(&ws, &e10).unwrap();
+
+    // 3 crash-orphaned candidates from run abcd1234 (seq 11..=13 > 10: MUST be journaled).
+    for seq in 11..=13u64 {
+        let stem = format!("2027-01-01T06-30-{seq:02}Z_1s_abcd1234_{seq:08}");
+        let p = ws.join(format!("data/raw/{stem}.flac"));
+        write_valid_flac(
+            &p,
+            48_000,
+            1,
+            48_000,
+            &format!("2027-01-01T06:30:{seq:02}Z"),
+        );
+    }
+
+    let report = backfill_missing_journal_entries(&ws).unwrap();
+    assert_eq!(
+        report.added, 3,
+        "D-1: must add journal lines ONLY for last run's sequences > last_sequence"
+    );
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(v.ok && v.errors.is_empty(), "verify failed: {v:#?}");
+    assert_eq!(v.journal_entries_checked, 4);
+}
