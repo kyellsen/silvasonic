@@ -3262,3 +3262,100 @@ class TestNativeAcceptRecorder:
             assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
                 f"config not restored byte-for-byte after {sig.name}"
             )
+
+    def test_r6_f6_accept_hardening_sqlite_isolated_safe_name_sha_case_and_soak_fault(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review-6 F-6: -I on SQLite helper, safe journal names, hex case, --soak/--fault mutex."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_r6f6", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        # 1. query_sqlite_ro invokes Python with -I when delegating to db_user.
+        env1 = _FakeStationEnv(tmp_path / "iso-sqlite", processed_enabled=False)
+        _init_recordings_db(env1.db_path, [])
+        captured_cmds: list[list[str]] = []
+
+        def _spy_runner(
+            _uid: int, _user: str, cmd: list[str], stdin_data: str
+        ) -> subprocess.CompletedProcess[str]:
+            captured_cmds.append(list(cmd))
+            return subprocess.run(
+                cmd, input=stdin_data, capture_output=True, text=True, check=False
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            accept_mod.query_sqlite_ro(env1.db_path, [{"sql": "SELECT 1"}], runner=_spy_runner)
+        assert captured_cmds and "-I" in captured_cmds[0], captured_cmds
+
+        # 2. Journal filenames containing '/' or '..' are rejected in _load_journal_entries.
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        for bad_name in ("../outside.flac", "sub/seg.flac", ".."):
+            env_bad = _FakeStationEnv(
+                tmp_path / f"bad-{bad_name.replace('/', '_').replace('.', 'd')}",
+                processed_enabled=False,
+            )
+            eb = _write_segment(
+                env_bad.workspace,
+                start=t0,
+                duration_s=10,
+                seq=0,
+                processed_enabled=False,
+                write_journal=False,
+            )
+            eb["files"]["raw"]["name"] = bad_name
+            (env_bad.workspace / "journal" / "segments-2026-12-10.jsonl").write_text(
+                json.dumps(eb, separators=(",", ":")) + "\n", encoding="utf-8"
+            )
+            entries, errors = accept_mod._load_journal_entries(env_bad.workspace)
+            assert entries == [], f"unsafe filename {bad_name!r} was accepted"
+            assert any("files.raw.name" in err for err in errors), errors
+
+        # 3. _evaluate_window_for_target matches sha256 case-insensitively like _entry_files_verify.
+        env_sha = _FakeStationEnv(tmp_path / "upper-sha", processed_enabled=False)
+        e_sha = _write_segment(
+            env_sha.workspace,
+            start=t0,
+            duration_s=10,
+            seq=0,
+            processed_enabled=False,
+            write_journal=False,
+        )
+        e_sha["files"]["raw"]["sha256"] = e_sha["files"]["raw"]["sha256"].upper()
+        (env_sha.workspace / "journal" / "segments-2026-12-10.jsonl").write_text(
+            json.dumps(e_sha, separators=(",", ":")) + "\n", encoding="utf-8"
+        )
+        _init_recordings_db(
+            env_sha.db_path,
+            [f"{env_sha.workspace_name}/data/raw/{e_sha['files']['raw']['name']}"],
+        )
+        c_sha, out_sha = env_sha.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert c_sha == 0, out_sha
+        assert _check_map(out_sha)["window_segments_and_journal"]["ok"] is True
+
+        # 4. --soak combined with --fault or --fault-usb-unbind exits 2 (CLI usage error).
+        for bad_cli in (
+            ["--soak", "1", "--fault", "sigkill"],
+            ["--soak", "1", "--fault-usb-unbind", "1-2"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(_ACCEPT_SCRIPT), "--root", str(tmp_path / "none"), *bad_cli],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr!r}"
+            assert "--soak" in proc.stderr, proc.stderr
