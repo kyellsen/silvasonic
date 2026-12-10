@@ -67,6 +67,7 @@ from silvasonic.api.auth.sessions import (
 from silvasonic.api.auth.setup import (
     SETUP_CODE_ALPHABET,
     SETUP_CODE_LENGTH,
+    SETUP_CODE_MAX_LENGTH,
     ClaimResult,
     SetupCodeExistsError,
     SetupCodeState,
@@ -114,6 +115,7 @@ __all__ = [
     "SESSION_IDLE_TTL",
     "SETUP_CODE_ALPHABET",
     "SETUP_CODE_LENGTH",
+    "SETUP_CODE_MAX_LENGTH",
     "THROTTLE_RETENTION",
     "UNSAFE_METHODS",
     "VALID_TOKEN_SCOPES",

@@ -206,7 +206,7 @@ def hash_password_sync(password: str) -> str:
 
 def verify_password_sync(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* synchronously."""
-    if not password_hash.startswith("$argon2id$"):
+    if len(password) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
         return False
     with _ARGON2_THREAD_LOCK:
         try:
@@ -217,6 +217,8 @@ def verify_password_sync(password_hash: str, password: str) -> bool:
 
 def _verify_dummy_password_sync(password: str) -> None:
     """Compute the dummy hash lazily and run one verification inside the worker thread."""
+    if len(password) > PASSWORD_MAX_LENGTH:
+        return
     with (
         _ARGON2_THREAD_LOCK,
         contextlib.suppress(VerifyMismatchError, InvalidHashError, VerificationError),
@@ -232,11 +234,15 @@ async def hash_password(password: str) -> str:
 
 async def verify_password(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* off the event loop."""
+    if len(password) > PASSWORD_MAX_LENGTH or not password_hash.startswith("$argon2id$"):
+        return False
     return await _run_argon2(verify_password_sync, password_hash, password)
 
 
 async def verify_dummy_password(password: str) -> None:
     """Run one off-loop Argon2id verification against a dummy hash for timing parity."""
+    if len(password) > PASSWORD_MAX_LENGTH:
+        return
     await _run_argon2(_verify_dummy_password_sync, password)
 
 

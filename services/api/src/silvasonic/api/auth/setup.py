@@ -54,6 +54,9 @@ SETUP_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 #: 20 symbols * 5 bits/symbol = 100 bits of entropy (ADR-0034 §5.1).
 SETUP_CODE_LENGTH = 20
 
+#: Maximum accepted length of any raw setup code candidate before normalization (C-3).
+SETUP_CODE_MAX_LENGTH = 64
+
 #: Group size for human-typeable formatting (``XXXX-XXXX-XXXX-XXXX-XXXX``).
 _GROUP_SIZE = 4
 
@@ -100,6 +103,10 @@ def generate_setup_code() -> str:
 
 def normalize_setup_code(code: str) -> str:
     """Strip whitespace/hyphens and uppercase for human-friendly constant-time comparison."""
+    if len(code) > SETUP_CODE_MAX_LENGTH:
+        raise ValueError(
+            f"Setup code exceeds maximum length of {SETUP_CODE_MAX_LENGTH} characters."
+        )
     return code.strip().replace("-", "").replace(" ", "").upper()
 
 
@@ -144,7 +151,8 @@ def _inspect_setup_code_file(path: Path | None) -> tuple[SetupCodeState, str | N
             "SILVASONIC_API_SETUP_CODE_PATH is not configured.",
         )
     try:
-        raw = path.read_text(encoding="utf-8")
+        with path.open("r", encoding="utf-8") as handle:
+            raw = handle.read(SETUP_CODE_MAX_LENGTH + 1)
     except FileNotFoundError:
         return (
             SetupCodeState.MISSING,
@@ -156,6 +164,12 @@ def _inspect_setup_code_file(path: Path | None) -> tuple[SetupCodeState, str | N
             SetupCodeState.UNREADABLE,
             None,
             f"Setup code file at {path} is unreadable: {exc.__class__.__name__}.",
+        )
+    if len(raw) > SETUP_CODE_MAX_LENGTH:
+        return (
+            SetupCodeState.UNREADABLE,
+            None,
+            f"Setup code file at {path} exceeds maximum length.",
         )
     normalized = normalize_setup_code(raw)
     if not normalized:
@@ -251,6 +265,8 @@ async def verify_setup_code(
     if not await is_setup_required(db):
         return False
     expected = await _require_usable_setup_code(db, setup_code_path)
+    if len(provided_code) > SETUP_CODE_MAX_LENGTH:
+        return False
     candidate = normalize_setup_code(provided_code)
     if not candidate:
         return False
@@ -346,7 +362,7 @@ async def claim_station(
         expected_code = await _require_usable_setup_code(read_db, setup_code_path)
     assert setup_code_path is not None
 
-    candidate = normalize_setup_code(setup_code)
+    candidate = "" if len(setup_code) > SETUP_CODE_MAX_LENGTH else normalize_setup_code(setup_code)
     if not candidate or not constant_time_equal(candidate, expected_code):
         async with write(writers) as db:
             record_audit(

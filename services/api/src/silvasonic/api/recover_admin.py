@@ -40,6 +40,7 @@ import structlog
 from silvasonic.api.auth.audit import record_audit_sync
 from silvasonic.api.auth.crypto import hash_password_sync, hash_token, validate_password_policy
 from silvasonic.api.auth.setup import (
+    SETUP_CODE_MAX_LENGTH,
     SetupCodeExistsError,
     create_setup_code_file,
     generate_setup_code,
@@ -150,8 +151,10 @@ def _file_holds_spent_code(cursor: sqlite3.Cursor, path: Path) -> bool:
         return False
     try:
         with path.open("r", encoding="utf-8") as handle:
-            raw = handle.read(256)
+            raw = handle.read(SETUP_CODE_MAX_LENGTH + 1)
     except OSError, UnicodeDecodeError:
+        return False
+    if len(raw) > SETUP_CODE_MAX_LENGTH:
         return False
     normalized = normalize_setup_code(raw)
     if not normalized:
