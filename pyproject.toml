@@ -7,6 +7,7 @@ requires-python = ">=3.14, <3.15"
 dependencies = [
     "silvasonic-core",
     "silvasonic-apikit",
+    "silvasonic-analysis",
     "silvasonic-controller",
     "silvasonic-processor",
     "silvasonic-recorder",
@@ -16,6 +17,7 @@ dependencies = [
     "silvasonic-api",
     "silvasonic-fleet",
     "silvasonic-fleet-agent",
+    "silvasonic-network-helper",
 ]
 
 [tool.uv.workspace]
@@ -36,6 +38,7 @@ exclude = [
 # Workspace dependencies must be explicitly declared here
 silvasonic-core = { workspace = true }
 silvasonic-apikit = { workspace = true }
+silvasonic-analysis = { workspace = true }
 silvasonic-controller = { workspace = true }
 silvasonic-processor = { workspace = true }
 silvasonic-recorder = { workspace = true }
@@ -45,6 +48,7 @@ silvasonic-bats = { workspace = true }
 silvasonic-api = { workspace = true }
 silvasonic-fleet = { workspace = true }
 silvasonic-fleet-agent = { workspace = true }
+silvasonic-network-helper = { workspace = true }
 silvasonic-test-utils = { workspace = true }
 
 
@@ -55,7 +59,6 @@ dev = [
     # -- Code Quality & Formatting --
     "beautysh>=6.4.2",
     "djlint>=1.36.4",
-    "pre-commit>=4.0.0",
     "pip-audit>=2.7.0",
     "rich>=13.0.0",               # Pretty logging in interactive dev terminals (not needed in prod containers)
     "ruff>=0.8.0",
@@ -63,6 +66,10 @@ dev = [
     # findings between releases, so an upgrade is a commit of its own.
     "ty==1.2.0",
     "yamlfix>=1.19.1",
+    # Audits .github/ (workflows, Dependabot) in the gate, offline. Pinned to a
+    # minor range: a minor release adds audits, and a new finding on an
+    # unchanged workflow is no reason the commit caused.
+    "zizmor>=1.32,<1.33",
 
     # -- Testing Core --
     "httpx>=0.27.0",            # Modern async HTTP client (replaces requests)

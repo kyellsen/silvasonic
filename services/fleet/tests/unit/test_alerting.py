@@ -135,7 +135,7 @@ class TestVerdict:
 
         conditions = _verdict(example, age=timedelta(hours=2)).conditions
 
-        assert sorted(condition.code.value for condition in conditions) == [STALLED, SILENT]
+        assert sorted(str(condition.code) for condition in conditions) == [STALLED, SILENT]
 
     def test_without_the_microphones_a_stall_cannot_be_told(self, example: dict[str, Any]) -> None:
         example["microphones"] = None
@@ -154,6 +154,119 @@ class TestVerdict:
 
         assert [condition.code for condition in verdict.conditions] == [AlertCode.STATION_SILENT]
         assert verdict.unknown == {STALLED}
+        assert verdict.station_alerts_unknown is True
+
+    def test_a_critical_station_alert_is_a_condition_keyed_by_alert_id(
+        self, example: dict[str, Any]
+    ) -> None:
+        alert_id = uuid.uuid5(uuid.NAMESPACE_DNS, "storage-critical")
+        example["alerts"] = [
+            {
+                "id": str(alert_id),
+                "code": "storage.critical",
+                "severity": "critical",
+                "state": "active",
+                "subject": None,
+                "params": {"used_percent": 92.5},
+                "raised_at": "2027-01-01T06:25:00Z",
+                "acknowledged_at": None,
+                "acknowledged_by": None,
+                "resolved_at": None,
+            }
+        ]
+
+        verdict = _verdict(example)
+
+        assert verdict.station_alerts_unknown is False
+        [condition] = verdict.conditions
+        assert condition.code == "storage.critical"
+        assert condition.severity == "critical"
+        assert condition.source_alert_id == alert_id
+        assert condition.params == {"used_percent": 92.5}
+
+    def test_a_warning_station_alert_raises_nothing(self, example: dict[str, Any]) -> None:
+        example["alerts"] = [
+            {
+                "id": str(uuid.uuid4()),
+                "code": "storage.warning",
+                "severity": "warning",
+                "state": "active",
+                "subject": None,
+                "params": {"used_percent": 75.0},
+                "raised_at": "2027-01-01T06:25:00Z",
+                "acknowledged_at": None,
+                "acknowledged_by": None,
+                "resolved_at": None,
+            },
+            {
+                "id": str(uuid.uuid4()),
+                "code": "clock.unsynced",
+                "severity": "info",
+                "state": "active",
+                "subject": None,
+                "params": {},
+                "raised_at": "2027-01-01T06:25:00Z",
+                "acknowledged_at": None,
+                "acknowledged_by": None,
+                "resolved_at": None,
+            },
+        ]
+
+        assert _verdict(example).conditions == []
+
+    def test_an_unknown_critical_code_is_handled_by_severity_alone(
+        self, example: dict[str, Any]
+    ) -> None:
+        alert_id = uuid.uuid4()
+        example["alerts"] = [
+            {
+                "id": str(alert_id),
+                "code": "power.battery_empty",
+                "severity": "critical",
+                "state": "active",
+                "subject": {"type": "battery", "id": "main"},
+                "params": {"voltage": 10.2},
+                "raised_at": "2027-01-01T06:25:00Z",
+                "acknowledged_at": None,
+                "acknowledged_by": None,
+                "resolved_at": None,
+            }
+        ]
+
+        [condition] = _verdict(example).conditions
+
+        assert condition.code == "power.battery_empty"
+        assert condition.subject_type == "battery"
+        assert condition.subject_id == "main"
+        assert condition.source_alert_id == alert_id
+
+    def test_station_alerts_missing_marks_them_unknown(self, example: dict[str, Any]) -> None:
+        example["alerts"] = None
+
+        verdict = _verdict(example)
+
+        assert verdict.conditions == []
+        assert verdict.station_alerts_unknown is True
+
+    def test_station_recording_stalled_alert_is_not_duplicated_with_fleet_judgement(
+        self, example: dict[str, Any]
+    ) -> None:
+        example["alerts"] = [
+            {
+                "id": str(uuid.uuid4()),
+                "code": "recording.stalled",
+                "severity": "critical",
+                "state": "active",
+                "subject": {"type": "microphone", "id": example["microphones"][0]["id"]},
+                "params": {"reason": "failed"},
+                "raised_at": "2027-01-01T06:25:00Z",
+                "acknowledged_at": None,
+                "acknowledged_by": None,
+                "resolved_at": None,
+            }
+        ]
+
+        assert _verdict(example).conditions == []
 
 
 def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> models.Alert:

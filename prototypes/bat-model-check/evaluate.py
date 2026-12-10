@@ -17,7 +17,7 @@ scored beside the model: a window it would drop although a checkpoint detects
 a species there is a loss.
 
 The trigger's two settings are measured here, not guessed. Every window has a
-level (decibels above the recording's noise floor); the report holds the
+level (decibels above the background of each mel bin); the report holds the
 level of each recording's strongest window and of its weakest window with a
 species, and counts for a row of thresholds and band edges how many windows
 would trigger and how many windows with a species would be dropped.
@@ -40,7 +40,7 @@ import soundfile as sf
 from model import BACKGROUND, LABELS, MEMBERS, logits, open_session, sigmoid
 
 THRESHOLD = 0.5
-#: Trigger thresholds to compare, in dB above the noise floor.
+#: Trigger thresholds to compare, in dB above the background.
 TRIGGER_THRESHOLDS_DB = (10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0, 30.0)
 #: Lower band edges of the trigger to compare. WURB-2026 starts at 17 kHz.
 TRIGGER_BAND_EDGES_HZ = (9_000.0, 12_000.0, 15_000.0, 17_000.0, 20_000.0)

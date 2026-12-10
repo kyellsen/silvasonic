@@ -77,7 +77,15 @@ export const healthy: FleetSchemas["FleetStation"] = {
     }),
     microphones: healthyMicrophones,
     storage: recorded.storage,
-    detection_timeline: null,
+    detection_timeline: {
+      bucket: "day",
+      timezone: recorded.station.timezone ?? "UTC",
+      items: [
+        { start: before(24 * 3600), detection_count: 318, species_count: 14 },
+        { start: clock.now, detection_count: 47, species_count: 6 },
+      ],
+    },
+    alerts: [],
     dropped_count: 0,
   },
 };
@@ -120,6 +128,7 @@ export const silent: FleetSchemas["FleetStation"] = {
     ],
     storage: recorded.storage,
     detection_timeline: null,
+    alerts: [],
     dropped_count: 0,
   },
 };
@@ -136,9 +145,28 @@ export const silentAlert: FleetSchemas["FleetAlert"] = {
   raised_at: before(3 * 3600 - 600),
 };
 
+/** One existing station token for the healthy station. */
+export const healthyToken: FleetSchemas["StationToken"] = {
+  id: "01a24793-4f60-7182-9dce-3f4a5b6c7d8e",
+  name: "Primary reporter",
+  token_prefix: "sft_9c1e",
+  station_id: healthy.id,
+  created_at: "2026-11-20T09:00:00Z",
+  last_used_at: healthyAt,
+};
+
 /** The answers by path, for `playBack(page, fleet)`. */
 export const fleet = {
   "/info": { ...recorded.info, capabilities: ["fleet"] },
   "/stations": { items: [healthy, silent], next_cursor: null },
+  [`/stations/${healthy.id}`]: healthy,
+  [`/stations/${silent.id}`]: silent,
+  [`/stations/${healthy.id}/stats/detections/timeline`]: healthy.report.detection_timeline,
+  [`/stations/${silent.id}/stats/detections/timeline`]: {
+    bucket: "day",
+    timezone: "Europe/Berlin",
+    items: [],
+  },
   "/alerts": { items: [silentAlert], next_cursor: null },
+  "/station-tokens": { items: [healthyToken], next_cursor: null },
 };

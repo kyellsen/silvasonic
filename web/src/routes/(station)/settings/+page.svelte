@@ -12,6 +12,7 @@ import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -21,7 +22,9 @@ import { i18n, LANGUAGE_NAMES, problemText } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { problemRows, settingsSections } from "#lib/settings/fields.ts";
+import SettingsSectionForm from "#lib/settings/SettingsSectionForm.svelte";
 import StationPanel from "#lib/settings/StationPanel.svelte";
+import { isWritableSection, type WritableSection } from "#lib/settings/section-form.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
 import type { ThemeChoice } from "#lib/theme/theme.ts";
@@ -36,13 +39,28 @@ const OPTION =
   "flex min-h-11 flex-1 items-center justify-center rounded-md px-3 text-base text-muted-foreground has-checked:bg-card has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-focus-visible:outline-(length:--arbo-focus-width) has-focus-visible:outline-ring";
 
 const settings = new Query<Schemas["Settings"]>();
+let editing = $state<WritableSection | null>(null);
+
+let writable = $derived(auth.can("admin"));
 
 // A station known to have no time zone: the upload window counts in UTC then.
 let zoneless = $derived(
   station.identity.state.kind === "ok" && station.identity.state.data.timezone === null,
 );
 
-// Read once on opening: settings change rarely, and not from here.
+function updateSection(name: WritableSection, next: Record<string, unknown>): void {
+  const current = settings.data;
+  if (!current) return;
+  void settings.load(() =>
+    Promise.resolve({
+      kind: "ok" as const,
+      data: { ...current, [name]: next } as Schemas["Settings"],
+      response: new Response(),
+    }),
+  );
+}
+
+// Read once on opening; individual sections fetch their own ETag when edited.
 onMount(() => {
   void settings.load((signal) => call(api.GET("/settings", { signal })));
   return () => settings.abort();
@@ -108,15 +126,30 @@ onMount(() => {
   </Panel>
 
   <Panel title={m.settings_station()}>
-    <p class="mb-4 text-sm text-muted-foreground" data-testid="settings-read-only">
-      {m.settings_station_read_only()}
-    </p>
+    {#if !writable}
+      <p class="mb-4 text-sm text-muted-foreground" data-testid="settings-read-only">
+        {m.settings_station_read_only()}
+      </p>
+    {/if}
     <QueryView state={settings.state} lines={8}>
       {#snippet children(data)}
         <div class="space-y-5" data-testid="station-settings">
           {#each settingsSections(data, i18n.locale, zoneless) as section (section.name)}
             <section data-section={section.name}>
-              <h3 class="mb-1 text-sm font-medium">{section.title}</h3>
+              <div class="mb-1 flex items-center justify-between gap-2">
+                <h3 class="text-sm font-medium">{section.title}</h3>
+                {#if writable && !section.problem && isWritableSection(section.name) && editing !== section.name}
+                  {@const sectionName = section.name}
+                  <button
+                    type="button"
+                    class={buttonVariants({ variant: "outline", size: "sm" })}
+                    onclick={() => (editing = sectionName)}
+                    data-testid="settings-edit-{section.name}"
+                  >
+                    {m.settings_action_edit()}
+                  </button>
+                {/if}
+              </div>
               {#if section.problem}
                 <!-- No live region: the page reads this once, nothing arrives later. -->
                 <div class="flex items-start gap-3 rounded-lg bg-danger-soft px-3 py-2 text-sm" data-testid="settings-invalid">
@@ -127,6 +160,14 @@ onMount(() => {
                     <Facts rows={problemRows(section.name, section.problem)} />
                   </div>
                 </div>
+              {:else if writable && isWritableSection(section.name) && editing === section.name}
+                {@const sectionName = section.name}
+                <SettingsSectionForm
+                  section={sectionName}
+                  {zoneless}
+                  onupdated={(next) => updateSection(sectionName, next)}
+                  onclose={() => (editing = null)}
+                />
               {:else}
                 <Facts rows={section.rows} />
               {/if}

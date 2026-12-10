@@ -3,8 +3,9 @@
 A class of a label set becomes a ``species`` row the first time it is
 detected; existing rows (curated names, descriptions, the ``watched`` flag)
 are never changed, except that a common name in a language the row lacks is
-added when the model is loaded (:func:`add_missing_common_names`).  The row
-names the label set it was made from.
+added when a model is loaded (:func:`add_missing_common_names`), from any
+model with a class of that scientific name.  The row names the label set it
+was made from.
 
 Its ``category`` is the taxon group of the class and comes from the label
 set's taxonomy, never from the shape of the label.  BirdNET V2.4 publishes no
@@ -126,21 +127,26 @@ async def ensure_species(
 
 
 async def common_names_to_add(
-    session: AsyncSession, labels: Iterable[ModelLabel], label_set: str
+    session: AsyncSession, labels: Iterable[ModelLabel]
 ) -> dict[str, dict[str, str]]:
-    """The names each row of ``label_set`` lacks, by row id; rows that lack none are left out.
+    """The names each BirdNET row of a class lacks, by row id; rows that lack none are left out.
+
+    A row is matched by its ``species_id``, the slug of the scientific name,
+    whatever label set made it: a station's rows from V2.4 gain V3.0's
+    languages when V3.0 loads.  Where two classes of the label set share a
+    scientific name, the first one's names count.
 
     Only reads: run it in a :func:`get_read_session`, which takes no write lock.
     """
-    by_label = {model_label.label: model_label for model_label in labels}
+    by_id: dict[str, ModelLabel] = {}
+    for model_label in labels:
+        by_id.setdefault(model_label.species_id, model_label)
     stored = await session.execute(
-        select(Species.id, Species.label, Species.common_names).where(
-            Species.label_set == label_set
-        )
+        select(Species.id, Species.common_names).where(Species.analyzer == ANALYZER)
     )
     missing: dict[str, dict[str, str]] = {}
-    for row_id, label, names in stored.all():
-        model_label = by_label.get(label)
+    for row_id, names in stored.all():
+        model_label = by_id.get(row_id)
         if model_label is None:
             continue
         current = names or {}
@@ -178,8 +184,8 @@ async def write_common_names(session: AsyncSession, names: Mapping[str, Mapping[
     )
 
 
-async def add_missing_common_names(labels: Iterable[ModelLabel], label_set: str) -> int:
-    """Add to each row of ``label_set`` the common names of languages it lacks.
+async def add_missing_common_names(labels: Iterable[ModelLabel]) -> int:
+    """Add to each BirdNET row of a class the common names of languages it lacks.
 
     Reads without the write lock; writes only the rows that gain a name, in
     transactions of :data:`NAMES_PER_TRANSACTION` rows, so a second run
@@ -189,7 +195,7 @@ async def add_missing_common_names(labels: Iterable[ModelLabel], label_set: str)
         The number of rows that gained a name.
     """
     async with get_read_session() as session:
-        missing = sorted((await common_names_to_add(session, labels, label_set)).items())
+        missing = sorted((await common_names_to_add(session, labels)).items())
     for start in range(0, len(missing), NAMES_PER_TRANSACTION):
         async with get_session() as session:
             await write_common_names(session, dict(missing[start : start + NAMES_PER_TRANSACTION]))

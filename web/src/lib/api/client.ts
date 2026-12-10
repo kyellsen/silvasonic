@@ -70,6 +70,14 @@ interface FetchOutcome<T> {
 /** Statuses a proxy answers with when the service behind it is down. */
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
 
+type UnauthenticatedHandler = () => void;
+let unauthenticatedHandler: UnauthenticatedHandler | null = null;
+
+/** Registers a callback invoked whenever an API call answers `401 unauthenticated`. */
+export function setUnauthenticatedHandler(handler: UnauthenticatedHandler | null): void {
+  unauthenticatedHandler = handler;
+}
+
 /**
  * Awaits a call of `api` and sorts it: `ok` with the typed body, `problem`
  * with the answer's problem document as a `Problem`, or `unreachable` when no
@@ -88,7 +96,11 @@ export async function call<T>(request: Promise<FetchOutcome<T>>): Promise<ApiRes
   if (GATEWAY_STATUSES.has(response.status) && !isProblemResponse(response)) {
     return { kind: "unreachable" };
   }
-  return { kind: "problem", problem: toProblem(response, outcome.error), response };
+  const problem = toProblem(response, outcome.error);
+  if (response.status === 401 && problem.code === "unauthenticated") {
+    unauthenticatedHandler?.();
+  }
+  return { kind: "problem", problem, response };
 }
 
 /**

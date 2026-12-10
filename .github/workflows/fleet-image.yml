@@ -18,9 +18,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 env:
   # Lower-cased in every step that uses it: ghcr refuses capitals in a name.
@@ -29,6 +27,9 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.arch }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -48,9 +49,10 @@ jobs:
             || { echo "not a version: $VERSION"; exit 1; }
 
       - name: Check out the release tag
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/v${{ inputs.version }}
+          persist-credentials: false
 
       - name: Build
         env:
@@ -82,14 +84,17 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
           IMAGE="${IMAGE,,}"
-          echo "$TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$TOKEN" | podman login ghcr.io -u "$ACTOR" --password-stdin
           podman push "$IMAGE:$VERSION-${{ matrix.arch }}"
 
   manifest:
     name: One tag for both architectures
     needs: build
+    permissions:
+      packages: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -97,9 +102,10 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
           IMAGE="${IMAGE,,}"
-          echo "$TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$TOKEN" | podman login ghcr.io -u "$ACTOR" --password-stdin
           podman manifest create "$IMAGE:$VERSION" \
             "docker://$IMAGE:$VERSION-amd64" "docker://$IMAGE:$VERSION-arm64"
           podman manifest push --all "$IMAGE:$VERSION" "docker://$IMAGE:$VERSION"

@@ -11,8 +11,12 @@ import Info from "@lucide/svelte/icons/info";
 import LayoutDashboard from "@lucide/svelte/icons/layout-dashboard";
 import Mic from "@lucide/svelte/icons/mic";
 import Radio from "@lucide/svelte/icons/radio";
+import ScrollText from "@lucide/svelte/icons/scroll-text";
 import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+import UserRound from "@lucide/svelte/icons/user-round";
+import Users from "@lucide/svelte/icons/users";
 import type { Component } from "svelte";
+import { hasRole, type Role } from "#lib/auth/roles.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 /** The `data-area` names of the design tokens (arbo_design, Areas). */
@@ -28,6 +32,10 @@ export interface NavEntry {
   timeAxis: boolean;
   /** A planned feature of `GET /info` the entry belongs to; it appears only while the station offers it. */
   capability?: string;
+  /** Shown only when signed in with an active station session. */
+  authOnly?: boolean;
+  /** Minimum role required to see this entry when signed in. */
+  role?: Role;
 }
 
 const overview: NavEntry = {
@@ -87,6 +95,33 @@ const settings: NavEntry = {
   area: "silvasonic-station",
   timeAxis: false,
 };
+const account: NavEntry = {
+  id: "account",
+  path: "/account",
+  label: () => m.nav_account(),
+  icon: UserRound,
+  area: "silvasonic-station",
+  timeAxis: false,
+  authOnly: true,
+};
+const users: NavEntry = {
+  id: "users",
+  path: "/users",
+  label: () => m.nav_users(),
+  icon: Users,
+  area: "silvasonic-station",
+  timeAxis: false,
+  role: "admin",
+};
+const auditLog: NavEntry = {
+  id: "audit-log",
+  path: "/audit-log",
+  label: () => m.nav_audit_log(),
+  icon: ScrollText,
+  area: "silvasonic-station",
+  timeAxis: false,
+  role: "admin",
+};
 const info: NavEntry = {
   id: "info",
   path: "/info",
@@ -115,7 +150,10 @@ export const NAV_GROUPS: NavGroup[] = [
     label: () => m.nav_group_observe(),
     entries: [overview, discover, timeline, live, environment],
   },
-  { label: () => m.nav_group_operate(), entries: [stationEntry, settings, info] },
+  {
+    label: () => m.nav_group_operate(),
+    entries: [stationEntry, settings, account, users, auditLog, info],
+  },
 ];
 
 /** The tab bar of the phone shell (§7); the overview is *Today* there. */
@@ -128,7 +166,15 @@ export const TABS: NavEntry[] = [
 ];
 
 /** What *More* lists on a phone: every entry that is no tab. */
-export const MORE_ENTRIES: NavEntry[] = [environment, timeline, settings, info];
+export const MORE_ENTRIES: NavEntry[] = [
+  environment,
+  timeline,
+  settings,
+  account,
+  users,
+  auditLog,
+  info,
+];
 
 const ALL: NavEntry[] = [
   overview,
@@ -138,6 +184,9 @@ const ALL: NavEntry[] = [
   environment,
   stationEntry,
   settings,
+  account,
+  users,
+  auditLog,
   info,
   more,
 ];
@@ -153,9 +202,22 @@ export function entryOf(pathname: string): NavEntry | null {
   return ALL.find((entry) => holds(entry, pathname)) ?? null;
 }
 
-/** The entries a station shows: one that belongs to a feature appears only while the station offers it. */
-export function visible(entries: NavEntry[], has: (capability: string) => boolean): NavEntry[] {
-  return entries.filter((entry) => entry.capability === undefined || has(entry.capability));
+/**
+ * The entries a station shows: capability-gated entries appear while the station
+ * offers them, and auth/role-gated entries appear only for signed-in users with
+ * at least the required role.
+ */
+export function visible(
+  entries: NavEntry[],
+  has: (capability: string) => boolean,
+  role: Role | null = null,
+): NavEntry[] {
+  return entries.filter((entry) => {
+    if (entry.capability !== undefined && !has(entry.capability)) return false;
+    if (entry.authOnly && role === null) return false;
+    if (entry.role !== undefined && !hasRole(role, entry.role)) return false;
+    return true;
+  });
 }
 
 /** The sub-pages of Station, as tabs under its title. */

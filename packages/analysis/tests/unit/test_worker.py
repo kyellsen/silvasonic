@@ -1,0 +1,454 @@
+"""Unit tests for the analysis worker's loop, against a fake analyzer; the database is faked."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from silvasonic.analysis import worker as worker_module
+from silvasonic.analysis.errors import AudioUnreadableError, UnsupportedSampleRateError
+from silvasonic.analysis.settings import WorkerEnvSettings
+from silvasonic.analysis.worker import AnalysisOutcome, AnalysisWorker
+from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
+from silvasonic.core.schemas.analysis import AnalysisState
+from sqlalchemy import ColumnElement, literal
+from sqlalchemy.exc import OperationalError
+
+RECORDING_ID = uuid.UUID(int=42)
+CLAIMED_AT = "2027-04-12T20:40:00Z"
+
+
+class FakeStats:
+    """Counts what the loop reports."""
+
+    def __init__(self) -> None:
+        """Start with nothing counted."""
+        self.gave_up = 0
+        self.errors: list[Exception] = []
+        self.skipped: list[tuple[int, str]] = []
+        self.summaries = 0
+        self.final = 0
+
+    def record_gave_up(self) -> None:
+        self.gave_up += 1
+
+    def record_error(self, recording_id: uuid.UUID, exc: Exception) -> None:
+        self.errors.append(exc)
+
+    def record_skipped(self, recordings: int, reason: str) -> None:
+        self.skipped.append((recordings, reason))
+
+    def maybe_emit_summary(self) -> None:
+        self.summaries += 1
+
+    def emit_final_summary(self) -> None:
+        self.final += 1
+
+
+class FakeWorker(AnalysisWorker[str, FakeStats]):
+    """An analyzer whose model is a string and whose analysis is scripted."""
+
+    analyzer = "fake"
+    service_name = "fake"
+    service_port = 9999
+
+    def __init__(self, tmp_path: Path) -> None:
+        """A worker on *tmp_path*, with the model ``model-a`` and an empty result."""
+        super().__init__(
+            WorkerEnvSettings(
+                INSTANCE_ID="test-fake",
+                WORKSPACE_DIR=str(tmp_path / "fake"),
+                RECORDINGS_DIR=str(tmp_path / "recorder"),
+                POLLING_INTERVAL_S=0,
+                DB_RETRY_INTERVAL_S=0,
+            )
+        )
+        self.stats = FakeStats()
+        self.model: str | None = "model-a"
+        self.result: AnalysisOutcome | BaseException = AnalysisOutcome(AnalysisState.done(0))
+        self.analysed: list[Path] = []
+        self.calls: list[str] = []
+        self.finished: list[tuple[uuid.UUID, AnalysisOutcome, float]] = []
+        self.order = False
+        self.where: list[ColumnElement[bool]] = [literal(True)]
+        # The config refresh opens a real session; a unit test touches no database
+        self.refresh = AsyncMock()
+        self._refresh_config = self.refresh
+
+    async def ready_model(self) -> str | None:
+        self.calls.append("ready_model")
+        return self.model
+
+    async def on_ready(self, model: str) -> None:
+        self.calls.append(f"on_ready:{model}")
+
+    async def before_claim(self) -> None:
+        self.calls.append("before_claim")
+
+    def candidates(self) -> list[ColumnElement[bool]]:
+        return self.where
+
+    def newest_first(self) -> bool:
+        return self.order
+
+    def audio_path(self, recording: Any) -> Path:
+        return self.recordings_dir / recording.raw_path
+
+    async def analyse(self, recording: Any, audio: Path, model: str) -> AnalysisOutcome:
+        self.analysed.append(audio)
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+    def model_key(self, model: str) -> str | None:
+        return model
+
+    async def before_finish(self, outcome: AnalysisOutcome) -> None:
+        self.calls.append("before_finish")
+
+    def after_finish(self, recording: Any, outcome: AnalysisOutcome, elapsed_s: float) -> None:
+        self.finished.append((recording.id, outcome, elapsed_s))
+
+
+def _recording(attempt: int = 1, raw_path: str = "mic/data/raw/seg.wav") -> Any:
+    return SimpleNamespace(
+        id=RECORDING_ID,
+        raw_path=raw_path,
+        analysis_state={"fake": {"state": "running", "claimed_at": CLAIMED_AT, "attempt": attempt}},
+    )
+
+
+@pytest.fixture
+def worker(tmp_path: Path) -> FakeWorker:
+    """A worker whose recording's file exists."""
+    service = FakeWorker(tmp_path)
+    audio = tmp_path / "recorder" / "mic/data/raw/seg.wav"
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"RIFF")
+    return service
+
+
+@pytest.fixture
+def pull() -> Iterator[SimpleNamespace]:
+    """The database statements of the loop, faked."""
+    with (
+        patch.object(worker_module, "claim_next", new=AsyncMock(return_value=None)) as claim,
+        patch.object(worker_module, "finish", new=AsyncMock()) as finish,
+        patch.object(worker_module, "release", new=AsyncMock()) as release,
+    ):
+        yield SimpleNamespace(claim=claim, finish=finish, release=release)
+
+
+def _stop_after(service: FakeWorker, mock: AsyncMock, calls: int, result: Any = None) -> None:
+    """Let ``mock`` answer ``calls`` times, then request shutdown."""
+    seen = 0
+
+    async def side_effect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal seen
+        seen += 1
+        if seen >= calls:
+            service._shutdown_event.set()
+        return result(seen) if callable(result) else result
+
+    mock.side_effect = side_effect
+
+
+def _stored(pull: SimpleNamespace) -> AnalysisState:
+    """The entry of the one ``finish`` call, checked to be under the claim."""
+    pull.finish.assert_awaited_once()
+    args, kwargs = pull.finish.await_args
+    assert args[:2] == ("fake", RECORDING_ID)
+    assert kwargs == {"claimed_at": CLAIMED_AT}
+    return args[2]
+
+
+@pytest.mark.unit
+class TestHandle:
+    """One claimed recording: a result, or the entry the policy decides."""
+
+    async def test_the_result_is_stored_under_the_claim(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        detection: Any = SimpleNamespace(label="x")
+        result = AnalysisOutcome(AnalysisState.done(1), [detection])
+        worker.result = result
+
+        await worker._handle(_recording(), "model-a")
+
+        pull.finish.assert_awaited_once_with(
+            "fake", RECORDING_ID, result.state, [detection], claimed_at=CLAIMED_AT
+        )
+        assert worker.calls == ["before_finish"]
+        [(recording_id, outcome, elapsed_s)] = worker.finished
+        assert (recording_id, outcome) == (RECORDING_ID, result)
+        assert elapsed_s >= 0
+
+    async def test_the_audio_is_read_where_the_analyzer_says(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        await worker._handle(_recording(), "model-a")
+        assert worker.analysed == [worker.recordings_dir / "mic/data/raw/seg.wav"]
+
+    async def test_the_attempt_after_the_last_gives_up(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        await worker._handle(_recording(attempt=MAX_ATTEMPTS + 1), "model-a")
+
+        state = _stored(pull)
+        assert (state.state, state.reason, state.model) == (
+            "failed",
+            "attempts_exhausted",
+            "model-a",
+        )
+        assert worker.analysed == []
+        assert worker.stats.gave_up == 1
+
+    async def test_the_last_attempt_is_still_analysed(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        with patch.object(worker_module, "log") as log:
+            await worker._handle(_recording(attempt=MAX_ATTEMPTS), "model-a")
+        assert len(worker.analysed) == 1
+        assert _stored(pull).state == "done"
+        assert [call.args for call in log.warning.call_args_list] == [("fake.claim_taken_over",)]
+
+    async def test_a_missing_file_fails_without_an_analysis(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        await worker._handle(_recording(raw_path="mic/data/raw/gone.wav"), "model-a")
+
+        state = _stored(pull)
+        assert (state.state, state.reason) == ("failed", "file_missing")
+        assert worker.analysed == []
+        assert worker.stats.errors == []
+
+    async def test_another_sample_rate_is_skipped_and_counted(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        worker.result = UnsupportedSampleRateError("48000 Hz")
+
+        await worker._handle(_recording(), "model-a")
+
+        state = _stored(pull)
+        assert (state.state, state.reason) == ("skipped", "sample_rate_unsupported")
+        assert worker.stats.skipped == [(1, "sample_rate_unsupported")]
+        assert worker.stats.errors == []
+
+    async def test_an_unreadable_file_is_an_analysis_error(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        """As before the faults were named: final, ``error``."""
+        error = AudioUnreadableError("0 bytes")
+        worker.result = error
+
+        await worker._handle(_recording(), "model-a")
+
+        state = _stored(pull)
+        assert (state.state, state.reason) == ("failed", "error")
+        assert worker.stats.errors == [error]
+
+    async def test_a_file_deleted_while_it_is_read_is_missing(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        class Deleting(FakeWorker):
+            async def analyse(self, recording: Any, audio: Path, model: str) -> AnalysisOutcome:
+                audio.unlink()
+                raise RuntimeError("No such file")
+
+        deleting = Deleting(worker.recordings_dir.parent)
+        await deleting._handle(_recording(), "model-a")
+
+        state = _stored(pull)
+        assert (state.state, state.reason) == ("failed", "file_missing")
+        assert len(deleting.stats.errors) == 1
+
+    async def test_an_analysis_error_fails_and_is_counted(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        error = ValueError("non-finite values")
+        worker.result = error
+
+        await worker._handle(_recording(), "model-a")
+
+        state = _stored(pull)
+        assert (state.state, state.reason) == ("failed", "error")
+        assert worker.stats.errors == [error]
+        assert worker.finished == []
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            OperationalError("SELECT", {}, Exception("database is locked")),
+            ClaimLostError("fake", RECORDING_ID),
+        ],
+    )
+    async def test_a_database_error_in_the_analysis_is_no_fault_of_the_recording(
+        self, worker: FakeWorker, pull: SimpleNamespace, error: Exception
+    ) -> None:
+        """It reaches the loop: the claim stays and runs out, nothing is stored."""
+        worker.result = error
+
+        with pytest.raises(type(error)):
+            await worker._handle(_recording(), "model-a")
+
+        pull.finish.assert_not_called()
+        assert worker.stats.errors == []
+
+    async def test_a_lost_claim_on_the_result_stops_before_counting(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        pull.finish.side_effect = ClaimLostError("fake", RECORDING_ID)
+
+        with pytest.raises(ClaimLostError):
+            await worker._handle(_recording(), "model-a")
+
+        assert worker.finished == []
+
+
+@pytest.mark.unit
+class TestRun:
+    """The loop around ``_handle``."""
+
+    async def test_no_model_ends_without_a_claim(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        worker.model = None
+        await worker.run()
+        pull.claim.assert_not_called()
+        assert worker.calls == ["ready_model"]
+
+    async def test_order_of_a_round(self, worker: FakeWorker, pull: SimpleNamespace) -> None:
+        _stop_after(worker, pull.claim, 2)
+        await worker.run()
+
+        assert worker.calls == ["ready_model", "on_ready:model-a", "before_claim", "before_claim"]
+        assert worker.stats.summaries == 2
+        assert worker.stats.final == 1
+        assert worker.refresh.await_count == 2
+        assert worker.health.get_status()["components"]["fake"]["healthy"] is True
+
+    @pytest.mark.parametrize("newest_first", [False, True])
+    async def test_the_claim_takes_the_analyzer_s_conditions_and_order(
+        self, worker: FakeWorker, pull: SimpleNamespace, newest_first: bool
+    ) -> None:
+        worker.order = newest_first
+        _stop_after(worker, pull.claim, 1)
+        await worker.run()
+        pull.claim.assert_awaited_once_with("fake", newest_first=newest_first, where=worker.where)
+
+    async def test_a_claimed_recording_is_analysed_and_finished(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        _stop_after(worker, pull.claim, 2, result=lambda n: _recording() if n == 1 else None)
+        await worker.run()
+        assert _stored(pull).state == "done"
+        assert len(worker.finished) == 1
+
+    async def test_a_database_error_is_soft_and_health_recovers(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        unhealthy: list[bool] = []
+
+        def claim(attempt: int) -> Any:
+            if attempt == 1:
+                raise OperationalError("UPDATE recordings", {}, Exception("database is locked"))
+            unhealthy.append(worker.health.get_status()["components"]["fake"]["healthy"] is False)
+            return None
+
+        seen = 0
+
+        async def side_effect(*args: Any, **kwargs: Any) -> Any:
+            nonlocal seen
+            seen += 1
+            if seen >= 2:
+                worker._shutdown_event.set()
+            return claim(seen)
+
+        pull.claim.side_effect = side_effect
+        healthy_at_round: list[bool] = []
+
+        async def refresh() -> None:
+            healthy_at_round.append(worker.health.get_status()["components"]["fake"]["healthy"])
+
+        worker.refresh.side_effect = refresh
+        with patch.object(worker_module, "log") as log:
+            await worker.run()
+
+        assert healthy_at_round == [True, False], "the error leaves health degraded"
+        assert unhealthy == [False], "health recovers before the next claim"
+        assert [call.args for call in log.warning.call_args_list] == [("fake.db_cycle_failed",)]
+        assert worker.health.get_status()["components"]["fake"]["healthy"] is True
+
+    async def test_a_lost_claim_is_logged_and_the_loop_goes_on(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        pull.finish.side_effect = ClaimLostError("fake", RECORDING_ID)
+        healthy: list[bool] = []
+
+        def claim(attempt: int) -> Any:
+            if attempt == 1:
+                return _recording()
+            healthy.append(worker.health.get_status()["components"]["fake"]["healthy"])
+            return None
+
+        _stop_after(worker, pull.claim, 2, result=claim)
+        with patch.object(worker_module, "log") as log:
+            await worker.run()
+
+        assert healthy == [True], "a lost claim is no database failure"
+        assert [call.args for call in log.warning.call_args_list] == [("fake.claim_lost",)]
+        assert log.warning.call_args.kwargs == {"recording_id": RECORDING_ID, "when": "finish"}
+
+
+@pytest.mark.unit
+class TestStop:
+    """An orderly stop gives the claim back, shielded."""
+
+    async def _cancel_mid_analysis(self, worker: FakeWorker, pull: SimpleNamespace) -> None:
+        pull.claim.return_value = _recording()
+        started = asyncio.Event()
+
+        async def hang(*args: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(worker, "_handle", side_effect=hang):
+            task = asyncio.create_task(worker.run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    async def test_the_claim_goes_back_uncounted(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        await self._cancel_mid_analysis(worker, pull)
+        pull.release.assert_awaited_once_with("fake", RECORDING_ID, claimed_at=CLAIMED_AT)
+        pull.finish.assert_not_called()
+
+    async def test_a_failed_release_leaves_the_claim_to_run_out(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        pull.release.side_effect = OperationalError(
+            "UPDATE recordings", {}, Exception("database is locked")
+        )
+        with patch.object(worker_module, "log") as log:
+            await self._cancel_mid_analysis(worker, pull)
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("fake.claim_release_failed",)
+        ]
+
+    async def test_a_claim_another_worker_holds_stays_as_it_is(
+        self, worker: FakeWorker, pull: SimpleNamespace
+    ) -> None:
+        pull.release.side_effect = ClaimLostError("fake", RECORDING_ID)
+        with patch.object(worker_module, "log") as log:
+            await self._cancel_mid_analysis(worker, pull)
+        assert [call.args for call in log.warning.call_args_list] == [("fake.claim_lost",)]
+        assert log.warning.call_args.kwargs == {"recording_id": RECORDING_ID, "when": "release"}

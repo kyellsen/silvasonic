@@ -14,7 +14,7 @@ For the database schema, see:
 
 ## YAML Profile Format
 
-System profiles are maintained as YAML files in `services/controller/config/profiles/` and seeded into the database by the Controller's `ProfileBootstrapper` on every startup (see [ADR-0016](../adr/0016-hybrid-yaml-db-profiles.md)).
+System profiles are maintained as YAML files in `config/profiles/` and seeded into the database by the Controller's `ProfileBootstrapper` on every startup (see [ADR-0016](../adr/0016-hybrid-yaml-db-profiles.md)).
 
 ```yaml
 ---
@@ -127,7 +127,7 @@ Silvasonic uses **1-second polling** (`/proc/asound/cards` + sysfs) to detect US
 
 | Phase                       | Actor                              | How                                                                             |
 | --------------------------- | ---------------------------------- | ------------------------------------------------------------------------------- |
-| **System Profile creation** | Developer                          | Adds YAML file to `services/controller/config/profiles/`                        |
+| **System Profile creation** | Developer                          | Adds YAML file to `config/profiles/`                                            |
 | **Seed into DB**            | Controller (ProfileBootstrapper)   | Inserts on startup (`built_in=true`). Skips if slug already exists — user profiles are never overwritten |
 | **User Profile creation**   | User (Web-Interface)               | CRUD via Web-Interface → DB (`built_in=false`). Never overwritten by seed      |
 | **Profile assignment**      | Controller (auto) or User (manual) | Microphone enrollment via `microphones.profile_slug` FK |
@@ -135,13 +135,24 @@ Silvasonic uses **1-second polling** (`/proc/asound/cards` + sysfs) to detect US
 
 ---
 
-## Tested Hardware
+## Seeded Profiles & Verification Status (AS-IS)
 
-| Microphone                  | Profile Slug       | USB VID:PID | Native Sample Rate | Status           |
-| --------------------------- | ------------------ | ----------- | ------------------ | ---------------- |
-| Dodotronic Ultramic 384 EVO | `ultramic_384_evo` | `0869:0389` | 384 kHz            | ✅ Profile exists |
+Profiles live in `config/profiles/` and are seeded at Controller startup. Only devices marked **Bench-tested** have been verified against real hardware and `/proc/asound/cardX/stream0`; all others remain unverified until first attach.
 
-> **Note:** A `generic_usb` fallback profile (48 kHz, 1 ch, S16LE) will be added in v0.4.0 to support unknown microphones out-of-the-box. Additional vendor profiles will be added as hardware is tested.
+| Microphone / Interface | Profile Slug | USB VID:PID | Match Score | Native Sample Rate | Status |
+| --- | --- | --- | --- | --- | --- |
+| Dodotronic Ultramic 384 EVO | `ultramic_384_evo` | `0869:0389` | 100 | 384 kHz (1 ch, S16LE) | ✅ Bench-tested |
+| RØDE NT-USB | `rode_nt_usb` | `19f7:0003` | 100 | 48 kHz (2 ch, S16LE) | ✅ Bench-tested |
+| Dodotronic Ultramic 250K | `ultramic_250k` | `0869:0306` | 100 | 250 kHz (1 ch, S16LE) | ⏳ Seeded (untested) |
+| Dodotronic Ultramic 192K / EVO | `ultramic_192k` | `0869:0308` | 100 | 192 kHz (1 ch, S16LE) | ⏳ Seeded (untested) |
+| AudioMoth USB Microphone | `audiomoth_usb` | `16d0:06f3` | 100 | 384 kHz (1 ch, S16LE) | ⏳ Seeded (untested) |
+| Pettersson M500-384 | `pettersson_m500` | `287d:0250` | 100 | 384 kHz (1 ch, S16LE) | ⏳ Seeded (untested) |
+| Behringer U-Phoria (generic) | `behringer_uphoria` | `1397:*` (ALSA `"UMC"`) | 50 | 48 kHz (2 ch, S16LE) | ⏳ Seeded (untested) |
+| Focusrite Scarlett (generic) | `focusrite_scarlett` | `1235:*` (ALSA `"Scarlett"`) | 50 | 48 kHz (2 ch, S16LE) | ⏳ Seeded (untested) |
+| Generic USB Microphone | `generic_usb` | *(fallback)* | 0 | 48 kHz (1 ch, S16LE) | ✅ Fallback active |
+
+> [!NOTE]
+> **Adding new USB audio interfaces / 24-bit devices:** Always inspect `cat /proc/asound/cardX/stream0` on the real hardware before adding a Score-100 profile. Many 24-bit UAC2 interfaces (e.g., RØDE AI-Micro, Behringer UMC202HD, Focusrite Scarlett) expose `S24_3LE` or fixed stereo capture on `hw:N,0`, whereas the Recorder currently maps only `S16LE`, `S24LE` (`s32`), and `S32LE`. Cheap generic USB adapters (e.g., C-Media / UGREEN / Boya) share chip VID:PIDs across unrelated devices and stay on `generic_usb`.
 
 ---
 

@@ -3,6 +3,7 @@
 // microphones and actions, found by typing. Species join it with Discover.
 import Search from "@lucide/svelte/icons/search";
 import { Command, Dialog } from "bits-ui";
+import { auth } from "#lib/auth/session.svelte.ts";
 import { i18n, LANGUAGE_NAMES } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
@@ -17,6 +18,7 @@ let pages = $derived(
   visible(
     NAV_GROUPS.flatMap((group) => group.entries),
     (capability) => station.has(capability),
+    auth.role,
   ),
 );
 let microphones = $derived(station.microphones.data?.items ?? []);
@@ -54,7 +56,7 @@ const HEADING = "px-3 pt-3 pb-1 text-xs font-medium text-muted-foreground";
           <Command.Group>
             <Command.GroupHeading class={HEADING}>{m.search_pages()}</Command.GroupHeading>
             <Command.GroupItems>
-              {#each [...pages, ...MORE_ENTRIES.filter((e) => !pages.includes(e) && e.capability === undefined)] as entry (entry.id)}
+              {#each [...pages, ...visible(MORE_ENTRIES.filter((e) => !pages.includes(e)), (capability) => station.has(capability), auth.role)] as entry (entry.id)}
                 <Command.Item
                   value={entry.label()}
                   class={ITEM}

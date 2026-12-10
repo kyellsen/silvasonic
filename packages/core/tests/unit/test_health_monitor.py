@@ -257,6 +257,13 @@ class TestHealthHandler:
         handler.log_message("test %s", "arg")
 
 
+def _open_loopback(url: str) -> Any:
+    """Open an in-process loopback URL without routing through HTTP_PROXY."""
+    import urllib.request
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=5)
+
+
 @pytest.mark.unit
 class TestStartHealthServer:
     """Test that start_health_server opens a real socket and serves /healthy."""
@@ -264,7 +271,6 @@ class TestStartHealthServer:
     def test_server_responds_200_when_healthy(self) -> None:
         """Start on port 0, send GET /healthy, expect 200 + JSON body."""
         import json
-        import urllib.request
 
         from silvasonic.core.health import start_health_server
 
@@ -275,7 +281,7 @@ class TestStartHealthServer:
         try:
             port = server.server_address[1]
             url = f"http://127.0.0.1:{port}/healthy"
-            with urllib.request.urlopen(url, timeout=5) as resp:
+            with _open_loopback(url) as resp:
                 assert resp.status == 200
                 body = json.loads(resp.read().decode("utf-8"))
                 assert body["status"] == "ok"
@@ -287,7 +293,6 @@ class TestStartHealthServer:
         """GET /healthy returns 503 when a component is unhealthy."""
         import json
         import urllib.error
-        import urllib.request
 
         from silvasonic.core.health import start_health_server
 
@@ -299,7 +304,7 @@ class TestStartHealthServer:
             port = server.server_address[1]
             url = f"http://127.0.0.1:{port}/healthy"
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(url, timeout=5)
+                _open_loopback(url)
 
             assert exc_info.value.code == 503
             body = json.loads(exc_info.value.read().decode("utf-8"))
@@ -310,7 +315,6 @@ class TestStartHealthServer:
     def test_server_responds_404_for_unknown_path(self) -> None:
         """GET /unknown returns 404."""
         import urllib.error
-        import urllib.request
 
         from silvasonic.core.health import start_health_server
 
@@ -320,7 +324,7 @@ class TestStartHealthServer:
             port = server.server_address[1]
             url = f"http://127.0.0.1:{port}/unknown"
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(url, timeout=5)
+                _open_loopback(url)
             assert exc_info.value.code == 404
         finally:
             server.shutdown()

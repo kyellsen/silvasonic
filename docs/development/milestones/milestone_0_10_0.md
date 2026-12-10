@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** 🔨 In Progress — the `api` service serves 45 of the contract's 94 operations, nine writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) is not decided yet; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-06 after `PATCH /settings/{section}` was built; the counts include it, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations added that day
+> **Status:** 🔨 In Progress — the `api` service serves 45 of the contract's 94 operations, nine writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) was accepted on 2026-12-09 and Phase 3 is open; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-06 after `PATCH /settings/{section}` was built; the counts include it, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations added that day
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -29,7 +29,7 @@ The API is also the new reader of service status and logs. ADR-0041 takes status
 ### Tasks
 
 - [x] Accept or reject ADR-0032 (API-first station contract); accepted on 2026-12-02
-- [ ] Accept or reject ADR-0034 (authentication and authorization) *(still `Proposed`; nothing of Phase 3 can start before it)*
+- [x] Accept or reject ADR-0034 (authentication and authorization) *(accepted on 2026-12-09 with three extensible roles `viewer`/`operator`/`admin` and Arbosphere-aligned hardening; Phase 3 open)*
 - [x] ADR-0041: service status and logs without Redis *(decided by Kyell on 2026-12-06 in two stages, ADR-0041 §5: the status with this milestone, amending ADR-0017 and ADR-0019; the logs with v0.13.0, amending ADR-0022)*
 
 ---
@@ -55,9 +55,10 @@ The API is also the new reader of service status and logs. ADR-0041 takes status
 
 None of this phase is built. The contract defines the operations (`/setup`, nine under `/auth`, five under `/users`), the service serves none of them. The Controller's `AuthSeeder` still writes `admin` with `1234` from `config/defaults.yml` (bcrypt-hashed), and the Gateway guards every path with `basic_auth`. The one write route is off unless `SILVASONIC_API_WRITES_ENABLED` is set, and then it is guarded by that basic auth alone.
 
-- [ ] Server-side sessions in a cookie for browsers, revocable API tokens for everything else
-- [ ] Three roles, enforced per endpoint
-- [ ] First-run setup creates the first administrator; the seeded user with password `1234` (`config/defaults.yml`) is removed
+- [ ] Server-side sessions in a cookie (`__Host-` on HTTPS) for browsers, revocable `sst_` API tokens (with optional `read_only` scope and expiry) for scripts and the station-owned `fleet-agent` token in tmpfs
+- [ ] Three roles enforced declaratively per endpoint (`viewer` / `operator` / `admin` via `x-required-role`, extensible by design; confirmed by Kyell on 2026-12-09)
+- [ ] Hardening aligned with Arbosphere FT-03: sliding-window login throttling with `silvasonic_device` cookie, `session_required` on user/role/password writes, dummy Argon2id check against account enumeration, `Cache-Control: no-store`, static crypto guard test and written OWASP ASVS 4.0 L1 V2/V3 review
+- [ ] First-run setup (`setup_code`) creates the first administrator; the seeded user with password `1234` (`config/defaults.yml`) is removed
 - [ ] Retire the Gateway's basic auth once the API authenticates
 
 ---
@@ -96,7 +97,7 @@ Moved to [v0.13.0](milestone_0_13_0.md) with the second stage of ADR-0041: the l
 
 **Needed before a station can be operated without the Gateway's basic auth:**
 
-- ADR-0034 accepted.
+- ~~ADR-0034 accepted~~ (accepted on 2026-12-09).
 - `POST /setup`: the first administrator at first run, and the seeded `admin`/`1234` removed.
 - Sessions: `POST /auth/login`, `POST /auth/logout`, `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `PUT /auth/password`.
 - Revocable API tokens: `GET`/`POST /auth/tokens`, `DELETE /auth/tokens/{id}`.
@@ -142,7 +143,7 @@ Tasks that [v0.9.0](milestone_0_9_0.md#moved-to-later-milestones) and [v0.8.1](m
 | ---------------------------------- | -------------- |
 | Interface on top of the API        | v0.11.0        |
 | HTTPS for the API                  | v0.12.0        |
-| Fleet server consuming the API     | post-v1.0.0    |
+| Fleet server consuming the API / public OIDC auth | post-v1.0.0 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)) |
 | Logs from journald instead of `podman logs` | v0.13.0 (ADR-0042) |
 
 > **Note:** The marketing website that used to be planned as v0.10.0 is its own project, `kyellsen/silvasonic.de`; its former plan is in the history of this file.

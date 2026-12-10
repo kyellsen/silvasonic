@@ -1,6 +1,8 @@
 ---
 # Pettersson M500-384 USB Ultrasound Microphone Profile
-# Match via ALSA name fallback (Score 50) — exact VID/PID unknown.
+# Match via Pettersson Elektronik USB VID:PID (Score 100) + narrow ALSA fallback
+# ("M500-384" avoids false Score-50 matches against 256 kHz models like u256).
+# Unverified on Silvasonic bench; verify /proc/asound/cardX/stream0 on first attach.
 schema_version: "2.0"
 slug: pettersson_m500
 name: Pettersson M500-384
@@ -12,7 +14,9 @@ audio:
   channels: 1
   sample_format: S16LE
   match:
-    alsa_name_contains: "Pettersson"
+    usb_vendor_id: "287d"
+    usb_product_id: "0250"
+    alsa_name_contains: "M500-384"
 processing:
   gain_db: 0.0
   chunk_frames: 4096

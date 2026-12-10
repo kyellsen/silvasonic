@@ -13,6 +13,7 @@ import { Switch } from "bits-ui";
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
@@ -36,7 +37,7 @@ import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 const modules = new Query<Schemas["ModulePage"]>({ within: REFRESH_MS });
 
 /** Whether the station takes changes; until `GET /info` says so, it does not. */
-let writable = $derived(station.info.data?.writes_enabled === true);
+let writable = $derived(auth.can("operator"));
 /** The modules whose switch is on its way to the station. */
 let switching = $state<Record<string, boolean>>({});
 /** Per module, what the last switch came to where it did not go through. */

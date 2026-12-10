@@ -124,8 +124,15 @@ async def mark_sent(session: AsyncSession, due: Due, *, now: datetime) -> None:
 
 
 async def prune_history(session: AsyncSession, *, now: datetime, history: timedelta) -> None:
-    """Delete the history rows received more than ``history`` ago; the caller commits."""
-    await session.execute(delete(models.Sample).where(models.Sample.received_at < now - history))
+    """Delete history rows and resolved alerts older than ``history``; the caller commits."""
+    cutoff = now - history
+    await session.execute(delete(models.Sample).where(models.Sample.received_at < cutoff))
+    await session.execute(
+        delete(models.Alert).where(
+            models.Alert.resolved_at.is_not(None),
+            models.Alert.resolved_at < cutoff,
+        )
+    )
 
 
 class Watch:

@@ -5,7 +5,7 @@ Entries NOT listed in the `.keep` whitelist are handled as follows:
 - Known junk (caches, logs, tmp files) → deleted immediately
 - Unknown entries → moved to `.trash/` for safe recovery
 
-Does NOT touch container volumes or .venv (use `just clean` / `just nuke`).
+Does NOT touch container volumes or .venv (use `just stack-reset` / `just nuke`).
 
 Usage:
     python scripts/clear.py              # normal run

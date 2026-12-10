@@ -1,9 +1,9 @@
-"""The arm64 build workflow builds images and nothing else, and blocks nothing.
+"""The arm64 build workflow builds and publishes native arm64 station images to GHCR.
 
 ``.github/workflows/arm64-build.yml`` builds every image natively on arm64,
-the stations' architecture. Its runs are reports: it is no condition for the
-auto-merge to main, pushes no image and reads no secret. These tests read
-the file.
+the stations' architecture, and pushes the station services to GHCR on ``main``,
+release tags, and manual dispatch. It never runs on pull requests and runs no
+tests. These tests read the workflow files.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[2]
 _WORKFLOWS = _ROOT / ".github" / "workflows"
 _WORKFLOW = _WORKFLOWS / "arm64-build.yml"
+_CI_WORKFLOW = _WORKFLOWS / "ci.yml"
 
 
 def _load(path: Path) -> dict[Any, Any]:
@@ -32,11 +33,12 @@ def _triggers(document: dict[Any, Any]) -> dict[str, Any]:
 
 @pytest.mark.unit
 class TestArm64BuildWorkflow:
-    def test_runs_on_dev_on_release_tags_and_by_hand(self) -> None:
+    def test_runs_on_main_on_release_tags_and_by_hand(self) -> None:
         triggers = _triggers(_load(_WORKFLOW))
 
         assert sorted(triggers) == ["push", "workflow_dispatch"]
-        assert triggers["push"] == {"branches": ["dev"], "tags": ["v*"]}
+        assert triggers["push"] == {"branches": ["main"], "tags": ["v*"]}
+        assert "pull_request" not in triggers
 
     def test_builds_natively_on_arm64(self) -> None:
         build = _load(_WORKFLOW)["jobs"]["build"]
@@ -44,22 +46,59 @@ class TestArm64BuildWorkflow:
         assert build["runs-on"] == "ubuntu-24.04-arm"
         assert any(step.get("run") == "just build" for step in build["steps"])
 
-    def test_builds_only(self) -> None:
+    def test_runs_no_tests_and_publishes_station_images_to_ghcr(self) -> None:
         steps = _load(_WORKFLOW)["jobs"]["build"]["steps"]
         commands = "\n".join(step.get("run", "") for step in steps)
 
-        for forbidden in ("just ci", "just test", "pytest", "podman push", "podman login"):
+        for forbidden in ("just ci", "just test", "pytest"):
             assert forbidden not in commands, forbidden
-        assert "secrets." not in _WORKFLOW.read_text(encoding="utf-8")
+        assert "podman login ghcr.io" in commands
+        assert "podman push" in commands
+        assert "sha-${GITHUB_SHA}-arm64" in commands
+        assert "main-arm64" in commands
+        assert "${GITHUB_REF_NAME}-arm64" in commands
 
-    def test_may_read_the_repository_only(self) -> None:
-        assert _load(_WORKFLOW)["permissions"] == {"contents": "read"}
+    def test_grants_packages_write_at_job_level_only(self) -> None:
+        workflow = _load(_WORKFLOW)
+        assert workflow["permissions"] == {}
+        assert workflow["jobs"]["build"]["permissions"] == {
+            "contents": "read",
+            "packages": "write",
+        }
 
     def test_a_newer_push_cancels_the_older_build(self) -> None:
         assert _load(_WORKFLOW)["concurrency"]["cancel-in-progress"] is True
 
-    def test_is_no_condition_for_the_auto_merge(self) -> None:
-        name = _load(_WORKFLOW)["name"]
-        auto_merge = _triggers(_load(_WORKFLOWS / "auto_merge.yml"))
+    def test_legacy_auto_merge_workflow_is_removed(self) -> None:
+        assert not (_WORKFLOWS / "auto_merge.yml").exists()
 
-        assert name not in auto_merge["workflow_run"]["workflows"]
+
+@pytest.mark.unit
+class TestCiWorkflowMainOnly:
+    """Silvasonic CI targets main only (single-branch + PR auto-merge model)."""
+
+    def test_triggers_on_main_push_pull_request_and_dispatch(self) -> None:
+        triggers = _triggers(_load(_CI_WORKFLOW))
+
+        assert sorted(triggers) == ["pull_request", "push", "workflow_dispatch"]
+        assert triggers["push"] == {"branches": ["main"]}
+        assert triggers["pull_request"] == {"branches": ["main"]}
+
+    def test_exposes_the_two_required_status_check_jobs(self) -> None:
+        jobs = _load(_CI_WORKFLOW)["jobs"]
+
+        assert jobs["ci"]["name"] == "Full Pipeline (ci)"
+        assert jobs["web"]["name"] == "Station app (web gate)"
+        assert jobs["ci"]["needs"] == "changes"
+        assert jobs["web"]["needs"] == "changes"
+
+    def test_docs_only_fast_path_is_ruleset_safe_and_excludes_openapi(self) -> None:
+        workflow = _load(_CI_WORKFLOW)
+        triggers = _triggers(workflow)
+
+        assert "paths-ignore" not in triggers["pull_request"]
+        changes = workflow["jobs"]["changes"]
+        assert "docs_only" in changes["outputs"]
+        detect_script = "\n".join(step.get("run", "") for step in changes["steps"])
+        assert "docs/api/" in detect_script
+        assert "ya?ml" in detect_script

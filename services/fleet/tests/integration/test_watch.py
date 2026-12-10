@@ -553,6 +553,170 @@ class TestStalledMicrophone:
         assert await _alerts(client, state="active") == []
 
 
+def _station_alert(
+    code: str = "storage.critical",
+    *,
+    severity: str = "critical",
+    alert_id: str | None = None,
+    subject: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": alert_id or str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{code}:{subject}")),
+        "code": code,
+        "severity": severity,
+        "state": "active",
+        "subject": subject,
+        "params": params or {},
+        "raised_at": iso(T0),
+        "acknowledged_at": None,
+        "acknowledged_by": None,
+        "resolved_at": None,
+    }
+
+
+@pytest.mark.integration
+class TestStationCriticalAlerts:
+    async def test_two_reports_with_same_critical_alert_send_one_message_and_absence_resolves(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        contract: Contract,
+    ) -> None:
+        alert = _station_alert("storage.critical", params={"used_percent": 92.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=[alert])
+        await watch.run_once()
+
+        raised_messages = outbox.take()
+        assert len(raised_messages) == 1
+        assert raised_messages[0].title == "Garten Nord: storage.critical"
+        assert raised_messages[0].urgent is True
+
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [active] = response.json()["items"]
+        assert (active["code"], active["severity"], active["state"]) == (
+            "storage.critical",
+            "critical",
+            "active",
+        )
+        assert active["id"] != alert["id"]
+
+        clock.advance(minutes=10)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        await watch.run_once()
+
+        resolved_messages = outbox.take()
+        assert len(resolved_messages) == 1
+        assert resolved_messages[0].title == "Garten Nord: storage.critical is over"
+        assert resolved_messages[0].urgent is False
+
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [resolved] = response.json()["items"]
+        assert resolved["state"] == "resolved"
+        assert resolved["params"]["resolution"] == "cleared"
+
+    async def test_warning_station_alert_raises_nothing(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        await fleet.add(
+            "Garten Nord", alerts=[_station_alert("storage.warning", severity="warning")]
+        )
+        await watch.run_once()
+
+        assert outbox.take() == []
+        assert await _alerts(client) == []
+
+    async def test_unknown_critical_code_raises_and_resolves_generically(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        contract: Contract,
+    ) -> None:
+        alert = _station_alert(
+            "future.sensor_overheat",
+            subject={"type": "sensor", "id": "temp-1"},
+            params={"temp_c": 85},
+        )
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+
+        [raised] = outbox.take()
+        assert raised.title == "Garten Nord: future.sensor_overheat"
+
+        clock.advance(minutes=5)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+
+        [resolved] = outbox.take()
+        assert resolved.title == "Garten Nord: future.sensor_overheat is over"
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [item] = response.json()["items"]
+        assert item["subject"] == {"type": "sensor", "id": "temp-1"}
+        assert item["state"] == "resolved"
+
+    async def test_null_alerts_decides_nothing(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        alert = _station_alert("storage.critical")
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+        outbox.take()
+
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=None)
+        await watch.run_once()
+
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert still["state"] == "active"
+
+    async def test_returning_critical_alert_creates_a_new_occurrence_row(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        alert = _station_alert("storage.critical")
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station, alerts=[alert])
+        await watch.run_once()
+
+        assert len(outbox.take()) == 3
+        newest, oldest = await _alerts(client)
+        assert (newest["state"], oldest["state"]) == ("active", "resolved")
+        assert newest["id"] != oldest["id"]
+
+
 @pytest.mark.integration
 class TestAMessageThatDoesNotLeave:
     async def test_it_stays_due_and_leaves_once_when_the_channel_is_back(
@@ -750,6 +914,40 @@ class TestHistory:
         assert await _count(sessions, models.Sample) == 0
         assert await _count(sessions, models.DailyCount) == days_reported > 0
         assert await _count(sessions, models.Alert) == 1
+
+    async def test_resolved_alerts_older_than_history_are_pruned_while_active_and_recent_stay(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+    ) -> None:
+        """Resolved alerts older than 90 days are deleted; newer resolved and active ones stay."""
+        station = await fleet.add("Garten Nord")
+        # Raise and resolve an alert on day 0
+        clock.advance(minutes=15)
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station)
+        await watch.run_once()
+        # Advance 50 days, raise and resolve a second alert (will be 41 days old at day 91)
+        clock.advance(days=50)
+        await fleet.report(station)
+        clock.advance(minutes=15)
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station)
+        await watch.run_once()
+        # Advance 41 more days (day 91 total): first resolved alert is >90d old, second is ~41d old,
+        # and station becomes silent again (active alert).
+        clock.advance(days=41)
+        await watch.run_once()
+
+        alerts = await _alerts(client)
+        assert len(alerts) == 2
+        assert sorted(alert["state"] for alert in alerts) == ["active", "resolved"]
+        assert await _count(sessions, models.Alert) == 2
 
     async def test_the_length_of_the_history_is_a_setting(
         self,

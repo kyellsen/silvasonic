@@ -58,6 +58,7 @@ SERVICES = frozenset(
         "db_viewer",
         "fleet",
         "fleet_agent",
+        "network_helper",
         "processor",
         "recorder",
     }
@@ -130,6 +131,12 @@ RULES = (
         "the Fleet Agent reaches not core.database",
         ("silvasonic.fleet_agent",),
         ("silvasonic.core.database",),
+        transitive=True,
+    ),
+    Rule(
+        "the Network Helper reaches not core.database",
+        ("silvasonic.network_helper",),
+        DATABASE,
         transitive=True,
     ),
     Rule(

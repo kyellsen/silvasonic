@@ -1,15 +1,31 @@
 import { describe, expect, it } from "vitest";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
-import { byConcern, microphoneNameIn, stateTone, zoneOf } from "./stations.ts";
+import {
+  byConcern,
+  clockInfo,
+  detectionsToday,
+  formatClockSummary,
+  microphoneNameIn,
+  stateTone,
+  zoneOf,
+} from "./stations.ts";
 
 type FleetStation = FleetSchemas["FleetStation"];
 
-function station(name: string, state: string, report: Partial<FleetStation["report"]> = {}) {
+function station(
+  name: string,
+  state: string,
+  report: Partial<FleetStation["report"]> = {},
+  extra: Partial<FleetStation> = {},
+) {
   return {
     name,
     state,
+    clock_offset_s: 0.4,
+    ...extra,
     report: {
       station: { timezone: "Europe/Berlin" },
+      status: { clock: { synced: true } },
       microphones: null,
       detection_timeline: null,
       ...report,
@@ -59,5 +75,57 @@ describe("the Console's stations", () => {
     const stations = [station("A", "ok"), station("B", "ok", { microphones } as never)];
     expect(microphoneNameIn(stations, "m1")).toBe("UltraMic");
     expect(microphoneNameIn(stations, "m2")).toBeNull();
+  });
+
+  it("summarises the station clock from sync status and arrival offset", () => {
+    expect(clockInfo(station("A", "ok"))).toEqual({ synced: true, offsetS: 0.4, off: false });
+    expect(formatClockSummary(station("A", "ok"), "en")).toBe("Synchronised");
+
+    const unsynced = station("B", "degraded", { status: { clock: { synced: false } } } as never);
+    expect(formatClockSummary(unsynced, "en")).toBe("Not synchronised");
+
+    const drifted = station("C", "degraded", {}, { clock_offset_s: -95.4 });
+    expect(clockInfo(drifted).off).toBe(true);
+    expect(formatClockSummary(drifted, "en")).toBe("Off by 95 s");
+
+    const atLimit = station("C2", "ok", {}, { clock_offset_s: 30 });
+    expect(clockInfo(atLimit).off).toBe(false);
+    expect(formatClockSummary(atLimit, "en")).toBe("Synchronised");
+
+    const unknownSyncWithinLimit = station("D1", "degraded", { status: null } as never, {
+      clock_offset_s: 0.4,
+    });
+    expect(formatClockSummary(unknownSyncWithinLimit, "en")).toBeNull();
+
+    const unknownSyncDrifted = station("D2", "degraded", { status: null } as never, {
+      clock_offset_s: 45,
+    });
+    expect(formatClockSummary(unknownSyncDrifted, "en")).toBe("Off by 45 s");
+
+    const unknown = station("D", "degraded", { status: null } as never, { clock_offset_s: null });
+    expect(formatClockSummary(unknown, "en")).toBeNull();
+  });
+
+  it("reads today's detections in the station's time zone", () => {
+    const now = new Date("2027-01-01T23:30:00Z"); // 2027-01-02 00:30 in Europe/Berlin
+    const timeline = {
+      bucket: "day",
+      timezone: "Europe/Berlin",
+      items: [
+        { start: "2026-12-31T23:00:00Z", detection_count: 120, species_count: 11 }, // Jan 1 Berlin
+        { start: "2027-01-01T23:00:00Z", detection_count: 42, species_count: 7 }, // Jan 2 Berlin
+      ],
+    };
+    const s = station("A", "ok", { detection_timeline: timeline } as never);
+    expect(detectionsToday(s, now)).toEqual({ detections: 42, species: 7 });
+    expect(detectionsToday(station("B", "ok"), now)).toBeNull();
+    expect(
+      detectionsToday(
+        station("C", "ok", {
+          detection_timeline: { bucket: "day", timezone: "Europe/Berlin", items: [] },
+        } as never),
+        now,
+      ),
+    ).toEqual({ detections: 0, species: 0 });
   });
 });

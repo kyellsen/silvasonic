@@ -277,11 +277,10 @@ def check_linger() -> None:
 
 
 def install_git_hooks() -> None:
-    """Install the pre-commit and pre-push hooks, from the main checkout only.
+    """Point ``core.hooksPath`` at ``scripts/git-hooks``, from the main checkout only.
 
-    A linked worktree runs the main checkout's hooks.  Installed from a
-    worktree they would call that worktree's virtual environment, and break
-    for every checkout once the worktree is removed.
+    A linked worktree shares its Git config with the main checkout, so
+    changing ``core.hooksPath`` from a worktree affects every checkout.
     """
     if is_linked_worktree():
         print_warning(
@@ -289,19 +288,8 @@ def install_git_hooks() -> None:
         )
         return
 
-    run_command(
-        [
-            "uv",
-            "run",
-            "pre-commit",
-            "install",
-            "--hook-type",
-            "pre-commit",
-            "--hook-type",
-            "pre-push",
-        ]
-    )
-    print_success("Git hooks installed.")
+    run_command(["git", "config", "core.hooksPath", "scripts/git-hooks"])
+    print_success("Git hooks configured (core.hooksPath → scripts/git-hooks).")
 
 
 def main() -> None:
@@ -340,7 +328,7 @@ def main() -> None:
     print_success("Dependencies synced and virtual environment created.")
 
     # 4. Git Hooks
-    print_step("Installing Pre-Commit Hooks...")
+    print_step("Configuring Git Hooks...")
     install_git_hooks()
 
     # 5. Workspace Setup (Two-Worlds Architecture)

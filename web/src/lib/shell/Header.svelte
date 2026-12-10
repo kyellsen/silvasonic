@@ -11,6 +11,7 @@ import { Button, buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { theme } from "#lib/theme/theme.svelte.ts";
+import AccountMenu from "./AccountMenu.svelte";
 import LanguageMenu from "./LanguageMenu.svelte";
 import Notifications from "./Notifications.svelte";
 import { overlays } from "./overlays.svelte.ts";
@@ -62,6 +63,7 @@ import StationMenu from "./StationMenu.svelte";
   <RangeControl />
   <Notifications />
   <LanguageMenu />
+  <AccountMenu />
   <Button
     variant="ghost"
     size="icon"

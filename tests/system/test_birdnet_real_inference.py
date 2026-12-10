@@ -59,6 +59,12 @@ GOLDEN: dict[str, dict[str, tuple[str, float]]] = {
         BLACKBIRD: ("Turdus merula", 0.84),
         SPARROW: ("Passer domesticus", 0.83),
     },
+    #: Measured beside FP32 on 2026-12-07: within 0.001 of it.
+    "birdnet-plus-3.0-12k-fp16": {
+        ROBIN: ("Erithacus rubecula", 0.89),
+        BLACKBIRD: ("Turdus merula", 0.84),
+        SPARROW: ("Passer domesticus", 0.83),
+    },
     "birdnet-plus-3.0-10k-bnl": {
         ROBIN: ("Erithacus rubecula", 0.93),
         BLACKBIRD: ("Turdus merula", 0.88),
@@ -138,8 +144,8 @@ async def best_detection(
         {"SILVASONIC_INSTANCE_ID": "sys-w", "SILVASONIC_WORKSPACE_DIR": str(workspace)},
     ):
         worker = BirdNETService()
-    # The model is set on the worker below, not through the setting: the 12K
-    # build is pinned and tested, but no station may choose it yet.
+    # The model is set on the worker below, not through the setting or the
+    # Controller's variable: the test runs the engine, not the model choice.
     worker.birdnet_config = BirdnetSettings(
         min_confidence=0.1,
         sensitivity=1.0,
