@@ -8,6 +8,7 @@ import pytest
 from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.fleet import models
 from silvasonic.fleet.alerting import (
+    CLEARED,
     NOT_EXPECTED,
     RECORDING,
     REPORTED,
@@ -248,16 +249,20 @@ class TestVerdict:
         assert verdict.conditions == []
         assert verdict.station_alerts_unknown is True
 
-    def test_station_recording_stalled_alert_is_not_duplicated_with_fleet_judgement(
+    def test_station_recording_stalled_alert_is_forwarded_and_unified_with_fleet_judgement(
         self, example: dict[str, Any]
     ) -> None:
+        """Station and fleet recording.stalled for one microphone are one condition (F2 / A-2)."""
+        mic = example["microphones"][0]
+        mic["recording"]["last_segment_at"] = None
+        mic["recording"]["state"] = "failed"
         example["alerts"] = [
             {
                 "id": str(uuid.uuid4()),
                 "code": "recording.stalled",
                 "severity": "critical",
                 "state": "active",
-                "subject": {"type": "microphone", "id": example["microphones"][0]["id"]},
+                "subject": {"type": "microphone", "id": mic["id"]},
                 "params": {"reason": "failed"},
                 "raised_at": "2027-01-01T06:25:00Z",
                 "acknowledged_at": None,
@@ -266,10 +271,27 @@ class TestVerdict:
             }
         ]
 
-        assert _verdict(example).conditions == []
+        [station_only] = _verdict(example).conditions
+        assert station_only.code is AlertCode.RECORDING_STALLED
+        assert station_only.subject_type == "microphone"
+        assert station_only.subject_id == mic["id"]
+        assert station_only.key == (STALLED, mic["id"])
+
+        # When both witnesses see the same microphone stalled, still one unified condition.
+        _stall(mic, example["sent_at"], minutes=20)
+        [both] = _verdict(example).conditions
+        assert both.code is AlertCode.RECORDING_STALLED
+        assert both.subject_id == mic["id"]
+        assert both.key == (STALLED, mic["id"])
 
 
-def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> models.Alert:
+def _alert(
+    code: str,
+    params: dict[str, Any],
+    subject_id: str | None = None,
+    *,
+    absent_since: datetime | None = None,
+) -> models.Alert:
     return models.Alert(
         id=uuid.uuid4(),
         station_id=uuid.uuid4(),
@@ -279,6 +301,7 @@ def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> 
         subject_id=subject_id,
         params=params,
         raised_at=datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC),
+        absent_since=absent_since,
     )
 
 
@@ -343,6 +366,51 @@ class TestResolution:
 
         assert resolution_of(alert, station, read_report(station)) == {"resolution": NOT_EXPECTED}
 
+    def test_a_stall_resolution_excludes_the_resolve_hold_even_with_clock_offset(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Review Finding 5: continuous reporting during the 10-min hold does not inflate stall."""
+        microphone = example["microphones"][0]
+        # Station clock is two days behind the server clock; newest segment is 60 min after stall.
+        last_report_at = datetime(2027, 1, 3, 7, 10, tzinfo=UTC)
+        absent_since = last_report_at - timedelta(minutes=10)
+        station = _station(example, last_report_at=last_report_at)
+        newest = datetime.fromisoformat(microphone["recording"]["last_segment_at"])
+        before = timestamp(newest - timedelta(minutes=60))
+        alert = _alert(
+            STALLED,
+            {"last_segment_at": before},
+            subject_id=microphone["id"],
+            absent_since=absent_since,
+        )
+
+        resolution = resolution_of(alert, station, read_report(station), now=last_report_at)
+
+        assert resolution == {"resolution": RECORDING, "duration_s": 50 * 60}
+
+    def test_cleared_and_never_recorded_alerts_measure_duration_to_absent_since(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Review Finding 5: hold time is excluded for CLEARED and never-recorded stall alerts."""
+        microphone = example["microphones"][0]
+        absent_since = datetime(2027, 1, 1, 7, 5, 2, tzinfo=UTC)  # 20 min after raised_at
+        hold_end = absent_since + timedelta(minutes=10)  # 30 min after raised_at
+        station = _station(example, last_report_at=hold_end)
+
+        cleared_alert = _alert("storage.critical", {}, absent_since=absent_since)
+        never_recorded_stall = _alert(
+            STALLED, {}, subject_id=microphone["id"], absent_since=absent_since
+        )
+
+        assert resolution_of(cleared_alert, station, read_report(station), now=hold_end) == {
+            "resolution": CLEARED,
+            "duration_s": 20 * 60,
+        }
+        assert resolution_of(never_recorded_stall, station, read_report(station), now=hold_end) == {
+            "resolution": RECORDING,
+            "duration_s": 20 * 60,
+        }
+
 
 @pytest.mark.unit
 class TestChanges:
@@ -350,3 +418,24 @@ class TestChanges:
         assert not Changes()
         assert Changes(raised=1)
         assert Changes(resolved=1)
+
+
+@pytest.mark.unit
+class TestDampingSettings:
+    def test_defaults_and_bounds(self) -> None:
+        from pydantic import ValidationError
+        from silvasonic.fleet.settings import FleetServerSettings
+
+        defaults = FleetServerSettings()
+        assert defaults.ALERT_RESOLVE_HOLD_S == 600
+        assert defaults.alert_resolve_hold == timedelta(seconds=600)
+        assert defaults.ALERT_CODE_BUDGET_PER_HOUR == 4
+
+        immediate = FleetServerSettings(ALERT_RESOLVE_HOLD_S=0, ALERT_CODE_BUDGET_PER_HOUR=1)
+        assert immediate.alert_resolve_hold == timedelta(0)
+        assert immediate.ALERT_CODE_BUDGET_PER_HOUR == 1
+
+        with pytest.raises(ValidationError):
+            FleetServerSettings(ALERT_RESOLVE_HOLD_S=-1)
+        with pytest.raises(ValidationError):
+            FleetServerSettings(ALERT_CODE_BUDGET_PER_HOUR=0)

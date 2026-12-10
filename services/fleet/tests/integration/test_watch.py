@@ -7,6 +7,7 @@ minute and after every report.
 
 import asyncio
 import copy
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -15,6 +16,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from silvasonic.fleet import alerting as alerting_module
 from silvasonic.fleet import messages as messages_module
 from silvasonic.fleet import models
@@ -23,7 +25,7 @@ from silvasonic.fleet.messages import Message
 from silvasonic.fleet.notify import NotifyError
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -431,6 +433,8 @@ class TestStalledMicrophone:
         await fleet.report(station)
 
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
         await watch.run_once()
 
         [message] = outbox.take()
@@ -441,6 +445,41 @@ class TestStalledMicrophone:
         assert alert["state"] == "resolved"
         assert alert["params"]["resolution"] == "recording"
         assert (await _station(client))["state"] == "ok"
+
+    async def test_stall_duration_excludes_resolve_hold_when_station_keeps_reporting(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review Finding 5: reporting fresh segments during the 10-min hold does not add 10 min."""
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        outbox.take()
+
+        # Microphone resumes recording 30 min later (50 min after last segment), then keeps
+        # reporting fresh segments every minute through the 600 s resolve hold.
+        clock.advance(minutes=30)
+        await fleet.report(station)
+        await watch.run_once()
+        for _ in range(10):
+            clock.advance(minutes=1)
+            await fleet.report(station)
+            await watch.run_once()
+
+        [message] = outbox.take()
+        name = example["microphones"][0]["name"]
+        assert message.title == f"Garten Nord: {name} records again"
+        assert "It recorded nothing for 50 min" in message.body
+        [alert] = await _alerts(client)
+        assert alert["state"] == "resolved"
+        assert alert["params"]["resolution"] == "recording"
+        assert 2950 <= alert["params"]["duration_s"] <= 3010
 
     async def test_two_microphones_stall_and_recover_separately(
         self,
@@ -459,6 +498,8 @@ class TestStalledMicrophone:
         clock.advance(minutes=1)
         await fleet.report(station, microphones=_microphones(example, clock(), FRESH, STALE))
 
+        await watch.run_once()
+        clock.advance(seconds=600)
         await watch.run_once()
 
         first, second = example["microphones"]
@@ -490,6 +531,8 @@ class TestStalledMicrophone:
         microphones[0]["enabled"] = False
         await fleet.report(station, microphones=microphones)
 
+        await watch.run_once()
+        clock.advance(seconds=600)
         await watch.run_once()
 
         [message] = outbox.take()
@@ -542,6 +585,8 @@ class TestStalledMicrophone:
         await fleet.report(station)
 
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
 
         name = example["microphones"][0]["name"]
         assert raised == [f"Garten Nord: {name} records nothing", "Garten Nord is silent"]
@@ -551,6 +596,246 @@ class TestStalledMicrophone:
             f"Garten Nord: {name} records again",
         ]
         assert await _alerts(client, state="active") == []
+
+
+@pytest.mark.integration
+class TestRecordingStalledTwoWitnesses:
+    """Station recording.stalled and fleet judgement are one condition (F2 / A-2)."""
+
+    async def test_never_recorded_microphone_with_station_stall_alert_sends_one_urgent_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """Demonstrating test of F2: expected mic with last_segment_at=null + station alert."""
+        mics = copy.deepcopy(example["microphones"])
+        mics[0]["recording"]["last_segment_at"] = None
+        mics[0]["recording"]["state"] = "failed"
+        mic_id = mics[0]["id"]
+        mic_name = mics[0]["name"]
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mic_id},
+            params={"reason": "device_missing"},
+        )
+
+        station = await fleet.add("Garten Nord", microphones=mics, alerts=[station_stall])
+        await watch.run_once()
+
+        [raised] = outbox.take()
+        assert raised.urgent is True
+        assert raised.title == f"Garten Nord: {mic_name} records nothing"
+
+        response = await client.get(ALERTS)
+        contract.assert_conforms(response)
+        [alert] = response.json()["items"]
+        assert (alert["code"], alert["severity"], alert["state"]) == (
+            "recording.stalled",
+            "critical",
+            "active",
+        )
+        assert alert["subject"] == {"type": "microphone", "id": mic_id}
+
+        # Microphone starts recording and station clears alert: resolves after 600 s hold.
+        clock.advance(minutes=5)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(seconds=600)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        [resolved] = outbox.take()
+        assert resolved.urgent is False
+        assert resolved.title == f"Garten Nord: {mic_name} records again"
+        [done] = await _alerts(client)
+        assert (done["id"], done["state"], done["params"]["resolution"]) == (
+            alert["id"],
+            "resolved",
+            "recording",
+        )
+
+    async def test_fleet_sees_stall_first_then_station_reports_it_is_one_row_and_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """R2: fleet opens stall first, station joins later, resolves only when neither sees it."""
+        mic_id = example["microphones"][0]["id"]
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mic_id},
+            params={"reason": "failed"},
+        )
+
+        # t=0: fleet witness sees stall; station has no alert yet.
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        [initial_raise] = outbox.take()
+        assert initial_raise.urgent is True
+        [opened] = await _alerts(client)
+
+        # t=1m: station now also reports recording.stalled -> same row, no second message.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station,
+            microphones=_microphones(example, clock(), STALE + timedelta(minutes=1), FRESH),
+            alerts=[station_stall],
+        )
+        await watch.run_once()
+        assert outbox.take() == []
+        assert await _count(sessions, models.Alert) == 1
+
+        # t=2m..12m: fleet witness clears (fresh segment), station still reports it -> stays active.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station,
+            microphones=_microphones(example, clock(), FRESH, FRESH),
+            alerts=[station_stall],
+        )
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(
+            station,
+            microphones=_microphones(example, clock(), FRESH, FRESH),
+            alerts=[station_stall],
+        )
+        await watch.run_once()
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert (still["id"], still["state"]) == (opened["id"], "active")
+
+        # Station clears alert too -> neither witness sees it -> resolves after 600 s hold.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        clock.advance(seconds=599)
+        await watch.run_once()
+        assert outbox.take() == []
+        clock.advance(seconds=1)
+        await watch.run_once()
+
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+        assert await _count(sessions, models.Alert) == 1
+        [ended] = await _alerts(client)
+        assert (ended["id"], ended["state"]) == (opened["id"], "resolved")
+
+    async def test_station_sees_stall_first_then_fleet_sees_it_is_one_row_and_one_message(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """R2 reverse: station opens stall first, fleet joins at 15 min, one row and one message."""
+        mic_id = example["microphones"][0]["id"]
+        station_stall = _station_alert(
+            "recording.stalled",
+            subject={"type": "microphone", "id": mic_id},
+            params={"reason": "failed"},
+        )
+        last_seg_time = clock() - timedelta(minutes=1)
+
+        def mics_stuck() -> list[dict[str, Any]]:
+            mics = _microphones(example, clock(), FRESH, FRESH)
+            mics[0]["recording"]["last_segment_at"] = iso(last_seg_time)
+            mics[0]["recording"]["state"] = "failed"
+            return mics
+
+        # t=0: station reports recording.stalled immediately (segment only 1 min old).
+        station = await fleet.add("Garten Nord", microphones=mics_stuck(), alerts=[station_stall])
+        await watch.run_once()
+        [initial_raise] = outbox.take()
+        assert initial_raise.urgent is True
+        [opened] = await _alerts(client)
+
+        # t=10m, t=15m: segment crosses 15 min so fleet witness now also sees it -> still one row.
+        clock.advance(minutes=10)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[station_stall])
+        await watch.run_once()
+        clock.advance(minutes=5)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[station_stall])
+        await watch.run_once()
+        assert outbox.take() == []
+        assert await _count(sessions, models.Alert) == 1
+
+        # Station clears alert while segment is still stale -> fleet witness keeps it active.
+        clock.advance(minutes=1)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(station, microphones=mics_stuck(), alerts=[])
+        await watch.run_once()
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert (still["id"], still["state"]) == (opened["id"], "active")
+
+        # Mic writes a fresh segment too -> neither sees it -> resolves after 600 s hold.
+        clock.advance(minutes=1)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(
+            station, microphones=_microphones(example, clock(), FRESH, FRESH), alerts=[]
+        )
+        await watch.run_once()
+
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+        assert await _count(sessions, models.Alert) == 1
+        [ended] = await _alerts(client)
+        assert (ended["id"], ended["state"]) == (opened["id"], "resolved")
+
+    async def test_station_opened_stall_survives_null_alerts(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """A transient alerts=null report does not resolve a station-opened recording.stalled."""
+        mics = copy.deepcopy(example["microphones"])
+        mics[0]["recording"]["last_segment_at"] = None
+        mics[0]["recording"]["state"] = "failed"
+        station_stall = _station_alert(
+            "recording.stalled", subject={"type": "microphone", "id": mics[0]["id"]}
+        )
+        station = await fleet.add("Garten Nord", microphones=mics, alerts=[station_stall])
+        await watch.run_once()
+        outbox.take()
+
+        clock.advance(minutes=1)
+        await fleet.report(station, microphones=mics, alerts=None)
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(station, microphones=mics, alerts=None)
+        await watch.run_once()
+
+        assert outbox.take() == []
+        [still] = await _alerts(client)
+        assert still["state"] == "active"
 
 
 def _station_alert(
@@ -612,6 +897,8 @@ class TestStationCriticalAlerts:
         clock.advance(minutes=10)
         await fleet.report(station, alerts=[])
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
         await watch.run_once()
 
         resolved_messages = outbox.take()
@@ -663,6 +950,8 @@ class TestStationCriticalAlerts:
         clock.advance(minutes=5)
         await fleet.report(station, alerts=[])
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
 
         [resolved] = outbox.take()
         assert resolved.title == "Garten Nord: future.sensor_overheat is over"
@@ -707,6 +996,8 @@ class TestStationCriticalAlerts:
         clock.advance(minutes=5)
         await fleet.report(station, alerts=[])
         await watch.run_once()
+        clock.advance(seconds=600)
+        await watch.run_once()
         clock.advance(minutes=5)
         await fleet.report(station, alerts=[alert])
         await watch.run_once()
@@ -715,6 +1006,420 @@ class TestStationCriticalAlerts:
         newest, oldest = await _alerts(client)
         assert (newest["state"], oldest["state"]) == ("active", "resolved")
         assert newest["id"] != oldest["id"]
+
+
+@pytest.mark.integration
+class TestAlertDamping:
+    """Resolve hold, per-code push budget, and once-per-episode held logs (F1, F10 / A-1)."""
+
+    async def test_flapping_critical_alert_for_a_simulated_day_stays_within_bounds(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """A-1: alternating on/off every minute for a day causes <= 2 raises, 2 resolves, 2 rows."""
+        alert = _station_alert("storage.critical", params={"used_percent": 92.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+
+        for minute in range(1, 24 * 60):
+            clock.advance(minutes=1)
+            alerts = [alert] if minute % 2 == 0 else []
+            await fleet.report(station, alerts=alerts)
+            await watch.run_once()
+
+        messages = outbox.take()
+        raises = [msg for msg in messages if msg.urgent]
+        resolves = [msg for msg in messages if not msg.urgent]
+        rows = await _count(sessions, models.Alert)
+        assert len(raises) <= 2
+        assert len(resolves) <= 2
+        assert rows <= 2
+        assert len(raises) >= 1
+
+    async def test_reappearing_within_hold_continues_same_row_and_resolves_after_hold(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Condition absent < 600 s stays active; reappearance continues the same row."""
+        alert = _station_alert("storage.critical", params={"used_percent": 92.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+        [initial_raise] = outbox.take()
+        assert initial_raise.urgent is True
+        [opened] = await _alerts(client)
+
+        # Absent for 599 s: still active, no resolve message.
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=599)
+        await watch.run_once()
+        assert outbox.take() == []
+        [still_open] = await _alerts(client)
+        assert (still_open["id"], still_open["state"]) == (opened["id"], "active")
+
+        # Reappears within hold: same row continues, no message sent.
+        await fleet.report(station, alerts=[alert])
+        await watch.run_once()
+        assert outbox.take() == []
+        [continued] = await _alerts(client)
+        assert (continued["id"], continued["state"]) == (opened["id"], "active")
+
+        # Absent for full 600 s: resolves on the same row with one resolve message.
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        clock.advance(seconds=599)
+        await watch.run_once()
+        assert outbox.take() == []
+        clock.advance(seconds=1)
+        await watch.run_once()
+        [resolved_msg] = outbox.take()
+        assert resolved_msg.urgent is False
+        [ended] = await _alerts(client)
+        assert (ended["id"], ended["state"]) == (opened["id"], "resolved")
+
+    async def test_condition_present_for_an_hour_produces_exactly_one_raise(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """R1: a steady critical condition reported every minute for an hour raises once."""
+        alert = _station_alert("storage.critical", params={"used_percent": 93.0})
+        station = await fleet.add("Garten Nord", alerts=[alert])
+        await watch.run_once()
+
+        for _ in range(60):
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[alert])
+            await watch.run_once()
+
+        messages = outbox.take()
+        assert len(messages) == 1
+        assert messages[0].urgent is True
+        [row] = await _alerts(client)
+        assert row["state"] == "active"
+
+    async def test_per_code_budget_holds_only_push_and_pushes_another_code_at_once(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """R1: 5th alert of one code is stored with push held; another code pushes at once."""
+        overheats = [
+            _station_alert(
+                "sensor.overheat",
+                subject={"type": "sensor", "id": f"s-{i}"},
+                params={"temp_c": 80 + i},
+            )
+            for i in range(5)
+        ]
+        storage = _station_alert("storage.critical", params={"used_percent": 95.0})
+
+        with capture_logs() as logs:
+            station = await fleet.add("Garten Nord", alerts=overheats)
+            await watch.run_once()
+
+            stored = await _alerts(client)
+            assert len(stored) == 5
+            assert all(item["state"] == "active" for item in stored)
+            first_hour = outbox.take()
+            assert len(first_hour) == 4
+            assert all(msg.urgent for msg in first_hour)
+
+            # A genuinely new critical alert of another code is pushed immediately.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            other_code_msgs = outbox.take()
+            assert [msg.title for msg in other_code_msgs] == ["Garten Nord: storage.critical"]
+
+            # Health stays 200 while a push is held by budget (channels are healthy).
+            clock.advance(minutes=10)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            clock.advance(minutes=10)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            assert (await client.get(HEALTH)).status_code == 200
+
+            # Once the hour rolls over and budget allows, the held 5th alert is pushed once.
+            clock.advance(minutes=45)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            released = outbox.take()
+            assert len(released) == 1
+            assert released[0].title == "Garten Nord: sensor.overheat"
+            assert released[0].urgent is True
+
+            # Subsequent passes do not re-push it.
+            clock.advance(minutes=5)
+            await fleet.report(station, alerts=[*overheats, storage])
+            await watch.run_once()
+            assert outbox.take() == []
+
+        held_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
+        assert len(held_logs) == 1
+
+    async def test_per_station_budget_stores_extra_alerts_and_holds_only_their_push(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Per-station budget (32/h): 33rd alert of a new code is stored, pushed next hour."""
+        wave1 = [
+            _station_alert(f"wave1.c{i}", alert_id=str(uuid.UUID(int=200 + i))) for i in range(16)
+        ]
+        wave2 = [
+            _station_alert(f"wave2.c{i}", alert_id=str(uuid.UUID(int=300 + i))) for i in range(17)
+        ]
+
+        with capture_logs() as logs:
+            station = await fleet.add("Garten Nord", alerts=wave1)
+            await watch.run_once()
+            assert len(outbox.take()) == 16
+
+            # Let wave1 resolve so wave2 fits within the 32-per-report limit cleanly.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[])
+            await watch.run_once()
+            clock.advance(seconds=600)
+            await fleet.report(station, alerts=[])
+            await watch.run_once()
+            assert len(outbox.take()) == 16  # 16 resolve messages
+
+            # Wave2 raises 17 distinct codes: first 16 push (32 total raises/h), 17th is held.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=wave2)
+            await watch.run_once()
+            assert len(outbox.take()) == 16
+            active_codes = {item["code"] for item in await _alerts(client, state="active")}
+            assert "wave2.c16" in active_codes
+
+            # Another pass while still over budget emits no duplicate held warning.
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=wave2)
+            await watch.run_once()
+            assert outbox.take() == []
+
+            # Advance past 1 hour from wave1 (reporting every 10 min to stay online).
+            for _ in range(5):
+                clock.advance(minutes=10)
+                await fleet.report(station, alerts=wave2)
+                await watch.run_once()
+            released = outbox.take()
+            assert [msg.title for msg in released] == ["Garten Nord: wave2.c16"]
+
+        station_held_logs = [
+            entry
+            for entry in logs
+            if entry["event"] == "fleet.station_alerts_held"
+            and entry.get("reason") == "station_budget"
+        ]
+        assert len(station_held_logs) == 1
+
+    async def test_held_alert_that_resolves_before_budget_allows_is_never_pushed(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """A-1: an alert held by budget is pushed when budget allows only if still active."""
+        faults = [
+            _station_alert(
+                "power.fault",
+                alert_id=str(uuid.UUID(int=100 + i)),
+                subject={"type": "rail", "id": f"r-{i}"},
+            )
+            for i in range(5)
+        ]
+        station = await fleet.add("Garten Nord", alerts=faults)
+        await watch.run_once()
+        assert len(outbox.take()) == 4
+
+        # Clear the 5th (unpushed) alert while keeping the first 4 active.
+        alerts = await _alerts(client)
+        assert len(alerts) == 5
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=faults[:4])
+        await watch.run_once()
+        clock.advance(seconds=600)
+        await fleet.report(station, alerts=faults[:4])
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # Budget opens an hour later: the already-resolved held alert is never pushed.
+        clock.advance(hours=1)
+        await fleet.report(station, alerts=faults[:4])
+        await watch.run_once()
+        assert outbox.take() == []
+        assert (await client.get(HEALTH)).status_code == 200
+
+    async def test_held_warnings_are_logged_once_per_episode_for_stalls_and_station_alerts(
+        self,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """F10: fleet.stalls_held and fleet.station_alerts_held log once per held episode."""
+        limit = alerting_module.MAX_STALLS_PER_HOUR
+        first = example["microphones"][0]
+        mics = []
+        for number in range(limit + 2):
+            microphone = copy.deepcopy(first)
+            microphone["id"] = str(uuid.UUID(int=number + 1))
+            microphone["name"] = f"Mikrofon {number}"
+            microphone["recording"]["last_segment_at"] = iso(clock() - STALE)
+            mics.append(microphone)
+        overheats = [
+            _station_alert("sensor.overheat", subject={"type": "sensor", "id": f"s-{i}"})
+            for i in range(5)
+        ]
+
+        with capture_logs() as logs:
+            station = await fleet.add("Garten Nord", microphones=mics, alerts=overheats)
+            for _ in range(5):
+                await watch.run_once()
+                clock.advance(minutes=1)
+                await fleet.report(station, microphones=mics, alerts=overheats)
+
+        stall_logs = [entry for entry in logs if entry["event"] == "fleet.stalls_held"]
+        alert_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
+        assert len(stall_logs) == 1
+        assert sorted(entry["code"] for entry in alert_logs) == [
+            "recording.stalled",
+            "sensor.overheat",
+        ]
+
+    async def test_station_alert_row_creation_is_capped_and_logged_once_per_episode(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Review Finding 1: a flood of distinct critical alerts stays within the row cap."""
+        station = await fleet.add("Garten Nord")
+
+        with capture_logs() as logs:
+            # 60 reports at 10 s intervals (10 min), 32 distinct valid critical alerts each = 1,920.
+            for batch in range(60):
+                clock.advance(seconds=10)
+                items = [
+                    _station_alert(
+                        f"flood.c{idx}",
+                        alert_id=str(uuid.UUID(int=10_000 + batch * 32 + idx)),
+                        subject={"type": "sensor", "id": f"s-{batch}-{idx}"},
+                        params={"n": idx},
+                    )
+                    for idx in range(32)
+                ]
+                await fleet.report(station, alerts=items)
+                await watch.run_once()
+
+        stored_rows = await _count(sessions, models.Alert)
+        pushes = outbox.take()
+        assert 32 < stored_rows <= 128
+        assert len(pushes) == 32
+        row_held_logs = [
+            entry for entry in logs if entry["event"] == "fleet.station_alert_rows_held"
+        ]
+        assert len(row_held_logs) == 1
+
+    async def test_due_messages_queries_use_bounded_indexes_not_full_alerts_scan(
+        self,
+        app: FastAPI,
+        settings: FleetServerSettings,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+    ) -> None:
+        """Review Finding 1: due_messages must not scan the full unpruned alerts history."""
+        station = await fleet.add("Garten Nord")
+        # Seed historical resolved & notified alerts.
+        async with sessions() as session:
+            for idx in range(100):
+                raised = clock() - timedelta(days=30, minutes=idx)
+                resolved = raised + timedelta(minutes=10)
+                session.add(
+                    models.Alert(
+                        station_id=uuid.UUID(station.id),
+                        code="storage.critical",
+                        severity="critical",
+                        params={"idx": idx},
+                        raised_at=raised,
+                        resolved_at=resolved,
+                        raise_notified_at=raised,
+                        resolve_notified_at=resolved,
+                        source_alert_id=uuid.UUID(int=50_000 + idx),
+                    )
+                )
+            await session.commit()
+
+        executed: list[tuple[str, Any]] = []
+
+        def _capture(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if "FROM alerts" in statement:
+                executed.append((statement, parameters))
+
+        reader_sync = app.state.server._reader.sync_engine
+        event.listen(reader_sync, "before_cursor_execute", _capture)
+        try:
+            await watch.send_due()
+        finally:
+            event.remove(reader_sync, "before_cursor_execute", _capture)
+
+        assert executed, "expected due_messages to query alerts"
+        conn = sqlite3.connect(settings.DB_PATH)
+        try:
+            plans: list[str] = []
+            for statement, params in executed:
+                rows = conn.execute(f"EXPLAIN QUERY PLAN {statement}", params).fetchall()
+                plan_text = " | ".join(str(row[3]) for row in rows)
+                plans.append(plan_text)
+        finally:
+            conn.close()
+
+        allowed_indexes = (
+            "alerts_raise_notified",
+            "alerts_pending_raise",
+            "alerts_pending_resolve",
+        )
+        for plan in plans:
+            assert any(index_name in plan for index_name in allowed_indexes), (
+                f"query did not use a bounded/partial alert index: {plan}"
+            )
 
 
 @pytest.mark.integration
@@ -915,7 +1620,7 @@ class TestHistory:
         assert await _count(sessions, models.DailyCount) == days_reported > 0
         assert await _count(sessions, models.Alert) == 1
 
-    async def test_resolved_alerts_older_than_history_are_pruned_while_active_and_recent_stay(
+    async def test_resolved_alerts_survive_prune_after_400_days_while_old_samples_go(
         self,
         client: httpx.AsyncClient,
         fleet: Fleet,
@@ -923,31 +1628,22 @@ class TestHistory:
         clock: FakeClock,
         watch: Watch,
     ) -> None:
-        """Resolved alerts older than 90 days are deleted; newer resolved and active ones stay."""
+        """Resolved alerts stay beyond HISTORY_DAYS; only old report samples are pruned."""
         station = await fleet.add("Garten Nord")
-        # Raise and resolve an alert on day 0
         clock.advance(minutes=15)
         await watch.run_once()
         clock.advance(minutes=5)
         await fleet.report(station)
         await watch.run_once()
-        # Advance 50 days, raise and resolve a second alert (will be 41 days old at day 91)
-        clock.advance(days=50)
-        await fleet.report(station)
-        clock.advance(minutes=15)
-        await watch.run_once()
-        clock.advance(minutes=5)
-        await fleet.report(station)
-        await watch.run_once()
-        # Advance 41 more days (day 91 total): first resolved alert is >90d old, second is ~41d old,
-        # and station becomes silent again (active alert).
-        clock.advance(days=41)
+        [initial_resolved] = await _alerts(client, state="resolved")
+        assert await _count(sessions, models.Sample) == 2
+
+        clock.advance(days=400)
         await watch.run_once()
 
-        alerts = await _alerts(client)
-        assert len(alerts) == 2
-        assert sorted(alert["state"] for alert in alerts) == ["active", "resolved"]
-        assert await _count(sessions, models.Alert) == 2
+        assert await _count(sessions, models.Sample) == 0
+        resolved = await _alerts(client, state="resolved")
+        assert [alert["id"] for alert in resolved] == [initial_resolved["id"]]
 
     async def test_the_length_of_the_history_is_a_setting(
         self,
@@ -1189,14 +1885,19 @@ class TestOneStationCannotSilenceTheFleet:
 
         with capture_logs() as logs:
             await watch.run_once()
-        first_hour = len(outbox.take())
+        first_hour_rows = await _count(sessions, models.Alert)
+        first_hour_pushes = len(outbox.take())
         clock.advance(hours=1, minutes=1)
         await fleet.report(station, microphones=microphones())
         await watch.run_once()
+        second_hour_rows = await _count(sessions, models.Alert)
+        second_hour_pushes = len(outbox.take())
 
-        assert first_hour == limit
-        assert "fleet.stalls_held" in [entry["event"] for entry in logs]
-        assert len(outbox.take()) == 2
+        assert first_hour_rows == limit
+        assert first_hour_pushes == 4
+        assert [entry["event"] for entry in logs].count("fleet.stalls_held") == 1
+        assert second_hour_rows == limit + 2
+        assert second_hour_pushes == 4
 
     async def test_a_message_every_channel_refuses_holds_up_no_other(
         self,

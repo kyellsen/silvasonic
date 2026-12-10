@@ -18,6 +18,7 @@ class Station(Base):
     """A station that has reported, with its last report as received."""
 
     __tablename__ = "stations"
+    __table_args__ = (Index("stations_name", text("name COLLATE NOCASE"), "id"),)
 
     #: The station's own identifier (``Station.id`` of its API).
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
@@ -40,6 +41,7 @@ class Token(Base):
     """A credential one station reports with; the secret is stored as a hash."""
 
     __tablename__ = "station_tokens"
+    __table_args__ = (Index("station_tokens_station", "station_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     name: Mapped[str] = mapped_column(Text, nullable=False)
@@ -58,6 +60,10 @@ class Sample(Base):
     """The numbers kept of one report; ``id`` is the report's own."""
 
     __tablename__ = "report_samples"
+    __table_args__ = (
+        Index("report_samples_station_received", "station_id", "received_at"),
+        Index("report_samples_received", "received_at"),
+    )
 
     station_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("stations.id", ondelete="CASCADE"), primary_key=True
@@ -98,12 +104,43 @@ class Alert(Base):
 
     __tablename__ = "alerts"
     __table_args__ = (
+        # ``alerts_active`` (partial unique index on ``station_id, code, coalesce(subject_id, '')``
+        # WHERE ``resolved_at IS NULL``, from ``0001_baseline.sql``) is enforced by SQLite and
+        # intentionally omitted from the model (``NOT_IN_THE_MODELS`` in
+        # ``tests/unit/test_gate_orm_ddl.py``).
+        Index("alerts_raised", "raised_at", "id"),
         Index(
             "alerts_active_source",
             "station_id",
             "source_alert_id",
             unique=True,
             sqlite_where=text("resolved_at IS NULL AND source_alert_id IS NOT NULL"),
+        ),
+        Index(
+            "alerts_resolved",
+            "resolved_at",
+            sqlite_where=text("resolved_at IS NOT NULL"),
+        ),
+        Index(
+            "alerts_raise_notified",
+            "raise_notified_at",
+            "station_id",
+            "code",
+            sqlite_where=text("raise_notified_at IS NOT NULL"),
+        ),
+        Index(
+            "alerts_pending_raise",
+            "raised_at",
+            "id",
+            sqlite_where=text("resolved_at IS NULL AND raise_notified_at IS NULL"),
+        ),
+        Index(
+            "alerts_pending_resolve",
+            "raised_at",
+            "id",
+            sqlite_where=text(
+                "resolved_at IS NOT NULL AND resolve_notified_at IS NULL AND push_held = 0"
+            ),
         ),
     )
 
@@ -126,3 +163,10 @@ class Alert(Base):
     #: The station's own ``Alert.id`` (UUIDv5) for a station-reported alert;
     #: ``None`` for alerts the fleet server judges itself.
     source_alert_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    #: Server time at which an active report-backed condition was first seen absent;
+    #: ``None`` while present or unknown.
+    absent_since: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    #: Whether the raise push was held by a rate budget; never pushed if resolved while held.
+    push_held: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0"), nullable=False
+    )

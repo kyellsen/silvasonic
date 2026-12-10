@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse
 from silvasonic.apikit.problems import ApiError, problem_response, register_problem_handlers
 from silvasonic.apikit.request_id import RequestIdMiddleware
 from silvasonic.core.schemas.fleet import FLEET_API_VERSION
+from silvasonic.fleet.alert_bounds import AlertDropTracker
 from silvasonic.fleet.console import Console, has_build
 from silvasonic.fleet.csrf import CsrfMiddleware
 from silvasonic.fleet.database import create_fleet_engine
@@ -123,6 +124,8 @@ class FleetServer:
         #: refused reports cost the event loop no more than taken ones
         #: (2026-12-06).  A wall clock stepped back would let bodies through.
         self.report_attempts: dict[uuid.UUID, float] = {}
+        #: Per-station drop counts and hourly log rate-limit for bounded alert intake.
+        self.alert_drops = AlertDropTracker()
         self.notifier = notifier or notifier_from(self.settings.NOTIFY_URLS)
         self._owned = [candidate is None for candidate in (engine, reader)]
         self._engine = engine or create_fleet_engine(self.settings.DB_PATH)
@@ -209,6 +212,7 @@ def _application(
     app.state.watch = server.watch
     app.state.uploads = server.uploads
     app.state.report_attempts = server.report_attempts
+    app.state.alert_drops = server.alert_drops
     app.state.monotonic = server.monotonic
     app.state.public = public
     if guarded:

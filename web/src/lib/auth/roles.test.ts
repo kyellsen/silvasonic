@@ -127,6 +127,14 @@ describe("auth roles and permissions (ADR-0034)", () => {
     expect(sanitizeNextPath("/discover?range=season")).toBe("/discover?range=season");
     expect(sanitizeNextPath("https://evil.example/")).toBe("/");
     expect(sanitizeNextPath("//evil.example/path")).toBe("/");
+    expect(sanitizeNextPath("/\\evil.example")).toBe("/");
+    expect(sanitizeNextPath("/settings\\nested")).toBe("/");
+    expect(sanitizeNextPath("/settings\n/other")).toBe("/");
+    expect(sanitizeNextPath("/settings\r\nHeader: x")).toBe("/");
+    expect(sanitizeNextPath("/settings\t/tab")).toBe("/");
+    expect(sanitizeNextPath("/settings\0null")).toBe("/");
+    expect(sanitizeNextPath("/settings\u007fdel")).toBe("/");
+    expect(sanitizeNextPath("/settings\u0085nel")).toBe("/");
     expect(sanitizeNextPath("/login")).toBe("/");
     expect(sanitizeNextPath("/setup?x=1")).toBe("/");
     expect(sanitizeNextPath(null)).toBe("/");

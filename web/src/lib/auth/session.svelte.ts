@@ -8,6 +8,7 @@ import {
   isTransient,
   isUnavailable,
   type Schemas,
+  setDraftHoldCheck,
   setUnauthenticatedHandler,
 } from "#lib/api/client.ts";
 import type { Problem } from "#lib/api/problem.ts";
@@ -43,13 +44,21 @@ class AuthState {
   session = $state<Schemas["Session"] | null>(null);
   /** Set when an active session was cleared by a 401 response, so `/login` can explain calmly. */
   expired = $state(false);
+  /**
+   * Set when a write received `401 unauthenticated` while authenticated: keeps
+   * the page and draft mounted until the user chooses to sign in again.
+   */
+  expiredOnWrite = $state(false);
   /** Failure recorded when `GET /auth/session` cannot be resolved after bounded retries. */
   checkError = $state<AuthCheckFailure | null>(null);
+  /** Failure recorded when `POST /auth/logout` fails so the UI reports it instead of hiding the session. */
+  logoutError = $state<AuthCheckFailure | null>(null);
   #checking: Promise<void> | null = null;
   #run = 0;
 
   constructor() {
-    setUnauthenticatedHandler(() => this.handleUnauthenticated());
+    setUnauthenticatedHandler(({ write }) => this.handleUnauthenticated(write));
+    setDraftHoldCheck(() => this.expiredOnWrite);
   }
 
   /** Whether authentication is active on this station. */
@@ -90,12 +99,14 @@ class AuthState {
     if (needsSetup(info)) {
       this.session = null;
       this.checkError = null;
+      this.expiredOnWrite = false;
       this.status = "unauthenticated";
       return;
     }
     if (!isAuthActive(info)) {
       this.session = null;
       this.checkError = null;
+      this.expiredOnWrite = false;
       this.status = "disabled";
       return;
     }
@@ -110,6 +121,7 @@ class AuthState {
           this.checkError = null;
           this.status = "authenticated";
           this.expired = false;
+          this.expiredOnWrite = false;
           return;
         }
         if (result.kind === "problem") {
@@ -161,8 +173,10 @@ class AuthState {
     this.#run += 1;
     this.session = next;
     this.checkError = null;
+    this.logoutError = null;
     this.status = "authenticated";
     this.expired = false;
+    this.expiredOnWrite = false;
   }
 
   /** Clears the local session state. */
@@ -170,13 +184,36 @@ class AuthState {
     this.#run += 1;
     this.session = null;
     this.checkError = null;
+    this.logoutError = null;
     this.expired = markExpired;
+    this.expiredOnWrite = false;
     this.status = isAuthActive(station.info.data) ? "unauthenticated" : "disabled";
   }
 
-  /** Called by the API client when any request receives `401 unauthenticated`. */
-  handleUnauthenticated(): void {
+  /** Dismisses a previously reported sign-out failure notice. */
+  dismissLogoutError(): void {
+    this.logoutError = null;
+  }
+
+  /** Leaves the draft-preserving write-expired state and moves to `/login`. */
+  beginReauth(): void {
+    this.clearSession(true);
+  }
+
+  /**
+   * Called by the API client when a request receives `401 unauthenticated`.
+   * A 401 on a write keeps the page mounted so the user's draft is preserved
+   * until they choose to sign in; a 401 on a read keeps the immediate redirect
+   * unless a write is already holding a draft on screen.
+   */
+  handleUnauthenticated(fromWrite = false): void {
     if (!isAuthActive(station.info.data)) return;
+    if (fromWrite && this.session !== null) {
+      this.expired = true;
+      this.expiredOnWrite = true;
+      return;
+    }
+    if (this.expiredOnWrite) return;
     this.#run += 1;
     const hadSession = this.session !== null;
     this.session = null;
@@ -185,11 +222,23 @@ class AuthState {
     if (hadSession) this.expired = true;
   }
 
-  /** Ends the current session on the station and clears local state. */
-  async logout(): Promise<ApiResult<unknown>> {
+  /**
+   * Ends the current session on the station; keeps local state and reports
+   * failure when the request failed (unreachable or 5xx) so the UI never shows
+   * the login page as if the server cookie were gone.
+   */
+  async logout(): Promise<boolean> {
+    this.logoutError = null;
     const result = await call(api.POST("/auth/logout"));
-    this.clearSession(false);
-    return result;
+    if (result.kind === "ok" || (result.kind === "problem" && result.problem.status === 401)) {
+      this.clearSession(false);
+      return true;
+    }
+    this.logoutError =
+      result.kind === "unreachable"
+        ? { kind: "unreachable" }
+        : { kind: "problem", problem: result.problem };
+    return false;
   }
 }
 

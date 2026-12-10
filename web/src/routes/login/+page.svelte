@@ -33,7 +33,7 @@ $effect(() => {
     void goto("/setup", { replaceState: true });
     return;
   }
-  if (auth.status === "authenticated") {
+  if (auth.status === "authenticated" && !auth.expiredOnWrite) {
     void goto(nextTarget, { replaceState: true });
   }
 });

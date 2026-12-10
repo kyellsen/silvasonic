@@ -3,13 +3,16 @@ import type { Problem } from "#lib/api/problem.ts";
 import {
   deletionConfirmKind,
   draftOfSection,
+  emptyDraftOfSection,
   enumOptionLabel,
   isDirtySection,
+  isSettingsInvalid,
   issuesFromProblem,
   isWritableSection,
   patchOfSection,
   readOnlyRows,
   rebaseSectionDraft,
+  repairPatchOfSection,
   SECTION_FIELDS,
   sectionIssueText,
 } from "./section-form.ts";
@@ -289,5 +292,94 @@ describe("section-form", () => {
       expect(patchOfSection("birdnet", stored, draft)).toEqual({ kind: "change", body: {} });
       expect(enumOptionLabel(model)).not.toBe(model);
     }
+  });
+
+  it("validates only user-changed fields against patch bounds when stored values lie outside them", () => {
+    const outOfPatchStorage = {
+      ...STORAGE,
+      warning_percent: 40, // stored 1-100, patch 50-93
+      detection_max_age_days: 14, // stored 1-29, patch 0 or 30-36500
+    };
+    const storageDraft = draftOfSection("storage", outOfPatchStorage);
+
+    // Changing only emergency_percent succeeds without failing on untouched fields.
+    expect(
+      patchOfSection("storage", outOfPatchStorage, { ...storageDraft, emergency_percent: "92" }),
+    ).toEqual({
+      kind: "change",
+      body: { emergency_percent: 92 },
+    });
+
+    // Changing the out-of-bounds field itself to another out-of-bounds value is still rejected.
+    expect(
+      patchOfSection("storage", outOfPatchStorage, { ...storageDraft, warning_percent: "45" }),
+    ).toEqual({
+      kind: "invalid",
+      issues: { warning_percent: "out_of_range" },
+    });
+
+    // An untouched stored empty window (allowed in stored SyncSettings) does not block editing bandwidth.
+    const emptyWindowSync = { ...SYNC, window: { start: "22:00", end: "22:00" } };
+    const syncDraft = draftOfSection("sync", emptyWindowSync);
+    expect(
+      patchOfSection("sync", emptyWindowSync, {
+        ...syncDraft,
+        bandwidth_limit_bytes_per_s: "",
+      }),
+    ).toEqual({
+      kind: "change",
+      body: { bandwidth_limit_bytes_per_s: null },
+    });
+  });
+
+  it("builds a minimal repair patch only from touched fields when repairing 409 settings_invalid", () => {
+    expect(isSettingsInvalid(makeProblem(409, "settings_invalid"))).toBe(true);
+    expect(isSettingsInvalid(makeProblem(409, "conflict"))).toBe(false);
+
+    const draft = { ...emptyDraftOfSection("storage"), warning_percent: "70" };
+    expect(repairPatchOfSection("storage", draft, new Set(["warning_percent"]))).toEqual({
+      kind: "change",
+      body: { warning_percent: 70 },
+    });
+
+    expect(
+      repairPatchOfSection(
+        "storage",
+        { ...emptyDraftOfSection("storage"), warning_percent: "85", critical_percent: "80" },
+        new Set(["warning_percent", "critical_percent"]),
+      ),
+    ).toEqual({
+      kind: "invalid",
+      issues: { thresholds: "threshold_order" },
+    });
+  });
+
+  it("treats empty non-nullable fields as untouched in repair mode while still allowing nullable nulls", () => {
+    expect(
+      repairPatchOfSection(
+        "birdnet",
+        { ...emptyDraftOfSection("birdnet"), min_confidence: "0.7", model: "" },
+        new Set(["min_confidence", "model"]),
+      ),
+    ).toEqual({
+      kind: "change",
+      body: { min_confidence: 0.7 },
+    });
+
+    expect(
+      repairPatchOfSection(
+        "storage",
+        {
+          ...emptyDraftOfSection("storage"),
+          warning_percent: "70",
+          critical_percent: "  ",
+          detection_max_age_days: "",
+        },
+        new Set(["warning_percent", "critical_percent", "detection_max_age_days"]),
+      ),
+    ).toEqual({
+      kind: "change",
+      body: { warning_percent: 70, detection_max_age_days: null },
+    });
   });
 });

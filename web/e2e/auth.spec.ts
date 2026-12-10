@@ -40,7 +40,7 @@ function makeSession(
     last_used_at: "2026-12-09T11:30:00Z",
     expires_at: "2026-12-23T09:00:00Z",
     current: true,
-    client: { user_agent: "Firefox 132 on Linux", ip: "192.168.178.42" },
+    client: { user_agent: "Firefox 132 on Linux", ip: "198.51.100.42" },
   };
 }
 
@@ -63,12 +63,14 @@ async function setupAuthPlayback(
     setupRequired?: boolean;
     session?: Schemas["Session"] | null;
     writesEnabled?: boolean;
+    ticking?: boolean;
+    also?: Record<string, unknown>;
   } = {},
 ) {
   let setupRequired = options.setupRequired ?? false;
   let currentSession: Schemas["Session"] | null = options.session ?? null;
 
-  await playBack(page);
+  await playBack(page, options.also ?? {}, { ticking: options.ticking ?? false });
 
   await page.route("**/api/v1/info", async (route) => {
     await route.fulfill({
@@ -220,7 +222,7 @@ test("account security manages password, active sessions, and API tokens", async
   const other: Schemas["Session"] = {
     ...makeSession(ADMIN_USER, "00000000-0000-4000-8000-000000000101"),
     current: false,
-    client: { user_agent: "Safari on iOS", ip: "192.168.178.99" },
+    client: { user_agent: "Safari on iOS", ip: "198.51.100.99" },
   };
   let sessions: Schemas["Session"][] = [current, other];
   let tokens: Schemas["ApiToken"][] = [];
@@ -287,8 +289,18 @@ test("account security manages password, active sessions, and API tokens", async
   await page.goto("/account");
   await expect(page.getByTestId("session-row")).toHaveCount(2);
 
-  // Revoke secondary session
+  // Revoke secondary session asks first with ConfirmDialog; cancelling leaves it intact.
   await page.getByTestId("session-row").nth(1).getByTestId("session-revoke").click();
+  const sessionDialog = page.getByTestId("confirm");
+  await expect(sessionDialog).toBeVisible();
+  await sessionDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(sessionDialog).toHaveCount(0);
+  await expect(page.getByTestId("session-row")).toHaveCount(2);
+
+  await page.getByTestId("session-row").nth(1).getByTestId("session-revoke").click();
+  await expect(sessionDialog).toBeVisible();
+  await expect(sessionDialog.getByTestId("confirm-action")).toBeEnabled();
+  await sessionDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("session-row")).toHaveCount(1);
 
   // Change password
@@ -307,8 +319,18 @@ test("account security manages password, active sessions, and API tokens", async
   );
   await expect(page.getByTestId("token-row")).toHaveCount(1);
 
-  // Revoke token
+  // Revoke station API token asks first with ConfirmDialog; cancelling leaves it intact.
   await page.getByTestId("token-revoke").click();
+  const tokenDialog = page.getByTestId("confirm");
+  await expect(tokenDialog).toBeVisible();
+  await tokenDialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(tokenDialog).toHaveCount(0);
+  await expect(page.getByTestId("token-row")).toHaveCount(1);
+
+  await page.getByTestId("token-revoke").click();
+  await expect(tokenDialog).toBeVisible();
+  await expect(tokenDialog.getByTestId("confirm-action")).toBeEnabled();
+  await tokenDialog.getByTestId("confirm-action").click();
   await expect(page.getByTestId("tokens-none")).toBeVisible();
 });
 
@@ -429,7 +451,7 @@ test("admin manages users and views filtered audit log", async ({ page }) => {
       action: "user.created",
       target: { type: "user", id: "00000000-0000-4000-8000-000000000012" },
       outcome: "success",
-      client_ip: "192.168.178.42",
+      client_ip: "198.51.100.42",
       changes: { role: "operator" },
     },
     {
@@ -439,7 +461,7 @@ test("admin manages users and views filtered audit log", async ({ page }) => {
       action: "auth.login_failed",
       target: null,
       outcome: "failed",
-      client_ip: "192.168.178.88",
+      client_ip: "198.51.100.88",
       changes: null,
     },
   ];
@@ -576,4 +598,330 @@ test("auth session check shows an explicit error and retry button when failures 
   await expect(page.getByTestId("auth-error")).toBeVisible();
   await expect(page.getByTestId("auth-retry")).toBeVisible();
   await expect(page.getByTestId("auth-loading")).toHaveCount(0);
+});
+
+test("401 on a write keeps the form and draft on screen until the user chooses to sign in", async ({
+  page,
+}) => {
+  const session = makeSession(ADMIN_USER);
+  const state = await setupAuthPlayback(page, { session, writesEnabled: true });
+  let expired = false;
+
+  await page.route("**/api/v1/station", async (route) => {
+    const req = route.request();
+    if (req.method() === "PATCH") {
+      expired = true;
+      state.setSession(null);
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"s1"' },
+      body: JSON.stringify(recorded.station),
+    });
+  });
+
+  await page.route("**/api/v1/settings/recording", async (route) => {
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+
+  await page.goto("/settings");
+  const nameInput = page.getByTestId("station-name");
+  await expect(nameInput).toHaveValue(recorded.station.name);
+
+  await nameInput.fill("Unsaved Draft Station");
+  await page.getByTestId("station-save").click();
+
+  // The page stays mounted, the draft is kept, and an explicit sign-in action is offered.
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.getByTestId("station-form")).toBeVisible();
+  await expect(nameInput).toHaveValue("Unsaved Draft Station");
+  const expiredNotice = page.getByTestId("write-session-expired");
+  await expect(expiredNotice).toBeVisible();
+  await expect(expiredNotice).toContainText("not saved");
+
+  // A subsequent read answering 401 (e.g. background poll or opening another panel)
+  // must not unmount the draft either.
+  await page.getByTestId("settings-edit-recording").click();
+  await page.waitForTimeout(300);
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(nameInput).toHaveValue("Unsaved Draft Station");
+
+  // Navigation to /login happens only on the user's explicit sign-in action.
+  await page.getByTestId("write-session-signin").click();
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings/);
+  await expect(page.getByTestId("login-expired")).toBeVisible();
+});
+
+test("401 on a write keeps polled MicrophoneForm, draft, and sign-in notice across 30 s refreshes", async ({
+  page,
+}) => {
+  const session = makeSession(ADMIN_USER);
+  const mic = recorded.microphones.items[0];
+  if (!mic) throw new Error("the recording holds no microphone");
+  const state = await setupAuthPlayback(page, {
+    session,
+    writesEnabled: true,
+    ticking: true,
+  });
+  let expired = false;
+
+  await page.route("**/api/v1/microphones", async (route) => {
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+  await page.route("**/api/v1/station/status", async (route) => {
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+  await page.route("**/api/v1/sync", async (route) => {
+    if (expired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+  await page.route("**/api/v1/microphone-profiles", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+  await page.route(`**/api/v1/microphones/${mic.id}`, async (route) => {
+    if (route.request().method() === "PATCH") {
+      expired = true;
+      state.setSession(null);
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"m1"' },
+      body: JSON.stringify(mic),
+    });
+  });
+
+  await page.goto("/station");
+  await page.getByTestId("microphones").getByRole("button").first().click();
+  const nameInput = page.getByTestId("microphone-name");
+  await expect(nameInput).toHaveValue(mic.name);
+
+  await nameInput.fill("Unsaved Draft Microphone");
+  await page.getByTestId("microphone-save").click();
+
+  await expect(page.getByTestId("microphone-form")).toBeVisible();
+  await expect(nameInput).toHaveValue("Unsaved Draft Microphone");
+  await expect(page.getByTestId("write-session-expired")).toBeVisible();
+
+  // Periodic 30 s background polls must not drop cached station data or unmount the draft.
+  await page.clock.runFor(35_000);
+  await expect(page).toHaveURL(/\/station$/);
+  await expect(page.getByTestId("microphone-form")).toBeVisible();
+  await expect(nameInput).toHaveValue("Unsaved Draft Microphone");
+  await expect(page.getByTestId("write-session-expired")).toBeVisible();
+
+  await page.getByTestId("write-session-signin").click();
+  await expect(page).toHaveURL(/\/login\?next=%2Fstation/);
+  await expect(page.getByTestId("login-expired")).toBeVisible();
+});
+
+test("401 on a write keeps polled /station/modules and /settings/network mounted across 30 s refreshes", async ({
+  page,
+}) => {
+  const session = makeSession(ADMIN_USER);
+  const moduleItem = {
+    id: "bats",
+    category: "analysis",
+    available: true,
+    enabled: false,
+    state: "disabled",
+    message: null,
+    updated_at: "2026-12-05T08:00:00Z",
+    activity: {},
+  };
+  const state = await setupAuthPlayback(page, {
+    session,
+    writesEnabled: true,
+    ticking: true,
+    also: {
+      "/modules": { items: [moduleItem], next_cursor: null },
+      "/network": {
+        uplink: {
+          type: "ethernet",
+          connected_at: "2026-12-05T08:00:00Z",
+          ipv4_address: "192.0.2.40",
+          metered: false,
+        },
+        wifi: { enabled: true, country: "DE", access_point_open: false, link: null },
+        last_trial: null,
+      },
+      "/network/wifi/networks": { items: [], next_cursor: null },
+    },
+  });
+
+  let modulesExpired = false;
+  await page.route("**/api/v1/modules", async (route) => {
+    if (modulesExpired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+  await page.route("**/api/v1/modules/bats", async (route) => {
+    modulesExpired = true;
+    state.setSession(null);
+    await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+  });
+
+  await page.goto("/station/modules");
+  await expect(page.getByTestId("modules")).toBeVisible();
+  await page.getByTestId("module-switch").click();
+  await expect(page.getByTestId("write-session-expired")).toBeVisible();
+
+  await page.clock.runFor(35_000);
+  await expect(page).toHaveURL(/\/station\/modules$/);
+  await expect(page.getByTestId("modules")).toBeVisible();
+  await expect(page.getByTestId("write-session-expired")).toBeVisible();
+
+  // Now sign back in by restoring the session and verify /settings/network form draft survives 30 s polling.
+  let networkExpired = false;
+  await page.route("**/api/v1/network", async (route) => {
+    if (networkExpired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+  await page.route("**/api/v1/network/wifi/networks", async (route) => {
+    if (route.request().method() === "POST") {
+      networkExpired = true;
+      state.setSession(null);
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    if (networkExpired) {
+      await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+      return;
+    }
+    await route.fallback();
+  });
+
+  state.setSession(session);
+  await page.goto("/settings/network");
+  await page.getByTestId("network-add").click();
+  const ssidInput = page.getByTestId("network-ssid");
+  await ssidInput.fill("DraftFieldNet");
+  await page.getByTestId("network-open").check();
+  await page.getByTestId("network-form-submit").click();
+
+  await expect(page.getByTestId("network-form")).toBeVisible();
+  await expect(ssidInput).toHaveValue("DraftFieldNet");
+  await expect(page.getByTestId("write-session-expired")).toBeVisible();
+
+  await page.clock.runFor(35_000);
+  await expect(page).toHaveURL(/\/settings\/network$/);
+  await expect(page.getByTestId("network-form")).toBeVisible();
+  await expect(ssidInput).toHaveValue("DraftFieldNet");
+  await expect(page.getByTestId("write-session-expired")).toBeVisible();
+
+  await page.getByTestId("write-session-signin").click();
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings%2Fnetwork/);
+  await expect(page.getByTestId("login-expired")).toBeVisible();
+});
+
+test("401 on a read still redirects to login and explains the ended session", async ({ page }) => {
+  const session = makeSession(ADMIN_USER);
+  const state = await setupAuthPlayback(page, { session, writesEnabled: true });
+
+  await page.route("**/api/v1/settings/recording", async (route) => {
+    state.setSession(null);
+    await route.fulfill(problemJson(401, "unauthenticated", "Unauthenticated"));
+  });
+
+  await page.goto("/settings");
+  await expect(page.getByTestId("station-form")).toBeVisible();
+
+  await page.getByTestId("settings-edit-recording").click();
+
+  await expect(page).toHaveURL(/\/login\?next=%2Fsettings/);
+  await expect(page.getByTestId("login-expired")).toBeVisible();
+});
+
+test("failed sign-out reports an error and keeps the session instead of showing login", async ({
+  page,
+}, testInfo) => {
+  const session = makeSession(ADMIN_USER);
+  const state = await setupAuthPlayback(page, { session, writesEnabled: true });
+  let mode: "500" | "unreachable" | "ok" = "500";
+
+  await page.route("**/api/v1/auth/sessions", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [session], next_cursor: null }),
+    });
+  });
+  await page.route("**/api/v1/auth/tokens**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ items: [], next_cursor: null }),
+    });
+  });
+  await page.route("**/api/v1/auth/logout", async (route) => {
+    if (mode === "500") {
+      await route.fulfill(problemJson(500, "internal_error", "Internal Server Error"));
+      return;
+    }
+    if (mode === "unreachable") {
+      await route.abort();
+      return;
+    }
+    state.setSession(null);
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/account");
+  await expect(page.getByTestId("account-page")).toBeVisible();
+
+  // 500 server failure keeps the user on /account and reports the failed sign-out.
+  await page.getByTestId("account-logout").click();
+  await expect(page).toHaveURL(/\/account$/);
+  await expect(page.getByTestId("logout-error")).toBeVisible();
+  await expect(page.getByTestId("account-page")).toBeVisible();
+
+  // Unreachable server via header account menu (desktop) or account button (phone) also stays signed in.
+  mode = "unreachable";
+  if (!onPhone(testInfo.project.name)) {
+    await page.getByTestId("account-menu-trigger").click();
+    await page.getByTestId("account-menu-logout").click();
+  } else {
+    await page.getByTestId("account-logout").click();
+  }
+  await expect(page).toHaveURL(/\/account$/);
+  await expect(page.getByTestId("logout-error")).toBeVisible();
+
+  // Once sign-out succeeds, the app clears the session and moves to /login.
+  mode = "ok";
+  await page.getByTestId("account-logout").click();
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByTestId("logout-error")).toHaveCount(0);
 });
