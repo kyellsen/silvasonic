@@ -29,8 +29,10 @@ USB_HEX_ID_PATTERN = r"^[0-9a-f]{4}$"
 #: Linux sysfs USB bus path (e.g. ``1-1``, ``1-3.2``).
 USB_BUS_PATH_PATTERN = r"^[0-9]+-[0-9]+(?:\.[0-9]+)*$"
 
-#: Explicit ALSA capture device string (e.g. ``hw:0,0``, ``plughw:1,0``, ``default``).
-ALSA_DEVICE_PATTERN = r"^(?:hw|plughw|default)(?::[A-Za-z0-9_.-]+(?:,\d+)?)?$"
+#: Explicit ALSA capture device string (e.g. ``hw:0,0``, ``hw:CARD=r0,DEV=0``, ``dsnoop:...``).
+ALSA_DEVICE_PATTERN = (
+    r"^(?:hw|plughw|default|sysdefault|dsnoop)(?::[A-Za-z0-9_.=-]+(?:,[A-Za-z0-9_.=-]+)*)?$"
+)
 
 #: Local audio segment container format.
 RecorderOutputFormat = Literal["wav", "flac"]

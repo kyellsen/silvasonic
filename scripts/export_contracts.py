@@ -6,8 +6,8 @@ source of truth (AGENTS.md §8).  This script generates deterministic Draft
 and external validators consume the exact same shapes.
 
 Usage:
-    python scripts/export_contracts.py          # write/update schema.json files
-    python scripts/export_contracts.py --check  # fail if checked-in files drift
+    uv run python scripts/export_contracts.py          # write/update schema.json files
+    uv run python scripts/export_contracts.py --check  # fail if checked-in files drift
 """
 
 from __future__ import annotations
@@ -159,7 +159,10 @@ def main(argv: list[str] | None = None) -> int:
         if drifted:
             for item in drifted:
                 print(f"DRIFT: {item}", file=sys.stderr)
-            print("Run scripts/export_contracts.py to regenerate schemas.", file=sys.stderr)
+            print(
+                "Run `uv run python scripts/export_contracts.py` to regenerate schemas.",
+                file=sys.stderr,
+            )
             return 1
         print(f"OK: {len(CONTRACTS)} contract schemas are up to date.")
         return 0

@@ -18,8 +18,10 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import export_contracts
 import pytest
@@ -72,8 +74,39 @@ def _example_cases() -> list[tuple[export_contracts.ContractSpec, Path, bool]]:
 EXAMPLE_CASES = _example_cases()
 
 
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def _build_format_checker() -> FormatChecker:
+    """Build a Draft 2020-12 FormatChecker with explicit RFC 3339 date-time and UUID checks."""
+    checker = FormatChecker()
+
+    @checker.checks("date-time", ValueError)
+    def _check_date_time(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        if not _RFC3339_RE.match(value):
+            return False
+        parsed = datetime.fromisoformat(value)
+        return parsed.tzinfo is not None
+
+    @checker.checks("uuid", ValueError)
+    def _check_uuid(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        UUID(value)
+        return True
+
+    return checker
+
+
+_FORMAT_CHECKER = _build_format_checker()
+
+
 def _schema_validator(schema: dict[str, Any]) -> Any:
-    return Draft202012Validator(schema, format_checker=FormatChecker())
+    return Draft202012Validator(schema, format_checker=_FORMAT_CHECKER)
 
 
 def _station_status_openapi_validator(station_openapi: dict[str, Any]) -> Any:
@@ -84,6 +117,7 @@ def _station_status_openapi_validator(station_openapi: dict[str, Any]) -> Any:
     return Draft202012Validator(
         {"$ref": "openapi.yaml#/components/schemas/StationStatus"},
         registry=registry,
+        format_checker=_FORMAT_CHECKER,
     )
 
 
@@ -460,7 +494,7 @@ class TestContractHygieneAndValidation:
         )
         status = payload["status"]
         assert isinstance(status, dict)
-        status["clock"]["now"] = "not-a-valid-timestamp"
+        status["time"] = "not-a-valid-timestamp"
         errors = list(validator.iter_errors(status))
         assert errors != [], "OpenAPI StationStatus validator silently accepted invalid date-time"
 
