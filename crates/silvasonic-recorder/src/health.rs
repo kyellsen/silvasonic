@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::clock::{is_clock_synced, now_utc_parts};
-use crate::config::{OutputFormat, RecorderConfig};
+use crate::config::{OutputFormat, RecorderConfig, STALL_LATENCY_MARGIN_S};
 use crate::logging;
 use crate::stats::RecordingStats;
 
@@ -80,6 +80,9 @@ pub struct HealthState {
     live: AtomicBool,
     active: AtomicBool,
     details: Mutex<String>,
+    pipeline_started_ms: AtomicU64,
+    last_promoted_ms: AtomicU64,
+    promotion_stale_limit_ms: AtomicU64,
     ring_fill_x10: AtomicU64,
     ring_overruns: AtomicU64,
     watchdog_restarts: AtomicU32,
@@ -87,6 +90,8 @@ pub struct HealthState {
     watchdog_last_failure: Mutex<Option<String>>,
     meta_cfg: RecorderMetaConfig,
 }
+
+const NO_TIMESTAMP_MS: u64 = u64::MAX;
 
 impl HealthState {
     pub fn new(format: OutputFormat) -> Arc<Self> {
@@ -112,12 +117,18 @@ impl HealthState {
     }
 
     fn with_meta(meta_cfg: RecorderMetaConfig) -> Arc<Self> {
+        let stale_limit_ms = ((f64::from(meta_cfg.segment_duration_s) + STALL_LATENCY_MARGIN_S)
+            * 1000.0)
+            .round() as u64;
         Arc::new(Self {
             started_at: Instant::now(),
             healthy: AtomicBool::new(false),
             live: AtomicBool::new(true),
             active: AtomicBool::new(false),
             details: Mutex::new("starting".to_string()),
+            pipeline_started_ms: AtomicU64::new(NO_TIMESTAMP_MS),
+            last_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
+            promotion_stale_limit_ms: AtomicU64::new(stale_limit_ms),
             ring_fill_x10: AtomicU64::new(0),
             ring_overruns: AtomicU64::new(0),
             watchdog_restarts: AtomicU32::new(0),
@@ -127,12 +138,76 @@ impl HealthState {
         })
     }
 
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
     pub fn set_pipeline_status(&self, healthy: bool, details: &str) {
+        if healthy {
+            let now = self.elapsed_ms();
+            self.pipeline_started_ms.store(now, Ordering::Relaxed);
+            self.last_promoted_ms
+                .store(NO_TIMESTAMP_MS, Ordering::Relaxed);
+        }
         self.healthy.store(healthy, Ordering::Relaxed);
         self.active.store(healthy, Ordering::Relaxed);
         let mut g = self.details.lock().unwrap_or_else(|e| e.into_inner());
         g.clear();
         g.push_str(details);
+    }
+
+    /// Record that a segment was successfully promoted right now.
+    pub fn record_segment_promoted(&self) {
+        self.last_promoted_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    /// Freshness ceiling (segment length + 10 s) beyond which health turns unhealthy.
+    pub fn promotion_stale_limit_s(&self) -> f64 {
+        (self.promotion_stale_limit_ms.load(Ordering::Relaxed) as f64) / 1000.0
+    }
+
+    fn effective_status_at(&self, now_ms: u64) -> (bool, bool, String, Option<f64>) {
+        let base_healthy = self.healthy.load(Ordering::Relaxed);
+        let base_active = self.active.load(Ordering::Relaxed);
+        let base_details = self
+            .details
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let last_p = self.last_promoted_ms.load(Ordering::Relaxed);
+        let started = self.pipeline_started_ms.load(Ordering::Relaxed);
+        let limit_ms = self.promotion_stale_limit_ms.load(Ordering::Relaxed);
+
+        let age_ms = if last_p != NO_TIMESTAMP_MS {
+            Some(now_ms.saturating_sub(last_p))
+        } else if started != NO_TIMESTAMP_MS {
+            Some(now_ms.saturating_sub(started))
+        } else {
+            None
+        };
+        let age_s = age_ms.map(|ms| ((ms as f64 / 1000.0) * 10.0).round() / 10.0);
+
+        if base_healthy {
+            if let Some(ms) = age_ms {
+                if ms > limit_ms {
+                    let actual_s = (ms as f64) / 1000.0;
+                    let limit_s = (limit_ms as f64) / 1000.0;
+                    let msg = if last_p != NO_TIMESTAMP_MS {
+                        format!(
+                            "stale: last segment promoted {actual_s:.1}s ago (limit {limit_s:.1}s)"
+                        )
+                    } else {
+                        format!(
+                            "stale: no segment promoted for {actual_s:.1}s (limit {limit_s:.1}s)"
+                        )
+                    };
+                    return (false, false, msg, age_s);
+                }
+            }
+        }
+        (base_healthy, base_active, base_details, age_s)
     }
 
     pub fn set_active(&self, active: bool) {
@@ -156,11 +231,11 @@ impl HealthState {
     }
 
     pub fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Relaxed)
+        self.effective_status_at(self.elapsed_ms()).0
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.effective_status_at(self.elapsed_ms()).1
     }
 
     pub fn uptime_s(&self) -> f64 {
@@ -168,13 +243,8 @@ impl HealthState {
     }
 
     pub fn health_json(&self) -> Value {
-        let healthy = self.is_healthy();
+        let (healthy, _, details, _) = self.effective_status_at(self.elapsed_ms());
         let live = self.live.load(Ordering::Relaxed);
-        let details = self
-            .details
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         json!({
             "status": if healthy { "ok" } else { "error" },
             "live": live,
@@ -195,12 +265,9 @@ impl HealthState {
         stats: &RecordingStats,
         resources: Value,
     ) -> Value {
-        let healthy = self.is_healthy();
-        let details = self
-            .details
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (healthy, active, details, last_promoted_age_s) =
+            self.effective_status_at(self.elapsed_ms());
+        let live = self.live.load(Ordering::Relaxed);
         let fill_pct = (self.ring_fill_x10.load(Ordering::Relaxed) as f64) / 10.0;
         let ring_overruns = self.ring_overruns.load(Ordering::Relaxed);
         let promoted = stats.total_promoted();
@@ -231,9 +298,13 @@ impl HealthState {
             "segment_duration_s".to_string(),
             json!(self.meta_cfg.segment_duration_s),
         );
-        recording_meta.insert("active".to_string(), json!(self.is_active()));
+        recording_meta.insert("active".to_string(), json!(active));
         recording_meta.insert("segments_promoted".to_string(), json!(promoted));
         recording_meta.insert("total_promoted".to_string(), json!(promoted));
+        recording_meta.insert(
+            "last_promoted_age_s".to_string(),
+            json!(last_promoted_age_s),
+        );
         recording_meta.insert("raw_enabled".to_string(), json!(self.meta_cfg.raw_enabled));
         recording_meta.insert(
             "processed_enabled".to_string(),
@@ -257,12 +328,23 @@ impl HealthState {
         recording_meta.insert("short_segments".to_string(), stats.short_segments_json());
 
         let activity = if healthy { details.as_str() } else { "error" };
+        let health_val = json!({
+            "status": if healthy { "ok" } else { "error" },
+            "live": live,
+            "components": {
+                "pipeline": {
+                    "healthy": healthy,
+                    "details": details,
+                    "required": true
+                }
+            }
+        });
 
         json!({
             "service": "recorder",
             "instance_id": instance_id,
             "timestamp": timestamp,
-            "health": self.health_json(),
+            "health": health_val,
             "activity": activity,
             "interval_s": interval_s,
             "meta": {
@@ -889,6 +971,50 @@ mod tests {
             failed["meta"]["recording"]["watchdog_last_failure"],
             "device lost"
         );
+    }
+
+    #[test]
+    fn health_turns_unhealthy_past_segment_plus_ten_seconds_and_recovers_on_promotion() {
+        for (seg_s, limit_ms) in [(10u32, 20_000u64), (30u32, 40_000u64)] {
+            let cfg = RecorderConfig {
+                segment_duration_s: seg_s,
+                ..RecorderConfig::default()
+            };
+            let health = HealthState::new_from_config(&cfg);
+            assert_eq!(health.promotion_stale_limit_s(), f64::from(seg_s) + 10.0);
+
+            health.set_pipeline_status(true, "recording");
+            let base = health.pipeline_started_ms.load(Ordering::Relaxed);
+
+            // At the exact limit -> still healthy
+            let (ok, active, _, age) = health.effective_status_at(base + limit_ms);
+            assert!(
+                ok && active,
+                "seg={seg_s}: should still be healthy at limit"
+            );
+            assert_eq!(age, Some((limit_ms as f64) / 1000.0));
+
+            // 100 ms past limit -> unhealthy, inactive, and reports age
+            let (ok, active, details, age) = health.effective_status_at(base + limit_ms + 100);
+            assert!(!ok && !active, "seg={seg_s}: must be unhealthy past limit");
+            assert!(details.contains("no segment promoted"), "details={details}");
+            assert!(age.unwrap() > f64::from(seg_s) + 10.0);
+
+            // After a promotion, freshness resets relative to that promotion
+            health
+                .last_promoted_ms
+                .store(base + 5_000, Ordering::Relaxed);
+            let (ok, active, _, _) = health.effective_status_at(base + 5_000 + limit_ms);
+            assert!(ok && active);
+            let (ok, active, details, age) =
+                health.effective_status_at(base + 5_000 + limit_ms + 200);
+            assert!(!ok && !active);
+            assert!(
+                details.contains("last segment promoted"),
+                "details={details}"
+            );
+            assert!(age.unwrap() > f64::from(seg_s) + 10.0);
+        }
     }
 
     #[test]

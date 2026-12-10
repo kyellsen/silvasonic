@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -141,6 +141,44 @@ impl SegmentEncoder {
     }
 }
 
+/// Injectable writer fault kinds for deterministic fail-fast testing (A1-F2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterFaultKind {
+    NoSpace,
+    IoError,
+    RenameFailed,
+    FinishFailed,
+}
+
+/// Fault target for [`run_pipeline_once_with_fault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineFault {
+    pub stream: &'static str,
+    pub kind: WriterFaultKind,
+}
+
+struct ThreadExitState {
+    cap_done: bool,
+    writer_done: bool,
+}
+
+struct ExitNotify {
+    shared: Arc<(Mutex<ThreadExitState>, Condvar)>,
+    is_writer: bool,
+}
+
+impl Drop for ExitNotify {
+    fn drop(&mut self) {
+        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_writer {
+            g.writer_done = true;
+        } else {
+            g.cap_done = true;
+        }
+        self.shared.1.notify_all();
+    }
+}
+
 struct OpenSegment {
     encoder: SegmentEncoder,
     part_path: PathBuf,
@@ -165,6 +203,7 @@ struct StreamWriter {
     mover: DurableMover,
     inject_write_delay_ms: u64,
     delay_injected: bool,
+    injected_fault: Option<WriterFaultKind>,
     s24_scratch: Vec<i32>,
 }
 
@@ -182,6 +221,7 @@ impl StreamWriter {
         workspace: &std::path::Path,
         registry: Arc<Mutex<SegmentMetaRegistry>>,
         inject_write_delay_ms: u64,
+        injected_fault: Option<WriterFaultKind>,
     ) -> Self {
         Self {
             stream_name,
@@ -200,6 +240,7 @@ impl StreamWriter {
             mover: DurableMover::new(stream_name),
             inject_write_delay_ms,
             delay_injected: false,
+            injected_fault,
             s24_scratch: Vec::new(),
         }
     }
@@ -286,6 +327,7 @@ impl StreamWriter {
         buffered_s_fn: &impl Fn() -> f64,
         gap_occurred: &mut bool,
         stats: &RecordingStats,
+        health: &HealthState,
         last_promo_ms: &AtomicU64,
         epoch: Instant,
     ) -> Result<u64, String> {
@@ -302,25 +344,55 @@ impl StreamWriter {
                     ((total_frames - offset_frames) as f64) / f64::from(self.sample_rate_hz);
                 self.open_next(buffered_s_fn() + rem_batch_s, had_gap)?;
             }
+            if let Some(WriterFaultKind::NoSpace) = self.injected_fault {
+                let err = format!(
+                    "write failed on {} stream: No space left on device (os error 28)",
+                    self.stream_name
+                );
+                logging::error(
+                    "pipeline.writer_failed",
+                    &[("stream", json!(self.stream_name)), ("error", json!(err))],
+                );
+                return Err(err);
+            }
+            if let Some(WriterFaultKind::IoError) = self.injected_fault {
+                let err = format!(
+                    "write failed on {} stream: Input/output error (os error 5)",
+                    self.stream_name
+                );
+                logging::error(
+                    "pipeline.writer_failed",
+                    &[("stream", json!(self.stream_name)), ("error", json!(err))],
+                );
+                return Err(err);
+            }
             let seg = self.open.as_mut().unwrap();
             let remaining_in_seg = (seg.target_frames - seg.encoder.frames_written()) as usize;
             let take_frames = (total_frames - offset_frames).min(remaining_in_seg);
             let slice = &samples[offset_frames * ch..(offset_frames + take_frames) * ch];
-            if self.sample_format == SampleFormat::S32LE && self.output_format == OutputFormat::Flac
+            let write_res = if self.sample_format == SampleFormat::S32LE
+                && self.output_format == OutputFormat::Flac
             {
                 // Standard FLAC caps at 24-bit; down-shift full 32-bit PCM only for FLAC
                 // while WAV output preserves all 32 bits unchanged.
                 self.s24_scratch.clear();
                 self.s24_scratch.extend_from_slice(slice);
                 shift_s32_to_s24(&mut self.s24_scratch);
-                seg.encoder.write_interleaved(&self.s24_scratch)?;
+                seg.encoder.write_interleaved(&self.s24_scratch)
             } else {
-                seg.encoder.write_interleaved(slice)?;
+                seg.encoder.write_interleaved(slice)
+            };
+            if let Err(err) = write_res {
+                logging::error(
+                    "pipeline.writer_failed",
+                    &[("stream", json!(self.stream_name)), ("error", json!(err))],
+                );
+                return Err(err);
             }
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
-                self.close_and_promote(false, stats, last_promo_ms, epoch)?;
+                self.close_and_promote(false, stats, health, last_promo_ms, epoch)?;
                 promoted += 1;
             }
         }
@@ -331,13 +403,36 @@ impl StreamWriter {
         &mut self,
         is_final_partial: bool,
         stats: &RecordingStats,
+        health: &HealthState,
         last_promo_ms: &AtomicU64,
         epoch: Instant,
     ) -> Result<bool, String> {
         let Some(seg) = self.open.take() else {
             return Ok(false);
         };
-        let frames = seg.encoder.finish()?;
+        let frames = if let Some(WriterFaultKind::FinishFailed) = self.injected_fault {
+            drop(seg.encoder);
+            let err = format!(
+                "FLAC finish failed on {} stream ({}): injected finish I/O error",
+                self.stream_name, seg.final_name
+            );
+            logging::error(
+                "pipeline.writer_failed",
+                &[("stream", json!(self.stream_name)), ("error", json!(err))],
+            );
+            return Err(err);
+        } else {
+            match seg.encoder.finish() {
+                Ok(n) => n,
+                Err(err) => {
+                    logging::error(
+                        "pipeline.writer_failed",
+                        &[("stream", json!(self.stream_name)), ("error", json!(err))],
+                    );
+                    return Err(err);
+                }
+            }
+        };
         if frames == 0 {
             let _ = std::fs::remove_file(&seg.part_path);
             return Ok(false);
@@ -363,10 +458,18 @@ impl StreamWriter {
             }
         }
 
-        match self
-            .mover
-            .promote(&seg.part_path, &self.data_dir, &seg.final_name)
-        {
+        let promote_res = if let Some(WriterFaultKind::RenameFailed) = self.injected_fault {
+            Err(format!(
+                "rename {} -> {}: injected rename failure",
+                seg.part_path.display(),
+                self.data_dir.join(&seg.final_name).display()
+            ))
+        } else {
+            self.mover
+                .promote(&seg.part_path, &self.data_dir, &seg.final_name)
+        };
+
+        match promote_res {
             Ok(outcome) => {
                 stats.record_promotion(
                     self.stream_name,
@@ -375,6 +478,7 @@ impl StreamWriter {
                     outcome.sync_s,
                     outcome.durable,
                 );
+                health.record_segment_promoted();
                 last_promo_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                 sd_notify("WATCHDOG=1");
                 self.seq += 1;
@@ -396,6 +500,17 @@ pub fn run_pipeline_once(
     stats: &Arc<RecordingStats>,
     global_stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    run_pipeline_once_with_fault(cfg, health, stats, global_stop, None)
+}
+
+/// Like [`run_pipeline_once`], with an optional injectable writer fault for tests.
+pub fn run_pipeline_once_with_fault(
+    cfg: &RecorderConfig,
+    health: &Arc<HealthState>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+    fault: Option<PipelineFault>,
+) -> Result<(), String> {
     let run_id = generate_run_id();
     let (anchor_unix_secs, _) = now_utc_parts();
     let initial_synced = is_clock_synced();
@@ -403,6 +518,13 @@ pub fn run_pipeline_once(
     let last_promo_ms = Arc::new(AtomicU64::new(0));
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
+    let exit_notify = Arc::new((
+        Mutex::new(ThreadExitState {
+            cap_done: false,
+            writer_done: false,
+        }),
+        Condvar::new(),
+    ));
 
     logging::info(
         "pipeline.starting",
@@ -437,9 +559,14 @@ pub fn run_pipeline_once(
     let cap_cfg = cfg.clone();
     let cap_stop = Arc::clone(&run_stop);
     let cap_counters = Arc::clone(&counters);
+    let cap_exit = Arc::clone(&exit_notify);
     let cap_handle = thread::Builder::new()
         .name("silva-capture".to_string())
         .spawn(move || -> Result<(), String> {
+            let _guard = ExitNotify {
+                shared: cap_exit,
+                is_writer: false,
+            };
             run_capture(
                 &cap_cfg,
                 &mut producer,
@@ -457,9 +584,14 @@ pub fn run_pipeline_once(
     let writer_health = Arc::clone(health);
     let writer_last_promo = Arc::clone(&last_promo_ms);
     let writer_counters = Arc::clone(&counters);
+    let writer_exit = Arc::clone(&exit_notify);
     let writer_handle = thread::Builder::new()
         .name("silva-writer".to_string())
         .spawn(move || -> Result<(), String> {
+            let _guard = ExitNotify {
+                shared: writer_exit,
+                is_writer: true,
+            };
             run_writer_loop(
                 &writer_cfg,
                 consumer,
@@ -471,34 +603,57 @@ pub fn run_pipeline_once(
                 &writer_health,
                 &writer_last_promo,
                 &writer_counters,
+                fault,
             )
         })
         .map_err(|e| format!("failed to spawn writer thread: {e}"))?;
 
     health.set_pipeline_status(true, "recording");
 
-    // Supervisor loop: propagate SIGTERM, check stall timeout, wait for completion
+    // Supervisor loop: wake immediately when EITHER thread exits (A1-F2), propagate
+    // SIGTERM, and enforce the stall timeout.
     let stall_limit_ms = (cfg.watchdog_stall_timeout_s * 1000.0) as u64 + cfg.inject_write_delay_ms;
-    let check_step = Duration::from_secs_f64(cfg.watchdog_check_interval_s.clamp(0.02, 0.25));
+    let check_step = Duration::from_secs_f64(cfg.watchdog_check_interval_s.clamp(0.02, 0.1));
     let mut stalled_err: Option<String> = None;
 
-    while !cap_handle.is_finished() || !writer_handle.is_finished() {
+    loop {
         if global_stop.load(Ordering::Relaxed) {
             run_stop.store(true, Ordering::Relaxed);
         }
+
+        let (cap_done, writer_done) = {
+            let g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+            (g.cap_done, g.writer_done)
+        };
+        if writer_done {
+            // Writer exited (error or panic): stop capture immediately instead of waiting for stall.
+            run_stop.store(true, Ordering::Relaxed);
+            break;
+        }
+        if cap_done {
+            // Capture ended (oneshot complete, stop, or ALSA error): let writer finish draining.
+            break;
+        }
+
         if !run_stop.load(Ordering::Relaxed) {
             let now_ms = epoch.elapsed().as_millis() as u64;
             let last_ms = last_promo_ms.load(Ordering::Relaxed);
             if now_ms.saturating_sub(last_ms) > stall_limit_ms {
-                stalled_err = Some(format!(
+                let err = format!(
                     "pipeline stalled: no segment promoted for {:.1}s",
                     (now_ms.saturating_sub(last_ms)) as f64 / 1000.0
-                ));
+                );
+                health.set_pipeline_status(false, &err);
+                stalled_err = Some(err);
                 run_stop.store(true, Ordering::Relaxed);
                 break;
             }
         }
-        thread::sleep(check_step);
+
+        let g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.cap_done && !g.writer_done {
+            let _ = exit_notify.1.wait_timeout(g, check_step);
+        }
     }
 
     run_stop.store(true, Ordering::Relaxed);
@@ -509,15 +664,18 @@ pub fn run_pipeline_once(
         .join()
         .unwrap_or_else(|_| Err("writer thread panicked".to_string()));
 
-    if let Some(err) = stalled_err {
+    // Always surface the real writer/capture error before any stall fallback (A1-F2).
+    if let Err(err) = writer_res {
+        logging::error("pipeline.writer_failed", &[("error", json!(err))]);
         health.set_pipeline_status(false, &err);
         return Err(err);
     }
     if let Err(err) = cap_res {
+        logging::error("pipeline.capture_failed", &[("error", json!(err))]);
         health.set_pipeline_status(false, &err);
         return Err(err);
     }
-    if let Err(err) = writer_res {
+    if let Some(err) = stalled_err {
         health.set_pipeline_status(false, &err);
         return Err(err);
     }
@@ -609,6 +767,7 @@ fn run_writer_loop(
     health: &HealthState,
     last_promo_ms: &AtomicU64,
     counters: &CaptureCounters,
+    fault: Option<PipelineFault>,
 ) -> Result<(), String> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
@@ -618,6 +777,9 @@ fn run_writer_loop(
         initial_synced,
         cfg.fast_mock,
     )));
+
+    let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);
+    let proc_fault = fault.filter(|f| f.stream == "processed").map(|f| f.kind);
 
     let mut raw_writer = if cfg.raw_enabled {
         Some(StreamWriter::new(
@@ -632,6 +794,7 @@ fn run_writer_loop(
             &cfg.workspace,
             Arc::clone(&registry),
             cfg.inject_write_delay_ms,
+            raw_fault,
         ))
     } else {
         None
@@ -661,6 +824,7 @@ fn run_writer_loop(
             &cfg.workspace,
             Arc::clone(&registry),
             0, // inject delay on raw only so test measures one deterministic stall
+            proc_fault,
         ))
     } else {
         None
@@ -697,10 +861,10 @@ fn run_writer_loop(
             // Close partial open segments on XRUN so audio discontinuities are never
             // stitched silently into a nominal-length segment and short_segments reports them.
             if let Some(ref mut rw) = raw_writer {
-                rw.close_and_promote(false, stats, last_promo_ms, epoch)?;
+                rw.close_and_promote(false, stats, health, last_promo_ms, epoch)?;
             }
             if let Some(ref mut pw) = processed_writer {
-                pw.close_and_promote(false, stats, last_promo_ms, epoch)?;
+                pw.close_and_promote(false, stats, health, last_promo_ms, epoch)?;
             }
         }
 
@@ -742,6 +906,7 @@ fn run_writer_loop(
                 &live_buffered_s,
                 &mut raw_gap,
                 stats,
+                health,
                 last_promo_ms,
                 epoch,
             )?;
@@ -754,6 +919,7 @@ fn run_writer_loop(
                     &live_buffered_s,
                     &mut proc_gap,
                     stats,
+                    health,
                     last_promo_ms,
                     epoch,
                 )?;
@@ -771,16 +937,17 @@ fn run_writer_loop(
                 &zero_buffered,
                 &mut proc_gap,
                 stats,
+                health,
                 last_promo_ms,
                 epoch,
             )?;
         }
     }
     if let Some(ref mut rw) = raw_writer {
-        rw.close_and_promote(true, stats, last_promo_ms, epoch)?;
+        rw.close_and_promote(true, stats, health, last_promo_ms, epoch)?;
     }
     if let Some(ref mut pw) = processed_writer {
-        pw.close_and_promote(true, stats, last_promo_ms, epoch)?;
+        pw.close_and_promote(true, stats, health, last_promo_ms, epoch)?;
     }
 
     Ok(())
@@ -916,6 +1083,7 @@ mod tests {
                 &health_w,
                 &last_w,
                 &counters_w,
+                None,
             )
         });
 
@@ -1010,5 +1178,70 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "must not wait out 10s backoff after stop (took {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn r2_injected_writer_failures_end_within_1s_on_both_streams() {
+        for stream in ["raw", "processed"] {
+            for (kind, expected_substr) in [
+                (WriterFaultKind::NoSpace, "No space left on device"),
+                (WriterFaultKind::IoError, "Input/output error"),
+                (WriterFaultKind::RenameFailed, "rename"),
+                (WriterFaultKind::FinishFailed, "finish"),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                init_workspace(tmp.path()).unwrap();
+
+                let cfg = RecorderConfig {
+                    workspace: tmp.path().to_path_buf(),
+                    mock_source: true,
+                    fast_mock: false,
+                    sample_rate_hz: 48_000,
+                    capture_channels: 1,
+                    output_channels: 1,
+                    sample_format: SampleFormat::S16LE,
+                    raw_enabled: true,
+                    processed_enabled: true,
+                    segment_duration_s: 1,
+                    watchdog_stall_timeout_s: 20.0,
+                    watchdog_check_interval_s: 0.05,
+                    redis_url: None,
+                    ..Default::default()
+                };
+                let health = HealthState::new_from_config(&cfg);
+                let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+                let stop = Arc::new(AtomicBool::new(false));
+
+                let t0 = Instant::now();
+                let err = run_pipeline_once_with_fault(
+                    &cfg,
+                    &health,
+                    &stats,
+                    &stop,
+                    Some(PipelineFault { stream, kind }),
+                )
+                .expect_err("injected writer failure must return Err");
+                let elapsed = t0.elapsed().as_secs_f64();
+
+                // NoSpace/IoError fire on the first batch (~0.1s); Rename/Finish fire at segment end (~1.0s).
+                let max_elapsed = match kind {
+                    WriterFaultKind::NoSpace | WriterFaultKind::IoError => 1.0,
+                    WriterFaultKind::RenameFailed | WriterFaultKind::FinishFailed => 2.0,
+                };
+                assert!(
+                    elapsed < max_elapsed,
+                    "{stream}/{kind:?} took {elapsed:.2}s (limit {max_elapsed}s), err={err}"
+                );
+                assert!(
+                    !err.contains("pipeline stalled"),
+                    "{stream}/{kind:?} masked by stall: {err}"
+                );
+                assert!(
+                    err.contains(expected_substr),
+                    "{stream}/{kind:?} expected {expected_substr:?} in {err:?}"
+                );
+                assert!(!health.is_healthy(), "{stream}/{kind:?} must be unhealthy");
+            }
+        }
     }
 }

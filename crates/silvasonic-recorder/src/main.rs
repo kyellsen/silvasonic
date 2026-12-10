@@ -96,6 +96,13 @@ fn run_self_test() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // Ignore SIGXFSZ so hitting RLIMIT_FSIZE delivers EFBIG to write(2) and flows
+    // through the normal writer error + JSON logging path instead of terminating silently.
+    // SAFETY: setting SIG_IGN for SIGXFSZ is POSIX-standard and async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+
     let args: Vec<String> = env::args().collect();
     let cfg = match RecorderConfig::load_from_env_and_args(&args) {
         Ok(c) => c,
