@@ -1434,6 +1434,35 @@ mod tests {
     }
 
     #[test]
+    fn g1_health_snapshot_is_atomic_across_status_and_promotion_updates() {
+        // 1. Concurrent first `set_pipeline_status(true, "recording")` must never produce
+        //    a torn snapshot where `details == "starting"` yet `last_promoted_age_s` is Some.
+        for _ in 0..2_000 {
+            let h = HealthState::new(OutputFormat::Flac);
+            let h_writer = Arc::clone(&h);
+            let t = thread::spawn(move || {
+                h_writer.set_pipeline_status(true, "recording");
+            });
+            loop {
+                let (ok, _active, details, age) = h.effective_status_at(h.elapsed_ms());
+                if details == "starting" {
+                    assert!(
+                        !ok && age.is_none(),
+                        "torn snapshot: details='starting' paired with ok={ok}, age={age:?}"
+                    );
+                } else {
+                    assert!(
+                        ok && details == "recording" && age.is_some(),
+                        "torn snapshot: details={details:?}, ok={ok}, age={age:?}"
+                    );
+                    break;
+                }
+            }
+            let _ = t.join();
+        }
+    }
+
+    #[test]
     fn c4_heartbeat_reports_dropped_gap_markers_counter() {
         let health = HealthState::new(OutputFormat::Flac);
         let stats = RecordingStats::new(300.0, 300.0);
