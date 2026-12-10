@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from silvasonic.api import auth
 from silvasonic.api.auth.audit import sanitize_changes
 from silvasonic.api.auth.policy import (
     Principal,
@@ -213,3 +214,8 @@ class TestAuditRedaction:
             "tokens_revoked": 1,
             "password_reset": True,
         }
+
+    def test_public_auth_package_exports_token_name_limit(self) -> None:
+        """``silvasonic.api.auth`` re-exports ``API_TOKEN_NAME_MAX_LENGTH`` for Part 2 callers."""
+        assert "API_TOKEN_NAME_MAX_LENGTH" in auth.__all__
+        assert auth.API_TOKEN_NAME_MAX_LENGTH == 100
