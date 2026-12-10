@@ -30,6 +30,7 @@ from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import migrate, migrations
 from silvasonic.core.database.session import create_station_engine
+from sqlalchemy.engine.base import RootTransaction
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
@@ -706,3 +707,120 @@ class TestRecoverAdminLockAndSchemaGuards:
         assert link_path.is_file()
         assert stat.S_IMODE(link_path.stat().st_mode) == 0o600
         assert link_path.read_text(encoding="utf-8").strip() == issued.setup_code
+
+    async def test_commit_failure_after_replace_restores_file_symlink_and_unlinks_unreadable(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If COMMIT fails after file placement, restore readable/symlink or unlink unreadable."""
+        db_path, _, _ = db_pair
+
+        def _fail_commit(_self: RootTransaction) -> None:
+            raise sqlite3.OperationalError("simulated commit failure")
+
+        monkeypatch.setattr(RootTransaction, "commit", _fail_commit)
+
+        # 1. Readable regular file with custom mode is restored byte-for-byte with its mode.
+        readable = tmp_path / "readable.code"
+        readable.write_bytes(b"OLD-READABLE-CODE\n")
+        readable.chmod(0o640)
+        with pytest.raises(recover_admin.RecoveryError, match="simulated commit failure"):
+            recover_admin.recover_issue_setup_code(db_path, readable, replace=True)
+        assert readable.read_bytes() == b"OLD-READABLE-CODE\n"
+        assert stat.S_IMODE(readable.stat().st_mode) == 0o640
+        assert list(tmp_path.glob(".setup-code.*")) == []
+
+        # 2. Existing symlink is restored with its original target.
+        link = tmp_path / "symlink.code"
+        link_target = tmp_path / "missing-original.code"
+        link.symlink_to(link_target)
+        with pytest.raises(recover_admin.RecoveryError, match="simulated commit failure"):
+            recover_admin.recover_issue_setup_code(db_path, link, replace=True)
+        assert link.is_symlink()
+        assert os.readlink(link) == str(link_target)
+
+        # 3. Unreadable (0000) file: COMMIT failure must NEVER leave a new unaudited code on disk.
+        if os.geteuid() != 0:
+            unreadable = tmp_path / "unreadable.code"
+            unreadable.write_bytes(b"UNREADABLE-OLD\n")
+            unreadable.chmod(0o000)
+            try:
+                with pytest.raises(recover_admin.RecoveryError, match="simulated commit failure"):
+                    recover_admin.recover_issue_setup_code(db_path, unreadable, replace=True)
+                assert not unreadable.exists()
+            finally:
+                if unreadable.exists():
+                    unreadable.chmod(0o600)
+
+        # 4. Create path (replace=False): COMMIT failure unlinks the newly placed file.
+        created = tmp_path / "fresh.code"
+        with pytest.raises(recover_admin.RecoveryError, match="simulated commit failure"):
+            recover_admin.recover_issue_setup_code(db_path, created, replace=False)
+        assert not created.exists()
+        assert list(tmp_path.glob(".setup-code.*")) == []
+
+        # No audit row may have committed across any of the failed attempts.
+        con = sqlite3.connect(db_path)
+        try:
+            assert con.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+        finally:
+            con.close()
+
+    async def test_issue_setup_code_does_not_fsync_under_write_lock_or_waste_code_generation(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Temp staging/fsync runs outside BEGIN IMMEDIATE and create generates one code only."""
+        db_path, _, _ = db_pair
+        code_path = tmp_path / "setup.code"
+
+        in_write_tx = False
+        fsync_under_write_lock: list[int] = []
+        gen_calls = 0
+
+        real_open = recover_admin._open_for_recovery
+        real_fsync = os.fsync
+        real_gen = recover_admin.generate_setup_code
+
+        def _trace_sql(sql: str) -> None:
+            nonlocal in_write_tx
+            upper = sql.strip().upper()
+            if upper == "BEGIN IMMEDIATE":
+                in_write_tx = True
+            elif upper in {"COMMIT", "ROLLBACK"}:
+                in_write_tx = False
+
+        def _tracing_open(database: Path, *, lock_timeout_s: float) -> sqlite3.Connection:
+            conn = real_open(database, lock_timeout_s=lock_timeout_s)
+            conn.set_trace_callback(_trace_sql)
+            return conn
+
+        def _tracking_fsync(fd: int) -> None:
+            if in_write_tx:
+                fsync_under_write_lock.append(fd)
+            real_fsync(fd)
+
+        def _counting_gen() -> str:
+            nonlocal gen_calls
+            gen_calls += 1
+            return real_gen()
+
+        monkeypatch.setattr(recover_admin, "_open_for_recovery", _tracing_open)
+        monkeypatch.setattr(os, "fsync", _tracking_fsync)
+        monkeypatch.setattr(recover_admin, "generate_setup_code", _counting_gen)
+
+        first = recover_admin.recover_issue_setup_code(db_path, code_path, replace=False)
+        assert code_path.read_text(encoding="utf-8").strip() == first.setup_code
+        assert stat.S_IMODE(code_path.stat().st_mode) == 0o600
+        assert fsync_under_write_lock == []
+        assert gen_calls == 1
+
+        second = recover_admin.recover_issue_setup_code(db_path, code_path, replace=True)
+        assert code_path.read_text(encoding="utf-8").strip() == second.setup_code
+        assert stat.S_IMODE(code_path.stat().st_mode) == 0o600
+        assert fsync_under_write_lock == []
+        assert gen_calls == 2
