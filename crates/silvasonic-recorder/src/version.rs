@@ -1,8 +1,16 @@
 //! Compiled-in binary version and dynamically loaded C library versions (N-6, N-11).
 
+use std::ffi::CStr;
+
+unsafe extern "C" {
+    fn snd_asoundlib_version() -> *const libc::c_char;
+    static FLAC__VERSION_STRING: *const libc::c_char;
+    fn soxr_version() -> *const libc::c_char;
+}
+
 /// Compiled-in version string reported identically by `--version` and `status.json`.
 pub fn effective_version() -> &'static str {
-    ""
+    env!("SILVASONIC_EFFECTIVE_VERSION")
 }
 
 /// Runtime versions of dynamically linked native audio libraries (libasound, libFLAC, libsoxr).
@@ -13,17 +21,37 @@ pub struct RuntimeLibraryVersions {
     pub soxr: String,
 }
 
+unsafe fn cstr_or_unknown(ptr: *const libc::c_char) -> String {
+    if ptr.is_null() {
+        "unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Query dynamically linked C library version strings without touching any file.
 pub fn runtime_library_versions() -> RuntimeLibraryVersions {
-    RuntimeLibraryVersions {
-        alsa: String::new(),
-        flac: String::new(),
-        soxr: String::new(),
+    unsafe {
+        RuntimeLibraryVersions {
+            alsa: cstr_or_unknown(snd_asoundlib_version()),
+            flac: cstr_or_unknown(FLAC__VERSION_STRING),
+            soxr: cstr_or_unknown(soxr_version()),
+        }
     }
 }
 
 /// Format the `--version` output without touching any file on disk.
 pub fn format_version_banner() -> String {
-    String::new()
+    let libs = runtime_library_versions();
+    format!(
+        "silvasonic-recorder {} (libasound {}, libFLAC {}, libsoxr {})",
+        effective_version(),
+        libs.alsa,
+        libs.flac,
+        libs.soxr
+    )
 }
 
 #[cfg(test)]

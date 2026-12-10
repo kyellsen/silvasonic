@@ -2,12 +2,12 @@
 
 use serde_json::Value;
 use silvasonic_recorder::contracts::{
-    AlsaDeviceSelector, DeviceSelector, OutputFormatKind, ParsedSegmentName, RecorderAudioConfig,
-    RecorderConfigDoc, RecorderProcessingConfig, RecorderState, RecorderStatus,
-    RecorderStatusReason, RecorderStreamConfig, SegmentFileEntry, SegmentFiles,
-    SegmentJournalEntry, ServiceStatusDoc, UsbPortSelector, UsbSerialSelector,
     format_segment_filename, format_segment_stem, parse_recorder_config, parse_segment_filename,
-    parse_segment_journal_entry, parse_segment_stem, parse_service_status,
+    parse_segment_journal_entry, parse_segment_stem, parse_service_status, AlsaDeviceSelector,
+    DeviceSelector, OutputFormatKind, ParsedSegmentName, RecorderAudioConfig, RecorderConfigDoc,
+    RecorderProcessingConfig, RecorderState, RecorderStatus, RecorderStatusReason,
+    RecorderStreamConfig, SegmentFileEntry, SegmentFiles, SegmentJournalEntry, ServiceStatusDoc,
+    UsbPortSelector, UsbSerialSelector,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -168,7 +168,8 @@ fn schema_property_parity_service_status() {
     let schema = read_json(&repo_root().join("contracts/service-status/schema.json"));
     let defs = schema["$defs"].as_object().expect("$defs object");
 
-    let expected_defs: BTreeSet<String> = ["RecorderStatus"].into_iter().map(String::from).collect();
+    let expected_defs: BTreeSet<String> =
+        ["RecorderStatus"].into_iter().map(String::from).collect();
     let actual_defs: BTreeSet<String> = defs.keys().cloned().collect();
     assert_eq!(
         actual_defs, expected_defs,
