@@ -53,7 +53,7 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
 ## How to Change a Contract
 
 1. Edit the source Pydantic model in `packages/core/src/silvasonic/core/schemas/`.
-2. If the change affects `fleet-report`, update `docs/api/fleet-openapi.yaml` in the same commit so `test_api_contract_models.py` and `test_fleet_schemas.py` stay aligned.
+2. If the change affects `fleet-report`, update `docs/api/fleet-openapi.yaml` and regenerate `web/src/lib/api/fleet-schema.d.ts` (`cd web && pnpm run gen:api`) in the same commit so `test_api_contract_models.py`, `test_fleet_schemas.py`, and the web gate (`pnpm run gen:api:check`) stay aligned.
 3. Update the contract version in `scripts/export_contracts.py` (`CONTRACTS`) according to the versioning rules above.
 4. Regenerate the JSON Schemas:
    ```bash
