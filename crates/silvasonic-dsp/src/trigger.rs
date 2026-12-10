@@ -253,7 +253,23 @@ pub fn noise_floor(mel: &MelSpectrogram) -> Result<Vec<f32>, DspError> {
     Ok(quantile_per_bin(mel, FLOOR_QUANTILE))
 }
 
-fn plain_floor_unchecked(mel: &MelSpectrogram) -> Vec<f32> {
+/// Return each mel bin's plain floor: the lower quartile (`FLOOR_QUANTILE`), bounded to
+/// at most `GAP_RISE_DB` above its quietest frames (`GAP_QUANTILE`).
+///
+/// # Errors
+/// Returns [`DspError::NonFiniteInput`] if `mel` contains `NaN` or infinity,
+/// [`DspError::InvalidParameter`] if `mel` has zero frames, or
+/// [`DspError::NonFiniteOutput`] if scaling the gap quantile overflows `f32`.
+pub fn plain_floor(mel: &MelSpectrogram) -> Result<Vec<f32>, DspError> {
+    if !mel.is_finite() {
+        return Err(DspError::NonFiniteInput);
+    }
+    if mel.is_empty() {
+        return Err(DspError::InvalidParameter(
+            "spectrogram must have at least one frame",
+        ));
+    }
+
     let n_frames = mel.n_frames();
     let n_mels = mel.n_mels();
     let data = mel.as_slice();
@@ -277,27 +293,13 @@ fn plain_floor_unchecked(mel: &MelSpectrogram) -> Vec<f32> {
             *q_gap_ref
         };
         let bound = q_gap * factor;
-        out.push(q_floor.min(bound));
+        let val = q_floor.min(bound);
+        if !val.is_finite() {
+            return Err(DspError::NonFiniteOutput);
+        }
+        out.push(val);
     }
-    out
-}
-
-/// Return each mel bin's plain floor: the lower quartile (`FLOOR_QUANTILE`), bounded to
-/// at most `GAP_RISE_DB` above its quietest frames (`GAP_QUANTILE`).
-///
-/// # Errors
-/// Returns [`DspError::NonFiniteInput`] if `mel` contains `NaN` or infinity, or
-/// [`DspError::InvalidParameter`] if `mel` has zero frames.
-pub fn plain_floor(mel: &MelSpectrogram) -> Result<Vec<f32>, DspError> {
-    if !mel.is_finite() {
-        return Err(DspError::NonFiniteInput);
-    }
-    if mel.is_empty() {
-        return Err(DspError::InvalidParameter(
-            "spectrogram must have at least one frame",
-        ));
-    }
-    Ok(plain_floor_unchecked(mel))
+    Ok(out)
 }
 
 fn averaged_floor_unchecked(mel: &MelSpectrogram) -> Vec<f32> {
