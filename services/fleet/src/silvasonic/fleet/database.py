@@ -20,15 +20,20 @@ hands it the files of this package, the fleet's own refusal and its own
 opens the other's file.
 """
 
+from collections.abc import Sequence
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import structlog
+from silvasonic.core.database import migrate as core_migrate
 from silvasonic.core.database import schema
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+logger = structlog.get_logger()
 
 BUSY_TIMEOUT_MS = 5_000
 
@@ -52,6 +57,15 @@ def migrations() -> tuple[schema.Migration, ...]:
     return schema.load_migrations(files("silvasonic.fleet").joinpath("migrations"))
 
 
+def _database_file(cursor: Any) -> Path | None:
+    """Path of the ``main`` SQLite file on ``cursor``, or ``None`` for in-memory databases."""
+    cursor.execute("PRAGMA database_list")
+    for _seq, name, filename in cursor.fetchall():
+        if name == "main" and filename:
+            return Path(str(filename))
+    return None
+
+
 def ensure_schema(
     dbapi_connection: Any, available: tuple[schema.Migration, ...] | None = None
 ) -> None:
@@ -59,7 +73,9 @@ def ensure_schema(
 
     A file that is current takes no lock: every new connection passes here,
     the read-only ones included, and none of them may wait for a writer.
-    Its identity is checked all the same.
+    Its identity is checked all the same.  Before applying pending migrations
+    to an existing file, a backup is written beside it via
+    :func:`silvasonic.core.database.migrate.write_backup`.
 
     Args:
         dbapi_connection: A DBAPI connection in autocommit mode with foreign
@@ -86,9 +102,29 @@ def ensure_schema(
                 expected_id=FLEET_APPLICATION_ID,
             )
             return
+        db_path = _database_file(cursor)
     finally:
         cursor.close()
-    schema.migrate(dbapi_connection, shipped, refusal=refusal, identity=FLEET_APPLICATION_ID)
+
+    def back_up(current_version: int, pending: Sequence[schema.Migration]) -> None:
+        if db_path is None:
+            return
+        core_migrate.check_free_space(db_path)
+        backup = core_migrate.write_backup(db_path, timeout_s=BUSY_TIMEOUT_MS / 1000)
+        logger.info(
+            "fleet.migration_backup_written",
+            backup=str(backup),
+            version=current_version,
+            pending=[migration.filename for migration in pending],
+        )
+
+    schema.migrate(
+        dbapi_connection,
+        shipped,
+        before_apply=back_up,
+        refusal=refusal,
+        identity=FLEET_APPLICATION_ID,
+    )
 
 
 def _configure_connection(dbapi_connection: Any, _connection_record: Any) -> None:
