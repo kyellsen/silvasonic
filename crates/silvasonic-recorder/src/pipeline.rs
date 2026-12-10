@@ -15,7 +15,7 @@ use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{build_segment_filename, generate_run_id, set_target_xattr, DurableMover};
 use crate::ffi_flac::FlacEncoder;
-use crate::health::{sd_notify, HealthState};
+use crate::health::{sd_notify, sd_watchdog_ping_interval, HealthState};
 use crate::logging;
 use crate::ring::{create_sample_ring_with_stride, GapEvent, GapKind, SampleConsumer};
 use crate::stats::RecordingStats;
@@ -502,7 +502,6 @@ impl StreamWriter {
                 );
                 health.record_segment_promoted();
                 last_promo_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                sd_notify("WATCHDOG=1");
                 self.seq += 1;
                 Ok(true)
             }
@@ -650,15 +649,26 @@ pub fn run_pipeline_once_with_hooks(
 
     health.set_pipeline_status(true, "recording");
 
-    // Supervisor loop: wake immediately when EITHER thread exits (A1-F2), propagate
-    // SIGTERM, and enforce the stall timeout.
+    // Supervisor loop: wake immediately when EITHER thread exits (A1-F2), feed the
+    // systemd watchdog from capture-loop liveness rather than segment promotion (A1-F7),
+    // propagate SIGTERM, and enforce the stall timeout.
     let stall_limit_ms = (cfg.watchdog_stall_timeout_s * 1000.0) as u64 + cfg.inject_write_delay_ms;
     let check_step = Duration::from_secs_f64(cfg.watchdog_check_interval_s.clamp(0.02, 0.1));
+    let wd_interval = sd_watchdog_ping_interval();
+    let mut last_cap_hb = counters.heartbeat_seq.load(Ordering::Relaxed);
+    let mut last_wd_ping: Option<Instant> = None;
     let mut stalled_err: Option<String> = None;
 
     loop {
         if global_stop.load(Ordering::Relaxed) {
             run_stop.store(true, Ordering::Relaxed);
+        }
+
+        let cur_cap_hb = counters.heartbeat_seq.load(Ordering::Relaxed);
+        if should_ping_capture_watchdog(cur_cap_hb, last_cap_hb, last_wd_ping, wd_interval) {
+            last_cap_hb = cur_cap_hb;
+            last_wd_ping = Some(Instant::now());
+            sd_notify("WATCHDOG=1");
         }
 
         let (cap_done, writer_done) = {
@@ -721,6 +731,15 @@ pub fn run_pipeline_once_with_hooks(
     }
     health.set_active(false);
     Ok(())
+}
+
+fn should_ping_capture_watchdog(
+    cur_cap_hb: u64,
+    last_cap_hb: u64,
+    last_wd_ping: Option<Instant>,
+    wd_interval: Duration,
+) -> bool {
+    cur_cap_hb != last_cap_hb && last_wd_ping.is_none_or(|t| t.elapsed() >= wd_interval)
 }
 
 /// Supervise `run_once` with consecutive-failure streak reset and exponential backoff.
@@ -1521,5 +1540,22 @@ mod tests {
             (missing_s - 0.3).abs() < 0.005,
             "missing_s must equal lost duration 0.3s (14_400/48_000), got {missing_s}"
         );
+    }
+
+    #[test]
+    fn r4_watchdog_ping_only_fires_when_capture_heartbeat_advances() {
+        let interval = Duration::from_millis(20);
+        // No capture progress -> never pings even with no previous ping
+        assert!(!should_ping_capture_watchdog(0, 0, None, interval));
+        // Capture advanced and no prior ping -> pings immediately
+        assert!(should_ping_capture_watchdog(1, 0, None, interval));
+        // Just pinged -> respects interval even if capture keeps advancing
+        let now = Instant::now();
+        assert!(!should_ping_capture_watchdog(5, 1, Some(now), interval));
+        thread::sleep(Duration::from_millis(25));
+        // After interval, still no ping if capture stalled (heartbeat stuck at 1)
+        assert!(!should_ping_capture_watchdog(1, 1, Some(now), interval));
+        // After interval + capture advanced -> pings again
+        assert!(should_ping_capture_watchdog(2, 1, Some(now), interval));
     }
 }

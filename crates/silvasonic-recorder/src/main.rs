@@ -148,6 +148,7 @@ fn main() -> ExitCode {
 
     let health_handle = if cfg.health_port > 0 {
         Some(spawn_health_server(
+            &cfg.health_host,
             cfg.health_port,
             Arc::clone(&health),
             Arc::clone(&stop),

@@ -190,6 +190,7 @@ pub struct RecorderConfig {
     pub flac_compression_level: u32,
     pub ring_buffer_s: u32,
 
+    pub health_host: String,
     pub health_port: u16,
 
     pub watchdog_max_restarts: u32,
@@ -232,6 +233,7 @@ impl Default for RecorderConfig {
             output_format: OutputFormat::Flac,
             flac_compression_level: 5,
             ring_buffer_s: 25,
+            health_host: "0.0.0.0".to_string(),
             health_port: 9500,
             watchdog_max_restarts: 5,
             watchdog_check_interval_s: 5.0,
@@ -324,6 +326,9 @@ impl RecorderConfig {
         }
         if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_WORKSPACE") {
             cfg.workspace = PathBuf::from(v);
+        }
+        if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_HOST") {
+            cfg.health_host = v;
         }
         cfg.health_port =
             map_u32(&get_env, "SILVASONIC_RECORDER_PORT", 9500).min(u32::from(u16::MAX)) as u16;
