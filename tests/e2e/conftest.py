@@ -8,13 +8,16 @@ workspaces with their directory.
 """
 
 import asyncio
+import ipaddress
 import shutil
-from collections.abc import Callable, Generator
-from dataclasses import dataclass
+import subprocess
+from collections.abc import Callable, Generator, Mapping, Sequence
+from dataclasses import dataclass, field
 
 import pytest
 from silvasonic.test_utils.built_images import check_built_images
 from silvasonic.test_utils.stack import (
+    API_ALIAS,
     GATEWAY_TEST_PASSWORD,
     GATEWAY_TEST_USER,
     api_on,
@@ -29,6 +32,52 @@ from ._seed import SeededStation, seed
 
 #: The gateway's name on the stack's network, the browser's base URL host.
 GATEWAY_ALIAS = "test-gateway"
+#: Seconds a diagnostic command may run before timing out on a failure path.
+_DIAGNOSTIC_TIMEOUT_S = 10
+
+
+def container_ip_on_network(container: DockerContainer, network: Network) -> str:
+    """Return ``container``'s live IP address on ``network``.
+
+    Reloads the wrapped container first because ``testcontainers`` keeps the
+    pre-start attributes returned by ``create``. Fails loudly if ``container``
+    is not attached to ``network`` or carries no valid address.
+    """
+    wrapped = container.get_wrapped_container()
+    wrapped.reload()
+    label = getattr(wrapped, "name", None) or getattr(wrapped, "short_id", None) or "unknown"
+    attrs = wrapped.attrs or {}
+    networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+    endpoint = networks.get(network.name)
+    if endpoint is None:
+        raw_net = getattr(network, "_network", None)
+        network_id = getattr(raw_net, "id", None)
+        if isinstance(network_id, str) and network_id:
+            endpoint = next(
+                (
+                    info
+                    for info in networks.values()
+                    if isinstance(info, dict) and info.get("NetworkID") == network_id
+                ),
+                None,
+            )
+    if not isinstance(endpoint, dict):
+        msg = (
+            f"container {label!r} is not attached to network {network.name!r} "
+            f"(seen: {sorted(networks)})"
+        )
+        raise RuntimeError(msg)
+    raw = str(endpoint.get("IPAddress") or endpoint.get("GlobalIPv6Address") or "").strip()
+    address = raw.partition("/")[0].strip()
+    if not address:
+        msg = f"container {label!r} has no IP address on network {network.name!r}"
+        raise RuntimeError(msg)
+    try:
+        ipaddress.ip_address(address)
+    except ValueError as exc:
+        msg = f"container {label!r} reported invalid IP {raw!r} on network {network.name!r}"
+        raise RuntimeError(msg) from exc
+    return address
 
 
 def _container_tail(name: str, container: DockerContainer, *, lines: int = 40) -> str:
@@ -48,6 +97,94 @@ def _container_tail(name: str, container: DockerContainer, *, lines: int = 40) -
     return f"[{name} status={status}]\n{tail}"
 
 
+def _one_line(text: str) -> str:
+    """Collapse whitespace and newlines into a single diagnostic line."""
+    return " ".join(text.split())
+
+
+def _network_inspect(network: Network) -> str:
+    """Return ``podman network inspect`` output for ``network``, or a one-line error."""
+    try:
+        result = subprocess.run(
+            ["podman", "network", "inspect", network.name],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_DIAGNOSTIC_TIMEOUT_S,
+        )
+    except Exception as exc:
+        return f"[network {network.name}] unavailable: {_one_line(str(exc))}"
+    if result.returncode != 0:
+        detail = _one_line(f"{result.stdout or ''} {result.stderr or ''}") or "no output"
+        return f"[network {network.name}] unavailable (exit {result.returncode}): {detail}"
+    body = (result.stdout or "").strip()
+    if not body:
+        return f"[network {network.name}] unavailable: empty inspect output"
+    return f"[network {network.name}]\n{body}"
+
+
+def _network_addresses(
+    network: Network,
+    containers: Sequence[tuple[str, DockerContainer]],
+) -> str:
+    """Return each stack container's live address on ``network``, or a one-line error."""
+    lines = [f"[network addresses on {network.name}]"]
+    for name, container in containers:
+        try:
+            address = container_ip_on_network(container, network)
+        except Exception as exc:
+            lines.append(f"{name}: unavailable ({_one_line(str(exc))})")
+        else:
+            lines.append(f"{name}: {address}")
+    return "\n".join(lines)
+
+
+def _lookup_from_container(label: str, container: DockerContainer, hostname: str) -> str:
+    """Ask ``container`` to resolve ``hostname`` via ``getent hosts``, or return one-line error."""
+    try:
+        wrapped = container.get_wrapped_container()
+        container_id = getattr(wrapped, "id", None) or getattr(wrapped, "name", None)
+        if not container_id:
+            return f"[{label} lookup {hostname}] unavailable: container has no id"
+        result = subprocess.run(
+            ["podman", "exec", str(container_id), "getent", "hosts", hostname],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_DIAGNOSTIC_TIMEOUT_S,
+        )
+    except Exception as exc:
+        return f"[{label} lookup {hostname}] unavailable: {_one_line(str(exc))}"
+    output = "\n".join(
+        part.strip() for part in (result.stdout or "", result.stderr or "") if part.strip()
+    )
+    if result.returncode != 0:
+        detail = _one_line(output) or "no output"
+        return f"[{label} lookup {hostname}] failed (exit {result.returncode}): {detail}"
+    if not output:
+        return f"[{label} lookup {hostname}] unavailable: no output"
+    return f"[{label} lookup {hostname}]\n{output}"
+
+
+def stack_diagnostics(
+    network: Network,
+    *,
+    redis: DockerContainer,
+    api: DockerContainer,
+    gateway: DockerContainer,
+) -> str:
+    """Collect API/gateway tails, network inspect, container IPs and gateway API lookup."""
+    return "\n\n".join(
+        (
+            _container_tail("api", api),
+            _container_tail("gateway", gateway),
+            _network_inspect(network),
+            _network_addresses(network, (("redis", redis), ("api", api), ("gateway", gateway))),
+            _lookup_from_container("gateway", gateway, API_ALIAS),
+        )
+    )
+
+
 @dataclass(frozen=True)
 class Stack:
     """What a test needs to reach the running stack."""
@@ -58,7 +195,9 @@ class Stack:
     #: The gateway's address from the host, for a test that asks it directly.
     host_url: str
     station: SeededStation
-    #: Snapshot of API and gateway container status + tail logs on failure.
+    #: Fixed ``/etc/hosts`` entries for the browser container (gateway alias → live IP).
+    extra_hosts: Mapping[str, str] = field(default_factory=dict)
+    #: Snapshot of API/gateway logs and stack network diagnostics on failure.
     diagnostics: Callable[[], str] = lambda: ""
 
 
@@ -93,23 +232,30 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Generator[Stack]:
         station = asyncio.run(seed(database, workspace))
         with (
             Network() as network,
-            redis_on(network),
+            redis_on(network) as redis,
             api_on(network, database, workspace) as api,
-            gateway_on(network, GATEWAY_ALIAS) as gateway,
         ):
-            host = gateway.get_container_host_ip()
-            yield Stack(
-                network=network,
-                base_url=f"http://{GATEWAY_ALIAS}",
-                host_url=f"http://{host}:{gateway.get_exposed_port(80)}",
-                station=station,
-                diagnostics=lambda: "\n\n".join(
-                    (
-                        _container_tail("api", api),
-                        _container_tail("gateway", gateway),
-                    )
-                ),
-            )
+            api_ip = container_ip_on_network(api, network)
+            with gateway_on(
+                network,
+                GATEWAY_ALIAS,
+                extra_hosts={API_ALIAS: api_ip},
+            ) as gateway:
+                gateway_ip = container_ip_on_network(gateway, network)
+                host = gateway.get_container_host_ip()
+                yield Stack(
+                    network=network,
+                    base_url=f"http://{GATEWAY_ALIAS}",
+                    host_url=f"http://{host}:{gateway.get_exposed_port(80)}",
+                    station=station,
+                    extra_hosts={GATEWAY_ALIAS: gateway_ip},
+                    diagnostics=lambda: stack_diagnostics(
+                        network,
+                        redis=redis,
+                        api=api,
+                        gateway=gateway,
+                    ),
+                )
     finally:
         # Database with its WAL, the recordings and the clip.
         shutil.rmtree(root, ignore_errors=True)

@@ -57,6 +57,7 @@ def test_station_app_on_the_stack(
         seeded.as_env(),
         tmp_path,
         BROWSER_TIMEOUT_S,
+        extra_hosts=stack.extra_hosts,
     )
     assert run.exit_code == 0, (
         f"Playwright failed (traces in {tmp_path}):\n{run.output}\n"
