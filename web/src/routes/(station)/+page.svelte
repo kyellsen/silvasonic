@@ -16,6 +16,7 @@ import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
 
@@ -111,6 +112,16 @@ $effect(() => {
     if (how) load(how);
   });
 });
+
+// Keep latest detections synchronized with review answers from the inspector.
+$effect(() =>
+  subscribeDetectionUpdates((updated) => {
+    latest.patch((current) => ({
+      ...current,
+      items: current.items.map((item) => (item.id === updated.id ? updated : item)),
+    }));
+  }),
+);
 
 // Leaving the page calls off what is still on its way.
 $effect(() => () => {
