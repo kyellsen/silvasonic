@@ -33,6 +33,7 @@ from silvasonic.birdnet.species import (
     register_species,
     v24_label,
 )
+from silvasonic.birdnet.wait import wait_or_shutdown
 from silvasonic.core.database.analysis_models import register_analysis_model
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.recordings import Recording
@@ -96,6 +97,10 @@ CGROUP_MEMORY_MAX = Path("/sys/fs/cgroup/memory.max")
 
 class NoModelLoadedError(RuntimeError):
     """No model of the chain fits or loads."""
+
+
+class _ShutdownRequestedError(Exception):
+    """Internal signal that shutdown arrived during a startup retry wait."""
 
 
 def memory_max_mib() -> int | None:
@@ -789,8 +794,11 @@ class BirdNETService(SilvaService):
                     raise
                 log.warning("birdnet.model_registration_retry", model=model.key, error=str(exc))
                 self.health.update_status("birdnet", False, "database_unavailable")
-            self.health.touch()
-            await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+                self.health.touch()
+                if await wait_or_shutdown(
+                    self._shutdown_event, self.env_settings.DB_RETRY_INTERVAL_S
+                ):
+                    raise _ShutdownRequestedError from exc
 
     def _candidates(self, wanted: str) -> list[RunnableModelKey]:
         """``wanted``'s chain without the models whose peak is above the worker's limit.
@@ -838,6 +846,8 @@ class BirdNETService(SilvaService):
         for candidate in self._candidates(key):
             try:
                 loaded = await self._activate_model(candidate)
+            except _ShutdownRequestedError:
+                raise
             except Exception as exc:
                 error = str(exc)
                 first_error = first_error or error
@@ -881,6 +891,8 @@ class BirdNETService(SilvaService):
         """
         try:
             return await self._activate_or_fall_back(wanted)
+        except _ShutdownRequestedError:
+            return None
         except Exception as exc:
             log.error(
                 "birdnet.model_change_failed", model=wanted, previous=previous, error=str(exc)
@@ -930,6 +942,8 @@ class BirdNETService(SilvaService):
 
         try:
             engine, labels = await self._activate_or_fall_back(self._wanted())
+        except _ShutdownRequestedError:
+            return
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
             await self.hold_unhealthy("birdnet", str(e))
@@ -964,6 +978,8 @@ class BirdNETService(SilvaService):
                 self._release_model()
                 switched = await self._switch_model(wanted, previous)
                 if switched is None:
+                    if self._shutdown_event.is_set():
+                        return
                     # The previous model ran minutes ago: its failure now is
                     # most likely this process (memory the released model's
                     # runtime kept), not the image.  End; the Controller
@@ -994,8 +1010,10 @@ class BirdNETService(SilvaService):
 
                 recording = await self._claim_next_recording()
                 if recording is None:
-                    # No work found, sleep
-                    await asyncio.sleep(self.env_settings.POLLING_INTERVAL_S)
+                    # No work found, wait for polling interval or shutdown
+                    await wait_or_shutdown(
+                        self._shutdown_event, self.env_settings.POLLING_INTERVAL_S
+                    )
                     continue
 
                 if await self._give_up_if_exhausted(recording):
@@ -1099,7 +1117,7 @@ class BirdNETService(SilvaService):
                 # Soft-fail transient DB errors or post-rollback persistence failures (ADR-0030)
                 log.warning("birdnet.db_cycle_failed", error=str(exc))
                 self.health.update_status("birdnet", False, "database_unavailable")
-                await asyncio.sleep(self.env_settings.DB_RETRY_INTERVAL_S)
+                await wait_or_shutdown(self._shutdown_event, self.env_settings.DB_RETRY_INTERVAL_S)
                 continue
 
         # Emit final summary on shutdown
