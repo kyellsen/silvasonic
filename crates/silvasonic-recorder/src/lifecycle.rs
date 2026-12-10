@@ -162,6 +162,16 @@ fn join_bounded(handle: thread::JoinHandle<()>, timeout: Duration) {
 
 /// Run the full native Recorder lifecycle loop and return an exit code from `exit_codes`.
 pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
+    run_lifecycle_with_presence_override(opts, global_stop, None)
+}
+
+/// Like [`run_lifecycle`], accepting an optional test-only presence-check callback override
+/// (used to inject deterministic capture-thread panics for `EXIT_INTERNAL` testing).
+pub fn run_lifecycle_with_presence_override(
+    opts: RunOptions,
+    global_stop: Arc<AtomicBool>,
+    presence_override: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> u8 {
     logging::init(opts.station_env.development_mode);
 
     if !is_valid_instance_id(&opts.instance_id) {
@@ -484,7 +494,6 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
             let cfg_path = opts.config_path.clone();
             let inst_id = opts.instance_id.clone();
             let active_hash = cfg_hash.clone();
-            let active_meta_w = active_meta.clone();
             let rt_w = opts.station_env.runtime_path.clone();
             let st_w = Arc::clone(&status);
             let stats_w = Arc::clone(&stats);
@@ -519,13 +528,16 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                                 }
                                 ConfigPoll::Rejected { error } => {
                                     // N-5: Never end a running recording on invalid config!
-                                    logging::warning(
-                                        "config.rejected_while_recording",
-                                        &[("error", json!(error))],
-                                    );
-                                    st_w.set_recording_config_rejected(error);
-                                    flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
-                                    rejected_reported = true;
+                                    if !w_done.load(Ordering::Acquire) {
+                                        logging::warning(
+                                            "config.rejected_while_recording",
+                                            &[("error", json!(error))],
+                                        );
+                                        if st_w.set_recording_config_rejected(error) {
+                                            flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
+                                            rejected_reported = true;
+                                        }
+                                    }
                                 }
                                 ConfigPoll::Valid { hash, doc: new_doc } => {
                                     if hash != active_hash {
@@ -541,9 +553,13 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
                                         s_stop.store(true, Ordering::Release);
                                         break;
                                     } else if rejected_reported {
-                                        // Config returned to active valid state: clear warning.
-                                        st_w.set_recording(active_meta_w.clone());
-                                        flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
+                                        // Config returned to active valid state: clear warning only
+                                        // while still actively recording (Finding 5).
+                                        if !w_done.load(Ordering::Acquire)
+                                            && st_w.clear_recording_config_rejected()
+                                        {
+                                            flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
+                                        }
                                         rejected_reported = false;
                                     }
                                 }
@@ -581,7 +597,9 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
 
         // Optional sysfs presence callback for mock-mode hot-unplug simulation (R3).
         let presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
-            if opts.test_opts.mock_source && opts.test_opts.sysfs_root.is_some() {
+            if let Some(ref override_cb) = presence_override {
+                Some(Arc::clone(override_cb))
+            } else if opts.test_opts.mock_source && opts.test_opts.sysfs_root.is_some() {
                 let sel = doc.device.clone();
                 let root = sysfs_root.clone();
                 Some(Arc::new(move || {
