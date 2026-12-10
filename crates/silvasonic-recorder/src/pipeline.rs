@@ -568,6 +568,7 @@ struct StreamWriter {
     flac_level: u32,
     segment_duration_s: u32,
     run_id: String,
+    workspace: PathBuf,
     buffer_dir: PathBuf,
     data_dir: PathBuf,
     seq: u64,
@@ -610,6 +611,7 @@ impl StreamWriter {
         } else {
             None
         };
+        let mover_run_id = run_id.clone();
         let mover = DurableMover::with_hooks(
             stream_name,
             sync_fn,
@@ -620,24 +622,15 @@ impl StreamWriter {
                     final_name,
                     size_bytes,
                     sync_s,
-                    awaiting_ticket,
                     ..
                 } => {
-                    if let Some(t) = awaiting_ticket {
-                        status.complete_awaiting_promotion(t);
-                    }
+                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
                     stats.record_promotion(stream_name, &final_name, size_bytes, sync_s, true);
                     let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
                     acc.on_stream_resolved(stream_name, seq, StreamResolution::Promoted, &status);
                 }
-                MoverEvent::SyncFailed {
-                    seq,
-                    awaiting_ticket,
-                    ..
-                } => {
-                    if let Some(t) = awaiting_ticket {
-                        status.complete_awaiting_promotion(t);
-                    }
+                MoverEvent::SyncFailed { seq, .. } => {
+                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
                     status.inc_failed_syncs();
                     let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
                     acc.on_stream_resolved(stream_name, seq, StreamResolution::SyncFailed, &status);
@@ -646,11 +639,9 @@ impl StreamWriter {
                     seq,
                     final_name,
                     error,
-                    awaiting_ticket,
+                    ..
                 } => {
-                    if let Some(t) = awaiting_ticket {
-                        status.complete_awaiting_promotion(t);
-                    }
+                    status.complete_segment_awaiting_promotion(&mover_run_id, seq);
                     stats.record_error(stream_name, &final_name, &error);
                     let mut acc = journal_acc.lock().unwrap_or_else(|e| e.into_inner());
                     acc.record_fatal(WriterError::stream(stream_name, error));
@@ -672,6 +663,7 @@ impl StreamWriter {
             flac_level,
             segment_duration_s,
             run_id,
+            workspace: workspace.to_path_buf(),
             buffer_dir: workspace.join(".buffer").join(stream_name),
             data_dir: workspace.join("data").join(stream_name),
             seq: 0,
@@ -965,15 +957,19 @@ impl StreamWriter {
             );
         }
 
-        // Hand closed segment to this stream's mover and return immediately (R2).
-        let awaiting_ticket = status.register_awaiting_promotion();
+        // Hand closed segment to this stream's mover and return immediately (R2, F7).
+        status.register_segment_awaiting_promotion(
+            Some(self.workspace.clone()),
+            &self.run_id,
+            promoted_seq,
+        );
         self.mover.enqueue(PromoteRequest {
             src: seg.part_path,
             data_dir: self.data_dir.clone(),
             final_name: seg.final_name,
             size_bytes,
             seq: promoted_seq,
-            awaiting_ticket: Some(awaiting_ticket),
+            awaiting_ticket: None,
         });
         Ok(true)
     }
