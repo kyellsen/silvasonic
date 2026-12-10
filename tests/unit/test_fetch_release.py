@@ -240,6 +240,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 1001,
                     "headSha": commit,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": "completed",
                     "conclusion": "success",
                     "createdAt": "2026-12-10T14:05:00Z",
@@ -276,6 +278,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 2002,
                     "headSha": commit,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": "completed",
                     "conclusion": "success",
                     "createdAt": "2026-12-10T14:10:00Z",
@@ -321,6 +325,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 3003,
                     "headSha": commit,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": status,
                     "conclusion": conclusion,
                     "createdAt": "2026-12-10T14:12:00Z",
@@ -349,6 +355,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 4004,
                     "headSha": commit,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": "completed",
                     "conclusion": "success",
                     "createdAt": "2026-12-10T14:15:00Z",
@@ -381,6 +389,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 5005,
                     "headSha": requested,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": "completed",
                     "conclusion": "success",
                     "createdAt": "2026-12-10T14:16:00Z",
@@ -415,6 +425,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 6001,
                     "headSha": commit_a,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": "completed",
                     "conclusion": "success",
                     "createdAt": "2026-12-10T14:20:00Z",
@@ -422,6 +434,8 @@ class TestFetchRelease:
                 {
                     "databaseId": 6002,
                     "headSha": commit_b,
+                    "event": "push",
+                    "headBranch": "main",
                     "status": "completed",
                     "conclusion": "success",
                     "createdAt": "2026-12-10T14:25:00Z",
@@ -558,3 +572,48 @@ class TestFetchRelease:
         monkeypatch.setattr(fetch_release.shutil, "which", lambda _cmd: str(bad_zstd))
         with pytest.raises(fetch_release.FetchReleaseError, match="corrupt frame"):
             fetch_release._decompress_zstd(b"bad")
+
+    @pytest.mark.parametrize(
+        ("event", "branch"),
+        [
+            ("pull_request", "feature/pr-branch"),
+            ("pull_request", "main"),
+            ("push", "feature/not-main"),
+            ("workflow_dispatch", "main"),
+        ],
+    )
+    def test_o6_refuses_non_main_or_non_push_green_runs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        event: str,
+        branch: str,
+    ) -> None:
+        """O-6: Only completed successful 'push' runs on 'main' may be fetched."""
+        commit = "7777777788888888999999990000000011111111"
+        arm_tb = _make_valid_tarball(tmp_path, commit=commit, arch="arm64")
+        bin_dir, log_file = _install_fake_gh(
+            tmp_path,
+            runs=[
+                {
+                    "databaseId": 7001,
+                    "headSha": commit,
+                    "event": event,
+                    "headBranch": branch,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "createdAt": "2026-12-10T14:30:00Z",
+                }
+            ],
+            artifacts_by_name={f"silvasonic-release-{commit}-arm64": arm_tb},
+        )
+        dest = tmp_path / "releases"
+        code, payload = _run_fetch(
+            bin_dir, [commit, "--arch", "arm64", "--output-dir", str(dest)], monkeypatch
+        )
+        assert code != 0
+        assert payload["ok"] is False
+        assert "main" in payload["error"] or "push" in payload["error"]
+        assert not (dest.exists() and list(dest.glob("*.tar.zst")))
+        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        assert not any(c[:2] == ["run", "download"] for c in calls)

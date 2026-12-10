@@ -550,7 +550,38 @@ class TestCiReleaseJobAndJustfile:
         for forbidden in ("gh release", "podman push", "docker push", "ghcr.io"):
             assert forbidden not in commands
 
-    def test_ci_release_job_uses_pr_head_sha_for_commit_and_artefact_name(self) -> None:
+    def test_o6_resolve_commit_refuses_mismatched_commit_against_git_checkout(
+        self, tmp_path: Path
+    ) -> None:
+        """O-6: build_release refuses when --commit does not match the checked-out HEAD."""
+        repo = tmp_path / "git-repo"
+        repo.mkdir()
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True)
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        assert build_release.resolve_commit(repo, head_sha) == head_sha
+        other = "0" * 40 if head_sha != "0" * 40 else "1" * 40
+        with pytest.raises(build_release.ReleaseBuildError, match="does not match"):
+            build_release.resolve_commit(repo, other)
+
+    def test_o6_ci_release_job_labels_checked_out_commit_not_pr_head_sha(self) -> None:
+        """O-6: CI release job labels with checked-out github.sha, never pull_request.head.sha."""
         workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
         steps = workflow["jobs"]["release"]["steps"]
         build_step = next(
@@ -561,9 +592,9 @@ class TestCiReleaseJobAndJustfile:
         )
         commit_expr = str(build_step.get("env", {}).get("COMMIT_SHA", ""))
         artefact_name = str(upload_step["with"]["name"])
-        assert "github.event.pull_request.head.sha" in commit_expr
+        assert "github.event.pull_request.head.sha" not in commit_expr
         assert "github.sha" in commit_expr
-        assert "github.event.pull_request.head.sha" in artefact_name
+        assert "github.event.pull_request.head.sha" not in artefact_name
         assert "github.sha" in artefact_name
 
     def test_justfile_exposes_release_local_recipe(self) -> None:
