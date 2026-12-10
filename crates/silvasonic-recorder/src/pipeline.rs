@@ -1004,6 +1004,7 @@ pub fn run_pipeline_session_with_opened(
     let writer_status = Arc::clone(status);
     let writer_counters = Arc::clone(&counters);
     let writer_exit = Arc::clone(&exit_notify);
+    let supervisor_counts = journal_counts.clone();
     let writer_handle = match thread::Builder::new()
         .name("silva-writer".to_string())
         .spawn(move || -> Result<(), WriterError> {
@@ -1080,6 +1081,9 @@ pub fn run_pipeline_session_with_opened(
             last_wd_frames = cur_frames;
             last_wd_ping = Some(Instant::now());
             sd_notify("WATCHDOG=1");
+            if let Some(ref c) = supervisor_counts {
+                c.record_watchdog_ping();
+            }
         }
 
         if cur_frames > 0 && last_wd_ping.is_some() {
