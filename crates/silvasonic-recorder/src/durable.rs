@@ -3334,11 +3334,41 @@ mod tests {
         assert_eq!(fs::read(&active_part).unwrap(), active_bytes);
         assert_eq!(fs::read(&active_scratch).unwrap(), partial_bytes);
 
-        // Verify rescued audio preserves exact sample values and positions!
+        // Verify rescued audio preserves exact sample values and positions (F6).
         let hdr = parse_flac_header(&promoted[0]).unwrap();
         assert!(hdr.total_samples > 10_000 && hdr.total_samples < n_frames);
         let probe = crate::verify::verify_flac_strict(&promoted[0]).unwrap();
         assert_eq!(probe.frames, hdr.total_samples);
+        let decode_out = std::process::Command::new("flac")
+            .args([
+                "-d",
+                "-s",
+                "-c",
+                "--force-raw-format",
+                "--endian=little",
+                "--sign=signed",
+                "--",
+            ])
+            .arg(&promoted[0])
+            .output()
+            .expect("flac decode failed");
+        assert!(
+            decode_out.status.success(),
+            "flac -d failed on {}: {}",
+            promoted[0].display(),
+            String::from_utf8_lossy(&decode_out.stderr)
+        );
+        let decoded: Vec<i32> = decode_out
+            .stdout
+            .chunks_exact(2)
+            .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        assert_eq!(decoded.len(), hdr.total_samples as usize);
+        assert_eq!(
+            decoded,
+            expected_signal[..decoded.len()],
+            "R4/F6: rescued samples must match original signal value-for-value and position-for-position"
+        );
     }
 
     #[test]
@@ -3479,7 +3509,76 @@ mod tests {
         assert_eq!(
             rlog,
             vec![(false, false), (true, true)],
-            "R1 rescue: file sync must happen before link/rename into data/ and dir sync after: {rlog:?}"
+            "R1 rescue (already-valid): file sync must happen before link/rename into data/ and dir sync after: {rlog:?}"
+        );
+
+        // Case 4 (F6): Rescue re-encoded copy path must also sync the `.rescue_*.flac.tmp`
+        // replacement copy BEFORE linking/renaming into data/raw/, then sync data/raw/.
+        let tmp_re = tempfile::tempdir().unwrap();
+        init_workspace(tmp_re.path()).unwrap();
+        let re_part = tmp_re
+            .path()
+            .join(".buffer/raw/dddd4444_00000000.part.flac");
+        let re_name = "2026-12-10T10-00-03Z_1s_dddd4444_00000000.flac";
+        let re_dst = tmp_re.path().join("data/raw").join(re_name);
+        {
+            let mut enc = crate::ffi_flac::FlacEncoder::create(
+                &re_part,
+                48_000,
+                1,
+                16,
+                5,
+                48_000,
+                &[
+                    ("SILVASONIC_RUN_ID", "dddd4444"),
+                    ("SILVASONIC_SEQ", "0"),
+                    ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:03.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            let sig: Vec<i32> = (0..32_768).map(|i| ((i * 31) % 3000) - 1500).collect();
+            enc.write_interleaved(&sig).unwrap();
+            enc.finish().unwrap();
+        }
+        // Simulate mid-segment crash (zeroed STREAMINFO MD5 + truncated mid-frame) so rescue
+        // MUST re-encode into `.rescue_eeee5555_0.flac.tmp`.
+        let mut partial = fs::read(&re_part).unwrap();
+        partial[26..42].fill(0);
+        partial.truncate(partial.len() * 2 / 3 + 7);
+        fs::write(&re_part, &partial).unwrap();
+        let _ = set_target_xattr(&re_part, re_name);
+        let re_log: Arc<Mutex<Vec<(String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let re_log_cb = Arc::clone(&re_log);
+        let re_dst_check = re_dst.clone();
+        let rep_re =
+            rescue_orphans_with_sync_fn(tmp_re.path(), Some("eeee5555"), Some(1), &|p, is_dir| {
+                let dst_existed = re_dst_check.exists();
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                re_log_cb.lock().unwrap().push((fname, is_dir, dst_existed));
+                Ok(())
+            });
+        assert_eq!(rep_re.rescue_io_errors, 0);
+        assert!(re_dst.is_file());
+        let relog = re_log.lock().unwrap().clone();
+        assert_eq!(
+            relog.len(),
+            2,
+            "expected scratch file sync then dir sync: {relog:?}"
+        );
+        assert!(
+            relog[0].0.starts_with(".rescue_eeee5555_")
+                && relog[0].0.ends_with(".flac.tmp")
+                && !relog[0].1
+                && !relog[0].2,
+            "R1 rescue (re-encoded): replacement scratch file must sync before entering data/: {relog:?}"
+        );
+        assert!(
+            relog[1].1 && relog[1].2,
+            "R1 rescue (re-encoded): dir sync must follow link/rename into data/: {relog:?}"
         );
     }
 }
