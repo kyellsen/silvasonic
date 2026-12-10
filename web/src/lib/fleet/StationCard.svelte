@@ -129,7 +129,9 @@ function silentSince(since: string): string {
         {#each report.microphones as microphone (microphone.id)}
           {@const activity = microphone.recording}
           <li class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5">
-            <span class="flex min-w-[calc(60%+1.25rem)] flex-1 items-center gap-2 @[32rem]:min-w-0">
+            <span
+              class="flex min-w-[calc(60%+1.25rem)] flex-1 items-center gap-2 pointer-fine:@[32rem]:min-w-0"
+            >
               <StateDot
                 tone={silent || past || activity.state === "unknown"
                   ? "unknown"
@@ -137,7 +139,7 @@ function silentSince(since: string): string {
               />
               <span class="min-w-0 truncate">{microphone.name}</span>
             </span>
-            <span class="ml-auto max-w-full text-muted-foreground @[32rem]:shrink-0">
+            <span class="ml-auto max-w-full text-muted-foreground pointer-fine:@[32rem]:shrink-0">
               {reported(recordingStateLabel(activity.state))}{#if activity.last_segment_at}{" · "}{formatRelative(
                   new Date(activity.last_segment_at),
                   now,
