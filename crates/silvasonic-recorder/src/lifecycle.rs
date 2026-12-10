@@ -263,8 +263,20 @@ fn reap_idle_workspaces(retained: &mut HashMap<PathBuf, WorkspaceRuntime>) {
 fn park_active_workspace(
     active: &mut Option<WorkspaceRuntime>,
     retained: &mut HashMap<PathBuf, WorkspaceRuntime>,
+    global_stop: &AtomicBool,
 ) {
     if let Some(rt) = active.take() {
+        // Give healthy movers, journal writer, and background rescue a brief bounded grace
+        // window to drain the just-closed segment so `.recorder.lock` is released before
+        // announcing `standby(no_config)` (Finding 4). If a sync is stalled (F1), stop waiting
+        // after the grace window and keep the runtime parked in `retained` until idle.
+        let grace_deadline = Instant::now() + Duration::from_millis(250);
+        while !rt.is_idle()
+            && !global_stop.load(Ordering::Acquire)
+            && Instant::now() < grace_deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
         retained.insert(rt.workspace.clone(), rt);
     }
     reap_idle_workspaces(retained);
@@ -485,7 +497,7 @@ pub fn run_lifecycle_with_hooks(
             match poll_config_file(&opts.config_path, &opts.instance_id) {
                 ConfigPoll::Absent => {
                     last_logged_busy = false;
-                    park_active_workspace(&mut active_ws, &mut retained_ws);
+                    park_active_workspace(&mut active_ws, &mut retained_ws, &global_stop);
                     if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
                     }
@@ -612,7 +624,7 @@ pub fn run_lifecycle_with_hooks(
             .as_ref()
             .is_some_and(|rt| rt.workspace() == session_cfg.workspace.as_path());
         if !same_ws {
-            park_active_workspace(&mut active_ws, &mut retained_ws);
+            park_active_workspace(&mut active_ws, &mut retained_ws, &global_stop);
             if let Some(reused) = retained_ws.remove(&session_cfg.workspace) {
                 active_ws = Some(reused);
             } else {
@@ -938,7 +950,7 @@ pub fn run_lifecycle_with_hooks(
                     continue;
                 }
                 Some(SessionConfigAction::Removed) => {
-                    park_active_workspace(&mut active_ws, &mut retained_ws);
+                    park_active_workspace(&mut active_ws, &mut retained_ws, &global_stop);
                     if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
                     }
