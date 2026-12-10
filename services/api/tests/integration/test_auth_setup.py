@@ -800,3 +800,67 @@ class TestStationClaimAndRace:
             )
         assert exc.value.status == 401
         assert exc.value.code == "invalid_credentials"
+
+    async def test_503_and_setup_status_never_leak_path_or_exception_class(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """Client-facing 503/status details carry fixed sentences + state only; path/exc log."""
+        _, _, writers = db_pair
+        secret_dir_name = "private_station_mount_xyz"
+        mount_dir = tmp_path / secret_dir_name
+        mount_dir.mkdir()
+        missing_path = mount_dir / "missing_secret_file.code"
+        dir_as_file = mount_dir / "unreadable_dir_secret.code"
+        dir_as_file.mkdir()
+
+        cases: list[tuple[Path | None, str, str | None]] = [
+            (missing_path, "missing", "FileNotFoundError"),
+            (dir_as_file, "unreadable", "IsADirectoryError"),
+            (None, "not_configured", None),
+        ]
+        for path, expected_state, expected_error in cases:
+            async with writers() as db:
+                with structlog.testing.capture_logs() as status_logs:
+                    status = await get_setup_status(db, path)
+            assert status.code_state == expected_state
+            assert status.detail is not None
+            assert secret_dir_name not in status.detail
+            assert str(tmp_path) not in status.detail
+            assert "SILVASONIC_API_SETUP_CODE_PATH" not in status.detail
+            if path is not None:
+                assert path.name not in status.detail
+            for exc_name in (
+                "IsADirectoryError",
+                "PermissionError",
+                "OSError",
+                "FileNotFoundError",
+            ):
+                assert exc_name not in status.detail
+            assert expected_state in status.detail
+
+            with (
+                structlog.testing.capture_logs() as claim_logs,
+                pytest.raises(ApiError) as claim_exc,
+            ):
+                await claim_station(
+                    writers,
+                    setup_code="AAAA-BBBB-CCCC-DDDD-EEEE",
+                    setup_code_path=path,
+                    username="owner",
+                    password="fake-detail-pass-1234",
+                    now=T0,
+                )
+            assert claim_exc.value.status == 503
+            assert claim_exc.value.code == "setup_code_unavailable"
+            assert claim_exc.value.detail == status.detail
+
+            # Server logs MUST still carry the path and exception class for operators.
+            for captured in (status_logs, claim_logs):
+                matching = [e for e in captured if e.get("event") == "auth.setup_code_unavailable"]
+                assert matching
+                assert matching[0].get("reason") == expected_state
+                assert matching[0].get("path") == (str(path) if path is not None else None)
+                if expected_error is not None:
+                    assert matching[0].get("error") == expected_error
