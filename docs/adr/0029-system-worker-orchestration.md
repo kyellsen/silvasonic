@@ -1,7 +1,9 @@
 # ADR-0029: System Worker Orchestration
 
 ## Status
-Accepted
+Superseded by [ADR-0042](0042-native-units-rust-first.md) for stations
+
+> Analysis workers (`birdnet`, `bats`) run as native systemd system units toggled by the reduced Controller via scoped polkit rather than Podman containers under [ADR-0042](0042-native-units-rust-first.md).
 
 > **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
 
