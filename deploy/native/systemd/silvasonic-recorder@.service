@@ -1,0 +1,119 @@
+# Silvasonic native Rust Recorder template unit (ADR-0042).
+#
+# Activated by udev (`90-silvasonic-recorder.rules`) via SYSTEMD_WANTS= for every
+# plugged USB sound card whose hardware id passes `udev-identify`.
+# Uses raw `%i` exclusively (the opaque instance id matching `INSTANCE_ID_PATTERN`).
+#
+# No ConditionPathExists= and no BindsTo=: the process starts into `standby`
+# (`no_config`) without probing the capture device and waits on its own for its
+# configuration file and device.
+#
+# Drop-in keys overridden by the Stage 1 installer (R2c) when running as the
+# existing station user against an existing workspace:
+#   User=            (default: silvasonic)
+#   Group=           (default: silvasonic)
+#   ReadWritePaths=  (default: /run/silvasonic /var/lib/silvasonic/recorder)
+#   ProtectHome=     (default: yes; relax only if SILVASONIC_DATA_ROOT is under /home)
+# This unit is valid standalone with the ADR-0042 defaults below.
+
+[Unit]
+Description=Silvasonic Bioacoustic Recorder (%i)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+After=local-fs.target sound.target time-sync.target
+Wants=time-sync.target
+# Never give up restarting a failed capture unit (ADR-0042, N-8).
+StartLimitIntervalSec=0
+
+[Service]
+Slice=silvasonic-capture.slice
+Type=notify
+NotifyAccess=main
+# Upper bound for standby; on entering `recording`, the Recorder narrows this via
+# WATCHDOG_USEC to 2 * stall_timeout_s (10s..60s) and restores 60s in standby.
+WatchdogSec=60s
+
+# Station paths: defaults match ADR-0042; /etc/silvasonic/station.env supplies
+# SILVASONIC_DATA_ROOT and SILVASONIC_RUNTIME_PATH.
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
+EnvironmentFile=/etc/silvasonic/station.env
+
+ExecStart=/opt/silvasonic/current/bin/silvasonic-recorder run --instance %i --config ${SILVASONIC_DATA_ROOT}/config/recorder/%i.json
+# Records state=stopped from $SERVICE_RESULT / $EXIT_CODE / $EXIT_STATUS when
+# the main process could not report its own exit (SIGKILL, watchdog kill, OOM),
+# never overwriting a same-start stopped document written by the process itself.
+ExecStopPost=-/opt/silvasonic/current/bin/silvasonic-recorder record-stop --instance %i
+
+# Restart policy (N-8): every exit restarts with geometric backoff capped at 60s
+# (ratio = (60/2)^(1/5) = 1.974 -> 2s, 4s, 7.8s, 15.4s, 30.4s, 60s, 60s, ...).
+# Valid config changes reload in-process and never exit, so they pay no delay.
+Restart=always
+RestartSec=2s
+RestartSteps=5
+RestartMaxDelaySec=60s
+
+# Graceful shutdown budget (N-9, A-2):
+#   Worst-case 25 s 384 kHz ring drain under I/O contention (~20-25 s)
+# + two durable promotion sync timeouts (raw + processed: 2 * 5 s = 10 s)
+# = 35 s internal exit deadline (DEFAULT_EXIT_DEADLINE_MS=35000)
+# + 10 s margin for final status flush and bounded helper joins = 45 s.
+KillSignal=SIGTERM
+TimeoutStopSec=45s
+
+# Data Capture Integrity QoS & memory limits (ADR-0020, ADR-0042, N-9):
+#   384 kHz, 1 ch, S16LE (2 B/frame): 25 s ring = 18.3 MiB (60 s max = 43.9 MiB)
+#   384 kHz, 1 ch, S24LE/S32LE (4 B/frame): 25 s ring = 36.6 MiB (60 s max = 87.9 MiB)
+#    48 kHz, 1 ch, S16LE (2 B/frame): 25 s ring =  2.3 MiB (60 s max =  5.5 MiB)
+#    48 kHz, 2 ch, S32LE (8 B/frame): 25 s ring =  9.2 MiB (60 s max = 22.0 MiB)
+#   Rust binary + ALSA/FLAC/soxr working set (~15-30 MiB) + ring + dirty page cache
+#   fits comfortably inside MemoryHigh=192M (soft throttle) and MemoryMax=256M
+#   (ADR-0020 hard ceiling), with MemoryLow=64M protecting the capture ring.
+OOMScoreAdjust=-999
+CPUWeight=1000
+IOWeight=1000
+Nice=-10
+MemoryLow=64M
+MemoryHigh=192M
+MemoryMax=256M
+
+# Identity & audio device access (User=/Group= overridden by Stage 1 drop-in).
+User=silvasonic
+Group=silvasonic
+SupplementaryGroups=audio
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+DeviceAllow=/dev/urandom r
+
+# Filesystem & kernel hardening (zero network sockets: sysfs polling, no uevents).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=/run/dbus/system_bus_socket
+# ProtectClock=no is required because clock.rs calls adjtimex(2) in read-only
+# mode (modes=0) to detect NTP sync, which ProtectClock=yes blocks via seccomp.
+# With CapabilityBoundingSet= empty, the process cannot modify the system clock.
+ProtectClock=no
+SystemCallFilter=@system-service @clock
+
+# Only pre-existing parent directories (never per-instance %i, which would fail
+# with 226/NAMESPACE before the Recorder creates /run/silvasonic/%i itself).
+ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-recorder-%i

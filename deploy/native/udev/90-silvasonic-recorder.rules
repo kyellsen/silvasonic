@@ -1,0 +1,24 @@
+# Silvasonic native Recorder udev activation rule (ADR-0042, Stage 1).
+#
+# Runs after 78-sound-card.rules (which emits ENV{SOUND_INITIALIZED}="1" on card*
+# once PCM and control nodes exist with audio group permissions) and before
+# 99-systemd.rules. One static rule covers every plugged USB capture device; no
+# per-microphone rule files are created at enrollment.
+#
+# `silvasonic-recorder udev-identify` derives the opaque instance identifier from
+# sysfs using the exact same rule as the Controller's device_scanner
+# (contracts/recorder-config/examples/device_identity_vectors.json) and prints
+# `SILVASONIC_DEVICE_ID=<id>` on stdout only when the identifier matches
+# ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$. Refused devices print nothing to stdout and
+# therefore start no systemd unit.
+
+ACTION!="add|change", GOTO="silvasonic_recorder_end"
+SUBSYSTEM!="sound", GOTO="silvasonic_recorder_end"
+KERNEL!="card[0-9]*", GOTO="silvasonic_recorder_end"
+SUBSYSTEMS!="usb", GOTO="silvasonic_recorder_end"
+ENV{SOUND_INITIALIZED}!="1", GOTO="silvasonic_recorder_end"
+
+IMPORT{program}="/opt/silvasonic/current/bin/silvasonic-recorder udev-identify"
+ENV{SILVASONIC_DEVICE_ID}=="?*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="silvasonic-recorder@$env{SILVASONIC_DEVICE_ID}.service"
+
+LABEL="silvasonic_recorder_end"
