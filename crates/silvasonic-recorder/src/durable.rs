@@ -2985,4 +2985,201 @@ mod tests {
             assert_eq!(report.rescue_io_errors, 2);
         }
     }
+
+    #[test]
+    fn m2_three_rescue_outcomes_distinguish_clean_cut_interior_damage_and_tail_loss() {
+        use crate::ffi_flac::{parse_flac_header, FlacEncoder};
+
+        let sr = 48_000u32;
+        let full_frames = 480_000u64; // 10 s (117 * 4096 + 768)
+        let make_flac = |path: &Path, frames: u64, estimate: u64| -> Vec<u8> {
+            let v: Vec<i32> = (0..frames)
+                .map(|i| ((i as f64 * 0.0576).sin() * 12_000.0) as i32 + 7)
+                .collect();
+            let mut enc = FlacEncoder::create(
+                path,
+                sr,
+                1,
+                16,
+                5,
+                estimate,
+                &[
+                    ("SILVASONIC_STREAM", "raw"),
+                    ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                    ("SILVASONIC_SEQ", "0"),
+                    ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&v).unwrap();
+            enc.finish().unwrap();
+            fs::read(path).unwrap()
+        };
+
+        // Helper to overwrite STREAMINFO total_samples (36-bit BE in payload[13..18], file[21..26])
+        // and zero STREAMINFO MD5 (file[26..42]) to simulate an unfinished `.part.flac`.
+        let mark_unfinished = |bytes: &mut [u8], est_total: u64| {
+            bytes[21] = (bytes[21] & 0xF0) | (((est_total >> 32) & 0x0F) as u8);
+            bytes[22..26].copy_from_slice(&(est_total as u32).to_be_bytes());
+            bytes[26..42].fill(0);
+        };
+
+        // Outcome 1: Clean mid-frame power cut of an unfinished orphan -> NOT counted as damage,
+        // tagged SILVASONIC_RESCUED_TAIL=truncated, no REPLACED_FRAMES or DROPPED_TAIL tag.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let mut bytes = make_flac(&part, full_frames, full_frames);
+            mark_unfinished(&mut bytes, full_frames);
+            let cut = bytes.len() * 7 / 10 + 13;
+            bytes.truncate(cut);
+            fs::write(&part, &bytes).unwrap();
+
+            let report = rescue_orphans_with_duration(tmp.path(), Some(10));
+            assert_eq!(
+                report.rescued_damaged_segments, 0,
+                "ordinary mid-frame power cut of an unfinished orphan must NOT count as damage"
+            );
+            assert_eq!(report.rescued_replaced_frames, 0);
+            let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(promoted.len(), 1);
+            let hdr = parse_flac_header(&promoted[0]).unwrap();
+            assert!(hdr.total_samples > 200_000 && hdr.total_samples < full_frames);
+            assert_eq!(hdr.tag("SILVASONIC_RESCUED_TAIL"), Some("truncated"));
+            assert!(hdr.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none());
+            assert!(hdr.tag("SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES").is_none());
+        }
+
+        // Outcome 2: Interior damage -> warning, damage counter, SILVASONIC_RESCUED_REPLACED_FRAMES=<N> (>0).
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let mut bytes = make_flac(&part, full_frames, full_frames);
+            let o = (bytes.len() / 2) & !4095;
+            bytes[o..o + 4096].fill(0);
+            fs::write(&part, &bytes).unwrap();
+
+            let report = rescue_orphans_with_duration(tmp.path(), Some(10));
+            assert_eq!(report.rescued_damaged_segments, 1);
+            assert!(report.rescued_replaced_frames > 0);
+            let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(promoted.len(), 1);
+            let hdr = parse_flac_header(&promoted[0]).unwrap();
+            assert_eq!(hdr.total_samples, full_frames);
+            assert_eq!(
+                hdr.tag("SILVASONIC_RESCUED_REPLACED_FRAMES"),
+                Some(report.rescued_replaced_frames.to_string().as_str())
+            );
+            assert!(hdr.tag("SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES").is_none());
+            assert!(hdr.tag("SILVASONIC_RESCUED_TAIL").is_none());
+        }
+
+        // Outcome 3a: Undecodable last frame on a finished file -> drops 768 frames,
+        // counted as damage, tag SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES=768 (never "0").
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let mut bytes = make_flac(&part, full_frames, full_frames);
+            let idx = bytes.len() - 20;
+            bytes[idx] ^= 0x77;
+            fs::write(&part, &bytes).unwrap();
+
+            let report = rescue_orphans_with_duration(tmp.path(), Some(10));
+            assert_eq!(report.rescued_damaged_segments, 1);
+            let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(promoted.len(), 1);
+            let hdr = parse_flac_header(&promoted[0]).unwrap();
+            assert_eq!(hdr.total_samples, full_frames - 768);
+            assert_eq!(
+                hdr.tag("SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES"),
+                Some("768"),
+                "corrupt last frame of finished file must tag exact dropped tail frames"
+            );
+            assert!(
+                hdr.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none(),
+                "must never write SILVASONIC_RESCUED_REPLACED_FRAMES=0 when audio was lost"
+            );
+        }
+
+        // Outcome 3b: Undecodable last frame on an unfinished orphan whose exact final frame
+        // count cannot be known -> counted as damage, tag SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES=unknown.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+            let mut bytes = make_flac(&part, 240_000, full_frames);
+            mark_unfinished(&mut bytes, full_frames);
+            let idx = bytes.len() - 20;
+            bytes[idx] ^= 0x77;
+            fs::write(&part, &bytes).unwrap();
+
+            let report = rescue_orphans_with_duration(tmp.path(), Some(10));
+            assert_eq!(report.rescued_damaged_segments, 1);
+            let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(promoted.len(), 1);
+            let hdr = parse_flac_header(&promoted[0]).unwrap();
+            assert_eq!(
+                hdr.tag("SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES"),
+                Some("unknown"),
+                "corrupt last frame on unfinished orphan must tag 'unknown', never '0'"
+            );
+            assert!(hdr.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none());
+        }
+
+        // Outcome 3c: Finished, marked file cut cleanly at an exact frame boundary (0 decode errors,
+        // STREAMINFO.total_samples exceeds decoded frames) -> counted as damage with exact dropped frames!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+            let data_raw = tmp.path().join("data/raw");
+            let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+            let seg_name = "2026-12-10T10-00-00Z_10s_1a2b3c4d_00000000.flac";
+            let dst = data_raw.join(seg_name);
+            // Encode 50 full frames (204_800 samples) cleanly so there are 0 decode errors,
+            // then set STREAMINFO.total_samples to 480_000 (simulating clean frame-boundary truncation
+            // of a finished, marked 10 s file).
+            let kept_frames = 50 * 4096u64;
+            let mut bytes = make_flac(&dst, kept_frames, full_frames);
+            bytes[21] = (bytes[21] & 0xF0) | (((full_frames >> 32) & 0x0F) as u8);
+            bytes[22..26].copy_from_slice(&(full_frames as u32).to_be_bytes());
+            fs::write(&dst, &bytes).unwrap();
+            fs::write(marker_dir.join(seg_name), b"").unwrap();
+
+            let report = rescue_orphans_with_duration(tmp.path(), Some(10));
+            assert_eq!(
+                report.rescued_damaged_segments, 1,
+                "finished marked file cut at a frame boundary must count as tail-loss damage"
+            );
+            assert!(!marker_dir.join(seg_name).exists());
+            let hdr = parse_flac_header(&dst).unwrap();
+            assert_eq!(hdr.total_samples, kept_frames);
+            let expected_dropped = (full_frames - kept_frames).to_string();
+            assert_eq!(
+                hdr.tag("SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES"),
+                Some(expected_dropped.as_str()),
+                "frame-boundary cut of finished marked file must record exact dropped tail frames"
+            );
+            assert!(hdr.tag("SILVASONIC_RESCUED_REPLACED_FRAMES").is_none());
+        }
+    }
 }
