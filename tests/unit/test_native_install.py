@@ -2533,3 +2533,186 @@ class TestNativeInstaller:
         assert c_up != 0, out_up
         assert out_up["ok"] is False
         assert "list-units" in out_up["error"]
+
+    def test_o9_wrong_sha256_same_size_refused_before_writing(self, tmp_path: Path) -> None:
+        """O-9: Wrong SHA-256 with identical byte size is refused (exit 4) before any write."""
+        import compression.zstd as _zstd
+
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[])
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        good_tb, _ = _build_test_tarball(
+            tmp_path / "good", version="0.13.0", commit="9999999999999999999999999999999999999999"
+        )
+        # Re-pack with one byte flipped in the udev rule while keeping identical size_bytes.
+        tar_buf = io.BytesIO()
+        with (
+            tarfile.open(
+                fileobj=io.BytesIO(_zstd.decompress(good_tb.read_bytes())), mode="r:"
+            ) as src_tf,
+            tarfile.open(fileobj=tar_buf, mode="w:") as dst_tf,
+        ):
+            for member in src_tf.getmembers():
+                fh = src_tf.extractfile(member)
+                assert fh is not None
+                data = fh.read()
+                if member.name.endswith(".rules"):
+                    flipped = bytes([data[0] ^ 0x01]) + data[1:]
+                    assert len(flipped) == len(data)
+                    data = flipped
+                info = tarfile.TarInfo(member.name)
+                info.size = len(data)
+                info.mode = member.mode
+                dst_tf.addfile(info, io.BytesIO(data))
+        tampered_tb = tmp_path / "tampered-sha.tar.zst"
+        tampered_tb.write_bytes(_zstd.compress(tar_buf.getvalue()))
+
+        digest_before = _tree_digest(root)
+        code, out = _run_installer(bin_dir, ["--root", str(root), "install", str(tampered_tb)])
+        assert code == 4, out
+        assert out["ok"] is False
+        assert "sha256" in out["error"].lower()
+        assert _tree_digest(root) == digest_before
+
+    @pytest.mark.parametrize(
+        ("kind", "expected_msg"),
+        [
+            ("symlink", "non-regular"),
+            ("hardlink", "non-regular"),
+            ("device", "non-regular"),
+            ("absolute", "unsafe member path"),
+            ("dotdot", "unsafe member path"),
+        ],
+    )
+    def test_o9_unsafe_tar_members_refused_before_writing(
+        self, tmp_path: Path, kind: str, expected_msg: str
+    ) -> None:
+        """O-9: Tarballs with symlinks, hardlinks, device nodes, /abs, or .. fail before writes."""
+        import compression.zstd as _zstd
+
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[])
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        good_tb, _ = _build_test_tarball(
+            tmp_path / "base", version="0.13.0", commit="8888888888888888888888888888888888888888"
+        )
+        entries: dict[str, tuple[int, bytes]] = {}
+        with tarfile.open(
+            fileobj=io.BytesIO(_zstd.decompress(good_tb.read_bytes())), mode="r:"
+        ) as src_tf:
+            for member in src_tf.getmembers():
+                fh = src_tf.extractfile(member)
+                assert fh is not None
+                entries[member.name] = (member.mode, fh.read())
+
+        manifest = json.loads(entries["manifest.json"][1].decode("utf-8"))
+        evil_bytes = b"evil-payload\n"
+        extra_tar_members: list[tuple[tarfile.TarInfo, bytes | None]] = []
+
+        if kind == "symlink":
+            ti = tarfile.TarInfo("deploy/native/evil-link")
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = "/etc/passwd"
+            extra_tar_members.append((ti, None))
+        elif kind == "hardlink":
+            target_bytes = entries["bin/silvasonic-recorder"][1]
+            ti = tarfile.TarInfo("deploy/native/evil-hardlink")
+            ti.type = tarfile.LNKTYPE
+            ti.linkname = "bin/silvasonic-recorder"
+            extra_tar_members.append((ti, None))
+            manifest["artifacts"].append(
+                {
+                    "path": "deploy/native/evil-hardlink",
+                    "kind": "other",
+                    "size_bytes": len(target_bytes),
+                    "sha256": hashlib.sha256(target_bytes).hexdigest(),
+                    "executable": False,
+                }
+            )
+        elif kind == "device":
+            ti = tarfile.TarInfo("deploy/native/evil-null")
+            ti.type = tarfile.CHRTYPE
+            ti.devmajor = 1
+            ti.devminor = 3
+            extra_tar_members.append((ti, None))
+        elif kind == "absolute":
+            evil_abs = str(tmp_path / "escaped-abs.txt")
+            ti = tarfile.TarInfo(evil_abs)
+            ti.size = len(evil_bytes)
+            ti.mode = 0o644
+            extra_tar_members.append((ti, evil_bytes))
+            manifest["artifacts"].append(
+                {
+                    "path": evil_abs,
+                    "kind": "other",
+                    "size_bytes": len(evil_bytes),
+                    "sha256": hashlib.sha256(evil_bytes).hexdigest(),
+                    "executable": False,
+                }
+            )
+        elif kind == "dotdot":
+            evil_rel = "../escaped-dotdot.txt"
+            ti = tarfile.TarInfo(evil_rel)
+            ti.size = len(evil_bytes)
+            ti.mode = 0o644
+            extra_tar_members.append((ti, evil_bytes))
+            manifest["artifacts"].append(
+                {
+                    "path": evil_rel,
+                    "kind": "other",
+                    "size_bytes": len(evil_bytes),
+                    "sha256": hashlib.sha256(evil_bytes).hexdigest(),
+                    "executable": False,
+                }
+            )
+
+        entries["manifest.json"] = (0o644, json.dumps(manifest, indent=2).encode("utf-8"))
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:") as dst_tf:
+            for name, (mode, payload) in entries.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                info.mode = mode
+                dst_tf.addfile(info, io.BytesIO(payload))
+            for ti, payload in extra_tar_members:
+                dst_tf.addfile(ti, io.BytesIO(payload) if payload is not None else None)
+
+        bad_tb = tmp_path / f"unsafe-{kind}.tar.zst"
+        bad_tb.write_bytes(_zstd.compress(tar_buf.getvalue()))
+
+        digest_before = _tree_digest(root)
+        code, out = _run_installer(bin_dir, ["--root", str(root), "install", str(bad_tb)])
+        assert code == 4, out
+        assert out["ok"] is False
+        assert expected_msg in out["error"].lower(), out
+        assert _tree_digest(root) == digest_before
+        assert not (tmp_path / "escaped-abs.txt").exists()
+        assert not (root / "opt" / "silvasonic" / "releases" / "escaped-dotdot.txt").exists()
