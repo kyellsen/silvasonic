@@ -30,6 +30,10 @@ ArtifactKind = Literal[
     "other",
 ]
 
+#: Semantic version without '+build' metadata for ReleaseManifest.version (B-5a, B-8).
+#: Uses ASCII [0-9] rather than \d for Python/Rust/ECMA-262 JSON Schema parity.
+RELEASE_VERSION_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+
 #: Semantic version string (MAJOR.MINOR.PATCH with optional pre-release/build metadata).
 #: Uses ASCII [0-9] rather than \d for Python/Rust/ECMA-262 JSON Schema parity.
 SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
@@ -110,7 +114,7 @@ class ReleaseManifest(BaseModel):
         ),
     )
     version: str = Field(
-        pattern=SEMVER_PATTERN,
+        pattern=RELEASE_VERSION_PATTERN,
         description=(
             "Semantic version of this release bundle without '+build' metadata (e.g. '0.13.0', "
             "'0.13.0-rc.1'); combined with commit[:8] as '<version>+<short_sha>' for the "

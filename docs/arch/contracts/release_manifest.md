@@ -28,7 +28,7 @@
 ## 3. Semantics of Key Fields (B-2, B-8)
 
 *   **`contract_version`** (optional integer `>= 1`, default `1`): Contract major version (absent means `1`).
-*   **`version`**: Semantic Version string of the release without `+build` metadata in CI release builds (e.g., `"0.13.0"`, `"0.13.0-rc.1"`). Combined with the first 8 hex characters of `commit`, it defines the canonical **release identifier** `<manifest.version>+<manifest.commit[:8]>` (e.g., `"0.13.0+01234567"`, `"0.13.0-rc.1+abcdef01"`), used identically for the release directory `/opt/silvasonic/releases/<version>+<sha>/`, the `SILVASONIC_RELEASE_VERSION` build-time variable, binary `--version`, and `status.json` `version` (B-5a, B-8).
+*   **`version`**: Semantic Version 2.0.0 string of the release with **`+build` metadata forbidden** by schema (`RELEASE_VERSION_PATTERN`, e.g., `"0.13.0"`, `"0.13.0-rc.1"` — values carrying `+...` are rejected by both JSON Schema and Pydantic). Combined with the first 8 hex characters of `commit`, it defines the canonical **release identifier** `<manifest.version>+<manifest.commit[:8]>` (e.g., `"0.13.0+01234567"`, `"0.13.0-rc.1+abcdef01"`), used identically for the release directory `/opt/silvasonic/releases/<version>+<sha>/`, the `SILVASONIC_RELEASE_VERSION` build-time variable, binary `--version`, and `status.json` `version` (B-5a, B-8).
 *   **`commit`**: Exact 40-character lowercase Git commit SHA tested by CI.
 *   **`built_at`**: UTC RFC 3339 build timestamp.
 *   **`target_arch`** (`"aarch64"` | `"x86_64"`) and **`target_os`** (default `"debian-13"`): Prevents installing binaries or pre-built venvs compiled against an incompatible CPU or userland baseline.
