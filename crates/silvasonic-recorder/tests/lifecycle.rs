@@ -2783,3 +2783,166 @@ fn d1_in_process_reload_with_21000_journal_lines_opens_zero_journal_files() {
         "D-1: in-process reload must perform ZERO journal/data directory listings"
     );
 }
+
+#[test]
+fn r4_f3_journal_completion_thread_sets_absolute_nice_10() {
+    use silvasonic_recorder::config::{SampleFormat, StationEnv, TestOverrides};
+    use silvasonic_recorder::contracts::{SegmentFileEntry, SegmentFiles, SegmentJournalEntry};
+    use silvasonic_recorder::journal::{append_journal_entry, JournalOpenCounts};
+    use silvasonic_recorder::lifecycle::{run_lifecycle_with_hooks, RunOptions};
+    use silvasonic_recorder::sha256::sha256_file;
+    use silvasonic_recorder::wav::WavWriter;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F3NC";
+    let serial = "00000000F3NC";
+    create_fake_usb_card(&sysfs, 0, "1-7.5", "0869", "0389", Some(serial));
+
+    let ws = data_root.join("recorder/f3-nice-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    fs::create_dir_all(ws.join("journal")).unwrap();
+
+    let stem0 = "2026-12-09T06-30-00Z_1s_f3f30001_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.wav"));
+    {
+        let mut w = WavWriter::create(&p0, 48_000, 1, SampleFormat::S16LE).unwrap();
+        w.write_interleaved(&vec![10i32; 48_000]).unwrap();
+        w.finish().unwrap();
+    }
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "f3f30001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T06:30:00Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: SegmentFileEntry {
+                    name: format!("{stem0}.wav"),
+                    sample_rate_hz: 48_000,
+                    channels: 1,
+                    frames: 48_000,
+                    size_bytes: fs::metadata(&p0).unwrap().len(),
+                    sha256: sha256_file(&p0).unwrap(),
+                },
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    // Large candidate WAV (~23 MB) so silva-journal-chk stays alive long enough to sample its
+    // kernel nice value in /proc/self/task/*/stat while hashing.
+    let stem1 = "2026-12-09T06-30-01Z_30s_f3f30001_00000001";
+    let p1 = ws.join(format!("data/raw/{stem1}.wav"));
+    {
+        let mut w = WavWriter::create(&p1, 384_000, 1, SampleFormat::S16LE).unwrap();
+        let chunk = vec![42i32; 384_000];
+        for _ in 0..30 {
+            w.write_interleaved(&chunk).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, "f3-nice-ws", serial, 0.0, 10.0);
+    cfg["output_format"] = json!("wav");
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let counts = Arc::new(JournalOpenCounts::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = RunOptions {
+        instance_id: id.to_string(),
+        config_path: cfg_path,
+        station_env: StationEnv {
+            data_root,
+            runtime_path: runtime,
+            development_mode: false,
+        },
+        test_opts: TestOverrides {
+            mock_source: true,
+            fast_mock: false,
+            mock_file: None,
+            inject_write_delay_ms: 0,
+            sysfs_root: Some(sysfs),
+            poll_interval_ms: 100,
+            busy_file: None,
+            stall_file: None,
+            capture_error_file: None,
+            exit_deadline_ms: 5_000,
+            oneshot_segments: None,
+            sync_check_delay_ms: 0,
+        },
+    };
+
+    // Start lifecycle inside a dedicated thread with nice +5 (non-zero, simulating a process
+    // whose initial nice differs from 0, like Nice=-10 in systemd). Relative libc::nice(10)
+    // yields 5 + 10 = 15, whereas absolute libc::setpriority(PRIO_PROCESS, 0, 10) yields 10.
+    let stop_bg = Arc::clone(&stop);
+    let counts_bg = Arc::clone(&counts);
+    let handle = thread::spawn(move || {
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+        }
+        run_lifecycle_with_hooks(opts, stop_bg, None, Some(counts_bg))
+    });
+
+    let jpath = ws.join("journal/segments-2026-12-09.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && counts.audio_opens() < 1 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        counts.audio_opens() >= 1,
+        "timed out waiting for silva-journal-chk to open candidate"
+    );
+
+    // Sample /proc/self/task/*/stat while silva-journal-chk is hashing stem1.
+    let mut seen_nices: BTreeSet<i64> = BTreeSet::new();
+    let sample_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < sample_deadline {
+        if let Ok(rd) = fs::read_dir("/proc/self/task") {
+            for entry in rd.flatten() {
+                if let Ok(stat) = fs::read_to_string(entry.path().join("stat")) {
+                    if let Some((_, rest)) = stat.rsplit_once(") ") {
+                        if let Some(nice_tok) = rest.split_whitespace().nth(16) {
+                            if let Ok(n) = nice_tok.parse::<i64>() {
+                                if n > 5 {
+                                    seen_nices.insert(n);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if fs::read_to_string(&jpath)
+            .unwrap_or_default()
+            .contains(stem1)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    stop.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap(), 0);
+
+    assert!(
+        !seen_nices.contains(&15) && seen_nices.contains(&10),
+        "Finding 3: silva-journal-chk must set absolute nice +10 via setpriority, not relative nice(10); observed nices > 5: {seen_nices:?}"
+    );
+}
