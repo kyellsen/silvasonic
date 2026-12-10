@@ -207,6 +207,10 @@ class TestAdr0042InternalConsistency:
             "ADR-0042 §5 Open Point 8 contradicts normative segment_journal.md on daily UTC files"
         )
 
+        journal_spec = SEGMENT_JOURNAL_SPEC.read_text(encoding="utf-8")
+        assert "segments-YYYY-MM-DD.jsonl" in journal_spec
+        assert "ADR-0042 §5" in journal_spec
+
     def test_vision_birdnet_row_has_as_is_and_to_be_labels(self) -> None:
         vision_text = VISION.read_text(encoding="utf-8")
         birdnet_line = next(
