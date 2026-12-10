@@ -2804,10 +2804,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#decided-by-kyell-2026-12-06-2026-12-09" class="md-nav__link">
+  <a href="#decided-2026-12-06-2026-12-09-2026-12-10" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Decided by Kyell (2026-12-06 &amp; 2026-12-09)
+        Decided (2026-12-06, 2026-12-09 &amp; 2026-12-10)
       
     </span>
   </a>
@@ -4350,10 +4350,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#decided-by-kyell-2026-12-06-2026-12-09" class="md-nav__link">
+  <a href="#decided-2026-12-06-2026-12-09-2026-12-10" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Decided by Kyell (2026-12-06 &amp; 2026-12-09)
+        Decided (2026-12-06, 2026-12-09 &amp; 2026-12-10)
       
     </span>
   </a>
@@ -4409,7 +4409,7 @@
 
 <h1 id="adr-0047-fleet-stage-1-stations-report-their-status">ADR-0047: Fleet Stage 1 — Stations Report Their Status<a class="headerlink" href="#adr-0047-fleet-stage-1-stations-report-their-status" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-05 • <strong>Accepted by Kyell on 2026-12-06</strong> (Console from tailnet only, server on <code>brain</code> as Podman Quadlet); <strong>updated 2026-12-09</strong> (station critical alerts forwarded as Phase 6b, alarm channel <code>ntfy</code> + e-mail; outside watcher remains open) • <strong>Decides what <a href="../0034-authentication-and-authorization/">ADR-0034</a> and <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> left open:</strong> how a station proves its identity to a fleet server • <strong>Stage 2 public fleet identity &amp; tenancy:</strong> <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a></p>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-05 • <strong>Accepted by Kyell on 2026-12-06</strong> (Console from tailnet only, server on <code>brain</code> as Podman Quadlet); <strong>updated 2026-12-09</strong> (station critical alerts forwarded as Phase 6b, alarm channel <code>ntfy</code> + e-mail; outside watcher remains open); <strong>updated 2026-12-10</strong> (alert resolve hold, per-code push budget, intake bounds, unified two-witness <code>recording.stalled</code>, resolved alerts kept without limit) • <strong>Decides what <a href="../0034-authentication-and-authorization/">ADR-0034</a> and <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> left open:</strong> how a station proves its identity to a fleet server • <strong>Stage 2 public fleet identity &amp; tenancy:</strong> <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a></p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>From 2027-01-01 two stations run continuously at one house, and the year of data counts from that day. A station that stops recording, fills its disk or loses its clock has to be noticed within the hour, not at the next look. Today nothing outside a station knows how it is doing: <a href="../0032-api-first-station-contract/">ADR-0032</a> and <a href="../0036-svelte-spa-frontend/">ADR-0036</a> reserve a place for a fleet server and its Console, and nothing of either exists.</p>
@@ -4568,8 +4568,8 @@
 </tr>
 <tr>
 <td><code>recording.stalled</code></td>
-<td>a report shows an enrolled, enabled microphone without a segment for 15 minutes, both times by the station's clock</td>
-<td>a report with a newer segment</td>
+<td>a report shows an enrolled, enabled microphone without a segment for 15 minutes (station clock), or the station reports critical <code>recording.stalled</code> (including one that never wrote a segment)</td>
+<td>neither witness seeing it for the hold time (<code>ALERT_RESOLVE_HOLD_S</code>, default 600 s)</td>
 </tr>
 </tbody>
 </table>
@@ -4577,8 +4577,13 @@
 <li><strong>One message when an alarm is raised and one when it is resolved.</strong> The second says how long it lasted and, from <code>dropped_count</code> and the uptime, whether the station kept running. A report is judged when it arrives, so the second message follows the station's return within seconds.</li>
 <li><strong>The alerts are the record of what was disturbed when.</strong> Every raise is a row of its own and stays after it is resolved, with what ended it and how long it lasted. A station keeps no history of its own alerts.</li>
 <li><strong>The server's own outage is not a station's silence.</strong> After a start it waits one full silence period before it judges anyone. An alarm raised before the restart holds through that wait: the restart neither ends it nor tells it a second time.</li>
-<li><strong>Station critical alerts are forwarded (decided by Kyell on 2026-12-09).</strong> A report carries the station's alerts (§2.1). For each one whose <code>severity</code> is <code>critical</code> the server sends one message when it first appears and one when a later report no longer carries it, as for its own alerts. The severity comes from the document; the server keeps no list of codes, so a code added on the station is covered without a change here. Why: a full disk or a spent archive budget costs data, and nobody looks into the Console of a house station every day. Built as Phase 6b of stage 1, after the Fleet-Agent. A condition is recognised across reports by <code>alert_id</code> (station, code, subject) of <code>silvasonic.core.schemas.alerts</code>; the row the server keeps has its own id, as every occurrence does.</li>
-<li><strong>Everything else is shown, not sent:</strong> an unsynchronised clock, a clock offset, a disk at the critical level, a failed component and a missing part make a station <code>degraded</code> in the Console. Stage 1 sends no message for them. The same holds for a microphone that has never written a segment: there is no time to measure its silence from, so its recording state shows and no alarm is raised.</li>
+<li><strong>Station critical alerts are forwarded (decided by Kyell on 2026-12-09).</strong> A report carries the station's alerts (§2.1). For each one whose <code>severity</code> is <code>critical</code> the server sends one message when it first appears and one when a later report no longer carries it, as for its own alerts. The severity comes from the document; the server keeps no list of codes, so a code added on the station is covered without a change here. Why: a full disk or a spent archive budget costs data, and nobody looks into the Console of a house station every day. Built as Phase 6b of stage 1, after the Fleet-Agent. A condition is recognised across reports by <code>alert_id</code> (station, code, subject) of <code>silvasonic.core.schemas.alerts</code>; the row the server keeps has its own id, as every occurrence does.<ul>
+<li><strong>Intake bounds (decided 2026-12-10):</strong> every station-supplied alert item is checked at report intake: <code>code</code> at most 64 characters and matching <code>[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+</code>; <code>params</code> at most 16 keys, keys at most 64 characters, scalar values only (strings at most 256 characters, finite numbers, booleans or <code>null</code>), compact ASCII-escaped JSON serialised at most 2 KiB (<code>subject.type</code> at most 64 and <code>subject.id</code> at most 128 characters). An item that breaks a bound is dropped while the rest of the report is accepted; drops are counted per station and logged at most once an hour per station (<code>fleet.station_alerts_dropped</code>).</li>
+<li><strong>Damping and push budgets (decided 2026-12-10):</strong> a critical condition is told at once, its end is not. Any alert opened from a station's report (<code>recording.stalled</code> and forwarded critical station alerts) resolves only after the condition has been absent for <code>SILVASONIC_FLEET_SERVER_ALERT_RESOLVE_HOLD_S</code> (default <code>600</code> s); if it reappears within the hold, the same alert row continues and no message is sent. Besides the per-station hourly push budget (32 raise messages an hour), a per-station and per-code budget applies (<code>SILVASONIC_FLEET_SERVER_ALERT_CODE_BUDGET_PER_HOUR</code>, default <code>4</code> raise messages an hour; <code>station.silent</code> is never held back). An alert over push budget is still stored and shown (up to the storage safety ceilings of 12 stalls and 128 other station alert rows per station per hour); only its push is held, and it is pushed once when the budget allows if still active (never pushed if it resolves while held). Held warnings (<code>fleet.stalls_held</code>, <code>fleet.station_alert_rows_held</code>, <code>fleet.station_alerts_held</code>) are logged once per held episode, not on every pass.</li>
+</ul>
+</li>
+<li><strong>Everything non-critical is shown, not sent:</strong> an unsynchronised clock, a clock offset, warning-level alerts, a non-critical failed component and a missing part make a station <code>degraded</code> in the Console; stage 1 sends no push message for them.</li>
+<li><strong>One condition, two witnesses for <code>recording.stalled</code> (decided 2026-12-10, amending the earlier note on never-recording microphones):</strong> the station's own critical <code>recording.stalled</code> alert is forwarded and unified with the fleet's own stall judgement for the same microphone. Whichever witness sees the condition first opens one alert row and sends one raise message; it resolves only when neither witness sees it any more (after the hold time). A microphone that is expected to record and has never written a segment therefore raises an alert as soon as the station reports it failed.</li>
 <li><strong>Channel.</strong> Messages leave through one interface whose channels are configured, not coded: Apprise (BSD-2-Clause, pure Python), where a channel is one URL. A message counts as sent when one channel took it. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.</li>
 <li><strong>A server that is down raises no alarm.</strong> Something outside the server's machine has to poll <code>GET /api/v1/health</code>. For a server on a VM, Home Assistant on the house's <code>brain</code> is at hand: the house watches the server, the server watches the house. For a server on <code>brain</code> itself, the place chosen in §2.7, the watcher stands outside the house; which one is open (§4).</li>
 <li><strong>A server that cannot send keeps judging and says so.</strong> Messages leave in a task beside the passes, so judging never waits on them. The channels are asked at once and each gets 30 seconds; a channel that did not answer rests five minutes while the others carry the messages, and a message no channel took waits for the next round. When a message has waited 15 minutes, <code>GET /api/v1/health</code> answers <code>503</code> with <code>messages_undelivered</code>, so the watcher learns that alarms are raised and nobody hears them. The message leaves once a channel takes it.</li>
@@ -4735,7 +4740,7 @@
 </li>
 <li><strong>Not in this stage:</strong> results, clips or audio on the server; a map; sites and deployments as records of their own; changing a station from the Console; accounts and roles; a station name under the product's domain (<a href="../0035-https-and-certificates/">ADR-0035</a>); repeated reminders and acknowledging an alert.</li>
 </ul>
-<h3 id="decided-by-kyell-2026-12-06-2026-12-09">Decided by Kyell (2026-12-06 &amp; 2026-12-09)<a class="headerlink" href="#decided-by-kyell-2026-12-06-2026-12-09" title="Permanent link">&para;</a></h3>
+<h3 id="decided-2026-12-06-2026-12-09-2026-12-10">Decided (2026-12-06, 2026-12-09 &amp; 2026-12-10)<a class="headerlink" href="#decided-2026-12-06-2026-12-09-2026-12-10" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
@@ -4769,6 +4774,21 @@
 <td>Alarm channel</td>
 <td><code>ntfy</code> for push, e-mail as the second channel</td>
 <td>2026-12-09</td>
+</tr>
+<tr>
+<td>Station <code>recording.stalled</code> &amp; never-recording microphone (§2.6)</td>
+<td>Forwarded and unified with fleet judgement as one condition (two witnesses); a never-recording expected microphone raises an alert when reported failed</td>
+<td>2026-12-10</td>
+</tr>
+<tr>
+<td>Alert resolve damping, push budgets &amp; intake bounds (§2.6)</td>
+<td>Report-backed alerts resolve after <code>ALERT_RESOLVE_HOLD_S</code> (default 600 s); per-code push budget <code>ALERT_CODE_BUDGET_PER_HOUR</code> (default 4/h) beside 32/h per station (push held only, rows stored up to 12 stalls / 128 other station alerts per hour); station alert fields bounded at intake</td>
+<td>2026-12-10</td>
+</tr>
+<tr>
+<td>Resolved alerts retention (§2.5)</td>
+<td>Kept without limit; <code>HISTORY_DAYS</code> governs <code>report_samples</code> only</td>
+<td>2026-12-10</td>
 </tr>
 </tbody>
 </table>
