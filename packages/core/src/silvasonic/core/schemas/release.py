@@ -111,7 +111,11 @@ class ReleaseManifest(BaseModel):
     )
     version: str = Field(
         pattern=SEMVER_PATTERN,
-        description="Semantic version of this release bundle (e.g. '0.13.0', '0.13.0-rc.1')",
+        description=(
+            "Semantic version of this release bundle without '+build' metadata (e.g. '0.13.0', "
+            "'0.13.0-rc.1'); combined with commit[:8] as '<version>+<short_sha>' for the "
+            "release directory name and SILVASONIC_RELEASE_VERSION (B-5a, B-8)"
+        ),
     )
     commit: str = Field(
         pattern=COMMIT_SHA_PATTERN,

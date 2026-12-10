@@ -1,6 +1,6 @@
 {
   "contract_version": 1,
-  "version": "0.13.0-rc.1+20261213",
+  "version": "0.13.0-rc.1",
   "commit": "abcdef0123456789abcdef0123456789abcdef01",
   "built_at": "2026-12-13T09:15:00Z",
   "target_arch": "x86_64",

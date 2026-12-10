@@ -163,7 +163,11 @@ class HeartbeatPayload(BaseModel):
     version: str | None = Field(
         default=None,
         min_length=1,
-        description="Optional release version string from the installed manifest.json (B-5)",
+        description=(
+            "Optional release identifier ('<version>+<short_sha>' compiled in from "
+            "SILVASONIC_RELEASE_VERSION in release builds, or '<crate>-dev' otherwise; "
+            "reported identically by --version and status.json, B-5, B-5a)"
+        ),
     )
     recorder: RecorderStatus | None = Field(
         default=None,
