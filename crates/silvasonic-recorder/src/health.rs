@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 
 use crate::clock::{is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, STALL_LATENCY_MARGIN_S};
+use crate::durable::{count_pending_sync_markers, RescueReport};
 use crate::logging;
 use crate::stats::RecordingStats;
 
@@ -54,6 +55,7 @@ struct RecorderMetaConfig {
     processed_enabled: bool,
     watchdog_max_restarts: u32,
     format: OutputFormat,
+    workspace: Option<PathBuf>,
 }
 
 impl Default for RecorderMetaConfig {
@@ -68,6 +70,7 @@ impl Default for RecorderMetaConfig {
             processed_enabled: true,
             watchdog_max_restarts: 5,
             format: OutputFormat::Flac,
+            workspace: None,
         }
     }
 }
@@ -91,9 +94,13 @@ pub struct HealthState {
     promotion_stale_limit_ms: AtomicU64,
     ring_fill_x10: AtomicU64,
     ring_overruns: AtomicU64,
+    dropped_gap_markers: AtomicU64,
     watchdog_restarts: AtomicU32,
     watchdog_giving_up: AtomicBool,
     watchdog_last_failure: Mutex<Option<String>>,
+    rescued_damaged_segments: AtomicU64,
+    rescued_replaced_frames: AtomicU64,
+    rescued_replaced_ms: AtomicU64,
     meta_cfg: RecorderMetaConfig,
 }
 
@@ -119,6 +126,7 @@ impl HealthState {
             processed_enabled: cfg.processed_enabled,
             watchdog_max_restarts: cfg.watchdog_max_restarts,
             format: cfg.output_format,
+            workspace: Some(cfg.workspace.clone()),
         })
     }
 
@@ -141,9 +149,13 @@ impl HealthState {
             promotion_stale_limit_ms: AtomicU64::new(stale_limit_ms),
             ring_fill_x10: AtomicU64::new(0),
             ring_overruns: AtomicU64::new(0),
+            dropped_gap_markers: AtomicU64::new(0),
             watchdog_restarts: AtomicU32::new(0),
             watchdog_giving_up: AtomicBool::new(false),
             watchdog_last_failure: Mutex::new(None),
+            rescued_damaged_segments: AtomicU64::new(0),
+            rescued_replaced_frames: AtomicU64::new(0),
+            rescued_replaced_ms: AtomicU64::new(0),
             meta_cfg,
         })
     }
@@ -296,6 +308,20 @@ impl HealthState {
         self.ring_overruns.store(dropped_samples, Ordering::Relaxed);
     }
 
+    pub fn set_dropped_gap_markers(&self, dropped: u64) {
+        self.dropped_gap_markers.store(dropped, Ordering::Relaxed);
+    }
+
+    /// Accumulate damaged-rescue statistics from startup or restart orphan rescue (C-1).
+    pub fn record_rescue_report(&self, report: &RescueReport) {
+        self.rescued_damaged_segments
+            .fetch_add(report.rescued_damaged_segments, Ordering::Relaxed);
+        self.rescued_replaced_frames
+            .fetch_add(report.rescued_replaced_frames, Ordering::Relaxed);
+        self.rescued_replaced_ms
+            .fetch_add(report.rescued_replaced_ms, Ordering::Relaxed);
+    }
+
     pub fn is_healthy(&self) -> bool {
         self.effective_status_at(self.elapsed_ms()).0
     }
@@ -401,8 +427,33 @@ impl HealthState {
         recording_meta.insert("oom_score_adj".to_string(), json!(read_oom_score_adj()));
         recording_meta.insert("overruns".to_string(), json!(stats.total_overruns()));
         recording_meta.insert("ring_overruns".to_string(), json!(ring_overruns));
+        recording_meta.insert(
+            "dropped_gap_markers".to_string(),
+            json!(self.dropped_gap_markers.load(Ordering::Relaxed)),
+        );
         recording_meta.insert("ring_fill_pct".to_string(), json!(fill_pct));
         recording_meta.insert("short_segments".to_string(), stats.short_segments_json());
+        let rescued_damaged_segments = self.rescued_damaged_segments.load(Ordering::Relaxed);
+        let rescued_replaced_frames = self.rescued_replaced_frames.load(Ordering::Relaxed);
+        let rescued_replaced_s =
+            ((self.rescued_replaced_ms.load(Ordering::Relaxed) as f64 / 1000.0) * 1000.0).round()
+                / 1000.0;
+        recording_meta.insert(
+            "rescued_damaged_segments".to_string(),
+            json!(rescued_damaged_segments),
+        );
+        recording_meta.insert(
+            "rescued_replaced_frames".to_string(),
+            json!(rescued_replaced_frames),
+        );
+        recording_meta.insert("rescued_replaced_s".to_string(), json!(rescued_replaced_s));
+        let pending_sync_files = self
+            .meta_cfg
+            .workspace
+            .as_deref()
+            .map(count_pending_sync_markers)
+            .unwrap_or(0);
+        recording_meta.insert("pending_sync_files".to_string(), json!(pending_sync_files));
 
         let activity = if healthy { details.as_str() } else { "error" };
         let health_val = json!({
@@ -840,23 +891,34 @@ pub fn spawn_heartbeat_thread(
         // Use Option<Instant> instead of `Instant::now() - interval` to avoid
         // monotonic clock underflow panic on freshly booted systems.
         let mut last: Option<Instant> = None;
+        let mut last_healthy: Option<bool> = None;
 
-        while !stop.load(Ordering::Relaxed) {
-            if last.is_none_or(|t| t.elapsed() >= interval) {
+        let mut emit_once = || {
+            let res = collector.collect();
+            let payload = health.heartbeat_json(&instance_id, interval_s, &stats, res);
+            if let Some(ref rt) = runtime_path {
+                let _ = write_status_file(rt, &instance_id, &payload);
+            }
+            if let Some(ref url) = redis_url {
+                if let Ok(json_str) = serde_json::to_string(&payload) {
+                    publish_redis_heartbeat(url, &instance_id, &json_str, ttl_s);
+                }
+            }
+        };
+
+        while !stop.load(Ordering::Acquire) {
+            let cur_healthy = health.is_healthy();
+            if last.is_none_or(|t| t.elapsed() >= interval) || last_healthy != Some(cur_healthy) {
                 last = Some(Instant::now());
-                let res = collector.collect();
-                let payload = health.heartbeat_json(&instance_id, interval_s, &stats, res);
-                if let Some(ref rt) = runtime_path {
-                    let _ = write_status_file(rt, &instance_id, &payload);
-                }
-                if let Some(ref url) = redis_url {
-                    if let Ok(json_str) = serde_json::to_string(&payload) {
-                        publish_redis_heartbeat(url, &instance_id, &json_str, ttl_s);
-                    }
-                }
+                last_healthy = Some(cur_healthy);
+                emit_once();
             }
             thread::sleep(step);
         }
+
+        // Flush one final snapshot on exit so fatal watchdog give-up (and final
+        // counters) always reach `status.json` and Redis before termination (rev3-F2).
+        emit_once();
     })
 }
 
@@ -1369,5 +1431,24 @@ mod tests {
             assert_eq!(payload["status"], expected_status);
             assert_eq!(payload["components"]["pipeline"]["healthy"], expected_ok);
         }
+    }
+
+    #[test]
+    fn c4_heartbeat_reports_dropped_gap_markers_counter() {
+        let health = HealthState::new(OutputFormat::Flac);
+        let stats = RecordingStats::new(300.0, 300.0);
+        let beat0 = health.heartbeat_json("mic-c4", 10.0, &stats, json!({}));
+        assert_eq!(
+            beat0["meta"]["recording"]["dropped_gap_markers"].as_u64(),
+            Some(0),
+            "heartbeat status must expose dropped_gap_markers counter: {beat0}"
+        );
+        health.set_dropped_gap_markers(7);
+        let beat7 = health.heartbeat_json("mic-c4", 10.0, &stats, json!({}));
+        assert_eq!(
+            beat7["meta"]["recording"]["dropped_gap_markers"].as_u64(),
+            Some(7),
+            "heartbeat status must reflect updated dropped_gap_markers count: {beat7}"
+        );
     }
 }
