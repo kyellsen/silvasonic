@@ -406,6 +406,68 @@ test.describe("phone layout invariants (de)", () => {
     ).toEqual([]);
   });
 
+  test("T-2: Discover head with a group selected keeps all links >= 44 x 44 px in de and en", async ({
+    browser,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "coarse-pointer Discover group check");
+    const violations: string[] = [];
+
+    for (const locale of ["de-DE", "en-US"] as const) {
+      const context = await browser.newContext({
+        viewport: { width: 360, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        locale,
+        timezoneId: "Europe/Berlin",
+        baseURL: testInfo.project.use.baseURL,
+      });
+      const page = await context.newPage();
+      try {
+        await playBack(page, reported);
+        await page.goto("/discover?group=birds&range=season");
+        await expect(page.getByTestId("discover-groups")).toBeVisible();
+
+        for (const vp of [
+          { width: 360, height: 844 },
+          { width: 412, height: 915 },
+          { width: 1280, height: 800 },
+        ]) {
+          await page.setViewportSize(vp);
+          await settleLayout(page);
+          for (const hit of await auditTouchTargets(page)) {
+            violations.push(`${locale} @ ${vp.width}x${vp.height}: ${hit}`);
+          }
+          const groupLinks = await page.evaluate(() =>
+            [
+              ...document.querySelectorAll<HTMLAnchorElement>('[data-testid="discover-groups"] a'),
+            ].map((a) => {
+              const r = a.getBoundingClientRect();
+              return {
+                text: (a.textContent ?? "").trim(),
+                width: Math.round(r.width * 10) / 10,
+                height: Math.round(r.height * 10) / 10,
+              };
+            }),
+          );
+          expect(groupLinks.length).toBeGreaterThanOrEqual(3);
+          for (const link of groupLinks) {
+            if (link.width < MIN_HIT_PX || link.height < MIN_HIT_PX) {
+              violations.push(
+                `${locale} @ ${vp.width}x${vp.height} discover-groups "${link.text}": ${link.width}x${link.height}px`,
+              );
+            }
+          }
+        }
+      } finally {
+        await context.close();
+      }
+    }
+
+    expect(violations, `Discover group touch-target violations:\n${violations.join("\n")}`).toEqual(
+      [],
+    );
+  });
+
   test("T-3: phone timeline hourly coverage scrolls inside its card with >= 28 px cells and opens on the current hour", async ({
     page,
   }, testInfo) => {
