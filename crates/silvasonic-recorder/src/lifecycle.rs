@@ -479,16 +479,22 @@ pub fn run_lifecycle_with_hooks(
             break EXIT_WRITE_FAILED;
         }
 
+        if !same_ws {
+            status.clear_awaiting_promotion();
+        }
         status.set_active_workspace(Some(session_cfg.workspace.clone()));
         if let Ok(mut rc) = resources.try_lock() {
             rc.set_storage_probe_path(session_cfg.workspace.clone());
         }
 
-        // 5. Generate this session's `run_id` up front (R4) and, on initial start, rescue
-        //    `.buffer/` orphans belonging to other run ids (safe: no writer running).
-        //    On an in-process reload (D-1), nothing crashed: read NO journal and list NO directory.
+        // 5. Generate this session's `run_id` up front (R4) and, on initial start or a
+        //    reload that enters a different workspace (R11.5), rescue `.buffer/` orphans
+        //    belonging to other run ids (safe: no writer running).
+        //    On a same-workspace reload (D-1, R11.5), nothing crashed: read NO journal
+        //    and list NO directory.
+        let is_same_ws_reload = is_reload && same_ws;
         let session_run_id = generate_run_id();
-        if !is_reload {
+        if !is_same_ws_reload {
             let orphan_report = rescue_orphans_for_run(
                 &session_cfg.workspace,
                 Some(&session_run_id),
@@ -592,13 +598,13 @@ pub fn run_lifecycle_with_hooks(
                 .ok()
         };
 
-        // D-1: Spawn background low-priority last-run journal completion AFTER capture starts
-        // and the first WATCHDOG=1 ping is sent (and strictly after rescue of this workspace
-        // has ended). On an in-process reload (D-1), it does not run.
+        // D-1 / R11.5: Spawn background low-priority last-run journal completion AFTER capture
+        // starts and the first WATCHDOG=1 ping is sent (and strictly after rescue of this
+        // workspace has ended). On a same-workspace reload (D-1), it does not run.
         let journal_stop = Arc::new(AtomicBool::new(false));
         let journal_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
-        let run_journal_completion = !is_reload;
+        let run_journal_completion = !is_same_ws_reload;
         let on_capture_started: Option<OnCaptureStarted> = if !run_journal_completion {
             None
         } else {
@@ -664,7 +670,7 @@ pub fn run_lifecycle_with_hooks(
             presence_check,
             None,
             &[],
-            !is_reload,
+            !is_same_ws_reload,
             journal_counts.clone(),
             Some(session_run_id),
             None,
