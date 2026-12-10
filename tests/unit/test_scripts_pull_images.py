@@ -107,9 +107,38 @@ def _assert_list_matches_sources(actual: list[str], expected: set[str]) -> None:
     assert not extra, f"pipeline image list contains unreferenced image(s): {extra}"
 
 
+def _code_string_constants(source: str) -> list[str]:
+    """Return every string constant in ``source`` outside module, class and function docstrings."""
+    tree = ast.parse(source)
+    docstring_nodes: set[ast.Constant] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node,
+                ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+            )
+            and node.body
+        ):
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                docstring_nodes.add(first.value)
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node not in docstring_nodes
+    ]
+
+
 def _hardcoded_image_refs(source: str, refs: Sequence[str]) -> list[str]:
-    """Return every image ref from ``refs`` that appears hardcoded in ``source``."""
-    return [ref for ref in refs if ref in source]
+    """Return every image ref from ``refs`` appearing in a non-docstring code string literal."""
+    code_strings = _code_string_constants(source)
+    return [ref for ref in refs if any(ref in literal for literal in code_strings)]
 
 
 def _write_minimal_pipeline_tree(root: Path, containerfile_body: str) -> None:
