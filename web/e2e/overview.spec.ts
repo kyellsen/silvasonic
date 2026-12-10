@@ -1693,6 +1693,7 @@ test("sound classes in latest detections stay upright before and after visiting 
   const nav = page.getByTestId(phone ? "tab-bar" : "menu");
   await nav.getByRole("link", { name: "Discover" }).click();
   await expect(page).toHaveURL(/\/discover\?/);
+  await expect(page.getByTestId("discover-detections").getByRole("button").first()).toBeVisible();
   await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
   await expect(latest.getByRole("button").first()).toBeVisible();
   await expect(latest.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
