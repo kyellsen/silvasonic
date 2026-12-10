@@ -36,7 +36,9 @@ SpeciesCategory = Literal[
     "other",
 ]
 
-SPECIES_CATEGORIES: frozenset[str] = frozenset(get_args(SpeciesCategory))
+SPECIES_CATEGORY_ORDER: tuple[str, ...] = get_args(SpeciesCategory)
+
+SPECIES_CATEGORIES: frozenset[str] = frozenset(SPECIES_CATEGORY_ORDER)
 
 #: Categories whose classes are not a species with an article and a picture.
 NON_SPECIES_CATEGORIES: frozenset[str] = frozenset({"human", "environment", "other"})
@@ -47,6 +49,44 @@ NON_SPECIES_CATEGORIES: frozenset[str] = frozenset({"human", "environment", "oth
 #: (``record_type`` in its label file); for a label set that does not,
 #: :func:`record_type_of` derives it from the category.
 SpeciesRecordType = Literal["species", "sound_class"]
+
+#: Open enum: how well detections of a category are backed by accuracy evidence
+#: (milestone v0.16.0).
+#:
+#: - ``benchmarked``: the authors of a model a station can run publish an
+#:   accuracy figure for the group (cited in this repository).
+#: - ``validated``: detections of the group have been checked against
+#:   recordings from the field.
+#: - ``unvalidated``: neither applies; detections should be treated with caution.
+CategoryValidation = Literal["benchmarked", "validated", "unvalidated"]
+
+CATEGORY_VALIDATIONS: frozenset[str] = frozenset(get_args(CategoryValidation))
+
+#: Validation level of each known species category.
+#:
+#: Every ``benchmarked`` entry names the repository document that cites the
+#: published accuracy figure.  No entry is ``validated`` today (field validation
+#: is milestone v0.16.0 Phase 6).  Unknown categories default to ``unvalidated``
+#: in :func:`validation_of`.
+_CATEGORY_VALIDATION: dict[str, CategoryValidation] = {
+    # BirdNET+ V3.0 (mAP 0.552) and V2.4 (mAP 0.272) on the WABAD benchmark:
+    # docs/adr/0046-permissive-analysis-models.md (§5).
+    "bird": "benchmarked",
+    # BSG-BAT: docs/development/research/prior_art_2026_11.md (§2.1) and
+    # docs/development/research/bsg_bat_check_2026_12.md reference Meramo et al.
+    # without citing an accuracy figure; stays unvalidated until a figure is
+    # recorded in the repository.
+    "bat": "unvalidated",
+    "mammal": "unvalidated",
+    "amphibian": "unvalidated",
+    "reptile": "unvalidated",
+    "fish": "unvalidated",
+    "insect": "unvalidated",
+    "arachnid": "unvalidated",
+    "human": "unvalidated",
+    "environment": "unvalidated",
+    "other": "unvalidated",
+}
 
 #: The category of a taxon group as a model's taxonomy names it, lower case.
 #: Scientific class names and the English words both occur.
@@ -123,3 +163,16 @@ def category_of_taxon_group(taxon_group: str) -> SpeciesCategory | None:
     True
     """
     return _TAXON_GROUP_CATEGORIES.get(taxon_group.strip().lower())
+
+
+def validation_of(category: str) -> CategoryValidation:
+    """Return how well ``category`` is backed, ``'unvalidated'`` if unknown.
+
+    >>> validation_of("bird")
+    'benchmarked'
+    >>> validation_of("insect")
+    'unvalidated'
+    >>> validation_of("dragon")
+    'unvalidated'
+    """
+    return _CATEGORY_VALIDATION.get(category, "unvalidated")
