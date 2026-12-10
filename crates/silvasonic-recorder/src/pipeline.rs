@@ -20,8 +20,9 @@ use crate::contracts::{
 };
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{
-    build_segment_filename, fsync_path, generate_run_id, set_target_xattr, ActiveRunSet,
-    DurableMover, MoverCallback, MoverEvent, MoverHandle, PromoteRequest, RenameFn, SyncFn,
+    build_segment_filename, fsync_path, generate_run_id, set_target_xattr, ActiveRunGuard,
+    ActiveRunSet, DurableMover, MoverCallback, MoverEvent, MoverHandle, PromoteRequest, RenameFn,
+    SyncFn,
 };
 use crate::ffi_flac::FlacEncoder;
 use crate::health::{sd_notify, watchdog_ping_interval_for};
@@ -415,6 +416,7 @@ pub(crate) enum JournalWork {
         journal_counts: Option<Arc<JournalOpenCounts>>,
         status: Arc<StatusTracker>,
         fatal: Arc<SessionFatal>,
+        _run_guard: Option<ActiveRunGuard>,
     },
     RecordPromotedOnly {
         started_at_rfc3339: String,
@@ -586,6 +588,7 @@ fn journal_writer_loop(shared: Arc<JournalWriterShared>) {
                 journal_counts,
                 status,
                 fatal,
+                _run_guard,
             } => {
                 if check_inter_run_gap {
                     if let Ok(start_ns) = parse_rfc3339_utc_to_unix_ns(&entry.started_at) {
@@ -637,6 +640,7 @@ struct SegmentJournalAccumulator {
     pending: BTreeMap<u64, PendingSegmentJournal>,
     inter_run_checked: bool,
     journal_counts: Option<Arc<JournalOpenCounts>>,
+    active_runs: Option<Arc<ActiveRunSet>>,
 }
 
 impl SegmentJournalAccumulator {
@@ -647,6 +651,7 @@ impl SegmentJournalAccumulator {
         processed_enabled: bool,
         check_inter_run_gap: bool,
         journal_counts: Option<Arc<JournalOpenCounts>>,
+        active_runs: Option<Arc<ActiveRunSet>>,
     ) -> Self {
         Self {
             workspace,
@@ -657,6 +662,7 @@ impl SegmentJournalAccumulator {
             pending: BTreeMap::new(),
             inter_run_checked: !check_inter_run_gap,
             journal_counts,
+            active_runs,
         }
     }
 
@@ -781,6 +787,7 @@ impl SegmentJournalAccumulator {
                 frames_lost_before: done.frames_lost_before,
                 files: SegmentFiles { raw, processed },
             };
+            let run_guard = self.active_runs.as_ref().map(|s| s.acquire(&self.run_id));
             ready.push(JournalWork::Append {
                 workspace: self.workspace.clone(),
                 entry: Box::new(entry),
@@ -788,6 +795,7 @@ impl SegmentJournalAccumulator {
                 journal_counts: self.journal_counts.clone(),
                 status: Arc::clone(status),
                 fatal: Arc::clone(fatal),
+                _run_guard: run_guard,
             });
         }
         ready
@@ -2173,6 +2181,7 @@ fn run_writer_loop_with_opts(
         journal_writer_handle,
         raw_shared,
         proc_shared,
+        acc_active_runs,
         _session_run_guard,
     ) = if let Some(handles) = shared_movers {
         *handles
@@ -2186,13 +2195,20 @@ fn run_writer_loop_with_opts(
         let proc_s = handles
             .proc_mover
             .map(|h| (h, Arc::clone(&handles.active_runs)));
-        (None, handles.journal_writer, raw_s, proc_s, Some(guard))
+        (
+            None,
+            handles.journal_writer,
+            raw_s,
+            proc_s,
+            Some(handles.active_runs),
+            Some(guard),
+        )
     } else {
         let jw = JournalWriter::try_new().map_err(|e| {
             WriterError::internal(format!("failed to spawn journal writer thread: {e}"))
         })?;
         let handle = jw.handle();
-        (Some(jw), handle, None, None, None)
+        (Some(jw), handle, None, None, None, None)
     };
     let journal_acc = Arc::new(Mutex::new(SegmentJournalAccumulator::new(
         cfg.workspace.clone(),
@@ -2201,6 +2217,7 @@ fn run_writer_loop_with_opts(
         cfg.processed_enabled,
         check_inter_run_gap,
         journal_counts,
+        acc_active_runs,
     )));
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);

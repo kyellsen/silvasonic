@@ -22,7 +22,7 @@ use crate::exit_codes::{
 use crate::health::{
     collect_proc_only_resources, sd_notify, sd_watchdog_ping_interval, ResourceCollector,
 };
-use crate::journal::{complete_last_run_journal_counted_with_extra_runs, JournalOpenCounts};
+use crate::journal::{complete_last_run_journal_counted_with_active_runs, JournalOpenCounts};
 use crate::locks::{InstanceLock, WorkspaceLock};
 use crate::logging;
 use crate::pipeline::{
@@ -821,9 +821,10 @@ pub fn run_lifecycle_with_hooks(
                         st_bg.record_rescue_report(&rescue_outcome.report);
                         if !stop_j.load(Ordering::Acquire) {
                             flush_status(&rt_bg, &st_bg, &stats_bg, &res_bg);
-                            if let Err(err) = complete_last_run_journal_counted_with_extra_runs(
+                            if let Err(err) = complete_last_run_journal_counted_with_active_runs(
                                 &ws_j,
                                 Some(&run_id_owned),
+                                Some(&active_runs_bg),
                                 &rescue_outcome.promoted_runs,
                                 Some(&stop_j),
                                 counts_bg.as_deref(),
