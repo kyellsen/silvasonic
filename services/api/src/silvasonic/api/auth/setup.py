@@ -175,21 +175,38 @@ def create_setup_code_file(path: Path) -> str:
     return code
 
 
-def _inspect_setup_code_file(path: Path | None) -> tuple[SetupCodeState, str | None, str | None]:
-    """Read *path* and classify its state without ever logging its contents.
+def inspect_setup_code_file(path: Path | None) -> tuple[SetupCodeState, str | None, str | None]:
+    """Read a regular non-symlink *path* without blocking and classify its state.
 
     Returns ``(code_state, normalized_code_or_none, internal_error_for_log_or_none)``.
     The third item is for server logs only and must never be surfaced to clients (C-4).
+    Opens with ``O_RDONLY | O_NONBLOCK | O_NOFOLLOW`` and checks ``S_ISREG`` on the
+    opened descriptor so a FIFO cannot block the event loop and a symlink is never
+    followed (L-1).
     """
     if path is None:
         return SetupCodeState.NOT_CONFIGURED, None, None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return SetupCodeState.UNREADABLE, None, "IsADirectoryError"
+        if not stat.S_ISREG(st.st_mode):
+            return SetupCodeState.UNREADABLE, None, "not_a_regular_file"
+        opened_fd = fd
+        fd = None  # Ownership transfers to os.fdopen() below.
+        with os.fdopen(opened_fd, "r", encoding="utf-8") as handle:
             raw = handle.read(SETUP_CODE_MAX_LENGTH + 1)
     except FileNotFoundError as exc:
         return SetupCodeState.MISSING, None, exc.__class__.__name__
     except (OSError, UnicodeDecodeError) as exc:
         return SetupCodeState.UNREADABLE, None, exc.__class__.__name__
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
     if len(raw) > SETUP_CODE_MAX_LENGTH:
         return SetupCodeState.UNREADABLE, None, "file_too_large"
     normalized = normalize_setup_code(raw)
@@ -247,7 +264,7 @@ async def get_setup_status(db: AsyncSession, setup_code_path: Path | None) -> Se
     if not await is_setup_required(db):
         return SetupStatus(setup_required=False, code_state=SetupCodeState.NOT_NEEDED)
 
-    state, expected, internal_error = _inspect_setup_code_file(setup_code_path)
+    state, expected, internal_error = inspect_setup_code_file(setup_code_path)
     if (
         state is SetupCodeState.READY
         and expected is not None
@@ -267,7 +284,7 @@ async def get_setup_status(db: AsyncSession, setup_code_path: Path | None) -> Se
 
 async def _require_usable_setup_code(db: AsyncSession, setup_code_path: Path | None) -> str:
     """Return the normalized unspent setup code from *setup_code_path* or raise ``503`` + log."""
-    state, expected, internal_error = _inspect_setup_code_file(setup_code_path)
+    state, expected, internal_error = inspect_setup_code_file(setup_code_path)
     if (
         state is SetupCodeState.READY
         and expected is not None
@@ -409,7 +426,7 @@ async def claim_station(
         if await active_admin_count(db) > 0:
             raise ApiError(409, "setup_completed", "This station has already been set up.")
 
-        state_now, expected_now, internal_error_now = _inspect_setup_code_file(setup_code_path)
+        state_now, expected_now, internal_error_now = inspect_setup_code_file(setup_code_path)
         if (
             state_now is SetupCodeState.READY
             and expected_now is not None
