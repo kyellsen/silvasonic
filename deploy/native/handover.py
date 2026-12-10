@@ -269,7 +269,10 @@ def _run_as_station_user(
     input_text: str | None = None,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env_extra = {"XDG_RUNTIME_DIR": f"/run/user/{owner.uid}"}
+    env_extra = {
+        "XDG_RUNTIME_DIR": f"/run/user/{owner.uid}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{owner.uid}/bus",
+    }
     return _run_tool(
         ["runuser", "-u", owner.user, "--", *cmd],
         env_extra=env_extra,
@@ -1270,7 +1273,19 @@ def _do_back(
 
         actions.append(f"run systemctl stop {unit}")
         if not dry_run:
-            _run_tool(["systemctl", "stop", unit])
+            proc_stop = _run_tool(["systemctl", "stop", unit])
+            if proc_stop.returncode not in (0, 5):
+                detail = (
+                    proc_stop.stderr.strip()
+                    or proc_stop.stdout.strip()
+                    or f"exit {proc_stop.returncode}"
+                )
+                raise HandoverError(
+                    EXIT_ERROR,
+                    f"systemctl stop {unit} failed: {detail}",
+                    failed_step="stop_native_unit",
+                    extra={"changed_so_far": changed_so_far, "actions": actions},
+                )
             changed_so_far.append(f"stopped {unit}")
             # Snapshot pre-switch segments AFTER the native Recorder has finalised and stopped,
             # BEFORE re-enabling the container Recorder.
@@ -1443,6 +1458,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         )
 
     steps_completed: list[str] = []
+    steps_skipped: list[str] = []
     changed_so_far: list[str] = []
     actions: list[str] = []
 
@@ -1601,7 +1617,9 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 },
             ) from exc
         changed_so_far.append(f"disabled microphone {mic_id} via Station API")
-    steps_completed.append("disable_microphone")
+        steps_completed.append("disable_microphone")
+    else:
+        steps_skipped.append("disable_microphone")
 
     # Step 5: Wait until container Recorder is gone (podman ps read-only) and ALSA substream closed
     deadline = time.monotonic() + args.device_free_timeout
@@ -1668,7 +1686,10 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     steps_completed.append("place_config")
     changed_so_far.append(f"placed native recorder config at {placed_cfg}")
 
-    # Step 7: Start native Recorder unit and wait for state == recording
+    # Step 7: Start native unit and wait for active unit + fresh matching status == recording
+    expected_release = release_dir.name if release_dir is not None else None
+    status_path = runtime_dir / mic_id / "status.json"
+    before_mtime_ns = status_path.stat().st_mtime_ns if status_path.is_file() else 0
     step7_started_wall = time.time()
     unit = f"silvasonic-recorder@{mic_id}.service"
     proc_start = _run_tool(["systemctl", "start", unit])
@@ -1684,21 +1705,48 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     deadline = time.monotonic() + args.start_timeout
     recording_reached = False
-    last_state: Any = None
+    last_reason = "status_not_updated"
     while time.monotonic() < deadline:
-        st = _read_recorder_status(runtime_dir, mic_id)
-        rec = st.get("recorder") if isinstance(st, dict) else None
-        last_state = rec.get("state") if isinstance(rec, dict) else None
-        if last_state == "recording":
-            recording_reached = True
-            break
+        active_proc = _run_tool(["systemctl", "is-active", unit])
+        if active_proc.returncode != 0 or active_proc.stdout.strip() != "active":
+            last_reason = "unit_not_active"
+        else:
+            st, st_err = read_and_validate_status(status_path, expected_instance_id=mic_id)
+            if st is None:
+                last_reason = st_err or "status_invalid"
+            else:
+                try:
+                    st_stat = status_path.stat()
+                except OSError as exc:
+                    last_reason = f"status_stat_failed ({exc})"
+                else:
+                    ts_val = float(st["timestamp"])
+                    written_after = (
+                        st_stat.st_mtime_ns > before_mtime_ns and ts_val >= step7_started_wall - 2.0
+                        if before_mtime_ns > 0
+                        else ts_val >= step7_started_wall - 2.0
+                    )
+                    rec = st.get("recorder")
+                    state = rec.get("state") if isinstance(rec, dict) else None
+                    if not written_after:
+                        last_reason = "status_not_updated_after_start"
+                    elif expected_release is not None and st.get("version") != expected_release:
+                        last_reason = (
+                            f"version_mismatch (got={st.get('version')!r}, "
+                            f"expected={expected_release!r})"
+                        )
+                    elif state != "recording":
+                        last_reason = f"recorder_state={state!r}"
+                    else:
+                        recording_reached = True
+                        break
         time.sleep(0.1)
 
     if not recording_reached:
         raise HandoverError(
             EXIT_ERROR,
             f"{unit} did not reach state 'recording' within {args.start_timeout:.1f}s "
-            f"(last state: {last_state!r})",
+            f"({last_reason})",
             failed_step="start_native_unit",
             extra={"steps_completed": steps_completed, "changed_so_far": changed_so_far},
         )
@@ -1806,6 +1854,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "indexed_native_row": indexed_row,
         "switch_gap_s": switch_gap_s,
         "steps_completed": steps_completed,
+        "steps_skipped": steps_skipped,
         "changed_so_far": changed_so_far,
     }
 
