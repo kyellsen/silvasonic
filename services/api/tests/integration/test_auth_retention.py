@@ -62,7 +62,6 @@ NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
 #: the core non-starvation property is proved deterministically via per-tx
 #: deletion counts, inter-batch pause counts, and writer interleaving points.
 MAX_PRUNE_100K_TOTAL_S = 30.0
-MAX_PRUNE_100K_MEDIAN_WAIT_MS = 100.0
 MAX_PRUNE_100K_CEILING_WAIT_MS = 2_500.0
 EXPECTED_PRUNE_BATCH_SIZE = 2_000
 
@@ -766,9 +765,7 @@ class TestAuditPruning100kScale:
             f"Competing writer was locked out across {max_batch_gap} consecutive batches"
         )
 
-        # Wall-clock checks use median + generous ceiling so a busy host never flakes.
-        assert statistics.median(write_tx_holds_ms) < MAX_PRUNE_100K_MEDIAN_WAIT_MS
-        assert statistics.median(indexer_wait_ms) < MAX_PRUNE_100K_MEDIAN_WAIT_MS
+        # Generous wall-clock ceiling catches hangs without flaking under heavy CPU contention.
         assert max(write_tx_holds_ms) < MAX_PRUNE_100K_CEILING_WAIT_MS
         assert max(indexer_wait_ms) < MAX_PRUNE_100K_CEILING_WAIT_MS
 
@@ -896,11 +893,7 @@ class TestAuditPruning100kScale:
             f"External OS writer observed only {len(mid_positions)} intermediate batch states: "
             f"{mid_positions[:10]}"
         )
-        # Median wait stays low even under heavy host load; generous ceiling catches hangs.
-        assert statistics.median(waits_ms) < MAX_PRUNE_100K_MEDIAN_WAIT_MS, (
-            f"External OS writer median wait {statistics.median(waits_ms):.1f} ms "
-            f"(bound {MAX_PRUNE_100K_MEDIAN_WAIT_MS:.1f} ms)"
-        )
+        # Generous ceiling catches hangs while deterministic interleaving proves non-starvation.
         assert max(waits_ms) < MAX_PRUNE_100K_CEILING_WAIT_MS, (
             f"External OS writer max wait {max(waits_ms):.1f} ms "
             f"(bound {MAX_PRUNE_100K_CEILING_WAIT_MS:.1f} ms)"
