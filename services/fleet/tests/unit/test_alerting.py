@@ -412,7 +412,9 @@ class TestResolution:
 
         resolution = resolution_of(alert, station, read_report(station), now=last_report_at)
 
-        assert resolution == {"resolution": RECORDING, "duration_s": 50 * 60}
+        # In the fixture, sent_at (06:30:02) is 12 s after newest (06:29:50), so clamping to
+        # sent_at - 10 min (06:20:02) gives 50 min 12 s regardless of the 2-day clock offset.
+        assert resolution == {"resolution": RECORDING, "duration_s": 50 * 60 + 12}
 
     def test_cleared_and_never_recorded_alerts_measure_duration_to_absent_since(
         self, example: dict[str, Any]

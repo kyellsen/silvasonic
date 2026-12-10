@@ -330,12 +330,15 @@ def resolution_of(
             return {"resolution": NOT_EXPECTED}
         last_segment_at = microphone.recording.last_segment_at
         if alert.params.get("last_segment_at") is not None and last_segment_at is not None:
-            duration_s = _seconds_since(alert.params.get("last_segment_at"), last_segment_at)
-            if duration_s is not None and alert.absent_since is not None:
-                after_recovery_s = max(
-                    0, int((station.last_report_at - alert.absent_since).total_seconds())
-                )
-                duration_s = max(0, duration_s - after_recovery_s)
+            end_segment_at = last_segment_at
+            if alert.absent_since is not None and report is not None:
+                after_recovery = station.last_report_at - alert.absent_since
+                if after_recovery > timedelta(0):
+                    # Clamp to the station-clock instant when recovery began so fresh segments
+                    # written during the hold do not inflate the outage, while a recovery segment
+                    # that stops advancing during the hold is not double-subtracted.
+                    end_segment_at = min(last_segment_at, report.sent_at - after_recovery)
+            duration_s = _seconds_since(alert.params.get("last_segment_at"), end_segment_at)
         else:
             ended = _ended_at(alert, station, now)
             duration_s = max(0, int((ended - alert.raised_at).total_seconds()))
