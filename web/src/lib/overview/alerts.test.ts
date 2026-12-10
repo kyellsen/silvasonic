@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
-import { highestAlertSeverity, topOpenAlerts } from "./alerts.ts";
+import {
+  highestAlertSeverity,
+  notifyOverviewRecovered,
+  subscribeOverviewRecovered,
+  topOpenAlerts,
+} from "./alerts.ts";
 
 function alert(
   id: string,
@@ -98,5 +103,27 @@ describe("highestAlertSeverity", () => {
         alert("c1", "critical", "2026-12-05T18:00:00Z"),
       ]),
     ).toBe("critical");
+  });
+});
+
+describe("subscribeOverviewRecovered", () => {
+  it("notifies subscribed listeners and stops notifying once unsubscribed", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const stopFirst = subscribeOverviewRecovered(first);
+    const stopSecond = subscribeOverviewRecovered(second);
+
+    notifyOverviewRecovered();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+
+    stopFirst();
+    notifyOverviewRecovered();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(2);
+
+    stopSecond();
+    notifyOverviewRecovered();
+    expect(second).toHaveBeenCalledTimes(2);
   });
 });

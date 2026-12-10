@@ -67,6 +67,18 @@ export function hasFreshLiveState(liveStates: readonly QueryState<unknown>[]): b
 }
 
 /**
+ * True when any shared live singleton is still `unreachable` or holding stale
+ * data from an unreachable failure (so an Overview-first recovery should
+ * refresh live singletons alongside page-owned queries).
+ */
+export function hasStuckLiveState(liveStates: readonly QueryState<unknown>[]): boolean {
+  for (const state of liveStates) {
+    if (state.kind === "unreachable" || isStaleUnreachable(state)) return true;
+  }
+  return false;
+}
+
+/**
  * Fires at most once per `false -> true` edge of a condition, and never more
  * often than `minIntervalMs`. Reading only the edge boolean keeps a reactive
  * effect from re-triggering on state that its own request writes.

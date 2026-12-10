@@ -12,7 +12,7 @@ import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
-import { highestAlertSeverity } from "#lib/overview/alerts.ts";
+import { highestAlertSeverity, subscribeOverviewRecovered } from "#lib/overview/alerts.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import AlertList from "./AlertList.svelte";
@@ -36,8 +36,12 @@ $effect(() => {
   const timer = setInterval(() => {
     if (document.visibilityState === "visible") refresh();
   }, REFRESH_MS);
+  const stopRecovery = subscribeOverviewRecovered(() => {
+    refresh();
+  });
   return () => {
     clearInterval(timer);
+    stopRecovery();
     alerts.abort();
   };
 });
