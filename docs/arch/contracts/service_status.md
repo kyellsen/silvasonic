@@ -32,7 +32,7 @@ Required fields are `service`, `instance_id`, `timestamp`, `health`, `activity`,
 *   **`health`** (open object): Produced by `HealthMonitor.get_status()` as `{"status": "ok" | "error", "live": bool, "components": {<name>: {"healthy": bool, "details": str, "required": bool}}}`. `status` is `"ok"` only when every `required: true` component is healthy and `live` is `true`, and `"error"` otherwise; the Controller uses `live` to separate component failures from watchdog hangs, and the Station API inspects `required` on each component. Kept open in the schema for backward compatibility with minimal writers.
 *   **`meta`** (open object): Conventionally includes:
     *   `resources`: per-process CPU, memory, and thread counts (`cpu_percent`, `memory_mb`, `num_threads`).
-    *   `host_resources` (Controller only): host-wide CPU, RAM, and disk metrics read by the Station API.
+    *   `host_resources` (Controller only, legacy telemetry): host-wide CPU, RAM, and disk metrics emitted by `HostResourceCollector` (the Station API measures host resources directly via `silvasonic.api.host.HostProbe` instead of consuming this block).
     *   `recording` (Recorder only — consumed by `silvasonic.api.activity`): `active` (`bool`), `segments_promoted` (`int`), `watchdog_restarts` (`int`), `watchdog_max_restarts` (`int`), `watchdog_giving_up` (`bool`), `watchdog_last_failure` (`str | null`), `clock_synchronized` (`bool | null`), `oom_score_adj` (`int`), stream parameters (`device`, `sample_rate_hz`, `channels`, `sample_format`, `segment_duration_s`, `raw_enabled`, `processed_enabled`), and optional TO-BE `config_revision` (`int`).
 
 ## 5. Compatibility
