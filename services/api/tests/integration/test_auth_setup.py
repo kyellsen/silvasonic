@@ -764,3 +764,39 @@ class TestStationClaimAndRace:
 
         async with writers() as db:
             assert await is_setup_required(db) is True
+
+    async def test_overlong_setup_code_candidate_is_refused_without_normalizing(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Candidates > 64 chars are rejected before calling normalize_setup_code (C-3)."""
+        _, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        create_setup_code_file(code_path)
+
+        real_normalize = auth_setup.normalize_setup_code
+
+        def _guard_normalize(raw: str) -> str:
+            if len(raw) > 64:
+                raise AssertionError("normalize_setup_code must not be called for > 64 chars")
+            return real_normalize(raw)
+
+        monkeypatch.setattr(auth_setup, "normalize_setup_code", _guard_normalize)
+        overlong = "A" * 65
+
+        async with writers() as db:
+            assert await verify_setup_code(db, overlong, code_path) is False
+
+        with pytest.raises(ApiError) as exc:
+            await claim_station(
+                writers,
+                setup_code=overlong,
+                setup_code_path=code_path,
+                username="owner",
+                password="fake-overlong-pass-1234",
+                now=T0,
+            )
+        assert exc.value.status == 401
+        assert exc.value.code == "invalid_credentials"

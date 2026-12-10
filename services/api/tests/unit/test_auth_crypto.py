@@ -235,6 +235,28 @@ class TestArgon2NonBlockingAndSerialized:
             f"(single verify {single_s * 1000:.0f} ms)"
         )
 
+    async def test_overlong_password_is_refused_without_hashing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Passwords > PASSWORD_MAX_LENGTH are rejected without calling Argon2 (C-3)."""
+        max_len_pw = "a" * (crypto.PASSWORD_MAX_LENGTH - 1) + "b"
+        hashed = await crypto.hash_password(max_len_pw)
+        assert await crypto.verify_password(hashed, max_len_pw) is True
+
+        class FailIfCalledHasher:
+            def verify(self, _password_hash: str, _password: str) -> bool:
+                raise AssertionError("Argon2 verify must not run on overlong password")
+
+            def hash(self, _password: str) -> str:
+                raise AssertionError("Argon2 hash must not run on overlong password")
+
+        monkeypatch.setattr(crypto, "_hasher", FailIfCalledHasher)
+        too_long = "x" * (crypto.PASSWORD_MAX_LENGTH + 1)
+
+        assert crypto.verify_password_sync(hashed, too_long) is False
+        assert await crypto.verify_password(hashed, too_long) is False
+        await crypto.verify_dummy_password(too_long)
+
     def test_token_generators_and_constant_time_equal(self) -> None:
         """Session and API tokens carry 256-bit entropy and SHA-256 hex digests."""
         raw_s, hash_s = crypto.generate_session_token()
