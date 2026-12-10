@@ -34,6 +34,8 @@ ROADMAP = ROOT / "ROADMAP.md"
 VISION = ROOT / "VISION.md"
 SEGMENT_JOURNAL_SPEC = ROOT / "docs" / "arch" / "contracts" / "segment_journal.md"
 RECORDER_CONFIG_SPEC = ROOT / "docs" / "arch" / "contracts" / "recorder_config.md"
+RELEASE_MANIFEST_SPEC = ROOT / "docs" / "arch" / "contracts" / "release_manifest.md"
+SERVICE_STATUS_SPEC = ROOT / "docs" / "arch" / "contracts" / "service_status.md"
 
 
 def _section(text: str, heading: str) -> str:
@@ -217,3 +219,102 @@ class TestAdr0042InternalConsistency:
     def test_recorder_config_spec_documents_usb_serial_sanitization_for_instance_id(self) -> None:
         spec_text = RECORDER_CONFIG_SPEC.read_text(encoding="utf-8")
         assert "sanitiz" in spec_text.lower()
+
+
+@pytest.mark.unit
+class TestRound2RolloutAndUnitInvariants:
+    """Rollout migration/rollback (F1), PartOf=/restarts (F2), host_resources (F4), caddy (F6)."""
+
+    def test_rollout_runs_new_release_migration_and_restores_db_backup_on_rollback(self) -> None:
+        adr_rollout = _section(
+            ADR_0042.read_text(encoding="utf-8"),
+            "### 2.8 Releases, Rollout & Measuring-Station Migration",
+        )
+        manifest_flow = _section(
+            RELEASE_MANIFEST_SPEC.read_text(encoding="utf-8"),
+            "## 2. File Location & Verification Flow",
+        )
+        milestone_stage2 = _section(
+            MILESTONE_0_13_0.read_text(encoding="utf-8"),
+            "### Stage 2: Full Container-Free, Redis-Free Station Stack",
+        )
+
+        # None of the three specs may run the current-pointed oneshot unit before flipping current.
+        assert "runs `silvasonic-database-migrate.service`, atomically flips" not in adr_rollout
+        assert "run `silvasonic-database-migrate.service`, switch `current`" not in milestone_stage2
+
+        for label, text in (
+            ("ADR-0042 §2.8", adr_rollout),
+            ("release_manifest.md §2", manifest_flow),
+            ("milestone_0_13_0.md Stage 2", milestone_stage2),
+        ):
+            assert "silvasonic.core.database.migrate" in text, (
+                f"{label} must run the new release's migration entrypoint directly before flipping"
+            )
+            assert "VACUUM INTO" in text, f"{label} must reference pre-migration VACUUM INTO backup"
+            assert "-wal" in text and "-shm" in text, (
+                f"{label} must delete -wal/-shm beside silvasonic.db on DB backup restore"
+            )
+
+    def test_target_units_declare_part_of_and_rollout_restarts_recorders_and_workers(self) -> None:
+        adr_text = ADR_0042.read_text(encoding="utf-8")
+        unit_section = _section(adr_text, "### 2.10 Unit Layout Table")
+
+        for unit in (
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+        ):
+            row = _unit_row(unit_section, unit)
+            assert "PartOf=silvasonic.target" in row, (
+                f"{unit} must declare PartOf=silvasonic.target so restarting the target "
+                "restarts already-running daemons"
+            )
+
+        recorder_row = _unit_row(unit_section, "silvasonic-recorder@<hardware-id>.service")
+        assert "PartOf=silvasonic.target" not in recorder_row, (
+            "silvasonic-recorder@ must remain independent of silvasonic.target (D-3)"
+        )
+
+        adr_rollout = _section(adr_text, "### 2.8 Releases, Rollout & Measuring-Station Migration")
+        manifest_flow = _section(
+            RELEASE_MANIFEST_SPEC.read_text(encoding="utf-8"),
+            "## 2. File Location & Verification Flow",
+        )
+        milestone_stage2 = _section(
+            MILESTONE_0_13_0.read_text(encoding="utf-8"),
+            "### Stage 2: Full Container-Free, Redis-Free Station Stack",
+        )
+        for label, text in (
+            ("ADR-0042 §2.8", adr_rollout),
+            ("release_manifest.md §2", manifest_flow),
+            ("milestone_0_13_0.md Stage 2", milestone_stage2),
+        ):
+            assert "silvasonic-recorder@*.service" in text, (
+                f"{label} must explicitly restart active silvasonic-recorder@*.service instances"
+            )
+            assert "silvasonic-birdnet.service" in text and "silvasonic-bats.service" in text, (
+                f"{label} must explicitly cover active analysis workers during rollout/rollback"
+            )
+
+    def test_service_status_spec_does_not_claim_api_reads_host_resources(self) -> None:
+        spec_text = SERVICE_STATUS_SPEC.read_text(encoding="utf-8")
+        host_line = next(
+            (line for line in spec_text.splitlines() if "`host_resources`" in line),
+            "",
+        )
+        assert host_line, "Missing host_resources bullet in docs/arch/contracts/service_status.md"
+        assert "read by the Station API" not in host_line
+        assert "HostProbe" in host_line
+
+    def test_caddy_drop_in_documents_station_env_delivery(self) -> None:
+        unit_section = _section(ADR_0042.read_text(encoding="utf-8"), "### 2.10 Unit Layout Table")
+        caddy_row = next(
+            (line for line in unit_section.splitlines() if "**`caddy.service`" in line),
+            "",
+        )
+        assert caddy_row, "Unit row not found in ADR-0042 §2.10: caddy.service"
+        assert "/etc/silvasonic/station.env" in caddy_row
+        assert "EnvironmentFile=" in caddy_row
