@@ -1,0 +1,440 @@
+"""Unit tests for ``scripts/pull_images.py`` (R1 and R2)."""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+import pull_images
+import pytest
+from silvasonic.test_utils.containers import REDIS_IMAGE
+
+from tests.e2e._browser import playwright_image
+
+ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS = ROOT / "scripts"
+
+
+def _done(
+    cmd: list[str],
+    returncode: int = 0,
+    stdout: str = "",
+    stderr: str = "",
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+
+def _independent_expected_images(root: Path) -> set[str]:
+    """Independently scan Containerfiles under services/ and deploy/ plus test homes."""
+    expected: set[str] = set()
+
+    for base_name in ("services", "deploy"):
+        base_dir = root / base_name
+        if not base_dir.is_dir():
+            continue
+        for cf in sorted(base_dir.rglob("Containerfile*")):
+            if not cf.is_file():
+                continue
+            if cf.name != "Containerfile" and not cf.name.startswith("Containerfile."):
+                continue
+            stages: set[str] = set()
+            for raw in cf.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                from_match = re.match(
+                    r"^FROM\s+(?:--platform=\S+\s+)?(?P<img>\S+)(?:\s+AS\s+(?P<alias>\S+))?$",
+                    line,
+                    re.IGNORECASE,
+                )
+                if from_match is not None:
+                    img = from_match.group("img")
+                    if img.lower() != "scratch" and img.lower() not in stages:
+                        expected.add(pull_images.normalize_image_ref(img))
+                    alias = from_match.group("alias")
+                    if alias:
+                        stages.add(alias.lower())
+                    continue
+                copy_match = re.match(
+                    r"^COPY\s+.*--from=(?P<src>\S+)",
+                    line,
+                    re.IGNORECASE,
+                )
+                if copy_match is not None:
+                    src = copy_match.group("src")
+                    if not src.isdigit() and src.lower() != "scratch" and src.lower() not in stages:
+                        expected.add(pull_images.normalize_image_ref(src))
+
+    # Test constants from their own homes (without duplicating any tag here).
+    expected.add(pull_images.normalize_image_ref(REDIS_IMAGE))
+    for rel, const_name in (
+        ("services/processor/tests/integration/test_rclone_minio.py", "MINIO_IMAGE"),
+        ("services/processor/tests/integration/test_rclone_sftp.py", "SFTP_IMAGE"),
+    ):
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == const_name for t in node.targets)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                expected.add(pull_images.normalize_image_ref(node.value.value))
+                break
+    expected.add(pull_images.normalize_image_ref(playwright_image()))
+    return expected
+
+
+def _assert_list_matches_sources(actual: list[str], expected: set[str]) -> None:
+    actual_set = set(actual)
+    missing = sorted(expected - actual_set)
+    extra = sorted(actual_set - expected)
+    assert not missing, f"pipeline image list is missing external image(s): {missing}"
+    assert not extra, f"pipeline image list contains unreferenced image(s): {extra}"
+
+
+@pytest.mark.unit
+class TestPullImagesStdlibOnly:
+    """``scripts/pull_images.py`` runs on host system Python using only the standard library."""
+
+    def test_imports_only_standard_library_modules(self) -> None:
+        source = (_SCRIPTS / "pull_images.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                imported.add(node.module.split(".")[0])
+        non_stdlib = sorted(imported - sys.stdlib_module_names)
+        assert not non_stdlib, f"non-stdlib imports in scripts/pull_images.py: {non_stdlib}"
+
+    def test_repeats_no_pinned_tag_or_digest_from_sources(self) -> None:
+        source = (_SCRIPTS / "pull_images.py").read_text(encoding="utf-8")
+        for ref in pull_images.pipeline_images(ROOT):
+            # Ignore documentation examples; no actual discovered full ref may be hardcoded.
+            assert ref not in source, f"hardcoded image reference found in pull_images.py: {ref}"
+
+
+@pytest.mark.unit
+class TestPullBehavior:
+    """Retries, configurable pauses, store skip, concurrency, error output and exit codes (R1)."""
+
+    def test_skips_image_already_in_store(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 0)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        pauses: list[float] = []
+        lines: list[str] = []
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            result = pull_images.pull_image(
+                "ghcr.io/example/stored:1.0",
+                retry_delays=(5.0, 15.0),
+                sleep=pauses.append,
+                emit=lines.append,
+            )
+
+        assert result == pull_images.PullResult(
+            image="ghcr.io/example/stored:1.0",
+            ok=True,
+            skipped=True,
+            attempts=0,
+        )
+        assert calls == [["podman", "image", "exists", "ghcr.io/example/stored:1.0"]]
+        assert pauses == []
+        assert any("ghcr.io/example/stored:1.0" in line for line in lines)
+
+    def test_retries_up_to_three_times_with_configured_pauses_and_prints_each_error(self) -> None:
+        outcomes = [
+            (125, "", "TLS handshake timeout"),
+            (125, "", "Error: no stage or image found with that name"),
+            (0, "abc123\n", ""),
+        ]
+        pull_calls = 0
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal pull_calls
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            if cmd[:2] == ["podman", "pull"]:
+                code, stdout, stderr = outcomes[pull_calls]
+                pull_calls += 1
+                return _done(cmd, code, stdout=stdout, stderr=stderr)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        pauses: list[float] = []
+        lines: list[str] = []
+        image = "ghcr.io/example/flaky:2.0"
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            result = pull_images.pull_image(
+                image,
+                attempts=3,
+                retry_delays=(5.0, 15.0),
+                sleep=pauses.append,
+                emit=lines.append,
+            )
+
+        assert result.ok is True
+        assert result.skipped is False
+        assert result.attempts == 3
+        assert pauses == [5.0, 15.0]
+        joined = "\n".join(lines)
+        assert f"{image}" in joined
+        assert "TLS handshake timeout" in joined
+        assert "no stage or image found with that name" in joined
+
+    def test_zero_retry_delays_runs_without_sleeping(self) -> None:
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            return _done(cmd, 125, stderr="transient registry error")
+
+        pauses: list[float] = []
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            result = pull_images.pull_image(
+                "ghcr.io/example/down:1.0",
+                attempts=3,
+                retry_delays=(0.0, 0.0),
+                sleep=pauses.append,
+                emit=lambda _line: None,
+            )
+
+        assert result.ok is False
+        assert result.attempts == 3
+        assert pauses == []
+
+    def test_pulls_several_images_concurrently(self) -> None:
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            if cmd[:2] == ["podman", "pull"]:
+                barrier.wait()
+                return _done(cmd, 0)
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        images = ["ghcr.io/example/one:1.0", "ghcr.io/example/two:2.0"]
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            results = pull_images.pull_images(
+                images,
+                workers=2,
+                retry_delays=(0.0, 0.0),
+                emit=lambda _line: None,
+            )
+
+        assert [r.image for r in results] == images
+        assert all(r.ok for r in results)
+
+    def test_main_exits_one_naming_every_failed_image_and_each_attempt_error(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        stored = "ghcr.io/example/stored:1"
+        ok_after_retry = "ghcr.io/example/retry-ok:2"
+        fail_a = "ghcr.io/example/fail-a:3"
+        fail_b = "ghcr.io/example/fail-b:4"
+
+        attempts_by_image: dict[str, int] = {}
+        lock = threading.Lock()
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            image = cmd[-1]
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 0 if image == stored else 1)
+            if cmd[:2] == ["podman", "pull"]:
+                with lock:
+                    n = attempts_by_image.get(image, 0) + 1
+                    attempts_by_image[image] = n
+                if image == ok_after_retry:
+                    if n == 1:
+                        return _done(cmd, 125, stderr="retryable reset")
+                    return _done(cmd, 0)
+                if image == fail_a:
+                    return _done(cmd, 125, stderr=f"fail-a error #{n}")
+                if image == fail_b:
+                    return _done(cmd, 125, stdout="", stderr="")
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            code = pull_images.main(
+                [
+                    "--retry-delays",
+                    "0,0",
+                    "--workers",
+                    "4",
+                    stored,
+                    ok_after_retry,
+                    fail_a,
+                    fail_b,
+                ]
+            )
+
+        assert code == 1
+        captured = capsys.readouterr()
+        assert attempts_by_image == {ok_after_retry: 2, fail_a: 3, fail_b: 3}
+        # Every failed attempt error is printed alongside its image name.
+        for n in (1, 2, 3):
+            assert f"fail-a error #{n}" in captured.out
+        assert "retryable reset" in captured.out
+        assert fail_b in captured.out
+        assert "no output" in captured.out
+        # Final failure summary on stderr names every image that failed after its last attempt.
+        assert fail_a in captured.err
+        assert fail_b in captured.err
+        assert stored not in captured.err
+        assert ok_after_retry not in captured.err
+
+    def test_main_exits_zero_only_when_all_images_are_in_store(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["podman", "image", "exists"]:
+                return _done(cmd, 1)
+            return _done(cmd, 0)
+
+        with patch("pull_images.subprocess.run", side_effect=fake_run):
+            code = pull_images.main(
+                ["--retry-delays", "0,0", "ghcr.io/example/a:1", "ghcr.io/example/b:2"]
+            )
+
+        assert code == 0
+        assert capsys.readouterr().err == ""
+
+
+@pytest.mark.unit
+class TestPipelineImageDiscovery:
+    """The discovered image list matches every Containerfile and test constant (R2)."""
+
+    def test_repo_pipeline_images_match_every_containerfile_and_test_home(self) -> None:
+        discovered = pull_images.pipeline_images(ROOT)
+        expected = _independent_expected_images(ROOT)
+        _assert_list_matches_sources(discovered, expected)
+        assert len(discovered) == len(set(discovered))
+
+    def test_no_browser_omits_only_the_playwright_image(self) -> None:
+        full = pull_images.pipeline_images(ROOT, include_browser=True)
+        without_browser = pull_images.pipeline_images(ROOT, include_browser=False)
+        assert set(full) - set(without_browser) == {playwright_image()}
+        assert set(without_browser) < set(full)
+
+    def test_guard_fails_when_containerfile_image_is_missing_or_extra_ref_present(self) -> None:
+        discovered = pull_images.pipeline_images(ROOT)
+        expected = _independent_expected_images(ROOT)
+
+        with pytest.raises(AssertionError, match="missing external image"):
+            _assert_list_matches_sources(discovered[:-1], expected)
+
+        with pytest.raises(AssertionError, match="unreferenced image"):
+            _assert_list_matches_sources([*discovered, "ghcr.io/example/stale:9.9"], expected)
+
+    def test_discovers_containerfiles_under_both_services_and_deploy_and_skips_internal_stages(
+        self, tmp_path: Path
+    ) -> None:
+        # Minimal synthetic repo tree with both services/ and deploy/ Containerfiles.
+        (tmp_path / "services" / "demo").mkdir(parents=True)
+        (tmp_path / "services" / "demo" / "Containerfile").write_text(
+            "\n".join(
+                [
+                    "ARG BASE_TAG=3.21",
+                    "FROM --platform=$BUILDPLATFORM alpine:${BASE_TAG} AS build",
+                    "COPY --from=ghcr.io/example/builder:1.2 /tool /bin/tool",
+                    "FROM docker.io/library/alpine:3.21 AS runtime",
+                    "COPY --from=build /out /app",
+                    "COPY --from=0 /meta /meta",
+                    "FROM scratch AS empty",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "deploy" / "edge").mkdir(parents=True)
+        (tmp_path / "deploy" / "edge" / "Containerfile").write_text(
+            "FROM example-org/proxy:4.5\n",
+            encoding="utf-8",
+        )
+
+        # Minimal single-source test files matching TEST_IMAGE_CONSTANTS + Playwright pin.
+        for rel, const_name, value in (
+            (
+                "packages/test-utils/src/silvasonic/test_utils/containers.py",
+                "REDIS_IMAGE",
+                '"ghcr.io/example/cache:1.0"\n',
+            ),
+            (
+                "services/processor/tests/integration/test_rclone_minio.py",
+                "MINIO_IMAGE",
+                '("cgr.dev/example/store"\n "@sha256:aaaa")\n',
+            ),
+            (
+                "services/processor/tests/integration/test_rclone_sftp.py",
+                "SFTP_IMAGE",
+                '"example/sftp@sha256:bbbb"\n',
+            ),
+        ):
+            target = tmp_path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"{const_name} = {value}", encoding="utf-8")
+
+        pin = tmp_path / "web" / "scripts" / "e2e-container.mjs"
+        pin.parent.mkdir(parents=True, exist_ok=True)
+        pin.write_text(
+            'const VERSION = "1.2.3";\n'
+            "const IMAGE = `mcr.microsoft.com/playwright:v${VERSION}-noble@sha256:cccc`;\n",
+            encoding="utf-8",
+        )
+
+        found = pull_images.pipeline_images(tmp_path)
+        assert found == [
+            "docker.io/example-org/proxy:4.5",
+            "docker.io/library/alpine:3.21",
+            "ghcr.io/example/builder:1.2",
+            "ghcr.io/example/cache:1.0",
+            "cgr.dev/example/store@sha256:aaaa",
+            "docker.io/example/sftp@sha256:bbbb",
+            "mcr.microsoft.com/playwright:v1.2.3-noble@sha256:cccc",
+        ]
+
+    def test_tokenize_fallback_reads_multiline_constant_when_ast_parse_fails(
+        self, tmp_path: Path
+    ) -> None:
+        sample = tmp_path / "sample.py"
+        sample.write_text(
+            'MINIO_IMAGE = (\n    "cgr.dev/example/minio"\n    "@sha256:1234"\n)\n'
+            "not valid grammar here =\n",
+            encoding="utf-8",
+        )
+        value = pull_images.read_python_string_constant(sample, "MINIO_IMAGE")
+        assert value == "cgr.dev/example/minio@sha256:1234"
+
+    def test_cli_list_and_no_browser_flags(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert pull_images.main(["--list"], root=ROOT) == 0
+        all_lines = capsys.readouterr().out.splitlines()
+        assert all_lines == pull_images.pipeline_images(ROOT, include_browser=True)
+
+        assert pull_images.main(["--no-browser", "--list"], root=ROOT) == 0
+        no_browser_lines = capsys.readouterr().out.splitlines()
+        assert no_browser_lines == pull_images.pipeline_images(ROOT, include_browser=False)
+
+    def test_cli_rejects_empty_image_or_conflicting_no_browser(self) -> None:
+        with pytest.raises(SystemExit) as exc_info:
+            pull_images.main(["--no-browser", "ghcr.io/example/a:1"])
+        assert exc_info.value.code == 2
+
+        with pytest.raises(SystemExit) as exc_info:
+            pull_images.main(["   "])
+        assert exc_info.value.code == 2
