@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -75,23 +76,23 @@ impl Default for RecorderMetaConfig {
     }
 }
 
-struct PipelineStatus {
+struct PipelineState {
+    live: bool,
     healthy: bool,
     active: bool,
     details: String,
+    pipeline_started_ms: u64,
+    last_promoted_ms: u64,
+    last_raw_promoted_ms: u64,
+    last_processed_promoted_ms: u64,
+    promotion_stale_limit_ms: u64,
 }
 
 /// Shared health and telemetry state updated by the pipeline and read by
 /// `/healthy` and the heartbeat writer.
 pub struct HealthState {
     started_at: Instant,
-    live: AtomicBool,
-    pipeline: Mutex<PipelineStatus>,
-    pipeline_started_ms: AtomicU64,
-    last_promoted_ms: AtomicU64,
-    last_raw_promoted_ms: AtomicU64,
-    last_processed_promoted_ms: AtomicU64,
-    promotion_stale_limit_ms: AtomicU64,
+    pipeline: Mutex<PipelineState>,
     ring_fill_x10: AtomicU64,
     ring_overruns: AtomicU64,
     dropped_gap_markers: AtomicU64,
@@ -136,17 +137,17 @@ impl HealthState {
             .round() as u64;
         Arc::new(Self {
             started_at: Instant::now(),
-            live: AtomicBool::new(true),
-            pipeline: Mutex::new(PipelineStatus {
+            pipeline: Mutex::new(PipelineState {
+                live: true,
                 healthy: false,
                 active: false,
                 details: "starting".to_string(),
+                pipeline_started_ms: NO_TIMESTAMP_MS,
+                last_promoted_ms: NO_TIMESTAMP_MS,
+                last_raw_promoted_ms: NO_TIMESTAMP_MS,
+                last_processed_promoted_ms: NO_TIMESTAMP_MS,
+                promotion_stale_limit_ms: stale_limit_ms,
             }),
-            pipeline_started_ms: AtomicU64::new(NO_TIMESTAMP_MS),
-            last_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
-            last_raw_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
-            last_processed_promoted_ms: AtomicU64::new(NO_TIMESTAMP_MS),
-            promotion_stale_limit_ms: AtomicU64::new(stale_limit_ms),
             ring_fill_x10: AtomicU64::new(0),
             ring_overruns: AtomicU64::new(0),
             dropped_gap_markers: AtomicU64::new(0),
@@ -165,18 +166,13 @@ impl HealthState {
     }
 
     pub fn set_pipeline_status(&self, healthy: bool, details: &str) {
-        if healthy {
-            let now = self.elapsed_ms();
+        let now = self.elapsed_ms();
+        let mut g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        if healthy && g.pipeline_started_ms == NO_TIMESTAMP_MS {
             // Anchor the initial freshness grace window once on first start; never reset
             // `pipeline_started_ms` or `last_promoted_ms` across watchdog restarts (rev1-F4).
-            let _ = self.pipeline_started_ms.compare_exchange(
-                NO_TIMESTAMP_MS,
-                now,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            g.pipeline_started_ms = now;
         }
-        let mut g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
         g.healthy = healthy;
         g.active = healthy;
         g.details.clear();
@@ -186,54 +182,72 @@ impl HealthState {
     /// Record that a segment was successfully promoted right now across all streams.
     pub fn record_segment_promoted(&self) {
         let now = self.elapsed_ms();
-        self.last_promoted_ms.store(now, Ordering::Relaxed);
-        self.last_raw_promoted_ms.store(now, Ordering::Relaxed);
-        self.last_processed_promoted_ms
-            .store(now, Ordering::Relaxed);
+        let mut g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_promoted_ms = now;
+        g.last_raw_promoted_ms = now;
+        g.last_processed_promoted_ms = now;
     }
 
     /// Record that a segment on `stream` (`"raw"` or `"processed"`) was promoted right now.
     pub fn record_stream_promoted(&self, stream: &str) {
         let now = self.elapsed_ms();
-        self.last_promoted_ms.store(now, Ordering::Relaxed);
+        let mut g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_promoted_ms = now;
         match stream {
-            "raw" => self.last_raw_promoted_ms.store(now, Ordering::Relaxed),
-            "processed" => self
-                .last_processed_promoted_ms
-                .store(now, Ordering::Relaxed),
+            "raw" => g.last_raw_promoted_ms = now,
+            "processed" => g.last_processed_promoted_ms = now,
             _ => {}
         }
     }
 
     /// Freshness ceiling (segment length + 10 s) beyond which health turns unhealthy.
     pub fn promotion_stale_limit_s(&self) -> f64 {
-        (self.promotion_stale_limit_ms.load(Ordering::Relaxed) as f64) / 1000.0
+        let limit_ms = self
+            .pipeline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .promotion_stale_limit_ms;
+        (limit_ms as f64) / 1000.0
     }
 
-    fn effective_status_at(&self, now_ms: u64) -> (bool, bool, String, Option<f64>) {
-        let (base_healthy, base_active, base_details) = {
+    fn snapshot_status_at(&self, now_ms: u64) -> (bool, bool, bool, String, Option<f64>) {
+        let (
+            live,
+            base_healthy,
+            base_active,
+            base_details,
+            started,
+            limit_ms,
+            last_any,
+            last_raw,
+            last_proc,
+        ) = {
             let g = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
-            (g.healthy, g.active, g.details.clone())
+            (
+                g.live,
+                g.healthy,
+                g.active,
+                g.details.clone(),
+                g.pipeline_started_ms,
+                g.promotion_stale_limit_ms,
+                g.last_promoted_ms,
+                g.last_raw_promoted_ms,
+                g.last_processed_promoted_ms,
+            )
         };
-
-        let started = self.pipeline_started_ms.load(Ordering::Relaxed);
-        let limit_ms = self.promotion_stale_limit_ms.load(Ordering::Relaxed);
 
         let mut streams: [(&str, u64); 2] = [("", NO_TIMESTAMP_MS); 2];
         let mut count = 0usize;
         if self.meta_cfg.raw_enabled {
-            streams[count] = ("raw", self.last_raw_promoted_ms.load(Ordering::Relaxed));
+            streams[count] = ("raw", last_raw);
             count += 1;
         }
         if self.meta_cfg.processed_enabled {
-            streams[count] = (
-                "processed",
-                self.last_processed_promoted_ms.load(Ordering::Relaxed),
-            );
+            streams[count] = ("processed", last_proc);
             count += 1;
         }
         if count == 0 {
-            streams[0] = ("", self.last_promoted_ms.load(Ordering::Relaxed));
+            streams[0] = ("", last_any);
             count = 1;
         }
 
@@ -280,11 +294,16 @@ impl HealthState {
                             "stale: no segment promoted for {actual_s:.1}s (limit {limit_s:.1}s)"
                         ),
                     };
-                    return (false, false, msg, age_s);
+                    return (false, false, live, msg, age_s);
                 }
             }
         }
-        (base_healthy, base_active, base_details, age_s)
+        (base_healthy, base_active, live, base_details, age_s)
+    }
+
+    fn effective_status_at(&self, now_ms: u64) -> (bool, bool, String, Option<f64>) {
+        let (healthy, active, _live, details, age_s) = self.snapshot_status_at(now_ms);
+        (healthy, active, details, age_s)
     }
 
     pub fn set_active(&self, active: bool) {
@@ -335,8 +354,7 @@ impl HealthState {
     }
 
     fn health_response_at(&self, now_ms: u64) -> (bool, Value) {
-        let (healthy, _, details, _) = self.effective_status_at(now_ms);
-        let live = self.live.load(Ordering::Relaxed);
+        let (healthy, _, live, details, _) = self.snapshot_status_at(now_ms);
         let body = json!({
             "status": if healthy { "ok" } else { "error" },
             "live": live,
@@ -368,9 +386,8 @@ impl HealthState {
         stats: &RecordingStats,
         resources: Value,
     ) -> Value {
-        let (healthy, active, details, last_promoted_age_s) =
-            self.effective_status_at(self.elapsed_ms());
-        let live = self.live.load(Ordering::Relaxed);
+        let (healthy, active, live, details, last_promoted_age_s) =
+            self.snapshot_status_at(self.elapsed_ms());
         let fill_pct = (self.ring_fill_x10.load(Ordering::Relaxed) as f64) / 10.0;
         let ring_overruns = self.ring_overruns.load(Ordering::Relaxed);
         let promoted = stats.total_promoted();
@@ -752,7 +769,13 @@ pub fn spawn_health_server_bound(
                     let _ = stream.write_all(resp.as_bytes());
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: valid single pollfd on live listener fd.
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(100));
@@ -1142,7 +1165,7 @@ mod tests {
             assert_eq!(health.promotion_stale_limit_s(), f64::from(seg_s) + 10.0);
 
             health.set_pipeline_status(true, "recording");
-            let base = health.pipeline_started_ms.load(Ordering::Relaxed);
+            let base = health.pipeline.lock().unwrap().pipeline_started_ms;
 
             // At the exact limit -> still healthy
             let (ok, active, _, age) = health.effective_status_at(base + limit_ms);
@@ -1159,15 +1182,12 @@ mod tests {
             assert!(age.unwrap() > f64::from(seg_s) + 10.0);
 
             // After promotions on all enabled streams, freshness resets relative to that promotion
-            health
-                .last_promoted_ms
-                .store(base + 5_000, Ordering::Relaxed);
-            health
-                .last_raw_promoted_ms
-                .store(base + 5_000, Ordering::Relaxed);
-            health
-                .last_processed_promoted_ms
-                .store(base + 5_000, Ordering::Relaxed);
+            {
+                let mut g = health.pipeline.lock().unwrap();
+                g.last_promoted_ms = base + 5_000;
+                g.last_raw_promoted_ms = base + 5_000;
+                g.last_processed_promoted_ms = base + 5_000;
+            }
             let (ok, active, _, _) = health.effective_status_at(base + 5_000 + limit_ms);
             assert!(ok && active);
             let (ok, active, details, age) =
@@ -1257,20 +1277,20 @@ mod tests {
         let limit_ms = 11_000u64;
 
         health.set_pipeline_status(true, "recording");
-        let first_start = health.pipeline_started_ms.load(Ordering::Relaxed);
+        let first_start = health.pipeline.lock().unwrap().pipeline_started_ms;
         assert_ne!(first_start, NO_TIMESTAMP_MS);
 
         // Simulate attempt 1 failing after exceeding freshness limit with zero promotions,
         // then attempt 2 starting later after initial start.
         health.set_pipeline_status(false, "error: device hung");
-        health.pipeline_started_ms.store(0, Ordering::Relaxed);
+        health.pipeline.lock().unwrap().pipeline_started_ms = 0;
         std::thread::sleep(Duration::from_millis(5));
         health.set_pipeline_status(true, "recording");
 
         // `pipeline_started_ms` must NOT have been reset forward to `now` when already set,
         // and querying at t = 15_000 ms must remain unhealthy with true age 15.0 s.
         assert_eq!(
-            health.pipeline_started_ms.load(Ordering::Relaxed),
+            health.pipeline.lock().unwrap().pipeline_started_ms,
             0,
             "watchdog restart must not reset pipeline_started_ms"
         );
@@ -1282,16 +1302,17 @@ mod tests {
         assert_eq!(age, Some(15.0));
 
         // Case 2: Previously promoted at t = 5_000 ms, then stalled & restarted at t = 20_000 ms.
-        health.last_promoted_ms.store(5_000, Ordering::Relaxed);
-        health.last_raw_promoted_ms.store(5_000, Ordering::Relaxed);
-        health
-            .last_processed_promoted_ms
-            .store(5_000, Ordering::Relaxed);
+        {
+            let mut g = health.pipeline.lock().unwrap();
+            g.last_promoted_ms = 5_000;
+            g.last_raw_promoted_ms = 5_000;
+            g.last_processed_promoted_ms = 5_000;
+        }
         health.set_pipeline_status(false, "error: write failed");
         health.set_pipeline_status(true, "recording");
 
         assert_eq!(
-            health.last_promoted_ms.load(Ordering::Relaxed),
+            health.pipeline.lock().unwrap().last_promoted_ms,
             5_000,
             "watchdog restart must not wipe last_promoted_ms"
         );
@@ -1308,15 +1329,12 @@ mod tests {
 
         // Only actual promotions on enabled streams recover health.
         let recovered_at = 5_000 + limit_ms + 2_000;
-        health
-            .last_promoted_ms
-            .store(recovered_at, Ordering::Relaxed);
-        health
-            .last_raw_promoted_ms
-            .store(recovered_at, Ordering::Relaxed);
-        health
-            .last_processed_promoted_ms
-            .store(recovered_at, Ordering::Relaxed);
+        {
+            let mut g = health.pipeline.lock().unwrap();
+            g.last_promoted_ms = recovered_at;
+            g.last_raw_promoted_ms = recovered_at;
+            g.last_processed_promoted_ms = recovered_at;
+        }
         let (ok, active, _, age) = health.effective_status_at(recovered_at);
         assert!(ok && active);
         assert_eq!(age, Some(0.0));
@@ -1334,15 +1352,13 @@ mod tests {
         let limit_ms = 11_000u64;
 
         health.set_pipeline_status(true, "recording");
-        health.pipeline_started_ms.store(0, Ordering::Relaxed);
-
-        // `raw` promotes continuously, while `processed` never promotes.
-        health
-            .last_raw_promoted_ms
-            .store(limit_ms + 500, Ordering::Relaxed);
-        health
-            .last_promoted_ms
-            .store(limit_ms + 500, Ordering::Relaxed);
+        {
+            let mut g = health.pipeline.lock().unwrap();
+            g.pipeline_started_ms = 0;
+            // `raw` promotes continuously, while `processed` never promotes.
+            g.last_raw_promoted_ms = limit_ms + 500;
+            g.last_promoted_ms = limit_ms + 500;
+        }
 
         let (ok, active, details, age) = health.effective_status_at(limit_ms + 1_000);
         assert!(
@@ -1356,9 +1372,7 @@ mod tests {
         assert_eq!(age, Some(12.0));
 
         // Once `processed` also promotes, health recovers.
-        health
-            .last_processed_promoted_ms
-            .store(limit_ms + 1_000, Ordering::Relaxed);
+        health.pipeline.lock().unwrap().last_processed_promoted_ms = limit_ms + 1_000;
         let (ok, active, _, age) = health.effective_status_at(limit_ms + 1_000);
         assert!(ok && active);
         assert_eq!(age, Some(0.5));
@@ -1367,6 +1381,9 @@ mod tests {
     #[test]
     fn rev2_f5_healthy_http_status_and_json_body_never_disagree() {
         let health = HealthState::new(OutputFormat::Flac);
+        // Set initial state into the exact set (`recording` / `error`) toggled by the flipper
+        // so Request #0 cannot observe the pre-start `"starting"` text before the flipper runs.
+        health.set_pipeline_status(false, "error");
         let stop = Arc::new(AtomicBool::new(false));
         let (port, srv) =
             spawn_health_server_bound("127.0.0.1", 0, Arc::clone(&health), Arc::clone(&stop))
@@ -1421,7 +1438,7 @@ mod tests {
         };
         let boundary = HealthState::new_from_config(&cfg);
         boundary.set_pipeline_status(true, "recording");
-        let start = boundary.pipeline_started_ms.load(Ordering::Relaxed);
+        let start = boundary.pipeline.lock().unwrap().pipeline_started_ms;
         for (ts, expected_ok, expected_status) in [
             (start + 11_000, true, "ok"),
             (start + 11_001, false, "error"),
