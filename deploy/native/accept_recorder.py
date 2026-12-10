@@ -560,12 +560,18 @@ def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], li
                     line_errors.append(f"{loc}: invalid frames_lost_before={lost_raw!r}")
 
             files_obj = entry.get("files")
-            if not isinstance(files_obj, dict) or not files_obj:
-                line_errors.append(
-                    f"{loc}: invalid files={files_obj!r} (expected non-empty object)"
-                )
+            if not isinstance(files_obj, dict):
+                line_errors.append(f"{loc}: invalid files={files_obj!r} (expected object)")
             else:
-                for stream_name, finfo in files_obj.items():
+                streams_to_validate: list[tuple[str, Any]] = []
+                if "raw" not in files_obj:
+                    line_errors.append(f"{loc}: missing files.raw")
+                else:
+                    streams_to_validate.append(("raw", files_obj["raw"]))
+                if "processed" in files_obj and files_obj["processed"] is not None:
+                    streams_to_validate.append(("processed", files_obj["processed"]))
+                # Unknown nested keys under `files` are ignored within major version 1 (B-2).
+                for stream_name, finfo in streams_to_validate:
                     if not isinstance(finfo, dict):
                         line_errors.append(
                             f"{loc}: invalid files.{stream_name}={finfo!r} (expected object)"
@@ -578,7 +584,7 @@ def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], li
                     if not isinstance(sha, str) or not sha:
                         line_errors.append(f"{loc}: invalid files.{stream_name}.sha256={sha!r}")
                     sz = finfo.get("size_bytes")
-                    if _strict_int(sz, min_value=0) is None:
+                    if _strict_int(sz, min_value=1) is None:
                         line_errors.append(f"{loc}: invalid files.{stream_name}.size_bytes={sz!r}")
                     rate = finfo.get("sample_rate_hz")
                     if _strict_int(rate, min_value=1) is None:
@@ -1519,7 +1525,11 @@ def _entry_files_verify(target: RecorderTarget, entry: dict[str, Any]) -> tuple[
             or rate <= 0
         ):
             return False, f"invalid frames/sample_rate_hz for {stream}/{fname}"
-        if isinstance(expected_size, bool) or not isinstance(expected_size, int):
+        if (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or expected_size < 1
+        ):
             return False, f"invalid size_bytes for {stream}/{fname}"
         if not isinstance(expected_sha, str) or not expected_sha:
             return False, f"missing sha256 for {stream}/{fname}"
