@@ -514,9 +514,14 @@ impl Drop for FlacEncoder {
     }
 }
 
-/// Vorbis comment tag written on rescued FLAC files that experienced decoder
-/// errors or missing frames, recording the exact number of replaced frames (C-1).
+/// Vorbis comment tag written on rescued FLAC files when interior frames were
+/// replaced with zeros to preserve the recording timeline (C-1 / M-2).
 pub const RESCUED_REPLACED_FRAMES_TAG: &str = "SILVASONIC_RESCUED_REPLACED_FRAMES";
+
+/// Vorbis comment tag written on rescued FLAC files whose `STREAMINFO` audio
+/// parameters disagreed with decoded frame headers and were repaired from the
+/// frame headers (L-1).
+pub const RESCUED_HEADER_REPAIRED_TAG: &str = "SILVASONIC_RESCUED_HEADER_REPAIRED";
 
 /// Parsed FLAC STREAMINFO + Vorbis comments (pure Rust, RFC 9639).
 #[derive(Debug, Clone)]
@@ -700,7 +705,7 @@ fn parse_vorbis_comment_block(payload: &[u8], out: &mut Vec<(String, String)>) {
     }
 }
 
-/// Damage summary observed while rescuing a partial or corrupted FLAC stream (C-1).
+/// Damage summary observed while rescuing a partial or corrupted FLAC stream (C-1 / L-1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlacRescueDamage {
     /// Number of decoder error callbacks fired while reading the source file.
@@ -709,11 +714,14 @@ pub struct FlacRescueDamage {
     /// (covering both sample-number gaps filled directly by us and synthetic silent
     /// frames inserted by `libFLAC >= 1.5` during error recovery).
     pub replaced_frames: u64,
+    /// True when `STREAMINFO` sample rate, channel count, or bit depth disagreed
+    /// with the first decodable frame header and was repaired from the frames (L-1).
+    pub header_mismatch: bool,
 }
 
 impl FlacRescueDamage {
     pub fn is_damaged(&self) -> bool {
-        self.decode_errors > 0 || self.replaced_frames > 0
+        self.decode_errors > 0 || self.replaced_frames > 0 || self.header_mismatch
     }
 }
 
@@ -817,6 +825,7 @@ impl RescueStreamAssembler {
         FlacRescueDamage {
             decode_errors: self.decode_errors,
             replaced_frames: self.replaced_frames,
+            header_mismatch: false,
         }
     }
 }
@@ -827,14 +836,20 @@ pub(crate) fn build_rescue_tags(
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = base_tags
         .iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case(RESCUED_REPLACED_FRAMES_TAG))
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case(RESCUED_REPLACED_FRAMES_TAG)
+                && !k.eq_ignore_ascii_case(RESCUED_HEADER_REPAIRED_TAG)
+        })
         .cloned()
         .collect();
-    if damage.is_damaged() {
+    if damage.replaced_frames > 0 {
         out.push((
             RESCUED_REPLACED_FRAMES_TAG.to_string(),
             damage.replaced_frames.to_string(),
         ));
+    }
+    if damage.header_mismatch {
+        out.push((RESCUED_HEADER_REPAIRED_TAG.to_string(), "true".to_string()));
     }
     out
 }
@@ -859,8 +874,12 @@ pub(crate) fn write_zero_frames(
 }
 
 struct VerifyDecodeState {
+    expected_sample_rate: u32,
+    expected_channels: u32,
+    expected_bits_per_sample: u32,
     frames: u64,
     had_error: bool,
+    header_mismatch: bool,
 }
 
 extern "C" fn verify_write_cb(
@@ -873,6 +892,12 @@ extern "C" fn verify_write_cb(
     unsafe {
         let state = &mut *(client_data as *mut VerifyDecodeState);
         let hdr = &*frame;
+        if hdr.sample_rate != state.expected_sample_rate
+            || hdr.channels != state.expected_channels
+            || hdr.bits_per_sample != state.expected_bits_per_sample
+        {
+            state.header_mismatch = true;
+        }
         state.frames = state.frames.saturating_add(u64::from(hdr.blocksize));
     }
     FLAC_DECODER_WRITE_STATUS_CONTINUE
@@ -890,11 +915,15 @@ extern "C" fn verify_error_cb(
     }
 }
 
-fn verify_complete_flac(path: &Path, expected_frames: u64) -> Option<u64> {
+fn verify_complete_flac(path: &Path, info: &FlacHeaderInfo) -> Option<u64> {
     let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     let mut state = VerifyDecodeState {
+        expected_sample_rate: info.sample_rate_hz,
+        expected_channels: info.channels,
+        expected_bits_per_sample: info.bits_per_sample,
         frames: 0,
         had_error: false,
+        header_mismatch: false,
     };
     // SAFETY: standard libFLAC stream decoder lifecycle on stack-pinned `state`.
     unsafe {
@@ -921,7 +950,8 @@ fn verify_complete_flac(path: &Path, expected_frames: u64) -> Option<u64> {
         if proc_ok
             && finish_ok
             && !state.had_error
-            && state.frames == expected_frames
+            && !state.header_mismatch
+            && state.frames == info.total_samples
             && state.frames > 0
         {
             Some(state.frames)
@@ -966,6 +996,8 @@ unsafe fn decoder_position(decoder: *const FlacStreamDecoder) -> Option<u64> {
 struct InspectDecodeState<'a> {
     info: &'a FlacHeaderInfo,
     assembler: RescueStreamAssembler,
+    effective_format: Option<(u32, u32, u32)>,
+    header_mismatch: bool,
     corrupt_abort: bool,
 }
 
@@ -981,8 +1013,27 @@ extern "C" fn inspect_write_cb(
         let hdr = &*frame;
         let blocksize = hdr.blocksize as usize;
         let channels = hdr.channels as usize;
-        if blocksize == 0 || channels != state.info.channels as usize {
+        if blocksize == 0
+            || hdr.sample_rate == 0
+            || !(1..=8).contains(&hdr.channels)
+            || !(4..=32).contains(&hdr.bits_per_sample)
+        {
+            state.corrupt_abort = true;
             return FLAC_DECODER_WRITE_STATUS_ABORT;
+        }
+        if let Some((sr, ch, bps)) = state.effective_format {
+            if hdr.sample_rate != sr || hdr.channels != ch || hdr.bits_per_sample != bps {
+                state.corrupt_abort = true;
+                return FLAC_DECODER_WRITE_STATUS_ABORT;
+            }
+        } else {
+            state.effective_format = Some((hdr.sample_rate, hdr.channels, hdr.bits_per_sample));
+            if hdr.sample_rate != state.info.sample_rate_hz
+                || hdr.channels != state.info.channels
+                || hdr.bits_per_sample != state.info.bits_per_sample
+            {
+                state.header_mismatch = true;
+            }
         }
         let start_sample = state.info.frame_start_sample(hdr);
         let pos = decoder_position(decoder);
@@ -1104,7 +1155,7 @@ pub fn verify_or_rescue_flac(
     };
 
     if info.total_samples > 0 && info.md5 != [0u8; 16] {
-        if let Some(frames) = verify_complete_flac(src_path, info.total_samples) {
+        if let Some(frames) = verify_complete_flac(src_path, &info) {
             return Ok(FlacRescueResult::AlreadyValid { info, frames });
         }
     }
@@ -1120,6 +1171,8 @@ pub fn verify_or_rescue_flac(
     let mut inspect_state = InspectDecodeState {
         info: &info,
         assembler: RescueStreamAssembler::new(max_gap_frames),
+        effective_format: None,
+        header_mismatch: false,
         corrupt_abort: false,
     };
     // SAFETY: valid C path and stack-pinned callback state for synchronous decode.
@@ -1154,8 +1207,18 @@ pub fn verify_or_rescue_flac(
     }
 
     let planned_frames = inspect_state.assembler.total_frames();
-    let damage = inspect_state.assembler.damage();
-    let rescue_tags = build_rescue_tags(&info.tags, damage);
+    let mut damage = inspect_state.assembler.damage();
+    damage.header_mismatch = inspect_state.header_mismatch;
+    let effective_format = inspect_state.effective_format;
+    drop(inspect_state);
+
+    let mut eff_info = info;
+    if let Some((sr, ch, bps)) = effective_format {
+        eff_info.sample_rate_hz = sr;
+        eff_info.channels = ch;
+        eff_info.bits_per_sample = bps;
+    }
+    let rescue_tags = build_rescue_tags(&eff_info.tags, damage);
     let tag_refs: Vec<(&str, &str)> = rescue_tags
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1164,16 +1227,16 @@ pub fn verify_or_rescue_flac(
     // Pass 2: stream decoded frames + any missing gap zeros directly into `dst_path`.
     let encoder = FlacEncoder::create(
         dst_path,
-        info.sample_rate_hz,
-        info.channels,
-        info.bits_per_sample,
+        eff_info.sample_rate_hz,
+        eff_info.channels,
+        eff_info.bits_per_sample,
         compression_level,
         planned_frames,
         &tag_refs,
     )?;
 
     let mut state = ReencodeDecodeState {
-        info: &info,
+        info: &eff_info,
         assembler: RescueStreamAssembler::new(max_gap_frames),
         encoder,
         interleaved: Vec::new(),
@@ -1231,7 +1294,7 @@ pub fn verify_or_rescue_flac(
     }
 
     Ok(FlacRescueResult::Reencoded {
-        info,
+        info: eff_info,
         frames: written,
         damage,
     })
@@ -1686,10 +1749,7 @@ mod tests {
             hdr.tag(RESCUED_REPLACED_FRAMES_TAG),
             Some(expected_gap.to_string().as_str())
         );
-        assert_eq!(
-            verify_complete_flac(&dst, total_frames as u64),
-            Some(total_frames as u64)
-        );
+        assert_eq!(verify_complete_flac(&dst, &hdr), Some(total_frames as u64));
 
         // Decode with `flac -d -c` or our own verifier? Use libFLAC via `verify_or_rescue_flac`
         // and check sample-for-sample via `flac` if present, plus direct decode check.
@@ -1892,6 +1952,8 @@ mod tests {
         assert_eq!(fixed_sr.sample_rate_hz, sr);
         assert_eq!(fixed_sr.bits_per_sample, 16);
         assert_eq!(fixed_sr.total_samples, frames);
+        assert_eq!(fixed_sr.tag(RESCUED_HEADER_REPAIRED_TAG), Some("true"));
+        assert!(fixed_sr.tag(RESCUED_REPLACED_FRAMES_TAG).is_none());
         assert_eq!(decode_pcm_for_test(&dst_sr), samples);
         assert!(matches!(
             verify_or_rescue_flac(&dst_sr, &dir.path().join("check_sr.tmp"), 5).unwrap(),
