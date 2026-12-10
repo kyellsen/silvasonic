@@ -4872,3 +4872,230 @@ fn m2_replug_during_processed_promotion_stall_writes_one_valid_journal_line_per_
     );
     assert_eq!(v.journal_entries_checked, raw_files.len());
 }
+
+#[test]
+fn l2_failed_sync_file_is_not_synced_again_after_replug_in_same_process() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::verify::verify_paths;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000L200";
+    let serial = "00000000L200";
+    let ws_name = "l2-replug-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    create_fake_usb_card(&sysfs, 0, "1-6.4", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    fs::write(&block_file, "hold").unwrap();
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "2500")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait until seg 0 is blocked in fsync, seg 1 is closed in `.buffer/raw/`, and seg 2 has
+    // opened (`>= 3` files in `.buffer/raw/`), guaranteeing seg 1 is closed and waiting in queue.
+    let wait_q = Instant::now() + Duration::from_secs(6);
+    let mut seg1_part: Option<PathBuf> = None;
+    while Instant::now() < wait_q {
+        if entered_file.exists() && ws.join(".buffer/raw").is_dir() {
+            let mut parts: Vec<PathBuf> = fs::read_dir(ws.join(".buffer/raw"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.ends_with(".part.flac") && !s.starts_with('.'))
+                })
+                .collect();
+            parts.sort();
+            if parts.len() >= 3 {
+                seg1_part = Some(parts[1].clone());
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let seg1_part = seg1_part.unwrap_or_else(|| {
+        let _ = fs::remove_file(&block_file);
+        panic!("L2: timed out waiting for 3 buffered segments");
+    });
+    let seg1_fname = seg1_part
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let run1_id = seg1_fname.split('_').next().unwrap().to_string();
+
+    // Make seg 1 unreadable so `fsync_path(seg1)` fails with EACCES -> `segment.sync_failed`,
+    // then unblock seg 0 so the mover promotes seg 0, fails seg 1, and promotes seg 2.
+    fs::set_permissions(&seg1_part, fs::Permissions::from_mode(0o000)).unwrap();
+    let _ = fs::remove_file(&block_file);
+
+    let after_fail = wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        let failed = d.meta["recording"]["failed_syncs"].as_u64().unwrap_or(0);
+        let promoted = d
+            .recorder
+            .as_ref()
+            .map(|r| r.segments_promoted)
+            .unwrap_or(0);
+        failed >= 1 && promoted >= 2
+    });
+    assert_eq!(
+        after_fail.meta["recording"]["failed_syncs"].as_u64(),
+        Some(1)
+    );
+    assert!(
+        seg1_part.is_file(),
+        "L2: failed-sync seg 1 must remain in .buffer/raw/"
+    );
+
+    // Restore read permissions (simulating a transient card error where a later fsync would
+    // report Ok). The SAME process must still NOT sync or promote seg 1 after replug or config
+    // remove/restore.
+    fs::set_permissions(&seg1_part, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 1) Unplug -> standby(device_missing) -> replug in the SAME process.
+    let _ = fs::remove_file(sysfs.join("class/sound/card0"));
+    let _ = fs::remove_dir_all(sysfs.join("devices/platform/usb1/1-6.4"));
+    wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby
+                && r.reason == Some(RecorderStatusReason::DeviceMissing)
+        })
+    });
+    let promoted_before_replug = read_status(&runtime, id)
+        .and_then(|d| d.recorder.map(|r| r.segments_promoted))
+        .unwrap_or(0);
+    create_fake_usb_card(&sysfs, 0, "1-6.4", "0869", "0389", Some(serial));
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording && r.segments_promoted >= promoted_before_replug + 2
+        })
+    });
+    thread::sleep(Duration::from_millis(400));
+
+    assert!(
+        seg1_part.is_file(),
+        "L2: failed-sync file {seg1_fname} must NOT be synced or promoted again in the same process after replug"
+    );
+    let data_has_seg1 = fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains(&format!("_{run1_id}_00000001"))
+        });
+    assert!(
+        !data_has_seg1,
+        "L2: failed-sync seg 1 must NOT appear in data/raw/ after replug in same process"
+    );
+
+    // 2) Config removal -> standby(no_config) -> config restored in the SAME process.
+    fs::remove_file(&cfg_path).unwrap();
+    wait_for_status(&runtime, id, Duration::from_secs(4), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::NoConfig)
+        })
+    });
+    let promoted_before_restore = read_status(&runtime, id)
+        .and_then(|d| d.recorder.map(|r| r.segments_promoted))
+        .unwrap_or(0);
+    write_atomic_json(&cfg_path, &cfg);
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.segments_promoted >= promoted_before_restore + 1
+        })
+    });
+    thread::sleep(Duration::from_millis(400));
+
+    assert!(
+        seg1_part.is_file(),
+        "L2: failed-sync file {seg1_fname} must NOT be synced again in the same process after config remove/restore"
+    );
+
+    proc1.send_sigterm();
+    let exit_status = proc1
+        .wait_with_timeout(Duration::from_secs(4))
+        .expect("L2: clean SIGTERM exit");
+    assert_eq!(exit_status.code(), Some(0));
+    assert!(
+        seg1_part.is_file(),
+        "L2: failed-sync file must still be in .buffer/raw/ when the first process exits"
+    );
+
+    // 3) Fresh process restart MUST rescue seg 1 cleanly and complete its journal line.
+    let out2 = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+        .output()
+        .expect("L2 fresh restart");
+    assert!(out2.status.success(), "L2 fresh restart failed");
+    assert!(
+        !seg1_part.exists(),
+        "L2: fresh process restart must rescue failed-sync seg 1 out of .buffer/raw/"
+    );
+    let data_has_seg1_after_restart =
+        fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(&format!("_{run1_id}_00000001"))
+            });
+    assert!(
+        data_has_seg1_after_restart,
+        "L2: fresh process restart must promote seg 1 into data/raw/"
+    );
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+        "L2: verify after fresh restart must pass with 0 unjournaled files: {v:#?}"
+    );
+}
