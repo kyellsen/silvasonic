@@ -332,3 +332,172 @@ fn truncated_wav_file_is_caught_by_verify() {
     let res = verify_paths(OutputFormatKind::Wav, &[wav_path]);
     assert!(!res.ok, "truncated WAV must fail verify");
 }
+
+#[test]
+fn finding1_pending_sync_truncation_reconciles_journal_after_a1_repair() {
+    use silvasonic_recorder::durable::init_workspace;
+    use silvasonic_recorder::status::StatusTracker;
+    use silvasonic_recorder::sync_check::{
+        rescue_buffer_orphans_only, snapshot_pending_sync_markers, spawn_pending_sync_checker,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    init_workspace(ws).unwrap();
+
+    // Case 1: no journal, STREAMINFO.total_samples > 0, truncated to 75%
+    let stem1 = "2027-01-01T06-30-00Z_2s_a1a1a1a1_00000000";
+    let p1 = ws.join(format!("data/raw/{stem1}.flac"));
+    write_valid_flac(&p1, 48_000, 1, 96_000, "2027-01-01T06:30:00Z");
+    let mut b1 = fs::read(&p1).unwrap();
+    b1.truncate((b1.len() * 3) / 4);
+    fs::write(&p1, &b1).unwrap();
+    fs::write(
+        ws.join(format!(".buffer/pending_sync/raw/{stem1}.flac")),
+        b"",
+    )
+    .unwrap();
+
+    // Case 2: no journal, STREAMINFO.total_samples == 0 + zeroed MD5, truncated to 75%
+    let stem2 = "2027-01-01T06-30-02Z_2s_a1a1a1a1_00000001";
+    let p2 = ws.join(format!("data/raw/{stem2}.flac"));
+    write_valid_flac(&p2, 48_000, 1, 96_000, "2027-01-01T06:30:02Z");
+    let mut b2 = fs::read(&p2).unwrap();
+    // Zero total_samples (36 bits across bytes 21..26) and MD5 (bytes 26..42)
+    b2[21] &= 0xF0;
+    b2[22..42].fill(0);
+    b2.truncate((b2.len() * 3) / 4);
+    fs::write(&p2, &b2).unwrap();
+    fs::write(
+        ws.join(format!(".buffer/pending_sync/raw/{stem2}.flac")),
+        b"",
+    )
+    .unwrap();
+
+    // Case 3: pre-existing stale journal line, truncated to 75%
+    let stem3 = "2027-01-01T06-30-04Z_2s_a1a1a1a1_00000002";
+    let p3 = ws.join(format!("data/raw/{stem3}.flac"));
+    write_valid_flac(&p3, 48_000, 1, 96_000, "2027-01-01T06:30:04Z");
+    let stale_entry3 = SegmentJournalEntry {
+        v: 1,
+        segment: stem3.to_string(),
+        run_id: "a1a1a1a1".to_string(),
+        sequence: 2,
+        started_at: "2027-01-01T06:30:04Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p3, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(ws, &stale_entry3).unwrap();
+    let mut b3 = fs::read(&p3).unwrap();
+    b3.truncate((b3.len() * 3) / 4);
+    fs::write(&p3, &b3).unwrap();
+    fs::write(
+        ws.join(format!(".buffer/pending_sync/raw/{stem3}.flac")),
+        b"",
+    )
+    .unwrap();
+
+    // Case 4: unrepairable corrupt file with pre-existing journal line (A-1 quarantines to recovered/)
+    let stem4 = "2027-01-01T06-30-06Z_2s_b2b2b2b2_00000000";
+    let p4 = ws.join(format!("data/raw/{stem4}.flac"));
+    write_valid_flac(&p4, 48_000, 1, 96_000, "2027-01-01T06:30:06Z");
+    let stale_entry4 = SegmentJournalEntry {
+        v: 1,
+        segment: stem4.to_string(),
+        run_id: "b2b2b2b2".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:06Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&p4, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(ws, &stale_entry4).unwrap();
+    fs::write(&p4, b"not-a-valid-flac-at-all").unwrap();
+    fs::write(
+        ws.join(format!(".buffer/pending_sync/raw/{stem4}.flac")),
+        b"",
+    )
+    .unwrap();
+
+    // Step 1: startup orphan rescue + backfill must NOT prematurely journal pending_sync files.
+    let _ = rescue_buffer_orphans_only(ws, Some(2));
+
+    // Step 2: A-1 background pending-sync checker repairs/quarantines and reconciles journal.
+    let markers = snapshot_pending_sync_markers(ws);
+    assert_eq!(markers.len(), 4);
+    let tracker = StatusTracker::new("mic-f1".to_string(), 1);
+    tracker.set_pending_sync_files(markers.len() as u64);
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = spawn_pending_sync_checker(ws.to_path_buf(), markers, tracker, stop).unwrap();
+    handle.join().unwrap();
+
+    assert!(
+        snapshot_pending_sync_markers(ws).is_empty(),
+        "all 4 pending_sync markers must be cleared"
+    );
+    assert!(
+        !p4.exists(),
+        "unrepairable file must move to data/recovered"
+    );
+
+    // Step 3: strict verify must pass with ZERO errors!
+    let report = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(
+        report.ok && report.errors.is_empty(),
+        "verify must pass cleanly after A-1 repair and journal reconciliation: {report:#?}"
+    );
+    assert_eq!(report.journal_entries_checked, 3);
+    assert_eq!(report.files_checked, 3);
+}
+
+#[test]
+fn finding11_verify_emits_audio_corrupt_once_per_corrupt_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    setup_workspace(ws);
+
+    let stem = "2027-01-01T06-30-00Z_2s_dead1111_00000000";
+    let raw_path = ws.join(format!("data/raw/{stem}.flac"));
+    write_valid_flac(&raw_path, 48_000, 1, 96_000, "2027-01-01T06:30:00Z");
+
+    let entry = SegmentJournalEntry {
+        v: 1,
+        segment: stem.to_string(),
+        run_id: "dead1111".to_string(),
+        sequence: 0,
+        started_at: "2027-01-01T06:30:00Z".to_string(),
+        clock_synced: true,
+        frames_lost_before: 0,
+        files: SegmentFiles {
+            raw: make_file_entry(&raw_path, 48_000, 1, 96_000),
+            processed: None,
+        },
+    };
+    append_journal_entry(ws, &entry).unwrap();
+
+    let mut bytes = fs::read(&raw_path).unwrap();
+    bytes.truncate(bytes.len() - 64);
+    fs::write(&raw_path, &bytes).unwrap();
+
+    let report = verify_paths(OutputFormatKind::Flac, &[ws.to_path_buf()]);
+    assert!(!report.ok);
+    let corrupt_count = report
+        .errors
+        .iter()
+        .filter(|e| e.code == "audio_corrupt")
+        .count();
+    assert_eq!(
+        corrupt_count, 1,
+        "each corrupt promoted file must produce exactly 1 audio_corrupt error, got: {:?}",
+        report.errors
+    );
+}
