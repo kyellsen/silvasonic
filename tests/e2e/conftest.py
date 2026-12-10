@@ -12,7 +12,7 @@ import ipaddress
 import shutil
 import subprocess
 from collections.abc import Callable, Generator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pytest
 from silvasonic.test_utils.built_images import check_built_images
@@ -196,7 +196,7 @@ class Stack:
     host_url: str
     station: SeededStation
     #: Fixed ``/etc/hosts`` entries for the browser container (gateway alias → live IP).
-    extra_hosts: Mapping[str, str] = field(default_factory=dict)
+    extra_hosts: Mapping[str, str]
     #: Snapshot of API/gateway logs and stack network diagnostics on failure.
     diagnostics: Callable[[], str] = lambda: ""
 
