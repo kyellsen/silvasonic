@@ -1,0 +1,461 @@
+"""Integration tests for station-local admin recovery CLI on real SQLite files (R4, B1-F2)."""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import stat
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+import structlog.testing
+from silvasonic.api import recover_admin
+from silvasonic.api.auth.crypto import hash_password, verify_password
+from silvasonic.api.auth.sessions import create_session, verify_session
+from silvasonic.api.auth.setup import claim_station, normalize_setup_code
+from silvasonic.api.auth.tokens import (
+    create_personal_token,
+    issue_fleet_agent_token,
+    verify_api_token,
+)
+from silvasonic.api.writes import write
+from silvasonic.apikit.problems import ApiError
+from silvasonic.core.database.models.system import User
+from silvasonic.core.database.schema import migrate, migrations
+from silvasonic.core.database.session import create_station_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+async def db_pair(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]]:
+    """A fresh station SQLite file at schema v4 and writable async session factory."""
+    db_path = tmp_path / "station.db"
+    engine = create_station_engine(db_path)
+    writers = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.connect() as conn:
+        await conn.exec_driver_sql("SELECT 1")
+    try:
+        yield db_path, engine, writers
+    finally:
+        await engine.dispose()
+
+
+async def _add_user(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    username: str,
+    password: str,
+    role: str = "admin",
+    active: bool = True,
+) -> User:
+    pw_hash = await hash_password(password)
+    user = User(
+        username=username,
+        password_hash=pw_hash,
+        role=role,
+        active=active,
+        created_at=T0,
+        updated_at=T0,
+    )
+    async with write(writers) as db:
+        db.add(user)
+    return user
+
+
+@pytest.mark.integration
+class TestRecoverAdminIssueSetupCode:
+    """Recovery mode 1: issue a fresh setup code when no active admin exists (S-4, R4)."""
+
+    async def test_issues_setup_code_prints_writes_audit_and_allows_claim(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Works with no active admin (even if a viewer or inactive admin exists)."""
+        db_path, _, writers = db_pair
+        await _add_user(
+            writers, username="viewer1", password="fake-viewer-pass-1234", role="viewer"
+        )
+        await _add_user(
+            writers, username="inactive-adm", password="fake-old-admin-1234", active=False
+        )
+        code_path = tmp_path / "auth" / "setup.code"
+
+        with structlog.testing.capture_logs() as captured:
+            rc = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "issue-setup-code",
+                    "--setup-code-path",
+                    str(code_path),
+                ]
+            )
+
+        assert rc == recover_admin.EXIT_OK
+        out = capsys.readouterr().out
+        assert code_path.is_file()
+        assert stat.S_IMODE(code_path.stat().st_mode) == 0o600
+        code = code_path.read_text(encoding="utf-8").strip()
+        assert code in out
+        assert str(code_path) in out
+
+        # Setup code must never appear in structlog or in audit_log.
+        for event in captured:
+            assert code not in repr(event)
+            assert normalize_setup_code(code) not in repr(event)
+
+        con = sqlite3.connect(db_path)
+        try:
+            rows = con.execute(
+                "SELECT actor_type, actor_name, action, outcome, changes "
+                "FROM audit_log WHERE action = 'auth.recovery_setup_code_issued'"
+            ).fetchall()
+        finally:
+            con.close()
+
+        assert len(rows) == 1
+        actor_type, actor_name, action, outcome, changes_raw = rows[0]
+        assert (actor_type, actor_name, action, outcome) == (
+            "system",
+            "recover_admin",
+            "auth.recovery_setup_code_issued",
+            "success",
+        )
+        assert code not in (changes_raw or "")
+        assert normalize_setup_code(code) not in (changes_raw or "")
+
+        # Refuses overwriting existing code file unless --replace is explicit.
+        rc_exists = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+            ]
+        )
+        assert rc_exists == recover_admin.EXIT_FAILED
+        assert code_path.read_text(encoding="utf-8").strip() == code
+
+        # Explicit --replace rotates the code file atomically with mode 0600.
+        rc_replace = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+                "--replace",
+            ]
+        )
+        assert rc_replace == recover_admin.EXIT_OK
+        new_code = code_path.read_text(encoding="utf-8").strip()
+        assert new_code != code
+        assert stat.S_IMODE(code_path.stat().st_mode) == 0o600
+
+        # The issued code successfully claims the station.
+        claimed = await claim_station(
+            writers,
+            setup_code=new_code,
+            setup_code_path=code_path,
+            username="recovered-admin",
+            password="fake-recovered-pass-1234",
+            now=T0,
+        )
+        assert claimed.user.role == "admin"
+
+    async def test_refuses_to_issue_setup_code_when_active_admin_exists(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Mode 1 refuses when an active administrator already exists."""
+        db_path, _, writers = db_pair
+        await _add_user(writers, username="alice", password="fake-alice-pass-1234", role="admin")
+        code_path = tmp_path / "setup.code"
+
+        rc = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(code_path),
+            ]
+        )
+        assert rc == recover_admin.EXIT_FAILED
+        assert not code_path.exists()
+        assert "active administrator" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.integration
+class TestRecoverAdminResetPassword:
+    """Recovery mode 2: reset a named admin's password and revoke sessions + tokens (S-4, R4)."""
+
+    async def test_resets_password_revokes_sessions_and_tokens_and_writes_audit(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Resets admin password, revokes all their sessions/tokens, keeps others + fleet token."""
+        db_path, _, writers = db_pair
+        admin = await _add_user(writers, username="alice", password="old-alice-pass-1234")
+        other = await _add_user(
+            writers, username="bob", password="old-bob-pass-1234", role="operator"
+        )
+        fleet_secret = await issue_fleet_agent_token(writers, tmp_path / "fleet.token")
+
+        async with write(writers) as db:
+            _, alice_s1 = create_session(db, admin, now=T0)
+            _, alice_s2 = create_session(db, admin, now=T0)
+            _, alice_t1 = create_personal_token(db, admin, name="cli", role="admin", now=T0)
+            _, alice_t2 = create_personal_token(
+                db, admin, name="ro", role="admin", scopes=["read"], now=T0
+            )
+            _, bob_s = create_session(db, other, now=T0)
+            _, bob_t = create_personal_token(db, other, name="bob-cli", role="operator", now=T0)
+
+        new_password = "new-recovered-admin-pass-2026"
+        monkeypatch.setattr("sys.stdin", io.StringIO(new_password + "\n"))
+
+        rc = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "reset-password",
+                "--username",
+                "alice",
+                "--password-stdin",
+            ]
+        )
+        assert rc == recover_admin.EXIT_OK
+        out = capsys.readouterr().out
+        assert "alice" in out
+        assert "2 session" in out
+        assert "2 personal token" in out
+        assert new_password not in out
+
+        async with writers() as db:
+            refreshed = await db.get(User, admin.id)
+            assert refreshed is not None
+            assert await verify_password(refreshed.password_hash, new_password) is True
+            assert await verify_password(refreshed.password_hash, "old-alice-pass-1234") is False
+
+            # Alice's sessions and personal tokens are ALL revoked.
+            for raw_s in (alice_s1, alice_s2):
+                with pytest.raises(ApiError):
+                    await verify_session(db, raw_s, now=T0)
+            for raw_t in (alice_t1, alice_t2):
+                with pytest.raises(ApiError):
+                    await verify_api_token(db, raw_t, now=T0)
+
+            # Bob's credentials and station fleet token are untouched.
+            assert (await verify_session(db, bob_s, now=T0)).username == "bob"
+            assert (await verify_api_token(db, bob_t, now=T0)).username == "bob"
+            assert (await verify_api_token(db, fleet_secret, now=T0)).owner_type == "station"
+
+        # Audit row records recovery without leaking password or hash.
+        con = sqlite3.connect(db_path)
+        try:
+            rows = con.execute(
+                "SELECT actor_type, actor_name, action, target_type, target_id, outcome, changes "
+                "FROM audit_log WHERE action = 'auth.recovery_password_reset'"
+            ).fetchall()
+        finally:
+            con.close()
+
+        assert len(rows) == 1
+        actor_type, actor_name, action, target_type, target_id, outcome, changes_raw = rows[0]
+        assert (actor_type, actor_name, action, target_type, target_id, outcome) == (
+            "system",
+            "recover_admin",
+            "auth.recovery_password_reset",
+            "user",
+            str(admin.id),
+            "success",
+        )
+        changes = json.loads(changes_raw)
+        assert changes == {"username": "alice", "sessions_revoked": 2, "tokens_revoked": 2}
+        assert new_password not in changes_raw
+
+    async def test_refuses_non_admin_unknown_user_and_weak_password(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Mode 2 refuses unknown users, non-admins, inactive admins and weak passwords."""
+        db_path, _, writers = db_pair
+        await _add_user(writers, username="alice", password="fake-alice-pass-1234", role="admin")
+        await _add_user(writers, username="op", password="fake-op-pass-1234", role="operator")
+        await _add_user(
+            writers, username="disabled", password="fake-disabled-pass-1234", active=False
+        )
+
+        # Non-admin refused.
+        monkeypatch.setattr("sys.stdin", io.StringIO("valid-new-passphrase-2026\n"))
+        assert (
+            recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "op",
+                    "--password-stdin",
+                ]
+            )
+            == recover_admin.EXIT_FAILED
+        )
+
+        # Unknown user refused.
+        monkeypatch.setattr("sys.stdin", io.StringIO("valid-new-passphrase-2026\n"))
+        assert (
+            recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "nobody",
+                    "--password-stdin",
+                ]
+            )
+            == recover_admin.EXIT_FAILED
+        )
+
+        # Weak password refused.
+        monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
+        assert (
+            recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "alice",
+                    "--password-stdin",
+                ]
+            )
+            == recover_admin.EXIT_FAILED
+        )
+
+        # Inactive admin refused unless --reactivate is explicit.
+        monkeypatch.setattr("sys.stdin", io.StringIO("valid-new-passphrase-2026\n"))
+        assert (
+            recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "disabled",
+                    "--password-stdin",
+                ]
+            )
+            == recover_admin.EXIT_FAILED
+        )
+
+        monkeypatch.setattr("sys.stdin", io.StringIO("valid-new-passphrase-2026\n"))
+        assert (
+            recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "reset-password",
+                    "--username",
+                    "disabled",
+                    "--password-stdin",
+                    "--reactivate",
+                ]
+            )
+            == recover_admin.EXIT_OK
+        )
+
+
+@pytest.mark.integration
+class TestRecoverAdminLockAndSchemaGuards:
+    """Refuses cleanly when write lock is held or schema version does not match (S-4, R4)."""
+
+    async def test_both_modes_refuse_when_database_write_lock_is_held(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A held BEGIN IMMEDIATE lock causes EXIT_LOCKED without mutating disk or DB."""
+        db_path, _, writers = db_pair
+        await _add_user(writers, username="alice", password="fake-alice-pass-1234", role="admin")
+        code_path = tmp_path / "locked_setup.code"
+
+        blocker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+
+            rc_issue = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "--lock-timeout",
+                    "0.15",
+                    "issue-setup-code",
+                    "--setup-code-path",
+                    str(code_path),
+                ]
+            )
+            assert rc_issue == recover_admin.EXIT_LOCKED
+            assert not code_path.exists()
+            assert "locked" in capsys.readouterr().err.lower()
+
+            monkeypatch.setattr("sys.stdin", io.StringIO("valid-new-passphrase-2026\n"))
+            rc_reset = recover_admin.main(
+                [
+                    "--database",
+                    str(db_path),
+                    "--lock-timeout",
+                    "0.15",
+                    "reset-password",
+                    "--username",
+                    "alice",
+                    "--password-stdin",
+                ]
+            )
+            assert rc_reset == recover_admin.EXIT_LOCKED
+            assert "locked" in capsys.readouterr().err.lower()
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+
+    def test_refuses_unmigrated_database(self, tmp_path: Path) -> None:
+        """Never operates on an older schema version before database-migrate runs."""
+        db_path = tmp_path / "old_v2.db"
+        con = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            con.execute("PRAGMA journal_mode = WAL").fetchall()
+            migrate(con, migrations()[:2])
+        finally:
+            con.close()
+
+        rc = recover_admin.main(
+            [
+                "--database",
+                str(db_path),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(tmp_path / "setup.code"),
+            ]
+        )
+        assert rc == recover_admin.EXIT_FAILED
+        assert not (tmp_path / "setup.code").exists()
