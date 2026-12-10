@@ -1180,7 +1180,10 @@ pub(crate) fn build_rescue_tags(
         ));
     }
     if let Some(loss) = damage.dropped_tail {
-        out.push((RESCUED_DROPPED_TAIL_FRAMES_TAG.to_string(), loss.tag_value()));
+        out.push((
+            RESCUED_DROPPED_TAIL_FRAMES_TAG.to_string(),
+            loss.tag_value(),
+        ));
     }
     if damage.header_mismatch {
         out.push((RESCUED_HEADER_REPAIRED_TAG.to_string(), "true".to_string()));
@@ -2686,7 +2689,10 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(wrong_nonzero, 0, "no surviving sample may be corrupted or shifted");
+                assert_eq!(
+                    wrong_nonzero, 0,
+                    "no surviving sample may be corrupted or shifted"
+                );
                 assert_eq!(
                     zeroed, damage.replaced_frames,
                     "actual zero-filled frame count must match reported replaced_frames"

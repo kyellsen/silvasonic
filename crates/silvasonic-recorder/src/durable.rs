@@ -689,9 +689,7 @@ fn move_to_recovered(
     syncer: &mut RescueSyncer,
 ) -> Result<PathBuf, std::io::Error> {
     fs::create_dir_all(recovered_dir)?;
-    syncer
-        .sync(src, false)
-        .map_err(std::io::Error::other)?;
+    syncer.sync(src, false).map_err(std::io::Error::other)?;
     let clean = sanitize_recovered_name(orig_name, ext_override);
     let stamp = format_segment_stamp(now_utc_parts().0);
     for attempt in 0..10_000u32 {
@@ -909,7 +907,10 @@ impl RescueReport {
     }
 }
 
-fn dropped_tail_log_fields(damage: FlacRescueDamage, sr: u32) -> (serde_json::Value, serde_json::Value) {
+fn dropped_tail_log_fields(
+    damage: FlacRescueDamage,
+    sr: u32,
+) -> (serde_json::Value, serde_json::Value) {
     match damage.dropped_tail {
         Some(TailLoss::Exact(n)) => {
             let s = ((n as f64 / f64::from(sr.max(1))) * 1000.0).round() / 1000.0;
@@ -1957,14 +1958,7 @@ fn rescue_buffer_orphans_with_hooks(
             }
 
             // Any non-empty file that could not be decoded/finalized or named is preserved in recovered/.
-            match move_to_recovered(
-                &path,
-                &recovered_dir,
-                stream,
-                &file_name,
-                None,
-                syncer,
-            ) {
+            match move_to_recovered(&path, &recovered_dir, stream, &file_name, None, syncer) {
                 Ok(rec) => logging::warning(
                     "workspace.orphan_recovered",
                     &[
@@ -4005,7 +3999,10 @@ mod tests {
                 report.rescued_damaged_segments, 1,
                 "finished marked file cut at a frame boundary must count as tail-loss damage"
             );
-            assert_eq!(report.rescued_dropped_tail_frames, full_frames - kept_frames);
+            assert_eq!(
+                report.rescued_dropped_tail_frames,
+                full_frames - kept_frames
+            );
             assert_eq!(report.rescued_replaced_frames, 0);
             assert!(!marker_dir.join(seg_name).exists());
             let hdr = parse_flac_header(&dst).unwrap();
@@ -4445,7 +4442,7 @@ mod tests {
         let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
 
         let write_1s_flac = |path: &Path| {
-            let v: Vec<i32> = (0..48_000).map(|i| ((i % 100) as i32) * 80).collect();
+            let v: Vec<i32> = (0..48_000).map(|i| (i % 100) * 80).collect();
             let mut enc = FlacEncoder::create(path, 48_000, 1, 16, 5, 48_000, &[]).unwrap();
             enc.write_interleaved(&v).unwrap();
             enc.finish().unwrap();
