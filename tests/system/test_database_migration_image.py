@@ -270,20 +270,30 @@ def _integrity(database: Path) -> list[Any]:
         connection.close()
 
 
+def _backups(directory: Path) -> list[Path]:
+    """Completed dated pre-migration backups in *directory*, sorted by name."""
+    return sorted(
+        candidate
+        for candidate in directory.glob("silvasonic.db.pre-migration-*")
+        if not candidate.name.endswith(".partial")
+    )
+
+
 @pytest.mark.parametrize("version", range(1, SCHEMA_VERSION))
 def test_step_migrates_a_predecessor_database_and_keeps_a_backup(
     tmp_path: Path, version: int
 ) -> None:
-    """Exit 0, the newest version, a backup at the old one; a second run does nothing."""
+    """Exit 0, the newest version, a dated backup at the old one; a second run does nothing."""
     require_image(MIGRATE_IMAGE)
     directory = _station_database(tmp_path, version)
     database = directory / "silvasonic.db"
-    backup = directory / "silvasonic.db.pre-migration"
 
     code, line = _step(directory)
     assert code == 0, line
     assert line["event"] == "migrate.migrated", line
     assert (line["before"], line["version"]) == (version, SCHEMA_VERSION), line
+    [backup] = _backups(directory)
+    assert Path(line["backup"]).name == backup.name, line
     assert schema_version(database) == SCHEMA_VERSION
     assert schema_version(backup) == version
     assert _integrity(database) == [("ok",)]
@@ -293,6 +303,7 @@ def test_step_migrates_a_predecessor_database_and_keeps_a_backup(
     assert code == 0, line
     assert line["event"] == "migrate.nothing_pending", line
     assert schema_version(database) == SCHEMA_VERSION
+    assert _backups(directory) == [backup], "a run with nothing to do wrote or removed a backup"
     assert schema_version(backup) == version, "a run with nothing to do replaced the backup"
 
 
@@ -303,17 +314,18 @@ def test_step_on_the_database_a_release_left(tmp_path: Path, release: str) -> No
     version = RELEASED_SCHEMA_VERSIONS[release]
     directory = _station_database(tmp_path, version)
     database = directory / "silvasonic.db"
-    backup = directory / "silvasonic.db.pre-migration"
 
     code, line = _step(directory)
     assert code == 0, line
     assert schema_version(database) == SCHEMA_VERSION
     if version < SCHEMA_VERSION:
         assert line["event"] == "migrate.migrated", line
+        [backup] = _backups(directory)
+        assert Path(line["backup"]).name == backup.name, line
         assert schema_version(backup) == version
     else:
         assert line["event"] == "migrate.nothing_pending", line
-        assert not backup.exists(), "nothing to migrate, yet a backup was written"
+        assert _backups(directory) == [], "nothing to migrate, yet a backup was written"
     assert _integrity(database) == [("ok",)]
 
     code, line = _step(directory)

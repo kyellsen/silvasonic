@@ -561,11 +561,12 @@ class TestUpgrade:
                 row["value"] = json.dumps({**value, "volume": 7}, separators=(",", ":"))
                 row["revision"] += 1  # the trigger counts the update
 
-        step.run(path, lock_timeout_s=5, available=release)
+        result = step.run(path, lock_timeout_s=5, available=release)
         problems = await problems_at_head(path, expected)
 
         assert problems == ["settings.birdnet: keys the model does not know: ['volume']"]
-        assert schema_version(step.backup_path(path)) == SCHEMA_VERSION
+        assert result.backup is not None
+        assert schema_version(result.backup) == SCHEMA_VERSION
 
     async def test_switch_history_survives_rebuilds_and_keeps_growing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
