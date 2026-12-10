@@ -138,17 +138,22 @@ def activity_of(
 
 
 def _clock_synced_of_beat(beat: HeartbeatPayload) -> object:
-    """Read clock sync from typed ``recorder`` block when present, else ``meta.recording``."""
-    if beat.recorder is not None and beat.recorder.clock_synchronized is not None:
-        return beat.recorder.clock_synchronized
+    """Read clock sync from a live Recorder beat, ignoring terminal ``stopped`` beats."""
+    if beat.recorder is not None:
+        if beat.recorder.state == "stopped":
+            return None
+        if beat.recorder.clock_synchronized is not None:
+            return beat.recorder.clock_synchronized
     return recorder_meta(beat).get("clock_synchronized")
 
 
 def clock_synced(heartbeats: Heartbeats) -> bool | None:
-    """Whether the station clock is synchronised, as the Recorders check it.
+    """Whether the station clock is synchronised, as live Recorders check it.
 
-    Every Recorder checks the kernel clock per segment (Issue 002).  One that
-    reports ``False`` wins; ``None`` while no Recorder reports a value.
+    Every live Recorder checks the kernel clock per segment (Issue 002).  One
+    that reports ``False`` wins; terminal ``stopped`` status files never expire
+    so they are excluded, and ``None`` is returned while no live Recorder
+    reports a value.
     """
     values = {_clock_synced_of_beat(beat) for beat in heartbeats.of_service(RECORDER_SERVICE)}
     if False in values:
