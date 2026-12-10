@@ -81,6 +81,18 @@ KNOWN: dict[str, str] = {
     ),
     "SettingsSectionName: values only in the contract ['notifications', 'weather'], "
     "only in core []": "planned modules; each brings its section and model with it",
+    "ApiToken: fields only in the model ['scopes']": (
+        "B1-F12 read-only personal token scope added in sign-in part 1; "
+        "docs/api/openapi.yaml is updated in part 2"
+    ),
+    "ApiTokenCreate: fields only in the model ['scopes']": (
+        "B1-F12 read-only personal token scope added in sign-in part 1; "
+        "docs/api/openapi.yaml is updated in part 2"
+    ),
+    "ApiTokenCreated: fields only in the model ['scopes']": (
+        "B1-F12 read-only personal token scope added in sign-in part 1; "
+        "docs/api/openapi.yaml is updated in part 2"
+    ),
 }
 
 
