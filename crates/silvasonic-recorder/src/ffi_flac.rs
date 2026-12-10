@@ -518,11 +518,22 @@ impl FlacHeaderInfo {
 /// Parse STREAMINFO and VORBIS_COMMENT metadata blocks from a FLAC file without
 /// relying on C struct layouts. Works on truncated / unfinished FLAC files.
 pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
-    let mut file = File::open(path).ok()?;
+    parse_flac_header_result(path).ok().flatten()
+}
+
+/// Like [`parse_flac_header`], distinguishing real I/O errors (`Err`) from
+/// malformed/truncated non-FLAC headers (`Ok(None)`) so rescue never discards
+/// recoverable orphans on transient storage errors (C-3).
+pub fn parse_flac_header_result(path: &Path) -> Result<Option<FlacHeaderInfo>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).ok()?;
+    match file.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    }
     if &magic != b"fLaC" {
-        return None;
+        return Ok(None);
     }
 
     let mut streaminfo: Option<(u32, u32, u32, u64, [u8; 16])> = None;
@@ -531,8 +542,10 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
 
     for _ in 0..256 {
         let mut hdr = [0u8; 4];
-        if file.read_exact(&mut hdr).is_err() {
-            break;
+        match file.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
         }
         let is_last = (hdr[0] & 0x80) != 0;
         let block_type = hdr[0] & 0x7F;
@@ -543,8 +556,10 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
         }
 
         let mut payload = vec![0u8; len];
-        if file.read_exact(&mut payload).is_err() {
-            break;
+        match file.read_exact(&mut payload) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
         }
 
         if block_type == 0 && len == 34 {
@@ -572,18 +587,20 @@ pub fn parse_flac_header(path: &Path) -> Option<FlacHeaderInfo> {
         }
     }
 
-    let (sample_rate_hz, channels, bits_per_sample, total_samples, md5) = streaminfo?;
+    let Some((sample_rate_hz, channels, bits_per_sample, total_samples, md5)) = streaminfo else {
+        return Ok(None);
+    };
     if sample_rate_hz == 0 || !(1..=8).contains(&channels) || !(4..=32).contains(&bits_per_sample) {
-        return None;
+        return Ok(None);
     }
-    Some(FlacHeaderInfo {
+    Ok(Some(FlacHeaderInfo {
         sample_rate_hz,
         channels,
         bits_per_sample,
         total_samples,
         md5,
         tags,
-    })
+    }))
 }
 
 fn parse_vorbis_comment_block(payload: &[u8], out: &mut Vec<(String, String)>) {
@@ -787,7 +804,7 @@ pub fn verify_or_rescue_flac(
     dst_path: &Path,
     compression_level: u32,
 ) -> Result<FlacRescueResult, String> {
-    let Some(info) = parse_flac_header(src_path) else {
+    let Some(info) = parse_flac_header_result(src_path)? else {
         return Ok(FlacRescueResult::Unrecoverable);
     };
 

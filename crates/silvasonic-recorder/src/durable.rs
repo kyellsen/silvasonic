@@ -241,12 +241,14 @@ fn move_without_overwrite(src: &Path, dst: &Path) -> MoveNoOverwrite {
     }
 }
 
-fn read_magic4(path: &Path) -> [u8; 4] {
+fn read_magic4(path: &Path) -> Result<[u8; 4], std::io::Error> {
     let mut magic = [0u8; 4];
-    if let Ok(mut f) = File::open(path) {
-        let _ = f.read_exact(&mut magic);
+    let mut f = File::open(path)?;
+    match f.read_exact(&mut magic) {
+        Ok(()) => Ok(magic),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok([0u8; 4]),
+        Err(e) => Err(e),
     }
-    magic
 }
 
 fn meta_mtime_unix_s(meta: &fs::Metadata) -> f64 {
@@ -258,18 +260,31 @@ fn meta_mtime_unix_s(meta: &fs::Metadata) -> f64 {
 }
 
 /// Inspect a RIFF/WAVE orphan; if it holds at least one PCM frame, patch
-/// unfinalized RIFF/data chunk sizes in place and return `(sample_rate_hz, frames)`.
-fn finalize_partial_wav(path: &Path) -> Option<(u32, u64)> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
+/// unfinalized RIFF/data chunk sizes in place and return `Ok(Some((sample_rate_hz, frames)))`.
+/// Returns `Ok(None)` if unrecoverable/corrupt, or `Err(msg)` on I/O errors so the orphan
+/// stays in `.buffer/` for retry on the next start (C-3).
+fn finalize_partial_wav(path: &Path) -> Result<Option<(u32, u64)>, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
     if file_len < 44 {
-        return None;
+        return Ok(None);
     }
     let header_read = file_len.min(4096) as usize;
     let mut buf = vec![0u8; header_read];
-    file.read_exact(&mut buf).ok()?;
+    match file.read_exact(&mut buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    }
     if &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
-        return None;
+        return Ok(None);
     }
 
     let mut offset = 12usize;
@@ -285,7 +300,7 @@ fn finalize_partial_wav(path: &Path) -> Option<(u32, u64)> {
         if id == b"fmt " && body_start + 16 <= buf.len() {
             let fmt = &buf[body_start..body_start + 16];
             if u16::from_le_bytes([fmt[0], fmt[1]]) != 1 {
-                return None;
+                return Ok(None);
             }
             channels = u32::from(u16::from_le_bytes([fmt[2], fmt[3]]));
             sample_rate_hz = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
@@ -301,24 +316,27 @@ fn finalize_partial_wav(path: &Path) -> Option<(u32, u64)> {
         offset = next;
     }
 
-    let data_sz_off = data_size_offset?;
+    let Some(data_sz_off) = data_size_offset else {
+        return Ok(None);
+    };
     if sample_rate_hz == 0 || channels == 0 || !matches!(bits_per_sample, 16 | 24 | 32) {
-        return None;
+        return Ok(None);
     }
     let data_start = (data_sz_off + 4) as u64;
     if file_len <= data_start {
-        return None;
+        return Ok(None);
     }
     let frame_bytes = u64::from(channels) * u64::from(bits_per_sample / 8);
     let raw_pcm_bytes = file_len - data_start;
     let whole_frames = raw_pcm_bytes / frame_bytes;
     if whole_frames == 0 {
-        return None;
+        return Ok(None);
     }
     let whole_bytes = whole_frames * frame_bytes;
     let target_len = data_start + whole_bytes;
     if target_len < file_len {
-        let _ = file.set_len(target_len);
+        file.set_len(target_len)
+            .map_err(|e| format!("truncate {}: {e}", path.display()))?;
     }
 
     let data_u32 = u32::try_from(whole_bytes).unwrap_or(u32::MAX);
@@ -326,13 +344,18 @@ fn finalize_partial_wav(path: &Path) -> Option<(u32, u64)> {
     let recorded_riff = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let recorded_data = u32::from_le_bytes(buf[data_sz_off..data_sz_off + 4].try_into().unwrap());
     if recorded_riff != riff_u32 || recorded_data != data_u32 {
-        file.seek(SeekFrom::Start(4)).ok()?;
-        file.write_all(&riff_u32.to_le_bytes()).ok()?;
-        file.seek(SeekFrom::Start(data_sz_off as u64)).ok()?;
-        file.write_all(&data_u32.to_le_bytes()).ok()?;
-        file.flush().ok()?;
+        file.seek(SeekFrom::Start(4))
+            .map_err(|e| format!("seek {}: {e}", path.display()))?;
+        file.write_all(&riff_u32.to_le_bytes())
+            .map_err(|e| format!("write RIFF size {}: {e}", path.display()))?;
+        file.seek(SeekFrom::Start(data_sz_off as u64))
+            .map_err(|e| format!("seek data size {}: {e}", path.display()))?;
+        file.write_all(&data_u32.to_le_bytes())
+            .map_err(|e| format!("write data size {}: {e}", path.display()))?;
+        file.flush()
+            .map_err(|e| format!("flush {}: {e}", path.display()))?;
     }
-    Some((sample_rate_hz, whole_frames))
+    Ok(Some((sample_rate_hz, whole_frames)))
 }
 
 fn sanitize_recovered_name(orig_name: &str, ext_override: Option<&str>) -> String {
@@ -681,7 +704,20 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                 None => None,
             };
 
-            let magic = read_magic4(&path);
+            let magic = match read_magic4(&path) {
+                Ok(m) => m,
+                Err(err) => {
+                    logging::warning(
+                        "workspace.orphan_rescue_io_error",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err.to_string())),
+                        ],
+                    );
+                    continue;
+                }
+            };
             if &magic == b"fLaC" {
                 let tmp_rescued = buf_dir.join(format!(".rescue_{pid}_{idx}.flac.tmp"));
                 match verify_or_rescue_flac(&path, &tmp_rescued, 5) {
@@ -789,60 +825,90 @@ pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duratio
                         }
                         continue;
                     }
-                    Ok(FlacRescueResult::Unrecoverable) | Err(_) => {
+                    Ok(FlacRescueResult::Unrecoverable) => {
                         let _ = fs::remove_file(&tmp_rescued);
-                        // Fall through to recovered/ preservation — never delete non-empty files!
+                        // Undecodable file -> fall through to recovered/ quarantine.
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_rescued);
+                        // I/O error (full disk, EIO, EFBIG) -> keep orphan in `.buffer/`
+                        // so the next start retries instead of discarding it to recovered/ (C-3).
+                        logging::warning(
+                            "workspace.orphan_rescue_io_error",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(file_name)),
+                                ("error", json!(err)),
+                            ],
+                        );
+                        continue;
                     }
                 }
             } else if &magic == b"RIFF" {
-                if let Some((sr, frames)) = finalize_partial_wav(&path) {
-                    if let Some(target_name) = derive_rescued_target_name(
-                        orig_mtime_s,
-                        &file_name,
-                        valid_xattr.as_deref(),
-                        OutputFormat::Wav,
-                        sr,
-                        frames,
-                        None,
-                        configured_segment_duration_s,
-                        &mut shared_stamps,
-                    ) {
-                        promote_or_preserve_collision(
-                            &path,
-                            &path,
-                            &data_dir,
-                            stream,
+                match finalize_partial_wav(&path) {
+                    Ok(Some((sr, frames))) => {
+                        if let Some(target_name) = derive_rescued_target_name(
+                            orig_mtime_s,
                             &file_name,
-                            &target_name,
-                            false,
-                        );
-                    } else {
-                        match move_to_recovered(
-                            &path,
-                            &recovered_dir,
-                            stream,
-                            &file_name,
-                            Some("wav"),
+                            valid_xattr.as_deref(),
+                            OutputFormat::Wav,
+                            sr,
+                            frames,
+                            None,
+                            configured_segment_duration_s,
+                            &mut shared_stamps,
                         ) {
-                            Ok(rec) => logging::warning(
-                                "workspace.orphan_recovered",
-                                &[
-                                    ("stream", json!(stream)),
-                                    ("original", json!(file_name)),
-                                    ("recovered", json!(rec.display().to_string())),
-                                ],
-                            ),
-                            Err(err) => logging::warning(
-                                "workspace.orphan_move_failed",
-                                &[
-                                    ("stream", json!(stream)),
-                                    ("filename", json!(file_name)),
-                                    ("error", json!(err.to_string())),
-                                ],
-                            ),
+                            promote_or_preserve_collision(
+                                &path,
+                                &path,
+                                &data_dir,
+                                stream,
+                                &file_name,
+                                &target_name,
+                                false,
+                            );
+                        } else {
+                            match move_to_recovered(
+                                &path,
+                                &recovered_dir,
+                                stream,
+                                &file_name,
+                                Some("wav"),
+                            ) {
+                                Ok(rec) => logging::warning(
+                                    "workspace.orphan_recovered",
+                                    &[
+                                        ("stream", json!(stream)),
+                                        ("original", json!(file_name)),
+                                        ("recovered", json!(rec.display().to_string())),
+                                    ],
+                                ),
+                                Err(err) => logging::warning(
+                                    "workspace.orphan_move_failed",
+                                    &[
+                                        ("stream", json!(stream)),
+                                        ("filename", json!(file_name)),
+                                        ("error", json!(err.to_string())),
+                                    ],
+                                ),
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    Ok(None) => {
+                        // Corrupt/unrecoverable WAV -> fall through to recovered/.
+                    }
+                    Err(err) => {
+                        logging::warning(
+                            "workspace.orphan_rescue_io_error",
+                            &[
+                                ("stream", json!(stream)),
+                                ("filename", json!(file_name)),
+                                ("error", json!(err)),
+                            ],
+                        );
+                        continue;
+                    }
                 }
             }
 
