@@ -12,12 +12,18 @@ import { range } from "#lib/range/range.svelte.ts";
 import { alertDetail } from "#lib/shell/alerts.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { stationAlertHref } from "#lib/shell/station-alerts.ts";
-import { hasCriticalAlert, topOpenAlerts } from "./alerts.ts";
+import { highestAlertSeverity, topOpenAlerts } from "./alerts.ts";
 
 let { alerts }: { alerts: readonly Schemas["Alert"][] } = $props();
 
+const STRIP_SURFACE: Record<"critical" | "warning" | "info", string> = {
+  critical: "bg-danger-soft/50 ring-destructive/50",
+  warning: "bg-warning-soft/50 ring-warning/60",
+  info: "bg-card ring-foreground/10",
+};
+
 let shown = $derived(topOpenAlerts(alerts));
-let critical = $derived(hasCriticalAlert(alerts));
+let stripSeverity = $derived(highestAlertSeverity(alerts) ?? "info");
 
 function dotTone(severity: Schemas["Alert"]["severity"]): "danger" | "warning" | "neutral" {
   if (severity === "critical") return "danger";
@@ -36,17 +42,15 @@ function severityLabel(severity: Schemas["Alert"]["severity"]): string {
   <section
     aria-labelledby="overview-alerts-title"
     data-testid="overview-alerts"
-    data-severity={critical ? "critical" : "warning"}
-    class="rounded-xl px-3 py-2.5 ring-1 sm:p-4 {critical
-      ? 'bg-danger-soft/50 ring-destructive/50'
-      : 'bg-warning-soft/50 ring-warning/60'}"
+    data-severity={stripSeverity}
+    class="rounded-xl px-3 py-2.5 ring-1 sm:p-4 {STRIP_SURFACE[stripSeverity]}"
   >
     <div class="mb-1 flex items-center justify-between gap-2 sm:mb-2">
       <h2
         id="overview-alerts-title"
         class="flex min-w-0 items-center gap-2 text-sm font-semibold sm:text-base"
       >
-        <StateDot tone={critical ? "danger" : "warning"} />
+        <StateDot tone={dotTone(stripSeverity)} />
         <span class="truncate">{m.alerts_title()}</span>
       </h2>
       <a
