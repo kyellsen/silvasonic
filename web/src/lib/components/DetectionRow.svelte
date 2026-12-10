@@ -5,6 +5,7 @@
 // The picture comes from the station's route of the species (a detection
 // names no picture); its author and licence are on the species' page, two
 // steps away: the row opens the inspector, its *Species* button the page.
+import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
 import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
 import { formatConfidence } from "#lib/format/number.ts";
@@ -13,27 +14,27 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import ReviewBadge from "#lib/review/ReviewBadge.svelte";
-import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
+import { cachedSpeciesName, resolveSpeciesName } from "#lib/review/updates.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
-import { speciesDisplayName } from "#lib/species/name.ts";
+import { needsCategoryForItalic, speciesDisplayName } from "#lib/species/name.ts";
 import { speciesPictureUrl } from "#lib/species/picture.svelte.ts";
 
 let {
   detection,
   scientific = false,
   picture = true,
-  soundClass = false,
+  soundClass = undefined,
 }: {
   detection: Schemas["Detection"];
   /**
    * Shows the scientific name beside the common one where there is room. A
-   * sound class that is no species (an engine, speech) has one name for both.
+   * sound class that is no species (an engine, speech, fire) has no Latin name.
    */
   scientific?: boolean;
   /** Shows the species' picture; off where every row is of one species. */
   picture?: boolean;
-  /** True when the row is known to belong to a sound-class group (keeps one-name labels upright). */
+  /** Known classification when the caller's list already filters to sound classes (`true`) or animal species (`false`). */
   soundClass?: boolean;
 } = $props();
 
@@ -54,6 +55,22 @@ let name = $derived(
     soundClass,
   }),
 );
+
+// When the caller has not established whether this row is a sound class or an
+// animal species and the row could italicize it (a one-name label or a
+// secondary scientific name), look up the species' category once.
+$effect(() => {
+  if (soundClass !== undefined) return;
+  if (!scientific && !needsCategoryForItalic(detection)) return;
+  const id = detection.species_id;
+  const locale = i18n.locale;
+  const controller = new AbortController();
+  untrack(() => {
+    if (cachedSpeciesName(id, locale)?.category !== undefined) return;
+    void resolveSpeciesName(id, locale, controller.signal);
+  });
+  return () => controller.abort();
+});
 </script>
 
 <button

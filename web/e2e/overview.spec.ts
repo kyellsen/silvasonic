@@ -1655,3 +1655,201 @@ test("transient 503 database_busy and calm problems on GET /alerts render as cal
   await expect(page.getByTestId("query-calm")).toHaveAttribute("role", "status");
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
+
+test("sound classes in latest detections stay upright before and after visiting Discover", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let releaseGryllus = () => {};
+  const holdGryllus = new Promise<void>((resolve) => {
+    releaseGryllus = resolve;
+  });
+  await playBack(page);
+  await page.route("**/api/v1/species/gryllus-campestris", async (route) => {
+    await holdGryllus;
+    await route.fallback();
+  });
+  await page.goto("/?range=season");
+  const latest = page.getByTestId("latest-detections");
+  const rows = latest.getByRole("button");
+  await expect(rows.first()).toBeVisible();
+
+  // Before /species/gryllus-campestris answers and before any Discover visit,
+  // sound classes are upright (never italicized as Latin scientific names).
+  const soundNames = ["Engine", "Human voice", "Power tools"];
+  const initialItalic = await latest.locator(".italic").allTextContents();
+  for (const name of soundNames) {
+    expect(initialItalic.map((text) => text.trim())).not.toContain(name);
+  }
+
+  // Once the API answers with category="insect", the already-drawn row turns italic reactively.
+  releaseGryllus();
+  await expect(latest.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
+  const resolvedItalic = await latest.locator(".italic").allTextContents();
+  for (const name of soundNames) {
+    expect(resolvedItalic.map((text) => text.trim())).not.toContain(name);
+  }
+
+  // After visiting Discover and returning to Overview, sound classes stay upright.
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+  await nav.getByRole("link", { name: "Discover" }).click();
+  await expect(page).toHaveURL(/\/discover\?/);
+  await expect(page.getByTestId("discover-detections").getByRole("button").first()).toBeVisible();
+  await nav.getByRole("link", { name: phone ? "Today" : "Overview" }).click();
+  await expect(latest.getByRole("button").first()).toBeVisible();
+  await expect(latest.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
+  const afterItalic = await latest.locator(".italic").allTextContents();
+  for (const name of soundNames) {
+    expect(afterItalic.map((text) => text.trim())).not.toContain(name);
+  }
+});
+
+test("inspector details opened from Overview keep sound classes upright and italicize scientific-only species", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+  await page.goto("/?range=season");
+  const latest = page.getByTestId("latest-detections");
+  const soundRow = latest
+    .getByRole("button")
+    .filter({ hasText: /Engine|Human voice|Power tools/ })
+    .first();
+  await soundRow.click();
+  const sheet = details(page, phone).getByTestId("detection-details");
+  const heading = sheet.locator("h3");
+  await expect(heading).toBeVisible();
+  await expect(heading).not.toHaveClass(/\bitalic\b/);
+
+  if (phone) {
+    await details(page, true).getByRole("button", { name: "Close" }).click();
+    await expect(details(page, true)).toHaveCount(0);
+  }
+
+  await latest.getByRole("button").filter({ hasText: "Engine" }).first().click();
+  await expect(heading).toHaveText("Engine");
+  await expect(heading).not.toHaveClass(/\bitalic\b/);
+
+  if (phone) {
+    await details(page, true).getByRole("button", { name: "Close" }).click();
+    await expect(details(page, true)).toHaveCount(0);
+  }
+
+  await latest.getByRole("button").filter({ hasText: "Gryllus campestris" }).first().click();
+  await expect(heading).toHaveText("Gryllus campestris");
+  await expect(heading).toHaveClass(/\bitalic\b/);
+});
+
+test("resolving several one-name detections requests each species once without aborting", async ({
+  page,
+}) => {
+  await playBack(page);
+  const template = recorded.detections.season.items[0];
+  if (!template) throw new Error("the recording holds no detection");
+  const speciesCount = 6;
+  const items = Array.from({ length: speciesCount }, (_, index) => ({
+    ...template,
+    id: `01a2474d-2dff-7f46-9f1c-a94fdfad4${100 + index}`,
+    species_id: `insect-${index}`,
+    common_name: `Insectus no${index}`,
+    scientific_name: `Insectus no${index}`,
+  }));
+  await page.route("**/api/v1/detections?*", (route) =>
+    route.fulfill({ json: { items, next_cursor: null } }),
+  );
+
+  let totalRequests = 0;
+  let abortedRequests = 0;
+  const perSpecies = new Map<string, number>();
+  page.on("request", (request) => {
+    const match = /\/api\/v1\/species\/(insect-\d+)$/.exec(new URL(request.url()).pathname);
+    if (!match?.[1]) return;
+    totalRequests += 1;
+    perSpecies.set(match[1], (perSpecies.get(match[1]) ?? 0) + 1);
+  });
+  page.on("requestfailed", (request) => {
+    if (/\/api\/v1\/species\/insect-\d+$/.test(new URL(request.url()).pathname)) {
+      abortedRequests += 1;
+    }
+  });
+
+  // Stagger answers so each resolved species arrives while the rest are still in flight.
+  await page.route(/\/api\/v1\/species\/insect-\d+$/, async (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").pop() ?? "";
+    const index = Number(id.split("-")[1] ?? 0);
+    await new Promise((resolve) => setTimeout(resolve, 60 + 30 * index));
+    await route
+      .fulfill({
+        json: {
+          ...recorded.portrait,
+          id,
+          common_name: `Insectus no${index}`,
+          scientific_name: `Insectus no${index}`,
+          category: "insect",
+        },
+      })
+      .catch(() => {});
+  });
+
+  await page.goto("/?range=season");
+  const latest = page.getByTestId("latest-detections");
+  await expect(latest.getByRole("button")).toHaveCount(speciesCount);
+  await expect(latest.locator("span.italic")).toHaveCount(speciesCount);
+
+  expect(totalRequests).toBe(speciesCount);
+  expect(abortedRequests).toBe(0);
+  expect(Array.from(perSpecies.values())).toEqual(Array(speciesCount).fill(1));
+});
+
+test("inspector details resolve a species' category even when the row's lookup failed", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let attempts = 0;
+  await playBack(page);
+  await page.route("**/api/v1/species/gryllus-campestris", async (route) => {
+    attempts += 1;
+    if (attempts === 1) {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          type: "https://docs.silvasonic.de/api/problems#internal_error",
+          title: "Internal Server Error",
+          status: 500,
+          code: "internal_error",
+        }),
+      });
+      return;
+    }
+    await route.fallback();
+  });
+
+  const firstFailed = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/species/gryllus-campestris" &&
+      response.status() === 500,
+  );
+  await page.goto("/?range=season");
+  await firstFailed;
+
+  const row = page
+    .getByTestId("latest-detections")
+    .getByRole("button")
+    .filter({ hasText: "Gryllus campestris" });
+  await expect(row).toBeVisible();
+  await expect(row.locator(".italic", { hasText: "Gryllus campestris" })).toHaveCount(0);
+
+  // Opening the details triggers DetectionDetails's own lookup and italicizes the heading.
+  const detailsLookup = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/species/gryllus-campestris" &&
+      response.status() === 200,
+  );
+  await row.click();
+  await detailsLookup;
+  const heading = details(page, phone).getByTestId("detection-details").locator("h3");
+  await expect(heading).toHaveText("Gryllus campestris");
+  await expect(heading).toHaveClass(/\bitalic\b/);
+  expect(attempts).toBe(2);
+});

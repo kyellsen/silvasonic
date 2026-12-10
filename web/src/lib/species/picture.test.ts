@@ -1,6 +1,7 @@
 import { render } from "svelte/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import SpeciesPicture from "#lib/components/SpeciesPicture.svelte";
+import { CONTRACT_CATEGORIES } from "#lib/labels.ts";
 import {
   FAILURE_MS,
   forgetFailedPictures,
@@ -128,6 +129,20 @@ describe("SpeciesPicture", () => {
     expect(body).toContain("species-picture-placeholder");
     expect(body).toContain("<svg");
     expect(body).not.toContain(">A</span>");
+  });
+
+  it("renders a distinct placeholder icon for a bird versus an amphibian, and for every contract category", () => {
+    const svgClass = (category: string): string => {
+      const body = html({ url: null, category });
+      const match = /<svg\b[^>]*\bclass="([^"]+)"/.exec(body);
+      expect(match, `expected svg class for ${category}`).not.toBeNull();
+      return match?.[1] ?? "";
+    };
+    const bird = svgClass("bird");
+    const amphibian = svgClass("amphibian");
+    expect(bird).not.toBe(amphibian);
+    const all = CONTRACT_CATEGORIES.map(svgClass);
+    expect(new Set(all).size).toBe(CONTRACT_CATEGORIES.length);
   });
 
   it("shows the placeholder, not a broken image, once the picture failed", () => {

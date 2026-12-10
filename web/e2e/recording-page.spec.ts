@@ -317,3 +317,62 @@ test("a recording of no length has no waveform", async ({ page }) => {
   await expect(page.getByTestId("waveform-skipped")).toContainText("has no length");
   expect(asked).toEqual([]);
 });
+
+test("sound classes on a recording page stay upright in the list and inspector while scientific-only species italicize", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const engine: Schemas["Detection"] = {
+    ...FIRST,
+    id: "01a2474d-2dff-7f46-9f1c-a94fdfad4299",
+    species_id: "engine",
+    scientific_name: "Engine",
+    common_name: "Engine",
+    offset_s: 2,
+    started_at: new Date(Date.parse(RECORDING.started_at) + 2_000).toISOString(),
+    ended_at: new Date(Date.parse(RECORDING.started_at) + 4_000).toISOString(),
+  };
+  const gryllus: Schemas["Detection"] = {
+    ...FIRST,
+    id: "01a2474d-2dff-7f46-9f1c-a94fdfad429a",
+    species_id: "gryllus-campestris",
+    scientific_name: "Gryllus campestris",
+    common_name: "Gryllus campestris",
+    offset_s: 6,
+    started_at: new Date(Date.parse(RECORDING.started_at) + 6_000).toISOString(),
+    ended_at: new Date(Date.parse(RECORDING.started_at) + 8_000).toISOString(),
+  };
+  let releaseGryllus = () => {};
+  const holdGryllus = new Promise<void>((resolve) => {
+    releaseGryllus = resolve;
+  });
+  await serve(page, RECORDING, [engine, gryllus]);
+  await page.route("**/api/v1/species/gryllus-campestris", async (route) => {
+    await holdGryllus;
+    await route.fallback();
+  });
+
+  await page.goto(`/timeline/recordings/${RECORDING.id}`);
+  const list = page.getByTestId("recording-page-detections");
+  await expect(list.getByRole("button")).toHaveCount(2);
+  await expect(list.locator(".italic", { hasText: "Engine" })).toHaveCount(0);
+
+  // Reactive update once /species/gryllus-campestris resolves with category="insect".
+  releaseGryllus();
+  await expect(list.locator(".italic", { hasText: "Gryllus campestris" })).toBeVisible();
+  await expect(list.locator(".italic", { hasText: "Engine" })).toHaveCount(0);
+
+  await list.getByRole("button").filter({ hasText: "Engine" }).click();
+  const heading = details(page, phone).getByTestId("detection-details").locator("h3");
+  await expect(heading).toHaveText("Engine");
+  await expect(heading).not.toHaveClass(/\bitalic\b/);
+
+  if (phone) {
+    await details(page, true).getByRole("button", { name: "Close" }).click();
+    await expect(details(page, true)).toHaveCount(0);
+  }
+
+  await list.getByRole("button").filter({ hasText: "Gryllus campestris" }).click();
+  await expect(heading).toHaveText("Gryllus campestris");
+  await expect(heading).toHaveClass(/\bitalic\b/);
+});

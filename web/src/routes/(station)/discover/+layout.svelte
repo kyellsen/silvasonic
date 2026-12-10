@@ -1,9 +1,10 @@
 <script lang="ts">
 // Shared loader for every Discover route (Detections, Species, Statistics,
-// Species detail): reads `GET /stats/categories` without a window upon
-// entering Discover and refreshes on tab, range, visibility changes, or
-// periodically while open so transient errors recover without leaving Discover
-// and newly heard groups appear in long-lived sessions.
+// Species detail): ensures `GET /stats/categories` without a window upon
+// entering Discover and on tab, range, visibility changes, or periodically
+// while open. `discoverCategories.ensure()` skips repeated requests while the
+// last good answer is younger than five minutes and asks again at once after
+// any failure so transient errors recover without leaving Discover.
 import { onMount, type Snippet, untrack } from "svelte";
 import { discoverCategories } from "#lib/discover/categories.svelte.ts";
 import { range } from "#lib/range/range.svelte.ts";

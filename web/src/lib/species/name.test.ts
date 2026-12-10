@@ -2,11 +2,12 @@ import { describe, expect, it } from "vitest";
 import { speciesDisplayName } from "./name.ts";
 
 describe("speciesDisplayName", () => {
-  it("keeps common and scientific names separate when both are distinct", () => {
+  it("keeps common and scientific names separate when both are distinct for an animal species", () => {
     expect(
       speciesDisplayName({
         common_name: "Eurasian Blackbird",
         scientific_name: "Turdus merula",
+        category: "bird",
       }),
     ).toEqual({
       primary: "Eurasian Blackbird",
@@ -15,11 +16,12 @@ describe("speciesDisplayName", () => {
     });
   });
 
-  it("shows a class without a common name once, set as a scientific name", () => {
+  it("shows a biological species without a common name once, set as a scientific name", () => {
     expect(
       speciesDisplayName({
         common_name: "Gryllus campestris",
         scientific_name: "Gryllus campestris",
+        category: "insect",
       }),
     ).toEqual({
       primary: "Gryllus campestris",
@@ -33,6 +35,7 @@ describe("speciesDisplayName", () => {
       speciesDisplayName({
         common_name: "   ",
         scientific_name: "Hyla arborea",
+        category: "amphibian",
       }),
     ).toEqual({
       primary: "Hyla arborea",
@@ -43,10 +46,35 @@ describe("speciesDisplayName", () => {
       speciesDisplayName({
         common_name: " Gryllus assimilis ",
         scientific_name: "Gryllus assimilis",
+        category: "insect",
       }),
     ).toEqual({
       primary: "Gryllus assimilis",
       scientificOnly: true,
+      secondary: null,
+    });
+  });
+
+  it("keeps a one-name entry upright while its category is unknown", () => {
+    expect(
+      speciesDisplayName({
+        common_name: "Engine",
+        scientific_name: "Engine",
+      }),
+    ).toEqual({
+      primary: "Engine",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(
+      speciesDisplayName({
+        common_name: "Power tools",
+        scientific_name: "Power tools",
+        category: null,
+      }),
+    ).toEqual({
+      primary: "Power tools",
+      scientificOnly: false,
       secondary: null,
     });
   });
@@ -79,6 +107,41 @@ describe("speciesDisplayName", () => {
     });
     expect(speciesDisplayName(tools)).toEqual({
       primary: "Power tools",
+      scientificOnly: false,
+      secondary: null,
+    });
+  });
+
+  it("omits the secondary English label on translated sound classes and while category is unknown", () => {
+    expect(
+      speciesDisplayName({
+        common_name: "Feuer",
+        scientific_name: "Fire",
+        category: "environment",
+      }),
+    ).toEqual({
+      primary: "Feuer",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(
+      speciesDisplayName({
+        common_name: "Feuerwaffe",
+        scientific_name: "Gun",
+        soundClass: true,
+      }),
+    ).toEqual({
+      primary: "Feuerwaffe",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(
+      speciesDisplayName({
+        common_name: "Feuer",
+        scientific_name: "Fire",
+      }),
+    ).toEqual({
+      primary: "Feuer",
       scientificOnly: false,
       secondary: null,
     });

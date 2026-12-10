@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { m } from "#lib/paraglide/messages.js";
 import {
   budgetPhaseLabel,
   isSpeciesCategory,
@@ -28,6 +30,18 @@ describe("the words for the contract's enums", () => {
     expect(speciesGroupLabel("other")).toBe("Other sounds");
     expect(isSpeciesCategory("amphibian")).toBe(true);
     expect(isSpeciesCategory("dragon")).toBe(false);
+  });
+
+  it("names the Discover group switch and inspector line Group / Gruppe", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(m.discover_group()).toBe("Group");
+      i18n.locale = "de";
+      expect(m.discover_group()).toBe("Gruppe");
+    } finally {
+      i18n.locale = previous;
+    }
   });
 
   it("shows a value the app does not know yet as it came", () => {
