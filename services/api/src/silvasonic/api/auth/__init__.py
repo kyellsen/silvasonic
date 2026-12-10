@@ -4,6 +4,8 @@ Part 1 provides all database-backed primitives below HTTP routing so routes and
 middleware in Part 2 compose them without duplicating security logic.
 """
 
+from silvasonic.api.auth.audit import record_audit, record_audit_sync, sanitize_changes
+from silvasonic.api.auth.credentials import change_user_password, reset_user_password
 from silvasonic.api.auth.crypto import (
     API_TOKEN_PREFIX,
     ARGON2_HASH_LEN,
@@ -27,6 +29,38 @@ from silvasonic.api.auth.crypto import (
     verify_password,
     verify_password_sync,
 )
+from silvasonic.api.auth.policy import (
+    ROLE_RANK,
+    SAFE_METHODS,
+    UNSAFE_METHODS,
+    VALID_TOKEN_SCOPES,
+    Principal,
+    authorize_principal,
+    min_role,
+    role_allows,
+)
+from silvasonic.api.auth.sessions import (
+    LAST_USED_TOUCH_INTERVAL,
+    SESSION_ABSOLUTE_TTL,
+    SESSION_IDLE_TTL,
+    create_session,
+    effective_session_expiry,
+    is_session_expired,
+    revoke_session,
+    revoke_user_sessions,
+    touch_session_last_used,
+    verify_session,
+)
+from silvasonic.api.auth.tokens import (
+    FLEET_AGENT_TOKEN_NAME,
+    create_personal_token,
+    issue_fleet_agent_token,
+    normalize_token_scopes,
+    revoke_api_token,
+    revoke_user_tokens,
+    touch_token_last_used,
+    verify_api_token,
+)
 
 __all__ = [
     "API_TOKEN_PREFIX",
@@ -36,18 +70,49 @@ __all__ = [
     "ARGON2_SALT_LEN",
     "ARGON2_TIME_COST",
     "COMMON_PASSWORDS",
+    "FLEET_AGENT_TOKEN_NAME",
+    "LAST_USED_TOUCH_INTERVAL",
     "PASSWORD_MAX_LENGTH",
     "PASSWORD_MIN_LENGTH",
+    "ROLE_RANK",
+    "SAFE_METHODS",
+    "SESSION_ABSOLUTE_TTL",
+    "SESSION_IDLE_TTL",
+    "UNSAFE_METHODS",
+    "VALID_TOKEN_SCOPES",
+    "Principal",
+    "authorize_principal",
+    "change_user_password",
     "constant_time_equal",
+    "create_personal_token",
+    "create_session",
+    "effective_session_expiry",
     "generate_api_token",
     "generate_device_id",
     "generate_session_token",
     "hash_password",
     "hash_password_sync",
     "hash_token",
+    "is_session_expired",
+    "issue_fleet_agent_token",
+    "min_role",
     "needs_rehash",
+    "normalize_token_scopes",
+    "record_audit",
+    "record_audit_sync",
+    "reset_user_password",
+    "revoke_api_token",
+    "revoke_session",
+    "revoke_user_sessions",
+    "revoke_user_tokens",
+    "role_allows",
+    "sanitize_changes",
+    "touch_session_last_used",
+    "touch_token_last_used",
     "validate_password_policy",
+    "verify_api_token",
     "verify_dummy_password",
     "verify_password",
     "verify_password_sync",
+    "verify_session",
 ]
