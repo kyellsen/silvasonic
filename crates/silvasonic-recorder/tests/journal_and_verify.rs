@@ -9,7 +9,8 @@ use silvasonic_recorder::contracts::{
 use silvasonic_recorder::ffi_flac::{parse_flac_header, FlacEncoder};
 use silvasonic_recorder::journal::{
     append_journal_entry, complete_last_run_journal, complete_last_run_journal_counted,
-    detect_inter_run_gap, journal_dir, reconcile_journal_for_segment, JournalOpenCounts,
+    detect_inter_run_gap, detect_inter_run_gap_counted, journal_dir, reconcile_journal_for_segment,
+    JournalOpenCounts,
 };
 use silvasonic_recorder::sha256::sha256_file;
 use silvasonic_recorder::verify::verify_paths;
@@ -1268,4 +1269,212 @@ fn r11_1b_live_append_trims_unterminated_crash_tail_before_append() {
     );
     assert_eq!(v.journal_entries_checked, 1);
     assert_eq!(v.unjournaled_files, 0);
+}
+
+#[test]
+fn r11_2a_utc_rollover_truncated_only_new_day_journal_completes_and_detects_gap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("r11-2a-ws");
+    setup_workspace(&ws);
+
+    // Day -2 (older run; must never be read).
+    let stem_old = "2026-12-08T12-00-00Z_1s_aaaa0000_00000000";
+    let p_old = ws.join(format!("data/raw/{stem_old}.flac"));
+    write_valid_flac(&p_old, 48_000, 1, 48_000, "2026-12-08T12:00:00Z");
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem_old.to_string(),
+            run_id: "aaaa0000".to_string(),
+            sequence: 0,
+            started_at: "2026-12-08T12:00:00Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p_old, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    // Day -1: beef0001 seq 0 journaled, seq 1 promoted across UTC midnight.
+    let stem0 = "2026-12-09T23-59-59Z_1s_beef0001_00000000";
+    let stem1 = "2026-12-10T00-00-00Z_1s_beef0001_00000001";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    let p1 = ws.join(format!("data/raw/{stem1}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 48_000, "2026-12-09T23:59:59Z");
+    write_valid_flac(&p1, 48_000, 1, 48_000, "2026-12-10T00:00:00Z");
+
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "beef0001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T23:59:59Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p0, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    // Power cut mid-write of the very first line in 2026-12-10's journal (0 complete lines).
+    let j10 = ws.join("journal/segments-2026-12-10.jsonl");
+    fs::write(
+        &j10,
+        r#"{"v":1,"segment":"2026-12-10T00-00-00Z_1s_beef0001_00000001""#,
+    )
+    .unwrap();
+
+    let gap_counts = JournalOpenCounts::default();
+    let new_start_ns = parse_rfc3339_utc_to_unix_ns("2026-12-10T00:00:10Z").unwrap();
+    let gap = detect_inter_run_gap_counted(&ws, new_start_ns, "cafe0002", Some(&gap_counts))
+        .expect("R11.2: detect_inter_run_gap must look one daily file back across UTC midnight");
+    assert_eq!(gap.previous_run_id, "beef0001");
+    assert_eq!(gap.previous_segment, stem0);
+    assert!((gap.lost_s - 10.0).abs() < 0.01, "lost_s={}", gap.lost_s);
+    assert_eq!(
+        gap_counts.journal_reads(),
+        2,
+        "R11.2: gap detection must read at most 2 daily journal files"
+    );
+
+    let comp_counts = JournalOpenCounts::default();
+    let summary =
+        complete_last_run_journal_counted(&ws, Some("cafe0002"), None, Some(&comp_counts)).unwrap();
+    assert_eq!(
+        summary.added, 1,
+        "R11.2: completion must backfill beef0001 seq 1 when today's journal has 0 complete lines"
+    );
+    assert_eq!(
+        comp_counts.journal_reads(),
+        2,
+        "R11.2: completion must read at most 2 daily journal files"
+    );
+    assert_eq!(comp_counts.audio_opens(), 1);
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "R11.2: verify must pass after UTC rollover completion: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, 3);
+    assert_eq!(v.unjournaled_files, 0);
+}
+
+#[test]
+fn r11_2b_utc_rollover_new_run_only_and_stops_at_one_file_back() {
+    // Part 1: newest journal holds only lines of the new run -> inter-run gap looks 1 file back.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws1 = tmp.path().join("r11-2b-new-run");
+    setup_workspace(&ws1);
+
+    let stem0 = "2026-12-09T23-59-59Z_1s_beef0001_00000000";
+    let p0 = ws1.join(format!("data/raw/{stem0}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 48_000, "2026-12-09T23:59:59Z");
+    append_journal_entry(
+        &ws1,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "beef0001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T23:59:59Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p0, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let stem_new = "2026-12-10T00-00-05Z_1s_cafe0002_00000000";
+    let p_new = ws1.join(format!("data/raw/{stem_new}.flac"));
+    write_valid_flac(&p_new, 48_000, 1, 48_000, "2026-12-10T00:00:05Z");
+    append_journal_entry(
+        &ws1,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem_new.to_string(),
+            run_id: "cafe0002".to_string(),
+            sequence: 0,
+            started_at: "2026-12-10T00:00:05Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p_new, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let counts1 = JournalOpenCounts::default();
+    let start_ns = parse_rfc3339_utc_to_unix_ns("2026-12-10T00:00:05Z").unwrap();
+    let gap = detect_inter_run_gap_counted(&ws1, start_ns, "cafe0002", Some(&counts1))
+        .expect("R11.2: gap detection must fall back 1 file when newest holds only new_run_id");
+    assert_eq!(gap.previous_run_id, "beef0001");
+    assert_eq!(counts1.journal_reads(), 2);
+
+    // Part 2: 2 empty newest files -> neither completion nor gap looks a 3rd file back.
+    let ws2 = tmp.path().join("r11-2b-bound");
+    setup_workspace(&ws2);
+    let stem_d2 = "2026-12-08T23-59-59Z_1s_aaaa0000_00000000";
+    let p_d2 = ws2.join(format!("data/raw/{stem_d2}.flac"));
+    write_valid_flac(&p_d2, 48_000, 1, 48_000, "2026-12-08T23:59:59Z");
+    append_journal_entry(
+        &ws2,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem_d2.to_string(),
+            run_id: "aaaa0000".to_string(),
+            sequence: 0,
+            started_at: "2026-12-08T23:59:59Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p_d2, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+    let stem_d2_next = "2026-12-09T00-00-00Z_1s_aaaa0000_00000001";
+    write_valid_flac(
+        &ws2.join(format!("data/raw/{stem_d2_next}.flac")),
+        48_000,
+        1,
+        48_000,
+        "2026-12-09T00:00:00Z",
+    );
+    fs::write(ws2.join("journal/segments-2026-12-09.jsonl"), "").unwrap();
+    fs::write(ws2.join("journal/segments-2026-12-10.jsonl"), "").unwrap();
+
+    let comp_counts = JournalOpenCounts::default();
+    let summary =
+        complete_last_run_journal_counted(&ws2, Some("cafe0002"), None, Some(&comp_counts))
+            .unwrap();
+    assert_eq!(summary.added, 0);
+    assert_eq!(
+        comp_counts.journal_reads(),
+        2,
+        "R11.2: completion must look at most 1 file back (never 3rd file)"
+    );
+
+    let gap_counts = JournalOpenCounts::default();
+    assert!(detect_inter_run_gap_counted(&ws2, start_ns, "cafe0002", Some(&gap_counts)).is_none());
+    assert_eq!(
+        gap_counts.journal_reads(),
+        2,
+        "R11.2: gap detection must look at most 1 file back (never 3rd file)"
+    );
 }
