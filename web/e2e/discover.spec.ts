@@ -463,6 +463,7 @@ test("a drag of the confidence slider reads the list once, when it lets go", asy
   const chosen = new URL(page.url()).searchParams.get("confidence");
   await expect(slider).toHaveValue(String(chosen));
   await expect(page.getByTestId("filter-confidence-value")).not.toHaveText("All");
+  await expect.poll(() => lists.length).toBeGreaterThan(before);
   // Some time for a late second request, which must not come.
   await page.waitForTimeout(600);
   expect(lists.slice(before)).toEqual([expect.stringContaining(`min_confidence=${chosen}`)]);

@@ -8,6 +8,8 @@
 //
 // Alternatively set SILVASONIC_API_TOKEN_FILE=/path/to/token. Raw tokens are
 // never accepted on the command line and are never printed.
+// Pass --out <dir> (or set SILVASONIC_RECORD_DIR) to write to another
+// directory instead of e2e/recorded/.
 //
 // A recording is a snapshot of one station's data; the tests read their
 // expectations from the recorded files, so recording again needs no new
@@ -28,45 +30,92 @@
 // detections, so that the filter for those has something to show. One small
 // spectrogram stands for every recording.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ORIGIN = process.env.SILVASONIC_API_ORIGIN ?? "http://127.0.0.1:8000";
-const DIR = new URL("./recorded/", import.meta.url);
+const DEFAULT_ORIGIN = "http://127.0.0.1:8000";
+const DEFAULT_DIR = fileURLToPath(new URL("./recorded", import.meta.url));
 const TOKEN_HINT = "--token-file <path> or SILVASONIC_API_TOKEN_FILE";
+const OUT_HINT = "--out <dir> or SILVASONIC_RECORD_DIR";
+const PRINTABLE_ASCII_TOKEN = /^[\x21-\x7e]+$/;
 
-function failAuth(message) {
-  console.error(`record: ${message}`);
-  process.exit(2);
+class RecordError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.exitCode = exitCode;
+  }
 }
 
-function parseTokenFile(argv, env) {
-  let cliPath = null;
+function exitUnexpected() {
+  console.error("record: unexpected error while recording Station API");
+  process.exit(1);
+}
+
+process.on("uncaughtException", exitUnexpected);
+process.on("unhandledRejection", exitUnexpected);
+
+function parseOptions(argv, env) {
+  let cliTokenFile = null;
+  let cliOutDir = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--token-file") {
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
-        failAuth(`--token-file requires a file path (use ${TOKEN_HINT})`);
+        throw new RecordError(`--token-file requires a file path (use ${TOKEN_HINT})`, 2);
       }
-      cliPath = next;
+      cliTokenFile = next;
       i += 1;
       continue;
     }
     if (arg.startsWith("--token-file=")) {
       const value = arg.slice("--token-file=".length);
       if (!value) {
-        failAuth(`--token-file requires a file path (use ${TOKEN_HINT})`);
+        throw new RecordError(`--token-file requires a file path (use ${TOKEN_HINT})`, 2);
       }
-      cliPath = value;
+      cliTokenFile = value;
+      continue;
+    }
+    if (arg === "--out") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new RecordError(`--out requires a directory path (use ${OUT_HINT})`, 2);
+      }
+      cliOutDir = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--out=")) {
+      const value = arg.slice("--out=".length);
+      if (!value) {
+        throw new RecordError(`--out requires a directory path (use ${OUT_HINT})`, 2);
+      }
+      cliOutDir = value;
       continue;
     }
     if (arg === "--token" || arg.startsWith("--token=")) {
-      failAuth(`raw tokens are not accepted as CLI flags; use ${TOKEN_HINT}`);
+      throw new RecordError(`raw tokens are not accepted as CLI flags; use ${TOKEN_HINT}`, 2);
     }
-    failAuth(`unexpected argument; only --token-file <path> is supported (or ${TOKEN_HINT})`);
+    throw new RecordError(
+      `unexpected argument; supported flags are --token-file <path> and --out <dir>`,
+      2,
+    );
   }
-  if (cliPath !== null) return cliPath;
-  const fromEnv = env.SILVASONIC_API_TOKEN_FILE?.trim();
-  return fromEnv ? fromEnv : null;
+
+  const envTokenFile = env.SILVASONIC_API_TOKEN_FILE?.trim() || null;
+  const envOutDir = env.SILVASONIC_RECORD_DIR?.trim() || null;
+  const tokenFile = cliTokenFile !== null ? cliTokenFile : envTokenFile;
+  const chosenOutDir = cliOutDir !== null ? cliOutDir : envOutDir;
+  const outDir = chosenOutDir !== null ? resolve(chosenOutDir) : DEFAULT_DIR;
+
+  let origin;
+  try {
+    origin = new URL(env.SILVASONIC_API_ORIGIN ?? DEFAULT_ORIGIN);
+  } catch {
+    throw new RecordError("SILVASONIC_API_ORIGIN is not a valid URL", 2);
+  }
+
+  return { tokenFile, outDir, origin };
 }
 
 async function loadToken(tokenFile) {
@@ -76,61 +125,50 @@ async function loadToken(tokenFile) {
     raw = await readFile(tokenFile, "utf8");
   } catch (error) {
     const code =
-      error && typeof error === "object" && "code" in error && typeof error.code === "string"
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      typeof error.code === "string" &&
+      /^[A-Z0-9_]+$/.test(error.code)
         ? error.code
         : "error";
-    failAuth(`could not read token file (${code}); supply a readable file via ${TOKEN_HINT}`);
+    throw new RecordError(
+      `could not read token file (${code}); supply a readable file via ${TOKEN_HINT}`,
+      2,
+    );
   }
-  const value = raw.trim();
+  const value = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
   if (!value) {
-    failAuth(`token file is empty; supply a non-empty token file via ${TOKEN_HINT}`);
+    throw new RecordError(`token file is empty; supply a Station API token via ${TOKEN_HINT}`, 2);
   }
   if (/[\r\n]/.test(value)) {
-    failAuth(`token file must contain a single-line token; check ${TOKEN_HINT}`);
+    throw new RecordError(
+      `token file does not hold a single-line token; supply a Station API token via ${TOKEN_HINT}`,
+      2,
+    );
+  }
+  if (!PRINTABLE_ASCII_TOKEN.test(value)) {
+    throw new RecordError(
+      `token file does not hold a valid token; supply a Station API token via ${TOKEN_HINT}`,
+      2,
+    );
   }
   return value;
 }
 
-const tokenFile = parseTokenFile(process.argv.slice(2), process.env);
-const token = await loadToken(tokenFile);
-const clock = JSON.parse(await readFile(new URL("./clock.json", import.meta.url), "utf8"));
-
-function requestHeaders(extra = {}) {
-  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
-}
-
-function handleUnauthorized(url) {
-  if (token) {
-    failAuth(`${url} answered 401; check the token configured via ${TOKEN_HINT}`);
+async function loadClock() {
+  try {
+    return JSON.parse(await readFile(new URL("./clock.json", import.meta.url), "utf8"));
+  } catch {
+    throw new RecordError("could not read e2e/clock.json", 1);
   }
-  failAuth(`${url} answered 401; supply a Station API token via ${TOKEN_HINT}`);
-}
-
-async function get(path, query = {}) {
-  const url = new URL(`/api/v1${path}`, ORIGIN);
-  for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
-  const response = await fetch(url, { headers: requestHeaders({ "Accept-Language": "en" }) });
-  if (response.status === 401) handleUnauthorized(url);
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
-  return response.json();
-}
-
-async function save(name, body) {
-  await writeFile(new URL(`${name}.json`, DIR), `${JSON.stringify(body, null, 2)}\n`);
-  console.log(`record: ${name}.json`);
-}
-
-async function getBytes(path, query = {}) {
-  const url = new URL(`/api/v1${path}`, ORIGIN);
-  for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
-  const response = await fetch(url, { headers: requestHeaders() });
-  if (response.status === 401) handleUnauthorized(url);
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
 }
 
 /** Two pages of recordings as one, newest first, each recording once. */
 function merged(...pages) {
+  if (pages.some((page) => !page || !Array.isArray(page.items))) {
+    throw new RecordError("unexpected API response shape for recordings", 1);
+  }
   const byId = new Map(pages.flatMap((page) => page.items).map((item) => [item.id, item]));
   const items = [...byId.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
   return { items, next_cursor: null };
@@ -141,68 +179,150 @@ function withoutDescription(species) {
 }
 
 function withoutDescriptions(page) {
+  if (!page || !Array.isArray(page.items)) {
+    throw new RecordError("unexpected API response shape for species", 1);
+  }
   return { ...page, items: page.items.map(withoutDescription) };
 }
 
-const info = await get("/info");
-const station = await get("/station");
+async function main() {
+  const { tokenFile, outDir, origin } = parseOptions(process.argv.slice(2), process.env);
+  const token = await loadToken(tokenFile);
+  const clock = await loadClock();
 
-await mkdir(DIR, { recursive: true });
-await save("info", info);
-await save("station", station);
-await save("microphones", await get("/microphones"));
-await save("storage", await get("/storage"));
-await save("settings", await get("/settings"));
-await save("categories", await get("/stats/categories"));
+  function requestHeaders(extra = {}) {
+    return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+  }
 
-for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
-  const timezone = clock.timezone;
-  await save(`summary.${name}`, await get("/stats/summary", { from, to }));
-  await save(
-    `detections.${name}`,
-    await get("/detections", { from, to, limit: 8, sort: "-started_at" }),
-  );
-  await save(
-    `species.${name}`,
-    withoutDescriptions(await get("/species", { from, to, limit: 6, sort: "-detection_count" })),
-  );
-  await save(
-    `timeline.${name}`,
-    await get("/stats/detections/timeline", { bucket, from, to, timezone }),
-  );
-  await save(`heatmap.${name}`, await get("/stats/detections/heatmap", { from, to, timezone }));
-  await save(
-    `recordings.${name}`,
-    merged(
-      await get("/recordings", { from, to, limit: 6, sort: "-started_at" }),
-      await get("/recordings", {
+  function handleUnauthorized(url) {
+    if (token) {
+      throw new RecordError(`${url} answered 401; check the token configured via ${TOKEN_HINT}`, 2);
+    }
+    throw new RecordError(`${url} answered 401; supply a Station API token via ${TOKEN_HINT}`, 2);
+  }
+
+  async function send(path, query = {}, extraHeaders = {}) {
+    const url = new URL(`/api/v1${path}`, origin);
+    for (const [name, value] of Object.entries(query)) url.searchParams.set(name, String(value));
+    let response;
+    try {
+      response = await fetch(url, { headers: requestHeaders(extraHeaders) });
+    } catch {
+      throw new RecordError(`request to ${url} failed`, 1);
+    }
+    if (response.status === 401) handleUnauthorized(url);
+    if (!response.ok) throw new RecordError(`${url} answered ${response.status}`, 1);
+    return { url, response };
+  }
+
+  async function get(path, query = {}) {
+    const { url, response } = await send(path, query, { "Accept-Language": "en" });
+    let text;
+    try {
+      text = await response.text();
+    } catch {
+      throw new RecordError(`reading response from ${url} failed`, 1);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new RecordError(`${url} did not return valid JSON`, 1);
+    }
+  }
+
+  async function getBytes(path, query = {}) {
+    const { url, response } = await send(path, query);
+    try {
+      return Buffer.from(await response.arrayBuffer());
+    } catch {
+      throw new RecordError(`reading response from ${url} failed`, 1);
+    }
+  }
+
+  /** Staged files written only once every request succeeds. */
+  const files = [];
+  function stageJson(name, body) {
+    files.push([`${name}.json`, `${JSON.stringify(body, null, 2)}\n`]);
+  }
+
+  stageJson("info", await get("/info"));
+  stageJson("station", await get("/station"));
+  stageJson("microphones", await get("/microphones"));
+  stageJson("storage", await get("/storage"));
+  stageJson("settings", await get("/settings"));
+  stageJson("categories", await get("/stats/categories"));
+
+  for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
+    const timezone = clock.timezone;
+    stageJson(`summary.${name}`, await get("/stats/summary", { from, to }));
+    stageJson(
+      `detections.${name}`,
+      await get("/detections", { from, to, limit: 8, sort: "-started_at" }),
+    );
+    stageJson(
+      `species.${name}`,
+      withoutDescriptions(await get("/species", { from, to, limit: 6, sort: "-detection_count" })),
+    );
+    stageJson(
+      `timeline.${name}`,
+      await get("/stats/detections/timeline", { bucket, from, to, timezone }),
+    );
+    stageJson(`heatmap.${name}`, await get("/stats/detections/heatmap", { from, to, timezone }));
+    stageJson(
+      `recordings.${name}`,
+      merged(
+        await get("/recordings", { from, to, limit: 6, sort: "-started_at" }),
+        await get("/recordings", {
+          from,
+          to,
+          limit: 4,
+          sort: "-started_at",
+          has_detections: true,
+        }),
+      ),
+    );
+    stageJson(
+      `coverage.${name}`,
+      await get("/stats/recordings/coverage", {
+        bucket: bucket === "hour" ? "hour" : "day",
         from,
         to,
-        limit: 4,
-        sort: "-started_at",
-        has_detections: true,
+        timezone,
       }),
-    ),
-  );
-  await save(
-    `coverage.${name}`,
-    await get("/stats/recordings/coverage", {
-      bucket: bucket === "hour" ? "hour" : "day",
-      from,
-      to,
-      timezone,
-    }),
-  );
+    );
+  }
+
+  const { from, to } = clock.ranges.season;
+  const topSpecies = await get("/species", { from, to, limit: 1, sort: "-detection_count" });
+  const most = Array.isArray(topSpecies?.items) ? topSpecies.items[0] : undefined;
+  if (most) stageJson("species.portrait", withoutDescription(await get(`/species/${most.id}`)));
+
+  const latestRecordings = await get("/recordings", { from, to, limit: 1, deleted: "exclude" });
+  const audible = Array.isArray(latestRecordings?.items) ? latestRecordings.items[0] : undefined;
+  if (audible) {
+    files.push([
+      "spectrogram.png",
+      await getBytes(`/recordings/${audible.id}/spectrogram`, { width: 300, height: 100 }),
+    ]);
+  }
+
+  try {
+    await mkdir(outDir, { recursive: true });
+    for (const [fileName, content] of files) {
+      await writeFile(join(outDir, fileName), content);
+      console.log(`record: ${fileName}`);
+    }
+  } catch {
+    throw new RecordError(`could not write recorded files to ${outDir}`, 1);
+  }
 }
 
-const { from, to } = clock.ranges.season;
-const most = (await get("/species", { from, to, limit: 1, sort: "-detection_count" })).items[0];
-if (most) await save("species.portrait", withoutDescription(await get(`/species/${most.id}`)));
-const audible = (await get("/recordings", { from, to, limit: 1, deleted: "exclude" })).items[0];
-if (audible) {
-  await writeFile(
-    new URL("spectrogram.png", DIR),
-    await getBytes(`/recordings/${audible.id}/spectrogram`, { width: 300, height: 100 }),
-  );
-  console.log("record: spectrogram.png");
+try {
+  await main();
+} catch (error) {
+  if (error instanceof RecordError) {
+    console.error(`record: ${error.message}`);
+    process.exit(error.exitCode);
+  }
+  exitUnexpected();
 }

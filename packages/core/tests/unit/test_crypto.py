@@ -6,6 +6,8 @@ missing env var, and key generation.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -92,3 +94,137 @@ class TestValuesOfEarlierReleases:
         """The same token refuses another key, as before."""
         with pytest.raises(InvalidToken):
             decrypt_value(_EARLIER_VALUE, Fernet.generate_key())
+
+
+@pytest.mark.unit
+class TestLoadCredentialEncryptionKey:
+    """Systemd LoadCredential=encryption-key support (ADR-0042 §2.4, Ruling E-4)."""
+
+    def test_credentials_directory_file_strips_newline_and_takes_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cred_key = generate_key()
+        env_key = generate_key()
+        (tmp_path / "encryption-key").write_text(f"{cred_key}\n", encoding="utf-8")
+
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+        monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", env_key)
+
+        loaded = load_encryption_key()
+        assert loaded == cred_key.encode("utf-8")
+        token = encrypt_value("cloud-pass", loaded)
+        assert decrypt_value(token, loaded) == "cloud-pass"
+        with pytest.raises(InvalidToken):
+            decrypt_value(token, env_key.encode("utf-8"))
+
+    def test_falls_back_to_env_when_credentials_directory_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_key = generate_key()
+        monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+        monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", f"  {env_key}\n")
+
+        assert load_encryption_key() == env_key.encode("utf-8")
+
+    def test_falls_back_to_env_when_credential_file_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_key = generate_key()
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+        monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", env_key)
+
+        assert load_encryption_key() == env_key.encode("utf-8")
+
+    def test_falls_back_to_env_when_credential_file_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_key = generate_key()
+        (tmp_path / "encryption-key").write_text("   \n", encoding="utf-8")
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+        monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", env_key)
+
+        assert load_encryption_key() == env_key.encode("utf-8")
+
+    def test_missing_in_both_sources_names_both_sources(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+        monkeypatch.delenv("SILVASONIC_ENCRYPTION_KEY", raising=False)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            load_encryption_key()
+        message = str(exc_info.value)
+        assert "CREDENTIALS_DIRECTORY/encryption-key" in message
+        assert "SILVASONIC_ENCRYPTION_KEY" in message
+
+    def test_empty_credential_file_and_missing_env_raises_without_leaking(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "encryption-key").write_text("\n  \n", encoding="utf-8")
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+        monkeypatch.delenv("SILVASONIC_ENCRYPTION_KEY", raising=False)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            load_encryption_key()
+        message = str(exc_info.value)
+        assert "CREDENTIALS_DIRECTORY/encryption-key" in message
+        assert "SILVASONIC_ENCRYPTION_KEY" in message
+
+    def test_invalid_utf8_credential_raises_without_leaking_contents(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sentinel = "SUPER_SECRET_CREDENTIAL_MARKER"
+        (tmp_path / "encryption-key").write_bytes(b"\x80\xff" + sentinel.encode("ascii"))
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+        monkeypatch.delenv("SILVASONIC_ENCRYPTION_KEY", raising=False)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            load_encryption_key()
+        message = str(exc_info.value)
+        assert "CREDENTIALS_DIRECTORY/encryption-key" in message
+        assert sentinel not in message
+        assert "\\x80" not in message
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__suppress_context__ is True
+
+    def test_unreadable_credential_file_raises_runtime_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "encryption-key").write_text(generate_key(), encoding="utf-8")
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+        monkeypatch.delenv("SILVASONIC_ENCRYPTION_KEY", raising=False)
+
+        with (
+            patch.object(Path, "read_text", side_effect=PermissionError("permission denied")),
+            pytest.raises(RuntimeError, match="CREDENTIALS_DIRECTORY/encryption-key"),
+        ):
+            load_encryption_key()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory mode 0o000")
+    def test_unsearchable_credentials_directory_raises_instead_of_falling_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Mode 0o000 CREDENTIALS_DIRECTORY must raise RuntimeError, not fall back (L7)."""
+        cred_dir = tmp_path / "creds"
+        cred_dir.mkdir()
+        (cred_dir / "encryption-key").write_text(generate_key(), encoding="utf-8")
+        cred_dir.chmod(0o000)
+        try:
+            monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
+            monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", generate_key())
+            with pytest.raises(RuntimeError, match="CREDENTIALS_DIRECTORY/encryption-key"):
+                load_encryption_key()
+        finally:
+            cred_dir.chmod(0o700)
+
+    def test_non_directory_credentials_path_raises_instead_of_falling_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A file at CREDENTIALS_DIRECTORY raises RuntimeError instead of falling back (L7)."""
+        not_a_dir = tmp_path / "not-a-dir"
+        not_a_dir.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(not_a_dir))
+        monkeypatch.setenv("SILVASONIC_ENCRYPTION_KEY", generate_key())
+
+        with pytest.raises(RuntimeError, match="CREDENTIALS_DIRECTORY/encryption-key"):
+            load_encryption_key()

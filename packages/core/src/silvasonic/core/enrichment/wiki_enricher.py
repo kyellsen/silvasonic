@@ -58,7 +58,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import structlog
 from silvasonic.core.database.models.species import Species
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.schemas.species import NON_SPECIES_CATEGORIES, is_species
 from sqlalchemy import select, update
 
@@ -643,9 +643,10 @@ async def _fetch_picture(
 async def labels_to_enrich(analyzer: str) -> list[str]:
     """Labels of the analyzer's species that still lack a description or a picture.
 
-    One short read.  Sound classes that are not species are left out.
+    One short snapshot read (no write lock).  Sound classes that are not
+    species are left out.
     """
-    async with get_session() as session:
+    async with get_read_session() as session:
         rows = (
             await session.execute(
                 select(Species.label, Species.descriptions, Species.image_path)
@@ -674,7 +675,8 @@ async def enrich_if_needed(
     workspace_dir: Path,
     *,
     analyzer: str,
-    species_id_of: SpeciesIdOf,
+    species_id_of: SpeciesIdOf | None = None,
+    species_id: str | None = None,
     force: bool = False,
 ) -> WikiEnrichmentResult:
     """Fetch Wikipedia data for a species if not already cached.
@@ -696,7 +698,10 @@ async def enrich_if_needed(
             'Turdus merula_Eurasian Blackbird', 'Pipistrellus pipistrellus')
         workspace_dir: Absolute path to the analyzer's workspace (/data/birdnet)
         analyzer: Analyzer the label belongs to ('birdnet', 'bats')
-        species_id_of: The analyzer's mapping of a label to its ``species.id``
+        species_id_of: Optional mapping of a label to its ``species.id``
+            (used by legacy per-analyzer worker tasks). When omitted along with
+            *species_id*, the row is looked up directly by ``(analyzer, label)``.
+        species_id: Optional explicit ``species.id`` to look up directly.
         force: If True, re-fetch even if cached, skipped or looked up recently
 
     Returns:
@@ -709,16 +714,21 @@ async def enrich_if_needed(
             Commons or the picture failed, their descriptions are written
             first; otherwise nothing is written.
     """
+    if species_id is not None:
+        lookup_filter = Species.id == species_id
+    elif species_id_of is not None:
+        # By id, not by label: another label set may spell the
+        # common name of the same species differently
+        lookup_filter = Species.id == species_id_of(label)
+    else:
+        lookup_filter = Species.label == label
+
     # 1. Read the species row; the session closes before any network call
     async with get_session() as session:
         species = (
             (
                 await session.execute(
-                    # By id, not by label: another label set may spell the
-                    # common name of the same species differently
-                    select(Species).where(
-                        Species.analyzer == analyzer, Species.id == species_id_of(label)
-                    )
+                    select(Species).where(Species.analyzer == analyzer, lookup_filter)
                 )
             )
             .scalars()

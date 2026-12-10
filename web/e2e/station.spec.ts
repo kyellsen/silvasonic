@@ -1024,9 +1024,9 @@ test("stopping or changing an active microphone asks for confirmation before pat
   // Re-enabling does not stop recording and needs no confirmation.
   await form.getByTestId("microphone-enabled").check();
   await form.getByTestId("microphone-save").click();
+  await expect.poll(() => patches.length).toBe(2);
   await expect(page.getByTestId("confirm")).toHaveCount(0);
   await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
-  expect(patches).toHaveLength(2);
 
   // (b1) Switching enrolment away from enrolled asks before sending PATCH.
   await form.getByTestId("microphone-enrollment").selectOption("pending");
@@ -1047,9 +1047,9 @@ test("stopping or changing an active microphone asks for confirmation before pat
   // Re-enrol so the microphone is active again.
   await form.getByTestId("microphone-enrollment").selectOption("enrolled");
   await form.getByTestId("microphone-save").click();
+  await expect.poll(() => patches.length).toBe(4);
   await expect(page.getByTestId("confirm")).toHaveCount(0);
   await expect(form.getByTestId("microphone-notice")).toHaveText("Saved.");
-  expect(patches).toHaveLength(4);
 
   // (b2) Changing the profile on an active microphone guides the operator locally (0 PATCHes).
   await form.getByTestId("microphone-profile").selectOption("audiomoth-48k");
