@@ -892,22 +892,30 @@ pub fn spawn_heartbeat_thread(
         // monotonic clock underflow panic on freshly booted systems.
         let mut last: Option<Instant> = None;
 
-        while !stop.load(Ordering::Relaxed) {
+        let mut emit_once = || {
+            let res = collector.collect();
+            let payload = health.heartbeat_json(&instance_id, interval_s, &stats, res);
+            if let Some(ref rt) = runtime_path {
+                let _ = write_status_file(rt, &instance_id, &payload);
+            }
+            if let Some(ref url) = redis_url {
+                if let Ok(json_str) = serde_json::to_string(&payload) {
+                    publish_redis_heartbeat(url, &instance_id, &json_str, ttl_s);
+                }
+            }
+        };
+
+        while !stop.load(Ordering::Acquire) {
             if last.is_none_or(|t| t.elapsed() >= interval) {
                 last = Some(Instant::now());
-                let res = collector.collect();
-                let payload = health.heartbeat_json(&instance_id, interval_s, &stats, res);
-                if let Some(ref rt) = runtime_path {
-                    let _ = write_status_file(rt, &instance_id, &payload);
-                }
-                if let Some(ref url) = redis_url {
-                    if let Ok(json_str) = serde_json::to_string(&payload) {
-                        publish_redis_heartbeat(url, &instance_id, &json_str, ttl_s);
-                    }
-                }
+                emit_once();
             }
             thread::sleep(step);
         }
+
+        // Flush one final snapshot on exit so fatal watchdog give-up (and final
+        // counters) always reach `status.json` and Redis before termination (rev3-F2).
+        emit_once();
     })
 }
 

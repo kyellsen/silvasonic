@@ -199,7 +199,7 @@ fn main() -> ExitCode {
         Err(_) => ExitCode::FAILURE,
     };
 
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
     sd_notify("STOPPING=1");
     stats.emit_final_summary();
     let _ = hb_handle.join();
