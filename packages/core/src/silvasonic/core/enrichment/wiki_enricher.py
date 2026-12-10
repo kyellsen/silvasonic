@@ -58,7 +58,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import structlog
 from silvasonic.core.database.models.species import Species
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.schemas.species import NON_SPECIES_CATEGORIES, is_species
 from sqlalchemy import select, update
 
@@ -643,9 +643,10 @@ async def _fetch_picture(
 async def labels_to_enrich(analyzer: str) -> list[str]:
     """Labels of the analyzer's species that still lack a description or a picture.
 
-    One short read.  Sound classes that are not species are left out.
+    One short snapshot read (no write lock).  Sound classes that are not
+    species are left out.
     """
-    async with get_session() as session:
+    async with get_read_session() as session:
         rows = (
             await session.execute(
                 select(Species.label, Species.descriptions, Species.image_path)
