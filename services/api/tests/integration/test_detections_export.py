@@ -284,13 +284,87 @@ class TestDetectionsExport:
     async def test_ndjson_rows_are_the_listed_detections(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
-        """Each line is the detection exactly as ``GET /detections`` lists it."""
+        """Each line is the listed detection with ``category`` and ``validation`` appended."""
         await _rows(station)
         response = await client.get(EXPORT, params={"format": "ndjson"})
         assert response.status_code == 200, response.text
         lines = [json.loads(line) for line in response.content.decode().splitlines()]
         listed = await client.get("/api/v1/detections", params={"sort": "started_at"})
-        assert lines == listed.json()["items"]
+        expected = [
+            {
+                **item,
+                "category": "bat" if item["species_id"] == "myotis-daubentonii" else "bird",
+                "validation": (
+                    "unvalidated" if item["species_id"] == "myotis-daubentonii" else "benchmarked"
+                ),
+            }
+            for item in listed.json()["items"]
+        ]
+        assert lines == expected
+        for line in lines:
+            assert list(line)[-2:] == ["category", "validation"]
+
+    async def test_category_and_validation_in_csv_and_ndjson(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """CSV and NDJSON append category and validation for bird and unvalidated categories."""
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        cricket = species("Gryllus campestris", {"en": "Field Cricket"}, category="insect")
+        engine = species(
+            "Engine", {"en": "Engine"}, category="environment", record_type="sound_class"
+        )
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird, cricket, engine)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0, 0.9),
+            detection(rec, cricket, 2.0, 0.8),
+            detection(rec, engine, 3.0, 0.7),
+        )
+
+        csv_response = await client.get(EXPORT, params={"format": "csv"})
+        assert csv_response.status_code == 200, csv_response.text
+        raw_rows = list(csv.reader(io.StringIO(csv_response.content.decode(), newline="")))
+        assert raw_rows[0] == [
+            "id",
+            "started_at",
+            "ended_at",
+            "offset_s",
+            "recording_id",
+            "microphone_id",
+            "species_id",
+            "scientific_name",
+            "common_name",
+            "confidence",
+            "analyzer",
+            "model_version",
+            "clock_synced",
+            "clip_url",
+            "review_state",
+            "corrected_species_id",
+            "review_note",
+            "reviewed_at",
+            "category",
+            "validation",
+        ]
+        csv_records = _csv(csv_response)
+        assert [(r["species_id"], r["category"], r["validation"]) for r in csv_records] == [
+            ("turdus-merula", "bird", "benchmarked"),
+            ("gryllus-campestris", "insect", "unvalidated"),
+            ("engine", "environment", "unvalidated"),
+        ]
+
+        ndjson_response = await client.get(EXPORT, params={"format": "ndjson"})
+        assert ndjson_response.status_code == 200, ndjson_response.text
+        ndjson_records = [
+            json.loads(line) for line in ndjson_response.content.decode().splitlines()
+        ]
+        assert [(r["species_id"], r["category"], r["validation"]) for r in ndjson_records] == [
+            ("turdus-merula", "bird", "benchmarked"),
+            ("gryllus-campestris", "insect", "unvalidated"),
+            ("engine", "environment", "unvalidated"),
+        ]
 
     @pytest.mark.parametrize(
         "params",

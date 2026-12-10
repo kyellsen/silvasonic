@@ -263,9 +263,10 @@ class TestProcessorResilience:
                 network=system_network,
             )
 
-            # Produce WAVs
+            # Produce WAVs; wait_for_wavs watches recordings_root (including .buffer/),
+            # so stop gracefully to flush in-progress segments into data/ before indexing.
             wait_for_wavs(recordings_root, min_count=2, timeout=30)
-            podman_stop_rm(recorder_name)
+            podman_stop_rm(recorder_name, graceful=True)
 
             # Start Processor to index them
             podman_run(
@@ -499,8 +500,9 @@ class TestProcessorResilience:
             # Wait for WAVs to be produced
             wait_for_wavs(device_workspace, min_count=2, timeout=30)
 
-            # Stop Recorder BEFORE measuring baseline
-            podman_stop_rm(recorder_name)
+            # Stop Recorder gracefully BEFORE measuring baseline so .buffer/ segments
+            # are promoted into data/ where panic_filesystem_fallback operates.
+            podman_stop_rm(recorder_name, graceful=True)
             time.sleep(2)
 
             # Count WAV files on disk (baseline — no new files will appear)

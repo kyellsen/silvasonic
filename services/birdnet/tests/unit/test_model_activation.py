@@ -10,6 +10,7 @@ than the Recorder's 48 kHz hears the same audio, resampled.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import weakref
 from collections.abc import Callable
@@ -639,13 +640,14 @@ class TestLockedDatabaseAtRegistration:
         service: BirdNETService,
         model_runtime: SimpleNamespace,
         model_registration: AsyncMock,
-        loop_sleep: Callable[..., AsyncMock],
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """No fallback, no hold: the same model is registered once the database answers."""
         service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         model_registration.side_effect = [LOCKED, None]
 
-        sleep = loop_sleep(service)
+        # Wait #1 is the registration retry; wait #2 (the idle poll) ends the loop
+        wait = loop_wait(service, shutdown_after=2)
         with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
             await service.run()
 
@@ -656,14 +658,17 @@ class TestLockedDatabaseAtRegistration:
             BIRDNET_PLUS_V3_0_10K_BNL,
             BIRDNET_PLUS_V3_0_10K_BNL,
         ]
-        assert sleep.await_args_list[0].args[0] == service.env_settings.DB_RETRY_INTERVAL_S
+        assert wait.await_args_list[0].args == (
+            service._shutdown_event,
+            service.env_settings.DB_RETRY_INTERVAL_S,
+        )
 
     async def test_a_switch_is_not_failed_by_a_locked_database(
         self,
         service: BirdNETService,
         model_runtime: SimpleNamespace,
         model_registration: AsyncMock,
-        loop_sleep: Callable[..., AsyncMock],
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """The new model is registered after the wait and runs; nothing is marked failed."""
         old, new = MagicMock(name="v24"), MagicMock(name="bnl")
@@ -671,26 +676,72 @@ class TestLockedDatabaseAtRegistration:
         model_registration.side_effect = [None, LOCKED, None]
 
         # The second recording's claim ends the loop; the wait must not
-        sleep = loop_sleep(service, shutdown_after=2)
+        wait = loop_wait(service, shutdown_after=2)
         process, _ = await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
 
         assert [c.args[2] for c in process.call_args_list] == [old, new]
         assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
         assert service.failed_model is None
-        sleep.assert_awaited_once_with(service.env_settings.DB_RETRY_INTERVAL_S)
+        wait.assert_awaited_once_with(
+            service._shutdown_event, service.env_settings.DB_RETRY_INTERVAL_S
+        )
+
+    async def test_shutdown_during_switch_registration_retry_exits_cleanly(
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        model_registration: AsyncMock,
+    ) -> None:
+        """Shutdown during a switch's DB retry wait ends run() without failing the model."""
+        service.env_settings.DB_RETRY_INTERVAL_S = 30.0
+        switch_locked = asyncio.Event()
+        calls = 0
+
+        async def register(_model: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                switch_locked.set()
+                raise LOCKED
+
+        model_registration.side_effect = register
+
+        async def run_switch() -> None:
+            await _run_two_recordings(service, "birdnet-plus-3.0-10k-bnl")
+
+        with patch("silvasonic.birdnet.service.log") as log:
+            task = asyncio.create_task(run_switch())
+            try:
+                await asyncio.wait_for(switch_locked.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+                assert not task.done(), "run() should wait to retry the switch registration"
+                service._shutdown_event.set()
+                await asyncio.wait_for(task, timeout=0.5)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+        assert service.failed_model is None
+        error_events = [call.args[0] for call in log.error.call_args_list]
+        assert "birdnet.model_change_failed" not in error_events
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert birdnet["details"] == "database_unavailable"
 
     async def test_a_fault_of_the_code_is_not_retried(
         self,
         service: BirdNETService,
         model_runtime: SimpleNamespace,
         model_registration: AsyncMock,
-        loop_sleep: Callable[..., AsyncMock],
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """A TypeError is no locked database: the model counts as failed, V2.4 runs."""
         service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         model_registration.side_effect = [TypeError("model_row() got 3 arguments"), None]
 
-        loop_sleep(service)
+        loop_wait(service)
         with patch.object(service, "_claim_next_recording", new=AsyncMock(side_effect=budgeted())):
             await service.run()
 

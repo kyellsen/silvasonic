@@ -282,6 +282,10 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/stats/summary", {"from": "2026-11-09T00:00:00Z", "to": "2026-11-10T00:00:00Z"}, none
     yield "/stats/summary", {"min_confidence": 0.5}, none
     yield "/stats/summary", {"category": "bird,bat"}, none
+    yield "/stats/categories", {}, none
+    yield "/stats/categories", {"from": "2026-11-09T00:00:00Z", "to": "2026-11-10T00:00:00Z"}, none
+    yield "/stats/categories", {"min_confidence": 0.5}, none
+    yield "/stats/categories", {"min_confidence": 0.55}, none
     yield "/stats/detections/timeline", {"bucket": "day", "timezone": "Europe/Berlin"}, none
     yield "/stats/detections/timeline", {"bucket": "hour"}, none
     yield "/stats/detections/timeline", {}, none

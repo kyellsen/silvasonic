@@ -104,14 +104,26 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
 
     # Mock OS Path existence check so they process the fake recordings
     with patch("silvasonic.birdnet.service.Path.exists", return_value=True):
+        started = 0
+        both_started = asyncio.Event()
+        finished = 0
+        both_finished = asyncio.Event()
+        claimed_ids: list[Any] = []
+        real_finish = BirdNETService._finish_recording
+
         # Mock the entire _process_recording function strictly to return 1 dummy Detection
         async def mock_process(
             self: Any, recording: Recording, *args: list[Any], **kwargs: dict[str, Any]
         ) -> list[Detection]:
+            nonlocal started
             from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 
-            # Simulate processing time
-            await asyncio.sleep(0.1)
+            # Hold the first worker until the second has also claimed a recording
+            claimed_ids.append(recording.id)
+            started += 1
+            if started >= 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=2.0)
             details = BirdnetDetectionDetails(
                 sensitivity=1.0,
                 overlap_s=0.0,
@@ -134,20 +146,31 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
                 )
             ]
 
+        async def track_finish(self: BirdNETService, *args: Any, **kwargs: Any) -> None:
+            nonlocal finished
+            await real_finish(self, *args, **kwargs)
+            finished += 1
+            if finished >= 2:
+                both_finished.set()
+
         with (
             patch.object(BirdNETService, "_process_recording", new=mock_process),
+            patch.object(BirdNETService, "_finish_recording", new=track_finish),
             patch.object(BirdNETService, "_get_allowed_species_mask", return_value=(None, False)),
             patch("builtins.open"),
         ):
             task1 = asyncio.create_task(w1.run())
             task2 = asyncio.create_task(w2.run())
 
-            # Wait long enough for both to do 1 iteration of the sleep(0.1) mock
-            await asyncio.sleep(0.5)
+            try:
+                await asyncio.wait_for(both_finished.wait(), timeout=5.0)
+            finally:
+                w1._shutdown_event.set()
+                w2._shutdown_event.set()
+                await asyncio.gather(task1, task2)
 
-            w1._shutdown_event.set()
-            w2._shutdown_event.set()
-            await asyncio.gather(task1, task2)
+    assert len(claimed_ids) == 2, f"Expected 2 claims, got {len(claimed_ids)}"
+    assert len(set(claimed_ids)) == 2, "Concurrent workers claimed the same recording"
 
     # Verification: Both recordings must be done, exactly 2 detections inserted
     async with get_session() as session:
@@ -259,20 +282,30 @@ async def test_worker_resolves_relative_db_paths(
     await svc.load_config()
 
     # Run one iteration with real path resolution but mocked inference
+    finished = asyncio.Event()
+    real_finish = svc._finish_recording
+
     async def mock_process(
         self: Any, recording: Recording, *args: list[Any], **kwargs: dict[str, Any]
     ) -> list[Detection]:
         return []
 
+    async def finish_and_signal(*args: Any, **kwargs: Any) -> None:
+        await real_finish(*args, **kwargs)
+        finished.set()
+
     with (
         patch.object(BirdNETService, "_process_recording", new=mock_process),
+        patch.object(svc, "_finish_recording", side_effect=finish_and_signal),
         patch.object(BirdNETService, "_get_allowed_species_mask", return_value=(None, False)),
         patch("builtins.open"),
     ):
         task = asyncio.create_task(svc.run())
-        await asyncio.sleep(0.5)
-        svc._shutdown_event.set()
-        await task
+        try:
+            await asyncio.wait_for(finished.wait(), timeout=5.0)
+        finally:
+            svc._shutdown_event.set()
+            await task
 
     # Verify: recording was processed, NOT marked as failed for a missing file
     async with get_session() as session:
