@@ -397,6 +397,11 @@ impl SessionFatal {
         self.exit_notify.1.notify_all();
     }
 
+    fn wake_supervisor(&self) {
+        let _g = self.exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.exit_notify.1.notify_all();
+    }
+
     fn take(&self) -> Option<WriterError> {
         self.err.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -995,6 +1000,7 @@ struct StreamWriter {
     delay_injected: bool,
     injected_fault: Option<WriterFaultKind>,
     s24_scratch: Vec<i32>,
+    session_fatal: Arc<SessionFatal>,
     written_frames: Arc<AtomicU64>,
 }
 
@@ -1030,6 +1036,7 @@ impl StreamWriter {
             None
         };
         let mover_run_id = run_id.clone();
+        let writer_fatal = Arc::clone(&session_fatal);
         let on_complete: MoverCallback = Arc::new(move |ev| {
             let ready = match ev {
                 MoverEvent::Promoted {
@@ -1140,6 +1147,7 @@ impl StreamWriter {
             delay_injected: false,
             injected_fault,
             s24_scratch: Vec::new(),
+            session_fatal: writer_fatal,
             written_frames,
         })
     }
@@ -1307,8 +1315,14 @@ impl StreamWriter {
                 return Err(WriterError::stream(self.stream_name, err));
             }
             // R6: watchdog progress is what the writer writes, independent of promotion sync.
-            self.written_frames
+            // Wake the supervisor immediately on the first written frames so WATCHDOG=1 and
+            // off-capture-path background rescue/completion start without waiting for a poll tick.
+            let prev = self
+                .written_frames
                 .fetch_add(take_frames as u64, Ordering::Relaxed);
+            if prev == 0 && take_frames > 0 {
+                self.session_fatal.wake_supervisor();
+            }
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
@@ -1863,6 +1877,23 @@ pub(crate) fn run_pipeline_session_with_workspace(
 
     let (cap_finished, writer_finished) =
         wait_both_threads_until(&exit_notify, exit_deadline, global_stop, stopping_sent);
+
+    // If capture finished before the supervisor loop observed the writer's first frames
+    // (e.g. a fast oneshot session where `cap_done` woke the loop while the writer was still
+    // encoding its first chunk), still fire `on_capture_started` once frames were written.
+    if written_frames.load(Ordering::Relaxed) > 0
+        && !global_stop.is_some_and(|g| g.load(Ordering::Acquire))
+    {
+        if last_wd_ping.is_none() {
+            sd_notify("WATCHDOG=1");
+            if let Some(ref c) = supervisor_counts {
+                c.record_watchdog_ping();
+            }
+        }
+        if let Some(cb) = on_capture_started.take() {
+            cb(&run_id);
+        }
+    }
 
     let cap_res = if cap_finished {
         match cap_handle.join() {
