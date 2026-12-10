@@ -353,3 +353,16 @@ fn streaming_edge_chunk_sizes_and_group_borders_match_one_call() {
     assert_eq!(n, flac.len());
     assert_eq!(streamed.as_slice(), expected.as_slice());
 }
+
+#[test]
+fn with_capacity_samples_handles_extreme_hints_without_panicking() {
+    let samples = common::lcg_noise(4096, 99, 0.01);
+    let expected = mel_power(&samples).unwrap();
+
+    for hint in [0, 1, 4096, 10_000_000, usize::MAX / 2, usize::MAX] {
+        let mut stream = MelStream::with_capacity_samples(hint);
+        stream.add(&samples).unwrap();
+        let mel = stream.finish().unwrap();
+        assert_eq!(mel.as_slice(), expected.as_slice());
+    }
+}
