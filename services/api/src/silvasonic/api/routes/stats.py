@@ -308,8 +308,6 @@ def category_stats(rows: Sequence[tuple[str, str, int]]) -> list[v1.CategoryStat
     counts: dict[str, int] = defaultdict(int)
     species: dict[str, set[str]] = defaultdict(set)
     for category, species_id, count in rows:
-        if count <= 0:
-            continue
         counts[category] += count
         species[category].add(species_id)
     ordered = sorted(
