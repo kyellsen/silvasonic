@@ -39,7 +39,9 @@ from silvasonic.core.database.models.system import SettingsSection, User
 from silvasonic.core.database.schema import migrate, migrations
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas import api as v1
+from sqlalchemy import event as sa_event
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 T0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
@@ -669,37 +671,82 @@ class TestStationClaimAndRace:
         db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
         tmp_path: Path,
     ) -> None:
-        """A claim that rolls back inside BEGIN IMMEDIATE must NOT mark the code spent (C-1)."""
-        _, _, writers = db_pair
+        """A claim that aborts mid-BEGIN IMMEDIATE rolls back everything and does not spend code."""
+        db_path, engine, writers = db_pair
         code_path = tmp_path / "setup.code"
         code = create_setup_code_file(code_path)
 
-        # Invalid StationUpdate language fails inside BEGIN IMMEDIATE after admin+session flush.
-        with pytest.raises(ApiError) as exc:
-            await claim_station(
-                writers,
-                setup_code=code,
-                setup_code_path=code_path,
-                username="owner",
-                password="fake-rollback-pass-1234",
-                station_update=v1.StationUpdate(language="de"),
-                now=T0,
-            )
-        assert exc.value.status == 422
-
-        assert code_path.exists()
+        # Ensure schema exists on disk before installing the SQLite abort trigger.
         async with writers() as db:
+            assert await is_setup_required(db) is True
+
+        begin_immediates = 0
+
+        def _count_begin(
+            _conn: object,
+            _cursor: object,
+            statement: str,
+            _parameters: object,
+            _context: object,
+            _executemany: bool,
+        ) -> None:
+            nonlocal begin_immediates
+            if statement.strip().upper() == "BEGIN IMMEDIATE":
+                begin_immediates += 1
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER abort_setup_audit BEFORE INSERT ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'injected mid-tx failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        sa_event.listen(engine.sync_engine, "before_cursor_execute", _count_begin)
+        try:
+            # Trigger aborts inside BEGIN IMMEDIATE after User, AuthSession, SettingsSection
+            # and SpentSetupCode have been staged in the same transaction.
+            with pytest.raises(IntegrityError, match="injected mid-tx failure"):
+                await claim_station(
+                    writers,
+                    setup_code=code,
+                    setup_code_path=code_path,
+                    username="owner",
+                    password="fake-rollback-pass-1234",
+                    station_update=v1.StationUpdate(name="Will Roll Back"),
+                    now=T0,
+                )
+        finally:
+            sa_event.remove(engine.sync_engine, "before_cursor_execute", _count_begin)
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("DROP TRIGGER IF EXISTS abort_setup_audit")
+                con.commit()
+            finally:
+                con.close()
+
+        assert begin_immediates == 1
+        assert code_path.is_file()
+        async with writers() as db:
+            assert (await db.execute(select(User))).scalars().all() == []
+            assert (await db.execute(select(AuthSession))).scalars().all() == []
+            assert (await db.execute(select(SpentSetupCode))).scalars().all() == []
+            assert (await db.execute(select(AuditLog))).scalars().all() == []
+            assert await db.get(SettingsSection, "station") is None
             status = await get_setup_status(db, code_path)
             assert status.setup_required is True
             assert status.code_state is SetupCodeState.READY
 
-        # Same code must still claim cleanly once valid inputs are sent.
+        # Same code must still claim cleanly once the transaction can commit.
         claimed = await claim_station(
             writers,
             setup_code=code,
             setup_code_path=code_path,
             username="owner",
             password="fake-rollback-pass-1234",
+            station_update=v1.StationUpdate(name="Committed Station"),
             now=T0,
         )
         assert claimed.user.username == "owner"
