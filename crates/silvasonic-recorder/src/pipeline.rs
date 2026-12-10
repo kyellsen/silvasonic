@@ -2351,4 +2351,87 @@ mod tests {
             "A-2 / Finding 2: CloseReason::FinalPartial must NOT scan .buffer/pending_sync/ on exit drain"
         );
     }
+
+    #[test]
+    fn finding7_on_capture_started_fires_only_after_first_frame_captured() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        // Part 1: When capture stalls before delivering any audio frames (`captured_frames == 0`),
+        // `on_capture_started` MUST NOT fire.
+        let stall_flag = tmp.path().join("stall.flag");
+        std::fs::write(&stall_flag, "1").unwrap();
+        let cfg_stall = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            mock_source: true,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 1,
+            raw_enabled: true,
+            processed_enabled: false,
+            stall_timeout_s: 0.25,
+            stall_file: Some(stall_flag),
+            ..Default::default()
+        };
+        let status = StatusTracker::new("mic-f7-stall".to_string(), 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let fired_on_stall = Arc::new(AtomicBool::new(false));
+        let f_cb = Arc::clone(&fired_on_stall);
+        let outcome = run_pipeline_session(
+            &cfg_stall,
+            &status,
+            &stats,
+            &stop,
+            None,
+            None,
+            Some(Box::new(move || {
+                f_cb.store(true, Ordering::Release);
+            })),
+            None,
+            None,
+            &[],
+        );
+        assert!(matches!(outcome, PipelineOutcome::Stall(_)));
+        assert!(
+            !fired_on_stall.load(Ordering::Acquire),
+            "Finding 7: on_capture_started must NOT fire before any audio frame is captured"
+        );
+
+        // Part 2: When capture delivers real frames, `on_capture_started` fires cleanly.
+        let cfg_ok = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            mock_source: true,
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 1,
+            oneshot_segments: Some(1),
+            raw_enabled: true,
+            processed_enabled: false,
+            ..Default::default()
+        };
+        let fired_on_ok = Arc::new(AtomicBool::new(false));
+        let ok_cb = Arc::clone(&fired_on_ok);
+        let outcome_ok = run_pipeline_session(
+            &cfg_ok,
+            &status,
+            &stats,
+            &stop,
+            None,
+            None,
+            Some(Box::new(move || {
+                ok_cb.store(true, Ordering::Release);
+            })),
+            None,
+            None,
+            &[],
+        );
+        assert!(outcome_ok.is_ok(), "normal capture failed: {outcome_ok:?}");
+        assert!(
+            fired_on_ok.load(Ordering::Acquire),
+            "Finding 7: on_capture_started must fire once capture delivers audio frames"
+        );
+    }
 }
