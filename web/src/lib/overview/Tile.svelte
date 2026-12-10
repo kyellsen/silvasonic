@@ -4,6 +4,9 @@
 import type { Snippet } from "svelte";
 import Chip from "#lib/components/Chip.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { rangeLabel } from "#lib/range/label.ts";
+import { range } from "#lib/range/range.svelte.ts";
 import { type TileState, tileStateTone } from "./tile-states.ts";
 
 let {
@@ -50,13 +53,22 @@ const PILL: Record<TileState, string> = {
   unknown: "bg-muted text-muted-foreground",
 };
 
-// Two tiles share a phone's width. A tile about now holds a state in words,
-// or the empty state of something the station does not report yet, and takes
-// the whole row there, as does the odd tile left over.
+// Two tiles share a phone's width for short presets. Tiles about now, odd
+// tiles left over, and custom time ranges (whose date-span chip is wider than
+// half a phone screen) take the whole row on a phone so neither the heading
+// nor the chip clips or wraps.
+let fullRow = $derived(wide || (follows === "range" && range.choice.kind === "custom"));
+
+let chipTitle = $derived(
+  follows === "range" && range.choice.kind === "custom"
+    ? rangeLabel(range.choice, range.now, i18n.locale, range.zone)
+    : undefined,
+);
+
 let frame = $derived(
   `flex min-h-32 min-w-0 flex-col gap-2 rounded-xl bg-card p-4 text-card-foreground ring-1 ${
     status ? RING[status.state] : "ring-foreground/10"
-  } ${wide ? "max-sm:col-span-2 max-sm:min-h-0" : "max-sm:px-3 max-sm:py-3"} ${
+  } ${fullRow ? "max-sm:col-span-2 max-sm:min-h-0" : "max-sm:px-2.5 max-sm:py-3"} ${
     follows === "now" ? "max-sm:gap-1 max-sm:px-3.5 max-sm:py-2.5" : ""
   }`,
 );
@@ -81,11 +93,20 @@ let hoverRing = $derived(status ? HOVER_RING[status.state] : "hover:ring-foregro
       <div class="ml-auto shrink-0"><Chip {follows} /></div>
     </div>
   {:else}
-    <div class="flex items-center justify-between gap-1.5 sm:gap-2">
-      <h3 class="min-w-0 truncate text-[0.8125rem] font-medium text-muted-foreground sm:text-sm">
+    <div class="flex items-center justify-between gap-1 sm:gap-2">
+      <h3
+        class="min-w-0 max-w-[55%] shrink-0 truncate text-[0.8125rem] font-medium text-muted-foreground sm:text-sm"
+      >
         {label}
       </h3>
-      <Chip {follows} />
+      <div
+        class="min-w-0 max-w-full overflow-hidden [&>[data-follows]]:block [&>[data-follows]]:max-w-full [&>[data-follows]]:truncate [&>[data-follows]_svg]:mr-1 [&>[data-follows]_svg]:inline-block [&>[data-follows]_svg]:align-[-0.125em] {fullRow
+          ? ''
+          : 'max-sm:[&>[data-follows]]:px-1.5'}"
+        title={chipTitle}
+      >
+        <Chip {follows} />
+      </div>
     </div>
   {/if}
   {@render children()}
