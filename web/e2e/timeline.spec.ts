@@ -333,3 +333,68 @@ test("duration filter keeps pagination reachable when the first page has no matc
   await expect(rows(page)).toHaveCount(1);
   await expect(page.getByTestId("timeline-none")).toHaveCount(0);
 });
+
+test("duration filter footer reports how many recordings were checked across pages with no matches", async ({
+  page,
+}) => {
+  const [template] = today;
+  if (!template) throw new Error("the recording holds no recording");
+
+  const makePage = (offset: number) =>
+    Array.from({ length: 50 }, (_, index) => ({
+      ...template,
+      id: `00000000-0000-4000-8000-${String(offset + index + 1).padStart(12, "0")}`,
+      duration_s: 10,
+    }));
+  const page1 = makePage(0);
+  const page2 = makePage(50);
+  const shortMatch = {
+    ...template,
+    id: "00000000-0000-4000-8000-000000000101",
+    duration_s: 4,
+  };
+
+  await playBack(page);
+  await page.route("**/api/v1/recordings**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== "/api/v1/recordings") {
+      await route.fallback();
+      return;
+    }
+    const cursor = url.searchParams.get("cursor");
+    const body =
+      cursor === "page-2"
+        ? { items: page2, next_cursor: "page-3" }
+        : cursor === "page-3"
+          ? { items: [shortMatch], next_cursor: null }
+          : { items: page1, next_cursor: "page-2" };
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(body),
+    });
+  });
+
+  await page.goto("/timeline");
+  await expect(rows(page)).toHaveCount(50);
+
+  await page.getByTestId("filter-duration").selectOption("short");
+  await expect(page.getByTestId("timeline-none")).toBeVisible();
+  await expect(page.getByTestId("list-shown")).toHaveText("Shown: 0 (50 checked)");
+
+  const more = page.getByRole("button", { name: "Show more" });
+  await more.click();
+  await expect(page.getByTestId("timeline-none")).toBeVisible();
+  await expect(page.getByTestId("list-shown")).toHaveText("Shown: 0 (100 checked)");
+  await expect(more).toBeEnabled();
+
+  await more.click();
+  await expect(rows(page)).toHaveCount(1);
+  await expect(page.getByTestId("timeline-none")).toHaveCount(0);
+  await expect(page.getByTestId("list-shown")).toHaveText("All shown: 1 (101 checked)");
+
+  // Switching to a duration with zero matches across all loaded pages keeps the checked count visible.
+  await page.getByTestId("filter-duration").selectOption("long");
+  await expect(page.getByTestId("timeline-none")).toBeVisible();
+  await expect(page.getByTestId("list-shown")).toHaveText("All shown: 0 (101 checked)");
+});
