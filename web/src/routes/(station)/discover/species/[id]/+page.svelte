@@ -17,7 +17,15 @@ import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
-import { NO_FILTERS, withFilters } from "#lib/discover/filters.ts";
+import { discoverCategories } from "#lib/discover/categories.svelte.ts";
+import {
+  categoryValidation,
+  isSoundClassCategory,
+  isUnvalidated,
+  NO_FILTERS,
+  withFilters,
+} from "#lib/discover/filters.ts";
+import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { formatConfidence, formatNumber } from "#lib/format/number.ts";
 import { formatDateTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
@@ -27,6 +35,7 @@ import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
 /** Detections per request; *Show more* reads the next ones. */
@@ -96,9 +105,18 @@ $effect(() =>
 // Leaving the page calls off the list's request still under way.
 $effect(() => () => listing.abort());
 
-/** Discover with this species as its filter, in the same range. */
+/** Discover with this species as its filter, in the same range. Sound classes open under their own group. */
 let inDiscover = $derived.by(() => {
-  const search = withFilters(page.url.searchParams, { ...NO_FILTERS, species: id }).toString();
+  const category = species.data?.category ?? null;
+  const group =
+    category && isSoundClassCategory(category, discoverCategories.items)
+      ? category
+      : NO_FILTERS.group;
+  const search = withFilters(page.url.searchParams, {
+    ...NO_FILTERS,
+    group,
+    species: id,
+  }).toString();
   return `/discover?${search}`;
 });
 
@@ -120,14 +138,17 @@ function when(time: string | null | undefined): string | null {
   unavailable={{ title: m.species_unknown_title(), text: m.species_unknown_text() }}
 >
   {#snippet children(data)}
-    <PageHead title={data.common_name}>
-      <!-- A sound class that is no species (an engine, speech) has one name for both. -->
-      {#if data.scientific_name !== data.common_name}
+    {@const name = speciesDisplayName(data)}
+    {@const unvalidated = isUnvalidated(categoryValidation(discoverCategories.items, data.category))}
+    <PageHead title={name.primary} italic={name.scientificOnly}>
+      {#if name.secondary}
         <p class="text-lg text-muted-foreground italic" data-testid="species-scientific">
-          {data.scientific_name}
+          {name.secondary}
         </p>
       {/if}
     </PageHead>
+
+    <UnvalidatedNotice show={unvalidated} />
 
     <div class="grid gap-3.5 lg:grid-cols-2">
       <Panel title={m.species_portrait()}>
@@ -136,7 +157,7 @@ function when(time: string | null | undefined): string | null {
             <figure>
               <img
                 src={data.image_url}
-                alt={data.common_name}
+                alt={name.primary}
                 class="max-h-72 w-full rounded-lg object-cover"
                 loading="lazy"
               />

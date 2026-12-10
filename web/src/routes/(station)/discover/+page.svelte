@@ -22,13 +22,15 @@ import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import ConfidenceSlider from "#lib/discover/ConfidenceSlider.svelte";
+import { discoverCategories } from "#lib/discover/categories.svelte.ts";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import ExportMenu from "#lib/discover/ExportMenu.svelte";
 import {
-  categoryOf,
+  categoryValidation,
   confidenceFloor,
   type Filters,
   filtersKey,
+  isUnvalidated,
   NO_FILTERS,
   narrows,
   parseFilters,
@@ -38,8 +40,10 @@ import {
   SORT_PARAM,
   SORTS,
   type Sort,
+  speciesCategories,
   withFilters,
 } from "#lib/discover/filters.ts";
+import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
@@ -104,6 +108,13 @@ let filters = $derived(parseFilters(page.url.searchParams));
 let floor = $derived(confidenceFloor(settings.data ?? null, filters.group));
 /** The least confidence asked for, also one below the floor (an older link). */
 let least = $derived(filters.confidence);
+let categories = $derived(speciesCategories(filters.group, discoverCategories.items));
+let categoriesKey = $derived(categories.join(","));
+let unvalidated = $derived(
+  isUnvalidated(
+    categoryValidation(discoverCategories.items, filters.group === "all" ? null : filters.group),
+  ),
+);
 let key = $derived(filtersKey(filters));
 
 // Bulk selection and sequential runner state.
@@ -123,11 +134,15 @@ let allSelected = $derived(loadedItems.length > 0 && selectedCount === loadedIte
 let someSelected = $derived(selectedCount > 0);
 
 /** The species of the group detected in the range, for the species filter; read once per range and group. */
-function loadSpecies(from: string, to: string, chosen: Filters): void {
-  const wanted = `${from}/${to}/${chosen.group}`;
+function loadSpecies(
+  from: string,
+  to: string,
+  chosen: Filters,
+  category: Schemas["SpeciesCategory"][],
+): void {
+  const wanted = `${from}/${to}/${chosen.group}/${category.join(",")}`;
   if (wanted === speciesFor) return;
   speciesFor = wanted;
-  const category = categoryOf(chosen.group);
   const locale = i18n.locale;
   void species
     .load(() =>
@@ -137,7 +152,7 @@ function loadSpecies(from: string, to: string, chosen: Filters): void {
             query: {
               from,
               to,
-              category: category ? [category] : undefined,
+              category,
               sort: "name",
               limit: SPECIES_LIMIT,
             },
@@ -159,13 +174,13 @@ function load(): void {
   const chosen = filters;
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
-  const category = categoryOf(chosen.group);
+  const category = categories;
   const review_state = reviewStateParam(chosen.review);
   bulkController?.abort();
   selectedIds.clear();
   bulkNotice = null;
   bulkProgress = null;
-  loadSpecies(from, to, chosen);
+  loadSpecies(from, to, chosen, category);
   void listing.load((cursor, signal) =>
     call(
       api.GET("/detections", {
@@ -173,7 +188,7 @@ function load(): void {
           query: {
             from,
             to,
-            category: category ? [category] : undefined,
+            category,
             species_id: chosen.species ? [chosen.species] : undefined,
             microphone_id: chosen.microphone ? [chosen.microphone] : undefined,
             min_confidence: least ?? undefined,
@@ -194,6 +209,7 @@ function load(): void {
 $effect(() => {
   void range.key;
   void key;
+  void categoriesKey;
   untrack(load);
 });
 
@@ -396,6 +412,8 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
     />
   </div>
 </form>
+
+<UnvalidatedNotice show={unvalidated} />
 
 <Panel title={m.discover_detections()} follows="range">
   {#snippet action()}
