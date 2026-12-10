@@ -894,3 +894,73 @@ test("SpeciesPicker keeps ARIA attributes accurate when empty and scrolls keyboa
   await expect(search).toHaveAttribute("aria-expanded", "false");
   await expect(search).not.toHaveAttribute("aria-controls", /.+/);
 });
+
+/** Minimal valid mono 16-bit PCM WAV buffer for clip playback tests. */
+function silentWav(seconds = 1, rate = 8_000): Buffer {
+  const data = Buffer.alloc(Math.round(seconds * rate) * 2);
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0);
+  head.writeUInt32LE(36 + data.length, 4);
+  head.write("WAVEfmt ", 8);
+  head.writeUInt32LE(16, 16);
+  head.writeUInt16LE(1, 20);
+  head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate * 2, 28);
+  head.writeUInt16LE(2, 32);
+  head.writeUInt16LE(16, 34);
+  head.write("data", 36);
+  head.writeUInt32LE(data.length, 40);
+  return Buffer.concat([head, data]);
+}
+
+test("reopening a reviewed detection from PlayerBar shows its updated review state", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const first = recorded.detections.season.items[0];
+  if (!first) throw new Error("expected a recorded detection");
+
+  await setupReviewApi(page, { writesEnabled: true });
+  await page.route("**/api/v1/detections/*/clip*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "audio/wav",
+      body: silentWav(),
+    });
+  });
+
+  await page.goto("/discover?range=season");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await rows.nth(0).click();
+
+  const details = detailsPanel(page, phone);
+  await details.getByRole("button", { name: "Play clip" }).click();
+  const bar = page.getByTestId("player-bar");
+  await expect(bar).toBeVisible();
+
+  // Review Detection A with a note and corrected species while its clip is loaded in PlayerBar.
+  await details.getByTestId("review-note").fill("Verified song");
+  await details.getByTestId("review-correct").click();
+  await details.getByTestId("review-species-search").fill("blackbird");
+  await expect(details.getByRole("option")).toHaveCount(1);
+  await details.getByRole("option", { name: /Eurasian Blackbird/ }).click();
+  await details.getByTestId("review-correct-submit").click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Corrected");
+  await expect(details.getByTestId("review-corrected-display")).toContainText("Eurasian Blackbird");
+
+  // Switch away to Detection B, then return to Detection A via PlayerBar.
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  }
+  await rows.nth(1).click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Not reviewed");
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  }
+
+  await bar.getByRole("button", { name: new RegExp(first.common_name) }).click();
+  await expect(details.getByTestId("review-badge")).toHaveText("Corrected");
+  await expect(details.getByTestId("review-corrected-display")).toContainText("Eurasian Blackbird");
+  await expect(details.getByTestId("review-note")).toHaveValue("Verified song");
+});
