@@ -4,7 +4,12 @@
 import { expect, type Page, test } from "@playwright/test";
 import { onPhone, playBack, recorded } from "./api.ts";
 import { fleet } from "./fleet.ts";
-import { ALL_ROUTES } from "./phone-fixtures.ts";
+import {
+  ACTIVE_ALERTS,
+  ALL_ROUTES,
+  MICS_WITH_CAPTURE,
+  STATION_WITH_META,
+} from "./phone-fixtures.ts";
 import { reported } from "./reported.ts";
 
 const PHONE_WIDTHS = [360, 390, 412] as const;
@@ -405,5 +410,209 @@ test.describe("phone layout invariants (de)", () => {
     }
 
     expect(violations, `Crushed microphone names:\n${violations.join("\n")}`).toEqual([]);
+  });
+
+  test("T-6a: species sort select fits its chosen label without clipping", async ({ page }) => {
+    await playBack(page, reported);
+    await page.goto("/discover/species?range=season");
+    await expect(page.getByTestId("species-grid")).toBeVisible();
+    await settleLayout(page);
+
+    const check = await page.evaluate(() => {
+      const select = document.querySelector<HTMLSelectElement>('[data-testid="species-order"]');
+      if (!select) return null;
+      const option = select.selectedOptions[0];
+      const text = (option?.textContent ?? "").trim();
+      const style = getComputedStyle(select);
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const textWidth = ctx.measureText(text).width;
+      const padLeft = Number.parseFloat(style.paddingLeft) || 0;
+      const padRight = Number.parseFloat(style.paddingRight) || 0;
+      // Reserve 24 px for the native select dropdown indicator.
+      const neededWidth = Math.ceil(textWidth + padLeft + padRight + 24);
+      return {
+        text,
+        clientWidth: select.clientWidth,
+        neededWidth,
+      };
+    });
+
+    expect(check).not.toBeNull();
+    if (!check) return;
+    expect(
+      check.clientWidth,
+      `Species sort select clips "${check.text}" (${check.clientWidth}px < ${check.neededWidth}px)`,
+    ).toBeGreaterThanOrEqual(check.neededWidth);
+  });
+
+  test("T-6b: diagnostics wraps long service messages instead of truncating them", async ({
+    page,
+  }) => {
+    await playBack(page, {
+      ...reported,
+      "/station": STATION_WITH_META,
+      "/alerts": ACTIVE_ALERTS,
+    });
+    await page.route("**/api/v1/logs/stream*", () => undefined);
+    await page.goto("/station/diagnostics");
+    await expect(page.getByTestId("services")).toBeVisible();
+    await settleLayout(page);
+
+    const clipped = await page.evaluate(() => {
+      const services = document.querySelector('[data-testid="services"]');
+      if (!services) return ["services list missing"];
+      const messages = [...services.querySelectorAll<HTMLElement>(".text-muted-foreground")];
+      const issues: string[] = [];
+      for (const el of messages) {
+        const text = (el.textContent ?? "").trim();
+        if (text.length < 30) continue;
+        const style = getComputedStyle(el);
+        if (style.textOverflow === "ellipsis" || el.scrollWidth > el.clientWidth + 1) {
+          issues.push(
+            `"${text.slice(0, 50)}…" (scroll=${el.scrollWidth}, client=${el.clientWidth}, overflow=${style.textOverflow})`,
+          );
+        }
+      }
+      return issues;
+    });
+
+    expect(clipped, `Truncated diagnostics messages:\n${clipped.join("\n")}`).toEqual([]);
+  });
+
+  test("T-6c: station tab bar cues horizontal scrolling and reveals the active tab on phones", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone station tab bar scroll check");
+    await playBack(page, {
+      ...reported,
+      "/station": STATION_WITH_META,
+      "/microphones": MICS_WITH_CAPTURE,
+      "/modules": { items: [], next_cursor: null },
+    });
+    await page.goto("/station");
+    await expect(page.getByTestId("microphone-card")).toHaveCount(2);
+    await settleLayout(page);
+
+    const firstTabState = await page.evaluate(() => {
+      const nav = document.querySelector<HTMLElement>("main nav[aria-label]");
+      if (!nav) return null;
+      const cue = nav.parentElement?.querySelector('[data-scroll-cue="visible"]') ?? null;
+      return {
+        scrollWidth: nav.scrollWidth,
+        clientWidth: nav.clientWidth,
+        hasCue: cue !== null,
+      };
+    });
+
+    expect(firstTabState).not.toBeNull();
+    if (!firstTabState) return;
+    expect(firstTabState.scrollWidth).toBeGreaterThan(firstTabState.clientWidth);
+    expect(firstTabState.hasCue, "Station tab bar should display a visible scroll cue").toBe(true);
+
+    // Navigate to the last tab (Modules) and ensure it is scrolled completely into view.
+    await page.goto("/station/modules");
+    await expect(page.getByTestId("modules-none")).toBeVisible();
+    await settleLayout(page);
+
+    const lastTabState = await page.evaluate(() => {
+      const nav = document.querySelector<HTMLElement>("main nav[aria-label]");
+      const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!nav || !active) return null;
+      const navRect = nav.getBoundingClientRect();
+      const tabRect = active.getBoundingClientRect();
+      const cue = nav.parentElement?.querySelector('[data-scroll-cue="visible"]') ?? null;
+      return {
+        navLeft: Math.round(navRect.left),
+        navRight: Math.round(navRect.right),
+        tabLeft: Math.round(tabRect.left),
+        tabRight: Math.round(tabRect.right),
+        hasCue: cue !== null,
+      };
+    });
+
+    expect(lastTabState).not.toBeNull();
+    if (!lastTabState) return;
+    expect(lastTabState.tabLeft).toBeGreaterThanOrEqual(lastTabState.navLeft - 1);
+    expect(lastTabState.tabRight).toBeLessThanOrEqual(lastTabState.navRight + 1);
+    expect(lastTabState.hasCue).toBe(true);
+  });
+
+  test("T-6d: storage card keeps each threshold label and its value on one line", async ({
+    page,
+  }, testInfo) => {
+    test.skip(!onPhone(testInfo.project.name), "phone storage threshold wrap check");
+    await playBack(page, { ...reported, "/station": STATION_WITH_META });
+    await page.goto("/station/storage");
+    await expect(page.getByTestId("storage-usage")).toBeVisible();
+
+    const broken: string[] = [];
+    for (const width of PHONE_WIDTHS) {
+      await page.setViewportSize({ width, height: 844 });
+      await settleLayout(page);
+
+      const splits = await page.evaluate(() => {
+        const usage = document.querySelector('[data-testid="storage-usage"]');
+        if (!usage) return ["storage-usage missing"];
+        const p = [...usage.querySelectorAll("p")].find(
+          (el) => /70\s*%/.test(el.textContent ?? "") && /90\s*%/.test(el.textContent ?? ""),
+        );
+        if (!p) return ["thresholds paragraph missing"];
+
+        // Flatten text nodes so Range spans across inline children if present.
+        const textNodes: { node: Text; start: number; end: number }[] = [];
+        const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+        let full = "";
+        let current = walker.nextNode();
+        while (current) {
+          const text = current.textContent ?? "";
+          textNodes.push({
+            node: current as Text,
+            start: full.length,
+            end: full.length + text.length,
+          });
+          full += text;
+          current = walker.nextNode();
+        }
+
+        function locate(offset: number): { node: Text; offset: number } | null {
+          for (const entry of textNodes) {
+            if (offset >= entry.start && offset <= entry.end) {
+              return { node: entry.node, offset: offset - entry.start };
+            }
+          }
+          return null;
+        }
+
+        const issues: string[] = [];
+        const pattern = /(?:Warnung|Kritisch|Notfall|Warning|Critical|Emergency)\s+\d+\s*%/g;
+        for (const match of full.matchAll(pattern)) {
+          const startIdx = match.index;
+          if (startIdx === undefined) continue;
+          const startPos = locate(startIdx);
+          const endPos = locate(startIdx + match[0].length);
+          if (!startPos || !endPos) continue;
+          const r = document.createRange();
+          r.setStart(startPos.node, startPos.offset);
+          r.setEnd(endPos.node, endPos.offset);
+          const rects = [...r.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+          if (rects.length > 1) {
+            const tops = rects.map((rect) => Math.round(rect.top));
+            if (Math.max(...tops) - Math.min(...tops) > 4) {
+              issues.push(`"${match[0]}" wrapped across lines (tops=${tops.join(",")})`);
+            }
+          }
+        }
+        return issues;
+      });
+
+      for (const s of splits) {
+        broken.push(`@ ${width}px: ${s}`);
+      }
+    }
+
+    expect(broken, `Storage threshold label/value split:\n${broken.join("\n")}`).toEqual([]);
   });
 });
