@@ -15,7 +15,7 @@ The prior-art survey of 2026-11 ([prior_art_2026_11.md](../development/research/
 | BSG-BAT | [Zenodo 15495676](https://zenodo.org/records/15495676), 2025-06-01; ONNX conversion [tphakala/BSG-BAT](https://huggingface.co/tphakala/BSG-BAT) | CC BY 4.0, the conversion too | 21 European bat species plus a background class; an ensemble of six checkpoints of 83 MB each (one works alone); input a log-mel spectrogram of 1.024 s of 384 kHz mono audio, 9–150 kHz, computed as the original `data384.py` does |
 | BatDetect2 | [LICENSE.md](https://github.com/macaodha/batdetect2/blob/main/LICENSE.md) | CC BY-NC 4.0 | — |
 
-Not checked: the detection quality of V3.0 against V2.4 (the survey quotes a mean average precision of 0.552 against 0.272 on the WABAD benchmark), its cost on the Pi (two to three times the compute per hour of audio and about 0.7 GB of memory, according to third parties), and BSG-BAT's quality and cost on German recordings.
+Not checked: the detection quality of V3.0 against V2.4 (the survey quotes a mean average precision of 0.552 against 0.272 on the WABAD benchmark; checked on the sources on 2026-12-07, §5), its cost on the Pi (two to three times the compute per hour of audio and about 0.7 GB of memory, according to third parties), and BSG-BAT's quality and cost on German recordings.
 
 The Acceptable Use Policy (read on 2026-12-02) asks users not to harm wildlife, ecosystems or people with the model: no help to poaching, no locating of endangered or sensitive species for harmful purposes, no military targeting, no covert surveillance of people. It asks to treat outputs as probabilistic, to weigh the risk of publishing where sensitive species are, and to keep predictions apart from verified observations. Derivative applications should use their own name and branding and not imply the BirdNET team's endorsement. It says nothing about commercial use or sold devices. The Apache licence itself asks for a copy of the licence and the notices wherever the weights are passed on.
 
@@ -59,3 +59,26 @@ Kyell, 2026-12-02 (translated): freer is better; where the new models perform be
     *   BSG-BAT's input is a spectrogram the original code builds with librosa. The worker must reproduce it exactly, without librosa's numba dependency if that lacks wheels for the station's Python; the result is checked against the original on reference calls.
     *   BSG-BAT misses several German *Myotis* species. The interface has to say which species the model can report, so an absence is not read as a finding.
 *   **On acceptance these documents change:** ADR-0027 (status), the [BatDetect service spec](../services/batdetect.md) (model and runtime), the milestones v0.9.0, v0.15.0 (new) and v1.0.0, and `ROADMAP.md`. `LICENCE` changes when V2.4 leaves the default image.
+
+## 5. Amendment 2026-12-07: V3.0 in the image, the model chosen by memory
+
+Kyell, 2026-12-07 (translated): why does V2.4 run when newer, better models exist; the full V3.0 gives better results; choose among the sizes by the memory there is, but quality matters more than resources.
+
+**What the sources say about quality** (read on 2026-12-07):
+
+| Claim | Source |
+| --- | --- |
+| Mean average precision over all 3 s windows of the WABAD benchmark: V3.0 0.552, V2.4 0.272 | the description of [Zenodo 24362980](https://zenodo.org/records/24362980) |
+| The model evaluated is the "global release, about 12,000 species", the full 12K model; FP16 or FP32 is not said | [birdnet-team/birdnet-V3.0-dev](https://github.com/birdnet-team/birdnet-V3.0-dev), `docs/wabad.md`, section "Models" |
+| FP16 differs from FP32 by at most 0.005 on the example soundscape; the pruned models, one of three heads kept (BNL among them), differ from the full model by up to about 0.14, for use "where size matters more than the last bit of accuracy" | the same repository, `README.md`, section "Precision and size" |
+
+No figure is published for BNL or another pruned model.  The quality figure is the full model's; FP16 and FP32 are practically the same; BNL is a reduced model with noticeably different scores and an unknown precision.
+
+**Decision (stage 1).**
+
+*   The image carries every V3.0 build a station may run, each file checked against its pin at build time: 12K in FP32 and in FP16, its range model, BNL; V2.4 stays in it until the comparison on the Pi.  The dependencies install from `uv.lock`.
+*   The `model` setting takes a model or `auto`; its default stays V2.4 until the Pi measurement.  The Controller resolves it and sets the worker's memory limit with it ([ADR-0020](0020-resource-limits-qos.md)): `auto` takes the best model, in the order 12K FP32, 12K FP16, BNL, whose limit fits what the default station's budget leaves on the host; V2.4 where none does.  The limits are 1.5 times an estimated peak until the Pi measures them (`silvasonic.core.schemas.birdnet_models`).
+*   A model that does not fit the worker's limit or does not load gives way to the next smaller one; where none loads, the worker holds (`hold_unhealthy`).
+*   Species rows are matched by the scientific name's slug across models, so V2.4's rows gain V3.0's languages.  Where V3.0 names a species differently (Habicht, Dohle, Zaunkönig and four more of the species heard in Germany), the species gets a second row and its time series breaks at the change; a synonym table is a later decision.
+
+**Measured on x86_64, 2026-12-07** (one process as the worker loads a model and its range model, 30 windows, one thread): peak 276 MiB for V2.4, 431 for BNL, 647 for 12K FP32 and 663 for 12K FP16, which ONNX Runtime widens to FP32 on the CPU and runs slower (about 95 against 82 ms a window).  On x86_64, FP16 saves no memory; the Pi measurement decides whether ARM's FP16 kernels change that.

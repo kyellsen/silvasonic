@@ -6,6 +6,7 @@
 // the list could not be read again (under the list's quiet line), or while
 // the list has it no longer (with a note): an old green is never shown.
 import type { Schemas } from "#lib/api/client.ts";
+import { auth } from "#lib/auth/session.svelte.ts";
 import Facts from "#lib/components/Facts.svelte";
 import StaleLine from "#lib/components/StaleLine.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
@@ -23,6 +24,7 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
+import MicrophoneForm from "#lib/station/MicrophoneForm.svelte";
 
 let { microphone: selected }: { microphone: Schemas["Microphone"] } = $props();
 
@@ -42,6 +44,7 @@ let stale = $derived(station.microphones.stale);
 let past = $derived(stale !== null || listed === null);
 let activity = $derived(microphone.recording);
 let capture = $derived(microphone.capture ?? null);
+let writable = $derived(auth.can("operator"));
 
 function time(value: string | null | undefined): string | null {
   return value ? formatDateTime(new Date(value), i18n.locale, range.zone) : null;
@@ -101,6 +104,10 @@ function time(value: string | null | undefined): string | null {
       },
     ]}
   />
+
+  {#if writable && listed !== null}
+    <MicrophoneForm microphoneId={microphone.id} />
+  {/if}
 
   <section>
     <h4 class="mb-1 text-sm font-medium">{m.microphone_capture()}</h4>

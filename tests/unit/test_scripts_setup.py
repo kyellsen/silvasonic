@@ -347,18 +347,14 @@ class TestInstallGitHooks:
     """Verify only the main checkout installs the shared Git hooks."""
 
     def test_main_checkout_installs_both_hooks(self) -> None:
-        """The main checkout installs the pre-commit and the pre-push hook."""
+        """The main checkout points ``core.hooksPath`` at ``scripts/git-hooks``."""
         with (
             patch("setup.is_linked_worktree", return_value=False),
             patch("setup.run_command") as run,
         ):
             install_git_hooks()
 
-        run.assert_called_once()
-        cmd = run.call_args.args[0]
-        assert cmd[:4] == ["uv", "run", "pre-commit", "install"]
-        assert cmd.count("--hook-type") == 2
-        assert {"pre-commit", "pre-push"} <= set(cmd[4:])
+        run.assert_called_once_with(["git", "config", "core.hooksPath", "scripts/git-hooks"])
 
     def test_linked_worktree_leaves_the_shared_hooks_alone(
         self, capsys: pytest.CaptureFixture[str]

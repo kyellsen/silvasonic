@@ -9,6 +9,7 @@ import os
 import pwd
 import subprocess
 import sys
+from collections.abc import MutableMapping
 from pathlib import Path
 
 
@@ -211,6 +212,52 @@ def get_workspace_path() -> Path:
     return path.resolve()
 
 
+def configure_podman_env(
+    env: MutableMapping[str, str] | None = None,
+    *,
+    uid: int | None = None,
+    runtime_dir: Path | None = None,
+) -> None:
+    """Ensure ``DOCKER_HOST`` points at the rootless Podman socket when unset.
+
+    Linked worktrees do not carry the gitignored ``.env`` file, so testcontainers
+    otherwise falls back to ``/var/run/docker.sock`` and fails with ``PermissionError``
+    on rootless Podman hosts.
+
+    Priority:
+      1. Existing ``DOCKER_HOST`` in ``env`` (unchanged; covers CI and Docker hosts).
+      2. ``DOCKER_HOST`` (and optional ``TESTCONTAINERS_RYUK_DISABLED``) from ``.env``.
+      3. Rootless Podman socket ``<runtime_dir>/podman/podman.sock`` if present,
+         defaulting ``TESTCONTAINERS_RYUK_DISABLED=true`` when unset.
+    """
+    target: MutableMapping[str, str] = os.environ if env is None else env
+    if target.get("DOCKER_HOST"):
+        return
+
+    dotenv_host = load_env_value("DOCKER_HOST")
+    if dotenv_host:
+        target["DOCKER_HOST"] = dotenv_host
+        if not target.get("TESTCONTAINERS_RYUK_DISABLED"):
+            dotenv_ryuk = load_env_value("TESTCONTAINERS_RYUK_DISABLED")
+            if dotenv_ryuk:
+                target["TESTCONTAINERS_RYUK_DISABLED"] = dotenv_ryuk
+        return
+
+    if runtime_dir is not None:
+        base = runtime_dir
+    elif target.get("XDG_RUNTIME_DIR"):
+        base = Path(target["XDG_RUNTIME_DIR"])
+    else:
+        effective_uid = os.getuid() if uid is None else uid
+        base = Path(f"/run/user/{effective_uid}")
+
+    sock = base / "podman" / "podman.sock"
+    if sock.exists():
+        target["DOCKER_HOST"] = f"unix://{sock}"
+        if not target.get("TESTCONTAINERS_RYUK_DISABLED"):
+            target["TESTCONTAINERS_RYUK_DISABLED"] = "true"
+
+
 def _git_rev_parse(*args: str) -> list[str] | None:
     """Return the lines ``git rev-parse <args>`` prints for this checkout.
 
@@ -231,12 +278,35 @@ def _git_rev_parse(*args: str) -> list[str] | None:
     return result.stdout.splitlines()
 
 
+def _git_config_get(key: str) -> str | None:
+    """Return the trimmed value of ``git config --get <key>``, or ``None`` if unset."""
+    try:
+        result = subprocess.run(
+            ["git", "config", "--get", key],
+            cwd=_PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    return result.stdout.strip() or None
+
+
 def git_hooks_dir() -> Path | None:
     """Return the directory Git runs this checkout's hooks from.
 
-    Git is asked rather than ``.git/hooks`` assumed: in a linked worktree
-    ``.git`` is a file, and the hooks are those of the main checkout.
+    Checks ``core.hooksPath`` first (used for versioned ``scripts/git-hooks``),
+    then falls back to ``git rev-parse --git-path hooks`` so linked worktrees
+    resolve to the main checkout's hooks directory.
     """
+    hooks_path = _git_config_get("core.hooksPath")
+    if hooks_path:
+        path = Path(hooks_path)
+        return path if path.is_absolute() else _PROJECT_ROOT / path
+
     lines = _git_rev_parse("--git-path", "hooks")
     if not lines:
         return None

@@ -20,14 +20,20 @@ import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import CoverageCard, { type CoverageAsk } from "#lib/timeline/CoverageCard.svelte";
 import {
+  DURATIONS,
+  type DurationFilter,
   type Filters,
-  filtersKey,
+  matchesDuration,
   NO_FILTERS,
   narrows,
   parseFilters,
+  requestFiltersKey,
   SORT_PARAM,
   SORTS,
   type Sort,
+  STATES,
+  type StateFilter,
+  stateQueryParams,
   withFilters,
 } from "#lib/timeline/filters.ts";
 import RecordingRow from "#lib/timeline/RecordingRow.svelte";
@@ -42,6 +48,21 @@ const SORT_LABELS: Record<Sort, () => string> = {
   oldest: () => m.list_sort_oldest(),
 };
 
+const DURATION_LABELS: Record<DurationFilter, () => string> = {
+  short: () => m.timeline_duration_short(),
+  standard: () => m.timeline_duration_standard(),
+  long: () => m.timeline_duration_long(),
+};
+
+const STATE_LABELS: Record<StateFilter, () => string> = {
+  all: () => m.timeline_state_all(),
+  uploaded: () => m.timeline_state_uploaded(),
+  not_uploaded: () => m.timeline_state_not_uploaded(),
+  deleted: () => m.timeline_state_deleted(),
+  with_deleted: () => m.timeline_state_with_deleted(),
+  unsynced: () => m.timeline_state_unsynced(),
+};
+
 const coverage = new Query<Schemas["RecordingCoverage"]>();
 const listing = new Listing<Schemas["Recording"]>();
 /** The question the coverage answer on screen belongs to. */
@@ -49,7 +70,7 @@ let asked = $state.raw<CoverageAsk | null>(null);
 let coverageRuns = 0;
 
 let filters = $derived(parseFilters(page.url.searchParams));
-let key = $derived(filtersKey(filters));
+let requestKey = $derived(requestFiltersKey(filters));
 
 async function loadCoverage(): Promise<void> {
   const run = ++coverageRuns;
@@ -89,6 +110,7 @@ function loadRecordings(): void {
             microphone_id: chosen.microphone ?? undefined,
             has_detections: chosen.detections ? true : undefined,
             activity: chosen.ultrasound ? ["bats"] : undefined,
+            ...stateQueryParams(chosen.state),
             sort: SORT_PARAM[chosen.sort],
             limit: PAGE_SIZE,
             cursor,
@@ -110,7 +132,7 @@ $effect(() => {
 });
 $effect(() => {
   void range.key;
-  void key;
+  void requestKey;
   untrack(loadRecordings);
 });
 
@@ -138,6 +160,12 @@ let microphoneOptions = $derived.by(() => {
   return [{ value: chosen, label: chosen }, ...options];
 });
 let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABELS[sort]() })));
+let durationOptions = $derived(
+  DURATIONS.map((duration) => ({ value: duration, label: DURATION_LABELS[duration]() })),
+);
+let stateOptions = $derived(
+  STATES.map((state) => ({ value: state, label: STATE_LABELS[state]() })),
+);
 </script>
 
 <PageHead title={m.nav_timeline()} />
@@ -145,48 +173,65 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
 <div class="space-y-5">
   <CoverageCard coverage={coverage.state} {asked} />
 
-  <form
-    aria-label={m.timeline_filters()}
-    class="grid grid-cols-2 items-end gap-3 lg:grid-cols-4"
-    onsubmit={(event) => event.preventDefault()}
-    data-testid="timeline-filters"
-  >
-    <SelectField
-      label={m.detection_microphone()}
-      value={filters.microphone ?? ""}
-      none={m.discover_microphone_all()}
-      options={microphoneOptions}
-      onchange={(value) => set({ microphone: value === "" ? null : value })}
-      testid="filter-microphone"
-    />
-    <SelectField
-      label={m.list_sort()}
-      value={filters.sort}
-      options={sortOptions}
-      onchange={(value) => set({ sort: value as Sort })}
-      testid="filter-sort"
-    />
-    <label class="col-span-2 flex min-h-11 items-center gap-2.5 text-base">
-      <input
-        type="checkbox"
-        class="size-5 accent-primary"
-        checked={filters.detections}
-        onchange={(event) => set({ detections: event.currentTarget.checked })}
-        data-testid="filter-detections"
+  <search>
+    <form
+      aria-label={m.timeline_filters()}
+      class="grid grid-cols-2 items-end gap-3 lg:grid-cols-4"
+      onsubmit={(event) => event.preventDefault()}
+      data-testid="timeline-filters"
+    >
+      <SelectField
+        label={m.detection_microphone()}
+        value={filters.microphone ?? ""}
+        none={m.discover_microphone_all()}
+        options={microphoneOptions}
+        onchange={(value) => set({ microphone: value === "" ? null : value })}
+        testid="filter-microphone"
       />
-      {m.timeline_only_detections()}
-    </label>
-    <label class="col-span-2 flex min-h-11 items-center gap-2.5 text-base">
-      <input
-        type="checkbox"
-        class="size-5 accent-primary"
-        checked={filters.ultrasound}
-        onchange={(event) => set({ ultrasound: event.currentTarget.checked })}
-        data-testid="filter-ultrasound"
+      <SelectField
+        label={m.timeline_duration()}
+        value={filters.duration ?? ""}
+        none={m.timeline_duration_all()}
+        options={durationOptions}
+        onchange={(value) => set({ duration: value === "" ? null : (value as DurationFilter) })}
+        testid="filter-duration"
       />
-      {m.timeline_only_activity()}
-    </label>
-  </form>
+      <SelectField
+        label={m.timeline_state()}
+        value={filters.state}
+        options={stateOptions}
+        onchange={(value) => set({ state: value as StateFilter })}
+        testid="filter-state"
+      />
+      <SelectField
+        label={m.list_sort()}
+        value={filters.sort}
+        options={sortOptions}
+        onchange={(value) => set({ sort: value as Sort })}
+        testid="filter-sort"
+      />
+      <label class="col-span-2 flex min-h-11 items-center gap-2.5 text-base">
+        <input
+          type="checkbox"
+          class="size-5 accent-primary"
+          checked={filters.detections}
+          onchange={(event) => set({ detections: event.currentTarget.checked })}
+          data-testid="filter-detections"
+        />
+        {m.timeline_only_detections()}
+      </label>
+      <label class="col-span-2 flex min-h-11 items-center gap-2.5 text-base">
+        <input
+          type="checkbox"
+          class="size-5 accent-primary"
+          checked={filters.ultrasound}
+          onchange={(event) => set({ ultrasound: event.currentTarget.checked })}
+          data-testid="filter-ultrasound"
+        />
+        {m.timeline_only_activity()}
+      </label>
+    </form>
+  </search>
 
   <Panel title={m.timeline_recordings()} follows="range">
     {#snippet action()}
@@ -198,7 +243,10 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
     {/snippet}
     <QueryView state={listing.state} lines={8}>
       {#snippet children(shown)}
-        {#if shown.items.length === 0}
+        {@const visibleItems = shown.items.filter((item) =>
+          matchesDuration(item.duration_s, filters.duration),
+        )}
+        {#if visibleItems.length === 0}
           <p class="text-sm text-muted-foreground" data-testid="timeline-none">
             {narrows(filters) ? m.timeline_none_filtered() : m.timeline_none()}
           </p>
@@ -208,8 +256,8 @@ let sortOptions = $derived(SORTS.map((sort) => ({ value: sort, label: SORT_LABEL
             aria-busy={listing.busy}
             data-testid="timeline-recordings"
           >
-            {#each shown.items as recording (recording.id)}
-              <li><RecordingRow {recording} /></li>
+            {#each visibleItems as recording (recording.id)}
+              <li><RecordingRow {recording} deletion={filters.state === "deleted"} /></li>
             {/each}
           </ul>
           <ListFooter {listing} {shown} failed={m.timeline_more_failed()} />

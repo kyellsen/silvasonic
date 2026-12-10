@@ -1,0 +1,174 @@
+"""Unit tests for scripts/measure_birdnet_models.py and its probe: what needs no station."""
+
+from __future__ import annotations
+
+import csv
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from birdnet_model_probe import window_starts
+from measure_birdnet_models import (
+    BOARDS,
+    MODELS,
+    PROBE_MEMORY,
+    auto_choice,
+    evaluate,
+    limit_for,
+    part2_active,
+    probe_command,
+)
+from silvasonic.controller import birdnet_model
+from silvasonic.core.schemas.birdnet_models import BY_QUALITY, memory_of
+
+
+@pytest.mark.unit
+class TestTheSameRuleAsTheController:
+    """The evaluation says what ``auto`` would do; it must compute as the Controller does."""
+
+    def test_models_best_first(self) -> None:
+        assert list(MODELS) == [m.key for m in BY_QUALITY]
+
+    def test_budget_numbers(self) -> None:
+        import measure_birdnet_models as script
+
+        assert script.HOST_RESERVE_MIB == birdnet_model.HOST_RESERVE_MIB
+        assert script.TIER1_LIMITS_MIB == birdnet_model.TIER1_LIMITS_MIB
+        assert script.RECORDERS == birdnet_model.RECORDERS_ON_A_DEFAULT_STATION
+
+    @pytest.mark.parametrize("board", sorted(BOARDS))
+    @pytest.mark.parametrize("bats", [False, True])
+    def test_with_todays_limits_it_chooses_what_the_controller_chooses(
+        self, board: str, bats: bool
+    ) -> None:
+        limits: dict[str, int] = {m.key: m.limit_mib for m in BY_QUALITY}
+        controller = birdnet_model.choose(
+            "auto",
+            host_mib=BOARDS[board],
+            recorder_limit_mib=256,
+            other_workers_mib=512 if bats else 0,
+        )
+        assert auto_choice(limits, BOARDS[board], bats=bats) == controller.model
+
+
+@pytest.mark.unit
+class TestTheLimit:
+    """ADR-0020: 1.5 times the private peak, in 64 MiB steps."""
+
+    @pytest.mark.parametrize(("peak", "limit"), [(180, 320), (479, 768), (700, 1088), (64, 128)])
+    def test_limit(self, peak: float, limit: int) -> None:
+        assert limit_for(peak) == limit
+
+    def test_the_estimates_follow_the_same_rule(self) -> None:
+        for model in BY_QUALITY:
+            if not model.measured:
+                assert limit_for(model.peak_mib) == model.limit_mib
+
+
+@pytest.mark.unit
+class TestTheProbeContainer:
+    """Beside the Recorder: expendable, one CPU, no network, the station's image as it is."""
+
+    def test_command(self, tmp_path: Path) -> None:
+        command = probe_command("birdnet-2.4", tmp_path / "a", tmp_path / "o", 54.3, 10.1)
+
+        for flag in ("--pull=never", "--network=none", "--cpus=1", "--oom-score-adj=500"):
+            assert flag in command
+        assert f"--memory={PROBE_MEMORY}" in command
+        assert f"--memory-swap={PROBE_MEMORY}" in command, "no swap on top"
+        assert command[command.index("--entrypoint=nice") + 2 : command.index("python")] == [
+            "-n", "19", "ionice", "-c", "3",
+        ]  # fmt: skip
+
+    @pytest.mark.parametrize(
+        ("n", "starts"),
+        [(96_000 * 3, [0, 96_000, 192_000]), (96_000 * 2 + 10, [0, 96_000, 96_010]), (50, [0])],
+    )
+    def test_windows_as_the_worker_takes_them(self, n: int, starts: list[int]) -> None:
+        assert window_starts(n, 96_000) == starts
+
+
+def _result(model: str, detections: list[tuple[str, float]], hwm: float) -> dict[str, Any]:
+    return {
+        "model": model,
+        "audio_s": 3600.0,
+        "analysis_s": 360.0,
+        "vm_hwm_mib": hwm,
+        "detections": [
+            {"file": f"f{i}.wav", "offset_s": 0.0, "scientific_name": s,
+             "common_name_de": "", "confidence": c}
+            for i, (s, c) in enumerate(detections)
+        ],
+    }  # fmt: skip
+
+
+def _cgroup(anon: Sequence[float]) -> dict[str, Any]:
+    return {
+        "oom_killed": False,
+        "samples": [
+            {"t": float(i), "current_mib": a, "peak_mib": a + 50, "anon_mib": a,
+             "file_mib": 50.0, "cpu_usec": i * 900_000}
+            for i, a in enumerate(anon)
+        ],
+        "recorder": {"lost_s": 0.0, "missing": 0, "nr_throttled": {"r": 3}},
+    }  # fmt: skip
+
+
+@pytest.mark.unit
+class TestEvaluate:
+    """The report a measurement ends with, from its result files."""
+
+    @pytest.fixture
+    def out(self, tmp_path: Path) -> Path:
+        v24 = _result("birdnet-2.4", [("Turdus merula", 0.9), ("Parus major", 0.6)], 200)
+        twelve_k = _result(
+            "birdnet-plus-3.0-12k",
+            [("Turdus merula", 0.8), ("Nannus troglodytes", 0.7), ("Strix aluco", 0.3)],
+            690,
+        )
+        files = {"birdnet-2.4": (v24, [150, 180]), "birdnet-plus-3.0-12k": (twelve_k, [500, 680])}
+        for model, (result, anon) in files.items():
+            (tmp_path / f"{model}.json").write_text(json.dumps(result))
+            (tmp_path / f"{model}.cgroup.json").write_text(json.dumps(_cgroup(anon)))
+        return tmp_path
+
+    def test_report(self, out: Path) -> None:
+        report = evaluate(out)
+
+        assert (out / "report.md").read_text() == report
+        assert (
+            "| birdnet-plus-3.0-12k | 1.00 | 0.100 | 680 | 730 | 690 | 0.90 | 1088 | no" in report
+        )
+        assert "| birdnet-2.4 | 1.00 | 0.100 | 180 | 230 | 200 | 0.90 | 320 | no" in report
+        assert "- Pi 5, 8 GB, bat worker on: birdnet-plus-3.0-12k" in report
+        assert (
+            "only birdnet-plus-3.0-12k ['Nannus troglodytes'], only V2.4 ['Parus major']" in report
+        )
+
+    def test_listen_list_strong_detections_only(self, out: Path) -> None:
+        evaluate(out)
+
+        with (out / "listen.csv").open(encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        assert {(r["model"], r["scientific_name"]) for r in rows} == {
+            ("birdnet-2.4", "Turdus merula"),
+            ("birdnet-2.4", "Parus major"),
+            ("birdnet-plus-3.0-12k", "Turdus merula"),
+            ("birdnet-plus-3.0-12k", "Nannus troglodytes"),
+        }
+
+    def test_today_v24s_limit_would_shrink(self) -> None:
+        """A reminder the evaluation makes plain: 512 MiB is more than V2.4's peak asks for."""
+        assert limit_for(180) < memory_of("birdnet-2.4").limit_mib
+
+
+@pytest.mark.unit
+def test_part2_reads_the_kernel_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    import measure_birdnet_models as script
+
+    monkeypatch.setattr(script, "read", lambda _path: "console=tty1 mem=4G quiet\n")
+    assert part2_active()
+    monkeypatch.setattr(script, "read", lambda _path: "console=tty1 quiet\n")
+    assert not part2_active()

@@ -1,0 +1,26 @@
+---
+# Dodotronic Ultramic 250K Profile
+# High-frequency ultrasound microphone for bioacoustics (up to 125kHz Nyquist).
+# Unverified on Silvasonic bench; verify /proc/asound/cardX/stream0 on first attach.
+schema_version: "2.0"
+slug: ultramic_250k
+name: Dodotronic Ultramic 250K
+description: High-performance ultrasonic microphone (250kHz) for bioacoustics.
+manufacturer: Dodotronic
+model: Ultramic 250K
+audio:
+  sample_rate_hz: 250000
+  channels: 1
+  sample_format: S16LE
+  match:
+    usb_vendor_id: "0869"
+    usb_product_id: "0306"
+    alsa_name_contains: "250k"
+processing:
+  gain_db: 0.0
+  chunk_frames: 8192
+stream:
+  raw_enabled: true
+  processed_enabled: true
+  live_stream_enabled: false
+  segment_duration_s: 10

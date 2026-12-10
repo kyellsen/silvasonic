@@ -22,6 +22,7 @@ from pathlib import Path
 
 from common import (
     Colors,
+    configure_podman_env,
     discover_cov_args,
     ensure_initialized,
     print_error,
@@ -44,6 +45,7 @@ SYSTEM_WORKERS = int(os.environ.get("SILVASONIC_SYSTEM_WORKERS", "6"))
 
 def _pytest(marker: str, cmd: list[str]) -> int:
     """Run pytest with the given command and return the exit code."""
+    configure_podman_env()
     print_header(f"Running tests: {marker}")
     result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
@@ -502,6 +504,7 @@ SUITES = {
 def main() -> None:
     """Run a test suite by name from CLI arguments."""
     ensure_initialized()
+    configure_podman_env()
 
     if len(sys.argv) < 2 or sys.argv[1] not in SUITES:
         valid = ", ".join(SUITES.keys())

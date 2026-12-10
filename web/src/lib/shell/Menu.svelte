@@ -3,6 +3,7 @@
 // nothing else. Open, it shows groups with icon and label; closed, a rail
 // with the icon above a small label. The area colour marks the active entry.
 
+import { auth } from "#lib/auth/session.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { page } from "$app/state";
@@ -32,7 +33,7 @@ let version = $derived(station.info.data?.software_version ?? null);
       {group.label()}
     </p>
     <ul class="space-y-0.5">
-      {#each visible(group.entries, (capability) => station.has(capability)) as entry (entry.id)}
+      {#each visible(group.entries, (capability) => station.has(capability), auth.role) as entry (entry.id)}
         {@const active = holds(entry, page.url.pathname)}
         <li>
           <a

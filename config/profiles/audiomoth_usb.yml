@@ -1,6 +1,7 @@
 ---
 # AudioMoth USB Microphone Profile
-# Match via ALSA name fallback (Score 50) — exact VID/PID unknown.
+# Match via official Open Acoustic Devices USB VID:PID (Score 100) + ALSA fallback.
+# Unverified on Silvasonic bench; verify /proc/asound/cardX/stream0 on first attach.
 schema_version: "2.0"
 slug: audiomoth_usb
 name: AudioMoth USB Microphone
@@ -12,6 +13,8 @@ audio:
   channels: 1
   sample_format: S16LE
   match:
+    usb_vendor_id: "16d0"
+    usb_product_id: "06f3"
     alsa_name_contains: "AudioMoth"
 processing:
   gain_db: 0.0

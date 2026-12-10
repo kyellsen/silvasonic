@@ -71,7 +71,8 @@ This milestone takes over the scope the former v0.9.0 planned for a FastAPI + Ji
 ### Tasks
 
 - [ ] Form-based editing of settings, validated by the API (Settings shows the station's settings read-only, 2e548615; the API serves `GET /settings` only)
-- [ ] User management for administrators: invite, role, revoke (ADR-0034) (not started; the API serves no `/users` route yet)
+- [ ] User and token management for administrators: create, role (`viewer` / `operator` / `admin`, German UI: *Nur Lesen* / *Lesen & Schreiben* / *Admin*), revoke (ADR-0034) (not started; the API serves no `/users` route yet)
+- [ ] Update settings UI (coordinated with v0.14.0 / [ADR-0044](../../adr/0044-rollout-and-updates.md)): mode (`auto` default / `notify` / `manual`), reboot window, offline `.raucb` upload, update audit log and one-click rollback to previous slot
 
 ---
 

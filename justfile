@@ -23,6 +23,25 @@ alias s := setup
 setup:
     @{{ BOOTSTRAP_PYTHON }} scripts/setup.py
 
+# Wire the versioned git hooks into this clone (setup does it too)
+install-hooks:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    want=scripts/git-hooks
+    have=$(git config --get core.hooksPath || true)
+    if [ "$have" = "$want" ]; then echo "✅ core.hooksPath → $want (already)"; exit 0; fi
+    if [ -n "$have" ] && [ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]; then
+      echo "❌ core.hooksPath is '$have' in the config this worktree shares with the main checkout -- change it there, not from a worktree"
+      exit 1
+    fi
+    git config core.hooksPath "$want"
+    echo "✅ core.hooksPath → $want"
+
+# Remove the git hooks from this clone
+uninstall-hooks:
+    git config --unset core.hooksPath || true
+    @echo "✅ core.hooksPath unset"
+
 # ==============================================================================
 # CONTAINER LIFECYCLE (Podman)
 # ==============================================================================
@@ -64,8 +83,8 @@ logs:
 status:
     @{{ BOOTSTRAP_PYTHON }} scripts/status.py
 
-# 🧨 Factory Reset (Clean, Init, Build, Start)
-reset: clean setup build start
+# 🧨 Factory Reset (stack-reset, setup, build, start)
+reset: stack-reset setup build start
 
 # ==============================================================================
 # CODE QUALITY
@@ -96,6 +115,16 @@ verify *targets:
 # 🧬 Full CI Pipeline: Lint → Type → Unit → Int → Containerfile → Build → System → Smoke → E2E
 ci:
     @{{ BOOTSTRAP_PYTHON }} scripts/ci.py
+
+# 🔀 Push feature branch, open (or reuse) PR against main, and enable auto-merge
+[positional-arguments]
+pr *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/pr.py "$@"
+
+# ⚡ Fast single-service arm64 deploy to the desk test Pi (0 s recording gap)
+[positional-arguments]
+deploy-dev *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/deploy_dev.py "$@"
 
 # ==============================================================================
 # TESTING
@@ -153,11 +182,16 @@ test-e2e:
 clear:
     @{{ BOOTSTRAP_PYTHON }} scripts/clear.py
 
-# 🧼 clear + Container-Volumes löschen (Storage-Reset)
-clean:
+# 🧼 Destructive stack reset: clear + delete container volumes and workspace
+stack-reset:
     @{{ BOOTSTRAP_PYTHON }} scripts/clean.py
 
-# ☢️  clean + .venv + alle Silvasonic Container/Volumes/Networks/Images löschen
+# ⚠️  Deprecated alias for `just stack-reset`
+clean:
+    @echo "⚠️  'just clean' is deprecated for destructive resets — use 'just stack-reset' instead." >&2
+    @just stack-reset
+
+# ☢️  stack-reset + .venv + alle Silvasonic Container/Volumes/Networks/Images löschen
 nuke:
     @{{ BOOTSTRAP_PYTHON }} scripts/nuke.py
 

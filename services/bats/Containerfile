@@ -39,7 +39,7 @@ COPY packages/ ./packages/
 COPY services/bats/ ./services/bats/
 
 # Install the application and its dependencies into the system environment
-RUN uv pip install --no-cache --system -e ./packages/core -e ./services/bats
+RUN uv pip install --no-cache --system -e ./packages/core -e ./packages/analysis -e ./services/bats
 
 # numpy's OpenBLAS, which computes the spectrogram, would start one thread per
 # core of the host, not per CPU of the worker's limit (one CPU, ADR-0020).

@@ -88,6 +88,7 @@ silvasonic/
 ├── docs/                # Single Source of Truth — architecture, ADRs, specs
 │   └── index.md         # Documentation entry point
 ├── packages/            # Shared Python packages (namespace: silvasonic.*)
+│   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
 ├── services/            # Container service definitions & Containerfiles
@@ -139,6 +140,8 @@ Here are the most common daily commands:
 | `just check` (`c`)      | Static analysis & unit tests (fast check)                      |
 | `just verify` (`v`)     | Code quality & integration tests                               |
 | `just ci`               | Full CI pipeline (Lint → Type → Unit → Int → System → E2E)     |
+| `just pr`               | Push feature branch, open/reuse PR to `main` with auto-merge   |
+| `just deploy-dev <svc>` | Fast arm64 single-service deploy to desk test Pi (0 s gap)     |
 | `just docs`             | Start MkDocs live server (`localhost:8085`)                    |
 | `just nuke`             | Full reset (delete containers, volumes, `.venv`, and images)   |
 
@@ -177,6 +180,15 @@ Service-specific tests live inside `services/<svc>/tests/`. Cross-cutting tests 
 > **📚 Local Docs:** Run `just docs` to start the MkDocs live server at `http://localhost:8085`.
 
 > **🤖 AI Agents:** Your instructions are in **[AGENTS.md](https://github.com/kyellsen/silvasonic/blob/main/AGENTS.md)**. Read it first before doing any work on this repository.
+
+---
+
+## Contributing & Domain Evaluation
+
+Contributions and domain evaluation are explicitly welcome — whether in bioacoustics, ornithology, bat ecology, field testing, hardware, or software engineering.
+
+- **Issues & Feature Requests:** Please open an issue on [GitHub Issues](https://github.com/kyellsen/silvasonic/issues) for bug reports, questions, or feature requests, or submit a pull request.
+- **Direct Exchange:** For deeper domain evaluation or joint field deployments, feel free to get in touch directly at `io@arbosphere.de`.
 
 ---
 

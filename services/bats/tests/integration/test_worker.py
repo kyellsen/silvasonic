@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 import soundfile as sf
+from silvasonic.analysis import worker as worker_module
 from silvasonic.bats import service as service_module
 from silvasonic.bats.service import BatsService
 from silvasonic.bats.species import register_species
@@ -212,7 +213,7 @@ class TestIdleRound:
                 await asyncio.sleep(0.01)
 
         writer: sqlite3.Connection | None = None
-        with patch.object(service_module, "claim_next", new=counted_claim):
+        with patch.object(worker_module, "claim_next", new=counted_claim):
             task = asyncio.create_task(service.run())
             try:
                 # The model is registered and the settings loaded: both write or may
@@ -265,8 +266,9 @@ class TestWorker:
         assert activity.ultrasonic_activity is True
         assert activity.windows == 19
         assert 0 < activity.windows_active < 19
-        assert activity.activity_db > 16.0
+        assert activity.activity_db >= BatsSettings().trigger_threshold_db
         assert entry["trigger_min_frequency_hz"] == 9000.0
+        assert entry["trigger_rule"] == 3
         (detection,) = await _detections()
         assert detection.recording_id == calls
         assert detection.analyzer == "bats"
@@ -333,7 +335,7 @@ class TestWorker:
         activity = BatsAnalysisState.model_validate(entry)
         assert activity.ultrasonic_activity is False
         assert (activity.windows, activity.windows_active) == (19, 0)
-        assert activity.activity_db < 16.0
+        assert activity.activity_db < BatsSettings().trigger_threshold_db
         assert service.stats.total_silent == 1
         assert model.windows == service.stats.total_windows_active
         assert 0 < model.windows < 19
@@ -433,7 +435,7 @@ class TestWorker:
         )
         model = fake_classifier({PIPISTRELLE: 0.9})
         refused: list[object] = []
-        real_finish = service_module.finish
+        real_finish = worker_module.finish
 
         async def locked(
             analyzer: str, recording_id: Any, state: Any, *rest: Any, **claim: Any
@@ -448,7 +450,7 @@ class TestWorker:
             return bool(refused)
 
         service = _service(tmp_path, model)
-        with patch.object(service_module, "finish", new=locked):
+        with patch.object(worker_module, "finish", new=locked):
             await _run_until([service], was_refused)
 
         entry = (await station.state(calls))["bats"]

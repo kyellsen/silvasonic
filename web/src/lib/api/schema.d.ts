@@ -2788,11 +2788,11 @@ export interface components {
              */
             clip_padding_s: number;
             /**
-             * @description Which model analyses; a change takes effect at the worker's next cycle
+             * @description Which model analyses, or auto: the best model the station's memory holds; a change recreates the worker with the limit that model needs
              * @default birdnet-2.4
              * @enum {string}
              */
-            model: "birdnet-2.4" | "birdnet-plus-3.0-10k-bnl";
+            model: "auto" | "birdnet-plus-3.0-12k" | "birdnet-plus-3.0-12k-fp16" | "birdnet-plus-3.0-10k-bnl" | "birdnet-2.4";
             /**
              * @description Inference threads of the model, read when a model loads; at most the reference station's four cores
              * @default 1
@@ -2828,7 +2828,7 @@ export interface components {
             processing_order: "oldest_first" | "newest_first";
             /**
              * @description Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model
-             * @default 16
+             * @default 23
              */
             trigger_threshold_db: number;
             /**

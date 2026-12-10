@@ -74,3 +74,143 @@ test("the upload window is on the station's clock, and in UTC while it has no ti
   await expect(sync.getByText("22:00\u201306:00", { exact: true })).toBeVisible();
   await expect(sync.getByText("(UTC)")).toHaveCount(0);
 });
+
+test("a writable section sends only changed fields with If-Match and CSRF header", async ({
+  page,
+}) => {
+  const sent: Array<{
+    body: unknown;
+    ifMatch: string | null;
+    csrf: string | null;
+    contentType: string | null;
+  }> = [];
+  const base = recorded.settings.recording ?? { auto_enrollment: true, max_microphones: 5 };
+  let current = { ...base };
+  let etag = '"r1"';
+
+  await playBack(page, { "/info": { ...recorded.info, writes_enabled: true } });
+  await page.route("**/api/v1/settings/recording", async (route) => {
+    const req = route.request();
+    if (req.method() === "PATCH") {
+      sent.push({
+        body: req.postDataJSON(),
+        ifMatch: req.headers()["if-match"] ?? null,
+        csrf: req.headers()["x-silvasonic-csrf"] ?? null,
+        contentType: req.headers()["content-type"] ?? null,
+      });
+      current = { ...current, ...(req.postDataJSON() as Record<string, unknown>) };
+      etag = '"r2"';
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: etag },
+      body: JSON.stringify(current),
+    });
+  });
+
+  await page.goto("/settings");
+  await expect(page.getByTestId("settings-read-only")).toHaveCount(0);
+  await page.getByTestId("settings-edit-recording").click();
+
+  const form = page.getByTestId("settings-form-recording");
+  await expect(form).toBeVisible();
+  await expect(form.getByTestId("settings-save-recording")).toBeDisabled();
+
+  await form.getByTestId("settings-input-recording-max_microphones").fill("8");
+  await form.getByTestId("settings-save-recording").click();
+
+  await expect(form.getByTestId("settings-notice-recording")).toHaveText("Saved.");
+  await expect(form.getByTestId("settings-save-recording")).toBeDisabled();
+  expect(sent).toEqual([
+    {
+      body: { max_microphones: 8 },
+      ifMatch: '"r1"',
+      csrf: "1",
+      contentType: "application/merge-patch+json",
+    },
+  ]);
+});
+
+test("storage thresholds ask for confirmation on 409 would_delete_recordings and surface 422 field errors", async ({
+  page,
+}) => {
+  const base = recorded.settings.storage ?? {
+    warning_percent: 70,
+    critical_percent: 80,
+    emergency_percent: 90,
+    detection_max_age_days: null,
+    cleanup_interval_s: 60,
+    cleanup_batch_files: 50,
+    index_interval_s: 2,
+    detection_cleanup_batch_rows: 500,
+    wal_checkpoint_interval_s: 300,
+  };
+  let calls = 0;
+
+  await playBack(page, { "/info": { ...recorded.info, writes_enabled: true } });
+  await page.route("**/api/v1/settings/storage*", async (route) => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { ETag: '"s1"' },
+        body: JSON.stringify(base),
+      });
+      return;
+    }
+    calls += 1;
+    const url = new URL(req.url());
+    if (calls === 1) {
+      await route.fulfill({
+        status: 422,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          title: "Unprocessable Entity",
+          status: 422,
+          code: "validation_failed",
+          errors: [{ pointer: "/warning_percent", code: "out_of_range", detail: "raw-secret" }],
+        }),
+      });
+      return;
+    }
+    if (url.searchParams.get("confirm") !== "true") {
+      await route.fulfill({
+        status: 409,
+        contentType: "application/problem+json",
+        body: JSON.stringify({
+          title: "Conflict",
+          status: 409,
+          code: "would_delete_recordings",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { ETag: '"s2"' },
+      body: JSON.stringify({ ...base, warning_percent: 60 }),
+    });
+  });
+
+  await page.goto("/settings");
+  await page.getByTestId("settings-edit-storage").click();
+  const form = page.getByTestId("settings-form-storage");
+  await form.getByTestId("settings-input-storage-warning_percent").fill("60");
+  await form.getByTestId("settings-save-storage").click();
+
+  await expect(form.getByTestId("settings-issue-storage-warning_percent")).toHaveText(
+    "Out of the allowed range",
+  );
+  await expect(page.getByText("raw-secret")).toHaveCount(0);
+
+  // Retry triggers 409 -> confirm dialog -> confirm=true succeeds
+  await form.getByTestId("settings-save-storage").click();
+  const dialog = page.getByTestId("confirm");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId("confirm-action")).toBeEnabled();
+  await dialog.getByTestId("confirm-action").click();
+  await expect(form.getByTestId("settings-notice-storage")).toHaveText("Saved.");
+});

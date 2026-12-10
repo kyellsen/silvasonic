@@ -238,7 +238,7 @@ def _other(notice: Notice, words: _Words) -> tuple[str, str]:
     kind = "raised" if notice.resolved_at is None else "resolved"
     values = {
         "station": notice.station_name,
-        "code": notice.code,
+        "code": short_name(notice.code),
         "raised": words.time(notice.raised_at),
         "resolved": words.time(notice.resolved_at),
     }

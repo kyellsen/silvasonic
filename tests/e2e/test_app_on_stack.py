@@ -66,5 +66,8 @@ def test_station_app_on_the_stack(
         tmp_path,
         BROWSER_TIMEOUT_S,
     )
-    assert run.exit_code == 0, f"Playwright failed (traces in {tmp_path}):\n{run.output}"
+    assert run.exit_code == 0, (
+        f"Playwright failed (traces in {tmp_path}):\n{run.output}\n"
+        f"--- Stack diagnostics ---\n{stack.diagnostics()}"
+    )
     shutil.rmtree(tmp_path)

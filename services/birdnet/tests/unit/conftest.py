@@ -16,6 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @pytest.fixture(autouse=True)
+def no_cgroup_limit(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """No ``memory.max`` unless a test writes one: the host's cgroup is not the worker's."""
+    absent = tmp_path_factory.mktemp("cgroup") / "memory.max"
+    with patch("silvasonic.birdnet.service.CGROUP_MEMORY_MAX", absent):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def model_registration() -> Iterator[AsyncMock]:
     """A unit test has no database: the worker's models are registered nowhere."""
     with patch("silvasonic.birdnet.service.register_models", new=AsyncMock()) as register:

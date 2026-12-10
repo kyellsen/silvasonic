@@ -2,13 +2,13 @@ name: Silvasonic CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
-    branches: [main, dev]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Scale down parallel workers for 2-vCPU GitHub Runner
@@ -17,8 +17,56 @@ env:
   SILVASONIC_SYSTEM_WORKERS: "2"
 
 jobs:
+  changes:
+    name: Detect docs-only PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mapfile -t changed < <(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+          if [ "${#changed[@]}" -eq 0 ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          docs_only=true
+          for file in "${changed[@]}"; do
+            if [[ "$file" =~ ^docs/api/.*\.ya?ml$ ]]; then
+              docs_only=false
+              break
+            fi
+            if ! [[ "$file" =~ ^(docs/|mkdocs\.yml$|.*\.md$) ]]; then
+              docs_only=false
+              break
+            fi
+          done
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
   ci:
     name: Full Pipeline (ci)
+    needs: changes
     # Pinned, not ubuntu-latest: on ubuntu-26.04 (the latest since 2026-11)
     # rootless Podman cannot tear down a testcontainer's network ("rootless
     # netns: kill network process: permission denied"), and the integration
@@ -33,17 +81,39 @@ jobs:
     timeout-minutes: 40
     env:
       # The job `web` below runs the same web gate in parallel, and the
-      # auto-merge waits for the whole workflow, both jobs, to succeed.
+      # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "latest"
+          enable-cache: true
+
+      - name: Setup just (docs-only fast path)
+        if: needs.changes.outputs.docs_only == 'true'
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Run Docs-Only Checks
+        if: needs.changes.outputs.docs_only == 'true'
+        run: |
+          uv sync --locked
+          just install-hooks
+          just check --static
+          NO_MKDOCS_2_WARNING=1 uv run mkdocs build --strict -d /tmp/silvasonic-mkdocs-ci
 
       - name: Install system tools
+        if: needs.changes.outputs.docs_only != 'true'
         run: |
           # ffmpeg (recorder) & rclone (processor integration tests)
           sudo apt-get update -qq
@@ -63,13 +133,8 @@ jobs:
           # machines' version. The runner image has Ansible but not this.
           pipx install ansible-lint==26.11.1
 
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          version: "latest"
-          enable-cache: true
-
       - name: Configure Rootless Podman
+        if: needs.changes.outputs.docs_only != 'true'
         run: |
           # Ensure XDG_RUNTIME_DIR is set for rootless Podman
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -117,6 +182,7 @@ jobs:
           cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
 
       - name: Create CI Environment
+        if: needs.changes.outputs.docs_only != 'true'
         run: |
           # Generate .env with CI-appropriate values (NOT the dev defaults).
           # Lines must NOT have leading whitespace — dotenv and podman-compose
@@ -140,6 +206,7 @@ jobs:
           sed -i 's/^[[:space:]]*//' .env
 
       - name: Pre-pull Test Container Images
+        if: needs.changes.outputs.docs_only != 'true'
         run: |
           # Pull large images upfront so testcontainers doesn't timeout
           # during fixture setup (pytest-timeout = 30s).
@@ -157,18 +224,21 @@ jobs:
           wait
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.1
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
 
       - name: Setup Node
-        uses: actions/setup-node@v7.2.0
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "26"
+          node-version-file: .node-version
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install the Station app's dependencies
+        if: needs.changes.outputs.docs_only != 'true'
         # The stage E2E Tests runs web/'s stack specs with web/node_modules,
         # which the skipped Web Gate stage would install on a developer
         # machine. The job `web` below runs the gate itself.
@@ -176,9 +246,11 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Initialize Project
+        if: needs.changes.outputs.docs_only != 'true'
         run: just setup
 
       - name: Pull the e2e browser image
+        if: needs.changes.outputs.docs_only != 'true'
         # The Playwright image web/scripts/e2e-container.mjs pins, about
         # 2.6 GB. The stage E2E Tests never pulls: without the image it fails
         # and names this command (tests/e2e/_browser.py, which prints the pin).
@@ -187,10 +259,12 @@ jobs:
           df -h "$HOME"
 
       - name: Run Full Pipeline
+        if: needs.changes.outputs.docs_only != 'true'
         run: just ci
 
   web:
     name: Station app (web gate)
+    needs: changes
     # The Station app's gate (web/, ADR-0036), the one `just ci` runs as its
     # stage Web Gate on the developer machines. Here it runs as a job of its
     # own, in parallel to `ci`, which skips that stage.
@@ -201,32 +275,45 @@ jobs:
         working-directory: web
 
     steps:
+      - name: Skip web gate on docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        working-directory: .
+        run: echo "Docs-only PR (no web/ or OpenAPI changes) — skipping web gate"
+
       - name: Checkout repository
-        uses: actions/checkout@v7
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.1
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           # The version comes from the packageManager field.
           package_json_file: web/package.json
 
       - name: Setup Node
-        uses: actions/setup-node@v7.2.0
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # The gateway image builds the app with node:26-alpine.
-          node-version: "26"
+          node-version-file: .node-version
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install dependencies
+        if: needs.changes.outputs.docs_only != 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Run the web gate
+        if: needs.changes.outputs.docs_only != 'true'
         # Lint, design-token copy, generated API types against
         # docs/api/openapi.yaml, svelte-check, unit tests. No network needed.
         run: pnpm run gate
 
       - name: Check that the gate changed no tracked file
+        if: needs.changes.outputs.docs_only != 'true'
         # A fresh checkout: any change is the install's or the gate's. `just ci`
         # compares only web/'s manifests, since its checkout may be shared.
         run: git diff --exit-code -- .
