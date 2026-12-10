@@ -3,13 +3,16 @@ import type { Problem } from "#lib/api/problem.ts";
 import {
   deletionConfirmKind,
   draftOfSection,
+  emptyDraftOfSection,
   enumOptionLabel,
   isDirtySection,
+  isSettingsInvalid,
   issuesFromProblem,
   isWritableSection,
   patchOfSection,
   readOnlyRows,
   rebaseSectionDraft,
+  repairPatchOfSection,
   SECTION_FIELDS,
   sectionIssueText,
 } from "./section-form.ts";
@@ -326,6 +329,28 @@ describe("section-form", () => {
     ).toEqual({
       kind: "change",
       body: { bandwidth_limit_bytes_per_s: null },
+    });
+  });
+
+  it("builds a minimal repair patch only from touched fields when repairing 409 settings_invalid", () => {
+    expect(isSettingsInvalid(makeProblem(409, "settings_invalid"))).toBe(true);
+    expect(isSettingsInvalid(makeProblem(409, "conflict"))).toBe(false);
+
+    const draft = { ...emptyDraftOfSection("storage"), warning_percent: "70" };
+    expect(repairPatchOfSection("storage", draft, new Set(["warning_percent"]))).toEqual({
+      kind: "change",
+      body: { warning_percent: 70 },
+    });
+
+    expect(
+      repairPatchOfSection(
+        "storage",
+        { ...emptyDraftOfSection("storage"), warning_percent: "85", critical_percent: "80" },
+        new Set(["warning_percent", "critical_percent"]),
+      ),
+    ).toEqual({
+      kind: "invalid",
+      issues: { thresholds: "threshold_order" },
     });
   });
 });

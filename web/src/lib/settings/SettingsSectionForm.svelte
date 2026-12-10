@@ -3,6 +3,7 @@
 // Reads GET /settings/{section} on mount for its ETag (If-Match), validates
 // client-side and maps RFC 9457 Problem Details (422 errors[], 409 deletion
 // confirmations, 412 conflicts, 403 writes_disabled, 503 transient busy).
+import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { onMount, tick } from "svelte";
 import {
   type ApiResult,
@@ -12,6 +13,7 @@ import {
   isTransient,
   type Schemas,
 } from "#lib/api/client.ts";
+import type { Problem } from "#lib/api/problem.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
@@ -22,18 +24,22 @@ import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
 import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { station } from "#lib/shell/station.svelte.ts";
+import { problemRows } from "./fields.ts";
 import {
   asSettingsPatch,
   deletionConfirmKind,
   draftOfSection,
+  emptyDraftOfSection,
   enumOptionLabel,
   type FieldSpec,
   formFieldLabel,
   isDirtySection,
+  isSettingsInvalid,
   issuesFromProblem,
   patchOfSection,
   readOnlyRows,
   rebaseSectionDraft,
+  repairPatchOfSection,
   SECTION_FIELDS,
   type SectionDraft,
   type SectionIssues,
@@ -66,8 +72,10 @@ interface Notice {
 
 const read = new Query<Schemas["SettingsSectionValue"]>();
 let base = $state<Record<string, unknown> | null>(null);
+let invalidProblem = $state<Problem | null>(null);
 let etag = $state<string | null>(null);
 let draft = $state<SectionDraft>({});
+let touchedKeys = $state<string[]>([]);
 let issues = $state<SectionIssues>({});
 let notice = $state<Notice | null>(null);
 let sending = $state(false);
@@ -76,12 +84,24 @@ let formEl = $state<HTMLFormElement | null>(null);
 
 let writable = $derived(auth.can("admin"));
 let specs = $derived(SECTION_FIELDS[section]);
-let reading = $derived(base ? patchOfSection(section, base, draft) : null);
-let dirty = $derived(base !== null && isDirtySection(section, base, draft));
+let repairing = $derived(base === null && invalidProblem !== null);
+let touched = $derived(new Set(touchedKeys));
+let reading = $derived(
+  base !== null
+    ? patchOfSection(section, base, draft)
+    : repairing
+      ? repairPatchOfSection(section, draft, touched)
+      : null,
+);
+let dirty = $derived(base !== null ? isDirtySection(section, base, draft) : touchedKeys.length > 0);
 let changed = $derived(
   reading !== null && (reading.kind === "invalid" || Object.keys(reading.body).length > 0),
 );
 let readonlyInfo = $derived(base ? readOnlyRows(section, base, i18n.locale, zoneless) : []);
+
+function markTouched(key: string): void {
+  if (!touchedKeys.includes(key)) touchedKeys = [...touchedKeys, key];
+}
 
 function fieldId(key: string): string {
   return `settings-${section}-${key.replaceAll(".", "-")}`;
@@ -94,8 +114,10 @@ function issueId(key: string): string {
 function settle(result: Extract<ApiResult<Schemas["SettingsSectionValue"]>, { kind: "ok" }>): void {
   const data = result.data as Record<string, unknown>;
   base = data;
+  invalidProblem = null;
   etag = result.response.headers.get("etag");
   draft = draftOfSection(section, data);
+  touchedKeys = [];
   issues = {};
 }
 
@@ -106,7 +128,23 @@ async function load(signal?: AbortSignal): Promise<ApiResult<Schemas["SettingsSe
       signal,
     }),
   );
-  if (result.kind === "ok") settle(result);
+  if (result.kind === "ok") {
+    settle(result);
+    return result;
+  }
+  if (result.kind === "problem" && isSettingsInvalid(result.problem)) {
+    base = null;
+    invalidProblem = result.problem;
+    etag = result.response.headers.get("etag");
+    draft = emptyDraftOfSection(section);
+    touchedKeys = [];
+    issues = issuesFromProblem(section, result.problem);
+    return {
+      kind: "ok",
+      data: {} as Schemas["SettingsSectionValue"],
+      response: result.response,
+    };
+  }
   return result;
 }
 
@@ -141,9 +179,10 @@ async function focusFirstInvalid(): Promise<void> {
 }
 
 async function sendPatch(body: Record<string, unknown>, confirm = false): Promise<void> {
-  if (base === null || sending) return;
+  if ((base === null && !repairing) || sending) return;
   sending = true;
-  const before = draftOfSection(section, base);
+  const wasRepairing = repairing;
+  const before = base !== null ? draftOfSection(section, base) : null;
   const result = await call(
     api.PATCH("/settings/{section}", {
       params: {
@@ -187,14 +226,21 @@ async function sendPatch(body: Record<string, unknown>, confirm = false): Promis
   }
   if (problem.code === "precondition_failed" || problem.code === "precondition_required") {
     const typed = $state.snapshot(draft);
+    const prevTouched = [...touchedKeys];
     const again = await load();
     if (again.kind === "ok") {
-      draft = rebaseSectionDraft(
-        section,
-        typed,
-        before,
-        draftOfSection(section, again.data as Record<string, unknown>),
-      );
+      if (base !== null && before !== null) {
+        draft = rebaseSectionDraft(section, typed, before, draftOfSection(section, base));
+      } else if (wasRepairing && repairing) {
+        draft = typed;
+        touchedKeys = prevTouched;
+      } else if (base !== null && wasRepairing) {
+        const nextDraft = draftOfSection(section, base);
+        for (const key of prevTouched) {
+          if (key in typed) nextDraft[key] = typed[key] as string | boolean;
+        }
+        draft = nextDraft;
+      }
     }
     notice = {
       text:
@@ -225,7 +271,7 @@ async function sendPatch(body: Record<string, unknown>, confirm = false): Promis
 
 async function save(event: SubmitEvent): Promise<void> {
   event.preventDefault();
-  if (base === null || reading === null || sending) return;
+  if ((base === null && !repairing) || reading === null || sending) return;
   notice = null;
   if (reading.kind === "invalid") {
     issues = reading.issues;
@@ -238,8 +284,14 @@ async function save(event: SubmitEvent): Promise<void> {
 }
 
 function discard(): void {
-  if (base !== null) draft = draftOfSection(section, base);
-  issues = {};
+  if (base !== null) {
+    draft = draftOfSection(section, base);
+    issues = {};
+  } else if (repairing) {
+    draft = emptyDraftOfSection(section);
+    touchedKeys = [];
+    issues = invalidProblem ? issuesFromProblem(section, invalidProblem) : {};
+  }
   notice = null;
 }
 
@@ -284,6 +336,20 @@ function isFieldInvalid(spec: FieldSpec): boolean {
       novalidate
       data-testid="settings-form-{section}"
     >
+      {#if invalidProblem}
+        <div
+          class="flex items-start gap-3 rounded-lg bg-danger-soft px-3 py-2 text-sm"
+          data-testid="settings-invalid"
+        >
+          <TriangleAlert class="mt-0.5 size-4 shrink-0 text-danger-text" aria-hidden="true" />
+          <div class="min-w-0 space-y-1">
+            <p class="text-danger-text">{problemText(invalidProblem)}</p>
+            <p class="text-muted-foreground">{m.settings_invalid_text()}</p>
+            <Facts rows={problemRows(section, invalidProblem)} />
+            <p class="text-muted-foreground">{m.settings_repair_hint()}</p>
+          </div>
+        </div>
+      {/if}
       <fieldset class="space-y-4" disabled={!writable || sending}>
         <div class="grid gap-3.5 sm:grid-cols-2">
           {#each specs as spec (spec.key)}
@@ -300,6 +366,7 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                     checked={Boolean(draft[spec.key])}
                     onchange={(event) => {
                       draft[spec.key] = event.currentTarget.checked;
+                      markTouched(spec.key);
                       clearIssue(spec.key);
                     }}
                     data-testid="settings-input-{section}-{spec.key}"
@@ -321,6 +388,7 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                   value={String(draft[spec.key] ?? "")}
                   onchange={(event) => {
                     draft[spec.key] = event.currentTarget.value;
+                    markTouched(spec.key);
                     clearIssue(spec.key);
                   }}
                   aria-invalid={isFieldInvalid(spec) ? "true" : undefined}
@@ -328,6 +396,9 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                   class={INPUT}
                   data-testid="settings-input-{section}-{spec.key}"
                 >
+                  {#if repairing}
+                    <option value="">{m.settings_repair_unchanged()}</option>
+                  {/if}
                   {#each spec.options ?? [] as option (option)}
                     <option value={option}>{enumOptionLabel(option)}</option>
                   {/each}
@@ -350,6 +421,7 @@ function isFieldInvalid(spec: FieldSpec): boolean {
                   value={String(draft[spec.key] ?? "")}
                   oninput={(event) => {
                     draft[spec.key] = event.currentTarget.value;
+                    markTouched(spec.key);
                     clearIssue(spec.key);
                   }}
                   inputmode={inputModeFor(spec)}

@@ -759,6 +759,8 @@
   "settings_order_oldest_first": "Oldest first",
   "settings_per_second": "{amount}/s",
   "settings_readonly_heading": "Operational values (read-only)",
+  "settings_repair_hint": "Only fields you fill in here are sent to repair the stored section.",
+  "settings_repair_unchanged": "Keep stored value",
   "settings_section_recording": "Recording",
   "settings_section_storage": "Storage",
   "settings_section_sync": "Upload",

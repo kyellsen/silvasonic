@@ -759,6 +759,8 @@
   "settings_order_oldest_first": "Älteste zuerst",
   "settings_per_second": "{amount}/s",
   "settings_readonly_heading": "Betriebswerte (schreibgeschützt)",
+  "settings_repair_hint": "Nur Felder, die du hier ausfüllst, werden zur Reparatur des gespeicherten Bereichs gesendet.",
+  "settings_repair_unchanged": "Gespeicherten Wert behalten",
   "settings_section_recording": "Aufnahme",
   "settings_section_storage": "Speicher",
   "settings_section_sync": "Upload",
