@@ -24,6 +24,7 @@ from silvasonic.api.export import (
     FORMATS,
     TIME_ORDER_MIN_ROWS,
     ExportFormat,
+    ExportRow,
     SlotResponse,
     encode_chunks,
 )
@@ -104,6 +105,7 @@ def statement() -> Select[*tuple[Any, ...]]:
             Recording.clock_synced,
             Species.scientific_name,
             Species.common_names,
+            Species.category,
             AnalysisModel.version.label("model_version"),
         )
         .join(Recording, Recording.id == Detection.recording_id)
@@ -336,7 +338,7 @@ async def export_detections(
             chunk=CHUNK_ROWS,
             limit=limit,
             key_of=lambda row: sort_key("started_at", row.Detection),
-            item_of=lambda row: detection_of(row, languages),
+            item_of=lambda row: ExportRow(detection_of(row, languages), row.category),
         )
         stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
         return SlotResponse(
