@@ -16,7 +16,7 @@ import pytest
 from silvasonic.api.activity import activity_from_beat, clock_synced
 from silvasonic.api.heartbeats import FileStatusSource, Heartbeats
 from silvasonic.core.runtime_status import STATUS_FILE, Freshness
-from silvasonic.core.schemas.status import HeartbeatPayload, RecorderStatus
+from silvasonic.core.schemas.status import HeartbeatPayload, RecorderStatus, RecorderStatusReason
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 STATUS_EXAMPLES = REPO_ROOT / "contracts" / "service-status" / "examples"
@@ -98,7 +98,7 @@ class TestRustRecorderStatusMapping:
         ],
     )
     def test_standby_reasons_map_operator_actionable_ones_to_failed(
-        self, reason: str, expected_state: str
+        self, reason: RecorderStatusReason, expected_state: str
     ) -> None:
         beat = HeartbeatPayload(
             service="recorder",
@@ -113,7 +113,7 @@ class TestRustRecorderStatusMapping:
             meta={},
             recorder=RecorderStatus(
                 state="standby",
-                reason=reason,  # type: ignore[arg-type]
+                reason=reason,
                 start_count=1,
                 frames_dropped=0,
                 segments_promoted=0,
