@@ -186,6 +186,23 @@ def _find_forbidden_additional_properties(node: Any, prefix: str = "") -> list[s
     return hits
 
 
+def _find_dropped_nested_keys(raw: Any, dumped: Any, prefix: str = "") -> list[str]:
+    """Return dotted paths of nested keys present in ``raw`` but dropped from ``dumped``."""
+    dropped: list[str] = []
+    if isinstance(raw, dict) and isinstance(dumped, dict):
+        for key, value in raw.items():
+            child = f"{prefix}.{key}" if prefix else key
+            if key not in dumped:
+                if prefix:
+                    dropped.append(child)
+            else:
+                dropped.extend(_find_dropped_nested_keys(value, dumped[key], child))
+    elif isinstance(raw, list) and isinstance(dumped, list):
+        for idx, (raw_item, dumped_item) in enumerate(zip(raw, dumped, strict=False)):
+            dropped.extend(_find_dropped_nested_keys(raw_item, dumped_item, f"{prefix}[{idx}]"))
+    return dropped
+
+
 def _station_status_openapi_validator(station_openapi: dict[str, Any]) -> Any:
     registry = Registry().with_resource(
         "openapi.yaml",
@@ -333,17 +350,46 @@ class TestTolerantReadingAndVersioning:
     ) -> None:
         schema = _load_json(export_contracts.schema_path(spec, CONTRACTS_DIR))
         validator = _schema_validator(schema)
-        for filename in (
-            "valid_unknown_top_level_field.json",
-            "valid_unknown_nested_field.json",
-        ):
-            fixture = CONTRACTS_DIR / spec.name / "examples" / filename
-            assert fixture.is_file(), f"Missing B-2 fixture: {fixture}"
-            payload = _load_json(fixture)
-            assert list(validator.iter_errors(payload)) == [], (
-                f"{fixture} must be accepted by {spec.name}/schema.json"
-            )
-            spec.model.model_validate(payload)
+        top_props = set(schema["properties"])
+
+        top_fixture = CONTRACTS_DIR / spec.name / "examples" / "valid_unknown_top_level_field.json"
+        assert top_fixture.is_file(), f"Missing B-2 fixture: {top_fixture}"
+        top_payload = _load_json(top_fixture)
+        assert list(validator.iter_errors(top_payload)) == [], (
+            f"{top_fixture} must be accepted by {spec.name}/schema.json"
+        )
+        top_model = spec.model.model_validate(top_payload)
+        top_dumped = top_model.model_dump(mode="json")
+        unknown_top = set(top_payload) - top_props
+        assert unknown_top, (
+            f"{top_fixture.name} must contain at least one key absent from schema['properties']"
+        )
+        assert unknown_top.isdisjoint(top_dumped), (
+            f"{top_fixture.name} unknown top-level keys {unknown_top} were not ignored by Pydantic"
+        )
+
+        nested_fixture = CONTRACTS_DIR / spec.name / "examples" / "valid_unknown_nested_field.json"
+        assert nested_fixture.is_file(), f"Missing B-2 fixture: {nested_fixture}"
+        nested_payload = _load_json(nested_fixture)
+        assert list(validator.iter_errors(nested_payload)) == [], (
+            f"{nested_fixture} must be accepted by {spec.name}/schema.json"
+        )
+        nested_model = spec.model.model_validate(nested_payload)
+        nested_dumped = nested_model.model_dump(mode="json")
+        assert set(nested_payload) <= top_props, (
+            f"{nested_fixture.name} should isolate nested unknown keys (no unknown top-level keys)"
+        )
+        dropped_nested = _find_dropped_nested_keys(nested_payload, nested_dumped)
+        assert dropped_nested, (
+            f"{nested_fixture.name} must contain at least one nested key dropped by Pydantic"
+        )
+
+    def test_dropped_nested_key_detector_reports_empty_for_clean_payload(self) -> None:
+        clean = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
+        )
+        dumped = RecorderConfig.model_validate(clean).model_dump(mode="json")
+        assert _find_dropped_nested_keys(clean, dumped) == []
 
 
 @pytest.fixture(scope="module")
@@ -557,7 +603,7 @@ class TestServiceStatusRuntimeAlignment:
             CONTRACTS_DIR / "service-status" / "examples" / "valid_recorder_recording.json"
         )
         beat = HeartbeatPayload.model_validate(recording_raw)
-        assert beat.version == "0.13.0"
+        assert beat.version == "0.13.0+01234567"
         assert beat.recorder is not None
         assert beat.recorder.state == "recording"
         assert beat.recorder.start_count == 1
@@ -586,6 +632,41 @@ class TestServiceStatusRuntimeAlignment:
             assert standby_beat.recorder is not None
             assert standby_beat.recorder.state == "standby"
             assert standby_beat.recorder.reason == reason
+
+    def test_recorder_status_versions_match_b5a_release_identifier_and_dev_format(self) -> None:
+        semver_re = re.compile(SEMVER_PATTERN)
+        manifest_dir = CONTRACTS_DIR / "release-manifest" / "examples"
+        for manifest_path in sorted(manifest_dir.glob("valid_*.json")):
+            manifest = _load_json(manifest_path)
+            assert "+" not in manifest["version"], (
+                f"{manifest_path.name} version must omit '+build' metadata so "
+                "'<version>+<short_sha>' forms valid SemVer (B-5a)"
+            )
+            release_id = f"{manifest['version']}+{manifest['commit'][:8]}"
+            assert semver_re.fullmatch(release_id) is not None, manifest_path.name
+
+        aarch64_manifest = _load_json(manifest_dir / "valid_aarch64_release.json")
+        expected_release_version = f"{aarch64_manifest['version']}+{aarch64_manifest['commit'][:8]}"
+
+        status_dir = CONTRACTS_DIR / "service-status" / "examples"
+        status_schema = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+        status_validator = _schema_validator(status_schema)
+
+        recorder_examples = sorted(status_dir.glob("valid_recorder_*.json"))
+        assert recorder_examples
+        for path in recorder_examples:
+            payload = _load_json(path)
+            assert payload.get("version") == expected_release_version, (
+                f"{path.name} version {payload.get('version')!r} must match canonical B-5a "
+                f"release identifier {expected_release_version!r}"
+            )
+
+        # B-5a: local builds without SILVASONIC_RELEASE_VERSION report '<crate>-dev'.
+        dev_payload = _load_json(status_dir / "valid_recorder_standby_no_config.json")
+        dev_payload["version"] = "0.13.0-dev"
+        assert semver_re.fullmatch(dev_payload["version"]) is not None
+        assert list(status_validator.iter_errors(dev_payload)) == []
+        assert HeartbeatPayload.model_validate(dev_payload).version == "0.13.0-dev"
 
     def test_legacy_python_recorder_heartbeat_still_maps_in_station_api(self) -> None:
         legacy_beat = HeartbeatPayload(
@@ -665,6 +746,9 @@ class TestContractVectors:
         vectors = vectors_doc["vectors"]
         assert len(vectors) >= 5
 
+        has_serial_fails_alone_candidate_passes = False
+        has_serial_passes_alone_candidate_fails = False
+
         for case in vectors:
             serial = case["usb_serial"] or None
             vendor = case["usb_vendor_id"]
@@ -686,14 +770,27 @@ class TestContractVectors:
                 assert instance_id == case["expected_instance_id"], case["name"]
                 assert pattern.fullmatch(instance_id) is not None, case["name"]
                 assert status_dir_name(instance_id) == instance_id, case["name"]
+                if serial is not None and pattern.fullmatch(serial) is None:
+                    has_serial_fails_alone_candidate_passes = True
             else:
                 assert case["expected_instance_id"] is None, case["name"]
                 if vendor and product and serial:
                     candidate = f"{vendor}-{product}-{serial}"
                     assert pattern.fullmatch(candidate) is None, case["name"]
                     assert status_dir_name(candidate) is None, case["name"]
+                    if pattern.fullmatch(serial) is not None:
+                        has_serial_passes_alone_candidate_fails = True
                 else:
                     assert not (vendor and product), case["name"]
+
+        assert has_serial_fails_alone_candidate_passes, (
+            "device_identity_vectors.json must include an accepted vector whose serial alone "
+            "fails INSTANCE_ID_PATTERN (e.g. leading punctuation) while the full candidate passes"
+        )
+        assert has_serial_passes_alone_candidate_fails, (
+            "device_identity_vectors.json must include a rejected vector whose serial alone "
+            "matches INSTANCE_ID_PATTERN while the full candidate exceeds 128 chars"
+        )
 
     def test_segment_name_vectors_match_contract_and_python_parsers(self) -> None:
         vectors_doc = _load_json(
@@ -925,6 +1022,26 @@ class TestSchemaBoundaryInvariants:
             with pytest.raises(ValidationError) as exc_info:
                 RecorderConfig.model_validate(payload)
             assert exc_info.value.error_count() == 1
+
+    def test_recorder_config_rejects_raw_disabled(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "recorder-config" / "schema.json")
+        base = _load_json(
+            CONTRACTS_DIR / "recorder-config" / "examples" / "valid_minimal_alsa.json"
+        )
+        payload = {**base, "stream": {"raw_enabled": False}}
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert len(errors) == 1, (
+            "recorder-config schema must reject stream.raw_enabled=false because ADR-0011 "
+            "and segment-journal require files.raw"
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            RecorderConfig.model_validate(payload)
+        assert exc_info.value.error_count() == 1
+
+        invalid_fixture = (
+            CONTRACTS_DIR / "recorder-config" / "examples" / "invalid_raw_disabled.json"
+        )
+        assert invalid_fixture.is_file(), "Missing invalid_raw_disabled.json fixture"
 
     @pytest.mark.parametrize("duration_s", [60, 120, 600])
     def test_recorder_config_has_no_segment_duration_cap(self, duration_s: int) -> None:
