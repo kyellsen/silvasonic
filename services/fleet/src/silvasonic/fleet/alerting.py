@@ -263,6 +263,13 @@ def _seconds_since(start: Any, end: datetime) -> int | None:
     return max(0, int((end - began).total_seconds()))
 
 
+def _ended_at(alert: models.Alert, station: models.Station, now: datetime | None) -> datetime:
+    """When a report-backed alert stopped being present, excluding any resolve hold."""
+    if alert.absent_since is not None:
+        return alert.absent_since
+    return now if now is not None else station.last_report_at
+
+
 def resolution_of(
     alert: models.Alert,
     station: models.Station,
@@ -276,8 +283,10 @@ def resolution_of(
     that ended it the uptime and the number of reports it could not deliver,
     which together tell a station that kept running from one that restarted.
     A stall: whether the microphone records again or is no longer meant to,
-    and how long it wrote no segment, by the station's clock.
-    A station-reported critical alert: cleared when absent from a later report.
+    and how long it wrote no segment, by the station's clock (excluding any
+    resolve hold while fresh reports kept arriving).
+    A station-reported critical alert: cleared when absent from a later report,
+    measured until the condition first disappeared.
     """
     if alert.code == AlertCode.STATION_SILENT.value:
         return {
@@ -290,7 +299,7 @@ def resolution_of(
         }
     if alert.code == AlertCode.RECORDING_STALLED.value:
         if alert.subject_id is None:
-            ended = now if now is not None else station.last_report_at
+            ended = _ended_at(alert, station, now)
             return {
                 "resolution": CLEARED,
                 "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
@@ -308,11 +317,16 @@ def resolution_of(
         last_segment_at = microphone.recording.last_segment_at
         if alert.params.get("last_segment_at") is not None and last_segment_at is not None:
             duration_s = _seconds_since(alert.params.get("last_segment_at"), last_segment_at)
+            if duration_s is not None and alert.absent_since is not None:
+                after_recovery_s = max(
+                    0, int((station.last_report_at - alert.absent_since).total_seconds())
+                )
+                duration_s = max(0, duration_s - after_recovery_s)
         else:
-            ended = now if now is not None else station.last_report_at
+            ended = _ended_at(alert, station, now)
             duration_s = max(0, int((ended - alert.raised_at).total_seconds()))
         return {"resolution": RECORDING, "duration_s": duration_s}
-    ended = now if now is not None else station.last_report_at
+    ended = _ended_at(alert, station, now)
     return {
         "resolution": CLEARED,
         "duration_s": max(0, int((ended - alert.raised_at).total_seconds())),
