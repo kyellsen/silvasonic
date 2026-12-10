@@ -39,7 +39,6 @@ from .recorder import (
 from .release import ModelAsset, ReleaseArtifact, ReleaseManifest
 from .segment_journal import SegmentFileEntry, SegmentFiles, SegmentJournalEntry
 from .settings import (
-    AuthDefaults,
     BirdnetSettings,
     RecordingSettings,
     StationSettings,
@@ -53,7 +52,6 @@ __all__ = [
     "AlsaDeviceSelector",
     "AnalysisState",
     "AudioConfig",
-    "AuthDefaults",
     "BaseRcloneConfig",
     "BatsAnalysisState",
     "BatsDetectionDetails",
