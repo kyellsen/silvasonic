@@ -4555,4 +4555,109 @@ mod tests {
             assert_eq!(hdr.total_samples, 48_000);
         }
     }
+
+    #[test]
+    fn rev4_f1_stalled_fsync_with_marker_failure_returns_err_bounded_without_deadlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let marker_dir = pending_sync_dir(tmp.path(), "raw");
+
+        // Block marker creation deterministically (ENOTDIR) as happens under ENOSPC/EROFS.
+        fs::remove_dir_all(&marker_dir).unwrap();
+        fs::write(&marker_dir, b"not-a-directory").unwrap();
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let mover = Arc::new(DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(40),
+            4,
+            Arc::new(move |_p, _is_dir| {
+                let (m, cv) = &*gate_bg;
+                let mut released = m.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                Ok(())
+            }),
+        ));
+
+        let src = buf_raw.join("1a2b3c4d_00000000.part.flac");
+        fs::write(&src, b"stalled-payload").unwrap();
+        let name = "2026-12-10T10-00-00Z_10s_1a2b3c4d_00000000.flac";
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mover_w = Arc::clone(&mover);
+        let src_w = src.clone();
+        let data_w = data_raw.clone();
+        let started = Instant::now();
+        let writer_handle = thread::spawn(move || {
+            let res = mover_w.promote(&src_w, &data_w, name);
+            let _ = tx.send(res);
+        });
+
+        // Always release the gate before panicking so cleanup cannot hang on failure.
+        let promote_res = match rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(res) => res,
+            Err(_) => {
+                let (m, cv) = &*gate;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+                let _ = writer_handle.join();
+                panic!(
+                    "promote() hung past 300 ms (7.5x timeout) while fsync was stalled and marker creation failed (F1)"
+                );
+            }
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            promote_res.is_err(),
+            "promote() must return Err when fsync stalls past budget and marker creation fails, got: {promote_res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "promote() took too long: {elapsed:?}"
+        );
+
+        // Writer thread must be joinable immediately while the sync gate is STILL blocked.
+        writer_handle
+            .join()
+            .expect("writer thread must exit cleanly without deadlocking");
+        assert_eq!(
+            fs::read(&src).expect("unsynced segment must stay intact in .buffer/raw"),
+            b"stalled-payload"
+        );
+        assert!(
+            !data_raw.join(name).exists(),
+            "unsynced file must never enter data/raw unmarked"
+        );
+
+        // Release the stalled helper and confirm DurableMover drains cleanly without promoting dst.
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(mover.wait_idle(Duration::from_secs(2)));
+        assert!(!data_raw.join(name).exists());
+        assert_eq!(fs::read(&src).unwrap(), b"stalled-payload");
+
+        // Fast-path check: when fsync completes within budget, promotion still succeeds without needing a marker.
+        let fast_mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_secs(1),
+            4,
+            Arc::new(|_p, _is_dir| Ok(())),
+        );
+        let src2 = buf_raw.join("1a2b3c4d_00000001.part.flac");
+        fs::write(&src2, b"fast-synced").unwrap();
+        let name2 = "2026-12-10T10-00-10Z_10s_1a2b3c4d_00000001.flac";
+        let out = fast_mover
+            .promote(&src2, &data_raw, name2)
+            .expect("within-budget fsync does not need a pending_sync marker");
+        assert!(out.durable);
+        assert_eq!(fs::read(data_raw.join(name2)).unwrap(), b"fast-synced");
+    }
 }
