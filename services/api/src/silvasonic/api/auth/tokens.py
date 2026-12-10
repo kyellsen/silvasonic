@@ -202,10 +202,12 @@ async def revoke_user_tokens(
 ) -> int:
     """Revoke every active personal API token owned by *user_id* and return the count."""
     ts = now or datetime.now(UTC)
+    # Filter on user_id directly so SQLite seeks ix_api_tokens_user_id instead of
+    # ix_api_tokens_owner_type; CONSTRAINT api_tokens_owner_user guarantees every
+    # non-NULL user_id row has owner_type = 'user' (station tokens have NULL user_id).
     result = await db.execute(
         update(ApiToken)
         .where(
-            ApiToken.owner_type == "user",
             ApiToken.user_id == user_id,
             ApiToken.revoked_at.is_(None),
         )
