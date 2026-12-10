@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { QueryState } from "#lib/api/query.svelte.ts";
-import { hasResolvedOverviewState, isOverviewUnreachable } from "./unreachable.ts";
+import {
+  hasFreshLiveState,
+  hasResolvedOverviewState,
+  isOverviewUnreachable,
+} from "./unreachable.ts";
 
 const OK: QueryState<number> = { kind: "ok", data: 1 };
 const STALE_OK: QueryState<number> = {
@@ -80,20 +84,27 @@ describe("isOverviewUnreachable", () => {
 
 describe("hasResolvedOverviewState", () => {
   it("is true when any page query is ok or problem", () => {
-    expect(hasResolvedOverviewState([OK, LOADING], [STALE_OK])).toBe(true);
-    expect(hasResolvedOverviewState([PROBLEM, LOADING], [STALE_OK])).toBe(true);
+    expect(hasResolvedOverviewState([OK, LOADING])).toBe(true);
+    expect(hasResolvedOverviewState([PROBLEM, LOADING])).toBe(true);
   });
 
-  it("is false when page queries are loading or unreachable and live queries are stale-unreachable", () => {
-    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [STALE_OK, STALE_OK])).toBe(false);
-    expect(hasResolvedOverviewState([UNREACHABLE, UNAVAILABLE], [UNREACHABLE, UNAVAILABLE])).toBe(
-      false,
-    );
+  it("is false when page queries are loading, unreachable, or unavailable", () => {
+    expect(hasResolvedOverviewState([LOADING, UNREACHABLE])).toBe(false);
+    expect(hasResolvedOverviewState([UNREACHABLE, UNAVAILABLE])).toBe(false);
+  });
+});
+
+describe("hasFreshLiveState", () => {
+  it("is true when a shared live singleton has a fresh ok or problem state", () => {
+    expect(hasFreshLiveState([OK, STALE_OK])).toBe(true);
+    expect(hasFreshLiveState([PROBLEM, STALE_OK])).toBe(true);
+    expect(hasFreshLiveState([STALE_PROBLEM_OK])).toBe(true);
   });
 
-  it("is true when a live singleton query has a fresh ok or problem state", () => {
-    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [OK, STALE_OK])).toBe(true);
-    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [PROBLEM, STALE_OK])).toBe(true);
-    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [STALE_PROBLEM_OK])).toBe(true);
+  it("is false when live singletons are stale-unreachable, unreachable, unavailable, or loading", () => {
+    expect(hasFreshLiveState([STALE_OK, STALE_OK])).toBe(false);
+    expect(hasFreshLiveState([UNREACHABLE, UNAVAILABLE])).toBe(false);
+    expect(hasFreshLiveState([LOADING, STALE_OK])).toBe(false);
+    expect(hasFreshLiveState([])).toBe(false);
   });
 });
