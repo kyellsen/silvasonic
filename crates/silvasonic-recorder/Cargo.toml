@@ -4,7 +4,7 @@ version = "0.10.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Native ALSA bioacoustic audio recorder with lock-free buffering, libsoxr resampling, and direct libFLAC encoding"
-license = "MIT"
+license-file = "../../LICENCE"
 
 [[bin]]
 name = "silvasonic-recorder"

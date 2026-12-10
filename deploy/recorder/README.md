@@ -1,6 +1,6 @@
 # Native Rust Recorder Deployment (`silvasonic-recorder`)
 
-> **Status:** `partial` (AS-IS: ready for 2 h Raspberry Pi 5 verification + workstation RØDE hot-plug test; TO-BE: promptly replaces containerized Python+FFmpeg Recorder once verification passes)
+> **Status:** `partial` (AS-IS: host systemd unit hardened per ADR-0020 and verified via `systemd-analyze verify`; TO-BE: Raspberry Pi 5 soak, reference comparison, and physical fault-injection verification per [ADR-0051 §4.2](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md))
 > **ADR:** [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)
 
 ## Overview (AS-IS)
@@ -64,12 +64,12 @@ journalctl -u silvasonic-recorder@ultramic.service -f
 curl -sS http://127.0.0.1:9500/healthy
 ```
 
-## 4. Instant Rollback (10 Seconds)
+## 4. Rollback (AS-IS)
 
-If any issue appears during the field soak:
+To stop the host unit and switch back to the containerized Recorder:
 
 ```bash
 sudo systemctl stop silvasonic-recorder@ultramic.service
-# Re-enable the containerized Recorder (or switch back to Python+FFmpeg fallback):
-# podman run ... --entrypoint python localhost/silvasonic_recorder:latest -m silvasonic.recorder
 ```
+
+Note: `.flac` files already written to `data/` require a FLAC-capable Processor/API/analyzer stack, and the legacy Python+FFmpeg fallback (`--entrypoint python ... -m silvasonic.recorder`) does not currently honour `capture_channels` for single-capsule stereo profiles such as `rode_nt_usb.yml` (see [ADR-0051 §2.3](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)).
