@@ -2782,8 +2782,14 @@ class TestNativeHandover:
             assert out_c["ok"] is False
             assert "--config" in out_c["error"]
 
-            # Sanity: real_lstat untouched.
+            # Sanity: real_lstat untouched, and omitted --accept-script resolves installed release.
             assert real_lstat(h.config_src).st_size > 0
+            assert (
+                handover.build_parser()
+                .parse_args(["check", "--microphone", h.mic_id])
+                .accept_script
+                is None
+            )
         finally:
             h.close()
 
