@@ -314,6 +314,15 @@ check:
 Run on their own (`just test-system`, `just test-smoke`), the stages check
 no ID: they warn and give the images' age.
 
+**External images** (every `FROM` and `COPY --from=` base in the
+`Containerfile`s, plus Redis, MinIO, the SFTP server, and the pinned
+Playwright browser image) are pulled by `scripts/pull_images.py` (standard
+library only). It discovers every reference from its single source rather than
+repeating tags, skips images already in the local store, and pulls missing
+ones concurrently with up to three attempts each. Both pull steps of
+`.github/workflows/ci.yml` call it (`--no-browser` before `just setup`, and
+the Playwright image afterwards).
+
 **Recorder Image Tests** proves the Recorder's FFmpeg statements with the
 FFmpeg a station records with (§4). It builds the `test` target of
 `services/recorder/Containerfile`, which shares its base (system, FFmpeg,
@@ -329,6 +338,15 @@ Containerfile's last stage, which compose, the deploy playbook and the arm64
 workflow build without naming a target (Buildah skips the unused `test`
 stage by default, Podman 4.9 on the runners included), so no station image
 holds the test group.
+
+**E2E Tests** (`tests/e2e/`) starts Redis, the API and the gateway on an
+isolated stack network and runs the Playwright browser container against it.
+After each container starts, `tests/e2e/conftest.py` reads its live IP on that
+network and writes two fixed host entries (`extra_hosts`): `api` in the
+gateway container and `test-gateway` in the browser container, keeping the
+Caddyfile and base URL unchanged. This avoids per-request lookups against the
+test network's container DNS, which timed out under the load of four browser
+workers.
 
 ---
 
