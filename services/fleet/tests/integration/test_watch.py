@@ -446,6 +446,41 @@ class TestStalledMicrophone:
         assert alert["params"]["resolution"] == "recording"
         assert (await _station(client))["state"] == "ok"
 
+    async def test_stall_duration_excludes_resolve_hold_when_station_keeps_reporting(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review Finding 5: reporting fresh segments during the 10-min hold does not add 10 min."""
+        station = await fleet.add(
+            "Garten Nord", microphones=_microphones(example, clock(), STALE, FRESH)
+        )
+        await watch.run_once()
+        outbox.take()
+
+        # Microphone resumes recording 30 min later (50 min after last segment), then keeps
+        # reporting fresh segments every minute through the 600 s resolve hold.
+        clock.advance(minutes=30)
+        await fleet.report(station)
+        await watch.run_once()
+        for _ in range(10):
+            clock.advance(minutes=1)
+            await fleet.report(station)
+            await watch.run_once()
+
+        [message] = outbox.take()
+        name = example["microphones"][0]["name"]
+        assert message.title == f"Garten Nord: {name} records again"
+        assert "It recorded nothing for 50 min" in message.body
+        [alert] = await _alerts(client)
+        assert alert["state"] == "resolved"
+        assert alert["params"]["resolution"] == "recording"
+        assert 2950 <= alert["params"]["duration_s"] <= 3010
+
     async def test_two_microphones_stall_and_recover_separately(
         self,
         client: httpx.AsyncClient,

@@ -8,6 +8,7 @@ import pytest
 from silvasonic.core.schemas.alerts import AlertCode
 from silvasonic.fleet import models
 from silvasonic.fleet.alerting import (
+    CLEARED,
     NOT_EXPECTED,
     RECORDING,
     REPORTED,
@@ -284,7 +285,13 @@ class TestVerdict:
         assert both.key == (STALLED, mic["id"])
 
 
-def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> models.Alert:
+def _alert(
+    code: str,
+    params: dict[str, Any],
+    subject_id: str | None = None,
+    *,
+    absent_since: datetime | None = None,
+) -> models.Alert:
     return models.Alert(
         id=uuid.uuid4(),
         station_id=uuid.uuid4(),
@@ -294,6 +301,7 @@ def _alert(code: str, params: dict[str, Any], subject_id: str | None = None) -> 
         subject_id=subject_id,
         params=params,
         raised_at=datetime(2027, 1, 1, 6, 45, 2, tzinfo=UTC),
+        absent_since=absent_since,
     )
 
 
@@ -357,6 +365,51 @@ class TestResolution:
         alert = _alert(STALLED, {}, subject_id=str(uuid.uuid4()))
 
         assert resolution_of(alert, station, read_report(station)) == {"resolution": NOT_EXPECTED}
+
+    def test_a_stall_resolution_excludes_the_resolve_hold_even_with_clock_offset(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Review Finding 5: continuous reporting during the 10-min hold does not inflate stall."""
+        microphone = example["microphones"][0]
+        # Station clock is two days behind the server clock; newest segment is 60 min after stall.
+        last_report_at = datetime(2027, 1, 3, 7, 10, tzinfo=UTC)
+        absent_since = last_report_at - timedelta(minutes=10)
+        station = _station(example, last_report_at=last_report_at)
+        newest = datetime.fromisoformat(microphone["recording"]["last_segment_at"])
+        before = timestamp(newest - timedelta(minutes=60))
+        alert = _alert(
+            STALLED,
+            {"last_segment_at": before},
+            subject_id=microphone["id"],
+            absent_since=absent_since,
+        )
+
+        resolution = resolution_of(alert, station, read_report(station), now=last_report_at)
+
+        assert resolution == {"resolution": RECORDING, "duration_s": 50 * 60}
+
+    def test_cleared_and_never_recorded_alerts_measure_duration_to_absent_since(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Review Finding 5: hold time is excluded for CLEARED and never-recorded stall alerts."""
+        microphone = example["microphones"][0]
+        absent_since = datetime(2027, 1, 1, 7, 5, 2, tzinfo=UTC)  # 20 min after raised_at
+        hold_end = absent_since + timedelta(minutes=10)  # 30 min after raised_at
+        station = _station(example, last_report_at=hold_end)
+
+        cleared_alert = _alert("storage.critical", {}, absent_since=absent_since)
+        never_recorded_stall = _alert(
+            STALLED, {}, subject_id=microphone["id"], absent_since=absent_since
+        )
+
+        assert resolution_of(cleared_alert, station, read_report(station), now=hold_end) == {
+            "resolution": CLEARED,
+            "duration_s": 20 * 60,
+        }
+        assert resolution_of(never_recorded_stall, station, read_report(station), now=hold_end) == {
+            "resolution": RECORDING,
+            "duration_s": 20 * 60,
+        }
 
 
 @pytest.mark.unit
