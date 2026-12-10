@@ -1,19 +1,22 @@
 //! Segment journal and `verify` subcommand tests (N-10, R6).
 
+use serde_json::{json, Value};
 use silvasonic_recorder::config::SampleFormat;
 use silvasonic_recorder::contracts::{
     parse_rfc3339_utc_to_unix_ns, validate_segment_journal_entry, OutputFormatKind,
     SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
 };
-use silvasonic_recorder::ffi_flac::FlacEncoder;
+use silvasonic_recorder::ffi_flac::{parse_flac_header, FlacEncoder};
 use silvasonic_recorder::journal::{
     append_journal_entry, backfill_missing_journal_entries, detect_inter_run_gap, journal_dir,
 };
 use silvasonic_recorder::sha256::sha256_file;
 use silvasonic_recorder::verify::verify_paths;
+use silvasonic_recorder::version::effective_version;
 use silvasonic_recorder::wav::WavWriter;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 fn write_valid_flac(
     path: &Path,
@@ -634,4 +637,147 @@ fn d3_validate_and_verify_reject_started_at_mismatch_single_and_shifted_pair() {
         "D-3: expected 2 started_at_mismatch errors for shifted pair, got {:?}",
         report_pair.errors
     );
+}
+
+#[test]
+fn d4_flac_tag_uses_effective_version_and_verify_config_cli_exits_0_and_1() {
+    let bin = env!("CARGO_BIN_EXE_silvasonic-recorder");
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000D400";
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    let cfg = json!({
+        "contract_version": 1,
+        "revision": 1,
+        "instance_id": id,
+        "profile_slug": "d4-test",
+        "workspace_name": "d4-ws",
+        "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+        "audio": {"sample_rate_hz": 48000, "channels": 1, "sample_format": "S16LE"},
+        "processing": {"gain_db": 0.0},
+        "stream": {"raw_enabled": true, "processed_enabled": false, "segment_duration_s": 1},
+        "output_format": "flac",
+        "flac_compression_level": 5
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let run_out = Command::new(bin)
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "oneshot run failed: status={:?}, stderr={}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let ws = data_root.join("recorder/d4-ws");
+    let flac_files: Vec<_> = fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("flac"))
+        .collect();
+    assert_eq!(flac_files.len(), 1, "expected 1 promoted FLAC segment");
+
+    // 1. FLAC SILVASONIC_RECORDER Vorbis tag must carry effective_version().
+    let hdr = parse_flac_header(&flac_files[0]).expect("valid FLAC header");
+    let rec_tag = hdr
+        .tags
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SILVASONIC_RECORDER"))
+        .map(|(_, v)| v.as_str());
+    let expected_tag = format!("silvasonic-recorder/{}", effective_version());
+    assert_eq!(
+        rec_tag,
+        Some(expected_tag.as_str()),
+        "D-4: SILVASONIC_RECORDER Vorbis tag must carry effective_version()"
+    );
+
+    // 2. Subprocess `verify --config <cfg> <ws>` -> exit 0 + JSON on stdout.
+    let ok_out = Command::new(bin)
+        .args([
+            "verify",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "D-4: verify --config must exit 0 on valid workspace: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).expect("valid JSON on stdout");
+    assert_eq!(ok_json["ok"], json!(true));
+    assert_eq!(ok_json["expected_format"], json!("flac"));
+    assert_eq!(ok_json["errors"], json!([]));
+
+    // 3. Corrupt promoted FLAC -> `verify --config` exits 1 + JSON on stdout.
+    let mut bytes = fs::read(&flac_files[0]).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(&flac_files[0], bytes).unwrap();
+
+    let fail_out = Command::new(bin)
+        .args([
+            "verify",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "D-4: verify --config must exit 1 on corrupt workspace"
+    );
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).expect("valid JSON on stdout");
+    assert_eq!(fail_json["ok"], json!(false));
+    assert!(
+        !fail_json["errors"].as_array().unwrap().is_empty(),
+        "expected non-empty errors in verify --config failure JSON"
+    );
+
+    // 4. Invalid config passed to `verify --config` -> exits 1 + JSON on stdout.
+    let bad_cfg = tmp.path().join("bad-config.json");
+    fs::write(&bad_cfg, "{not-valid-json").unwrap();
+    let bad_cfg_out = Command::new(bin)
+        .args([
+            "verify",
+            "--config",
+            bad_cfg.to_str().unwrap(),
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_cfg_out.status.code(),
+        Some(1),
+        "D-4: verify --config must exit 1 on invalid config file"
+    );
+    let bad_cfg_json: Value =
+        serde_json::from_slice(&bad_cfg_out.stdout).expect("valid JSON on stdout");
+    assert_eq!(bad_cfg_json["ok"], json!(false));
 }

@@ -581,3 +581,35 @@ fn r4_golden_status_files_match_rust_output_without_drift() {
         );
     }
 }
+
+#[test]
+fn d4_record_stop_cli_exits_1_when_runtime_path_is_unwritable_file() {
+    let bin = env!("CARGO_BIN_EXE_silvasonic-recorder");
+    let tmp = tempfile::tempdir().unwrap();
+    let not_a_dir = tmp.path().join("runtime-is-a-file");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "record-stop",
+            "--instance",
+            "0869-0389-00000000D4RS",
+            "--runtime-path",
+            not_a_dir.to_str().unwrap(),
+        ])
+        .env("SERVICE_RESULT", "oom-kill")
+        .env("EXIT_CODE", "killed")
+        .env("EXIT_STATUS", "9")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "D-4: record-stop must exit 1 when runtime path cannot be created as a directory; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).trim().is_empty(),
+        "expected diagnostic on stderr when record-stop exits 1"
+    );
+}
