@@ -104,14 +104,10 @@ class Alert(Base):
 
     __tablename__ = "alerts"
     __table_args__ = (
-        Index(
-            "alerts_active",
-            "station_id",
-            "code",
-            text("coalesce(subject_id, '')"),
-            unique=True,
-            sqlite_where=text("resolved_at IS NULL"),
-        ),
+        # ``alerts_active`` (partial unique index on ``station_id, code, coalesce(subject_id, '')``
+        # WHERE ``resolved_at IS NULL``, from ``0001_baseline.sql``) is enforced by SQLite and
+        # intentionally omitted from the model (``NOT_IN_THE_MODELS`` in
+        # ``tests/unit/test_gate_orm_ddl.py``).
         Index("alerts_raised", "raised_at", "id"),
         Index(
             "alerts_active_source",
