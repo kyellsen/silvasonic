@@ -477,3 +477,139 @@ class TestServiceContextRedisRetry:
         assert ctx.heartbeat.redis is None
         assert ctx._redis_retry_task is None
         await ctx.teardown()
+
+
+@pytest.mark.unit
+class TestServiceContextNativeMode:
+    """Native unit runtime mode: no-HTTP, no-Redis, and sd_notify lifecycle (ADR-0042)."""
+
+    @pytest.mark.parametrize("raw_value", ["false", "False", "0", "no", "off"])
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_health_http_disabled_via_env_opens_no_server(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        raw_value: str,
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", raw_value)
+        ctx = ServiceContext(service_name="controller", service_port=9100, redis_url="")
+        await ctx.setup()
+        try:
+            mock_health_srv.assert_not_called()
+            assert ctx._health_server is None
+        finally:
+            await ctx.teardown()
+
+    @pytest.mark.parametrize("redis_arg", ["", "   ", None])
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_empty_or_none_redis_url_skips_redis_completely(
+        self,
+        mock_get_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+        redis_arg: str | None,
+    ) -> None:
+        with patch("silvasonic.core.service_context.Redis") as mock_redis_cls:
+            ctx = ServiceContext(service_name="processor", service_port=9200, redis_url=redis_arg)
+            assert ctx.redis_url is None
+            await ctx.setup()
+            try:
+                mock_get_redis.assert_not_awaited()
+                mock_redis_cls.from_url.assert_not_called()
+                assert ctx._redis is None
+                assert ctx._redis_retry_task is None
+                assert ctx.heartbeat is not None
+                assert ctx.heartbeat.redis is None
+            finally:
+                await ctx.teardown()
+
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_omitted_redis_url_reads_empty_env_and_disables_redis(
+        self,
+        mock_get_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        mock_health_srv: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_REDIS_URL", "")
+        with patch("silvasonic.core.service_context.Redis") as mock_redis_cls:
+            ctx = ServiceContext(service_name="controller", service_port=9100)
+            assert ctx.redis_url is None
+            await ctx.setup()
+            try:
+                mock_get_redis.assert_not_awaited()
+                mock_redis_cls.from_url.assert_not_called()
+                assert ctx._redis_retry_task is None
+            finally:
+                await ctx.teardown()
+
+    def test_omitted_redis_url_reads_custom_env_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SILVASONIC_REDIS_URL", "redis://custom:6379/2")
+        ctx = ServiceContext(service_name="controller", service_port=9100)
+        assert ctx.redis_url == "redis://custom:6379/2"
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_sd_notify_ready_watchdog_and_stopping_lifecycle(
+        self,
+        mock_rc: MagicMock,
+        mock_logging: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("WATCHDOG_USEC", "60000")  # half = 0.03 s
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+        events: list[str] = []
+        with (
+            patch(
+                "silvasonic.core.service_context.sd_notify.ready",
+                side_effect=lambda: events.append("READY") or True,
+            ),
+            patch(
+                "silvasonic.core.service_context.sd_notify.watchdog",
+                side_effect=lambda: events.append("WATCHDOG") or True,
+            ),
+            patch(
+                "silvasonic.core.service_context.sd_notify.stopping",
+                side_effect=lambda: events.append("STOPPING") or True,
+            ),
+        ):
+            ctx = ServiceContext(
+                service_name="controller",
+                service_port=9100,
+                redis_url="",
+                heartbeat_interval=10.0,
+            )
+            await ctx.setup()
+            try:
+                assert events[0] == "READY"
+                await asyncio.sleep(0.08)
+                before_unhealthy = events.count("WATCHDOG")
+                assert before_unhealthy >= 1
+
+                # Expire liveness -> watchdog must stop sending WATCHDOG=1.
+                ctx.health._liveness_timeout = 0.01
+                ctx.health.touch()
+                await asyncio.sleep(0.03)
+                assert not ctx.health.is_live()
+                snapshot = events.count("WATCHDOG")
+                await asyncio.sleep(0.08)
+                assert events.count("WATCHDOG") == snapshot
+            finally:
+                await ctx.teardown()
+
+        assert events[-1] == "STOPPING"

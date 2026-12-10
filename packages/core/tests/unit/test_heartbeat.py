@@ -349,3 +349,51 @@ class TestHeartbeatStatusFile:
 
         redis_mock.set.assert_awaited_once()
         redis_mock.publish.assert_awaited_once()
+
+
+@pytest.mark.unit
+class TestHeartbeatReleaseVersion:
+    """Optional top-level ``version`` comes from ``SILVASONIC_RELEASE_VERSION`` (B-5a)."""
+
+    async def test_populates_version_when_env_is_set(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        from silvasonic.core.runtime_status import StatusFileWriter
+
+        monkeypatch.setenv("SILVASONIC_RELEASE_VERSION", "0.13.0+01234567")
+        writer = StatusFileWriter(tmp_path / "controller")
+        pub = HeartbeatPublisher(
+            redis=None, service_name="controller", instance_id="controller", status_file=writer
+        )
+        await pub.publish_once({"cpu_percent": 1.0})
+
+        raw = json.loads(writer.path.read_text(encoding="utf-8"))
+        assert raw["version"] == "0.13.0+01234567"
+        payload = HeartbeatPayload.model_validate(raw)
+        assert payload.version == "0.13.0+01234567"
+
+    @pytest.mark.parametrize("raw_env", [None, "", "   "])
+    async def test_omits_version_when_env_is_unset_or_empty(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, raw_env: str | None
+    ) -> None:
+        import json
+
+        from silvasonic.core.runtime_status import StatusFileWriter
+
+        if raw_env is None:
+            monkeypatch.delenv("SILVASONIC_RELEASE_VERSION", raising=False)
+        else:
+            monkeypatch.setenv("SILVASONIC_RELEASE_VERSION", raw_env)
+
+        writer = StatusFileWriter(tmp_path / "controller")
+        pub = HeartbeatPublisher(
+            redis=None, service_name="controller", instance_id="controller", status_file=writer
+        )
+        await pub.publish_once({"cpu_percent": 1.0})
+
+        raw = json.loads(writer.path.read_text(encoding="utf-8"))
+        assert "version" not in raw
+        payload = HeartbeatPayload.model_validate(raw)
+        assert payload.version is None
