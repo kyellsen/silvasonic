@@ -473,6 +473,13 @@ def _read_status(runtime_dir: Path, instance_id: str) -> tuple[dict[str, Any] | 
     return doc, age_s
 
 
+def _strict_int(value: Any, *, min_value: int) -> int | None:
+    """Return ``value`` as an int iff it is a non-bool integer >= ``min_value``."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        return None
+    return value
+
+
 def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """Read all daily ``journal/segments-YYYY-MM-DD.jsonl`` files sorted chronologically."""
     journal_dir = workspace_dir / "journal"
@@ -495,25 +502,65 @@ def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], li
             stripped = raw_line.strip()
             if not stripped:
                 continue
+            loc = f"{jfile.name}:{line_no}"
             try:
                 entry = json.loads(stripped)
             except json.JSONDecodeError as exc:
-                errors.append(f"{jfile.name}:{line_no}: invalid JSON ({exc})")
+                errors.append(f"{loc}: invalid JSON ({exc})")
                 continue
             if not isinstance(entry, dict):
-                errors.append(f"{jfile.name}:{line_no}: journal entry must be an object")
+                errors.append(f"{loc}: journal entry must be an object")
                 continue
+
+            line_errors: list[str] = []
             v = entry.get("v", 1)
-            if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > _MAX_CONTRACT_VERSION:
-                errors.append(f"{jfile.name}:{line_no}: unsupported journal version v={v!r}")
-                continue
+            if _strict_int(v, min_value=1) is None or v > _MAX_CONTRACT_VERSION:
+                line_errors.append(f"{loc}: invalid v={v!r}")
             started_raw = entry.get("started_at")
             if _try_parse_iso_utc(started_raw) is None:
-                errors.append(f"{jfile.name}:{line_no}: invalid started_at={started_raw!r}")
-                continue
+                line_errors.append(f"{loc}: invalid started_at={started_raw!r}")
             seq_raw = entry.get("sequence")
-            if isinstance(seq_raw, bool) or not isinstance(seq_raw, int) or seq_raw < 0:
-                errors.append(f"{jfile.name}:{line_no}: invalid sequence={seq_raw!r}")
+            if _strict_int(seq_raw, min_value=0) is None:
+                line_errors.append(f"{loc}: invalid sequence={seq_raw!r}")
+            if "frames_lost_before" not in entry:
+                line_errors.append(f"{loc}: missing frames_lost_before")
+            else:
+                lost_raw = entry.get("frames_lost_before")
+                if _strict_int(lost_raw, min_value=0) is None:
+                    line_errors.append(f"{loc}: invalid frames_lost_before={lost_raw!r}")
+
+            files_obj = entry.get("files")
+            if not isinstance(files_obj, dict) or not files_obj:
+                line_errors.append(
+                    f"{loc}: invalid files={files_obj!r} (expected non-empty object)"
+                )
+            else:
+                for stream_name, finfo in files_obj.items():
+                    if not isinstance(finfo, dict):
+                        line_errors.append(
+                            f"{loc}: invalid files.{stream_name}={finfo!r} (expected object)"
+                        )
+                        continue
+                    fname = finfo.get("name")
+                    if not isinstance(fname, str) or not fname:
+                        line_errors.append(f"{loc}: invalid files.{stream_name}.name={fname!r}")
+                    sha = finfo.get("sha256")
+                    if not isinstance(sha, str) or not sha:
+                        line_errors.append(f"{loc}: invalid files.{stream_name}.sha256={sha!r}")
+                    sz = finfo.get("size_bytes")
+                    if _strict_int(sz, min_value=0) is None:
+                        line_errors.append(f"{loc}: invalid files.{stream_name}.size_bytes={sz!r}")
+                    rate = finfo.get("sample_rate_hz")
+                    if _strict_int(rate, min_value=1) is None:
+                        line_errors.append(
+                            f"{loc}: invalid files.{stream_name}.sample_rate_hz={rate!r}"
+                        )
+                    frames = finfo.get("frames")
+                    if _strict_int(frames, min_value=1) is None:
+                        line_errors.append(f"{loc}: invalid files.{stream_name}.frames={frames!r}")
+
+            if line_errors:
+                errors.extend(line_errors)
                 continue
             entries.append(entry)
 
@@ -687,14 +734,20 @@ def _evaluate_window_for_target(
     total_frames_lost = 0
 
     for idx, entry in enumerate(window_entries):
-        raw_info = (entry.get("files") or {}).get("raw")
+        files_obj = entry.get("files")
+        if not isinstance(files_obj, dict):
+            continue
+        raw_info = files_obj.get("raw")
         if not isinstance(raw_info, dict):
             continue
-        rate = int(raw_info.get("sample_rate_hz", 0))
-        frames = int(raw_info.get("frames", 0))
-        lost = int(entry.get("frames_lost_before", 0))
-        if rate <= 0 or frames <= 0:
-            issues.append(f"segment {entry.get('segment')}: non-positive rate or frames")
+        rate = _strict_int(raw_info.get("sample_rate_hz"), min_value=1)
+        frames = _strict_int(raw_info.get("frames"), min_value=1)
+        lost = _strict_int(entry.get("frames_lost_before"), min_value=0)
+        if rate is None or frames is None:
+            issues.append(f"segment {entry.get('segment')}: invalid sample_rate_hz or frames")
+            continue
+        if lost is None:
+            issues.append(f"segment {entry.get('segment')}: invalid frames_lost_before")
             continue
         seg_dur_s = frames / rate
         recorded_s += seg_dur_s
@@ -717,18 +770,27 @@ def _evaluate_window_for_target(
         # Check pairwise contiguity across consecutive entries in the same run_id.
         if idx > 0:
             prev = window_entries[idx - 1]
-            prev_raw = (prev.get("files") or {}).get("raw")
+            prev_files = prev.get("files")
+            prev_raw = prev_files.get("raw") if isinstance(prev_files, dict) else None
             prev_start = _try_parse_iso_utc(prev.get("started_at"))
             curr_start = _try_parse_iso_utc(entry.get("started_at"))
+            prev_rate = (
+                _strict_int(prev_raw.get("sample_rate_hz"), min_value=1)
+                if isinstance(prev_raw, dict)
+                else None
+            )
+            prev_frames = (
+                _strict_int(prev_raw.get("frames"), min_value=1)
+                if isinstance(prev_raw, dict)
+                else None
+            )
             if (
-                isinstance(prev_raw, dict)
-                and prev_start is not None
+                prev_start is not None
                 and curr_start is not None
                 and prev.get("run_id") == entry.get("run_id")
-                and int(prev_raw.get("sample_rate_hz", 0)) > 0
+                and prev_rate is not None
+                and prev_frames is not None
             ):
-                prev_rate = int(prev_raw["sample_rate_hz"])
-                prev_frames = int(prev_raw["frames"])
                 expected_start = prev_start + dt.timedelta(seconds=(prev_frames + lost) / prev_rate)
                 drift_s = abs((curr_start - expected_start).total_seconds())
                 pair_tol = min(1.5, max(0.5, target.segment_duration_s * 0.5))
