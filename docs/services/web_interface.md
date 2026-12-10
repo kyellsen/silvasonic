@@ -101,7 +101,7 @@ Single-page view: upload queue size, throughput, last sync, status, configured r
 
 `[ Discovery ] [ Analyzer ] [ Statistics ]`
 
-**AS-IS:** Built as *Discover* with the group switch (All · Birds · Bats) and the tabs *Detections*, *Species* and *Statistics*: the detections as a list with filters, a row opening in the inspector with its clip; the species as cards with picture; ECharts statistics. What each tab shows: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md).
+**AS-IS:** Built as *Discover* with the group switch (*All* plus the animal groups and sound classes the station has heard, from `GET /stats/categories`) and the tabs *Detections*, *Species* and *Statistics*: the detections as a list with filters, a row opening in the inspector with its clip; the species as cards with picture; ECharts statistics. What each tab shows: [web/README.md](https://github.com/kyellsen/silvasonic/blob/main/web/README.md).
 
 **TO-BE:** Wavesurfer.js spectrogram with annotation regions in the inspector, and review by keyboard.
 
