@@ -388,16 +388,34 @@ struct AlsaXrunClock {
 
 impl AlsaXrunClock {
     fn new(sample_rate_hz: u32, channels: usize) -> Self {
+        Self::new_at(sample_rate_hz, channels, Instant::now())
+    }
+
+    fn new_at(sample_rate_hz: u32, channels: usize, origin: Instant) -> Self {
         Self {
             sample_rate_hz,
             channels,
-            stream_origin: Instant::now(),
+            stream_origin: origin,
             frames_since_origin: 0,
         }
     }
 
     fn note_frames(&mut self, frames: u64) {
+        self.note_frames_at(frames, Instant::now());
+    }
+
+    fn note_frames_at(&mut self, frames: u64, _now: Instant) {
         self.frames_since_origin = self.frames_since_origin.saturating_add(frames);
+    }
+
+    fn estimate_xrun_lost_frames(&mut self, now: Instant) -> u64 {
+        let expected_frames = (now.duration_since(self.stream_origin).as_secs_f64()
+            * f64::from(self.sample_rate_hz))
+        .round() as u64;
+        let lost_frames = expected_frames.saturating_sub(self.frames_since_origin);
+        self.stream_origin = now;
+        self.frames_since_origin = 0;
+        lost_frames
     }
 
     fn recover_and_record_xrun(
@@ -415,13 +433,7 @@ impl AlsaXrunClock {
             pcm.start()
                 .map_err(|e| format!("ALSA restart after XRUN failed: {e}"))?;
         }
-        let now = Instant::now();
-        let expected_frames = (now.duration_since(self.stream_origin).as_secs_f64()
-            * f64::from(self.sample_rate_hz))
-        .round() as u64;
-        let lost_frames = expected_frames.saturating_sub(self.frames_since_origin);
-        self.stream_origin = now;
-        self.frames_since_origin = 0;
+        let lost_frames = self.estimate_xrun_lost_frames(Instant::now());
         producer.record_xrun(lost_frames * (self.channels as u64));
         Ok(())
     }
@@ -737,6 +749,36 @@ mod tests {
         assert_eq!(received.len(), 10_000);
         for (i, &s) in received.iter().enumerate() {
             assert_eq!(s, pattern[i % pattern.len()], "mismatch at frame {i}");
+        }
+    }
+
+    #[test]
+    fn f7_xrun_clock_does_not_accumulate_usb_quartz_drift() {
+        let sr = 48_000u32;
+        let origin = Instant::now();
+        // Simulate 10 hours of continuous XRUN-free recording with ±50 ppm USB crystal drift
+        // followed by a 100 ms stall before XRUN recovery.
+        for ppm in [-50.0f64, 50.0f64] {
+            let mut clock = AlsaXrunClock::new_at(sr, 1, origin);
+            let actual_rate = f64::from(sr) * (1.0 + ppm * 1e-6);
+            let mut total_frames_f = 0.0f64;
+            let mut total_frames_u = 0u64;
+            // Advance in 1 s ticks for 10 hours (36_000 s)
+            for sec in 1u64..=36_000 {
+                total_frames_f += actual_rate;
+                let target = total_frames_f.round() as u64;
+                let chunk = target - total_frames_u;
+                total_frames_u = target;
+                clock.note_frames_at(chunk, origin + Duration::from_secs(sec));
+            }
+            // Now a 100 ms stall occurs before XRUN recovery.
+            let xrun_at = origin + Duration::from_secs(36_000) + Duration::from_millis(100);
+            let lost_frames = clock.estimate_xrun_lost_frames(xrun_at);
+            let lost_s = (lost_frames as f64) / f64::from(sr);
+            assert!(
+                (lost_s - 0.100).abs() < 0.010,
+                "ppm={ppm}: expected ~0.100s lost after 10 h steady stream + 100 ms stall, got {lost_s:.4}s ({lost_frames} frames)"
+            );
         }
     }
 }
