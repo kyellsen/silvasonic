@@ -2517,16 +2517,17 @@ fn d1_startup_completes_last_run_candidates_off_capture_path_and_verifies() {
         enc.finish().unwrap();
     };
 
-    // Journal ends at beef0001 seq 0; seq 1 and seq 2 were promoted right before a crash.
-    let stem0 = "2027-01-01T06-30-00Z_1s_beef0001_00000000";
+    // Journal ends at beef0001 seq 0 on a past UTC day; seq 1 and seq 2 were promoted right
+    // before a crash (using a past date ensures real UTC rollover ordering against today).
+    let stem0 = "2026-12-09T23-59-57Z_1s_beef0001_00000000";
     let p0 = ws.join(format!("data/raw/{stem0}.flac"));
-    write_flac(&p0, "2027-01-01T06:30:00Z");
+    write_flac(&p0, "2026-12-09T23:59:57Z");
     let e0 = SegmentJournalEntry {
         v: 1,
         segment: stem0.to_string(),
         run_id: "beef0001".to_string(),
         sequence: 0,
-        started_at: "2027-01-01T06:30:00Z".to_string(),
+        started_at: "2026-12-09T23:59:57Z".to_string(),
         clock_synced: true,
         frames_lost_before: 0,
         files: SegmentFiles {
@@ -2543,15 +2544,15 @@ fn d1_startup_completes_last_run_candidates_off_capture_path_and_verifies() {
     };
     append_journal_entry(&ws, &e0).unwrap();
 
-    let stem1 = "2027-01-01T06-30-01Z_1s_beef0001_00000001";
-    let stem2 = "2027-01-01T06-30-02Z_1s_beef0001_00000002";
+    let stem1 = "2026-12-09T23-59-58Z_1s_beef0001_00000001";
+    let stem2 = "2026-12-09T23-59-59Z_1s_beef0001_00000002";
     write_flac(
         &ws.join(format!("data/raw/{stem1}.flac")),
-        "2027-01-01T06:30:01Z",
+        "2026-12-09T23:59:58Z",
     );
     write_flac(
         &ws.join(format!("data/raw/{stem2}.flac")),
-        "2027-01-01T06:30:02Z",
+        "2026-12-09T23:59:59Z",
     );
 
     let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
@@ -2591,7 +2592,7 @@ fn d1_startup_completes_last_run_candidates_off_capture_path_and_verifies() {
     });
 
     // Wait briefly for the off-capture-path background thread to finish writing seq 1 & seq 2.
-    let jpath = ws.join("journal/segments-2027-01-01.jsonl");
+    let jpath = ws.join("journal/segments-2026-12-09.jsonl");
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if let Ok(content) = fs::read_to_string(&jpath) {
