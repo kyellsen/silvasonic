@@ -791,7 +791,7 @@ class BirdNETService(SilvaService):
             # SQLAlchemyError (core tests/integration/test_connect_errors.py)
             except (SQLAlchemyError, OSError, SchemaVersionError) as exc:
                 if self._shutdown_event.is_set():
-                    raise
+                    raise _ShutdownRequestedError from exc
                 log.warning("birdnet.model_registration_retry", model=model.key, error=str(exc))
                 self.health.update_status("birdnet", False, "database_unavailable")
                 self.health.touch()
@@ -887,7 +887,8 @@ class BirdNETService(SilvaService):
         ``birdnet.model_fallback`` names it and the model that runs instead.
 
         Returns:
-            The engine and its labels, or None when no model of the chain loads.
+            The engine and its labels, or None when no model of the chain loads
+            or shutdown ends the wait.
         """
         try:
             return await self._activate_or_fall_back(wanted)
