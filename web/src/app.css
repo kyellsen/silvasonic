@@ -68,7 +68,7 @@
    Only `min-height` is set on flow/flex controls so Flexbox keeps `min-width: auto`
    and never crushes text in horizontal rows or tab bars. */
 @media (pointer: coarse) {
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="hidden"]),
+  input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]),
   select,
   textarea,
   [role="tab"],
@@ -82,12 +82,14 @@
     min-height: 2.75rem;
   }
 
-  /* Switches keep their 44 x 24 px visual track while expanding the tap hit box. */
-  [role="switch"] {
+  /* Switches and segmented radios keep their visual track while expanding the tap hit box. */
+  [role="switch"],
+  [role="radio"] {
     position: relative;
   }
 
-  [role="switch"]::after {
+  [role="switch"]::after,
+  [role="radio"]::after {
     content: "";
     position: absolute;
     top: 50%;
