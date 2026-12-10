@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import datetime as dt
 import grp
 import hashlib
 import importlib
@@ -57,6 +58,23 @@ _MAX_CONTRACT_VERSION = 1
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+_CONTRACT_SEMVER_RE = re.compile(
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
+_ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
+    {
+        "binary",
+        "python_env",
+        "web_bundle",
+        "systemd_unit",
+        "udev_rule",
+        "tmpfiles_conf",
+        "migration",
+        "config",
+        "contract",
+        "other",
+    }
+)
 _HOME_PREFIXES = ("/home", "/var/home", "/root", "/run/user")
 _DROPIN_DIR_REL = "etc/systemd/system/silvasonic-recorder@.service.d"
 _DROPIN_FILE_REL = f"{_DROPIN_DIR_REL}/10-silvasonic-station.conf"
@@ -286,13 +304,27 @@ def _read_and_verify_tarball(
 
     version = manifest.get("version")
     commit = manifest.get("commit")
+    built_at = manifest.get("built_at")
     target_arch = manifest.get("target_arch")
+    contracts = manifest.get("contracts")
     artifacts = manifest.get("artifacts")
 
     if not isinstance(version, str) or not _SEMVER_RE.match(version):
         raise InstallerError(EXIT_VERIFICATION, f"invalid manifest version: {version!r}")
     if not isinstance(commit, str) or not _COMMIT_RE.match(commit):
         raise InstallerError(EXIT_VERIFICATION, f"invalid manifest commit: {commit!r}")
+    if not isinstance(built_at, str) or not built_at.strip():
+        raise InstallerError(EXIT_VERIFICATION, f"invalid manifest built_at: {built_at!r}")
+    try:
+        parsed_built_at = dt.datetime.fromisoformat(built_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid manifest built_at timestamp: {built_at!r}"
+        ) from exc
+    if parsed_built_at.tzinfo is None:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"manifest built_at must include timezone offset: {built_at!r}"
+        )
     if target_arch not in ("aarch64", "x86_64"):
         raise InstallerError(EXIT_VERIFICATION, f"unsupported target_arch: {target_arch!r}")
 
@@ -303,6 +335,19 @@ def _read_and_verify_tarball(
             f"release target_arch {target_arch!r} does not match host {host_machine!r}",
         )
 
+    if not isinstance(contracts, dict) or not contracts:
+        raise InstallerError(EXIT_VERIFICATION, "manifest contracts must be a non-empty object")
+    for cname, cver in contracts.items():
+        if (
+            not isinstance(cname, str)
+            or not cname.strip()
+            or not isinstance(cver, str)
+            or not _CONTRACT_SEMVER_RE.match(cver)
+        ):
+            raise InstallerError(
+                EXIT_VERIFICATION, f"invalid manifest contract entry {cname!r}: {cver!r}"
+            )
+
     if not isinstance(artifacts, list) or not artifacts:
         raise InstallerError(EXIT_VERIFICATION, "manifest artifacts must be a non-empty list")
 
@@ -311,10 +356,21 @@ def _read_and_verify_tarball(
         if not isinstance(entry, dict):
             raise InstallerError(EXIT_VERIFICATION, "manifest artifact entry must be an object")
         rel = entry.get("path")
+        kind = entry.get("kind")
         size = entry.get("size_bytes")
         sha = entry.get("sha256")
+        executable = entry.get("executable", False)
         if not isinstance(rel, str) or not _is_safe_relpath(rel):
             raise InstallerError(EXIT_VERIFICATION, f"unsafe artifact path in manifest: {rel!r}")
+        if not isinstance(kind, str) or kind not in _ALLOWED_ARTIFACT_KINDS:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"unsupported artifact kind for {rel}: {kind!r}"
+            )
+        if not isinstance(executable, bool):
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"invalid artifact executable flag for {rel}: {executable!r}",
+            )
         if rel in listed:
             raise InstallerError(EXIT_VERIFICATION, f"duplicate artifact path in manifest: {rel!r}")
         listed.add(rel)
@@ -340,6 +396,11 @@ def _read_and_verify_tarball(
         raise InstallerError(
             EXIT_VERIFICATION,
             f"unlisted file(s) in tarball: {', '.join(extra)}",
+        )
+    if "bin/silvasonic-recorder" not in listed:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            "required binary 'bin/silvasonic-recorder' is missing from release manifest",
         )
 
     release_id = f"{version}+{commit[:8]}"
@@ -577,37 +638,44 @@ def _render_tmpfiles(raw_text: str, env: StationEnv, owner: OwnerInfo) -> bytes:
     return ("\n".join(rendered) + "\n").encode("utf-8")
 
 
-def _desired_host_files(release_dir: Path, env: StationEnv, owner: OwnerInfo) -> dict[str, bytes]:
-    """Compute the exact map of relative ``etc/...`` host files for ``release_dir``."""
+def _desired_host_files_from_mapping(
+    files: dict[str, bytes], env: StationEnv, owner: OwnerInfo
+) -> dict[str, bytes]:
+    """Compute the exact map of relative ``etc/...`` host files from release archive bytes."""
     desired: dict[str, bytes] = {}
-
-    systemd_src = release_dir / "deploy" / "native" / "systemd"
     has_recorder_unit = False
-    if systemd_src.is_dir():
-        for src in sorted(systemd_src.iterdir()):
-            if src.is_file():
-                rel = f"etc/systemd/system/{src.name}"
-                desired[rel] = src.read_bytes()
-                if src.name == "silvasonic-recorder@.service":
-                    has_recorder_unit = True
+
+    for rel in sorted(files):
+        parts = rel.split("/")
+        if len(parts) != 4 or parts[0] != "deploy" or parts[1] != "native":
+            continue
+        subdir, filename = parts[2], parts[3]
+        if subdir == "systemd":
+            desired[f"etc/systemd/system/{filename}"] = files[rel]
+            if filename == "silvasonic-recorder@.service":
+                has_recorder_unit = True
+        elif subdir == "udev":
+            desired[f"etc/udev/rules.d/{filename}"] = files[rel]
+        elif subdir == "tmpfiles":
+            text = files[rel].decode("utf-8")
+            desired[f"etc/tmpfiles.d/{filename}"] = _render_tmpfiles(text, env, owner)
 
     if has_recorder_unit:
         desired[_DROPIN_FILE_REL] = _render_dropin(env, owner)
 
-    udev_src = release_dir / "deploy" / "native" / "udev"
-    if udev_src.is_dir():
-        for src in sorted(udev_src.iterdir()):
-            if src.is_file():
-                desired[f"etc/udev/rules.d/{src.name}"] = src.read_bytes()
-
-    tmpfiles_src = release_dir / "deploy" / "native" / "tmpfiles"
-    if tmpfiles_src.is_dir():
-        for src in sorted(tmpfiles_src.iterdir()):
-            if src.is_file():
-                text = src.read_text(encoding="utf-8")
-                desired[f"etc/tmpfiles.d/{src.name}"] = _render_tmpfiles(text, env, owner)
-
     return desired
+
+
+def _desired_host_files(release_dir: Path, env: StationEnv, owner: OwnerInfo) -> dict[str, bytes]:
+    """Compute the exact map of relative ``etc/...`` host files for ``release_dir``."""
+    files: dict[str, bytes] = {}
+    for subdir in ("systemd", "udev", "tmpfiles"):
+        src_dir = release_dir / "deploy" / "native" / subdir
+        if src_dir.is_dir():
+            for src in sorted(src_dir.iterdir()):
+                if src.is_file():
+                    files[f"deploy/native/{subdir}/{src.name}"] = src.read_bytes()
+    return _desired_host_files_from_mapping(files, env, owner)
 
 
 def _load_managed_host_files(root: Path) -> list[str]:
@@ -629,6 +697,8 @@ def apply_host_files(
     *,
     dry_run: bool = False,
     actions: list[str] | None = None,
+    release_id_override: str | None = None,
+    source_files: dict[str, bytes] | None = None,
 ) -> bool:
     """Apply host files from the release ``current`` points to (P-4).
 
@@ -638,16 +708,29 @@ def apply_host_files(
     Recorder drop-in and owner-rendered tmpfiles entry, and reloads systemd,
     udev, and ``systemd-tmpfiles --create`` (never ``udevadm trigger``).
 
+    When ``dry_run=True``, ``release_id_override`` / ``source_files`` let
+    ``install`` and ``rollback`` preview the exact target release's actions
+    without modifying ``current`` or ``/opt``.
+
     Returns ``True`` if any host file was created, modified, or removed.
     """
-    current_id = _read_symlink_release(root, _CURRENT_REL)
-    if current_id is None:
-        raise InstallerError(EXIT_PRECONDITION, f"{root / _CURRENT_REL} symlink does not exist")
-    release_dir = root / _RELEASES_REL / current_id
-    if not release_dir.is_dir():
-        raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
-
-    desired = _desired_host_files(release_dir, env, owner)
+    if source_files is not None:
+        current_id = release_id_override or _read_symlink_release(root, _CURRENT_REL)
+        if current_id is None:
+            raise InstallerError(EXIT_PRECONDITION, f"{root / _CURRENT_REL} symlink does not exist")
+        desired = _desired_host_files_from_mapping(source_files, env, owner)
+    else:
+        current_id = (
+            release_id_override
+            if release_id_override is not None
+            else _read_symlink_release(root, _CURRENT_REL)
+        )
+        if current_id is None:
+            raise InstallerError(EXIT_PRECONDITION, f"{root / _CURRENT_REL} symlink does not exist")
+        release_dir = root / _RELEASES_REL / current_id
+        if not release_dir.is_dir():
+            raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
+        desired = _desired_host_files(release_dir, env, owner)
     previous_managed = set(_load_managed_host_files(root))
     obsolete = sorted(previous_managed - set(desired))
     changed = False
@@ -729,14 +812,14 @@ def apply_host_files(
     return True
 
 
-def _list_active_recorder_units() -> list[str]:
-    """Return sorted names of currently active ``silvasonic-recorder@*.service`` units."""
+def _list_recorder_units(*, states: str = "active") -> list[str]:
+    """Return sorted names of ``silvasonic-recorder@*.service`` units matching ``states``."""
     proc = _run_tool(
         [
             "systemctl",
             "list-units",
             "--type=service",
-            "--state=active",
+            f"--state={states}",
             "--no-legend",
             "--no-pager",
             "--plain",
@@ -752,6 +835,11 @@ def _list_active_recorder_units() -> list[str]:
         if parts and parts[0].startswith("silvasonic-recorder@") and parts[0].endswith(".service"):
             units.append(parts[0])
     return sorted(set(units))
+
+
+def _list_active_recorder_units() -> list[str]:
+    """Return sorted names of currently active ``silvasonic-recorder@*.service`` units."""
+    return _list_recorder_units(states="active")
 
 
 def _instance_from_unit(unit: str) -> str:
@@ -911,6 +999,8 @@ def _execute_rollback(
     check_timeout_s: float,
     dry_run: bool,
     actions: list[str],
+    restore_previous_on_failure: bool = False,
+    previous_before: str | None = None,
 ) -> dict[str, Any]:
     """Switch ``current`` to ``previous``, apply host files, and restart ``target_units``."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
@@ -924,10 +1014,24 @@ def _execute_rollback(
     actions.append(f"switch current -> releases/{prev_id}")
     if not dry_run:
         _atomic_symlink(root / _CURRENT_REL, f"releases/{prev_id}")
-        if cur_id is not None and cur_id != prev_id:
+        if restore_previous_on_failure:
+            if previous_before is not None and previous_before != prev_id:
+                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}")
+            else:
+                prev_link = root / _PREVIOUS_REL
+                if prev_link.exists() or prev_link.is_symlink():
+                    prev_link.unlink()
+        elif cur_id is not None and cur_id != prev_id:
             _atomic_symlink(root / _PREVIOUS_REL, f"releases/{cur_id}")
 
-    apply_host_files(root, env, owner, dry_run=dry_run, actions=actions)
+    apply_host_files(
+        root,
+        env,
+        owner,
+        dry_run=dry_run,
+        actions=actions,
+        release_id_override=prev_id if dry_run else None,
+    )
 
     units = target_units if target_units is not None else _list_active_recorder_units()
     restarted, failure = _restart_recorders_rolling(
@@ -1011,6 +1115,7 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
 
     current_before = _read_symlink_release(root, _CURRENT_REL)
+    previous_before = _read_symlink_release(root, _PREVIOUS_REL)
     release_dir = root / _RELEASES_REL / release_id
 
     # Idempotency check: same release already active, verified on disk, and host files up to date.
@@ -1047,14 +1152,15 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
         _atomic_symlink(root / _CURRENT_REL, f"releases/{release_id}")
 
     if dry_run:
-        # Preview host file changes and active unit restarts without touching disk.
-        desired_preview = (
-            _desired_host_files(release_dir, env, owner) if release_dir.is_dir() else {}
+        apply_host_files(
+            root,
+            env,
+            owner,
+            dry_run=True,
+            actions=actions,
+            release_id_override=release_id,
+            source_files=files,
         )
-        if not desired_preview:
-            actions.append("apply host files from unpacked release into /etc")
-        else:
-            apply_host_files(root, env, owner, dry_run=True, actions=actions)
         active_units = _list_active_recorder_units()
         for unit in active_units:
             actions.append(f"restart {unit} and verify release {release_id}")
@@ -1094,6 +1200,8 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
                 check_timeout_s=check_timeout_s,
                 dry_run=False,
                 actions=actions,
+                restore_previous_on_failure=True,
+                previous_before=previous_before,
             )
             rolled_back = True
         raise InstallerError(
@@ -1154,7 +1262,7 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
     dry_run: bool = args.dry_run
     actions: list[str] = []
 
-    active_units = _list_active_recorder_units()
+    active_units = _list_recorder_units(states="active,activating,reloading")
     for unit in active_units:
         actions.append(f"run systemctl stop {unit}")
         if not dry_run:
