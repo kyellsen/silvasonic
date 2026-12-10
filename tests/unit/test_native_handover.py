@@ -2889,3 +2889,91 @@ class TestNativeHandover:
             assert h3.mic_id in out3["error"]
         finally:
             h3.close()
+
+    def test_o11_step3_stages_as_owner_validates_staged_file_and_step6_renames_without_reread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """O-11: Step 3 stages & validates as owner; Step 6 renames same inode without re-read."""
+        # 1. Happy path: check-config validates staged file under <data-root>/config/recorder/,
+        #    operator's file is mutated mid-flight, Step 6 renames the exact staged inode in place.
+        h = _HandoverHarness(tmp_path / "happy")
+        try:
+            orig_bytes = h.config_src.read_bytes()
+            orig_run_as_user = handover._run_as_station_user
+            seen_validated: dict[str, Any] = {}
+
+            def _spy_run_as_user(
+                owner: Any, cmd: list[str], *args: Any, **kwargs: Any
+            ) -> subprocess.CompletedProcess[str]:
+                if len(cmd) >= 2 and cmd[1] == "check-config":
+                    cfg_arg = Path(cmd[-1])
+                    seen_validated["path"] = cfg_arg
+                    seen_validated["bytes"] = cfg_arg.read_bytes()
+                    seen_validated["inode"] = cfg_arg.stat().st_ino
+                    # Mutate operator's source file right during Step 3 to prove zero re-read.
+                    h.config_src.write_text('{"tampered": true}\n', encoding="utf-8")
+                return orig_run_as_user(owner, cmd, *args, **kwargs)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(handover, "_run_as_station_user", _spy_run_as_user)
+                mp.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+                code = handover.main(_forward_argv_for_harness(h))
+                out = json.loads(capsys.readouterr().out)
+
+            assert code == 0, out
+            assert out["ok"] is True
+            assert "path" in seen_validated
+            staged_path: Path = seen_validated["path"]
+            cfg_dir = h.data_root / "config" / "recorder"
+            assert staged_path != h.config_src
+            assert staged_path.parent == cfg_dir
+            assert seen_validated["bytes"] == orig_bytes
+            placed = cfg_dir / f"{h.mic_id}.json"
+            assert placed.is_file()
+            assert placed.read_bytes() == orig_bytes
+            assert placed.stat().st_ino == seen_validated["inode"]
+            assert not staged_path.exists()
+            assert [p.name for p in cfg_dir.iterdir()] == [f"{h.mic_id}.json"]
+        finally:
+            h.close()
+
+        # 2. Failure at Step 3 or Step 4 cleans up the staged file (zero leftovers).
+        h_fail3 = _HandoverHarness(tmp_path / "fail-step3", check_config_ok=False)
+        try:
+            c3, out3 = h_fail3.run(
+                [
+                    "forward",
+                    str(h_fail3.tarball),
+                    "--microphone",
+                    h_fail3.mic_id,
+                    "--config",
+                    str(h_fail3.config_src),
+                ]
+            )
+            assert c3 == handover.EXIT_ERROR
+            assert out3["failed_step"] == "check_config"
+            cfg_dir3 = h_fail3.data_root / "config" / "recorder"
+            leftovers3 = list(cfg_dir3.iterdir()) if cfg_dir3.is_dir() else []
+            assert leftovers3 == [], f"staged file leaked after Step 3 failure: {leftovers3}"
+        finally:
+            h_fail3.close()
+
+        h_fail4 = _HandoverHarness(tmp_path / "fail-step4", fail_patch_status=500)
+        try:
+            c4, out4 = h_fail4.run(
+                [
+                    "forward",
+                    str(h_fail4.tarball),
+                    "--microphone",
+                    h_fail4.mic_id,
+                    "--config",
+                    str(h_fail4.config_src),
+                ]
+            )
+            assert c4 == handover.EXIT_ERROR
+            assert out4["failed_step"] == "disable_microphone"
+            cfg_dir4 = h_fail4.data_root / "config" / "recorder"
+            leftovers4 = list(cfg_dir4.iterdir()) if cfg_dir4.is_dir() else []
+            assert leftovers4 == [], f"staged file leaked after Step 4 failure: {leftovers4}"
+        finally:
+            h_fail4.close()
