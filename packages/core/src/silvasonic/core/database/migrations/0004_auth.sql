@@ -132,3 +132,16 @@ CREATE TABLE audit_log (
 CREATE INDEX ix_audit_log_occurred_at ON audit_log (occurred_at DESC, id DESC);
 CREATE INDEX ix_audit_log_actor_id ON audit_log (actor_id, occurred_at DESC, id DESC);
 CREATE INDEX ix_audit_log_action ON audit_log (action, occurred_at DESC, id DESC);
+
+CREATE TABLE spent_setup_codes (
+    -- SHA-256 hex digests of normalized setup codes already accepted by a
+    -- committed station claim (ADR-0034 §5.1).  Prevents replay of a code file
+    -- that stayed on disk (for example on a :ro bind mount) if the station
+    -- later loses its last active administrator.  Never pruned.
+    code_hash TEXT NOT NULL PRIMARY KEY
+        CONSTRAINT spent_setup_codes_hash_hex CHECK (
+            length(code_hash) = 64 AND code_hash NOT GLOB '*[^0-9a-f]*'
+        ),
+    spent_at INTEGER NOT NULL
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
+) STRICT;

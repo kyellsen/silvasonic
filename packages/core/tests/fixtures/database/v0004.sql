@@ -98,6 +98,11 @@ INSERT INTO audit_log (
     '019ad5c0-0000-7000-8000-000000000099', '{"auth_method": "password"}'
 );
 
+INSERT INTO spent_setup_codes (code_hash, spent_at) VALUES (
+    'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+    1764547200000019
+);
+
 INSERT INTO analysis_models (
     id, analyzer, name, version, weights_sha256, license, label_set, source_url, files, created_at
 ) VALUES (

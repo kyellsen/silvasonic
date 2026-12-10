@@ -126,7 +126,7 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
         for detection in rows["detections"]:
             if detection["reviewed_by"] in removed_user_ids:
                 detection["reviewed_by"] = None
-        for table in ("sessions", "api_tokens", "auth_throttle", "audit_log"):
+        for table in ("sessions", "api_tokens", "auth_throttle", "audit_log", "spent_setup_codes"):
             rows.setdefault(table, [])
     return rows
 

@@ -4,6 +4,7 @@ from silvasonic.core.database.models.auth import (
     AuditLog,
     AuthSession,
     AuthThrottle,
+    SpentSetupCode,
 )
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
@@ -34,6 +35,7 @@ __all__ = [
     "Recording",
     "SettingsSection",
     "Species",
+    "SpentSetupCode",
     "Switch",
     "Upload",
     "User",

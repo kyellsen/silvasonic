@@ -91,3 +91,14 @@ class AuditLog(Base):
     client_ip: Mapped[str | None] = mapped_column(Text, nullable=True)
     request_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     changes: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class SpentSetupCode(Base):
+    """SHA-256 digest of a normalized setup code accepted by a committed claim (ADR-0034 §5.1)."""
+
+    __tablename__ = "spent_setup_codes"
+
+    code_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    spent_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
+    )
