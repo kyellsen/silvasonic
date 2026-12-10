@@ -44,6 +44,9 @@ log = structlog.get_logger()
 #: Station-owned token name issued for the local fleet-agent (ADR-0034 §5.2).
 FLEET_AGENT_TOKEN_NAME = "fleet-agent"
 
+#: Maximum personal token name length (matches ``ApiTokenCreate.name`` in OpenAPI).
+API_TOKEN_NAME_MAX_LENGTH = 100
+
 #: Per-event-loop lock serializing concurrent ``issue_fleet_agent_token`` calls.
 _FLEET_TOKEN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
     weakref.WeakKeyDictionary()
@@ -85,6 +88,8 @@ def create_personal_token(
 ) -> tuple[ApiToken, str]:
     """Stage a new personal API token for *owner* and return ``(row, raw_secret)``."""
     ts = now or datetime.now(UTC)
+    if not owner.active:
+        raise ApiError(403, "forbidden", "Inactive users cannot create API tokens.")
     if role not in ASSIGNABLE_ROLES:
         raise invalid_parameter(
             "/role",
@@ -100,6 +105,12 @@ def create_personal_token(
     clean_name = name.strip()
     if not clean_name:
         raise invalid_parameter("/name", "missing", "Token name must not be empty.")
+    if len(clean_name) > API_TOKEN_NAME_MAX_LENGTH:
+        raise invalid_parameter(
+            "/name",
+            "too_long",
+            f"Token name must be at most {API_TOKEN_NAME_MAX_LENGTH} characters long.",
+        )
     if expires_at is not None and expires_at <= ts:
         raise invalid_parameter(
             "/expires_at",
