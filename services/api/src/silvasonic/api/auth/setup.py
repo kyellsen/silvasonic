@@ -354,63 +354,107 @@ async def claim_station(
     # 2. Hash off the event loop and outside any SQLite write lock.
     password_hash = await hash_password(password)
 
-    # 3. Single atomic BEGIN IMMEDIATE transaction: re-check active admins under lock.
+    # 3. Single atomic BEGIN IMMEDIATE transaction: re-check active admins AND re-verify
+    #    setup_code_path under SQLite's write lock so a concurrent `recover_admin --replace`
+    #    rotation during Argon2id hashing cannot be bypassed.
+    admin: User | None = None
+    session_row: AuthSession | None = None
+    raw_session_token: str | None = None
+    unavailable: tuple[SetupCodeState, str | None] | None = None
+    rotated_mismatch = False
     async with write(writers) as db:
         if await active_admin_count(db) > 0:
             raise ApiError(409, "setup_completed", "This station has already been set up.")
 
-        existing_same_name = (
-            await db.execute(select(User).where(User.username == clean_username))
-        ).scalar_one_or_none()
-        if existing_same_name is not None:
-            raise ApiError(
-                409,
-                "conflict",
-                f"Username {clean_username!r} is already taken.",
+        state_now, expected_now, detail_now = _inspect_setup_code_file(setup_code_path)
+        if state_now is not SetupCodeState.READY or expected_now is None:
+            unavailable = (state_now, detail_now)
+        elif not constant_time_equal(candidate, expected_now):
+            rotated_mismatch = True
+            record_audit(
+                db,
+                actor_type="system",
+                actor_id=None,
+                actor_name=None,
+                action="setup.failed",
+                outcome="failed",
+                client_ip=client_ip,
+                request_id=request_id,
+                occurred_at=ts,
+            )
+        else:
+            existing_same_name = (
+                await db.execute(select(User).where(User.username == clean_username))
+            ).scalar_one_or_none()
+            if existing_same_name is not None:
+                raise ApiError(
+                    409,
+                    "conflict",
+                    f"Username {clean_username!r} is already taken.",
+                )
+
+            admin = User(
+                id=uuid7(),
+                username=clean_username,
+                password_hash=password_hash,
+                role="admin",
+                active=True,
+                display_name=display_name,
+                language=language,
+                totp_enabled=False,
+                last_login_at=ts,
+                created_at=ts,
+                updated_at=ts,
+            )
+            db.add(admin)
+            await db.flush()
+
+            session_row, raw_session_token = create_session(
+                db,
+                admin,
+                auth_method="password",
+                user_agent=user_agent,
+                client_ip=client_ip,
+                now=ts,
             )
 
-        admin = User(
-            id=uuid7(),
-            username=clean_username,
-            password_hash=password_hash,
-            role="admin",
-            active=True,
-            display_name=display_name,
-            language=language,
-            totp_enabled=False,
-            last_login_at=ts,
-            created_at=ts,
-            updated_at=ts,
-        )
-        db.add(admin)
-        await db.flush()
+            if station_update is not None:
+                await _apply_station_update(db, station_update, ts)
 
-        session_row, raw_session_token = create_session(
-            db,
-            admin,
-            auth_method="password",
-            user_agent=user_agent,
-            client_ip=client_ip,
-            now=ts,
-        )
+            record_audit(
+                db,
+                actor_type="user",
+                actor_id=str(admin.id),
+                actor_name=admin.username,
+                action="setup.completed",
+                target_type="user",
+                target_id=str(admin.id),
+                outcome="success",
+                client_ip=client_ip,
+                request_id=request_id,
+                changes={"username": admin.username, "role": "admin"},
+                occurred_at=ts,
+            )
 
-        if station_update is not None:
-            await _apply_station_update(db, station_update, ts)
-
-        record_audit(
-            db,
-            actor_type="user",
-            actor_id=str(admin.id),
-            actor_name=admin.username,
-            action="setup.completed",
-            target_type="user",
-            target_id=str(admin.id),
-            outcome="success",
-            client_ip=client_ip,
-            request_id=request_id,
-            changes={"username": admin.username, "role": "admin"},
-            occurred_at=ts,
+    if unavailable is not None:
+        state_now, detail_now = unavailable
+        log.warning(
+            "auth.setup_code_unavailable",
+            reason=state_now.value,
+            path=str(setup_code_path),
         )
+        raise ApiError(
+            503,
+            "setup_code_unavailable",
+            detail_now or "Station setup code file is missing or unreadable.",
+        )
+    if rotated_mismatch:
+        log.warning("auth.setup_failed", reason="invalid_setup_code")
+        raise ApiError(401, "invalid_credentials", "Invalid setup code.")
+
+    assert admin is not None
+    assert session_row is not None
+    assert raw_session_token is not None
 
     # 4. Transaction committed: delete the spent setup code file.
     _delete_setup_code_after_claim(setup_code_path)
