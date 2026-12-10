@@ -1057,4 +1057,139 @@ mod tests {
             .expect_err("flush error during finish must fail");
         assert!(err2.contains("ENOSPC on flush"), "err2={err2}");
     }
+
+    struct DropTrackingWriter {
+        buf: std::io::Cursor<Vec<u8>>,
+        fail_writes: bool,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for DropTrackingWriter {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Write for DropTrackingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.fail_writes {
+                return Err(std::io::Error::other("injected write error during init"));
+            }
+            self.buf.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.buf.flush()
+        }
+    }
+
+    impl Seek for DropTrackingWriter {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.buf.seek(pos)
+        }
+    }
+
+    #[test]
+    fn f5_flac_encoder_owns_sink_as_raw_pointer_without_box_aliasing_or_leaks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. FlacEncoder must store `sink` as `*mut FlacWriteSink` (created via
+        //    `Box::into_raw`), never `Box<FlacWriteSink>` (which asserts `noalias`
+        //    and causes aliasing UB while libFLAC holds `client_data`).
+        let dropped_ok = Arc::new(AtomicBool::new(false));
+        let writer_ok = DropTrackingWriter {
+            buf: std::io::Cursor::new(Vec::new()),
+            fail_writes: false,
+            dropped: Arc::clone(&dropped_ok),
+        };
+        let mut enc = FlacEncoder::create_with_writer(
+            Box::new(writer_ok),
+            "raw_ptr_ok",
+            48_000,
+            1,
+            16,
+            5,
+            1024,
+            &[],
+        )
+        .expect("create encoder");
+
+        let sink_type = std::any::type_name_of_val(&enc.sink);
+        assert!(
+            sink_type.starts_with("*mut "),
+            "FlacEncoder.sink must be `*mut FlacWriteSink` (via Box::into_raw), not `{sink_type}`"
+        );
+        enc.write_interleaved(&vec![42i32; 512]).expect("write");
+        assert!(!dropped_ok.load(Ordering::SeqCst));
+        enc.finish().expect("finish");
+        assert!(
+            dropped_ok.load(Ordering::SeqCst),
+            "FlacWriteSink must be freed on Drop after finish"
+        );
+
+        // 2. Setup/init_stream failure must free `sink` cleanly without leaking.
+        let dropped_err = Arc::new(AtomicBool::new(false));
+        let writer_err = DropTrackingWriter {
+            buf: std::io::Cursor::new(Vec::new()),
+            fail_writes: true,
+            dropped: Arc::clone(&dropped_err),
+        };
+        let err = FlacEncoder::create_with_writer(
+            Box::new(writer_err),
+            "raw_ptr_err",
+            48_000,
+            1,
+            16,
+            5,
+            1024,
+            &[],
+        )
+        .err()
+        .expect("write failure during init_stream must return Err");
+        assert!(err.contains("injected write error"), "err={err}");
+        assert!(
+            dropped_err.load(Ordering::SeqCst),
+            "FlacWriteSink must be freed on init_stream error path"
+        );
+
+        // 3. Pure-Rust raw-pointer callback lifecycle (Miri-safe: Box::into_raw ->
+        //    callbacks -> read error after return -> Box::from_raw).
+        let dropped_cb = Arc::new(AtomicBool::new(false));
+        let raw_sink = Box::into_raw(Box::new(FlacWriteSink {
+            writer: Box::new(DropTrackingWriter {
+                buf: std::io::Cursor::new(Vec::new()),
+                fail_writes: false,
+                dropped: Arc::clone(&dropped_cb),
+            }),
+            last_io_error: None,
+        }));
+        unsafe {
+            let payload = b"fLaC";
+            assert_eq!(
+                encoder_write_cb(
+                    ptr::null(),
+                    payload.as_ptr(),
+                    payload.len(),
+                    0,
+                    0,
+                    raw_sink as *mut c_void,
+                ),
+                FLAC_ENCODER_WRITE_STATUS_OK
+            );
+            let mut pos = 0u64;
+            assert_eq!(
+                encoder_tell_cb(ptr::null(), &mut pos, raw_sink as *mut c_void),
+                FLAC_ENCODER_TELL_STATUS_OK
+            );
+            assert_eq!(pos, 4);
+            assert_eq!(
+                encoder_seek_cb(ptr::null(), 0, raw_sink as *mut c_void),
+                FLAC_ENCODER_SEEK_STATUS_OK
+            );
+            assert!((*raw_sink).last_io_error.take().is_none());
+            drop(Box::from_raw(raw_sink));
+        }
+        assert!(dropped_cb.load(Ordering::SeqCst));
+    }
 }
