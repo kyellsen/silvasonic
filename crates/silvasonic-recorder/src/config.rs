@@ -27,11 +27,14 @@ pub enum SampleFormat {
 }
 
 impl SampleFormat {
-    pub fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_uppercase().as_str() {
-            "S24LE" | "S24_3LE" => Self::S24LE,
-            "S32LE" => Self::S32LE,
-            _ => Self::S16LE,
+            "S16LE" => Ok(Self::S16LE),
+            "S24LE" | "S24_3LE" => Ok(Self::S24LE),
+            "S32LE" => Ok(Self::S32LE),
+            other => Err(format!(
+                "unsupported sample format: {other:?} (expected S16LE, S24LE, S24_3LE, or S32LE)"
+            )),
         }
     }
 
@@ -67,10 +70,13 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
-    pub fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "wav" => Self::Wav,
-            _ => Self::Flac,
+            "flac" => Ok(Self::Flac),
+            "wav" => Ok(Self::Wav),
+            other => Err(format!(
+                "unsupported output format: {other:?} (expected flac or wav)"
+            )),
         }
     }
 
@@ -267,6 +273,7 @@ fn map_bool(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: bool)
 fn map_f64(get_env: &impl Fn(&str) -> Option<String>, key: &str, default: f64) -> f64 {
     map_str(get_env, key)
         .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
         .unwrap_or(default)
 }
 
@@ -315,7 +322,7 @@ impl RecorderConfig {
             cfg.runtime_path = Some(PathBuf::from(v));
         }
         cfg.heartbeat_interval_s =
-            map_f64(&get_env, "SILVASONIC_HEARTBEAT_INTERVAL_S", 10.0).max(1.0);
+            map_f64(&get_env, "SILVASONIC_HEARTBEAT_INTERVAL_S", 10.0).clamp(1.0, 86_400.0);
 
         if let Some(v) = map_str(&get_env, "SILVASONIC_RECORDER_DEVICE") {
             cfg.device = v;
@@ -342,23 +349,25 @@ impl RecorderConfig {
             "SILVASONIC_RECORDER_WATCHDOG_CHECK_INTERVAL_S",
             5.0,
         )
-        .max(0.1);
+        .clamp(0.1, 60.0);
         cfg.watchdog_stall_timeout_s = map_f64(
             &get_env,
             "SILVASONIC_RECORDER_WATCHDOG_STALL_TIMEOUT_S",
             60.0,
         )
-        .max(1.0);
+        .clamp(1.0, 3_600.0);
         cfg.watchdog_base_backoff_s =
-            map_f64(&get_env, "SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", 2.0).max(0.05);
+            map_f64(&get_env, "SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S", 2.0)
+                .clamp(0.05, 300.0);
 
-        cfg.log_startup_s = map_f64(&get_env, "SILVASONIC_RECORDER_LOG_STARTUP_S", 300.0).max(0.0);
+        cfg.log_startup_s =
+            map_f64(&get_env, "SILVASONIC_RECORDER_LOG_STARTUP_S", 300.0).clamp(0.0, 86_400.0);
         cfg.log_summary_interval_s = map_f64(
             &get_env,
             "SILVASONIC_RECORDER_LOG_SUMMARY_INTERVAL_S",
             300.0,
         )
-        .max(1.0);
+        .clamp(1.0, 86_400.0);
         cfg.inject_write_delay_ms = map_u64(&get_env, "SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", 0);
 
         let mut config_json = map_str(&get_env, "SILVASONIC_RECORDER_CONFIG_JSON");
@@ -433,11 +442,11 @@ impl RecorderConfig {
         }
 
         if let Some(raw_json) = config_json {
-            cfg.apply_runtime_json(&raw_json);
+            cfg.apply_runtime_json(&raw_json)?;
         }
 
         if let Some(fmt) = cli_format_override.or(env_format_override) {
-            cfg.output_format = OutputFormat::parse(&fmt);
+            cfg.output_format = OutputFormat::parse(&fmt)?;
         }
 
         // Keep stall timeout longer than one segment + margin (K-07)
@@ -457,33 +466,31 @@ impl RecorderConfig {
         Ok(cfg)
     }
 
-    pub fn apply_runtime_json(&mut self, raw_json: &str) {
-        match serde_json::from_str::<RuntimeConfigJson>(raw_json) {
-            Ok(parsed) => {
-                self.sample_rate_hz = parsed.audio.sample_rate_hz.max(8_000);
-                self.output_channels = parsed.audio.channels.max(1);
-                self.capture_channels = parsed
-                    .audio
-                    .capture_channels
-                    .unwrap_or(self.output_channels)
-                    .max(self.output_channels);
-                self.sample_format = SampleFormat::parse(&parsed.audio.sample_format);
-                self.gain_db = parsed.processing.gain_db;
-                self.chunk_frames = parsed.processing.chunk_frames.max(256);
-                self.raw_enabled = parsed.stream.raw_enabled;
-                self.processed_enabled = parsed.stream.processed_enabled;
-                self.segment_duration_s = parsed.stream.segment_duration_s.max(1);
-                if let Some(fmt) = parsed.stream.format {
-                    self.output_format = OutputFormat::parse(&fmt);
-                }
-            }
-            Err(err) => {
-                logging::warning(
-                    "settings.config_json_invalid",
-                    &[("detail", json!(err.to_string()))],
-                );
-            }
+    pub fn apply_runtime_json(&mut self, raw_json: &str) -> Result<(), String> {
+        let parsed = serde_json::from_str::<RuntimeConfigJson>(raw_json)
+            .map_err(|err| format!("invalid SILVASONIC_RECORDER_CONFIG_JSON: {err}"))?;
+        let sample_format = SampleFormat::parse(&parsed.audio.sample_format)?;
+        let output_format = match parsed.stream.format {
+            Some(ref fmt) => Some(OutputFormat::parse(fmt)?),
+            None => None,
+        };
+        self.sample_rate_hz = parsed.audio.sample_rate_hz.max(8_000);
+        self.output_channels = parsed.audio.channels.max(1);
+        self.capture_channels = parsed
+            .audio
+            .capture_channels
+            .unwrap_or(self.output_channels)
+            .max(self.output_channels);
+        self.sample_format = sample_format;
+        self.gain_db = parsed.processing.gain_db;
+        self.chunk_frames = parsed.processing.chunk_frames.max(256);
+        self.raw_enabled = parsed.stream.raw_enabled;
+        self.processed_enabled = parsed.stream.processed_enabled;
+        self.segment_duration_s = parsed.stream.segment_duration_s.max(1);
+        if let Some(fmt) = output_format {
+            self.output_format = fmt;
         }
+        Ok(())
     }
 }
 
@@ -500,7 +507,8 @@ mod tests {
                 "processing": {"gain_db": 0.0, "chunk_frames": 4096},
                 "stream": {"raw_enabled": true, "processed_enabled": false, "segment_duration_s": 30}
             }"#,
-        );
+        )
+        .expect("valid rode config");
         assert_eq!(cfg.sample_rate_hz, 48_000);
         assert_eq!(cfg.capture_channels, 2);
         assert_eq!(cfg.output_channels, 1);
@@ -516,7 +524,8 @@ mod tests {
                 "audio": {"sample_rate_hz": 384000, "channels": 1, "sample_format": "S16LE"},
                 "stream": {"raw_enabled": true, "processed_enabled": true, "segment_duration_s": 10, "format": "wav"}
             }"#,
-        );
+        )
+        .expect("valid wav config");
         assert_eq!(cfg.output_format, OutputFormat::Wav);
         assert_eq!(cfg.capture_channels, 1);
         assert_eq!(cfg.output_channels, 1);
@@ -527,7 +536,8 @@ mod tests {
         let mut cfg = RecorderConfig::default();
         cfg.apply_runtime_json(
             r#"{"audio": {"sample_rate_hz": 48000, "channels": 2, "capture_channels": 1}}"#,
-        );
+        )
+        .expect("valid channels config");
         assert_eq!(cfg.output_channels, 2);
         assert_eq!(cfg.capture_channels, 2);
     }
