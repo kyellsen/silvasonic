@@ -142,6 +142,7 @@ class TestAlertBoundViolation:
     @pytest.mark.parametrize(
         ("subject", "expected"),
         [
+            (v1.ResourceRef(type="m" * 63, id="i" * 127), None),
             (v1.ResourceRef(type="m" * 64, id="i" * 128), None),
             (v1.ResourceRef(type="m" * 65, id="ok"), "subject_length"),
             (v1.ResourceRef(type="ok", id="i" * 129), "subject_length"),
@@ -149,6 +150,26 @@ class TestAlertBoundViolation:
     )
     def test_subject_length(self, subject: v1.ResourceRef, expected: str | None) -> None:
         assert alert_bound_violation(_alert(subject=subject)) == expected
+
+    def test_multibyte_utf8_params_are_measured_as_ascii_escaped_json(self) -> None:
+        """Review Finding 4: non-ASCII UTF-8 params are bounded by their SQLite ASCII JSON size."""
+        at_limit = {"k0": "\U0001f426" * 169 + "a" * 11}
+        over_limit = {"k0": "\U0001f426" * 169 + "a" * 12}
+        assert (
+            len(json.dumps(at_limit, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+            == MAX_ALERT_PARAMS_BYTES
+        )
+        assert (
+            len(json.dumps(over_limit, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+            == MAX_ALERT_PARAMS_BYTES + 1
+        )
+        assert (
+            len(json.dumps(over_limit, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            < MAX_ALERT_PARAMS_BYTES
+        )
+
+        assert alert_bound_violation(_alert(params=at_limit)) is None
+        assert alert_bound_violation(_alert(params=over_limit)) == "params_size"
 
     @pytest.mark.parametrize(
         ("alert", "expected"),
