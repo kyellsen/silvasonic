@@ -2,11 +2,12 @@ import { describe, expect, it } from "vitest";
 import { speciesDisplayName } from "./name.ts";
 
 describe("speciesDisplayName", () => {
-  it("keeps common and scientific names separate when both are distinct", () => {
+  it("keeps common and scientific names separate when both are distinct for an animal species", () => {
     expect(
       speciesDisplayName({
         common_name: "Eurasian Blackbird",
         scientific_name: "Turdus merula",
+        category: "bird",
       }),
     ).toEqual({
       primary: "Eurasian Blackbird",
@@ -106,6 +107,41 @@ describe("speciesDisplayName", () => {
     });
     expect(speciesDisplayName(tools)).toEqual({
       primary: "Power tools",
+      scientificOnly: false,
+      secondary: null,
+    });
+  });
+
+  it("omits the secondary English label on translated sound classes and while category is unknown", () => {
+    expect(
+      speciesDisplayName({
+        common_name: "Feuer",
+        scientific_name: "Fire",
+        category: "environment",
+      }),
+    ).toEqual({
+      primary: "Feuer",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(
+      speciesDisplayName({
+        common_name: "Feuerwaffe",
+        scientific_name: "Gun",
+        soundClass: true,
+      }),
+    ).toEqual({
+      primary: "Feuerwaffe",
+      scientificOnly: false,
+      secondary: null,
+    });
+    expect(
+      speciesDisplayName({
+        common_name: "Feuer",
+        scientific_name: "Fire",
+      }),
+    ).toEqual({
+      primary: "Feuer",
       scientificOnly: false,
       secondary: null,
     });

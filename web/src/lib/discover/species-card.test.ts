@@ -114,5 +114,20 @@ describe("SpeciesCard", () => {
     }).body;
     expect(engine).not.toMatch(/<a\b[^>]*\bclass="[^"]*\bitalic\b[^"]*"[^>]*>[\s\S]*?Engine/);
     expect(engine.split("Engine")).toHaveLength(2);
+
+    const translatedSound = render(SpeciesCard, {
+      props: {
+        href: "/discover/species/fire?range=season",
+        species: speciesOf({
+          id: "fire",
+          common_name: "Feuer",
+          scientific_name: "Fire",
+          category: "environment",
+        }),
+      },
+    }).body;
+    expect(translatedSound).toContain("Feuer");
+    expect(translatedSound).not.toContain("Fire");
+    expect(translatedSound).not.toMatch(/\bitalic\b/);
   });
 });
