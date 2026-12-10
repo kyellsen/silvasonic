@@ -2620,9 +2620,12 @@ fn d1_in_process_reload_with_21000_journal_lines_opens_zero_journal_files() {
                 && r.segments_promoted >= 1
         })
     });
-    // Wait until initial startup journal completion + inter-run check have finished.
+    // Wait until initial startup journal completion + inter-run check have finished
+    // (2 journal reads: inter-run gap + completion; 3 dir listings: journal/ twice + data/raw/).
     let init_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < init_deadline && counts.journal_reads() < 2 {
+    while Instant::now() < init_deadline
+        && (counts.journal_reads() < 2 || counts.dir_listings() < 3)
+    {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(

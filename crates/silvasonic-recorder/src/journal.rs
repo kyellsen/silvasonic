@@ -28,6 +28,7 @@ pub struct JournalOpenCounts {
     pub journal_reads: AtomicUsize,
     pub audio_opens: AtomicUsize,
     pub dir_listings: AtomicUsize,
+    pub watchdog_pings: AtomicUsize,
     event_seq: AtomicUsize,
     first_watchdog_ping_seq: AtomicUsize,
     first_journal_read_seq: AtomicUsize,
@@ -39,6 +40,7 @@ impl JournalOpenCounts {
         self.journal_reads.store(0, Ordering::Relaxed);
         self.audio_opens.store(0, Ordering::Relaxed);
         self.dir_listings.store(0, Ordering::Relaxed);
+        self.watchdog_pings.store(0, Ordering::Relaxed);
         self.event_seq.store(0, Ordering::Relaxed);
         self.first_watchdog_ping_seq.store(0, Ordering::Relaxed);
         self.first_journal_read_seq.store(0, Ordering::Relaxed);
@@ -53,6 +55,7 @@ impl JournalOpenCounts {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        self.watchdog_pings.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_journal_read(&self) {
@@ -84,6 +87,10 @@ impl JournalOpenCounts {
 
     pub fn dir_listings(&self) -> usize {
         self.dir_listings.load(Ordering::Relaxed)
+    }
+
+    pub fn watchdog_pings(&self) -> usize {
+        self.watchdog_pings.load(Ordering::Relaxed)
     }
 
     pub fn first_watchdog_ping_seq(&self) -> usize {
@@ -337,21 +344,21 @@ fn journal_date_from_path(jpath: &Path) -> Option<String> {
     }
 }
 
-/// Read all valid complete segment stems from `jpath` and return the last valid complete entry
-/// whose `run_id` differs from `exclude_run_id`.
-fn scan_journal_file_for_prior_run(
+/// Read a single daily journal file once and scan from the bottom up for the last valid complete
+/// entry whose `run_id` differs from `exclude_run_id`. Returns the raw file content alongside the
+/// match so callers can lazily extract already-journaled stems for `last_run_id` without a second
+/// disk read.
+fn read_journal_tail_for_prior_run(
     jpath: &Path,
     exclude_run_id: Option<&str>,
     counts: Option<&JournalOpenCounts>,
-) -> Result<(BTreeSet<String>, Option<PriorRunTail>), String> {
+) -> Result<(String, Option<PriorRunTail>), String> {
     if let Some(c) = counts {
         c.record_journal_read();
     }
     let content =
         fs::read_to_string(jpath).map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-    let mut stems = BTreeSet::new();
-    let mut last_prior: Option<PriorRunTail> = None;
-    for line in complete_journal_lines(&content) {
+    for line in complete_journal_lines(&content).into_iter().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -359,7 +366,6 @@ fn scan_journal_file_for_prior_run(
         let Ok(entry) = parse_segment_journal_entry(trimmed) else {
             continue;
         };
-        stems.insert(entry.segment);
         if exclude_run_id == Some(entry.run_id.as_str()) {
             continue;
         }
@@ -367,10 +373,26 @@ fn scan_journal_file_for_prior_run(
             .ok()
             .and_then(|p| p.extension)
         {
-            last_prior = Some((entry.run_id, last_ext));
+            return Ok((content, Some((entry.run_id, last_ext))));
         }
     }
-    Ok((stems, last_prior))
+    Ok((content, None))
+}
+
+fn extract_stems_for_run(content: &str, run_id: &str) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    for line in complete_journal_lines(content) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains(run_id) {
+            continue;
+        }
+        if let Ok(entry) = parse_segment_journal_entry(trimmed) {
+            if entry.run_id == run_id {
+                stems.insert(entry.segment);
+            }
+        }
+    }
+    stems
 }
 
 /// Complete missing segment journal lines for **one run only**: the run named by the journal's
@@ -407,9 +429,9 @@ pub fn complete_last_run_journal_counted(
     let mut report = JournalCompletionReport::default();
 
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
-    // file if the newest file holds no complete prior-run line) to find the last prior run and
-    // collect all already-journaled stems in the read file(s).
-    let (last_prior, mut known_stems_by_date) = {
+    // file if the newest file holds no complete prior-run line) from the bottom up to identify
+    // the last prior run while caching the raw file content(s) in memory.
+    let (last_prior, mut raw_contents_by_date) = {
         let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = counts {
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
@@ -418,18 +440,18 @@ pub fn complete_last_run_journal_counted(
         let Some(newest_journal) = journal_files.last() else {
             return Ok(report);
         };
-        let mut by_date: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let (newest_stems, mut found) =
-            scan_journal_file_for_prior_run(newest_journal, exclude_run_id, counts)?;
+        let mut by_date: HashMap<String, String> = HashMap::new();
+        let (newest_content, mut found) =
+            read_journal_tail_for_prior_run(newest_journal, exclude_run_id, counts)?;
         if let Some(date) = journal_date_from_path(newest_journal) {
-            by_date.insert(date, newest_stems);
+            by_date.insert(date, newest_content);
         }
         if found.is_none() && journal_files.len() >= 2 {
             let prev_journal = &journal_files[journal_files.len() - 2];
-            let (prev_stems, prev_found) =
-                scan_journal_file_for_prior_run(prev_journal, exclude_run_id, counts)?;
+            let (prev_content, prev_found) =
+                read_journal_tail_for_prior_run(prev_journal, exclude_run_id, counts)?;
             if let Some(date) = journal_date_from_path(prev_journal) {
-                by_date.insert(date, prev_stems);
+                by_date.insert(date, prev_content);
             }
             found = prev_found;
         }
@@ -455,6 +477,7 @@ pub fn complete_last_run_journal_counted(
     type Candidate = (u64, String, PathBuf, ParsedSegmentName, String);
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_stems: BTreeSet<String> = BTreeSet::new();
+    let mut known_stems_by_date: HashMap<String, BTreeSet<String>> = HashMap::new();
 
     for entry in rd.flatten() {
         let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
@@ -477,13 +500,21 @@ pub fn complete_last_run_journal_counted(
             None => continue,
         };
         if !known_stems_by_date.contains_key(&cand_date) {
-            let jpath = journal_dir(workspace).join(format!("segments-{cand_date}.jsonl"));
-            let stems = if jpath.is_file() {
-                let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
-                let (s, _) = scan_journal_file_for_prior_run(&jpath, exclude_run_id, counts)?;
-                s
+            let stems = if let Some(cached) = raw_contents_by_date.remove(&cand_date) {
+                extract_stems_for_run(&cached, &last_run_id)
             } else {
-                BTreeSet::new()
+                let jpath = journal_dir(workspace).join(format!("segments-{cand_date}.jsonl"));
+                if jpath.is_file() {
+                    let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = counts {
+                        c.record_journal_read();
+                    }
+                    let content = fs::read_to_string(&jpath)
+                        .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
+                    extract_stems_for_run(&content, &last_run_id)
+                } else {
+                    BTreeSet::new()
+                }
             };
             known_stems_by_date.insert(cand_date.clone(), stems);
         }

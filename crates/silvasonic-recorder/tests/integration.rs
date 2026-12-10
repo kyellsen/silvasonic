@@ -2851,6 +2851,7 @@ fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
     entered_rx
         .recv_timeout(Duration::from_secs(4))
         .expect("mover must enter blocked fsync on seq 0");
+    let pings_at_block = counts_a.watchdog_pings();
 
     // Hold the sync blocked for > 1.3 s (> both stall_timeout_s=0.4s and wd_timeout=0.8s)
     // until at least 2 segments are queued awaiting promotion while recording keeps running.
@@ -2891,9 +2892,10 @@ fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
             .is_none(),
         "R6/R1: nothing may enter data/raw/ while seg 0 sync is still blocked"
     );
+    let pings_after_block = counts_a.watchdog_pings();
     assert!(
-        counts_a.first_watchdog_ping_seq() > 0,
-        "R6: WATCHDOG=1 pings must be active while promotion is stalled"
+        pings_after_block >= pings_at_block + 3,
+        "R6: WATCHDOG=1 pings must keep firing while promotion sync is blocked (before={pings_at_block}, after={pings_after_block})"
     );
 
     // Release sync -> session completes cleanly with zero drops, FIFO order, exact PCM.

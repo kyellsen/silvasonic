@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -579,6 +579,7 @@ struct StreamWriter {
     delay_injected: bool,
     injected_fault: Option<WriterFaultKind>,
     s24_scratch: Vec<i32>,
+    written_frames: Arc<AtomicU64>,
 }
 
 impl StreamWriter {
@@ -600,6 +601,7 @@ impl StreamWriter {
         stats: Arc<RecordingStats>,
         status: Arc<StatusTracker>,
         journal_acc: Arc<Mutex<SegmentJournalAccumulator>>,
+        written_frames: Arc<AtomicU64>,
     ) -> Self {
         let rename_fn: Option<RenameFn> = if injected_fault == Some(WriterFaultKind::RenameFailed) {
             Some(Arc::new(|_src, _dst| {
@@ -681,6 +683,7 @@ impl StreamWriter {
             delay_injected: false,
             injected_fault,
             s24_scratch: Vec::new(),
+            written_frames,
         }
     }
 
@@ -846,6 +849,9 @@ impl StreamWriter {
             if let Err(err) = write_res {
                 return Err(WriterError::stream(self.stream_name, err));
             }
+            // R6: watchdog progress is what the writer writes, independent of promotion sync.
+            self.written_frames
+                .fetch_add(take_frames as u64, Ordering::Relaxed);
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
@@ -1093,6 +1099,7 @@ pub fn run_pipeline_session_with_options(
     let sync_fn = sync_fn_override.unwrap_or_else(|| Arc::new(fsync_path));
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
+    let written_frames = Arc::new(AtomicU64::new(0));
     let exit_notify = Arc::new((
         Mutex::new(ThreadExitState {
             cap_done: false,
@@ -1175,6 +1182,7 @@ pub fn run_pipeline_session_with_options(
     let writer_stats = Arc::clone(stats);
     let writer_status = Arc::clone(status);
     let writer_counters = Arc::clone(&counters);
+    let writer_written_frames = Arc::clone(&written_frames);
     let writer_exit = Arc::clone(&exit_notify);
     let writer_run_stop = Arc::clone(&run_stop);
     let writer_sync_fn = Arc::clone(&sync_fn);
@@ -1200,6 +1208,7 @@ pub fn run_pipeline_session_with_options(
                 writer_sync_fn,
                 writer_run_stop,
                 writer_exit,
+                writer_written_frames,
             )
         }) {
         Ok(h) => h,
@@ -1210,20 +1219,22 @@ pub fn run_pipeline_session_with_options(
         }
     };
 
-    // Supervisor loop (N-8):
-    // - Invokes `on_capture_started` (A-1 background pending-sync check) ONLY after capture
-    //   has actually delivered its first audio frames (`captured_frames > 0`, Finding 7).
-    // - Feeds WATCHDOG=1 ONLY when `captured_frames` advances (independent of segment promotion).
-    // - Triggers Stall ONLY when `captured_frames` fails to advance for `cfg.stall_timeout_s`.
+    // Supervisor loop (N-8, R6):
+    // - Progress for every watchdog (both systemd WATCHDOG=1 and the internal stall timer)
+    //   is what the writer writes (`written_frames`), NOT what is promoted into `data/`.
+    // - A blocked `fsync` in a mover thread keeps `written_frames` advancing as long as
+    //   writes to `.buffer/` are still accepted, so promotion stalls never trigger a restart.
+    // - Invokes `on_capture_started` (D-1 background journal completion) ONLY after frames
+    //   have been captured and written and the first WATCHDOG=1 ping has been sent.
     // - Wakes immediately when either thread exits or `session_stop` is set.
     let stall_limit = Duration::from_secs_f64(cfg.stall_timeout_s.max(0.05));
     let wd_timeout = Duration::from_secs_f64((cfg.stall_timeout_s * 2.0).max(0.2));
     let wd_interval = watchdog_ping_interval_for(wd_timeout);
     let check_step = Duration::from_millis(50);
 
-    let mut last_frames_seen = counters.captured_frames.load(Ordering::Relaxed);
-    let mut last_frame_at = Instant::now();
-    let mut last_wd_frames = last_frames_seen;
+    let mut last_written_seen = written_frames.load(Ordering::Relaxed);
+    let mut last_write_at = Instant::now();
+    let mut last_wd_frames = last_written_seen;
     let mut last_wd_ping: Option<Instant> = None;
     let mut stalled_err: Option<String> = None;
 
@@ -1245,17 +1256,17 @@ pub fn run_pipeline_session_with_options(
             run_stop.store(true, Ordering::Release);
         }
 
-        let cur_frames = counters.captured_frames.load(Ordering::Relaxed);
-        if cur_frames != last_frames_seen {
-            last_frames_seen = cur_frames;
-            last_frame_at = Instant::now();
+        let cur_written = written_frames.load(Ordering::Relaxed);
+        if cur_written != last_written_seen {
+            last_written_seen = cur_written;
+            last_write_at = Instant::now();
         }
 
         // Send the first WATCHDOG=1 ping BEFORE firing `on_capture_started` so off-capture-path
-        // background tasks (A-1 pending-sync, D-1 last-run journal completion) never begin until
-        // capture has started AND the first watchdog ping is sent.
-        if should_ping_capture_watchdog(cur_frames, last_wd_frames, last_wd_ping, wd_interval) {
-            last_wd_frames = cur_frames;
+        // background tasks (D-1 last-run journal completion) never begin until audio frames
+        // are actively being written AND the first watchdog ping is sent.
+        if should_ping_capture_watchdog(cur_written, last_wd_frames, last_wd_ping, wd_interval) {
+            last_wd_frames = cur_written;
             last_wd_ping = Some(Instant::now());
             sd_notify("WATCHDOG=1");
             if let Some(ref c) = supervisor_counts {
@@ -1263,7 +1274,7 @@ pub fn run_pipeline_session_with_options(
             }
         }
 
-        if cur_frames > 0 && last_wd_ping.is_some() {
+        if cur_written > 0 && last_wd_ping.is_some() {
             if let Some(cb) = on_capture_started.take() {
                 cb(&run_id);
             }
@@ -1281,10 +1292,10 @@ pub fn run_pipeline_session_with_options(
             break;
         }
 
-        if !run_stop.load(Ordering::Acquire) && last_frame_at.elapsed() >= stall_limit {
+        if !run_stop.load(Ordering::Acquire) && last_write_at.elapsed() >= stall_limit {
             let err = format!(
-                "capture stalled: no audio frames received for {:.1}s",
-                last_frame_at.elapsed().as_secs_f64()
+                "writer stalled: no audio frames written for {:.1}s",
+                last_write_at.elapsed().as_secs_f64()
             );
             logging::error("pipeline.stalled", &[("error", json!(err))]);
             stalled_err = Some(err);
@@ -1530,6 +1541,7 @@ fn run_writer_loop(
         Arc::new(fsync_path),
         run_stop,
         exit_notify,
+        Arc::new(AtomicU64::new(0)),
     )
 }
 
@@ -1548,6 +1560,7 @@ fn run_writer_loop_with_opts(
     sync_fn: SyncFn,
     run_stop: Arc<AtomicBool>,
     exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
+    written_frames: Arc<AtomicU64>,
 ) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
@@ -1591,6 +1604,7 @@ fn run_writer_loop_with_opts(
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
+            Arc::clone(&written_frames),
         ))
     } else {
         None
@@ -1628,6 +1642,7 @@ fn run_writer_loop_with_opts(
             Arc::clone(stats),
             Arc::clone(status),
             Arc::clone(&journal_acc),
+            written_frames,
         ))
     } else {
         None
