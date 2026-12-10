@@ -276,7 +276,7 @@ function onkeydown(event: KeyboardEvent): void {
                     </button>
                   {/each}
                 </div>
-                {#if canScrollLeft || canScrollRight}
+                {#if !viewport.wide && (canScrollLeft || canScrollRight)}
                   <div
                     aria-hidden="true"
                     class="pointer-events-none sticky left-0 z-10 -mt-11 flex h-11 justify-between"
