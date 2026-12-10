@@ -68,8 +68,9 @@ export function storageTileState(query: QueryState<Schemas["Storage"]>): TileSta
  * - uploading -> ok,
  * - idle with empty queue (`pending_count === 0` and `target_state === "set"`) -> ok,
  * - idle with waiting files (no API backlog severity), waiting_for_window,
- *   disabled, unconfigured -> neutral,
- * - unknown open-enum states and non-ok or stale queries -> unknown.
+ *   disabled, unconfigured, or idle with `target_state` off/no_target -> neutral,
+ * - idle with missing/invalid count on a set target, unknown open-enum states,
+ *   and non-ok or stale queries -> unknown.
  */
 export function uploadTileState(query: QueryState<Schemas["SyncStatus"]>): TileState {
   if (query.kind !== "ok" || query.stale) return "unknown";
@@ -80,7 +81,10 @@ export function uploadTileState(query: QueryState<Schemas["SyncStatus"]>): TileS
     case "uploading":
       return "ok";
     case "idle":
-      return target_state === "set" && pending_count === 0 ? "ok" : "neutral";
+      if (target_state === "set" && pending_count === 0) return "ok";
+      if (pending_count !== null && pending_count > 0) return "neutral";
+      if (target_state === "off" || target_state === "no_target") return "neutral";
+      return "unknown";
     case "disabled":
     case "unconfigured":
     case "waiting_for_window":
