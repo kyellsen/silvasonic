@@ -1,0 +1,33 @@
+{
+  "service": "recorder",
+  "instance_id": "0869-0389-00000000CAFE",
+  "timestamp": 1798785000.125,
+  "health": {
+    "status": "ok",
+    "components": {
+      "capture": {
+        "healthy": true,
+        "details": ""
+      },
+      "disk_space": {
+        "healthy": true,
+        "details": "69% free"
+      }
+    }
+  },
+  "activity": "recording",
+  "meta": {
+    "resources": {
+      "cpu_percent": 3.4,
+      "memory_mb": 28.5,
+      "num_threads": 4
+    },
+    "recording": {
+      "oom_score_adj": -999,
+      "segment_count": 420,
+      "restart_count": 0,
+      "config_revision": 3
+    }
+  },
+  "interval_s": 10.0
+}

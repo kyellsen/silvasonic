@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/segment-journal/v1.schema.json",
+  "x-contract-name": "segment-journal",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.segment_journal.SegmentJournalEntry",
+  "x-spec-doc": "docs/arch/contracts/segment_journal.md",
+  "description": "One promoted audio segment recorded in the segment journal.",
+  "properties": {
+    "name": {
+      "description": "Promoted filename inside data/<stream>/ without directory prefix",
+      "maxLength": 255,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:wav|flac)$",
+      "title": "Name",
+      "type": "string"
+    },
+    "stream": {
+      "description": "Logical stream this file belongs to ('raw' or 'processed')",
+      "enum": [
+        "raw",
+        "processed"
+      ],
+      "title": "Stream",
+      "type": "string"
+    },
+    "started_at": {
+      "description": "UTC RFC 3339 timestamp of the first audio sample frame in this segment",
+      "format": "date-time",
+      "title": "Started At",
+      "type": "string"
+    },
+    "sample_rate_hz": {
+      "description": "Sample rate of this file in Hz (e.g. 48000, 384000)",
+      "exclusiveMinimum": 0,
+      "title": "Sample Rate Hz",
+      "type": "integer"
+    },
+    "channels": {
+      "description": "Number of audio channels stored in this file",
+      "exclusiveMinimum": 0,
+      "title": "Channels",
+      "type": "integer"
+    },
+    "frames": {
+      "description": "Exact number of audio sample frames stored in this segment",
+      "minimum": 1,
+      "title": "Frames",
+      "type": "integer"
+    },
+    "duration_s": {
+      "description": "Exact duration in seconds (frames / sample_rate_hz)",
+      "exclusiveMinimum": 0.0,
+      "title": "Duration S",
+      "type": "number"
+    },
+    "size_bytes": {
+      "description": "Size of the promoted file on disk in bytes",
+      "minimum": 1,
+      "title": "Size Bytes",
+      "type": "integer"
+    },
+    "sha256": {
+      "description": "SHA-256 digest (64 lowercase hex digits) of the promoted file bytes",
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Sha256",
+      "type": "string"
+    },
+    "gap_before_s": {
+      "anyOf": [
+        {
+          "minimum": 0.0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Elapsed gap in seconds between the end of the preceding segment in the same run_id and this segment's start: 0.0 when contiguous, > 0.0 when audio was lost, null for the first segment of a recorder run",
+      "title": "Gap Before S"
+    },
+    "run_id": {
+      "description": "Recorder process run identifier (8 lowercase hex digits or lowercase UUID)",
+      "pattern": "^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "clock_synced": {
+      "default": true,
+      "description": "Whether the host system clock was synchronised (adjtimex) at segment start",
+      "title": "Clock Synced",
+      "type": "boolean"
+    },
+    "sequence": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Zero-based segment sequence counter within run_id",
+      "title": "Sequence"
+    },
+    "format": {
+      "anyOf": [
+        {
+          "enum": [
+            "wav",
+            "flac"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Audio container format ('wav' or 'flac'); matches filename extension",
+      "title": "Format"
+    }
+  },
+  "required": [
+    "name",
+    "stream",
+    "started_at",
+    "sample_rate_hz",
+    "channels",
+    "frames",
+    "duration_s",
+    "size_bytes",
+    "sha256",
+    "run_id"
+  ],
+  "title": "SegmentJournalEntry",
+  "type": "object"
+}

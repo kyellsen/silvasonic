@@ -29,6 +29,7 @@ VISION.md
 
 # === Project Directories ===
 config/
+contracts/
 deploy/
 docs/
 packages/

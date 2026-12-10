@@ -24,6 +24,10 @@ from .alerts import Severity
 #: ``info.version`` of the contract these shapes implement.
 FLEET_API_VERSION = "1.0.0-draft.1"
 
+#: Current major version of the fleet report protocol (ADR-0042, ADR-0047).
+#: The fleet server accepts the current version and the previous version (N and N-1).
+FLEET_PROTOCOL_VERSION = 1
+
 #: What every station token starts with; ``sst_`` is a station's own API
 #: token (ADR-0034), ``sft_`` lets a station report to a fleet server.
 STATION_TOKEN_PREFIX = "sft_"
@@ -44,6 +48,15 @@ class StationReport(BaseModel):
     there: the reporter remembers the last one it read.
     """
 
+    protocol_version: int = Field(
+        default=FLEET_PROTOCOL_VERSION,
+        ge=1,
+        description=(
+            "Fleet report protocol major version. Optional for stations predating "
+            "this field (treated as 1). The fleet server accepts the current and "
+            "the previous protocol version."
+        ),
+    )
     id: uuid.UUID = Field(description="UUIDv7 chosen by the station; makes delivery idempotent")
     sent_at: AwareDatetime
     station: v1.Station

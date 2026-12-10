@@ -1,0 +1,420 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/recorder-config/v1.schema.json",
+  "x-contract-name": "recorder-config",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.recorder.RecorderConfig",
+  "x-spec-doc": "docs/arch/contracts/recorder_config.md",
+  "$defs": {
+    "AlsaDeviceSelector": {
+      "additionalProperties": false,
+      "description": "Identify a capture device directly by its ALSA device string (tests or non-USB).",
+      "properties": {
+        "kind": {
+          "const": "alsa",
+          "description": "Open an explicit ALSA PCM capture device string",
+          "title": "Kind",
+          "type": "string"
+        },
+        "alsa_device": {
+          "description": "Explicit ALSA capture device string (e.g. 'hw:0,0', 'default')",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^(?:hw|plughw|default)(?::[A-Za-z0-9_.-]+(?:,\\d+)?)?$",
+          "title": "Alsa Device",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "alsa_device"
+      ],
+      "title": "AlsaDeviceSelector",
+      "type": "object"
+    },
+    "AudioConfig": {
+      "description": "Low-level audio capture settings.",
+      "properties": {
+        "sample_rate_hz": {
+          "description": "Target sample rate in Hz (e.g., 48000, 384000)",
+          "exclusiveMinimum": 0,
+          "title": "Sample Rate Hz",
+          "type": "integer"
+        },
+        "channels": {
+          "default": 1,
+          "description": "Number of audio channels",
+          "exclusiveMinimum": 0,
+          "title": "Channels",
+          "type": "integer"
+        },
+        "sample_format": {
+          "default": "S16LE",
+          "description": "Audio sample format (bit depth)",
+          "enum": [
+            "S16LE",
+            "S24LE",
+            "S32LE"
+          ],
+          "title": "Sample Format",
+          "type": "string"
+        },
+        "match": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MatchCriteria"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured USB/ALSA match criteria for auto-detection"
+        }
+      },
+      "required": [
+        "sample_rate_hz"
+      ],
+      "title": "AudioConfig",
+      "type": "object"
+    },
+    "MatchCriteria": {
+      "description": "How to match a USB device to this profile (microphone_profiles.md).",
+      "properties": {
+        "usb_vendor_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USB Vendor ID (stable, from sysfs)",
+          "title": "Usb Vendor Id"
+        },
+        "usb_product_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USB Product ID (stable, from sysfs)",
+          "title": "Usb Product Id"
+        },
+        "alsa_name_contains": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Case-insensitive ALSA card name substring",
+          "title": "Alsa Name Contains"
+        }
+      },
+      "title": "MatchCriteria",
+      "type": "object"
+    },
+    "ProcessingConfig": {
+      "description": "Software-side processing settings.",
+      "properties": {
+        "gain_db": {
+          "default": 0.0,
+          "description": "Software gain in dB",
+          "title": "Gain Db",
+          "type": "number"
+        },
+        "chunk_frames": {
+          "default": 4096,
+          "description": "Buffer chunk size in frames",
+          "exclusiveMinimum": 0,
+          "title": "Chunk Frames",
+          "type": "integer"
+        },
+        "highpass_filter_hz": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional High-pass filter cutoff",
+          "title": "Highpass Filter Hz"
+        }
+      },
+      "title": "ProcessingConfig",
+      "type": "object"
+    },
+    "StreamConfig": {
+      "description": "Stream splitting configuration.",
+      "properties": {
+        "raw_enabled": {
+          "default": true,
+          "description": "Save Raw stream (native hardware SR)?",
+          "title": "Raw Enabled",
+          "type": "boolean"
+        },
+        "processed_enabled": {
+          "default": true,
+          "description": "Save Processed (48kHz) stream?",
+          "title": "Processed Enabled",
+          "type": "boolean"
+        },
+        "live_stream_enabled": {
+          "default": false,
+          "description": "Enable Icecast Opus stream? (v0.9.0)",
+          "title": "Live Stream Enabled",
+          "type": "boolean"
+        },
+        "segment_duration_s": {
+          "default": 10,
+          "description": "File rotation interval in seconds",
+          "exclusiveMinimum": 0,
+          "title": "Segment Duration S",
+          "type": "integer"
+        }
+      },
+      "title": "StreamConfig",
+      "type": "object"
+    },
+    "UsbPortSelector": {
+      "additionalProperties": false,
+      "description": "Identify a USB microphone without a unique serial by physical USB port path.",
+      "properties": {
+        "kind": {
+          "const": "usb_port",
+          "description": "Match a USB audio card by vendor ID, product ID, and sysfs bus path",
+          "title": "Kind",
+          "type": "string"
+        },
+        "usb_vendor_id": {
+          "description": "4-digit lowercase hex USB vendor ID from sysfs",
+          "pattern": "^[0-9a-f]{4}$",
+          "title": "Usb Vendor Id",
+          "type": "string"
+        },
+        "usb_product_id": {
+          "description": "4-digit lowercase hex USB product ID from sysfs",
+          "pattern": "^[0-9a-f]{4}$",
+          "title": "Usb Product Id",
+          "type": "string"
+        },
+        "usb_bus_path": {
+          "description": "Linux sysfs USB bus path (e.g. '1-3.2')",
+          "pattern": "^[0-9]+-[0-9]+(?:\\.[0-9]+)*$",
+          "title": "Usb Bus Path",
+          "type": "string"
+        },
+        "alsa_subdevice": {
+          "default": 0,
+          "description": "ALSA PCM capture subdevice index on the matched card",
+          "minimum": 0,
+          "title": "Alsa Subdevice",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "usb_vendor_id",
+        "usb_product_id",
+        "usb_bus_path"
+      ],
+      "title": "UsbPortSelector",
+      "type": "object"
+    },
+    "UsbSerialSelector": {
+      "additionalProperties": false,
+      "description": "Identify a USB microphone by vendor ID, product ID, and unique USB serial.",
+      "properties": {
+        "kind": {
+          "const": "usb_serial",
+          "description": "Match a USB audio card by vendor ID, product ID, and serial number",
+          "title": "Kind",
+          "type": "string"
+        },
+        "usb_vendor_id": {
+          "description": "4-digit lowercase hex USB vendor ID from sysfs",
+          "pattern": "^[0-9a-f]{4}$",
+          "title": "Usb Vendor Id",
+          "type": "string"
+        },
+        "usb_product_id": {
+          "description": "4-digit lowercase hex USB product ID from sysfs",
+          "pattern": "^[0-9a-f]{4}$",
+          "title": "Usb Product Id",
+          "type": "string"
+        },
+        "usb_serial": {
+          "description": "USB serial number reported by sysfs",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Usb Serial",
+          "type": "string"
+        },
+        "alsa_subdevice": {
+          "default": 0,
+          "description": "ALSA PCM capture subdevice index on the matched card",
+          "minimum": 0,
+          "title": "Alsa Subdevice",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "usb_vendor_id",
+        "usb_product_id",
+        "usb_serial"
+      ],
+      "title": "UsbSerialSelector",
+      "type": "object"
+    }
+  },
+  "description": "Native Recorder configuration file contract (ADR-0042).\n\nWritten atomically by the Controller to\n``<data_root>/config/recorder/<instance_id>.json`` whenever an enrolled\nmicrophone's configuration changes.  The Recorder unit gates startup on\n``ConditionPathExists=`` for this file and reads nothing else.",
+  "properties": {
+    "revision": {
+      "description": "Monotonically increasing revision bumped on every Controller write",
+      "minimum": 1,
+      "title": "Revision",
+      "type": "integer"
+    },
+    "instance_id": {
+      "description": "Stable hardware identifier (microphones.hardware_id)",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "title": "Instance Id",
+      "type": "string"
+    },
+    "profile_slug": {
+      "description": "Slug of the assigned microphone profile",
+      "maxLength": 100,
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$",
+      "title": "Profile Slug",
+      "type": "string"
+    },
+    "workspace_name": {
+      "description": "Stable directory name under <data_root>/recorder/ owned by this microphone",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "title": "Workspace Name",
+      "type": "string"
+    },
+    "device": {
+      "description": "Hardware selector used to resolve the ALSA capture device on startup",
+      "discriminator": {
+        "mapping": {
+          "alsa": "#/$defs/AlsaDeviceSelector",
+          "usb_port": "#/$defs/UsbPortSelector",
+          "usb_serial": "#/$defs/UsbSerialSelector"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UsbSerialSelector"
+        },
+        {
+          "$ref": "#/$defs/UsbPortSelector"
+        },
+        {
+          "$ref": "#/$defs/AlsaDeviceSelector"
+        }
+      ],
+      "title": "Device"
+    },
+    "audio": {
+      "$ref": "#/$defs/AudioConfig",
+      "description": "Hardware capture settings"
+    },
+    "processing": {
+      "$ref": "#/$defs/ProcessingConfig",
+      "description": "DSP settings"
+    },
+    "stream": {
+      "$ref": "#/$defs/StreamConfig",
+      "description": "Output stream settings"
+    },
+    "output_format": {
+      "default": "wav",
+      "description": "Audio container format written to local segment files",
+      "enum": [
+        "wav",
+        "flac"
+      ],
+      "title": "Output Format",
+      "type": "string"
+    },
+    "flac_compression_level": {
+      "default": 5,
+      "description": "FLAC compression level (0-8; applied when output_format is 'flac')",
+      "maximum": 8,
+      "minimum": 0,
+      "title": "Flac Compression Level",
+      "type": "integer"
+    },
+    "heartbeat_interval_s": {
+      "default": 10.0,
+      "description": "Seconds between status.json updates",
+      "maximum": 60.0,
+      "minimum": 1.0,
+      "title": "Heartbeat Interval S",
+      "type": "number"
+    },
+    "ring_buffer_s": {
+      "default": 25,
+      "description": "In-memory audio capture ring buffer depth in seconds",
+      "maximum": 60,
+      "minimum": 5,
+      "title": "Ring Buffer S",
+      "type": "integer"
+    },
+    "watchdog_stall_timeout_s": {
+      "default": 60.0,
+      "description": "Seconds without a segment promotion before declaring a capture stall",
+      "maximum": 300.0,
+      "minimum": 30.0,
+      "title": "Watchdog Stall Timeout S",
+      "type": "number"
+    },
+    "log_startup_s": {
+      "default": 300.0,
+      "description": "Duration in seconds of per-segment startup logging phase",
+      "maximum": 600.0,
+      "minimum": 60.0,
+      "title": "Log Startup S",
+      "type": "number"
+    },
+    "log_summary_interval_s": {
+      "default": 300.0,
+      "description": "Interval in seconds between steady-state summary log entries",
+      "maximum": 3600.0,
+      "minimum": 60.0,
+      "title": "Log Summary Interval S",
+      "type": "number"
+    }
+  },
+  "required": [
+    "revision",
+    "instance_id",
+    "profile_slug",
+    "workspace_name",
+    "device",
+    "audio"
+  ],
+  "title": "RecorderConfig",
+  "type": "object"
+}
