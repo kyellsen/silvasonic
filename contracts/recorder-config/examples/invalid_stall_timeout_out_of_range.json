@@ -14,7 +14,5 @@
     "channels": 1,
     "sample_format": "S16LE"
   },
-  "stream": {
-    "segment_duration_s": 120
-  }
+  "stall_timeout_s": 60.0
 }

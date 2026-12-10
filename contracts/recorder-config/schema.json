@@ -157,8 +157,8 @@
       "title": "ProcessingConfig",
       "type": "object"
     },
-    "RecorderStreamConfig": {
-      "description": "Stream settings for native RecorderConfig bounded to fit inside systemd WatchdogSec=90s.",
+    "StreamConfig": {
+      "description": "Stream splitting configuration.",
       "properties": {
         "raw_enabled": {
           "default": true,
@@ -180,14 +180,13 @@
         },
         "segment_duration_s": {
           "default": 10,
-          "description": "File rotation interval in seconds (1-60 s; bounded so one segment plus stall headroom fits inside systemd WatchdogSec=90s)",
-          "maximum": 60,
-          "minimum": 1,
+          "description": "File rotation interval in seconds",
+          "exclusiveMinimum": 0,
           "title": "Segment Duration S",
           "type": "integer"
         }
       },
-      "title": "RecorderStreamConfig",
+      "title": "StreamConfig",
       "type": "object"
     },
     "UsbPortSelector": {
@@ -346,7 +345,7 @@
       "description": "DSP settings"
     },
     "stream": {
-      "$ref": "#/$defs/RecorderStreamConfig",
+      "$ref": "#/$defs/StreamConfig",
       "description": "Output stream settings"
     },
     "output_format": {
@@ -383,28 +382,12 @@
       "title": "Ring Buffer S",
       "type": "integer"
     },
-    "watchdog_stall_timeout_s": {
-      "default": 60.0,
-      "description": "Seconds without a segment promotion before declaring a capture stall (30-90 s, matching WatchdogSec=90s; must be >= stream.segment_duration_s + 10 s, K-07)",
-      "maximum": 90.0,
-      "minimum": 30.0,
-      "title": "Watchdog Stall Timeout S",
-      "type": "number"
-    },
-    "log_startup_s": {
-      "default": 300.0,
-      "description": "Duration in seconds of per-segment startup logging phase",
-      "maximum": 600.0,
-      "minimum": 60.0,
-      "title": "Log Startup S",
-      "type": "number"
-    },
-    "log_summary_interval_s": {
-      "default": 300.0,
-      "description": "Interval in seconds between steady-state summary log entries",
-      "maximum": 3600.0,
-      "minimum": 60.0,
-      "title": "Log Summary Interval S",
+    "stall_timeout_s": {
+      "default": 10.0,
+      "description": "Seconds without audio frames from the capture device after which the Recorder finalises the open segment and exits for a systemd restart (5-30 s)",
+      "maximum": 30.0,
+      "minimum": 5.0,
+      "title": "Stall Timeout S",
       "type": "number"
     }
   },
