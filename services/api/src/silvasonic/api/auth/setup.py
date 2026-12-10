@@ -17,6 +17,7 @@ Design invariants (S-2, B1-F1, B1-F2):
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import secrets
 from dataclasses import dataclass
@@ -106,6 +107,8 @@ def create_setup_code_file(path: Path) -> str:
     Never overwrites an existing file (raises :class:`SetupCodeExistsError`) and
     never logs the generated code.
     """
+    if path.is_dir():
+        raise IsADirectoryError(errno.EISDIR, "Setup code path is a directory", str(path))
     code = generate_setup_code()
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)

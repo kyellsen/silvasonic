@@ -352,6 +352,12 @@ def _positive_seconds(value: str) -> float:
     return seconds
 
 
+def _non_empty_path(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("path must not be empty")
+    return Path(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m silvasonic.api.recover_admin",
@@ -359,7 +365,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--database",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help=f"Station SQLite database file (default: {DB_PATH_ENV}).",
     )
@@ -379,7 +385,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     issue.add_argument(
         "--setup-code-path",
-        type=Path,
+        type=_non_empty_path,
         default=None,
         help="Destination file path (default: SILVASONIC_API_SETUP_CODE_PATH).",
     )

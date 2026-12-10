@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from silvasonic.core.schemas.network import DEFAULT_SOCKET
 
@@ -94,3 +94,11 @@ class ApiSettings(BaseSettings):
     #: Created by the installer or ``python -m silvasonic.api.setup_code`` and
     #: deleted once the first administrator claims the station.
     API_SETUP_CODE_PATH: Path | None = None
+
+    @field_validator("API_SETUP_CODE_PATH", mode="before")
+    @classmethod
+    def _empty_setup_code_path_is_none(cls, value: object) -> object:
+        """Treat empty or whitespace-only env values as unset instead of ``Path('.')``."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
