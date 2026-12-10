@@ -364,7 +364,10 @@ fn verify_file_against_journal_entry(
     report: &mut VerifyReport,
 ) {
     let ext_suffix = format!(".{}", expected_format.as_str());
-    if !expected.name.ends_with(&ext_suffix) {
+    let parsed_ext_mismatch = parse_segment_filename(&expected.name)
+        .ok()
+        .is_some_and(|parsed| parsed.extension != Some(expected_format));
+    if !expected.name.ends_with(&ext_suffix) || parsed_ext_mismatch {
         push_err(
             report,
             "format_mismatch",
@@ -375,20 +378,6 @@ fn verify_file_against_journal_entry(
                 expected_format.as_str()
             ),
         );
-    }
-    if let Ok(parsed) = parse_segment_filename(&expected.name) {
-        if parsed.extension != Some(expected_format) {
-            push_err(
-                report,
-                "format_mismatch",
-                file_path,
-                format!(
-                    "expected {} file, found extension {:?}",
-                    expected_format.as_str(),
-                    parsed.extension.map(|e| e.as_str())
-                ),
-            );
-        }
     }
 
     if !file_path.is_file() {
