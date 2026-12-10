@@ -21,16 +21,18 @@ Security invariants (B1-F3, B1-F4, B1-F10, Q-7 #3, L-3):
     execute in **one** SQLite ``BEGIN IMMEDIATE`` transaction before Argon2id
     runs, so N concurrent guesses can never race past the per-window cap.
 *   **Rotating-username storage bound (B1-F4):** at most
-    :data:`NEW_ACCOUNT_KEY_BUDGET` (63) distinct active untrusted ``account``
-    rows exist per 15-minute window (enforced directly in SQLite inside the
-    same ``BEGIN IMMEDIATE`` transaction so it survives process restarts and
+    :data:`NEW_ACCOUNT_KEY_BUDGET` (63) distinct untrusted ``account`` rows are
+    active per 15-minute window (enforced directly in SQLite inside the same
+    ``BEGIN IMMEDIATE`` transaction so it survives process restarts and
     automatically returns capacity when successful sign-ins delete their row);
     excess untrusted attempts fall back to one shared overflow bucket (at most
-    64 active rows total) returning ``429`` equally for known and unknown
-    usernames without an enumeration oracle, while verified ``trusted_devices``
-    remain immune.  While the overflow bucket still holds active failures,
-    uncached usernames stay on the overflow bucket so no account can bypass the
-    10-guess per-window cap across a window boundary.
+    64 active ``account`` rows per 15-minute window; inactive rows from earlier
+    windows are pruned by retention) returning ``429`` equally for known,
+    stale-row, and unknown usernames without an enumeration oracle, while
+    verified ``trusted_devices`` remain immune.  While the overflow bucket
+    still holds active failures, usernames without an active failure in the
+    current 15-minute window stay on the overflow bucket so no account can
+    bypass the 10-guess per-window cap across a window boundary.
 """
 
 from __future__ import annotations
@@ -365,10 +367,11 @@ async def acquire_login_throttle(
         row is deleted in the same transaction.
 
     Otherwise (missing, forged, expired, wrong-user cookie, or exemption disabled):
-    *   Checks and records the ``account`` bucket (or shared overflow bucket once
-        :data:`NEW_ACCOUNT_KEY_BUDGET` distinct new untrusted accounts have been
-        created in the current 15-minute window) and, if *client_ip* is present,
-        the ``ip`` bucket.
+    *   Checks and records the ``account`` bucket (or shared overflow bucket
+        once :data:`NEW_ACCOUNT_KEY_BUDGET` distinct untrusted ``account`` rows
+        are active in the current 15-minute window, or while the overflow bucket
+        still holds active failures) and, if *client_ip* is present, the ``ip``
+        bucket.
     *   Raises ``ApiError(429, "rate_limited", headers={"Retry-After": ...})``
         when any applicable bucket is saturated.
     """
@@ -409,9 +412,12 @@ async def acquire_login_throttle(
                 )
 
         # Untrusted path: determine account bucket (or shared overflow bucket).
+        # A stale row with no failure inside the current 15-minute window counts
+        # as no active row for both the overflow decision and the active-row cap.
         acct_hash = _account_key_hash(username)
         acct_row = await db.get(AuthThrottle, acct_hash)
-        if acct_row is not None:
+        acct_active = _active_timestamps(acct_row, now_s=now_s, window_s=_THROTTLE_WINDOW_S)
+        if acct_row is not None and acct_active:
             buckets: list[tuple[str, str, AuthThrottle | None, int]] = [
                 (acct_hash, "account", acct_row, ACCOUNT_LIMIT)
             ]
@@ -431,7 +437,8 @@ async def acquire_login_throttle(
                     window_s=_THROTTLE_WINDOW_S,
                 )
                 if active_account_rows < NEW_ACCOUNT_KEY_BUDGET:
-                    buckets = [(acct_hash, "account", None, ACCOUNT_LIMIT)]
+                    # Reuse a stale row in place if present, or insert a new one.
+                    buckets = [(acct_hash, "account", acct_row, ACCOUNT_LIMIT)]
                 else:
                     buckets = [(overflow_hash, "account", overflow_row, ACCOUNT_OVERFLOW_LIMIT)]
 
