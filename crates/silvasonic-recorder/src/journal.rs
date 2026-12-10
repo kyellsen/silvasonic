@@ -10,7 +10,7 @@ use crate::sha256::sha256_file;
 use crate::verify::probe_wav_strict;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -148,6 +148,58 @@ pub fn append_journal_entry(
     append_journal_entry_unlocked(workspace, entry)
 }
 
+/// Ensure an existing journal file is either empty or ends with `\n` before an `O_APPEND` write.
+///
+/// Must be called under `JOURNAL_WRITE_LOCK`. On healthy files this performs a single O(1)
+/// 1-byte read at `EOF - 1`; only when a crash left an unterminated trailing line does it scan
+/// backward in 4 KiB chunks to the last `\n` (or offset 0) and truncate the partial tail.
+fn trim_unterminated_journal_tail(path: &Path) -> Result<(), String> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "open journal {} for tail check: {e}",
+                path.display()
+            ))
+        }
+    };
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat journal {}: {e}", path.display()))?
+        .len();
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(len - 1))
+        .map_err(|e| format!("seek journal {}: {e}", path.display()))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)
+        .map_err(|e| format!("read journal {} tail byte: {e}", path.display()))?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+
+    let mut pos = len;
+    let mut new_len = 0u64;
+    let mut buf = [0u8; 4096];
+    while pos > 0 {
+        let chunk_len = (pos as usize).min(buf.len());
+        pos -= chunk_len as u64;
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek journal {}: {e}", path.display()))?;
+        file.read_exact(&mut buf[..chunk_len])
+            .map_err(|e| format!("read journal {} tail chunk: {e}", path.display()))?;
+        if let Some(rel) = buf[..chunk_len].iter().rposition(|&b| b == b'\n') {
+            new_len = pos + (rel as u64) + 1;
+            break;
+        }
+    }
+    file.set_len(new_len)
+        .map_err(|e| format!("truncate unterminated journal tail {}: {e}", path.display()))?;
+    Ok(())
+}
+
 fn append_journal_entry_unlocked(
     workspace: &Path,
     entry: &SegmentJournalEntry,
@@ -158,6 +210,8 @@ fn append_journal_entry_unlocked(
         fs::create_dir_all(parent)
             .map_err(|e| format!("create journal dir {}: {e}", parent.display()))?;
     }
+
+    trim_unterminated_journal_tail(&path)?;
 
     let mut line =
         serde_json::to_string(entry).map_err(|e| format!("serialize journal entry: {e}"))?;
