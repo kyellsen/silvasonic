@@ -179,8 +179,8 @@ def _stage_setup_code_file(path: Path, code: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code.")
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(code + "\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -208,8 +208,8 @@ def _restore_setup_code_file(
         return
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".setup-code-restore.")
     try:
-        os.fchmod(fd, backup_mode)
         with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), backup_mode)
             handle.write(backup_bytes)
             handle.flush()
             os.fsync(handle.fileno())

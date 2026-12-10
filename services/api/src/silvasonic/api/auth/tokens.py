@@ -246,8 +246,8 @@ def _stage_secret_file(path: Path, secret: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".token.")
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(secret + "\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -262,8 +262,8 @@ def _restore_secret_file(path: Path, data: bytes, *, mode: int) -> None:
     """Best-effort rollback restore if SQLite ``COMMIT`` fails after ``os.replace``."""
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".token-restore.")
     try:
-        os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
