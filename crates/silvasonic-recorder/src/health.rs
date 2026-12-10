@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 
 use crate::clock::{is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, STALL_LATENCY_MARGIN_S};
-use crate::durable::RescueReport;
+use crate::durable::{count_pending_sync_markers, RescueReport};
 use crate::logging;
 use crate::stats::RecordingStats;
 
@@ -55,6 +55,7 @@ struct RecorderMetaConfig {
     processed_enabled: bool,
     watchdog_max_restarts: u32,
     format: OutputFormat,
+    workspace: Option<PathBuf>,
 }
 
 impl Default for RecorderMetaConfig {
@@ -69,6 +70,7 @@ impl Default for RecorderMetaConfig {
             processed_enabled: true,
             watchdog_max_restarts: 5,
             format: OutputFormat::Flac,
+            workspace: None,
         }
     }
 }
@@ -123,6 +125,7 @@ impl HealthState {
             processed_enabled: cfg.processed_enabled,
             watchdog_max_restarts: cfg.watchdog_max_restarts,
             format: cfg.output_format,
+            workspace: Some(cfg.workspace.clone()),
         })
     }
 
@@ -434,6 +437,13 @@ impl HealthState {
             json!(rescued_replaced_frames),
         );
         recording_meta.insert("rescued_replaced_s".to_string(), json!(rescued_replaced_s));
+        let pending_sync_files = self
+            .meta_cfg
+            .workspace
+            .as_deref()
+            .map(count_pending_sync_markers)
+            .unwrap_or(0);
+        recording_meta.insert("pending_sync_files".to_string(), json!(pending_sync_files));
 
         let activity = if healthy { details.as_str() } else { "error" };
         let health_val = json!({
