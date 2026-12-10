@@ -23,17 +23,17 @@ Readers never rely on comparing `timestamp` against the wall clock, because a st
 
 *   Each reader tracks file modification times (`mtime_ns`) against its own monotonic clock (`silvasonic.core.runtime_status.Freshness`).
 *   A status file counts as stale (absent) once unchanged for `max(30.0, 3 * interval_s)` seconds (`interval_s` defaults to `10.0` when omitted or `null`).
-*   `instance_id` inside the JSON document must match its parent directory name; mismatches are ignored by readers.
+*   `instance_id` inside the JSON document must match its parent directory name; mismatches are ignored by readers. `HeartbeatPayload` leaves `instance_id` as an unconstrained string at runtime so legacy writers never crash on unusual hardware IDs, while status file writers and readers enforce safe directory names (`silvasonic.core.runtime_status.status_dir_name`, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
 
 ## 4. Payload Conventions
 
 Required fields are `service`, `instance_id`, `timestamp`, `health`, `activity`, and `meta`; `interval_s` is optional (`> 0` when present).
 
-*   **`health`** (open object): Conventionally `{"status": "ok" | "degraded" | "error", "components": {<name>: {"healthy": bool, "details": str}}}`. Kept open for backward compatibility with minimal writers.
+*   **`health`** (open object): Produced by `HealthMonitor.get_status()` as `{"status": "ok" | "error", "live": bool, "components": {<name>: {"healthy": bool, "details": str, "required": bool}}}`. `status` is `"ok"` only when every `required: true` component is healthy and `live` is `true`, and `"error"` otherwise; the Controller uses `live` to separate component failures from watchdog hangs, and the Station API inspects `required` on each component. Kept open in the schema for backward compatibility with minimal writers.
 *   **`meta`** (open object): Conventionally includes:
     *   `resources`: per-process CPU, memory, and thread counts (`cpu_percent`, `memory_mb`, `num_threads`).
     *   `host_resources` (Controller only): host-wide CPU, RAM, and disk metrics read by the Station API.
-    *   `recording` (Recorder only): `oom_score_adj`, `segment_count`, `restart_count`, `config_revision`.
+    *   `recording` (Recorder only — consumed by `silvasonic.api.activity`): `active` (`bool`), `segments_promoted` (`int`), `watchdog_restarts` (`int`), `watchdog_max_restarts` (`int`), `watchdog_giving_up` (`bool`), `watchdog_last_failure` (`str | null`), `clock_synchronized` (`bool | null`), `oom_score_adj` (`int`), stream parameters (`device`, `sample_rate_hz`, `channels`, `sample_format`, `segment_duration_s`, `raw_enabled`, `processed_enabled`), and optional TO-BE `config_revision` (`int`).
 
 ## 5. Compatibility
 

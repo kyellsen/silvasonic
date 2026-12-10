@@ -4,14 +4,17 @@
   "timestamp": 1798785001.5,
   "health": {
     "status": "ok",
+    "live": true,
     "components": {
       "database": {
         "healthy": true,
-        "details": "schema v2"
+        "details": "schema v2",
+        "required": true
       },
       "systemd": {
         "healthy": true,
-        "details": "connected"
+        "details": "connected",
+        "required": true
       }
     }
   },

@@ -4,14 +4,17 @@
   "timestamp": 1798785000.125,
   "health": {
     "status": "ok",
+    "live": true,
     "components": {
-      "capture": {
+      "recorder": {
         "healthy": true,
-        "details": ""
+        "details": "running",
+        "required": true
       },
       "disk_space": {
         "healthy": true,
-        "details": "69% free"
+        "details": "69% free",
+        "required": false
       }
     }
   },
@@ -23,9 +26,21 @@
       "num_threads": 4
     },
     "recording": {
+      "device": "hw:2,0",
+      "sample_rate_hz": 384000,
+      "channels": 1,
+      "sample_format": "S16LE",
+      "segment_duration_s": 10,
+      "active": true,
+      "segments_promoted": 420,
+      "raw_enabled": true,
+      "processed_enabled": true,
+      "watchdog_restarts": 0,
+      "watchdog_max_restarts": 5,
+      "watchdog_giving_up": false,
+      "watchdog_last_failure": null,
+      "clock_synchronized": true,
       "oom_score_adj": -999,
-      "segment_count": 420,
-      "restart_count": 0,
       "config_revision": 3
     }
   },
