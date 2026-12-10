@@ -426,6 +426,23 @@ pub fn complete_last_run_journal_counted(
     stop: Option<&AtomicBool>,
     counts: Option<&JournalOpenCounts>,
 ) -> Result<JournalCompletionReport, String> {
+    complete_last_run_journal_counted_with_extra_runs(workspace, exclude_run_id, &[], stop, counts)
+}
+
+/// Like [`complete_last_run_journal_counted`], also completing missing journal lines for
+/// `extra_runs` — the `(run_id, format)` pairs whose `.buffer/` orphans were just promoted
+/// into `data/` by this workspace entry's rescue pass (F4).
+///
+/// This covers runs whose sync was blocked from segment 0 (writing zero journal lines before
+/// exit) and runs whose failed-sync orphan survived behind a later reloaded run, while still
+/// never touching unrelated legacy files in `data/raw/` (D-1).
+pub fn complete_last_run_journal_counted_with_extra_runs(
+    workspace: &Path,
+    exclude_run_id: Option<&str>,
+    extra_runs: &[(String, OutputFormatKind)],
+    stop: Option<&AtomicBool>,
+    counts: Option<&JournalOpenCounts>,
+) -> Result<JournalCompletionReport, String> {
     let mut report = JournalCompletionReport::default();
 
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
@@ -438,30 +455,44 @@ pub fn complete_last_run_journal_counted(
             c.dir_listings.fetch_add(1, Ordering::Relaxed);
         }
         let journal_files = list_journal_files(workspace)?;
-        let Some(newest_journal) = journal_files.last() else {
-            return Ok(report);
-        };
         let mut by_date: HashMap<String, String> = HashMap::new();
-        let (newest_content, mut found) =
-            read_journal_tail_for_prior_run(newest_journal, exclude_run_id, counts)?;
-        if let Some(date) = journal_date_from_path(newest_journal) {
-            by_date.insert(date, newest_content);
-        }
-        if found.is_none() && journal_files.len() >= 2 {
-            let prev_journal = &journal_files[journal_files.len() - 2];
-            let (prev_content, prev_found) =
-                read_journal_tail_for_prior_run(prev_journal, exclude_run_id, counts)?;
-            if let Some(date) = journal_date_from_path(prev_journal) {
-                by_date.insert(date, prev_content);
+        let mut found = None;
+        if let Some(newest_journal) = journal_files.last() {
+            let (newest_content, newest_found) =
+                read_journal_tail_for_prior_run(newest_journal, exclude_run_id, counts)?;
+            if let Some(date) = journal_date_from_path(newest_journal) {
+                by_date.insert(date, newest_content);
             }
-            found = prev_found;
+            found = newest_found;
+            if found.is_none() && journal_files.len() >= 2 {
+                let prev_journal = &journal_files[journal_files.len() - 2];
+                let (prev_content, prev_found) =
+                    read_journal_tail_for_prior_run(prev_journal, exclude_run_id, counts)?;
+                if let Some(date) = journal_date_from_path(prev_journal) {
+                    by_date.insert(date, prev_content);
+                }
+                found = prev_found;
+            }
         }
         (found, by_date)
     };
 
-    let Some((last_run_id, last_ext)) = last_prior else {
+    let mut target_runs: Vec<(String, OutputFormatKind)> = Vec::new();
+    if let Some(pair) = last_prior {
+        target_runs.push(pair);
+    }
+    for (run_id, ext) in extra_runs {
+        if exclude_run_id == Some(run_id.as_str()) {
+            continue;
+        }
+        let pair = (run_id.clone(), *ext);
+        if !target_runs.contains(&pair) {
+            target_runs.push(pair);
+        }
+    }
+    if target_runs.is_empty() {
         return Ok(report);
-    };
+    }
 
     // Step 2: List `data/raw/` ONCE and compare filenames in memory only.
     let raw_dir = workspace.join("data/raw");
@@ -475,10 +506,19 @@ pub fn complete_last_run_journal_counted(
         Err(e) => return Err(format!("read_dir {}: {e}", raw_dir.display())),
     };
 
-    type Candidate = (u64, String, PathBuf, ParsedSegmentName, String);
+    type Candidate = (
+        String,
+        String,
+        u64,
+        OutputFormatKind,
+        String,
+        PathBuf,
+        ParsedSegmentName,
+        String,
+    );
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_stems: BTreeSet<String> = BTreeSet::new();
-    let mut known_stems_by_date: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut known_stems_by_date_run: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
 
     for entry in rd.flatten() {
         let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
@@ -490,7 +530,13 @@ pub fn complete_last_run_journal_counted(
         let Ok(parsed) = parse_segment_filename(&fname) else {
             continue;
         };
-        if parsed.run_id != last_run_id || parsed.extension != Some(last_ext) {
+        let Some(ext) = parsed.extension else {
+            continue;
+        };
+        if !target_runs
+            .iter()
+            .any(|(r, e)| r == &parsed.run_id && *e == ext)
+        {
             continue;
         }
         let Ok(stem) = format_segment_stem(&parsed) else {
@@ -500,10 +546,9 @@ pub fn complete_last_run_journal_counted(
             Some(d) => d.to_string(),
             None => continue,
         };
-        if !known_stems_by_date.contains_key(&cand_date) {
-            let stems = if let Some(cached) = raw_contents_by_date.remove(&cand_date) {
-                extract_stems_for_run(&cached, &last_run_id)
-            } else {
+        let cache_key = (cand_date.clone(), parsed.run_id.clone());
+        if !known_stems_by_date_run.contains_key(&cache_key) {
+            if !raw_contents_by_date.contains_key(&cand_date) {
                 let jpath = journal_dir(workspace).join(format!("segments-{cand_date}.jsonl"));
                 if jpath.is_file() {
                     if let Some(c) = counts {
@@ -511,15 +556,19 @@ pub fn complete_last_run_journal_counted(
                     }
                     let content = fs::read_to_string(&jpath)
                         .map_err(|e| format!("read journal {}: {e}", jpath.display()))?;
-                    extract_stems_for_run(&content, &last_run_id)
+                    raw_contents_by_date.insert(cand_date.clone(), content);
                 } else {
-                    BTreeSet::new()
+                    raw_contents_by_date.insert(cand_date.clone(), String::new());
                 }
-            };
-            known_stems_by_date.insert(cand_date.clone(), stems);
+            }
+            let stems = raw_contents_by_date
+                .get(&cand_date)
+                .map(|c| extract_stems_for_run(c, &parsed.run_id))
+                .unwrap_or_default();
+            known_stems_by_date_run.insert(cache_key.clone(), stems);
         }
-        if known_stems_by_date
-            .get(&cand_date)
+        if known_stems_by_date_run
+            .get(&cache_key)
             .is_some_and(|stems| stems.contains(&stem))
         {
             continue;
@@ -531,30 +580,43 @@ pub fn complete_last_run_journal_counted(
         if !path.is_file() {
             continue;
         }
-        candidates.push((parsed.sequence, fname, path, parsed, stem));
+        candidates.push((
+            parsed.started_at.clone(),
+            parsed.run_id.clone(),
+            parsed.sequence,
+            ext,
+            fname,
+            path,
+            parsed,
+            stem,
+        ));
     }
 
-    candidates.sort_by_key(|(seq, _, _, _, _)| *seq);
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
 
     // Step 3: Open, probe, and hash ONLY the matching candidates (never holding `journal_lock`
     // while hashing so live segment promotion is never blocked).
-    for (_, fname, raw_path, parsed, stem) in candidates {
+    for (_, _, _, ext, fname, raw_path, parsed, stem) in candidates {
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             break;
         }
 
-        let (raw_entry, started_at_tag) =
-            match probe_promoted_file_counted(&raw_path, last_ext, counts) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    report.skipped_unreadable += 1;
-                    continue;
-                }
-            };
+        let (raw_entry, started_at_tag) = match probe_promoted_file_counted(&raw_path, ext, counts)
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                report.skipped_unreadable += 1;
+                continue;
+            }
+        };
 
         let proc_path = proc_dir.join(&fname);
         let processed = if proc_path.is_file() {
-            match probe_promoted_file_counted(&proc_path, last_ext, counts) {
+            match probe_promoted_file_counted(&proc_path, ext, counts) {
                 Ok((entry, _)) => Some(entry),
                 Err(_) => None,
             }
