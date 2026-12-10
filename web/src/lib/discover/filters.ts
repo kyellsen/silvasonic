@@ -4,7 +4,12 @@
 // the list and both shells show the same one.
 import { oneOf, put, uuidOf } from "#lib/api/address.ts";
 import type { Schemas } from "#lib/api/client.ts";
-import { ANIMAL_CATEGORIES, isSpeciesCategory, speciesGroupLabel } from "#lib/labels.ts";
+import {
+  ANIMAL_CATEGORIES,
+  CONTRACT_CATEGORIES,
+  isSpeciesCategory,
+  speciesGroupLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { type Params, rangeSearch } from "#lib/range/range.ts";
 
@@ -116,16 +121,37 @@ export interface GroupSwitch {
  * Builds the group switch from the station's `/stats/categories` answer:
  * `all`, then `species` categories in answer order, then `sound_class`
  * categories set apart. A category not in the answer is omitted unless the
- * address currently names it, in which case it is shown and selected.
+ * address currently names it, in which case it is shown and selected. When the
+ * station could not report its categories (`fallback: true`, e.g. 422 mixed
+ * models or 500), every contract category is offered without validation marks
+ * so the switch never loses usable groups.
  */
 export function groupSwitchEntries(
   categories: readonly Schemas["CategoryStats"][],
   selected: Group,
+  { fallback = false }: { fallback?: boolean } = {},
 ): GroupSwitch {
   const species: GroupEntry[] = [
     { group: "all", kind: "all", validation: null, unvalidated: false, absent: false },
   ];
   const soundClasses: GroupEntry[] = [];
+  if (fallback && categories.length === 0) {
+    for (const category of CONTRACT_CATEGORIES) {
+      const kind: Schemas["SpeciesRecordType"] = ANIMAL_SET.has(category)
+        ? "species"
+        : "sound_class";
+      const entry: GroupEntry = {
+        group: category,
+        kind,
+        validation: null,
+        unvalidated: false,
+        absent: false,
+      };
+      if (kind === "sound_class") soundClasses.push(entry);
+      else species.push(entry);
+    }
+    return { species, soundClasses };
+  }
   const seen = new Set<string>();
 
   for (const item of categories) {
