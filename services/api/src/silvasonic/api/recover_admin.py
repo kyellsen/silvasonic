@@ -157,11 +157,17 @@ def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Conn
 
 
 @contextlib.contextmanager
-def _recovery_session(database: Path, *, lock_timeout_s: float) -> Generator[SyncSession]:
+def _recovery_session(
+    database: Path,
+    *,
+    lock_timeout_s: float,
+    commit: bool = True,
+) -> Generator[SyncSession]:
     """Open a synchronous SQLAlchemy session inside a ``BEGIN IMMEDIATE`` transaction.
 
-    Validates the database schema version under the write lock, commits on
-    clean exit, and translates every SQLite/SQLAlchemy error into
+    Validates the database schema version under the write lock, commits (or
+    rolls back when *commit* is ``False`` for precondition checks) on clean
+    exit, and translates every SQLite/SQLAlchemy error into
     :class:`RecoveryLockedError` or :class:`RecoveryError`.
     """
     engine = create_engine(
@@ -187,8 +193,12 @@ def _recovery_session(database: Path, *, lock_timeout_s: float) -> Generator[Syn
                     raw_cursor.close()
                 with SyncSession(bind=sa_conn, autoflush=False, expire_on_commit=False) as db:
                     yield db
-                    db.flush()
-                tx.commit()
+                    if commit:
+                        db.flush()
+                if commit:
+                    tx.commit()
+                else:
+                    tx.rollback()
             except BaseException:
                 if tx.is_active:
                     with contextlib.suppress(sqlite3.Error, SQLAlchemyError):
@@ -292,6 +302,51 @@ def _restore_setup_code_file(
         raise
 
 
+def _check_issue_preconditions(
+    db: SyncSession,
+    setup_code_path: Path,
+    *,
+    replace: bool,
+    prior_code_hash: str | None,
+) -> tuple[bool, bool]:
+    """Verify setup-code invariants and return ``(existed_before, replaced_spent)``."""
+    active_admins = int(
+        db.execute(
+            select(func.count())
+            .select_from(User)
+            .where(User.role == "admin", User.active.is_(True))
+        ).scalar_one()
+    )
+    if active_admins > 0:
+        raise RecoveryError(
+            f"Station already has {active_admins} active administrator(s); "
+            "use `reset-password` instead."
+        )
+
+    existed_before = os.path.lexists(setup_code_path)
+    replaced_spent = False
+    if existed_before and not replace:
+        if (
+            prior_code_hash is not None and _is_spent_code_hash(db, prior_code_hash)
+        ) or _file_holds_spent_code(db, setup_code_path):
+            replaced_spent = True
+        else:
+            raise RecoveryError(
+                f"Setup code file already exists at {setup_code_path}; "
+                "pass --replace to issue a fresh code."
+            )
+    return existed_before, replaced_spent
+
+
+def _generate_unspent_setup_code(db: SyncSession) -> tuple[str, str]:
+    """Generate a setup code and its normalized hash not present in ``spent_setup_codes``."""
+    while True:
+        code = generate_setup_code()
+        code_hash = hash_token(normalize_setup_code(code))
+        if not _is_spent_code_hash(db, code_hash):
+            return code, code_hash
+
+
 def recover_issue_setup_code(
     database: Path,
     setup_code_path: Path,
@@ -304,8 +359,11 @@ def recover_issue_setup_code(
 
     Automatically replaces a regular file holding a spent setup code; otherwise
     refuses to overwrite an existing file or symlink unless *replace* is ``True``.
-    All file reads, staging and ``fsync`` happen outside SQLite's write lock so
-    ``BEGIN IMMEDIATE`` holds only the audit insert and atomic path placement.
+    Database preconditions (write lock obtainable, schema version, zero active
+    admins, file overwrite eligibility) are verified before creating parent
+    directories or staging any temp file (L-4). Staging and ``fsync`` run
+    outside SQLite's write lock so ``BEGIN IMMEDIATE`` holds only the invariant
+    check, audit insert and atomic path placement.
     """
     if setup_code_path.is_dir():
         raise RecoveryError(f"Setup code path is a directory: {setup_code_path}")
@@ -313,18 +371,23 @@ def recover_issue_setup_code(
 
     ts = now or datetime.now(UTC)
 
-    # 1. Read any existing file and capture rollback backup outside SQLite's write lock.
+    # 1. Read any existing file (non-blocking, no dir creation) and verify DB preconditions
+    #    under a short BEGIN IMMEDIATE / ROLLBACK before creating directories or staging files.
     prior_code_hash = _read_setup_code_hash(setup_code_path) if not replace else None
+    with _recovery_session(database, lock_timeout_s=lock_timeout_s, commit=False) as db:
+        _check_issue_preconditions(
+            db, setup_code_path, replace=replace, prior_code_hash=prior_code_hash
+        )
+        fresh_code, fresh_code_hash = _generate_unspent_setup_code(db)
+
+    # 2. Capture rollback backup and stage + fsync outside SQLite's write lock.
     backup_bytes: bytes | None = None
     backup_mode = 0o600
     backup_symlink: str | None = None
     if os.path.lexists(setup_code_path):
         backup_bytes, backup_mode, backup_symlink = _capture_backup(setup_code_path)
 
-    # 2. Generate, stage and fsync outside BEGIN IMMEDIATE; retry only on a spent-code collision.
     while True:
-        fresh_code = generate_setup_code()
-        fresh_code_hash = hash_token(normalize_setup_code(fresh_code))
         try:
             staged_tmp: str | None = _stage_setup_code_file(setup_code_path, fresh_code)
         except OSError as exc:
@@ -338,36 +401,14 @@ def recover_issue_setup_code(
         replacing_existing = False
         audit_id = ""
         try:
-            # 3. Short BEGIN IMMEDIATE transaction: check invariants, flush audit, place file.
+            # 3. Short BEGIN IMMEDIATE transaction: re-check invariants, flush audit, place file.
             with _recovery_session(database, lock_timeout_s=lock_timeout_s) as db:
-                active_admins = int(
-                    db.execute(
-                        select(func.count())
-                        .select_from(User)
-                        .where(User.role == "admin", User.active.is_(True))
-                    ).scalar_one()
+                existed_before, replaced_spent = _check_issue_preconditions(
+                    db, setup_code_path, replace=replace, prior_code_hash=prior_code_hash
                 )
-                if active_admins > 0:
-                    raise RecoveryError(
-                        f"Station already has {active_admins} active administrator(s); "
-                        "use `reset-password` instead."
-                    )
-
-                existed_before = os.path.lexists(setup_code_path)
-                replaced_spent = False
-                if existed_before and not replace:
-                    if (
-                        prior_code_hash is not None and _is_spent_code_hash(db, prior_code_hash)
-                    ) or _file_holds_spent_code(db, setup_code_path):
-                        replaced_spent = True
-                    else:
-                        raise RecoveryError(
-                            f"Setup code file already exists at {setup_code_path}; "
-                            "pass --replace to issue a fresh code."
-                        )
-
                 if _is_spent_code_hash(db, fresh_code_hash):
                     collided_spent = True
+                    fresh_code, fresh_code_hash = _generate_unspent_setup_code(db)
                 else:
                     replacing_existing = existed_before and (replace or replaced_spent)
                     audit_changes: dict[str, object] = {
@@ -390,6 +431,13 @@ def recover_issue_setup_code(
                         occurred_at=ts,
                     )
 
+                    # Place the staged file immediately before COMMIT rather than after:
+                    # if os.replace/os.link fails (for example EBUSY on a bind-mounted
+                    # file or EEXIST from a racing creator), raising here rolls back
+                    # SQLite so no false outcome='success' audit row commits. Conversely,
+                    # if COMMIT itself fails after placement, the except block below
+                    # restores the prior regular file/symlink or unlinks an unreadable
+                    # or newly created file so no unaudited code remains on disk.
                     assert staged_tmp is not None
                     if replacing_existing:
                         try:
