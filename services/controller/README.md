@@ -115,7 +115,7 @@ The Controller reads both tables and decides which Recorders to start.
 
 > **Status:** ✅ Implemented · **User Stories:** [US-C06](../../docs/user_stories/controller.md#us-c06-mikrofon-profile-verwalten-), [US-C08](../../docs/user_stories/controller.md#us-c08-funktioniert-sofort-nach-installation-)
 
-On every startup, the Controller runs idempotent seeders in sequence (Config → Profiles → Modules → Cloud Sync → Archive Budget → Auth):
+On every startup, the Controller runs idempotent seeders in sequence (Config → Profiles → Modules → Cloud Sync → Archive Budget):
 
 ### 1. Config Seeder
 
@@ -139,13 +139,7 @@ Inserts one row per optional feature into the `modules` table: each Tier 2 singl
 
 Writes the archive budget of [ADR-0040 §2.4](../../docs/adr/0040-storage-classes.md) when all three `SILVASONIC_ARCHIVE_BUDGET_*` variables are set: `_BYTES` (an integer), `_START` and `_END` (dates, both inclusive). They replace `budget_bytes`, `budget_start` and `budget_end` in the `archive` object of the `sync` section and leave every other setting alone. Like the cloud target, the variables win at every start while they are present; absent, the seeder does nothing. Partial or invalid values are logged and change nothing.
 
-### 5. Auth Seeder
-
-Creates a default admin user on first startup ([ADR-0023 §2.4](../../docs/adr/0023-configuration-management.md)):
-
-*   Reads `default_username` and `default_password` from `config/defaults.yml`.
-*   If a user with the same username already exists → **skip** (existing accounts are never overwritten).
-*   Password is hashed with **bcrypt** before insertion into the `users` table.
+> **No default user seeding ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)):** The Controller does **not** seed any rows into `users`. Fresh stations start unclaimed and create their first administrator through the Station API's first-boot setup (`POST /setup`) using the per-station setup code.
 
 ### After a Database Reset
 

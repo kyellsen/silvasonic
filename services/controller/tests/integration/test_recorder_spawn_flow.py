@@ -306,10 +306,6 @@ station:
 
 recording:
   auto_enrollment: true
-
-auth:
-  default_username: "admin"
-  default_password: "testpass"
 """,
             encoding="utf-8",
         )
