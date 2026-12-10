@@ -296,9 +296,11 @@ def recover_reset_admin_password(
             cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id_hex,))
             sessions_revoked = max(0, int(cursor.rowcount))
 
+            # Filter on user_id directly so SQLite seeks ix_api_tokens_user_id;
+            # CONSTRAINT api_tokens_owner_user guarantees non-NULL user_id implies
+            # owner_type = 'user' (station tokens have NULL user_id).
             cursor.execute(
-                "UPDATE api_tokens SET revoked_at = ? "
-                "WHERE owner_type = 'user' AND user_id = ? AND revoked_at IS NULL",
+                "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
                 (ts_us, user_id_hex),
             )
             tokens_revoked = max(0, int(cursor.rowcount))
