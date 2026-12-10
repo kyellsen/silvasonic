@@ -34,6 +34,68 @@ class TestEnsureWebBuild:
 
         run.assert_not_called()
 
+    def test_skips_build_when_build_is_newer_than_sources(self, tmp_path: Path) -> None:
+        src_file = tmp_path / "src" / "app.html"
+        src_file.parent.mkdir(parents=True)
+        src_file.write_text("<html></html>", encoding="utf-8")
+        os.utime(src_file, (1_000, 1_000))
+        os.utime(src_file.parent, (1_000, 1_000))
+
+        # Generated paraglide files written by `pnpm run gate` do not stale the build.
+        generated = tmp_path / "src" / "lib" / "paraglide" / "messages.js"
+        generated.parent.mkdir(parents=True)
+        generated.write_text("export {};\n", encoding="utf-8")
+        os.utime(generated, (4_000, 4_000))
+        os.utime(tmp_path / "src" / "lib", (1_000, 1_000))
+        os.utime(tmp_path / "src", (1_000, 1_000))
+
+        index = tmp_path / "build" / "index.html"
+        index.parent.mkdir(parents=True)
+        index.write_text("<html></html>", encoding="utf-8")
+        os.utime(index, (3_000, 3_000))
+
+        with patch.object(_browser.subprocess, "run") as run:
+            _browser.ensure_web_build(tmp_path)
+
+        run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "rel_input",
+        ["src/app.html", "messages/en.json", "vite.config.ts"],
+    )
+    def test_rebuilds_when_input_is_newer_than_build(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        rel_input: str,
+    ) -> None:
+        tools = tmp_path / "bin"
+        pnpm = _executable(tools, "pnpm")
+        monkeypatch.setenv("PATH", str(tools))
+        monkeypatch.setattr(_browser, "EXTRA_TOOL_DIRS", ())
+
+        web_dir = tmp_path / "web"
+        index = web_dir / "build" / "index.html"
+        index.parent.mkdir(parents=True)
+        index.write_text("<html>old</html>", encoding="utf-8")
+        os.utime(index, (1_000, 1_000))
+
+        changed = web_dir / rel_input
+        changed.parent.mkdir(parents=True, exist_ok=True)
+        changed.write_text("updated", encoding="utf-8")
+        os.utime(changed, (2_000, 2_000))
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            assert cmd == [str(pnpm), "run", "build"]
+            index.write_text("<html>new</html>", encoding="utf-8")
+            os.utime(index, (3_000, 3_000))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with patch.object(_browser.subprocess, "run", side_effect=fake_run) as run:
+            _browser.ensure_web_build(web_dir)
+
+        assert run.call_count == 1
+
     def test_builds_web_when_build_is_missing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
