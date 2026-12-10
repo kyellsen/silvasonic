@@ -26,7 +26,7 @@ use crate::status::{
 };
 use crate::sync_check::{
     rescue_buffer_orphans_only, snapshot_pending_sync_markers, spawn_pending_sync_checker,
-    WorkspaceLock,
+    InstanceLock, WorkspaceLock,
 };
 use serde_json::json;
 use std::fs;
@@ -165,6 +165,18 @@ pub fn run_lifecycle(opts: RunOptions, global_stop: Arc<AtomicBool>) -> u8 {
         );
         return EXIT_USAGE_OR_INSTALL;
     }
+
+    // Acquire exclusive per-instance lock BEFORE bumping start_count or touching status.json
+    // so a duplicate `run --instance <same-id>` never corrupts a live Recorder's runtime state.
+    let _instance_lock =
+        match InstanceLock::acquire(&opts.station_env.runtime_path, &opts.instance_id) {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("error: {err}");
+                logging::error("instance.lock_failed", &[("error", json!(err))]);
+                return EXIT_USAGE_OR_INSTALL;
+            }
+        };
 
     let start_count = match bump_start_count(&opts.station_env.runtime_path, &opts.instance_id) {
         Ok(c) => c,

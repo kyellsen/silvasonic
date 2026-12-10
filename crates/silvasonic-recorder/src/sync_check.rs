@@ -47,6 +47,53 @@ fn unique_buffer_view(workspace: &Path, prefix: &str) -> PathBuf {
         .join(format!(".{prefix}_{}_{seq}", std::process::id()))
 }
 
+/// Exclusive non-blocking advisory lock held on `<runtime_path>/<instance_id>/.instance.lock`.
+///
+/// Acquired BEFORE `bump_start_count` or writing `status.json` so a duplicate `run --instance <id>`
+/// invocation refuses immediately with exit 2 without corrupting the live instance's runtime state.
+pub struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    pub fn acquire(runtime_path: &Path, instance_id: &str) -> Result<Self, String> {
+        if !crate::contracts::is_valid_instance_id(instance_id) {
+            return Err(format!("invalid instance_id '{instance_id}'"));
+        }
+        if !runtime_path.is_dir() {
+            return Err(format!(
+                "runtime root {} does not exist (refusing to create it)",
+                runtime_path.display()
+            ));
+        }
+        let dir = runtime_path.join(instance_id);
+        if !dir.is_dir() {
+            fs::create_dir(&dir)
+                .map_err(|e| format!("create instance runtime dir {}: {e}", dir.display()))?;
+        }
+        let lock_path = dir.join(".instance.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open instance lock {}: {e}", lock_path.display()))?;
+
+        // SAFETY: valid open file descriptor; flock(2) is thread-safe and non-blocking here.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err(format!(
+                "instance '{instance_id}' is already running ({}): {err}",
+                lock_path.display()
+            ));
+        }
+
+        Ok(Self { _file: file })
+    }
+}
+
 /// Exclusive non-blocking advisory lock held on `<workspace>/.recorder.lock` (N-8).
 ///
 /// Held from workspace acquisition until either the workspace changes (after joining
