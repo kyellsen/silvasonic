@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,20 @@ import test as test_runner
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 _ROOT = _SCRIPTS.parent
+
+
+@pytest.fixture(autouse=True)
+def _restore_blas_env() -> Iterator[None]:
+    """Restore BLAS/OpenMP env vars after every test, including when originally unset."""
+    saved = {key: os.environ.get(key) for key in test_runner.BLAS_ENV_DEFAULTS}
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _done(returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
