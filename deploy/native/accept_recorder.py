@@ -1202,14 +1202,6 @@ def _run_core_round(
     before_stems: dict[str, set[str]] = {}
 
     for target in targets:
-        doc, _ = _read_status(runtime_dir, target.instance_id)
-        rec = doc.get("recorder") if isinstance(doc, dict) else None
-        props = _systemctl_show(target.unit, ["NRestarts"])
-        sc = rec.get("start_count") if isinstance(rec, dict) else None
-        before_snapshots[target.instance_id] = {
-            "start_count": sc if isinstance(sc, int) and not isinstance(sc, bool) else None,
-            "n_restarts": _parse_int_prop(props.get("NRestarts")),
-        }
         before_files[target.instance_id] = {
             "raw": _list_audio_files(target.workspace_dir, "raw"),
             "processed": (
@@ -1220,6 +1212,14 @@ def _run_core_round(
         }
         entries, _ = _load_journal_entries(target.workspace_dir)
         before_stems[target.instance_id] = {str(e.get("segment")) for e in entries}
+        doc, _ = _read_status(runtime_dir, target.instance_id)
+        rec = doc.get("recorder") if isinstance(doc, dict) else None
+        props = _systemctl_show(target.unit, ["NRestarts"])
+        sc = rec.get("start_count") if isinstance(rec, dict) else None
+        before_snapshots[target.instance_id] = {
+            "start_count": sc if isinstance(sc, int) and not isinstance(sc, bool) else None,
+            "n_restarts": _parse_int_prop(props.get("NRestarts")),
+        }
 
     live_start_utc = dt.datetime.now(dt.UTC)
     live_start_mono = time.monotonic()
