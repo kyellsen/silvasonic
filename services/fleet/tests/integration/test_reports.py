@@ -1445,3 +1445,72 @@ class TestAlertIntakeBounds:
         async with sessions() as session:
             stored_alerts = (await session.execute(select(models.Alert))).scalars().all()
         assert [alert.code for alert in stored_alerts] == ["storage.critical"]
+
+    @pytest.mark.parametrize(
+        ("subject", "kept"),
+        [
+            ({"type": "m" * 63, "id": "i" * 127}, True),
+            ({"type": "m" * 64, "id": "i" * 128}, True),
+            ({"type": "m" * 65, "id": "ok"}, False),
+            ({"type": "ok", "id": "i" * 129}, False),
+        ],
+        ids=["below", "at", "type_over", "id_over"],
+    )
+    async def test_alert_subject_length_bound(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        subject: dict[str, str],
+        kept: bool,
+    ) -> None:
+        """Review Finding 4: subject.type and subject.id bounds enforced at intake."""
+        report = build_report(example, clock(), alerts=[_alert_item(subject=subject)])
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        station = await _station(sessions)
+        assert len(station.report["alerts"]) == (1 if kept else 0)
+        assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
+
+    async def test_multibyte_utf8_params_stored_size_matches_2048_byte_bound_in_sqlite(
+        self,
+        app: FastAPI,
+        settings: FleetServerSettings,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """Review Finding 4: stored SQLite JSON for multi-byte UTF-8 params never exceeds 2 KiB."""
+        at_limit_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "emoji-at-limit"))
+        at_limit = {"k0": "\U0001f426" * 169 + "a" * 11}
+        over_limit = {"k0": "\U0001f426" * 170}
+        report = build_report(
+            example,
+            clock(),
+            alerts=[
+                _alert_item(code="sensor.emoji_ok", params=at_limit, alert_id=at_limit_id),
+                _alert_item(code="sensor.emoji_over", params=over_limit),
+            ],
+        )
+
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+
+        assert response.status_code == 204, response.text
+        await watch.run_once()
+        station = await _station(sessions)
+        assert [item["id"] for item in station.report["alerts"]] == [at_limit_id]
+        assert app.state.alert_drops.count(station.id) == 1
+        conn = sqlite3.connect(settings.DB_PATH)
+        try:
+            [(raw_params,)] = conn.execute("SELECT params FROM alerts").fetchall()
+        finally:
+            conn.close()
+        assert len(raw_params.encode("utf-8")) <= 2048
