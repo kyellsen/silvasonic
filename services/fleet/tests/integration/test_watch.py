@@ -7,6 +7,7 @@ minute and after every report.
 
 import asyncio
 import copy
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -15,6 +16,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from silvasonic.fleet import alerting as alerting_module
 from silvasonic.fleet import messages as messages_module
 from silvasonic.fleet import models
@@ -23,7 +25,7 @@ from silvasonic.fleet.messages import Message
 from silvasonic.fleet.notify import NotifyError
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.watch import Watch
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -1271,11 +1273,118 @@ class TestAlertDamping:
         stall_logs = [entry for entry in logs if entry["event"] == "fleet.stalls_held"]
         alert_logs = [entry for entry in logs if entry["event"] == "fleet.station_alerts_held"]
         assert len(stall_logs) == 1
-        assert len(alert_logs) >= 1
-        # At most one held warning per code episode (recording.stalled + sensor.overheat),
-        # never repeated on every pass.
-        by_code = [entry.get("code") for entry in alert_logs]
-        assert len(by_code) == len(set(by_code))
+        assert sorted(entry.get("code") for entry in alert_logs) == [
+            "recording.stalled",
+            "sensor.overheat",
+        ]
+
+    async def test_station_alert_row_creation_is_capped_and_logged_once_per_episode(
+        self,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Review Finding 1: a flood of distinct critical alerts stays within the row cap."""
+        station = await fleet.add("Garten Nord")
+
+        with capture_logs() as logs:
+            # 60 reports at 10 s intervals (10 min), 32 distinct valid critical alerts each = 1,920.
+            for batch in range(60):
+                clock.advance(seconds=10)
+                items = [
+                    _station_alert(
+                        f"flood.c{batch}",
+                        alert_id=str(uuid.UUID(int=10_000 + batch * 32 + idx)),
+                        subject={"type": "sensor", "id": f"s-{batch}-{idx}"},
+                        params={"n": idx},
+                    )
+                    for idx in range(32)
+                ]
+                await fleet.report(station, alerts=items)
+                await watch.run_once()
+
+        stored_rows = await _count(sessions, models.Alert)
+        pushes = outbox.take()
+        assert 32 < stored_rows <= 128
+        assert len(pushes) == 32
+        row_held_logs = [
+            entry for entry in logs if entry["event"] == "fleet.station_alert_rows_held"
+        ]
+        assert len(row_held_logs) == 1
+
+    async def test_due_messages_queries_use_bounded_indexes_not_full_alerts_scan(
+        self,
+        app: FastAPI,
+        settings: FleetServerSettings,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+    ) -> None:
+        """Review Finding 1: due_messages must not scan the full unpruned alerts history."""
+        station = await fleet.add("Garten Nord")
+        # Seed historical resolved & notified alerts.
+        async with sessions() as session:
+            for idx in range(100):
+                raised = clock() - timedelta(days=30, minutes=idx)
+                resolved = raised + timedelta(minutes=10)
+                session.add(
+                    models.Alert(
+                        station_id=uuid.UUID(station.id),
+                        code="storage.critical",
+                        severity="critical",
+                        params={"idx": idx},
+                        raised_at=raised,
+                        resolved_at=resolved,
+                        raise_notified_at=raised,
+                        resolve_notified_at=resolved,
+                        source_alert_id=uuid.UUID(int=50_000 + idx),
+                    )
+                )
+            await session.commit()
+
+        executed: list[tuple[str, Any]] = []
+
+        def _capture(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if "FROM alerts" in statement:
+                executed.append((statement, parameters))
+
+        reader_sync = app.state.server._reader.sync_engine
+        event.listen(reader_sync, "before_cursor_execute", _capture)
+        try:
+            await watch.send_due()
+        finally:
+            event.remove(reader_sync, "before_cursor_execute", _capture)
+
+        assert executed, "expected due_messages to query alerts"
+        conn = sqlite3.connect(settings.DB_PATH)
+        try:
+            plans: list[str] = []
+            for statement, params in executed:
+                rows = conn.execute(f"EXPLAIN QUERY PLAN {statement}", params).fetchall()
+                plan_text = " | ".join(str(row[3]) for row in rows)
+                plans.append(plan_text)
+        finally:
+            conn.close()
+
+        allowed_indexes = (
+            "alerts_raise_notified",
+            "alerts_pending_raise",
+            "alerts_pending_resolve",
+        )
+        for plan in plans:
+            assert any(index_name in plan for index_name in allowed_indexes), (
+                f"query did not use a bounded/partial alert index: {plan}"
+            )
 
 
 @pytest.mark.integration
