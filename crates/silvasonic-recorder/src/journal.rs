@@ -5,6 +5,7 @@ use crate::contracts::{
     parse_segment_filename, parse_segment_journal_entry, validate_segment_journal_entry,
     OutputFormatKind, ParsedSegmentName, SegmentFileEntry, SegmentFiles, SegmentJournalEntry,
 };
+use crate::durable::ActiveRunSet;
 use crate::ffi_flac::parse_flac_header;
 use crate::sha256::sha256_file;
 use crate::verify::probe_wav_strict;
@@ -350,13 +351,22 @@ fn journal_date_from_path(jpath: &Path) -> Option<String> {
     }
 }
 
+fn is_run_excluded(
+    run_id: &str,
+    exclude_run_id: Option<&str>,
+    active_runs: Option<&ActiveRunSet>,
+) -> bool {
+    exclude_run_id == Some(run_id) || active_runs.is_some_and(|set| set.contains(run_id))
+}
+
 /// Read a single daily journal file once and scan from the bottom up for the last valid complete
-/// entry whose `run_id` differs from `exclude_run_id`. Returns the raw file content alongside the
-/// match so callers can lazily extract already-journaled stems for `last_run_id` without a second
-/// disk read.
+/// entry whose `run_id` is neither `exclude_run_id` nor active in `active_runs`. Returns the raw
+/// file content alongside the match so callers can lazily extract already-journaled stems for
+/// `last_run_id` without a second disk read.
 fn read_journal_tail_for_prior_run(
     jpath: &Path,
     exclude_run_id: Option<&str>,
+    active_runs: Option<&ActiveRunSet>,
     counts: Option<&JournalOpenCounts>,
 ) -> Result<(String, Option<PriorRunTail>), String> {
     if let Some(c) = counts {
@@ -372,7 +382,7 @@ fn read_journal_tail_for_prior_run(
         let Ok(entry) = parse_segment_journal_entry(trimmed) else {
             continue;
         };
-        if exclude_run_id == Some(entry.run_id.as_str()) {
+        if is_run_excluded(&entry.run_id, exclude_run_id, active_runs) {
             continue;
         }
         if let Some(last_ext) = parse_segment_filename(&entry.files.raw.name)
@@ -449,6 +459,26 @@ pub fn complete_last_run_journal_counted_with_extra_runs(
     stop: Option<&AtomicBool>,
     counts: Option<&JournalOpenCounts>,
 ) -> Result<JournalCompletionReport, String> {
+    complete_last_run_journal_counted_with_active_runs(
+        workspace,
+        exclude_run_id,
+        None,
+        extra_runs,
+        stop,
+        counts,
+    )
+}
+
+/// Like [`complete_last_run_journal_counted_with_extra_runs`], also skipping every `run_id`
+/// still active or queued inside this process's workspace movers or journal writer (M2).
+pub fn complete_last_run_journal_counted_with_active_runs(
+    workspace: &Path,
+    exclude_run_id: Option<&str>,
+    active_runs: Option<&ActiveRunSet>,
+    extra_runs: &[(String, OutputFormatKind)],
+    stop: Option<&AtomicBool>,
+    counts: Option<&JournalOpenCounts>,
+) -> Result<JournalCompletionReport, String> {
     let mut report = JournalCompletionReport::default();
 
     // Step 1: Read the newest daily journal file (and at most the single immediately preceding
@@ -464,16 +494,24 @@ pub fn complete_last_run_journal_counted_with_extra_runs(
         let mut by_date: HashMap<String, String> = HashMap::new();
         let mut found = None;
         if let Some(newest_journal) = journal_files.last() {
-            let (newest_content, newest_found) =
-                read_journal_tail_for_prior_run(newest_journal, exclude_run_id, counts)?;
+            let (newest_content, newest_found) = read_journal_tail_for_prior_run(
+                newest_journal,
+                exclude_run_id,
+                active_runs,
+                counts,
+            )?;
             if let Some(date) = journal_date_from_path(newest_journal) {
                 by_date.insert(date, newest_content);
             }
             found = newest_found;
             if found.is_none() && journal_files.len() >= 2 {
                 let prev_journal = &journal_files[journal_files.len() - 2];
-                let (prev_content, prev_found) =
-                    read_journal_tail_for_prior_run(prev_journal, exclude_run_id, counts)?;
+                let (prev_content, prev_found) = read_journal_tail_for_prior_run(
+                    prev_journal,
+                    exclude_run_id,
+                    active_runs,
+                    counts,
+                )?;
                 if let Some(date) = journal_date_from_path(prev_journal) {
                     by_date.insert(date, prev_content);
                 }
@@ -488,7 +526,7 @@ pub fn complete_last_run_journal_counted_with_extra_runs(
         target_runs.push(pair);
     }
     for (run_id, ext) in extra_runs {
-        if exclude_run_id == Some(run_id.as_str()) {
+        if is_run_excluded(run_id, exclude_run_id, active_runs) {
             continue;
         }
         let pair = (run_id.clone(), *ext);
