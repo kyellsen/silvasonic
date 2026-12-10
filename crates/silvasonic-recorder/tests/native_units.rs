@@ -235,7 +235,8 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
     assert_eq!(directive_last(svc_sec, "WatchdogSec"), Some("60s"));
     assert_eq!(
         directive_last(svc_sec, "EnvironmentFile"),
-        Some("/etc/silvasonic/station.env")
+        Some("-/etc/silvasonic/station.env"),
+        "EnvironmentFile must use '-' so the unit is valid standalone with ADR-0042 defaults when station.env is absent"
     );
     assert_eq!(
         directive_last(svc_sec, "ExecStart"),
@@ -379,10 +380,9 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
         let root = tempfile::tempdir().expect("temp root for systemd-analyze");
         let unit_dir = root.path().join("etc/systemd/system");
         let bin_dir = root.path().join("opt/silvasonic/current/bin");
-        let etc_dir = root.path().join("etc/silvasonic");
         let run_dir = root.path().join("run/silvasonic");
         let rec_dir = root.path().join("var/lib/silvasonic/recorder");
-        for d in [&unit_dir, &bin_dir, &etc_dir, &run_dir, &rec_dir] {
+        for d in [&unit_dir, &bin_dir, &run_dir, &rec_dir] {
             fs::create_dir_all(d).unwrap();
         }
 
@@ -393,11 +393,8 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        fs::write(
-            etc_dir.join("station.env"),
-            "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\nSILVASONIC_RUNTIME_PATH=/run/silvasonic\n",
-        )
-        .unwrap();
+        // Intentionally do NOT create etc/silvasonic/station.env so `systemd-analyze verify`
+        // proves standalone validity with the unit's ADR-0042 defaults (Finding 9).
 
         for name in [
             "silvasonic.slice",
