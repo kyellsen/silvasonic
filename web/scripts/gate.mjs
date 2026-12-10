@@ -82,12 +82,26 @@ export async function runChecks(checks) {
   };
 }
 
+export const PREP_STEPS = [
+  { name: "svelte-kit sync", cmd: localBin("svelte-kit"), args: ["sync"] },
+  { name: "compile-i18n", cmd: process.execPath, args: ["scripts/compile-i18n.mjs"] },
+];
+
+export const GATE_CHECKS = [
+  { name: "lint", cmd: "pnpm", args: ["run", "lint"] },
+  { name: "design:check", cmd: "pnpm", args: ["run", "design:check"] },
+  { name: "gen:api:check", cmd: "pnpm", args: ["run", "gen:api:check"] },
+  { name: "svelte-check", cmd: "pnpm", args: ["run", "svelte-check"] },
+  {
+    name: "test:unit",
+    cmd: "pnpm",
+    args: ["run", "test:unit"],
+    env: { SILVASONIC_I18N_FRESH: "1" },
+  },
+];
+
 async function main() {
-  const prepSteps = [
-    { name: "svelte-kit sync", cmd: localBin("svelte-kit"), args: ["sync"] },
-    { name: "compile-i18n", cmd: process.execPath, args: ["scripts/compile-i18n.mjs"] },
-  ];
-  for (const step of prepSteps) {
+  for (const step of PREP_STEPS) {
     const res = await runOne(step);
     process.stdout.write(formatBlock(res));
     if (res.code !== 0) {
@@ -95,19 +109,7 @@ async function main() {
     }
   }
 
-  const checks = [
-    { name: "lint", cmd: "pnpm", args: ["run", "lint"] },
-    { name: "design:check", cmd: "pnpm", args: ["run", "design:check"] },
-    { name: "gen:api:check", cmd: "pnpm", args: ["run", "gen:api:check"] },
-    { name: "svelte-check", cmd: "pnpm", args: ["run", "svelte-check"] },
-    {
-      name: "test:unit",
-      cmd: "pnpm",
-      args: ["run", "test:unit"],
-      env: { SILVASONIC_I18N_FRESH: "1" },
-    },
-  ];
-  const outcome = await runChecks(checks);
+  const outcome = await runChecks(GATE_CHECKS);
   process.stdout.write(`\n${outcome.output}`);
   process.exit(outcome.exitCode);
 }
