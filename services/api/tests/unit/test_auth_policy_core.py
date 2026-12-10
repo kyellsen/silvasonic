@@ -159,3 +159,22 @@ class TestAuditRedaction:
         assert sanitize_changes({"tokens_revoked": "sst_leaked"}) == {
             "tokens_revoked": "[redacted]",
         }
+
+    def test_sanitize_changes_redacts_secrets_inside_lists(self) -> None:
+        """Dicts nested inside lists/tuples have secret-named keys redacted too (R2-F7)."""
+        raw = {
+            "items": [
+                {"password": "fake-leaked-password", "name": "ok"},
+                [{"api_token": "sst_leaked", "count": 2}],
+                "plain-string",
+            ],
+            "pairs": ({"secret_key": "fake-secret", "label": "kept"},),
+        }
+        assert sanitize_changes(raw) == {
+            "items": [
+                {"password": "[redacted]", "name": "ok"},
+                [{"api_token": "[redacted]", "count": 2}],
+                "plain-string",
+            ],
+            "pairs": ({"secret_key": "[redacted]", "label": "kept"},),
+        }
