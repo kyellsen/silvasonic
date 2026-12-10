@@ -324,7 +324,7 @@ fn truncated_wav_file_is_caught_by_verify() {
     let tmp = tempfile::tempdir().unwrap();
     let wav_path = tmp.path().join("sample.wav");
     write_valid_wav(&wav_path, 48_000, 1, 48_000);
-    assert!(verify_paths(OutputFormatKind::Wav, &[wav_path.clone()]).ok);
+    assert!(verify_paths(OutputFormatKind::Wav, std::slice::from_ref(&wav_path)).ok);
 
     let mut bytes = fs::read(&wav_path).unwrap();
     bytes.truncate(bytes.len() - 32);
