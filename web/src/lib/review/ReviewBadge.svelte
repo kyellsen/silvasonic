@@ -6,6 +6,7 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
 import Check from "@lucide/svelte/icons/check";
 import X from "@lucide/svelte/icons/x";
 import type { Schemas } from "#lib/api/client.ts";
+import { reviewLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 let {
@@ -28,15 +29,7 @@ let toneClass = $derived(
         ? "bg-danger-soft text-danger-text"
         : "bg-muted text-muted-foreground",
 );
-let label = $derived(
-  review.state === "confirmed"
-    ? m.review_confirmed()
-    : corrected
-      ? m.review_corrected()
-      : review.state === "rejected"
-        ? m.review_rejected()
-        : m.review_unreviewed(),
-);
+let label = $derived(corrected ? m.review_corrected() : reviewLabel(review.state));
 </script>
 
 {#if visible}
