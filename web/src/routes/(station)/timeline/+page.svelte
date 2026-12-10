@@ -267,7 +267,7 @@ let stateOptions = $derived(
             {/each}
           </ul>
         {/if}
-        {#if visibleItems.length > 0 || shown.next !== null}
+        {#if shown.items.length > 0 || shown.next !== null}
           <ListFooter
             {listing}
             {shown}
