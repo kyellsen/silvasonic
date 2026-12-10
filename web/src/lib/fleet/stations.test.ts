@@ -88,6 +88,20 @@ describe("the Console's stations", () => {
     expect(clockInfo(drifted).off).toBe(true);
     expect(formatClockSummary(drifted, "en")).toBe("Off by 95 s");
 
+    const atLimit = station("C2", "ok", {}, { clock_offset_s: 30 });
+    expect(clockInfo(atLimit).off).toBe(false);
+    expect(formatClockSummary(atLimit, "en")).toBe("Synchronised");
+
+    const unknownSyncWithinLimit = station("D1", "degraded", { status: null } as never, {
+      clock_offset_s: 0.4,
+    });
+    expect(formatClockSummary(unknownSyncWithinLimit, "en")).toBeNull();
+
+    const unknownSyncDrifted = station("D2", "degraded", { status: null } as never, {
+      clock_offset_s: 45,
+    });
+    expect(formatClockSummary(unknownSyncDrifted, "en")).toBe("Off by 45 s");
+
     const unknown = station("D", "degraded", { status: null } as never, { clock_offset_s: null });
     expect(formatClockSummary(unknown, "en")).toBeNull();
   });

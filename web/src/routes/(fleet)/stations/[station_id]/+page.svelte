@@ -1,7 +1,6 @@
 <script lang="ts">
 // Console › Station detail (ADR-0047 §2.7, Phase 6): full status, microphones,
 // storage, daily detection timeline, station alerts, and station tokens.
-import { onMount } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import { Query, type QueryState } from "#lib/api/query.svelte.ts";
@@ -76,7 +75,7 @@ function load(id: string): void {
   void alertsQuery.refresh((signal) =>
     call(
       fleetApi.GET("/alerts", {
-        params: { query: { station_id: [id], limit: ALERT_LIMIT } },
+        params: { query: { state: ["active"], station_id: [id], limit: ALERT_LIMIT } },
         signal,
       }),
     ),
@@ -84,12 +83,13 @@ function load(id: string): void {
   loadTokens(id);
 }
 
-function reread(): void {
-  if (document.visibilityState === "visible") load(stationId);
-}
-
-onMount(() => {
-  load(stationId);
+$effect(() => {
+  const id = stationId;
+  if (!id) return;
+  load(id);
+  const reread = (): void => {
+    if (document.visibilityState === "visible") load(id);
+  };
   const timer = setInterval(reread, REFRESH_MS);
   document.addEventListener("visibilitychange", reread);
   return () => {
@@ -190,6 +190,23 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
               {formatRelative(new Date(station.last_report_at), now, i18n.locale)}
             </p>
           </div>
+          {#if station.alerts.critical_count > 0 || station.alerts.warning_count > 0}
+            <div
+              class="flex shrink-0 flex-col items-end gap-1 text-xs"
+              data-testid="fleet-detail-alert-badges"
+            >
+              {#if station.alerts.critical_count > 0}
+                <span class="num rounded-full bg-danger-soft px-2 py-0.5 text-danger-text">
+                  {m.fleet_alerts_critical({ count: station.alerts.critical_count })}
+                </span>
+              {/if}
+              {#if station.alerts.warning_count > 0}
+                <span class="num rounded-full bg-warning-soft px-2 py-0.5 text-warning-text">
+                  {m.fleet_alerts_warning({ count: station.alerts.warning_count })}
+                </span>
+              {/if}
+            </div>
+          {/if}
         </header>
 
         {#if silent && station.silent_since}
@@ -387,6 +404,11 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                     {now}
                     microphoneName={(id) => microphoneNameIn([station], id)}
                   />
+                  {#if page.next_cursor !== null}
+                    <p class="mt-2 text-sm text-muted-foreground" data-testid="fleet-detail-alerts-cut">
+                      {m.fleet_alerts_cut({ count: formatNumber(page.items.length, i18n.locale) })}
+                    </p>
+                  {/if}
                 {/if}
               {/snippet}
             </QueryView>
