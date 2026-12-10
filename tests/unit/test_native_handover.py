@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -1384,3 +1385,151 @@ class TestNativeHandover:
         status_file.write_text("closed\n", encoding="utf-8")
         closed_ok, msg = handover._alsa_device_is_closed(root, dev_cfg)
         assert closed_ok is True, msg
+
+    def test_switch_gap_uses_actual_wav_journal_and_flac_durations_for_cut_short_segments(
+        self, tmp_path: Path
+    ) -> None:
+        # (a) Cut-short 2.0 s real PCM WAV named _10s_ before forward, native starts 7 s later.
+        ws_wav = tmp_path / "ws-wav"
+        raw_wav = ws_wav / "data" / "raw"
+        raw_wav.mkdir(parents=True)
+        wav_file = raw_wav / "2026-12-10T10-00-00Z_10s_aaaa0001_00000000.wav"
+        with wave.open(str(wav_file), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(b"\x00\x00" * (48000 * 2))  # exact 2.0 s audio
+        before_wav = handover._segment_bounds(ws_wav)
+        (raw_wav / "2026-12-10T10-00-07Z_10s_c0ffee01_00000000.flac").write_bytes(b"placeholder")
+        after_wav = handover._segment_bounds(ws_wav)
+        assert handover._measure_switch_gap_s(before_wav, after_wav) == pytest.approx(5.0, abs=0.1)
+
+        # (b) Cut-short 2.0 s native .flac recorded in segment-journal before back,
+        # container resumes 8 s after segment start -> true gap = 6.0 s (not 0.0 s).
+        ws_journal = tmp_path / "ws-journal"
+        raw_j = ws_journal / "data" / "raw"
+        journal_j = ws_journal / "journal"
+        raw_j.mkdir(parents=True)
+        journal_j.mkdir(parents=True)
+        flac_name = "2026-12-10T10-05-00Z_10s_c0ffee01_00000000.flac"
+        (raw_j / flac_name).write_bytes(b"dummy-flac-body")
+        j_entry = {
+            "v": 1,
+            "segment": flac_name.removesuffix(".flac"),
+            "run_id": "c0ffee01",
+            "sequence": 0,
+            "started_at": "2026-12-10T10:05:00Z",
+            "clock_synced": True,
+            "frames_lost_before": 0,
+            "files": {
+                "raw": {
+                    "name": flac_name,
+                    "sample_rate_hz": 384000,
+                    "channels": 1,
+                    "frames": 384000 * 2,  # exact 2.0 s finalised early
+                    "size_bytes": 15,
+                    "sha256": "0" * 64,
+                }
+            },
+        }
+        (journal_j / "segments-2026-12-10.jsonl").write_text(
+            json.dumps(j_entry) + "\n", encoding="utf-8"
+        )
+        before_j = handover._segment_bounds(ws_journal)
+        (raw_j / "2026-12-10T10-05-08Z_10s_bbbb0002_00000000.wav").write_bytes(b"placeholder")
+        after_j = handover._segment_bounds(ws_journal)
+        assert handover._measure_switch_gap_s(before_j, after_j) == pytest.approx(6.0, abs=0.1)
+
+        # (c) Cut-short 2.0 s .flac without journal, parsed from 42-byte fLaC + STREAMINFO header
+        # (named _30s_, container resumes 12 s after start -> true gap = 10.0 s, not 0.0 s).
+        ws_flac = tmp_path / "ws-flac"
+        raw_f = ws_flac / "data" / "raw"
+        raw_f.mkdir(parents=True)
+        rate = 384000
+        total_samples = rate * 2  # 2.0 s
+        packed = (rate << 44) | ((1 - 1) << 41) | ((16 - 1) << 36) | total_samples
+        streaminfo = (
+            b"fLaC"
+            + bytes([0x80, 0x00, 0x00, 34])  # last-metadata-block + type 0 (STREAMINFO), len 34
+            + (4096).to_bytes(2, "big")
+            + (4096).to_bytes(2, "big")
+            + (0).to_bytes(3, "big")
+            + (0).to_bytes(3, "big")
+            + packed.to_bytes(8, "big")
+            + (b"\x00" * 16)
+        )
+        assert len(streaminfo) == 42
+        (raw_f / "2026-12-10T10-10-00Z_30s_c0ffee02_00000000.flac").write_bytes(streaminfo)
+        before_f = handover._segment_bounds(ws_flac)
+        (raw_f / "2026-12-10T10-10-12Z_30s_bbbb0003_00000000.wav").write_bytes(b"placeholder")
+        after_f = handover._segment_bounds(ws_flac)
+        assert handover._measure_switch_gap_s(before_f, after_f) == pytest.approx(10.0, abs=0.1)
+
+    def test_step6_chowns_and_chmods_both_config_parent_and_recorder_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h = _HandoverHarness(tmp_path)
+        try:
+            assert not (h.data_root / "config").exists()
+            chown_calls: list[tuple[Path, int, int]] = []
+            chmod_calls: list[tuple[Path, int]] = []
+
+            def _rec_chown(path: Any, uid: int, gid: int) -> None:
+                chown_calls.append((Path(path), uid, gid))
+
+            real_chmod = os.chmod
+
+            def _rec_chmod(path: Any, mode: int) -> None:
+                chmod_calls.append((Path(path), mode))
+                real_chmod(path, mode)
+
+            monkeypatch.setattr(handover.os, "geteuid", lambda: 0)
+            monkeypatch.setattr(handover.os, "chown", _rec_chown)
+            monkeypatch.setattr(handover.os, "chmod", _rec_chmod)
+            monkeypatch.setenv("PATH", f"{h.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            parser = handover.build_parser()
+            args = parser.parse_args(
+                [
+                    "--root",
+                    str(h.root),
+                    "--api-url",
+                    h.api.url,
+                    "--data-root",
+                    h.data_root_host,
+                    "--install-script",
+                    str(_ROOT / "deploy" / "native" / "install.py"),
+                    "--accept-script",
+                    str(h.fake_accept),
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "5",
+                ]
+            )
+            code, out = handover.cmd_forward(args)
+            assert code == 0, out
+
+            config_parent = h.data_root / "config"
+            recorder_dir = config_parent / "recorder"
+            owner_stat = h.data_root.stat()
+
+            chowned_paths = {p: (u, g) for p, u, g in chown_calls}
+            assert chowned_paths.get(config_parent) == (owner_stat.st_uid, owner_stat.st_gid)
+            assert chowned_paths.get(recorder_dir) == (owner_stat.st_uid, owner_stat.st_gid)
+            assert any(
+                p.parent == recorder_dir and p.name.startswith(f".{h.mic_id}.json.tmp.")
+                for p in chowned_paths
+            )
+
+            chmodded = {p: m for p, m in chmod_calls}
+            assert chmodded.get(config_parent) == 0o755
+            assert chmodded.get(recorder_dir) == 0o755
+        finally:
+            h.close()
