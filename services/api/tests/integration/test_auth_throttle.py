@@ -197,6 +197,37 @@ class TestTrustedDevicesStorageAndLifecycle:
             revoked = await revoke_user_trusted_devices(db, alice.id)
         assert revoked == TRUSTED_DEVICE_MAX_PER_USER
 
+    async def test_newly_issued_trusted_device_is_not_evicted_when_clock_steps_back(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """A newly issued device survives per-user eviction even if clock stepped back (L-5)."""
+        _, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+        earlier_cookies: list[str] = []
+        for idx in range(TRUSTED_DEVICE_MAX_PER_USER):
+            async with write(writers) as db:
+                _, cookie = await issue_trusted_device(
+                    db, alice.id, now=T0 + timedelta(hours=1, seconds=idx)
+                )
+            earlier_cookies.append(cookie)
+
+        # Clock steps back by 1 hour: the new device has an older created_at than all 32 others.
+        async with write(writers) as db:
+            newest_row, newest_cookie = await issue_trusted_device(db, alice.id, now=T0)
+
+        async with writers() as db:
+            rows = (
+                (await db.execute(select(TrustedDevice).where(TrustedDevice.user_id == alice.id)))
+                .scalars()
+                .all()
+            )
+            assert len(rows) == TRUSTED_DEVICE_MAX_PER_USER
+            assert await verify_trusted_device(db, newest_cookie, alice.id, now=T0) == (
+                newest_row.token_hash
+            )
+            assert await verify_trusted_device(db, earlier_cookies[0], alice.id, now=T0) is None
+            assert await verify_trusted_device(db, earlier_cookies[1], alice.id, now=T0) is not None
+
 
 @pytest.mark.integration
 class TestTrustedDeviceThrottleRules:
@@ -599,6 +630,46 @@ class TestTrustedDeviceThrottleRules:
 
         # The in-flight 10th attempt (checked against the old hash) now finishes and releases
         # or rolls back: neither outcome may revive the revoked device row!
+        await release_throttle_lease(writers, tenth, now=T0)
+        await rollback_unjudged_throttle_lease(writers, tenth, now=T0)
+        async with writers() as db:
+            assert await db.get(TrustedDevice, hash_token(alice_cookie)) is None
+
+    async def test_10th_attempt_cannot_revive_device_of_deactivated_user(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Deactivating a user without changing their password still blocks 10th-attempt restore."""
+        _, _, writers = db_pair
+        alice = await _add_user(writers, username="alice")
+        async with write(writers) as db:
+            _, alice_cookie = await issue_trusted_device(db, alice.id, now=T0)
+
+        for _ in range(TRUSTED_DEVICE_MAX_FAILURES - 1):
+            await acquire_login_throttle(
+                writers,
+                username="alice",
+                user_id=alice.id,
+                device_cookie=alice_cookie,
+                client_ip=None,
+                now=T0,
+            )
+
+        tenth = await acquire_login_throttle(
+            writers,
+            username="alice",
+            user_id=alice.id,
+            device_cookie=alice_cookie,
+            client_ip=None,
+            now=T0,
+        )
+        assert tenth.trusted_device_deleted is True
+
+        # Deactivate user in place while keeping password_hash completely unchanged.
+        async with write(writers) as db:
+            db_user = await db.get(User, alice.id)
+            assert db_user is not None
+            db_user.active = False
+
         await release_throttle_lease(writers, tenth, now=T0)
         await rollback_unjudged_throttle_lease(writers, tenth, now=T0)
         async with writers() as db:
@@ -1265,3 +1336,50 @@ class TestAtomicThrottleConcurrencyAndBounds:
         assert active_rows <= NEW_ACCOUNT_KEY_BUDGET + 1, (
             f"Stale rows pushed active account rows to {active_rows}"
         )
+
+    async def test_far_future_timestamps_do_not_throttle_after_clock_step_back(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Timestamps beyond now + 15 min are ignored after a backward clock jump (L-5)."""
+        _, _, writers = db_pair
+        # 1. Exact boundary on _active_timestamps: +15m01s is ignored; +15m00s still throttles.
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers,
+                username="clock-far",
+                user_id=None,
+                client_ip=None,
+                now=T0 + THROTTLE_WINDOW + timedelta(seconds=1),
+            )
+        lease_far = await acquire_login_throttle(
+            writers, username="clock-far", user_id=None, client_ip=None, now=T0
+        )
+        assert lease_far.recorded_keys == (hash_token("account:clock-far"),)
+
+        for _ in range(ACCOUNT_LIMIT):
+            await acquire_login_throttle(
+                writers,
+                username="clock-edge",
+                user_id=None,
+                client_ip=None,
+                now=T0 + THROTTLE_WINDOW,
+            )
+        with pytest.raises(ApiError) as edge_exc:
+            await acquire_login_throttle(
+                writers, username="clock-edge", user_id=None, client_ip=None, now=T0
+            )
+        assert edge_exc.value.status == 429
+
+        # 2. Far-future rows (+2h) do not consume the active rotating-username budget at T0.
+        for idx in range(NEW_ACCOUNT_KEY_BUDGET):
+            await acquire_login_throttle(
+                writers,
+                username=f"future-acct-{idx:03d}",
+                user_id=None,
+                client_ip=None,
+                now=T0 + timedelta(hours=2),
+            )
+        fresh = await acquire_login_throttle(
+            writers, username="after-clock-back", user_id=None, client_ip=None, now=T0
+        )
+        assert fresh.recorded_keys == (hash_token("account:after-clock-back"),)
