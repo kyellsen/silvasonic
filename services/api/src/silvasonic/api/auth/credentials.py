@@ -17,7 +17,7 @@ from silvasonic.api.auth.crypto import (
     validate_password_policy,
     verify_password,
 )
-from silvasonic.api.auth.policy import Principal
+from silvasonic.api.auth.policy import Principal, authorize_principal
 from silvasonic.api.auth.sessions import revoke_user_sessions
 from silvasonic.api.auth.tokens import revoke_user_tokens
 from silvasonic.api.writes import write
@@ -111,8 +111,12 @@ async def reset_user_password(
 ) -> tuple[int, int]:
     """Reset *user_id*'s password as an admin and revoke ALL sessions and personal tokens (B1-F8).
 
+    Enforces interactive ``admin`` session authorization on *actor* directly so
+    non-admin callers and API tokens cannot bypass authorization outside HTTP.
     Returns ``(sessions_revoked, tokens_revoked)``.
     """
+    authorize_principal(actor, "admin", method="PATCH", session_required=True)
+
     snapshot = await _read_user_snapshot(writers, user_id)
     if snapshot is None:
         raise ApiError(404, "not_found", "User not found.")
