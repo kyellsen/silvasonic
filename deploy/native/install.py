@@ -1793,6 +1793,8 @@ def _cmd_install_unlocked(
     if not dry_run:
         _unpack_release(root, release_id, manifest, files)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
+        # Verify systemd is reachable before switching symlinks or modifying /etc/.
+        _list_active_recorder_units()
 
     if current_before is not None and current_before != release_id:
         actions.append(f"switch previous -> releases/{current_before}")
@@ -1829,6 +1831,7 @@ def _cmd_install_unlocked(
 
     try:
         apply_host_files(root, env, owner, dry_run=False, actions=actions)
+        active_units = _list_active_recorder_units()
     except InstallerError as exc:
         rolled_back = False
         rollback_error: str | None = None
@@ -1863,7 +1866,6 @@ def _cmd_install_unlocked(
             },
         ) from exc
 
-    active_units = _list_active_recorder_units()
     attempted, failure = _restart_recorders_rolling(
         root,
         env,
