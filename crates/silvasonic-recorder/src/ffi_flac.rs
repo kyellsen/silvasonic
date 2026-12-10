@@ -249,14 +249,16 @@ extern "C" fn encoder_tell_cb(
 pub struct FlacEncoder {
     encoder: *mut FlacStreamEncoder,
     metadata: *mut FlacStreamMetadata,
-    sink: Box<FlacWriteSink>,
+    /// Heap-allocated callback state owned as a raw pointer (`Box::into_raw`) so
+    /// no live `Box` (`noalias`) coexists with libFLAC's `client_data` pointer (rev1-F5).
+    sink: *mut FlacWriteSink,
     channels: u32,
     frames_written: u64,
     finished: bool,
 }
 
-// SAFETY: `FlacEncoder` owns its `libFLAC` pointers and heap-pinned `FlacWriteSink`
-// exclusively and is only used from one thread at a time (never shared via `&self`).
+// SAFETY: `FlacEncoder` owns its `libFLAC` pointers and heap-allocated `FlacWriteSink`
+// exclusively (`WriteSeek: Send`) and is only used from one thread at a time.
 unsafe impl Send for FlacEncoder {}
 
 impl FlacEncoder {
@@ -299,20 +301,22 @@ impl FlacEncoder {
         total_samples_estimate: u64,
         tags: &[(&str, &str)],
     ) -> Result<Self, String> {
-        let mut sink = Box::new(FlacWriteSink {
+        let sink_ptr: *mut FlacWriteSink = Box::into_raw(Box::new(FlacWriteSink {
             writer,
             last_io_error: None,
-        });
+        }));
 
         // SAFETY: libFLAC C API called with valid pointers and checked return codes.
+        // `sink_ptr` is kept strictly as a raw pointer (never re-boxed until Drop/error
+        // after `FLAC__stream_encoder_delete`) so no `Box` aliasing UB can occur.
         unsafe {
             let encoder = FLAC__stream_encoder_new();
             if encoder.is_null() {
+                drop(Box::from_raw(sink_ptr));
                 return Err("FLAC__stream_encoder_new returned null".to_string());
             }
 
             let mut metadata = ptr::null_mut();
-            let sink_ptr: *mut FlacWriteSink = &mut *sink;
 
             let mut setup = || -> Result<(), String> {
                 if FLAC__stream_encoder_set_verify(encoder, 0) == 0 {
@@ -402,13 +406,14 @@ impl FlacEncoder {
                 if !metadata.is_null() {
                     FLAC__metadata_object_delete(metadata);
                 }
+                drop(Box::from_raw(sink_ptr));
                 return Err(err);
             }
 
             Ok(Self {
                 encoder,
                 metadata,
-                sink,
+                sink: sink_ptr,
                 channels,
                 frames_written: 0,
                 finished: false,
@@ -424,11 +429,12 @@ impl FlacEncoder {
         let ch = self.channels as usize;
         debug_assert_eq!(samples.len() % ch, 0);
         let frames = (samples.len() / ch) as c_uint;
-        // SAFETY: `samples` holds `frames * channels` initialized `i32` values.
+        // SAFETY: `samples` holds `frames * channels` initialized `i32` values;
+        // `self.sink` is accessed only after the synchronous C call returns.
         let ok = unsafe {
             FLAC__stream_encoder_process_interleaved(self.encoder, samples.as_ptr(), frames)
         };
-        if let Some(io_err) = self.sink.last_io_error.take() {
+        if let Some(io_err) = unsafe { (*self.sink).last_io_error.take() } {
             return Err(format!("FLAC write I/O error: {io_err}"));
         }
         if ok == 0 {
@@ -446,9 +452,10 @@ impl FlacEncoder {
     /// Flush encoder, seek back to finalize `STREAMINFO.total_samples` + MD5, and flush the file.
     pub fn finish(mut self) -> Result<u64, String> {
         self.finished = true;
-        // SAFETY: encoder is initialized and valid; `self.sink` stays alive until after Drop.
+        // SAFETY: encoder is initialized and valid; `self.sink` stays alive until after
+        // `FLAC__stream_encoder_delete` in Drop, and is dereferenced only after C returns.
         let ok = unsafe { FLAC__stream_encoder_finish(self.encoder) };
-        if let Some(io_err) = self.sink.last_io_error.take() {
+        if let Some(io_err) = unsafe { (*self.sink).last_io_error.take() } {
             return Err(format!("FLAC finish I/O error: {io_err}"));
         }
         if ok == 0 {
@@ -459,9 +466,7 @@ impl FlacEncoder {
             };
             return Err(format!("FLAC finish failed: {state}"));
         }
-        self.sink
-            .writer
-            .flush()
+        unsafe { (*self.sink).writer.flush() }
             .map_err(|e| format!("FLAC finish flush failed: {e}"))?;
         Ok(self.frames_written)
     }
@@ -473,7 +478,7 @@ impl FlacEncoder {
 
 impl Drop for FlacEncoder {
     fn drop(&mut self) {
-        // SAFETY: delete encoder before deleting metadata block that it references.
+        // SAFETY: finish and delete encoder BEFORE deleting metadata and freeing `self.sink`.
         unsafe {
             if !self.finished {
                 let _ = FLAC__stream_encoder_finish(self.encoder);
@@ -481,6 +486,10 @@ impl Drop for FlacEncoder {
             FLAC__stream_encoder_delete(self.encoder);
             if !self.metadata.is_null() {
                 FLAC__metadata_object_delete(self.metadata);
+            }
+            if !self.sink.is_null() {
+                drop(Box::from_raw(self.sink));
+                self.sink = ptr::null_mut();
             }
         }
     }
