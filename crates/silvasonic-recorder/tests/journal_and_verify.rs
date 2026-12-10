@@ -994,3 +994,103 @@ fn r4_f1_concurrent_reconcile_and_last_run_completion_never_duplicates_journal_l
     assert_eq!(v.journal_entries_checked, 3);
     assert_eq!(v.unjournaled_files, 0);
 }
+
+#[test]
+fn r4_f2_utc_midnight_rollover_completes_previous_day_run_after_new_run_writes_today() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("midnight-ws");
+    setup_workspace(&ws);
+
+    // Day -2 (older run, must NEVER be read).
+    let stem_old = "2026-12-08T12-00-00Z_1s_aaaa0000_00000000";
+    let p_old = ws.join(format!("data/raw/{stem_old}.flac"));
+    write_valid_flac(&p_old, 48_000, 1, 48_000, "2026-12-08T12:00:00Z");
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem_old.to_string(),
+            run_id: "aaaa0000".to_string(),
+            sequence: 0,
+            started_at: "2026-12-08T12:00:00Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p_old, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    // Day -1 (yesterday): beef0001 seq 0 journaled, seq 1 promoted right before power cut.
+    let stem0 = "2026-12-09T23-59-58Z_1s_beef0001_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 48_000, "2026-12-09T23:59:58Z");
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "beef0001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T23:59:58Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p0, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let stem1 = "2026-12-09T23-59-59Z_1s_beef0001_00000001";
+    let p1 = ws.join(format!("data/raw/{stem1}.flac"));
+    write_valid_flac(&p1, 48_000, 1, 48_000, "2026-12-09T23:59:59Z");
+
+    // Day 0 (today): new run cafe0002 already promoted segment 0 into today's journal file
+    // before deprioritized silva-journal-chk ran.
+    let stem_new = "2026-12-10T00-00-02Z_1s_cafe0002_00000000";
+    let p_new = ws.join(format!("data/raw/{stem_new}.flac"));
+    write_valid_flac(&p_new, 48_000, 1, 48_000, "2026-12-10T00:00:02Z");
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem_new.to_string(),
+            run_id: "cafe0002".to_string(),
+            sequence: 0,
+            started_at: "2026-12-10T00:00:02Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p_new, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let counts = JournalOpenCounts::default();
+    let report =
+        complete_last_run_journal_counted(&ws, Some("cafe0002"), None, Some(&counts)).unwrap();
+    assert_eq!(
+        report.added, 1,
+        "Finding 2: must complete yesterday's beef0001 seq 1 even after cafe0002 wrote today's journal"
+    );
+    assert!(
+        counts.journal_reads() <= 2,
+        "Finding 2: must stay O(1) (at most today + single preceding day), got {}",
+        counts.journal_reads()
+    );
+    assert_eq!(counts.audio_opens(), 1);
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty(),
+        "Finding 2: verify must pass after midnight rollover completion: {v:#?}"
+    );
+    assert_eq!(v.journal_entries_checked, 4);
+    assert_eq!(v.unjournaled_files, 0);
+}
