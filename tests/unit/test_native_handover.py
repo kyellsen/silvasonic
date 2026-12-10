@@ -2557,3 +2557,174 @@ class TestNativeHandover:
         seen = json.loads(proc.stdout)
         assert seen["XDG_RUNTIME_DIR"] == "/run/user/1000"
         assert seen["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
+
+    def test_o2_root_refuses_untrusted_script_or_config_and_readme_stages_in_root_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """O-2 (repro r4): README stages in root-owned dir with -I; root refuses unsafe paths."""
+        # 1. README holds no `sudo python3 /tmp/` (or `-I /tmp/`), stages via `sudo install`
+        #    (`-d -m 0700` and `-m 0644`), and runs `sudo python3 -I`.
+        readme = (_ROOT / "deploy" / "native" / "README.md").read_text(encoding="utf-8")
+        assert "sudo python3 /tmp/" not in readme
+        assert "sudo python3 -I /tmp/" not in readme
+        assert "sudo install -d -m 0700" in readme
+        assert "sudo install -m 0644" in readme
+        assert "sudo python3 -I " in readme
+
+        # 2. Repro r4 turned around: running with `python3 -I` ignores a planted /tmp/argparse.py.
+        fake_tmp = tmp_path / "fake-tmp"
+        fake_tmp.mkdir()
+        (fake_tmp / "handover.py").write_bytes(_HANDOVER_SCRIPT.read_bytes())
+        marker = tmp_path / "pwned"
+        (fake_tmp / "argparse.py").write_text(
+            f"open({str(marker)!r}, 'w').write('pwned')\nraise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", str(fake_tmp / "handover.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={k: v for k, v in os.environ.items() if not k.startswith("PYTHON")},
+        )
+        assert proc.returncode == 0
+        assert not marker.exists()
+
+        # 3. Running as root refuses non-root-writable handover.py, --install-script, --config.
+        h = _HandoverHarness(tmp_path / "root-check")
+        try:
+            real_stat = os.stat
+            real_lstat = os.lstat
+
+            def _make_fake_stat(
+                overrides: dict[str, tuple[int, int]],
+            ) -> Any:
+                def _stat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                    res = real_stat(p, *args, **kwargs)
+                    if not isinstance(p, int):
+                        key = os.path.normpath(os.fspath(p))
+                        if key in overrides:
+                            uid, mode = overrides[key]
+                            lst = list(res)
+                            lst[stat.ST_UID] = uid
+                            lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                            return os.stat_result(lst)
+                    return res
+
+                return _stat
+
+            script_path = os.path.normpath(str(Path(handover.__file__).resolve()))
+            script_dir = os.path.normpath(str(Path(handover.__file__).resolve().parent))
+            inst_path = os.path.normpath(
+                str((_ROOT / "deploy" / "native" / "install.py").resolve())
+            )
+            inst_dir = os.path.normpath(
+                str((_ROOT / "deploy" / "native" / "install.py").resolve().parent)
+            )
+            cfg_path = os.path.normpath(str(h.config_src.resolve()))
+            cfg_dir = os.path.normpath(str(h.config_src.resolve().parent))
+
+            # Case A: handover.py owned by non-root (uid 1000) -> refused.
+            with monkeypatch.context() as mp:
+                mp.setattr(handover.os, "geteuid", lambda: 0)
+                code_a = handover.main(
+                    [
+                        "--root",
+                        str(h.root),
+                        "--api-url",
+                        h.api.url,
+                        "--data-root",
+                        h.data_root_host,
+                        "--install-script",
+                        inst_path,
+                        "check",
+                        "--microphone",
+                        h.mic_id,
+                        "--config",
+                        cfg_path,
+                    ]
+                )
+            out_a = json.loads(capsys.readouterr().out)
+            assert code_a == handover.EXIT_PRECONDITION
+            assert out_a["ok"] is False
+            assert out_a["failed_step"] == "preconditions"
+            assert "sudo install -d -m 0700" in out_a["error"]
+
+            # Case B: handover.py root-owned in 0700 dir, --install-script in 01777 -> refused.
+            with monkeypatch.context() as mp:
+                mp.setattr(handover.os, "geteuid", lambda: 0)
+                fake_inst_dir = tmp_path / "world-tmp"
+                fake_inst_dir.mkdir()
+                fake_inst = fake_inst_dir / "install.py"
+                fake_inst.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+                overrides_b = {
+                    script_path: (0, 0o644),
+                    script_dir: (0, 0o700),
+                    os.path.normpath(str(fake_inst)): (0, 0o644),
+                    os.path.normpath(str(fake_inst_dir)): (0, 0o1777),
+                    cfg_path: (0, 0o644),
+                    cfg_dir: (0, 0o700),
+                }
+                mp.setattr(handover.os, "stat", _make_fake_stat(overrides_b))
+                mp.setattr(handover.os, "lstat", _make_fake_stat(overrides_b))
+                code_b = handover.main(
+                    [
+                        "--root",
+                        str(h.root),
+                        "--api-url",
+                        h.api.url,
+                        "--data-root",
+                        h.data_root_host,
+                        "--install-script",
+                        str(fake_inst),
+                        "check",
+                        "--microphone",
+                        h.mic_id,
+                        "--config",
+                        cfg_path,
+                    ]
+                )
+            out_b = json.loads(capsys.readouterr().out)
+            assert code_b == handover.EXIT_PRECONDITION
+            assert out_b["ok"] is False
+            assert "--install-script" in out_b["error"]
+
+            # Case C: scripts root-owned in 0700 dir, --config owned by uid 1000 -> refused.
+            with monkeypatch.context() as mp:
+                mp.setattr(handover.os, "geteuid", lambda: 0)
+                overrides_c = {
+                    script_path: (0, 0o644),
+                    script_dir: (0, 0o700),
+                    inst_path: (0, 0o644),
+                    inst_dir: (0, 0o700),
+                    cfg_path: (1000, 0o644),
+                    cfg_dir: (0, 0o700),
+                }
+                mp.setattr(handover.os, "stat", _make_fake_stat(overrides_c))
+                mp.setattr(handover.os, "lstat", _make_fake_stat(overrides_c))
+                code_c = handover.main(
+                    [
+                        "--root",
+                        str(h.root),
+                        "--api-url",
+                        h.api.url,
+                        "--data-root",
+                        h.data_root_host,
+                        "--install-script",
+                        inst_path,
+                        "check",
+                        "--microphone",
+                        h.mic_id,
+                        "--config",
+                        cfg_path,
+                    ]
+                )
+            out_c = json.loads(capsys.readouterr().out)
+            assert code_c == handover.EXIT_PRECONDITION
+            assert out_c["ok"] is False
+            assert "--config" in out_c["error"]
+
+            # Sanity: real_lstat untouched.
+            assert real_lstat(h.config_src).st_size > 0
+        finally:
+            h.close()

@@ -2548,3 +2548,63 @@ class TestNativeAcceptRecorder:
         )
         assert res_rm["name"] == "fault_config_remove"
         assert target4.config_path.is_file()
+
+    def test_o2_root_refuses_non_root_writable_script_or_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """O-2: accept_recorder.py run as root refuses unsafe script, dir, or --config."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_o2", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env = _FakeStationEnv(tmp_path)
+        script_path = os.path.normpath(str(Path(accept_mod.__file__).resolve()))
+        script_dir = os.path.normpath(str(Path(accept_mod.__file__).resolve().parent))
+        cfg_path = os.path.normpath(str(env.config_file.resolve()))
+        cfg_dir = os.path.normpath(str(env.config_file.resolve().parent))
+        real_stat = os.stat
+
+        def _fake_stat(overrides: dict[str, tuple[int, int]]) -> Any:
+            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                res = real_stat(p, *args, **kwargs)
+                if not isinstance(p, int):
+                    key = os.path.normpath(os.fspath(p))
+                    if key in overrides:
+                        uid, mode = overrides[key]
+                        lst = list(res)
+                        lst[stat.ST_UID] = uid
+                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                        return os.stat_result(lst)
+                return res
+
+            return _inner
+
+        # 1. Script owned by non-root while running as root -> refused before any checks.
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            code1 = accept_mod.main(["--root", str(env.root), "--window", "0"])
+        out1 = json.loads(capsys.readouterr().out)
+        assert code1 == 1
+        assert out1["ok"] is False
+        assert "sudo install -d -m 0700" in out1["error"]
+
+        # 2. Script root-owned in 0700 dir, --config owned by non-root -> refused.
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            ov = {
+                script_path: (0, 0o644),
+                script_dir: (0, 0o700),
+                cfg_path: (1000, 0o644),
+                cfg_dir: (0, 0o700),
+            }
+            mp.setattr(accept_mod.os, "stat", _fake_stat(ov))
+            mp.setattr(accept_mod.os, "lstat", _fake_stat(ov))
+            code2 = accept_mod.main(
+                ["--root", str(env.root), "--window", "0", "--config", str(env.config_file)]
+            )
+        out2 = json.loads(capsys.readouterr().out)
+        assert code2 == 1
+        assert out2["ok"] is False
+        assert "--config" in out2["error"]
