@@ -30,6 +30,7 @@ from silvasonic.api.auth.crypto import (
     verify_password_sync,
 )
 from silvasonic.api.auth.policy import (
+    ASSIGNABLE_ROLES,
     ROLE_RANK,
     SAFE_METHODS,
     UNSAFE_METHODS,
@@ -96,6 +97,7 @@ __all__ = [
     "ARGON2_PARALLELISM",
     "ARGON2_SALT_LEN",
     "ARGON2_TIME_COST",
+    "ASSIGNABLE_ROLES",
     "AUDIT_LOG_MAX_AGE",
     "AUDIT_LOG_MAX_ROWS",
     "COMMON_PASSWORDS",

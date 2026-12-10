@@ -18,7 +18,13 @@ from pathlib import Path
 
 import structlog
 from silvasonic.api.auth.crypto import API_TOKEN_PREFIX, generate_api_token, hash_token
-from silvasonic.api.auth.policy import VALID_TOKEN_SCOPES, Principal, min_role, role_allows
+from silvasonic.api.auth.policy import (
+    ASSIGNABLE_ROLES,
+    VALID_TOKEN_SCOPES,
+    Principal,
+    min_role,
+    role_allows,
+)
 from silvasonic.api.auth.sessions import LAST_USED_TOUCH_INTERVAL
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError, invalid_parameter
@@ -61,6 +67,12 @@ def create_personal_token(
 ) -> tuple[ApiToken, str]:
     """Stage a new personal API token for *owner* and return ``(row, raw_secret)``."""
     ts = now or datetime.now(UTC)
+    if role not in ASSIGNABLE_ROLES:
+        raise invalid_parameter(
+            "/role",
+            "invalid_value",
+            f"Token role must be one of {sorted(ASSIGNABLE_ROLES)}.",
+        )
     if not role_allows(owner.role, role):
         raise ApiError(
             403,

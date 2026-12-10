@@ -33,6 +33,9 @@ ROLE_RANK: dict[str, int] = {
     "admin": 3,
 }
 
+#: Roles that may be assigned to user accounts and API tokens (excludes ``public``).
+ASSIGNABLE_ROLES: frozenset[str] = frozenset(role for role in ROLE_RANK if role != "public")
+
 
 def role_allows(actual: str, required: str) -> bool:
     """Return ``True`` if *actual* role satisfies *required* role."""
