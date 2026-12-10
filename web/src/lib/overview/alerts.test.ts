@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
-import { hasCriticalAlert, topOpenAlerts } from "./alerts.ts";
+import { hasCriticalAlert, highestAlertSeverity, topOpenAlerts } from "./alerts.ts";
 
 function alert(
   id: string,
@@ -76,5 +76,33 @@ describe("hasCriticalAlert", () => {
         alert("c1", "critical", "2026-12-05T17:00:00Z"),
       ]),
     ).toBe(true);
+  });
+});
+
+describe("highestAlertSeverity", () => {
+  it("returns null for empty lists, else the highest severity present", () => {
+    expect(highestAlertSeverity([])).toBeNull();
+    expect(highestAlertSeverity([alert("i1", "info", "2026-12-05T18:00:00Z")])).toBe("info");
+    expect(
+      highestAlertSeverity([
+        {
+          ...alert("u1", "info", "2026-12-05T18:00:00Z"),
+          severity: "notice" as Schemas["Alert"]["severity"],
+        },
+      ]),
+    ).toBe("info");
+    expect(
+      highestAlertSeverity([
+        alert("i1", "info", "2026-12-05T18:10:00Z"),
+        alert("w1", "warning", "2026-12-05T18:00:00Z"),
+      ]),
+    ).toBe("warning");
+    expect(
+      highestAlertSeverity([
+        alert("i1", "info", "2026-12-05T18:10:00Z"),
+        alert("w1", "warning", "2026-12-05T18:05:00Z"),
+        alert("c1", "critical", "2026-12-05T18:00:00Z"),
+      ]),
+    ).toBe("critical");
   });
 });

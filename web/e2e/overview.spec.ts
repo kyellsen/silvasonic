@@ -1057,3 +1057,32 @@ test("bell badge recovers with overview after unreachable and updates when new a
     "critical",
   );
 });
+
+test("an info-only alert strip stays neutral instead of styling as a warning", async ({ page }) => {
+  await playBack(page, {
+    ...reported,
+    "/alerts": {
+      items: [
+        {
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfd",
+          code: "update.available",
+          severity: "info",
+          state: "active",
+          subject: null,
+          params: {},
+          raised_at: "2026-12-05T18:30:00Z",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/");
+
+  const strip = page.getByTestId("overview-alerts");
+  await expect(strip).toBeVisible();
+  await expect(strip).toHaveAttribute("data-severity", "info");
+  await expect(strip.locator("h2 [data-tone]")).toHaveAttribute("data-tone", "neutral");
+  await expect(
+    page.getByTestId("overview-alerts-list").getByRole("listitem").first().locator("[data-tone]"),
+  ).toHaveAttribute("data-tone", "neutral");
+});
