@@ -30,13 +30,23 @@ ArtifactKind = Literal[
     "other",
 ]
 
-#: Semantic version without '+build' metadata for ReleaseManifest.version (B-5a, B-8).
-#: Uses ASCII [0-9] rather than \d for Python/Rust/ECMA-262 JSON Schema parity.
-RELEASE_VERSION_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$"
+#: SemVer 2.0.0 building blocks (ASCII [0-9], no lookarounds for Python/Rust/ECMA-262 parity).
+_SEMVER_NUMERIC = r"(?:0|[1-9][0-9]*)"
+_SEMVER_PRERELEASE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER_BUILD_ID = r"[0-9A-Za-z-]+"
 
-#: Semantic version string (MAJOR.MINOR.PATCH with optional pre-release/build metadata).
-#: Uses ASCII [0-9] rather than \d for Python/Rust/ECMA-262 JSON Schema parity.
-SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+#: Strict SemVer 2.0.0 without '+build' metadata for ReleaseManifest.version (B-5a, B-8).
+RELEASE_VERSION_PATTERN = (
+    rf"^{_SEMVER_NUMERIC}\.{_SEMVER_NUMERIC}\.{_SEMVER_NUMERIC}"
+    rf"(?:-{_SEMVER_PRERELEASE_ID}(?:\.{_SEMVER_PRERELEASE_ID})*)?$"
+)
+
+#: Strict SemVer 2.0.0 string (MAJOR.MINOR.PATCH with optional pre-release/build metadata).
+SEMVER_PATTERN = (
+    rf"^{_SEMVER_NUMERIC}\.{_SEMVER_NUMERIC}\.{_SEMVER_NUMERIC}"
+    rf"(?:-{_SEMVER_PRERELEASE_ID}(?:\.{_SEMVER_PRERELEASE_ID})*)?"
+    rf"(?:\+{_SEMVER_BUILD_ID}(?:\.{_SEMVER_BUILD_ID})*)?$"
+)
 
 #: Full 40-character lowercase Git commit SHA-1.
 COMMIT_SHA_PATTERN = r"^[0-9a-f]{40}$"
