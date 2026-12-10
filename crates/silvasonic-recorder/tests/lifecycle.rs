@@ -3647,3 +3647,371 @@ fn r11_5_reload_to_different_workspace_rescues_orphans_and_updates_status_while_
         "R11.5: same-workspace reload must perform ZERO directory listings"
     );
 }
+
+#[test]
+fn f1_config_reload_during_promotion_stall_keeps_recording_and_promotes_both_runs() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::durable::init_workspace;
+    use silvasonic_recorder::verify::verify_paths;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F1R1";
+    let serial = "00000000F1R1";
+    create_fake_usb_card(&sysfs, 0, "1-6.1", "0869", "0389", Some(serial));
+
+    let ws_name = "f1-reload-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    fs::write(&block_file, "hold").unwrap();
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "1500")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let wait_entered = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_entered && !entered_file.exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        entered_file.exists(),
+        "F1: mover must enter blocked fsync on run 1 seg 0"
+    );
+
+    let run1_id = fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.split('_').next().map(str::to_string)
+        })
+        .expect("run 1 .part.flac must exist in .buffer/raw");
+
+    // Trigger config reload while fsync is still blocked.
+    cfg["revision"] = json!(2);
+    cfg["processing"]["gain_db"] = json!(6.0);
+    write_atomic_json(&cfg_path, &cfg);
+
+    // Within 2 s: process must NOT exit, revision 2 must be recording, and .buffer/raw/
+    // must hold a file of the new run_id.
+    let reload_deadline = Instant::now() + Duration::from_secs(2);
+    let mut run2_id: Option<String> = None;
+    while Instant::now() < reload_deadline {
+        if let Some(ex) = proc1.try_wait() {
+            let _ = fs::remove_file(&block_file);
+            panic!("F1: config reload during promotion stall exited process with {ex:?}");
+        }
+        let rev_ok = read_status(&runtime, id)
+            .and_then(|d| d.recorder)
+            .is_some_and(|r| r.state == RecorderState::Recording && r.config_revision == Some(2));
+        if let Some(r2) = fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .find_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let rid = n.split('_').next()?.to_string();
+                if rid != run1_id && !n.starts_with('.') {
+                    Some(rid)
+                } else {
+                    None
+                }
+            })
+        {
+            if rev_ok {
+                run2_id = Some(r2);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    if let Some(ex) = proc1.try_wait() {
+        let _ = fs::remove_file(&block_file);
+        panic!("F1: config reload during promotion stall exited process with {ex:?}");
+    }
+    let run2_id = run2_id.unwrap_or_else(|| {
+        let _ = fs::remove_file(&block_file);
+        let buf: Vec<String> = fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        panic!(
+            "F1: within 2 s of reload during stall, .buffer/raw/ must hold a file of new run (run1={run1_id}, buf={buf:?})"
+        );
+    });
+
+    // Release fsync -> both runs must promote completely, then SIGTERM exits cleanly.
+    let _ = fs::remove_file(&block_file);
+    let promote_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < promote_deadline {
+        let data_names: Vec<String> = fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let has_r1 = data_names
+            .iter()
+            .any(|n| n.contains(&format!("_{run1_id}_")));
+        let has_r2 = data_names
+            .iter()
+            .any(|n| n.contains(&format!("_{run2_id}_")));
+        if has_r1 && has_r2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    proc1.send_sigterm();
+    let exit_status = proc1
+        .wait_with_timeout(Duration::from_secs(3))
+        .expect("F1: clean SIGTERM exit after unblocking");
+    assert_eq!(exit_status.code(), Some(0));
+
+    let buf_left: Vec<String> = fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        buf_left.is_empty(),
+        "F1: .buffer/raw/ must be empty after release and clean exit, got {buf_left:?}"
+    );
+    let mut data_names: Vec<String> = fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    data_names.sort();
+    let r1_count = data_names
+        .iter()
+        .filter(|n| n.contains(&format!("_{run1_id}_")))
+        .count();
+    let r2_count = data_names
+        .iter()
+        .filter(|n| n.contains(&format!("_{run2_id}_")))
+        .count();
+    assert!(
+        r1_count >= 1 && r2_count >= 1,
+        "F1: both run1 ({run1_id}, count={r1_count}) and run2 ({run2_id}, count={r2_count}) must be in data/raw/: {data_names:?}"
+    );
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+        "F1: verify must pass with 0 unjournaled files after reload-through-stall: {v:#?}"
+    );
+}
+
+#[test]
+fn f1_unplug_during_promotion_stall_reaches_standby_and_replug_resumes_cleanly() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::durable::init_workspace;
+    use silvasonic_recorder::verify::verify_paths;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000F1U1";
+    let serial = "00000000F1U1";
+    create_fake_usb_card(&sysfs, 0, "1-6.2", "0869", "0389", Some(serial));
+
+    let ws_name = "f1-unplug-ws";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    fs::write(&block_file, "hold").unwrap();
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "1500")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let wait_entered = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_entered && !entered_file.exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        entered_file.exists(),
+        "F1: mover must enter blocked fsync on run 1 seg 0"
+    );
+    let run1_id = fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.split('_').next().map(str::to_string)
+        })
+        .expect("run 1 .part.flac must exist in .buffer/raw");
+
+    // Unplug USB mic while fsync is blocked: must enter Standby(DeviceMissing), NOT exit 12.
+    remove_fake_usb_card(&sysfs, 0, "1-6.2");
+    let unplug_deadline = Instant::now() + Duration::from_secs(2);
+    let mut reached_standby = false;
+    while Instant::now() < unplug_deadline {
+        if let Some(ex) = proc1.try_wait() {
+            let _ = fs::remove_file(&block_file);
+            let st = read_status(&runtime, id);
+            panic!("F1: unplug during promotion stall exited with {ex:?} (status={st:#?})");
+        }
+        if read_status(&runtime, id)
+            .and_then(|d| d.recorder)
+            .is_some_and(|r| {
+                r.state == RecorderState::Standby
+                    && r.reason == Some(RecorderStatusReason::DeviceMissing)
+            })
+        {
+            reached_standby = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        reached_standby,
+        "F1: unplug during promotion stall must reach standby(device_missing) within 2 s; status={:#?}",
+        read_status(&runtime, id)
+    );
+    assert!(
+        proc1.try_wait().is_none(),
+        "F1: process must remain alive in standby(device_missing)"
+    );
+
+    // Replug mic while fsync is STILL blocked: must start recording run 2 within 2 s without
+    // interfering with run 1's queued files.
+    create_fake_usb_card(&sysfs, 0, "1-6.2", "0869", "0389", Some(serial));
+    let replug_deadline = Instant::now() + Duration::from_secs(2);
+    let mut run2_id: Option<String> = None;
+    while Instant::now() < replug_deadline {
+        if let Some(ex) = proc1.try_wait() {
+            let _ = fs::remove_file(&block_file);
+            panic!("F1: replug during promotion stall exited with {ex:?}");
+        }
+        let rec_ok = read_status(&runtime, id)
+            .and_then(|d| d.recorder)
+            .is_some_and(|r| r.state == RecorderState::Recording);
+        if let Some(r2) = fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .flatten()
+            .find_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let rid = n.split('_').next()?.to_string();
+                if rid != run1_id && !n.starts_with('.') {
+                    Some(rid)
+                } else {
+                    None
+                }
+            })
+        {
+            if rec_ok {
+                run2_id = Some(r2);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let run2_id = run2_id.unwrap_or_else(|| {
+        let _ = fs::remove_file(&block_file);
+        panic!("F1: replug during promotion stall must start recording new run within 2 s");
+    });
+
+    // Release fsync -> both runs promote once into data/raw/.
+    let _ = fs::remove_file(&block_file);
+    let promote_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < promote_deadline {
+        let data_names: Vec<String> = fs::read_dir(ws.join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let has_r1 = data_names
+            .iter()
+            .any(|n| n.contains(&format!("_{run1_id}_")));
+        let has_r2 = data_names
+            .iter()
+            .any(|n| n.contains(&format!("_{run2_id}_")));
+        if has_r1 && has_r2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    proc1.send_sigterm();
+    let exit_status = proc1
+        .wait_with_timeout(Duration::from_secs(3))
+        .expect("F1: clean SIGTERM exit after unplug/replug");
+    assert_eq!(exit_status.code(), Some(0));
+
+    let buf_left: Vec<String> = fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        buf_left.is_empty(),
+        "F1: .buffer/raw/ must be empty after release and clean exit, got {buf_left:?}"
+    );
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+        "F1: verify must pass with 0 unjournaled files after unplug/replug through stall: {v:#?}"
+    );
+}
