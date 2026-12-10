@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import structlog.testing
+from silvasonic.api import recover_admin
 from silvasonic.api.auth import setup as auth_setup
 from silvasonic.api.auth.crypto import hash_password, verify_password
 from silvasonic.api.auth.sessions import verify_session
@@ -511,3 +512,66 @@ class TestStationClaimAndRace:
         finally:
             con.close()
         assert recordings_after == recordings_before
+
+    async def test_claim_rejects_rotated_setup_code_after_hashing_and_preserves_new_code(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Rotating setup.code while claim_station hashes must reject the old code (R2-F9)."""
+        db_path, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        old_code = create_setup_code_file(code_path)
+        rotated_code: list[str] = []
+
+        real_hash = auth_setup.hash_password
+
+        async def _hash_and_rotate(password: str) -> str:
+            digest = await real_hash(password)
+            # Operator rotates leaked code while the attacker's Argon2id hash runs.
+            rotated = recover_admin.recover_issue_setup_code(
+                db_path, code_path, replace=True, now=T0
+            )
+            rotated_code.append(rotated.setup_code)
+            return digest
+
+        monkeypatch.setattr(auth_setup, "hash_password", _hash_and_rotate)
+
+        with pytest.raises(ApiError) as exc:
+            await claim_station(
+                writers,
+                setup_code=old_code,
+                setup_code_path=code_path,
+                username="attacker",
+                password="fake-attacker-pass-2026",
+                now=T0,
+            )
+        assert exc.value.status == 401
+        assert exc.value.code == "invalid_credentials"
+
+        assert len(rotated_code) == 1
+        assert code_path.is_file()
+        assert code_path.read_text(encoding="utf-8").strip() == rotated_code[0]
+
+        async with writers() as db:
+            assert await is_setup_required(db) is True
+            failed_rows = (
+                (await db.execute(select(AuditLog).where(AuditLog.action == "setup.failed")))
+                .scalars()
+                .all()
+            )
+            assert len(failed_rows) == 1
+
+        # Restore real hash_password and verify the rotated code still works for the owner.
+        monkeypatch.setattr(auth_setup, "hash_password", real_hash)
+        claimed = await claim_station(
+            writers,
+            setup_code=rotated_code[0],
+            setup_code_path=code_path,
+            username="owner",
+            password="fake-owner-passphrase-2026",
+            now=T0,
+        )
+        assert claimed.user.username == "owner"
+        assert not code_path.exists()
