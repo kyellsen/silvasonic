@@ -21,6 +21,7 @@ import errno
 import os
 import secrets
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -36,11 +37,11 @@ from silvasonic.api.auth.crypto import (
     validate_password_policy,
 )
 from silvasonic.api.auth.sessions import create_session
-from silvasonic.api.localization import STATION_LANGUAGE
+from silvasonic.api.station_settings import apply_station_update, validate_station_update
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError, invalid_parameter
 from silvasonic.core.database.models.auth import AuthSession, SpentSetupCode
-from silvasonic.core.database.models.system import SettingsSection, User
+from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import READ_SNAPSHOT
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas import api as v1
@@ -308,41 +309,6 @@ async def verify_setup_code(
     return constant_time_equal(candidate, expected)
 
 
-async def _apply_station_update(db: AsyncSession, patch: v1.StationUpdate, now: datetime) -> None:
-    """Apply initial ``StationUpdate`` fields to the ``station`` settings row."""
-    if patch.language is not None and patch.language != STATION_LANGUAGE:
-        raise invalid_parameter(
-            "/station/language",
-            "not_allowed",
-            f"Only {STATION_LANGUAGE!r} is supported by this station.",
-        )
-    row = await db.get(SettingsSection, "station")
-    current: dict[str, Any] = dict(row.value) if row is not None else {}
-    if not current.get("id"):
-        current["id"] = str(uuid7())
-    if "name" in patch.model_fields_set and patch.name is not None:
-        current["name"] = patch.name
-    if "location" in patch.model_fields_set:
-        if patch.location is None:
-            current["latitude"] = None
-            current["longitude"] = None
-        else:
-            current["latitude"] = patch.location.latitude
-            current["longitude"] = patch.location.longitude
-    if "timezone" in patch.model_fields_set:
-        current["timezone"] = patch.timezone
-
-    if row is None:
-        current.setdefault("name", "Silvasonic")
-        current.setdefault("latitude", None)
-        current.setdefault("longitude", None)
-        current.setdefault("timezone", None)
-        db.add(SettingsSection(section="station", value=current, updated_at=now))
-    else:
-        row.value = current
-        row.updated_at = now
-
-
 def _delete_setup_code_after_claim(path: Path) -> None:
     """Delete the spent setup code file after the claim transaction committed.
 
@@ -371,7 +337,7 @@ async def claim_station(
     password: str,
     display_name: str | None = None,
     language: str | None = None,
-    station_update: v1.StationUpdate | None = None,
+    station_update: v1.StationUpdate | Mapping[str, Any] | None = None,
     user_agent: str | None = None,
     client_ip: str | None = None,
     request_id: str | None = None,
@@ -422,6 +388,11 @@ async def claim_station(
             "Administrator username must be between 1 and 64 characters.",
         )
     validate_password_policy(password, username=clean_username, pointer="/admin/password")
+    validated_station = (
+        validate_station_update(station_update, pointer_prefix="/station")
+        if station_update is not None
+        else None
+    )
 
     # 2. Hash off the event loop and outside any SQLite write lock.
     password_hash = await hash_password(password)
@@ -497,8 +468,14 @@ async def claim_station(
                 now=ts,
             )
 
-            if station_update is not None:
-                await _apply_station_update(db, station_update, ts)
+            if validated_station is not None:
+                await apply_station_update(
+                    db,
+                    validated_station,
+                    create_if_missing=True,
+                    now=ts,
+                    pointer_prefix="/station",
+                )
 
             db.add(SpentSetupCode(code_hash=hash_token(expected_now), spent_at=ts))
 

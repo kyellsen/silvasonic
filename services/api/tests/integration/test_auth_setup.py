@@ -34,7 +34,7 @@ from silvasonic.api.settings import ApiSettings
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database import migrate as migration_step
-from silvasonic.core.database.models.auth import AuditLog
+from silvasonic.core.database.models.auth import AuditLog, AuthSession, SpentSetupCode
 from silvasonic.core.database.models.system import SettingsSection, User
 from silvasonic.core.database.schema import migrate, migrations
 from silvasonic.core.database.session import create_station_engine
@@ -864,3 +864,77 @@ class TestStationClaimAndRace:
                 assert matching[0].get("path") == (str(path) if path is not None else None)
                 if expected_error is not None:
                     assert matching[0].get("error") == expected_error
+
+    @pytest.mark.parametrize(
+        ("station_payload", "expected_pointer", "expected_code"),
+        [
+            (v1.StationUpdate(language="de"), "/station/language", "not_allowed"),
+            ({"language": "de"}, "/station/language", "not_allowed"),
+            ({"name": ""}, "/station/name", "too_short"),
+            ({"name": "Garten\nNord"}, "/station/name", "invalid_format"),
+            ({"timezone": "Mars/Olympus"}, "/station/timezone", "unknown_timezone"),
+            (
+                {"location": {"latitude": 91, "longitude": 0}},
+                "/station/location/latitude",
+                "out_of_range",
+            ),
+            (
+                {"location": {"latitude": 0, "longitude": 0, "elevation_m": 312}},
+                "/station/location/elevation_m",
+                "invalid",
+            ),
+            ({"altitude": 3}, "/station/altitude", "invalid"),
+            ({}, "/station", "required"),
+        ],
+        ids=[
+            "model-language",
+            "dict-language",
+            "empty-name",
+            "newline-name",
+            "unknown-zone",
+            "latitude-range",
+            "elevation-not-writable",
+            "unknown-field",
+            "empty-patch",
+        ],
+    )
+    async def test_claim_refuses_invalid_station_update_same_as_patch_and_creates_no_admin(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        station_payload: v1.StationUpdate | dict[str, object],
+        expected_pointer: str,
+        expected_code: str,
+    ) -> None:
+        """Any station patch refused by PATCH /station fails claim identically with no admin."""
+        _, _, writers = db_pair
+        code_path = tmp_path / "setup.code"
+        code = create_setup_code_file(code_path)
+
+        with pytest.raises(ApiError) as exc:
+            await claim_station(
+                writers,
+                setup_code=code,
+                setup_code_path=code_path,
+                username="owner",
+                password="fake-station-reject-pass-1234",
+                station_update=station_payload,
+                now=T0,
+            )
+
+        assert exc.value.status == 422
+        assert exc.value.code == "validation_failed"
+        assert exc.value.errors
+        assert (exc.value.errors[0].pointer, exc.value.errors[0].code) == (
+            expected_pointer,
+            expected_code,
+        )
+
+        # No administrator, session, spent code, audit row or settings section may exist.
+        async with writers() as db:
+            assert (await db.execute(select(User))).scalars().all() == []
+            assert (await db.execute(select(AuthSession))).scalars().all() == []
+            assert (await db.execute(select(SpentSetupCode))).scalars().all() == []
+            assert (await db.execute(select(AuditLog))).scalars().all() == []
+            assert await db.get(SettingsSection, "station") is None
+        assert code_path.is_file()
