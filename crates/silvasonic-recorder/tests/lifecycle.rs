@@ -1,0 +1,869 @@
+//! End-to-end native Recorder lifecycle, config hot-reload, watchdog, flock, exit codes, and CLI tests (R1, R3, N-1..N-10, A-1..A-3).
+
+use serde_json::{json, Value};
+use silvasonic_recorder::contracts::{parse_service_status, RecorderState, RecorderStatusReason};
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_silvasonic-recorder")
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().unwrap().id()
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.0.as_mut().unwrap().try_wait().unwrap()
+    }
+
+    fn wait_with_timeout(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = self.try_wait() {
+                let _ = self.0.take();
+                return Some(status);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+
+    fn send_sigterm(&self) {
+        if let Some(ref c) = self.0 {
+            unsafe {
+                libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn create_fake_usb_card(
+    sysfs_root: &Path,
+    card_idx: u32,
+    bus_path: &str,
+    vendor: &str,
+    product: &str,
+    serial: Option<&str>,
+) {
+    let bus_usb = sysfs_root.join("bus/usb");
+    fs::create_dir_all(&bus_usb).unwrap();
+    let usb_dev = sysfs_root.join("devices/platform/usb1").join(bus_path);
+    let card_dir = usb_dev
+        .join(format!("{bus_path}:1.0"))
+        .join(format!("sound/card{card_idx}"));
+    fs::create_dir_all(&card_dir).unwrap();
+
+    let subsys_link = usb_dev.join("subsystem");
+    if !subsys_link.exists() {
+        symlink(&bus_usb, &subsys_link).unwrap();
+    }
+    fs::write(
+        usb_dev.join("uevent"),
+        "MAJOR=189\nMINOR=2\nDEVTYPE=usb_device\n",
+    )
+    .unwrap();
+    fs::write(usb_dev.join("idVendor"), format!("{vendor}\n")).unwrap();
+    fs::write(usb_dev.join("idProduct"), format!("{product}\n")).unwrap();
+    if let Some(s) = serial {
+        fs::write(usb_dev.join("serial"), format!("{s}\n")).unwrap();
+    }
+
+    let class_sound = sysfs_root.join("class/sound");
+    fs::create_dir_all(&class_sound).unwrap();
+    let link = class_sound.join(format!("card{card_idx}"));
+    let _ = fs::remove_file(&link);
+    symlink(&card_dir, &link).unwrap();
+}
+
+fn remove_fake_usb_card(sysfs_root: &Path, card_idx: u32, bus_path: &str) {
+    let _ = fs::remove_file(sysfs_root.join(format!("class/sound/card{card_idx}")));
+    let _ = fs::remove_dir_all(sysfs_root.join("devices/platform/usb1").join(bus_path));
+}
+
+fn write_atomic_json(path: &Path, val: &Value) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(val).unwrap()).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
+fn read_status(
+    runtime: &Path,
+    instance_id: &str,
+) -> Option<silvasonic_recorder::contracts::ServiceStatusDoc> {
+    let raw = fs::read_to_string(runtime.join(instance_id).join("status.json")).ok()?;
+    parse_service_status(&raw).ok()
+}
+
+fn wait_for_status(
+    runtime: &Path,
+    instance_id: &str,
+    timeout: Duration,
+    pred: impl Fn(&silvasonic_recorder::contracts::ServiceStatusDoc) -> bool,
+) -> silvasonic_recorder::contracts::ServiceStatusDoc {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(doc) = read_status(runtime, instance_id) {
+            if pred(&doc) {
+                return doc;
+            }
+            last = Some(doc);
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    panic!("timed out waiting for status predicate on {instance_id}; last status: {last:#?}");
+}
+
+/// Inspect `/proc/<pid>/fd` + `/proc/<pid>/net/{tcp,tcp6}` to prove the process holds
+/// ZERO TCP sockets (listening or connected) — N-2 / R3.
+fn assert_no_tcp_sockets(pid: u32) {
+    let mut socket_inodes: HashSet<String> = HashSet::new();
+    let fd_dir = format!("/proc/{pid}/fd");
+    if let Ok(rd) = fs::read_dir(&fd_dir) {
+        for entry in rd.flatten() {
+            if let Ok(target) = fs::read_link(entry.path()) {
+                let s = target.to_string_lossy();
+                if let Some(rest) = s.strip_prefix("socket:[") {
+                    if let Some(inode) = rest.strip_suffix(']') {
+                        socket_inodes.insert(inode.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for proc_net in [
+        format!("/proc/{pid}/net/tcp"),
+        format!("/proc/{pid}/net/tcp6"),
+    ] {
+        if let Ok(content) = fs::read_to_string(&proc_net) {
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 10 && socket_inodes.contains(cols[9]) {
+                    panic!("process {pid} owns forbidden TCP socket in {proc_net}: {line}");
+                }
+            }
+        }
+    }
+}
+
+fn make_usb_config(
+    instance_id: &str,
+    revision: u64,
+    workspace_name: &str,
+    serial: &str,
+    gain_db: f64,
+    stall_timeout_s: f64,
+) -> Value {
+    json!({
+        "contract_version": 1,
+        "revision": revision,
+        "instance_id": instance_id,
+        "profile_slug": "ultramic_test",
+        "workspace_name": workspace_name,
+        "device": {
+            "kind": "usb_serial",
+            "usb_vendor_id": "0869",
+            "usb_product_id": "0389",
+            "usb_serial": serial,
+            "alsa_subdevice": 0
+        },
+        "audio": {
+            "sample_rate_hz": 48000,
+            "channels": 1,
+            "sample_format": "S16LE"
+        },
+        "processing": {
+            "gain_db": gain_db
+        },
+        "stream": {
+            "raw_enabled": true,
+            "processed_enabled": true,
+            "segment_duration_s": 1
+        },
+        "output_format": "flac",
+        "flac_compression_level": 1,
+        "heartbeat_interval_s": 1.0,
+        "ring_buffer_s": 5,
+        "stall_timeout_s": stall_timeout_s
+    })
+}
+
+fn drain_notify_messages(sock: &UnixDatagram) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    while let Ok((n, _)) = sock.recv_from(&mut buf) {
+        out.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    out
+}
+
+#[test]
+fn cli_version_prints_compiled_and_library_versions_without_touching_files() {
+    let out = Command::new(bin_path()).arg("--version").output().unwrap();
+    assert!(out.status.success(), "--version failed: {:?}", out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("libasound"), "missing libasound: {stdout}");
+    assert!(stdout.contains("libFLAC"), "missing libFLAC: {stdout}");
+    assert!(stdout.contains("libsoxr"), "missing libsoxr: {stdout}");
+}
+
+#[test]
+fn cli_check_config_accepts_valid_and_refuses_invalid_and_mismatched_instance() {
+    let dir = repo_root().join("contracts/recorder-config/examples");
+    let valid_path = dir.join("valid_ultramic_384.json");
+
+    let ok = Command::new(bin_path())
+        .args([
+            "check-config",
+            "--instance",
+            "0869-0389-00000000CAFE",
+            valid_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "check-config failed: {:?}", ok);
+    let ok_json: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_json["ok"], true);
+
+    // Mismatched instance fails with JSON output
+    let mismatch = Command::new(bin_path())
+        .args([
+            "check-config",
+            "--instance",
+            "wrong-instance",
+            valid_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    let mm_json: Value = serde_json::from_slice(&mismatch.stdout).unwrap();
+    assert_eq!(mm_json["ok"], false);
+
+    // Invalid example fails
+    let invalid_path = dir.join("invalid_missing_output_format.json");
+    let bad = Command::new(bin_path())
+        .args([
+            "check-config",
+            "--instance",
+            "0869-0389-00000000CAFE",
+            invalid_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_json: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false);
+}
+
+#[test]
+fn cli_udev_identify_outputs_env_line_or_silent_stdout_with_stderr_offending_char() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = tmp.path();
+    create_fake_usb_card(sysfs, 0, "1-1.2", "0869", "0389", Some("00000000CAFE"));
+    create_fake_usb_card(sysfs, 1, "1-1.3", "0869", "0389", Some("BAD:SERIAL"));
+
+    let ok = Command::new(bin_path())
+        .arg("udev-identify")
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", sysfs)
+        .env(
+            "DEVPATH",
+            "/devices/platform/usb1/1-1.2/1-1.2:1.0/sound/card0",
+        )
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout).trim(),
+        "SILVASONIC_DEVICE_ID=0869-0389-00000000CAFE"
+    );
+
+    let bad = Command::new(bin_path())
+        .arg("udev-identify")
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", sysfs)
+        .env(
+            "DEVPATH",
+            "/devices/platform/usb1/1-1.3/1-1.3:1.0/sound/card1",
+        )
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(
+        bad.stdout.is_empty(),
+        "refused udev-identify must print nothing to stdout, got: {:?}",
+        String::from_utf8_lossy(&bad.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains(':'),
+        "stderr must name offending char: {stderr}"
+    );
+}
+
+#[test]
+fn r1_config_reject_live_reload_in_process_and_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let instance_id = "0869-0389-00000000CAFE";
+    let serial = "00000000CAFE";
+    create_fake_usb_card(&sysfs, 0, "1-1.2", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{instance_id}.json"));
+    // Start with an invalid config -> must enter standby config_rejected and NOT exit!
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(&cfg_path, r#"{"contract_version": 99}"#).unwrap();
+
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                instance_id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let st_rej = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby
+                && r.reason == Some(RecorderStatusReason::ConfigRejected)
+        })
+    });
+    assert_eq!(st_rej.recorder.as_ref().unwrap().start_count, 1);
+    assert!(
+        proc_guard.try_wait().is_none(),
+        "must not exit on bad config"
+    );
+
+    // Atomically write valid config rev 1 -> recording within 5 s
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(instance_id, 1, "test-mic-r1", serial, 0.0, 10.0),
+    );
+    let st_rec1 = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(1)
+                && r.segments_promoted >= 2
+        })
+    });
+    let promos_before_reload = st_rec1.recorder.as_ref().unwrap().segments_promoted;
+    assert_eq!(st_rec1.recorder.as_ref().unwrap().start_count, 1);
+
+    // Write invalid config while recording -> MUST keep recording on rev 1 with config_rejected
+    fs::write(&cfg_path, r#"{"revision": 2, "instance_id": "wrong-id"}"#).unwrap();
+    let st_bad_reload = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(1)
+                && r.reason == Some(RecorderStatusReason::ConfigRejected)
+        })
+    });
+    assert_eq!(st_bad_reload.recorder.as_ref().unwrap().start_count, 1);
+
+    // Atomically write valid config rev 2 -> re-initialises in SAME process; measure gap!
+    let reload_t0 = Instant::now();
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(instance_id, 2, "test-mic-r1", serial, 6.0, 10.0),
+    );
+    let st_rec2 = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(2)
+                && r.reason.is_none()
+        })
+    });
+    let reload_gap = reload_t0.elapsed();
+    assert!(
+        reload_gap < Duration::from_secs(5),
+        "config reload gap too large: {reload_gap:?}"
+    );
+    assert_eq!(
+        st_rec2.recorder.as_ref().unwrap().start_count,
+        1,
+        "in-process config reload must keep start_count unchanged"
+    );
+    assert!(
+        st_rec2.recorder.as_ref().unwrap().segments_promoted >= promos_before_reload,
+        "A-3: process counters must never reset across in-process re-initialisation"
+    );
+
+    // Wait for at least one segment on rev 2, then remove config file -> standby no_config
+    wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.segments_promoted > promos_before_reload + 1)
+    });
+    fs::remove_file(&cfg_path).unwrap();
+    let st_removed = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::NoConfig)
+        })
+    });
+    assert_eq!(st_removed.recorder.as_ref().unwrap().start_count, 1);
+    assert!(
+        proc_guard.try_wait().is_none(),
+        "must not exit on config removal"
+    );
+
+    // Verify all promoted files and journal lines in workspace!
+    let ws = data_root.join("recorder/test-mic-r1");
+    let verify_out = Command::new(bin_path())
+        .args(["verify", "--format", "flac", ws.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "verify after live reload failed: {}",
+        String::from_utf8_lossy(&verify_out.stdout)
+    );
+
+    // Clean SIGTERM -> exit 0 + stopped(signal)
+    proc_guard.send_sigterm();
+    let exit = proc_guard
+        .wait_with_timeout(Duration::from_secs(5))
+        .expect("process did not exit on SIGTERM");
+    assert_eq!(exit.code(), Some(0));
+    let final_doc = read_status(&runtime, instance_id).unwrap();
+    let final_rec = final_doc.recorder.unwrap();
+    assert_eq!(final_rec.state, RecorderState::Stopped);
+    assert_eq!(final_rec.reason, Some(RecorderStatusReason::Signal));
+}
+
+#[test]
+fn r3_lifecycle_standby_unplug_replug_busy_stall_watchdog_and_no_tcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    // Fake systemd NOTIFY_SOCKET
+    let notify_path = tmp.path().join("notify.sock");
+    let notify_sock = UnixDatagram::bind(&notify_path).unwrap();
+    notify_sock.set_nonblocking(true).unwrap();
+
+    let instance_id = "0869-0389-00000000BEEF";
+    let serial = "00000000BEEF";
+    let cfg_path = data_root.join(format!("config/recorder/{instance_id}.json"));
+    let busy_file = tmp.path().join("busy.flag");
+    let stall_file = tmp.path().join("stall.flag");
+
+    // Start WITHOUT config file and WITHOUT device in sysfs -> standby no_config
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                instance_id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .env("SILVASONIC_RECORDER_TEST_BUSY_FILE", &busy_file)
+            .env("SILVASONIC_RECORDER_TEST_STALL_FILE", &stall_file)
+            .env("NOTIFY_SOCKET", &notify_path)
+            .env("WATCHDOG_USEC", "60000000")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::NoConfig)
+        })
+    });
+    assert_no_tcp_sockets(proc_guard.id());
+
+    let mut msgs = drain_notify_messages(&notify_sock);
+    assert!(
+        msgs.iter().any(|m| m.contains("READY=1")),
+        "expected READY=1 after first standby status, got: {msgs:?}"
+    );
+
+    // Put device in sysfs + create busy flag + write config -> standby device_busy (no exit)
+    create_fake_usb_card(&sysfs, 0, "1-1.4", "0869", "0389", Some(serial));
+    fs::write(&busy_file, "busy").unwrap();
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(instance_id, 1, "test-mic-r3", serial, 0.0, 5.0),
+    );
+    wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby && r.reason == Some(RecorderStatusReason::DeviceBusy)
+        })
+    });
+    assert!(proc_guard.try_wait().is_none(), "device_busy must not exit");
+
+    // Clear busy flag -> starts recording within 5 s and narrows WATCHDOG_USEC to 2 * 5s = 10_000_000
+    fs::remove_file(&busy_file).unwrap();
+    wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 2)
+    });
+    assert_no_tcp_sockets(proc_guard.id());
+
+    msgs.extend(drain_notify_messages(&notify_sock));
+    assert!(
+        msgs.iter().any(|m| m.contains("WATCHDOG_USEC=10000000")),
+        "expected narrowed WATCHDOG_USEC=10000000 while recording, got: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("WATCHDOG=1")),
+        "expected WATCHDOG=1 pings while recording, got: {msgs:?}"
+    );
+
+    // Unplug device from sysfs while recording -> finalises, enters standby device_missing, NO exit
+    remove_fake_usb_card(&sysfs, 0, "1-1.4");
+    wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Standby
+                && r.reason == Some(RecorderStatusReason::DeviceMissing)
+        })
+    });
+    assert!(proc_guard.try_wait().is_none(), "unplug must not exit");
+    msgs.extend(drain_notify_messages(&notify_sock));
+    assert!(
+        msgs.iter().any(|m| m.contains("WATCHDOG_USEC=60000000")),
+        "expected restored WATCHDOG_USEC=60000000 in standby, got: {msgs:?}"
+    );
+
+    // Replug device -> resumes recording within 5 s (same start_count == 1)
+    create_fake_usb_card(&sysfs, 1, "1-1.4", "0869", "0389", Some(serial));
+    let st_replug = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording)
+    });
+    assert_eq!(st_replug.recorder.as_ref().unwrap().start_count, 1);
+
+    // Trigger stall (stall_timeout_s = 5.0) -> finalises open segment, writes stopped(stall), exits 10!
+    fs::write(&stall_file, "stall").unwrap();
+    let exit = proc_guard
+        .wait_with_timeout(Duration::from_secs(10))
+        .expect("process did not exit on stall");
+    assert_eq!(exit.code(), Some(10), "stall must exit with code 10");
+
+    let final_doc = read_status(&runtime, instance_id).unwrap();
+    let final_rec = final_doc.recorder.unwrap();
+    assert_eq!(final_rec.state, RecorderState::Stopped);
+    assert_eq!(final_rec.reason, Some(RecorderStatusReason::Stall));
+}
+
+#[test]
+fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    // Exit 2: bad CLI usage
+    let bad_cli = Command::new(bin_path())
+        .arg("unknown-cmd")
+        .output()
+        .unwrap();
+    assert_eq!(bad_cli.status.code(), Some(2));
+
+    // Exit 2: invalid --instance
+    let bad_inst = Command::new(bin_path())
+        .args(["run", "--instance", "../bad", "--config", "/tmp/none.json"])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .output()
+        .unwrap();
+    assert_eq!(bad_inst.status.code(), Some(2));
+
+    // Start valid instance 1 holding flock on workspace `shared-ws`
+    let id1 = "0869-0389-000000001111";
+    let id2 = "0869-0389-000000002222";
+    create_fake_usb_card(&sysfs, 0, "1-2.1", "0869", "0389", Some("000000001111"));
+    create_fake_usb_card(&sysfs, 1, "1-2.2", "0869", "0389", Some("000000002222"));
+
+    let cfg1 = data_root.join(format!("config/recorder/{id1}.json"));
+    let cfg2 = data_root.join(format!("config/recorder/{id2}.json"));
+    write_atomic_json(
+        &cfg1,
+        &make_usb_config(id1, 1, "shared-ws", "000000001111", 0.0, 10.0),
+    );
+    write_atomic_json(
+        &cfg2,
+        &make_usb_config(id2, 1, "shared-ws", "000000002222", 0.0, 10.0),
+    );
+
+    let mut p1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args(["run", "--instance", id1, "--config", cfg1.to_str().unwrap()])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_status(&runtime, id1, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording)
+    });
+
+    // Second process targeting same workspace must refuse immediately with exit code 2 (flock)!
+    let p2_out = Command::new(bin_path())
+        .args(["run", "--instance", id2, "--config", cfg2.to_str().unwrap()])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+        .output()
+        .unwrap();
+    assert_eq!(
+        p2_out.status.code(),
+        Some(2),
+        "second process on flocked workspace must exit 2"
+    );
+
+    p1.send_sigterm();
+    assert_eq!(
+        p1.wait_with_timeout(Duration::from_secs(5)).unwrap().code(),
+        Some(0)
+    );
+
+    // Exit 11: capture_failed while device is still present in sysfs
+    let cap_err_file = tmp.path().join("cap_err.flag");
+    fs::write(&cap_err_file, "err").unwrap();
+    let cap_out = Command::new(bin_path())
+        .args(["run", "--instance", id1, "--config", cfg1.to_str().unwrap()])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+        .env("SILVASONIC_RECORDER_TEST_CAPTURE_ERROR_FILE", &cap_err_file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        cap_out.status.code(),
+        Some(11),
+        "capture error with present device must exit 11"
+    );
+    let cap_doc = read_status(&runtime, id1).unwrap();
+    assert_eq!(
+        cap_doc.recorder.as_ref().unwrap().reason,
+        Some(RecorderStatusReason::CaptureFailed)
+    );
+
+    // Exit 12: write failure (read-only data/raw directory)
+    let ws = data_root.join("recorder/ro-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    let cfg_ro = data_root.join(format!("config/recorder/{id1}_ro.json"));
+    write_atomic_json(
+        &cfg_ro,
+        &make_usb_config(id1, 1, "ro-ws", "000000001111", 0.0, 10.0),
+    );
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(ws.join("data/raw"), fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_out = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id1,
+            "--config",
+            cfg_ro.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+        .output()
+        .unwrap();
+    fs::set_permissions(ws.join("data/raw"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(ro_out.status.code(), Some(12), "write failure must exit 12");
+
+    // A-2: Bounded exit deadline — stuck writer must not block SIGTERM exit beyond bound
+    let mut p_stuck = ChildGuard::new(
+        Command::new(bin_path())
+            .args(["run", "--instance", id1, "--config", cfg1.to_str().unwrap()])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "8000")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "400")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_status(&runtime, id1, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording)
+    });
+    // Let segment 0 reach close_and_promote and enter its 8 s write delay
+    thread::sleep(Duration::from_millis(1200));
+    let t0 = Instant::now();
+    p_stuck.send_sigterm();
+    let stuck_exit = p_stuck
+        .wait_with_timeout(Duration::from_secs(3))
+        .expect("A-2: stuck writer blocked SIGTERM exit past deadline!");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "A-2 exit took too long: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(stuck_exit.code(), Some(0));
+    let stuck_doc = read_status(&runtime, id1).unwrap();
+    assert_eq!(stuck_doc.recorder.unwrap().state, RecorderState::Stopped);
+}
+
+#[test]
+fn a1_pending_sync_markers_are_verified_in_background_after_capture_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000A1A1";
+    let serial = "00000000A1A1";
+    create_fake_usb_card(&sysfs, 0, "1-3.1", "0869", "0389", Some(serial));
+
+    // Pre-populate a valid FLAC file and its pending_sync marker before start
+    let ws = data_root.join("recorder/a1-ws");
+    fs::create_dir_all(ws.join("data/raw")).unwrap();
+    fs::create_dir_all(ws.join(".buffer/pending_sync/raw")).unwrap();
+    let seg_name = "2027-01-01T06-30-00Z_1s_a1a1a1a1_00000000.flac";
+    let raw_file = ws.join("data/raw").join(seg_name);
+    let mut enc = silvasonic_recorder::ffi_flac::FlacEncoder::create(
+        &raw_file,
+        48_000,
+        1,
+        16,
+        1,
+        48_000,
+        &[("SILVASONIC_STARTED_AT", "2027-01-01T06:30:00Z")],
+    )
+    .unwrap();
+    enc.write_interleaved(&vec![1000i32; 48_000]).unwrap();
+    enc.finish().unwrap();
+    let marker = ws.join(".buffer/pending_sync/raw").join(seg_name);
+    fs::write(&marker, b"").unwrap();
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    write_atomic_json(
+        &cfg_path,
+        &make_usb_config(id, 1, "a1-ws", serial, 0.0, 10.0),
+    );
+
+    let mut proc_guard = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(5), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+
+    // Background low-priority sync checker clears the pre-existing marker after capture starts.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !marker.exists(),
+        "A-1 background sync checker should clear pre-existing pending_sync marker"
+    );
+
+    proc_guard.send_sigterm();
+    assert_eq!(
+        proc_guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .unwrap()
+            .code(),
+        Some(0)
+    );
+}
