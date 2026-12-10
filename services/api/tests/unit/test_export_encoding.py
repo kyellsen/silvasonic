@@ -13,6 +13,7 @@ import pytest
 from silvasonic.api.export import (
     CSV_COLUMNS,
     FORMATS,
+    ExportRow,
     csv_cell,
     encode_chunks,
     encode_csv,
@@ -91,6 +92,10 @@ def _detection(**values: Any) -> v1.Detection:
     return v1.Detection(**{**defaults, **values})
 
 
+def _row(*, category: str = "bird", **values: Any) -> ExportRow:
+    return ExportRow(detection=_detection(**values), category=category)
+
+
 def _rows(data: bytes) -> list[list[str]]:
     return list(csv.reader(io.StringIO(data.decode(), newline="")))
 
@@ -125,8 +130,9 @@ class TestEncoding:
 
     def test_csv_header_and_values(self) -> None:
         """The header names the columns; a row holds the contract's values, in UTC."""
-        rows = _rows(encode_csv([_detection()], header=True))
+        rows = _rows(encode_csv([_row()], header=True))
         assert rows[0] == list(CSV_COLUMNS)
+        assert CSV_COLUMNS[-3:] == ("reviewed_at", "category", "validation")
         record = dict(zip(rows[0], rows[1], strict=True))
         assert record["id"] == str(uuid.UUID(int=1))
         assert record["started_at"] == "2026-11-09T06:00:00Z"
@@ -140,26 +146,34 @@ class TestEncoding:
         assert record["review_state"] == "unreviewed"
         assert record["corrected_species_id"] == ""
         assert record["reviewed_at"] == ""
+        assert record["category"] == "bird"
+        assert record["validation"] == "benchmarked"
         assert "details" not in record
         assert "reviewed_by" not in record
+
+    def test_csv_unvalidated_category(self) -> None:
+        """An unvalidated category carries its category name and ``unvalidated``."""
+        rows = _rows(encode_csv([_row(category="insect")], header=True))
+        record = dict(zip(rows[0], rows[1], strict=True))
+        assert (record["category"], record["validation"]) == ("insect", "unvalidated")
 
     def test_csv_review_time(self) -> None:
         """When a detection was reviewed, in UTC as every other timestamp."""
         reviewed = datetime(2026, 11, 10, 9, 30, tzinfo=UTC)
-        rows = _rows(encode_csv([_detection(reviewed_at=reviewed)], header=True))
+        rows = _rows(encode_csv([_row(reviewed_at=reviewed)], header=True))
         record = dict(zip(rows[0], rows[1], strict=True))
         assert record["reviewed_at"] == "2026-11-10T09:30:00Z"
 
     def test_csv_lines_end_with_crlf(self) -> None:
         """RFC 4180: every record ends with CRLF."""
-        data = encode_csv([_detection()], header=True)
+        data = encode_csv([_row()], header=True)
         assert data.count(b"\r\n") == 2
         assert data.endswith(b"\r\n")
 
     def test_csv_quotes_commas_quotes_and_newlines(self) -> None:
         """Names with commas, quotes and line breaks survive a round trip through a CSV reader."""
         name = 'Amsel, "schwarz"\nzweite Zeile'
-        data = encode_csv([_detection(common_name=name, review_note="ok, sure")], header=False)
+        data = encode_csv([_row(common_name=name, review_note="ok, sure")], header=False)
         (row,) = _rows(data)
         assert row[CSV_COLUMNS.index("common_name")] == name
         assert row[CSV_COLUMNS.index("review_note")] == "ok, sure"
@@ -167,7 +181,7 @@ class TestEncoding:
     def test_csv_refuses_formula_injection(self) -> None:
         """A name or note that starts like a formula is written as text."""
         data = encode_csv(
-            [_detection(common_name="=cmd|'/c calc'!A1", review_note="@SUM(A1)")], header=False
+            [_row(common_name="=cmd|'/c calc'!A1", review_note="@SUM(A1)")], header=False
         )
         (row,) = _rows(data)
         assert row[CSV_COLUMNS.index("common_name")] == "'=cmd|'/c calc'!A1"
@@ -175,15 +189,24 @@ class TestEncoding:
 
     def test_csv_without_header(self) -> None:
         """A later chunk has no header row."""
-        assert len(_rows(encode_csv([_detection()], header=False))) == 1
+        assert len(_rows(encode_csv([_row()], header=False))) == 1
 
     def test_ndjson_is_one_detection_per_line(self) -> None:
-        """Each line is the contract's JSON of one detection; NDJSON has no header."""
-        first, second = _detection(), _detection(id=uuid.UUID(int=9), common_name='a "b"')
+        """Each line is one detection with ``category`` and ``validation`` appended."""
+        first = _row(category="bird")
+        second = _row(category="insect", id=uuid.UUID(int=9), common_name='a "b"')
         lines = encode_ndjson([first, second], header=True).decode().splitlines()
         assert [json.loads(line) for line in lines] == [
-            first.model_dump(mode="json"),
-            second.model_dump(mode="json"),
+            {
+                **first.detection.model_dump(mode="json"),
+                "category": "bird",
+                "validation": "benchmarked",
+            },
+            {
+                **second.detection.model_dump(mode="json"),
+                "category": "insect",
+                "validation": "unvalidated",
+            },
         ]
 
     def test_formats(self) -> None:
@@ -193,7 +216,7 @@ class TestEncoding:
         assert (FORMATS["csv"].extension, FORMATS["ndjson"].extension) == ("csv", "ndjson")
 
 
-async def _chunks(*chunks: Sequence[v1.Detection]) -> AsyncIterator[Sequence[v1.Detection]]:
+async def _chunks(*chunks: Sequence[ExportRow]) -> AsyncIterator[Sequence[ExportRow]]:
     for chunk in chunks:
         yield chunk
 
@@ -208,9 +231,7 @@ class TestEncodeChunks:
 
     async def test_header_once_across_chunks(self) -> None:
         """The CSV header is written before the first chunk only."""
-        data = await _collect(
-            encode_chunks(_chunks([_detection()], [_detection(), _detection()]), FORMATS["csv"])
-        )
+        data = await _collect(encode_chunks(_chunks([_row()], [_row(), _row()]), FORMATS["csv"]))
         rows = _rows(data)
         assert rows[0] == list(CSV_COLUMNS)
         assert len(rows) == 4
