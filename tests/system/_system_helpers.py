@@ -486,9 +486,48 @@ def seed_storage_settings(
     )
 
 
+AUDIO_SEGMENT_GLOBS: tuple[str, ...] = ("*.flac", "*.wav")
+
+
+def list_audio_segments(directory: Path) -> list[Path]:
+    """Return sorted audio segment files (`.flac` and `.wav`) recursively under *directory*."""
+    if not directory.exists():
+        return []
+    files: list[Path] = []
+    for pattern in AUDIO_SEGMENT_GLOBS:
+        files.extend(directory.rglob(pattern))
+    return sorted(files)
+
+
+def count_audio_segments(workspace: Path) -> int:
+    """Count audio segment files (`.flac` and `.wav`) recursively in a workspace directory."""
+    return len(list_audio_segments(workspace))
+
+
 def count_wav_files(workspace: Path) -> int:
-    """Count WAV files recursively in a workspace directory."""
-    return len(list(workspace.rglob("*.wav")))
+    """Backwards-compatible alias for :func:`count_audio_segments` (supports FLAC and WAV)."""
+    return count_audio_segments(workspace)
+
+
+def wait_for_segments(
+    directory: Path,
+    *,
+    min_count: int = 1,
+    timeout: float = 20,
+    poll_interval: float = 1.0,
+) -> list[Path]:
+    """Poll for audio segment files (`.flac` or `.wav`) with early return."""
+
+    def _check() -> list[Path]:
+        files = list_audio_segments(directory)
+        return files if len(files) >= min_count else []
+
+    return wait_until(
+        f"{min_count} audio segment(s) in {directory}",
+        _check,
+        timeout=timeout,
+        poll_interval=poll_interval,
+    )
 
 
 def wait_for_wavs(
@@ -498,15 +537,10 @@ def wait_for_wavs(
     timeout: float = 20,
     poll_interval: float = 1.0,
 ) -> list[Path]:
-    """Poll for WAV files with early return."""
-
-    def _check() -> list[Path]:
-        files = sorted(directory.rglob("*.wav"))
-        return files if len(files) >= min_count else []
-
-    return wait_until(
-        f"{min_count} WAVs in {directory}",
-        _check,
+    """Backwards-compatible alias for :func:`wait_for_segments` (supports FLAC and WAV)."""
+    return wait_for_segments(
+        directory,
+        min_count=min_count,
         timeout=timeout,
         poll_interval=poll_interval,
     )

@@ -11,8 +11,10 @@ Runs (in order):
     5. Release Consistency - version, ROADMAP.md, README.md, milestone documents
     6. Workflow Audit      - zizmor offline audit of ``.github/``
     7. ty check            - static type checking ([tool.ty] in pyproject.toml)
-    8. pytest -m unit      - fast isolated tests (skipped with ``--static``)
-    9. pytest -m integration - integration tests (added with ``--verify``)
+    8. Rust Static         - ``cargo fmt --check`` and ``cargo clippy -- -D warnings``
+    9. pytest -m unit      - fast isolated tests (skipped with ``--static``)
+   10. Rust Tests          - ``cargo test --workspace`` (skipped with ``--static``)
+   11. pytest -m integration - integration tests (added with ``--verify``)
 
 Paths narrow ruff and ty to those files or folders; without them both
 check the whole workspace (``.``).
@@ -30,7 +32,8 @@ from pathlib import Path
 
 from common import configure_podman_env, ensure_initialized
 from memory_cap import run_capped
-from pipeline import run_pipeline
+from pipeline import StageReturn, run_pipeline
+from rust_gate import check_rust_static, run_rust_tests
 from test import cmd_unit
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -50,6 +53,7 @@ ALWAYS_RUN_STAGES: set[str] = {
     "Release Consistency",
     "Workflow Audit",
     "ty",
+    "Rust Static",
 }
 
 # A mypy-style suppression comment, bare or with codes.
@@ -280,7 +284,7 @@ def main() -> None:
     """Run lock-check, ruff, the type-ignore scan, ty, and optionally test suites.
 
     Flags:
-        --static  Run only the fast static stages (stages 1-7; skips pytest).
+        --static  Run only the fast static stages (skips pytest and cargo test).
                   Used by the pre-commit hook so commits finish in ~2-5 s.
         --verify  Also run integration tests after unit tests (``just v``).
 
@@ -299,7 +303,7 @@ def main() -> None:
     if not targets:
         targets = ["."]
 
-    all_stages: list[tuple[str, Callable[[], int | None]]] = [
+    all_stages: list[tuple[str, Callable[[], StageReturn]]] = [
         ("Lock-File Check", make_cmd_runner(["uv", "lock", "--check"])),
         ("Ruff Lint", make_cmd_runner(["uv", "run", "ruff", "check", *targets])),
         ("Type-ignore Syntax", check_type_ignores),
@@ -311,10 +315,12 @@ def main() -> None:
         ),
         # What ty checks and by which rules lives in pyproject.toml ([tool.ty]).
         ("ty", make_cmd_runner(["uv", "run", "ty", "check", *targets])),
+        ("Rust Static", check_rust_static),
     ]
 
     if not is_static:
         all_stages.append(("Unit Tests", lambda: _run_pytest_stage(cmd_unit, "Unit Tests")))
+        all_stages.append(("Rust Tests", run_rust_tests))
 
     if is_verify:
         from test import cmd_integration

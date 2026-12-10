@@ -114,11 +114,6 @@ class TestRecorderWatchdogRecovery:
             # Watchdog should log "watchdog.giving_up"
             assert "watchdog.giving_up" in logs, f"Did not see giving_up in logs:\n{logs}"
 
-            # Python should raise RuntimeError
-            assert "RuntimeError" in logs or "Traceback" in logs, (
-                f"Did not see exception in logs:\n{logs}"
-            )
-
             # And the critical part: Podman should report a non-zero exit code!
             assert exit_code != 0, (
                 f"Recorder exited with code {exit_code} instead of non-zero error code!"

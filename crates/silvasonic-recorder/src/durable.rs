@@ -1,0 +1,1833 @@
+//! Durable segment promotion (`fsync` + atomic `rename` + `fsync(dir)`),
+//! workspace layout, xattr target tagging, and startup orphan rescue.
+//!
+//! Mirrors `services/recorder/src/silvasonic/recorder/durable.py` and
+//! `workspace.py`:
+//! - One persistent helper thread per stream (never unbounded `thread::spawn`).
+//! - Bounded wait (`SYNC_TIMEOUT_S`): a slow disk costs durability, never
+//!   recording and never creates phantom promotions (`rename` always completes
+//!   before `Ok` is returned).
+//! - Sync failures never abort the recording pipeline (Data Capture Integrity).
+//! - Strict xattr validation and non-overwriting orphan rescue (`.collision`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use serde_json::json;
+
+use crate::clock::{format_segment_stamp, is_clock_synced, now_utc_parts, parse_rfc3339_unix_secs};
+use crate::config::OutputFormat;
+use crate::ffi_flac::{verify_or_rescue_flac, FlacHeaderInfo, FlacRescueResult};
+use crate::logging;
+
+/// Maximum time a promotion waits for `fsync(file)` + `rename` + `fsync(dir)`
+/// before falling back to non-blocking background catch-up (matches `durable.py`).
+pub const SYNC_TIMEOUT_S: f64 = 5.0;
+
+/// Maximum number of deferred files kept in the catch-up sync queue per stream.
+pub const DEBT_MAX: usize = 256;
+
+const XATTR_TARGET: &str = "user.silvasonic.target";
+
+/// Build the collision-proof v0.6+ segment filename:
+/// `YYYY-MM-DDTHH-MM-SSZ_{dur}s_{run_id}_{seq:08d}[_unsynced].{flac|wav}`.
+pub fn build_segment_filename(
+    start_unix_secs: i64,
+    segment_duration_s: u32,
+    run_id: &str,
+    seq: u64,
+    clock_synced: bool,
+    format: OutputFormat,
+) -> String {
+    let stamp = format_segment_stamp(start_unix_secs);
+    let unsynced = if clock_synced { "" } else { "_unsynced" };
+    let ext = format.extension();
+    format!("{stamp}_{segment_duration_s}s_{run_id}_{seq:08}{unsynced}.{ext}")
+}
+
+/// Strictly validate a Silvasonic segment filename (ASCII, no path separators,
+/// exact v0.6+ pattern `YYYY-MM-DDTHH-MM-SSZ_<dur>s_<8hex>_<8digits>[_unsynced].(flac|wav)`).
+pub fn is_valid_segment_filename(name: &str) -> bool {
+    if !name.is_ascii() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let stem = if let Some(s) = name.strip_suffix(".flac") {
+        s
+    } else if let Some(s) = name.strip_suffix(".wav") {
+        s
+    } else {
+        return false;
+    };
+    let core = stem.strip_suffix("_unsynced").unwrap_or(stem);
+    let parts: Vec<&str> = core.split('_').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let (stamp, dur, run_id, seq) = (parts[0], parts[1], parts[2], parts[3]);
+
+    // YYYY-MM-DDTHH-MM-SSZ (20 bytes)
+    let sb = stamp.as_bytes();
+    if sb.len() != 20
+        || sb[4] != b'-'
+        || sb[7] != b'-'
+        || sb[10] != b'T'
+        || sb[13] != b'-'
+        || sb[16] != b'-'
+        || sb[19] != b'Z'
+    {
+        return false;
+    }
+    for &idx in &[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !sb[idx].is_ascii_digit() {
+            return false;
+        }
+    }
+
+    // <digits>s
+    let Some(dur_digits) = dur.strip_suffix('s') else {
+        return false;
+    };
+    if dur_digits.is_empty() || !dur_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+
+    // 8 lowercase hex chars
+    if run_id.len() != 8
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+
+    // 8 decimal digits
+    if seq.len() != 8 || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+
+    true
+}
+
+/// Parse `{run_id}_{seq:08}.part.{ext}` or `{run_id}_{seq:08}.{ext}` buffer filenames.
+fn parse_buffer_run_seq(file_name: &str) -> Option<(String, u64, OutputFormat)> {
+    let (stem, fmt) = if let Some(s) = file_name.strip_suffix(".part.flac") {
+        (s, OutputFormat::Flac)
+    } else if let Some(s) = file_name.strip_suffix(".part.wav") {
+        (s, OutputFormat::Wav)
+    } else if let Some(s) = file_name.strip_suffix(".flac") {
+        (s, OutputFormat::Flac)
+    } else {
+        (file_name.strip_suffix(".wav")?, OutputFormat::Wav)
+    };
+    let (run_id, seq_str) = stem.split_once('_')?;
+    if run_id.len() != 8
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    Some((run_id.to_string(), seq, fmt))
+}
+
+/// Check that a recorded target filename belongs to `part_file_name` when the
+/// orphan carries the `{run_id}_{seq}[.part].{ext}` buffer naming scheme.
+fn orphan_matches_target(part_file_name: &str, target_name: &str) -> bool {
+    let Some((run_id, seq, _)) = parse_buffer_run_seq(part_file_name) else {
+        return false;
+    };
+    let stem = target_name
+        .strip_suffix(".flac")
+        .or_else(|| target_name.strip_suffix(".wav"))
+        .unwrap_or(target_name);
+    let core = stem.strip_suffix("_unsynced").unwrap_or(stem);
+    core.ends_with(&format!("_{run_id}_{seq:08}"))
+}
+
+/// Ensure `<workspace>/.buffer/{raw,processed}` and `<workspace>/data/{raw,processed}` exist.
+pub fn init_workspace(workspace: &Path) -> Result<(), String> {
+    for sub in [
+        ".buffer/raw",
+        ".buffer/processed",
+        "data/raw",
+        "data/processed",
+    ] {
+        let dir = workspace.join(sub);
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Set `user.silvasonic.target` xattr on a buffered segment (best-effort).
+pub fn set_target_xattr(path: &Path, target_name: &str) -> bool {
+    let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_name) = CString::new(XATTR_TARGET) else {
+        return false;
+    };
+    let val = target_name.as_bytes();
+    // SAFETY: valid C strings and byte buffer passed to Linux `setxattr(2)`.
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            val.as_ptr() as *const libc::c_void,
+            val.len(),
+            0,
+        )
+    };
+    rc == 0
+}
+
+/// Read `user.silvasonic.target` xattr if present and valid.
+pub fn get_target_xattr(path: &Path) -> Option<String> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let c_name = CString::new(XATTR_TARGET).ok()?;
+    let mut buf = [0u8; 512];
+    // SAFETY: valid pointers and buffer length passed to `getxattr(2)`.
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let raw = std::str::from_utf8(&buf[..n as usize]).ok()?;
+    if is_valid_segment_filename(raw) {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+enum MoveNoOverwrite {
+    Moved,
+    AlreadyExists,
+    Error(std::io::Error),
+}
+
+fn move_without_overwrite(src: &Path, dst: &Path) -> MoveNoOverwrite {
+    match fs::hard_link(src, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(src);
+            MoveNoOverwrite::Moved
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => MoveNoOverwrite::AlreadyExists,
+        Err(_) => {
+            // Fallback for filesystems without hard links
+            if dst.exists() {
+                return MoveNoOverwrite::AlreadyExists;
+            }
+            match fs::rename(src, dst) {
+                Ok(()) => MoveNoOverwrite::Moved,
+                Err(e) => MoveNoOverwrite::Error(e),
+            }
+        }
+    }
+}
+
+fn read_magic4(path: &Path) -> [u8; 4] {
+    let mut magic = [0u8; 4];
+    if let Ok(mut f) = File::open(path) {
+        let _ = f.read_exact(&mut magic);
+    }
+    magic
+}
+
+fn file_mtime_unix_s(path: &Path) -> f64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or_else(|| now_utc_parts().0 as f64)
+}
+
+/// Inspect a RIFF/WAVE orphan; if it holds at least one PCM frame, patch
+/// unfinalized RIFF/data chunk sizes in place and return `(sample_rate_hz, frames)`.
+fn finalize_partial_wav(path: &Path) -> Option<(u32, u64)> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 44 {
+        return None;
+    }
+    let header_read = file_len.min(4096) as usize;
+    let mut buf = vec![0u8; header_read];
+    file.read_exact(&mut buf).ok()?;
+    if &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut offset = 12usize;
+    let mut sample_rate_hz = 0u32;
+    let mut channels = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut data_size_offset: Option<usize> = None;
+
+    while offset + 8 <= buf.len() {
+        let id = &buf[offset..offset + 4];
+        let size = u32::from_le_bytes(buf[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let body_start = offset + 8;
+        if id == b"fmt " && body_start + 16 <= buf.len() {
+            let fmt = &buf[body_start..body_start + 16];
+            if u16::from_le_bytes([fmt[0], fmt[1]]) != 1 {
+                return None;
+            }
+            channels = u32::from(u16::from_le_bytes([fmt[2], fmt[3]]));
+            sample_rate_hz = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+        } else if id == b"data" {
+            data_size_offset = Some(offset + 4);
+            break;
+        }
+        let next = body_start.saturating_add(size).saturating_add(size & 1);
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+
+    let data_sz_off = data_size_offset?;
+    if sample_rate_hz == 0 || channels == 0 || !matches!(bits_per_sample, 16 | 24 | 32) {
+        return None;
+    }
+    let data_start = (data_sz_off + 4) as u64;
+    if file_len <= data_start {
+        return None;
+    }
+    let frame_bytes = u64::from(channels) * u64::from(bits_per_sample / 8);
+    let raw_pcm_bytes = file_len - data_start;
+    let whole_frames = raw_pcm_bytes / frame_bytes;
+    if whole_frames == 0 {
+        return None;
+    }
+    let whole_bytes = whole_frames * frame_bytes;
+    let target_len = data_start + whole_bytes;
+    if target_len < file_len {
+        let _ = file.set_len(target_len);
+    }
+
+    let data_u32 = u32::try_from(whole_bytes).unwrap_or(u32::MAX);
+    let riff_u32 = u32::try_from(target_len.saturating_sub(8)).unwrap_or(u32::MAX);
+    let recorded_riff = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let recorded_data = u32::from_le_bytes(buf[data_sz_off..data_sz_off + 4].try_into().unwrap());
+    if recorded_riff != riff_u32 || recorded_data != data_u32 {
+        file.seek(SeekFrom::Start(4)).ok()?;
+        file.write_all(&riff_u32.to_le_bytes()).ok()?;
+        file.seek(SeekFrom::Start(data_sz_off as u64)).ok()?;
+        file.write_all(&data_u32.to_le_bytes()).ok()?;
+        file.flush().ok()?;
+    }
+    Some((sample_rate_hz, whole_frames))
+}
+
+fn sanitize_recovered_name(orig_name: &str, ext_override: Option<&str>) -> String {
+    let base = Path::new(orig_name)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "orphan".to_string());
+    let rewritten = match ext_override {
+        Some("flac") => {
+            if let Some(stem) = base.strip_suffix(".part.flac") {
+                format!("{stem}.flac")
+            } else if base.ends_with(".flac") {
+                base
+            } else {
+                format!("{base}.flac")
+            }
+        }
+        Some("wav") => {
+            if let Some(stem) = base.strip_suffix(".part.wav") {
+                format!("{stem}.wav")
+            } else if base.ends_with(".wav") {
+                base
+            } else {
+                format!("{base}.wav")
+            }
+        }
+        _ => base,
+    };
+    let clean: String = rewritten
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_start_matches('.');
+    if trimmed.is_empty() {
+        "orphan".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Move `src` into `<workspace>/data/recovered/` under a guaranteed-unique name.
+fn move_to_recovered(
+    src: &Path,
+    recovered_dir: &Path,
+    stream: &str,
+    orig_name: &str,
+    ext_override: Option<&str>,
+) -> Result<PathBuf, std::io::Error> {
+    fs::create_dir_all(recovered_dir)?;
+    let clean = sanitize_recovered_name(orig_name, ext_override);
+    let stamp = format_segment_stamp(now_utc_parts().0);
+    for attempt in 0..10_000u32 {
+        let candidate = if attempt == 0 {
+            format!("{stamp}_{stream}_{clean}")
+        } else {
+            format!("{stamp}_{stream}_{attempt}_{clean}")
+        };
+        let dst = recovered_dir.join(&candidate);
+        match move_without_overwrite(src, &dst) {
+            MoveNoOverwrite::Moved => {
+                let _ = fsync_path(&dst, false);
+                let _ = fsync_path(recovered_dir, true);
+                return Ok(dst);
+            }
+            MoveNoOverwrite::AlreadyExists => continue,
+            MoveNoOverwrite::Error(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "exhausted unique names in recovered/",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_rescued_target_name(
+    orig_path: &Path,
+    file_name: &str,
+    valid_xattr: Option<&str>,
+    format: OutputFormat,
+    sample_rate_hz: u32,
+    decoded_frames: u64,
+    flac_info: Option<&FlacHeaderInfo>,
+    configured_segment_duration_s: Option<u32>,
+    shared_stamps: &mut HashMap<(String, u64), (i64, bool)>,
+) -> Option<String> {
+    let expected_suffix = format!(".{}", format.extension());
+    if let Some(xattr) = valid_xattr {
+        if xattr.ends_with(&expected_suffix) {
+            return Some(xattr.to_string());
+        }
+    }
+
+    let (run_id, seq, _) = parse_buffer_run_seq(file_name)?;
+    let audio_dur_s = if sample_rate_hz > 0 {
+        (decoded_frames as f64) / f64::from(sample_rate_hz)
+    } else {
+        0.0
+    };
+
+    let tag_start = flac_info
+        .and_then(|i| i.tag("SILVASONIC_STARTED_AT"))
+        .and_then(parse_rfc3339_unix_secs);
+    let tag_synced = flac_info
+        .and_then(|i| i.tag("SILVASONIC_CLOCK_SYNCED"))
+        .and_then(|v| match v {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        });
+
+    let key = (run_id.clone(), seq);
+    let (start_unix_secs, clock_synced) = if let (Some(ts), Some(sy)) = (tag_start, tag_synced) {
+        shared_stamps.entry(key).or_insert((ts, sy));
+        (ts, sy)
+    } else if let Some(&cached) = shared_stamps.get(&key) {
+        cached
+    } else {
+        let start = tag_start.unwrap_or_else(|| {
+            let mtime = file_mtime_unix_s(orig_path);
+            (mtime - audio_dur_s).round() as i64
+        });
+        let synced = tag_synced.unwrap_or_else(is_clock_synced);
+        shared_stamps.insert(key, (start, synced));
+        (start, synced)
+    };
+
+    let duration_s = configured_segment_duration_s
+        .or_else(|| {
+            flac_info.and_then(|i| {
+                if i.total_samples > 0 && i.sample_rate_hz > 0 {
+                    let est = ((i.total_samples as f64) / f64::from(i.sample_rate_hz)).round();
+                    if est >= 1.0 && est <= f64::from(u32::MAX) {
+                        Some(est as u32)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| audio_dur_s.ceil().max(1.0) as u32);
+
+    Some(build_segment_filename(
+        start_unix_secs,
+        duration_s,
+        &run_id,
+        seq,
+        clock_synced,
+        format,
+    ))
+}
+
+fn is_confirmed_empty_file(meta: &std::io::Result<fs::Metadata>) -> bool {
+    matches!(meta, Ok(m) if m.is_file() && m.len() == 0)
+}
+
+fn move_to_unique_collision(
+    src: &Path,
+    orig_path: &Path,
+    file_name: &str,
+) -> Result<PathBuf, std::io::Error> {
+    for n in 0u32..10_000 {
+        let candidate_name = if n == 0 {
+            format!("{file_name}.collision")
+        } else {
+            format!("{file_name}.{n}.collision")
+        };
+        let candidate = orig_path.with_file_name(candidate_name);
+        match move_without_overwrite(src, &candidate) {
+            MoveNoOverwrite::Moved => return Ok(candidate),
+            MoveNoOverwrite::AlreadyExists => continue,
+            MoveNoOverwrite::Error(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("exhausted unique .collision names for {file_name}"),
+    ))
+}
+
+fn promote_or_preserve_collision(
+    src_to_move: &Path,
+    orig_path: &Path,
+    data_dir: &Path,
+    stream: &str,
+    file_name: &str,
+    target_name: &str,
+    remove_orig_on_success: bool,
+) {
+    let dst = data_dir.join(target_name);
+    match move_without_overwrite(src_to_move, &dst) {
+        MoveNoOverwrite::Moved => {
+            let _ = fsync_path(&dst, false);
+            let _ = fsync_path(data_dir, true);
+            if remove_orig_on_success && orig_path != src_to_move {
+                let _ = fs::remove_file(orig_path);
+            }
+            logging::info(
+                "workspace.orphan_rescued",
+                &[("stream", json!(stream)), ("filename", json!(target_name))],
+            );
+        }
+        MoveNoOverwrite::AlreadyExists => {
+            match move_to_unique_collision(src_to_move, orig_path, file_name) {
+                Ok(kept) => {
+                    if remove_orig_on_success && orig_path != src_to_move {
+                        let _ = fs::remove_file(orig_path);
+                    }
+                    logging::warning(
+                        "workspace.orphan_name_taken",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(target_name)),
+                            ("kept", json!(kept.display().to_string())),
+                        ],
+                    );
+                }
+                Err(err) => {
+                    // Collision move failed: preserve `orig_path` untouched and only clean
+                    // up any distinct temporary re-encoded file.
+                    if remove_orig_on_success && orig_path != src_to_move {
+                        let _ = fs::remove_file(src_to_move);
+                    }
+                    logging::warning(
+                        "workspace.orphan_move_failed",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err.to_string())),
+                        ],
+                    );
+                }
+            }
+        }
+        MoveNoOverwrite::Error(err) => {
+            if remove_orig_on_success && orig_path != src_to_move {
+                let _ = fs::remove_file(src_to_move);
+            }
+            logging::warning(
+                "workspace.orphan_move_failed",
+                &[
+                    ("stream", json!(stream)),
+                    ("filename", json!(file_name)),
+                    ("error", json!(err.to_string())),
+                ],
+            );
+        }
+    }
+}
+
+/// Rescue leftover files in `.buffer/{raw,processed}` on startup.
+///
+/// Data Capture Integrity (A1-F1):
+/// - Removes ONLY 0-byte empty files.
+/// - Preserves `.collision` files untouched for human inspection.
+/// - Any non-empty unfinished FLAC segment is finished (re-encoded into a valid
+///   FLAC with exact `STREAMINFO.total_samples` and MD5) and promoted under the
+///   segment name it would have had (via xattr, Vorbis tags, or mtime minus
+///   decoded audio duration). Already-valid FLACs are promoted without re-encoding.
+/// - Unfinished WAV orphans have their RIFF/data headers finalized and are promoted.
+/// - Any non-empty file whose segment name cannot be derived, or that cannot be
+///   decoded as audio, is NEVER deleted: it is preserved under a unique name in
+///   `<workspace>/data/recovered/` beside the stream data directories.
+pub fn rescue_orphans(workspace: &Path) {
+    rescue_orphans_with_duration(workspace, None);
+}
+
+/// Like [`rescue_orphans`], using `configured_segment_duration_s` when deriving
+/// segment names for orphans that carry no target xattr.
+pub fn rescue_orphans_with_duration(workspace: &Path, configured_segment_duration_s: Option<u32>) {
+    let recovered_dir = workspace.join("data").join("recovered");
+    let mut shared_stamps: HashMap<(String, u64), (i64, bool)> = HashMap::new();
+    let pid = std::process::id();
+
+    for stream in ["raw", "processed"] {
+        let buf_dir = workspace.join(".buffer").join(stream);
+        let data_dir = workspace.join("data").join(stream);
+        let Ok(entries) = fs::read_dir(&buf_dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| !e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+
+        for (idx, path) in paths.into_iter().enumerate() {
+            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if file_name.ends_with(".collision") {
+                continue;
+            }
+            let meta_res = fs::metadata(&path);
+            if is_confirmed_empty_file(&meta_res) {
+                let _ = fs::remove_file(&path);
+                logging::info(
+                    "workspace.orphan_empty_removed",
+                    &[("stream", json!(stream)), ("filename", json!(file_name))],
+                );
+                continue;
+            }
+            let meta = match meta_res {
+                Ok(m) => m,
+                Err(err) => {
+                    // Never treat a transient stat() failure (EIO/EACCES) as a 0-byte file (rev1-F6).
+                    logging::warning(
+                        "workspace.orphan_stat_failed",
+                        &[
+                            ("stream", json!(stream)),
+                            ("filename", json!(file_name)),
+                            ("error", json!(err.to_string())),
+                        ],
+                    );
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                continue;
+            }
+
+            let valid_xattr = match get_target_xattr(&path) {
+                Some(target_name) if orphan_matches_target(&file_name, &target_name) => {
+                    Some(target_name)
+                }
+                Some(target_name) => {
+                    logging::warning(
+                        "workspace.orphan_recorded_name_foreign",
+                        &[
+                            ("filename", json!(file_name)),
+                            ("recorded", json!(target_name)),
+                        ],
+                    );
+                    None
+                }
+                None => None,
+            };
+
+            let magic = read_magic4(&path);
+            if &magic == b"fLaC" {
+                let tmp_rescued = buf_dir.join(format!(".rescue_{pid}_{idx}.flac.tmp"));
+                match verify_or_rescue_flac(&path, &tmp_rescued, 5) {
+                    Ok(FlacRescueResult::AlreadyValid { info, frames }) => {
+                        if let Some(target_name) = derive_rescued_target_name(
+                            &path,
+                            &file_name,
+                            valid_xattr.as_deref(),
+                            OutputFormat::Flac,
+                            info.sample_rate_hz,
+                            frames,
+                            Some(&info),
+                            configured_segment_duration_s,
+                            &mut shared_stamps,
+                        ) {
+                            promote_or_preserve_collision(
+                                &path,
+                                &path,
+                                &data_dir,
+                                stream,
+                                &file_name,
+                                &target_name,
+                                false,
+                            );
+                        } else {
+                            match move_to_recovered(
+                                &path,
+                                &recovered_dir,
+                                stream,
+                                &file_name,
+                                Some("flac"),
+                            ) {
+                                Ok(rec) => logging::warning(
+                                    "workspace.orphan_recovered",
+                                    &[
+                                        ("stream", json!(stream)),
+                                        ("original", json!(file_name)),
+                                        ("recovered", json!(rec.display().to_string())),
+                                    ],
+                                ),
+                                Err(err) => logging::warning(
+                                    "workspace.orphan_move_failed",
+                                    &[
+                                        ("stream", json!(stream)),
+                                        ("filename", json!(file_name)),
+                                        ("error", json!(err.to_string())),
+                                    ],
+                                ),
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(FlacRescueResult::Reencoded { info, frames }) => {
+                        if let Some(target_name) = derive_rescued_target_name(
+                            &path,
+                            &file_name,
+                            valid_xattr.as_deref(),
+                            OutputFormat::Flac,
+                            info.sample_rate_hz,
+                            frames,
+                            Some(&info),
+                            configured_segment_duration_s,
+                            &mut shared_stamps,
+                        ) {
+                            promote_or_preserve_collision(
+                                &tmp_rescued,
+                                &path,
+                                &data_dir,
+                                stream,
+                                &file_name,
+                                &target_name,
+                                true,
+                            );
+                        } else {
+                            match move_to_recovered(
+                                &tmp_rescued,
+                                &recovered_dir,
+                                stream,
+                                &file_name,
+                                Some("flac"),
+                            ) {
+                                Ok(rec) => {
+                                    let _ = fs::remove_file(&path);
+                                    logging::warning(
+                                        "workspace.orphan_recovered",
+                                        &[
+                                            ("stream", json!(stream)),
+                                            ("original", json!(file_name)),
+                                            ("recovered", json!(rec.display().to_string())),
+                                        ],
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = fs::remove_file(&tmp_rescued);
+                                    logging::warning(
+                                        "workspace.orphan_move_failed",
+                                        &[
+                                            ("stream", json!(stream)),
+                                            ("filename", json!(file_name)),
+                                            ("error", json!(err.to_string())),
+                                        ],
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(FlacRescueResult::Unrecoverable) | Err(_) => {
+                        let _ = fs::remove_file(&tmp_rescued);
+                        // Fall through to recovered/ preservation — never delete non-empty files!
+                    }
+                }
+            } else if &magic == b"RIFF" {
+                if let Some((sr, frames)) = finalize_partial_wav(&path) {
+                    if let Some(target_name) = derive_rescued_target_name(
+                        &path,
+                        &file_name,
+                        valid_xattr.as_deref(),
+                        OutputFormat::Wav,
+                        sr,
+                        frames,
+                        None,
+                        configured_segment_duration_s,
+                        &mut shared_stamps,
+                    ) {
+                        promote_or_preserve_collision(
+                            &path,
+                            &path,
+                            &data_dir,
+                            stream,
+                            &file_name,
+                            &target_name,
+                            false,
+                        );
+                    } else {
+                        match move_to_recovered(
+                            &path,
+                            &recovered_dir,
+                            stream,
+                            &file_name,
+                            Some("wav"),
+                        ) {
+                            Ok(rec) => logging::warning(
+                                "workspace.orphan_recovered",
+                                &[
+                                    ("stream", json!(stream)),
+                                    ("original", json!(file_name)),
+                                    ("recovered", json!(rec.display().to_string())),
+                                ],
+                            ),
+                            Err(err) => logging::warning(
+                                "workspace.orphan_move_failed",
+                                &[
+                                    ("stream", json!(stream)),
+                                    ("filename", json!(file_name)),
+                                    ("error", json!(err.to_string())),
+                                ],
+                            ),
+                        }
+                    }
+                    continue;
+                }
+            } else if let Some(target_name) = valid_xattr {
+                promote_or_preserve_collision(
+                    &path,
+                    &path,
+                    &data_dir,
+                    stream,
+                    &file_name,
+                    &target_name,
+                    false,
+                );
+                continue;
+            }
+
+            // Any non-empty file that could not be finalized or named is preserved in recovered/.
+            match move_to_recovered(&path, &recovered_dir, stream, &file_name, None) {
+                Ok(rec) => logging::warning(
+                    "workspace.orphan_recovered",
+                    &[
+                        ("stream", json!(stream)),
+                        ("original", json!(file_name)),
+                        ("recovered", json!(rec.display().to_string())),
+                    ],
+                ),
+                Err(err) => logging::warning(
+                    "workspace.orphan_move_failed",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(file_name)),
+                        ("error", json!(err.to_string())),
+                    ],
+                ),
+            }
+        }
+    }
+}
+
+pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| {
+        let kind = if directory { "dir" } else { "file" };
+        format!("open {kind} for fsync {}: {e}", path.display())
+    })?;
+    file.sync_all().map_err(|e| {
+        let kind = if directory { "dir" } else { "file" };
+        format!("fsync {kind} {}: {e}", path.display())
+    })
+}
+
+/// Outcome of promoting one finalized buffered segment into `data/<stream>/`.
+#[derive(Debug, Clone)]
+pub struct PromoteOutcome {
+    pub final_path: PathBuf,
+    pub size_bytes: u64,
+    pub sync_s: f64,
+    pub durable: bool,
+}
+
+type SyncFn = Arc<dyn Fn(&Path, bool) -> Result<(), String> + Send + Sync>;
+
+struct JobState {
+    file_done: bool,
+    file_ok: bool,
+    renamed: bool,
+    rename_failed: bool,
+    dir_done: bool,
+    dir_ok: bool,
+}
+
+struct SyncJob {
+    src: PathBuf,
+    dst: PathBuf,
+    state: Mutex<JobState>,
+    cv: Condvar,
+}
+
+impl SyncJob {
+    fn new(src: PathBuf, dst: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            src,
+            dst,
+            state: Mutex::new(JobState {
+                file_done: false,
+                file_ok: false,
+                renamed: false,
+                rename_failed: false,
+                dir_done: false,
+                dir_ok: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+}
+
+struct MoverState {
+    active_job: Option<Arc<SyncJob>>,
+    debt: VecDeque<PathBuf>,
+    worker_busy: bool,
+    dropped_debt: u64,
+    shutdown: bool,
+}
+
+struct MoverShared {
+    stream_name: String,
+    debt_max: usize,
+    sync_fn: SyncFn,
+    state: Mutex<MoverState>,
+    work_cv: Condvar,
+    idle_cv: Condvar,
+}
+
+/// Bounded durable segment mover: one persistent helper thread + capped debt queue.
+///
+/// Guarantees:
+/// - Never spawns unbounded threads on a stalled SD card.
+/// - Always completes `fs::rename(src, dst)` on the caller thread before returning `Ok`
+///   (zero phantom promotions).
+/// - Never aborts recording when `fsync(file)` or `fsync(dir)` fails or times out.
+pub struct DurableMover {
+    shared: Arc<MoverShared>,
+    timeout: Duration,
+}
+
+impl DurableMover {
+    pub fn new(stream_name: impl Into<String>) -> Self {
+        Self::with_sync_fn(
+            stream_name,
+            Duration::from_secs_f64(SYNC_TIMEOUT_S),
+            DEBT_MAX,
+            Arc::new(fsync_path),
+        )
+    }
+
+    pub fn with_sync_fn(
+        stream_name: impl Into<String>,
+        timeout: Duration,
+        debt_max: usize,
+        sync_fn: SyncFn,
+    ) -> Self {
+        let name = stream_name.into();
+        let shared = Arc::new(MoverShared {
+            stream_name: name.clone(),
+            debt_max: debt_max.max(1),
+            sync_fn,
+            state: Mutex::new(MoverState {
+                active_job: None,
+                debt: VecDeque::new(),
+                worker_busy: false,
+                dropped_debt: 0,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name(format!("silva-fsync-{name}"))
+            .spawn(move || mover_worker_loop(worker_shared));
+
+        Self { shared, timeout }
+    }
+
+    /// Wait until the background helper thread has no pending job or debt.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while g.worker_busy || g.active_job.is_some() || !g.debt.is_empty() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (ng, res) = self
+                .shared
+                .idle_cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if res.timed_out() && (g.worker_busy || g.active_job.is_some() || !g.debt.is_empty()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn dropped_debt(&self) -> u64 {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_debt
+    }
+
+    /// Durably promote `src` (in `.buffer/<stream>/`) to `data_dir/final_name`.
+    pub fn promote(
+        &self,
+        src: &Path,
+        data_dir: &Path,
+        final_name: &str,
+    ) -> Result<PromoteOutcome, String> {
+        let dst = data_dir.join(final_name);
+        let size_bytes = fs::metadata(src)
+            .map_err(|e| format!("stat {}: {e}", src.display()))?
+            .len();
+
+        let _ = set_target_xattr(src, final_name);
+
+        let started = Instant::now();
+        let job = {
+            let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.worker_busy && g.active_job.is_none() && !self.timeout.is_zero() {
+                let job = SyncJob::new(src.to_path_buf(), dst.clone());
+                g.active_job = Some(Arc::clone(&job));
+                g.worker_busy = true;
+                self.shared.work_cv.notify_one();
+                Some(job)
+            } else {
+                None
+            }
+        };
+
+        // Fast non-blocking path when helper is busy on an earlier slow sync (or timeout == 0)
+        let Some(job) = job else {
+            fs::rename(src, &dst)
+                .map_err(|e| format!("rename {} -> {}: {e}", src.display(), dst.display()))?;
+            self.enqueue_debt(dst.clone());
+            logging::warning(
+                "segment.not_durable",
+                &[
+                    ("stream", json!(self.shared.stream_name)),
+                    ("filename", json!(final_name)),
+                    ("reason", json!("sync_pending")),
+                ],
+            );
+            return Ok(PromoteOutcome {
+                final_path: dst,
+                size_bytes,
+                sync_s: started.elapsed().as_secs_f64(),
+                durable: false,
+            });
+        };
+
+        let deadline = started + self.timeout;
+
+        // 1. Wait up to deadline for fsync(src)
+        {
+            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !js.file_done {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (njs, res) = job
+                    .cv
+                    .wait_timeout(js, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                js = njs;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        // 2. Always perform atomic rename on caller thread so data/ never lacks a promoted file
+        if let Err(err) = fs::rename(src, &dst) {
+            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            js.rename_failed = true;
+            js.renamed = true;
+            job.cv.notify_all();
+            return Err(format!(
+                "rename {} -> {}: {err}",
+                src.display(),
+                dst.display()
+            ));
+        }
+        {
+            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            js.renamed = true;
+            job.cv.notify_all();
+        }
+
+        // 3. Wait remaining budget for fsync(dir)
+        let (dir_done, file_ok, dir_ok) = {
+            let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !js.dir_done {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (njs, res) = job
+                    .cv
+                    .wait_timeout(js, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                js = njs;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            (js.dir_done, js.file_ok, js.dir_ok)
+        };
+
+        let sync_s = started.elapsed().as_secs_f64();
+        let durable = dir_done && file_ok && dir_ok;
+        if !dir_done {
+            logging::warning(
+                "durable.sync_timeout",
+                &[
+                    ("stream", json!(self.shared.stream_name)),
+                    ("filename", json!(final_name)),
+                    ("timeout_s", json!(self.timeout.as_secs_f64())),
+                ],
+            );
+        } else if !durable {
+            logging::warning(
+                "segment.not_durable",
+                &[
+                    ("stream", json!(self.shared.stream_name)),
+                    ("filename", json!(final_name)),
+                    ("reason", json!("sync_failed")),
+                ],
+            );
+        }
+
+        Ok(PromoteOutcome {
+            final_path: dst,
+            size_bytes,
+            sync_s,
+            durable,
+        })
+    }
+
+    fn enqueue_debt(&self, dst: PathBuf) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.debt.len() >= self.shared.debt_max {
+            g.debt.pop_front();
+            g.dropped_debt += 1;
+            let dropped = g.dropped_debt;
+            if dropped & (dropped - 1) == 0 {
+                logging::warning(
+                    "segment.sync_debt_full",
+                    &[
+                        ("stream", json!(self.shared.stream_name)),
+                        ("dropped", json!(dropped)),
+                        ("debt_max", json!(self.shared.debt_max)),
+                    ],
+                );
+            }
+        }
+        g.debt.push_back(dst);
+        self.shared.work_cv.notify_one();
+    }
+}
+
+impl Drop for DurableMover {
+    fn drop(&mut self) {
+        let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        self.shared.work_cv.notify_one();
+    }
+}
+
+fn mover_worker_loop(shared: Arc<MoverShared>) {
+    loop {
+        let (job, debt_batch) = {
+            let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while g.active_job.is_none() && g.debt.is_empty() && !g.shutdown {
+                g.worker_busy = false;
+                shared.idle_cv.notify_all();
+                g = shared.work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.active_job.is_none() && g.debt.is_empty() && g.shutdown {
+                g.worker_busy = false;
+                shared.idle_cv.notify_all();
+                return;
+            }
+            g.worker_busy = true;
+            let job = g.active_job.take();
+            let batch = if job.is_none() {
+                g.debt.drain(..).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (job, batch)
+        };
+
+        if let Some(job) = job {
+            run_sync_job(&shared, &job);
+        } else if !debt_batch.is_empty() {
+            drain_debt_batch(&shared, &debt_batch);
+        }
+    }
+}
+
+fn run_sync_job(shared: &MoverShared, job: &SyncJob) {
+    let file_res = match (shared.sync_fn)(&job.src, false) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // If caller already renamed `src -> dst` after timeout, sync `dst`.
+            if !job.src.exists() && job.dst.exists() {
+                (shared.sync_fn)(&job.dst, false)
+            } else {
+                Err(first_err)
+            }
+        }
+    };
+    let file_ok = match file_res {
+        Ok(()) => true,
+        Err(err) => {
+            logging::error(
+                "segment.sync_failed",
+                &[
+                    ("stream", json!(shared.stream_name)),
+                    ("directory", json!(false)),
+                    ("error", json!(err)),
+                ],
+            );
+            false
+        }
+    };
+
+    let rename_failed = {
+        let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+        js.file_ok = file_ok;
+        js.file_done = true;
+        job.cv.notify_all();
+        while !js.renamed {
+            js = job.cv.wait(js).unwrap_or_else(|e| e.into_inner());
+        }
+        js.rename_failed
+    };
+
+    let dir_ok = if file_ok && !rename_failed {
+        match job.dst.parent() {
+            Some(dir) => match (shared.sync_fn)(dir, true) {
+                Ok(()) => true,
+                Err(err) => {
+                    logging::error(
+                        "segment.sync_failed",
+                        &[
+                            ("stream", json!(shared.stream_name)),
+                            ("directory", json!(true)),
+                            ("error", json!(err)),
+                        ],
+                    );
+                    false
+                }
+            },
+            None => true,
+        }
+    } else {
+        false
+    };
+
+    let mut js = job.state.lock().unwrap_or_else(|e| e.into_inner());
+    js.dir_ok = dir_ok;
+    js.dir_done = true;
+    job.cv.notify_all();
+}
+
+fn drain_debt_batch(shared: &MoverShared, paths: &[PathBuf]) {
+    let mut dirs = HashSet::new();
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        if (shared.sync_fn)(path, false).is_ok() {
+            if let Some(parent) = path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for dir in dirs {
+        let _ = (shared.sync_fn)(&dir, true);
+    }
+}
+
+/// Convenience one-shot durable promotion wrapper (prefer a shared `DurableMover`
+/// per stream in long-running loops).
+pub fn promote_segment(
+    src: &Path,
+    data_dir: &Path,
+    final_name: &str,
+) -> Result<PromoteOutcome, String> {
+    let mover = DurableMover::new("oneshot");
+    mover.promote(src, data_dir, final_name)
+}
+
+/// Generate an 8-lowercase-hex-char run ID from `/dev/urandom` (fallback: pid+time).
+pub fn generate_run_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 4];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            return format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                bytes[0], bytes[1], bytes[2], bytes[3]
+            );
+        }
+    }
+    let pid = std::process::id();
+    let (secs, micros) = crate::clock::now_utc_parts();
+    let mixed = pid ^ (secs as u32) ^ micros;
+    format!("{mixed:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn segment_filename_synced_unsynced_and_validation() {
+        let synced =
+            build_segment_filename(1_765_310_400, 10, "1a2b3c4d", 7, true, OutputFormat::Flac);
+        assert_eq!(synced, "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000007.flac");
+        assert!(is_valid_segment_filename(&synced));
+
+        let unsynced =
+            build_segment_filename(1_765_310_400, 30, "deadbeef", 42, false, OutputFormat::Wav);
+        assert_eq!(
+            unsynced,
+            "2025-12-09T20-00-00Z_30s_deadbeef_00000042_unsynced.wav"
+        );
+        assert!(is_valid_segment_filename(&unsynced));
+
+        // Reject path traversal, wrong padding, uppercase hex, unknown ext
+        for bad in [
+            "../2025-12-09T20-00-00Z_10s_1a2b3c4d_00000007.flac",
+            "2025-12-09T20-00-00Z_10s_1a2b3c4d_000007.flac",
+            "2025-12-09T20-00-00Z_10s_DEADBEEF_00000007.flac",
+            "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000007.mp3",
+            "foo/bar.flac",
+            "",
+        ] {
+            assert!(!is_valid_segment_filename(bad), "expected invalid: {bad}");
+        }
+    }
+
+    fn xattr_capable_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap())
+    }
+
+    #[test]
+    fn durable_mover_syncs_file_and_dir_and_sets_xattr() {
+        let tmp = xattr_capable_tempdir();
+        init_workspace(tmp.path()).unwrap();
+        let src = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+        fs::write(&src, b"fLaC-test-payload").unwrap();
+
+        let calls: Arc<Mutex<Vec<(PathBuf, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_secs(2),
+            16,
+            Arc::new(move |p, is_dir| {
+                calls_ref.lock().unwrap().push((p.to_path_buf(), is_dir));
+                Ok(())
+            }),
+        );
+
+        let final_name = "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000000.flac";
+        let probe = tmp.path().join(".buffer/raw/probe.tmp");
+        fs::write(&probe, b"p").unwrap();
+        let xattr_supported = set_target_xattr(&probe, final_name);
+        let _ = fs::remove_file(&probe);
+
+        let outcome = mover
+            .promote(&src, &tmp.path().join("data/raw"), final_name)
+            .expect("promote");
+        assert!(outcome.durable);
+        assert!(outcome.final_path.is_file());
+        assert!(!src.exists());
+        assert_eq!(outcome.size_bytes, 17);
+
+        // Must have synced file first, then target dir
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected file + dir fsync, got {recorded:?}"
+        );
+        assert!(!recorded[0].1, "first fsync must be the file");
+        assert!(recorded[1].1, "second fsync must be the directory");
+        assert_eq!(recorded[1].0, tmp.path().join("data/raw"));
+
+        if xattr_supported {
+            assert_eq!(
+                get_target_xattr(&outcome.final_path).as_deref(),
+                Some(final_name),
+                "target xattr must be set on promoted file"
+            );
+        }
+    }
+
+    #[test]
+    fn durable_mover_timeout_still_renames_and_queues_debt_without_phantom_promotion() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let data_dir = tmp.path().join("data/raw");
+
+        let sync_count = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&sync_count);
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(60),
+            2,
+            Arc::new(move |_p, _is_dir| {
+                let n = sc.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Ok(())
+            }),
+        );
+
+        let src0 = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+        let src1 = tmp.path().join(".buffer/raw/1a2b3c4d_00000001.part.flac");
+        fs::write(&src0, b"seg0").unwrap();
+        fs::write(&src1, b"seg1").unwrap();
+
+        let name0 = "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000000.flac";
+        let name1 = "2025-12-09T20-00-10Z_10s_1a2b3c4d_00000001.flac";
+
+        // Segment 0 times out waiting for fsync, yet MUST already be renamed into data/
+        let out0 = mover.promote(&src0, &data_dir, name0).expect("promote 0");
+        assert!(!out0.durable);
+        assert!(
+            out0.final_path.is_file(),
+            "file must be in data/ even after sync timeout"
+        );
+        assert!(!src0.exists());
+
+        // Segment 1 arrives while helper is still busy -> immediate non-blocking rename + debt
+        let out1 = mover.promote(&src1, &data_dir, name1).expect("promote 1");
+        assert!(!out1.durable);
+        assert!(out1.final_path.is_file());
+        assert!(!src1.exists());
+
+        assert!(mover.wait_idle(Duration::from_secs(2)));
+        assert!(sync_count.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn durable_mover_fsync_error_costs_durability_never_aborts_promotion() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let src = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
+        fs::write(&src, b"audio-data").unwrap();
+
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_secs(2),
+            8,
+            Arc::new(|_p, is_dir| {
+                if is_dir {
+                    Err("EIO on dir fsync".to_string())
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+
+        let name = "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000000.flac";
+        let out = mover
+            .promote(&src, &tmp.path().join("data/raw"), name)
+            .expect("fsync_dir failure must not fail promotion");
+        assert!(!out.durable);
+        assert!(out.final_path.is_file());
+    }
+
+    #[test]
+    fn rescue_orphans_validates_xattr_prevents_overwrite_and_preserves_non_empty() {
+        let tmp = xattr_capable_tempdir();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let recovered = tmp.path().join("data/recovered");
+
+        // 1. Unfinalized part without xattr -> never deleted, preserved in data/recovered/
+        let unfinished = buf_raw.join("1a2b3c4d_00000000.part.flac");
+        fs::write(&unfinished, b"partial-bytes").unwrap();
+
+        // 2. Empty file -> removed (only 0-byte files may be deleted)
+        let empty = buf_raw.join("1a2b3c4d_00000001.part.flac");
+        fs::write(&empty, b"").unwrap();
+
+        // 3. Existing .collision file -> preserved untouched
+        let existing_collision = buf_raw.join("old.part.flac.collision");
+        fs::write(&existing_collision, b"keep-me").unwrap();
+
+        // 4. Finalized orphan with valid matching xattr (when filesystem supports xattr)
+        let good = buf_raw.join("1a2b3c4d_00000002.part.flac");
+        fs::write(&good, b"good-segment").unwrap();
+        let good_name = "2025-12-09T20-00-20Z_10s_1a2b3c4d_00000002.flac";
+        let xattr_supported = set_target_xattr(&good, good_name);
+
+        // 5. Finalized orphan whose target already exists in data/ -> never overwrite!
+        let colliding = buf_raw.join("1a2b3c4d_00000003.part.flac");
+        fs::write(&colliding, b"new-duplicate").unwrap();
+        let col_name = "2025-12-09T20-00-30Z_10s_1a2b3c4d_00000003.flac";
+        fs::write(data_raw.join(col_name), b"original-data").unwrap();
+        if xattr_supported {
+            assert!(set_target_xattr(&colliding, col_name));
+        }
+
+        // 6. Malicious path-traversal xattr -> xattr rejected, nothing written outside data/,
+        //    and non-empty bytes are preserved safely in data/recovered/ rather than deleted.
+        let evil = buf_raw.join("1a2b3c4d_00000004.part.flac");
+        fs::write(&evil, b"evil").unwrap();
+        if xattr_supported {
+            assert!(set_target_xattr(&evil, "../../pwned.flac"));
+        }
+
+        rescue_orphans(tmp.path());
+
+        assert!(!unfinished.exists(), "unfinished orphan must leave .buffer");
+        assert!(!empty.exists(), "empty orphan must be removed");
+        assert!(existing_collision.is_file(), ".collision must be preserved");
+        assert!(!evil.exists(), "malicious xattr orphan must leave .buffer");
+        assert!(!tmp.path().join("pwned.flac").exists());
+        assert_eq!(
+            fs::read(data_raw.join(col_name)).unwrap(),
+            b"original-data",
+            "existing file in data/ must NEVER be overwritten"
+        );
+
+        let recovered_contents: Vec<Vec<u8>> = fs::read_dir(&recovered)
+            .expect("data/recovered directory must exist for unnameable non-empty orphans")
+            .flatten()
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert!(
+            recovered_contents
+                .iter()
+                .any(|b| b.as_slice() == b"partial-bytes"),
+            "non-empty partial file without xattr must survive in data/recovered/"
+        );
+        assert!(
+            recovered_contents.iter().any(|b| b.as_slice() == b"evil"),
+            "non-empty orphan with rejected xattr must survive safely in data/recovered/"
+        );
+
+        if xattr_supported {
+            assert_eq!(fs::read(data_raw.join(good_name)).unwrap(), b"good-segment");
+            assert!(
+                buf_raw
+                    .join("1a2b3c4d_00000003.part.flac.collision")
+                    .is_file(),
+                "colliding orphan must be preserved as .collision"
+            );
+        }
+    }
+
+    #[test]
+    fn durable_mover_caps_debt_and_recovers_durability_after_hang_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let data_dir = tmp.path().join("data/raw");
+
+        let blocked = Arc::new(AtomicBool::new(true));
+        let synced_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let b_clone = Arc::clone(&blocked);
+        let s_clone = Arc::clone(&synced_paths);
+
+        let mover = DurableMover::with_sync_fn(
+            "raw",
+            Duration::from_millis(40),
+            2, // tight debt_max=2 to verify bounded drop
+            Arc::new(move |p, _is_dir| {
+                while b_clone.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                s_clone.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            }),
+        );
+
+        // Segment 0 hangs inside helper thread (active_job); segments 1..=4 go to debt queue (cap=2)
+        for i in 0..5u64 {
+            let src = tmp
+                .path()
+                .join(format!(".buffer/raw/1a2b3c4d_{i:08}.part.flac"));
+            fs::write(&src, format!("seg-{i}")).unwrap();
+            let name = format!("2025-12-09T20-00-{:02}Z_10s_1a2b3c4d_{i:08}.flac", i * 10);
+            let out = mover.promote(&src, &data_dir, &name).expect("promote");
+            assert!(!out.durable);
+            assert!(out.final_path.is_file());
+        }
+        // 4 deferred segments pushed into debt_max=2 -> exactly 2 dropped!
+        assert_eq!(mover.dropped_debt(), 2);
+
+        // Unblock disk -> helper drains remaining 2 debt files + dir sync
+        blocked.store(false, Ordering::Relaxed);
+        assert!(mover.wait_idle(Duration::from_secs(2)));
+        let synced = synced_paths.lock().unwrap();
+        assert!(synced
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with("00000003.flac")));
+        assert!(synced
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with("00000004.flac")));
+        drop(synced);
+
+        // Next segment after hang clears is durable again!
+        let src5 = tmp.path().join(".buffer/raw/1a2b3c4d_00000005.part.flac");
+        fs::write(&src5, b"seg-5").unwrap();
+        let out5 = mover
+            .promote(
+                &src5,
+                &data_dir,
+                "2025-12-09T20-00-50Z_10s_1a2b3c4d_00000005.flac",
+            )
+            .expect("promote after recovery");
+        assert!(out5.durable, "must recover to durable once disk answers");
+    }
+
+    #[test]
+    fn f6_second_collision_preserves_both_and_failed_collision_move_keeps_original() {
+        use crate::ffi_flac::FlacEncoder;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+
+        let target_name = "2025-12-09T20-00-00Z_10s_1a2b3c4d_00000003.flac";
+        fs::write(data_raw.join(target_name), b"original-segment").unwrap();
+
+        let write_tagged_flac = |path: &Path, sample_val: i32| {
+            let tags = [
+                ("SILVASONIC_STREAM", "raw"),
+                ("SILVASONIC_RUN_ID", "1a2b3c4d"),
+                ("SILVASONIC_SEQ", "3"),
+                ("SILVASONIC_STARTED_AT", "2025-12-09T20:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ];
+            let mut enc = FlacEncoder::create(path, 48_000, 1, 16, 5, 4_096, &tags).unwrap();
+            enc.write_interleaved(&vec![sample_val; 4_096]).unwrap();
+            enc.finish().unwrap();
+        };
+
+        // First colliding orphan -> preserved as `.collision`
+        let part = buf_raw.join("1a2b3c4d_00000003.part.flac");
+        write_tagged_flac(&part, 1111);
+        let first_bytes = fs::read(&part).unwrap();
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        // Second colliding orphan with the exact same `.part.flac` filename ->
+        // must be saved under a distinct `.collision` name, NEVER overwriting the first!
+        write_tagged_flac(&part, 2222);
+        let second_bytes = fs::read(&part).unwrap();
+        assert_ne!(first_bytes, second_bytes);
+        rescue_orphans_with_duration(tmp.path(), Some(10));
+
+        let collision_files: Vec<PathBuf> = fs::read_dir(&buf_raw)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().ends_with(".collision"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            collision_files.len(),
+            2,
+            "both colliding orphans must survive with distinct names, got {collision_files:?}"
+        );
+        let contents: Vec<Vec<u8>> = collision_files
+            .iter()
+            .map(|p| fs::read(p).unwrap())
+            .collect();
+        assert!(
+            contents.contains(&first_bytes),
+            "first collision audio (1111) was overwritten!"
+        );
+        assert!(
+            contents.contains(&second_bytes),
+            "second collision audio (2222) was lost!"
+        );
+
+        // Case 2: Blocker directory at `.collision` succeeds on `.1.collision` without losing audio.
+        let existing_dst = "2025-12-09T20-00-10Z_10s_1a2b3c4d_00000004.flac";
+        fs::write(data_raw.join(existing_dst), b"already-there").unwrap();
+        let src_tmp = buf_raw.join("reencoded_0004.tmp");
+        fs::write(&src_tmp, b"reencoded-audio").unwrap();
+        let orig = buf_raw.join("1a2b3c4d_00000004.part.flac");
+        fs::write(&orig, b"precious-original-audio").unwrap();
+        let blocker_dir = buf_raw.join("1a2b3c4d_00000004.part.flac.collision");
+        fs::create_dir_all(&blocker_dir).unwrap();
+        promote_or_preserve_collision(
+            &src_tmp,
+            &orig,
+            &data_raw,
+            "raw",
+            "1a2b3c4d_00000004.part.flac",
+            existing_dst,
+            true,
+        );
+        let fallback_collision = buf_raw.join("1a2b3c4d_00000004.part.flac.1.collision");
+        assert!(
+            fallback_collision.is_file(),
+            "blocker dir at .collision must fall back to .1.collision"
+        );
+        assert_eq!(fs::read(&fallback_collision).unwrap(), b"reencoded-audio");
+
+        // Case 3: Genuine `Err(err)` collision-move failure in a writable directory must
+        // preserve `orig_path` untouched (never unlink `orig` when collision move fails).
+        let existing_dst_err = "2025-12-09T20-00-20Z_10s_1a2b3c4d_00000005.flac";
+        fs::write(data_raw.join(existing_dst_err), b"already-there-5").unwrap();
+        let missing_src = buf_raw.join("missing_reencoded_0005.tmp");
+        let orig_err = buf_raw.join("1a2b3c4d_00000005.part.flac");
+        fs::write(&orig_err, b"precious-original-0005").unwrap();
+        promote_or_preserve_collision(
+            &missing_src,
+            &orig_err,
+            &data_raw,
+            "raw",
+            "1a2b3c4d_00000005.part.flac",
+            existing_dst_err,
+            true,
+        );
+        assert!(
+            orig_err.is_file(),
+            "orig_path must survive untouched when move_to_unique_collision returns Err"
+        );
+        assert_eq!(fs::read(&orig_err).unwrap(), b"precious-original-0005");
+        assert!(
+            !buf_raw
+                .join("1a2b3c4d_00000005.part.flac.collision")
+                .exists(),
+            "no .collision file should be created when collision move fails"
+        );
+
+        // Case 4: Read-only collision directory (non-root) fails with EACCES, preserves
+        // `orig_path` untouched, and cleans up the distinct temporary re-encoded file.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = tmp.path().join("ro_buf");
+            fs::create_dir_all(&ro_dir).unwrap();
+            let orig_ro = ro_dir.join("1a2b3c4d_00000006.part.flac");
+            fs::write(&orig_ro, b"precious-ro-original").unwrap();
+            let ext_src = tmp.path().join("reencoded_0006.tmp");
+            fs::write(&ext_src, b"reencoded-temp-0006").unwrap();
+            let existing_dst_ro = "2025-12-09T20-00-30Z_10s_1a2b3c4d_00000006.flac";
+            fs::write(data_raw.join(existing_dst_ro), b"already-there-6").unwrap();
+
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _restore = RestoreMode(ro_dir.clone());
+
+            promote_or_preserve_collision(
+                &ext_src,
+                &orig_ro,
+                &data_raw,
+                "raw",
+                "1a2b3c4d_00000006.part.flac",
+                existing_dst_ro,
+                true,
+            );
+            assert!(
+                orig_ro.is_file(),
+                "orig_path must survive when collision dir is read-only (EACCES)"
+            );
+            assert_eq!(fs::read(&orig_ro).unwrap(), b"precious-ro-original");
+            assert!(
+                !ext_src.exists(),
+                "distinct temporary src_to_move must be cleaned up on Err(err)"
+            );
+        }
+
+        // A transient stat() failure (EIO / EACCES) must NEVER classify an orphan as 0 bytes.
+        let io_err: std::io::Result<fs::Metadata> = Err(std::io::Error::other("injected EIO"));
+        assert!(!is_confirmed_empty_file(&io_err));
+        let non_empty_meta = fs::metadata(data_raw.join(target_name));
+        assert!(!is_confirmed_empty_file(&non_empty_meta));
+        let empty_probe = tmp.path().join("zero_probe");
+        fs::write(&empty_probe, b"").unwrap();
+        assert!(is_confirmed_empty_file(&fs::metadata(&empty_probe)));
+    }
+}

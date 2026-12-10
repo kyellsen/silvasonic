@@ -64,14 +64,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
 
-# Filename pattern produced by FFmpeg pipeline (v0.6+, ADR-0011):
-#   Example:  2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.wav
-#   Named while the clock was unsynchronised: ..._00000000_unsynced.wav
+# Filename pattern produced by Recorder pipeline (v0.6+, ADR-0011, ADR-0051):
+#   Example:  2026-03-26T01-35-00Z_10s_1a2b3c4d_00000000.flac (or legacy .wav)
+#   Named while the clock was unsynchronised: ..._00000000_unsynced.flac
 _FILENAME_TIME_FORMAT = "%Y-%m-%dT%H-%M-%S"
+_AUDIO_SUFFIXES = (".flac", ".wav")
 _FILENAME_REGEX = re.compile(
     r"^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_"
     r"(?P<duration>\d+)s_(?P<run_id>[a-f0-9]{8})_(?P<seq>\d{8})"
-    r"(?P<unsynced>_unsynced)?\.wav$"
+    r"(?P<unsynced>_unsynced)?\.(?:flac|wav)$"
 )
 
 #: The two streams of a segment (ADR-0011), each in ``{workspace}/data/{stream}/``.
@@ -261,7 +262,7 @@ class IndexerState:
                     continue
                 listed_wall_ns = time.time_ns()
                 try:
-                    names = {name for name in os.listdir(path) if name.endswith(".wav")}
+                    names = {name for name in os.listdir(path) if name.endswith(_AUDIO_SUFFIXES)}
                 except OSError:
                     log.warning("indexer.listing_failed", directory=f"{workspace}/data/{stream}")
                     continue

@@ -347,3 +347,40 @@ async def test_full_target_is_told_from_other_failures(
 
     assert result.is_target_full is full
     assert result.is_connection_error is connection
+
+
+@pytest.mark.unit
+async def test_batch_context_caches_rclone_conf(
+    settings: SyncSettings,
+    encryption_key: bytes,
+    tmp_path: Path,
+) -> None:
+    """Inside ``async with RcloneClient``, rclone.conf is generated once and unlinked on exit."""
+    f1 = tmp_path / "a.flac"
+    f2 = tmp_path / "b.flac"
+    f1.write_bytes(b"flac1")
+    f2.write_bytes(b"flac2")
+    conf = tmp_path / "cached.conf"
+    conf.write_text("[myremote]\ntype = s3\n", encoding="utf-8")
+
+    async def mock_exec(*_args: Any, **_kwargs: Any) -> AsyncMock:
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate.return_value = (b"", b"")
+        return proc
+
+    client = RcloneClient(settings, encryption_key)
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=mock_exec),
+        patch.object(
+            client, "_generate_rclone_conf", new_callable=AsyncMock, return_value=conf
+        ) as gen,
+    ):
+        async with client:
+            r1 = await client.upload_file(f1, "bucket/a.flac")
+            r2 = await client.upload_file(f2, "bucket/b.flac")
+            assert conf.exists()
+
+    assert r1.success and r2.success
+    assert gen.await_count == 1
+    assert not conf.exists()

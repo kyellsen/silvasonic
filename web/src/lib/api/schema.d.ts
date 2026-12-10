@@ -2221,6 +2221,7 @@ export interface components {
                 sample_rate_hz: number;
                 /** @default 1 */
                 channels: number;
+                capture_channels?: number | null;
                 /**
                  * @default S16LE
                  * @enum {string}
@@ -2249,6 +2250,11 @@ export interface components {
                 live_stream_enabled: boolean;
                 /** @default 10 */
                 segment_duration_s: number;
+                /**
+                 * @default flac
+                 * @enum {string}
+                 */
+                format: "flac" | "wav";
             };
         };
         MicrophoneProfilePage: {
@@ -3306,6 +3312,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
+                "audio/flac": string;
                 "audio/wav": string;
             };
         };

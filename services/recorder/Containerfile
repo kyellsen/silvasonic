@@ -1,15 +1,38 @@
+FROM docker.io/library/rust:1-slim-trixie AS rust-builder
+
+WORKDIR /build
+
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libasound2-dev \
+    libflac-dev \
+    libsoxr-dev \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/silvasonic-recorder/ crates/silvasonic-recorder/
+
+RUN cargo build --release --locked --bin silvasonic-recorder
+
 FROM python:3.14-slim-trixie AS base
 
 WORKDIR /app
 
-# 1. Install system dependencies (ADR-0024: FFmpeg as audio engine)
+# 1. Install system dependencies (ADR-0051: native Rust recorder + libFLAC/libsoxr;
+#    ffmpeg kept temporarily for Python fallback until Raspberry Pi 5 field soak passes)
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     libasound2t64 \
+    libflac14 \
+    libsoxr0 \
     alsa-utils \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
+
+# Native Rust recorder binary (ADR-0051)
+COPY --from=rust-builder /build/target/release/silvasonic-recorder /usr/local/bin/silvasonic-recorder
 
 # 2. Get the 'uv' tool directly
 COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
@@ -19,7 +42,7 @@ COPY pyproject.toml uv.lock ./
 COPY packages/ packages/
 COPY services/recorder/ services/recorder/
 
-# The Recorder's integration tests with this image's FFmpeg (testing.md §4).
+# The Recorder's integration tests inside this image (testing.md §4).
 # `just ci` builds this target after the images and runs it without a network
 # (scripts/ci.py). It shares every layer above with the runtime stage and adds
 # the lockfile's `test` group, the root conftest.py and the audio fixtures.
@@ -41,7 +64,7 @@ CMD ["pytest", "--version"]
 
 FROM base AS runtime
 
-# 4. Install dependencies and code in one go
+# 4. Install Python fallback dependencies (invocable via --entrypoint python -m silvasonic.recorder)
 RUN uv sync --frozen --no-cache --no-dev --no-editable --package silvasonic-recorder
 
 # 5. Add virtual environment to PATH
@@ -51,5 +74,5 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 EXPOSE 9500
 
-ENTRYPOINT ["python", "-m"]
-CMD ["silvasonic.recorder"]
+ENTRYPOINT ["/usr/local/bin/silvasonic-recorder"]
+CMD []

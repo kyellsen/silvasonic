@@ -1,14 +1,14 @@
 """Full CI pipeline.
 
-Lock → Audit → Containerfile → Lint → Tiers → Release → Type → Web → Unit → Int → Clear
-→ Build → Recorder Image → System → Smoke → E2E.
+Lock → Audit → Containerfile → Lint → Tiers → Release → Type → Rust Static → Web → Unit → Rust Tests
+→ Int → Clear → Build → Recorder Image → System → Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 
 Usage:
     python3 scripts/ci.py
 
-Orchestrates 17 stages in order and prints a unified final summary
+Orchestrates all CI stages in order and prints a unified final summary
 with colored pass/fail indicators.
 
 Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint)
@@ -48,6 +48,7 @@ from common import Colors, configure_podman_env, ensure_initialized
 from compose import RUNTIME_VAR
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
+from rust_gate import check_rust_static, run_rust_tests
 from test import cmd_e2e, cmd_integration, cmd_smoke, cmd_system, cmd_unit
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -66,6 +67,7 @@ ALWAYS_RUN_STAGES: set[str] = {
     "Test Tiers",
     "Release Consistency",
     "ty",
+    "Rust Static",
 }
 
 # Stages that are skipped by default (dev convenience).
@@ -596,8 +598,10 @@ def main() -> None:
         ("Test Tiers", check_test_tiers),
         ("Release Consistency", check_release_consistency),
         ("ty", _stage_ty),
+        ("Rust Static", check_rust_static),
         ("Web Gate", _stage_web_gate),
         ("Unit Tests", _stage_unit_tests),
+        ("Rust Tests", run_rust_tests),
         ("Integration Tests", _stage_integration_tests),
         ("Clear", _stage_clear),
         ("Build Images", _stage_build),
