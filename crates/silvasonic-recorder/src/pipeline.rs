@@ -1055,6 +1055,11 @@ fn run_writer_loop(
 
         if avail_samples < cap_ch {
             if consumer.is_abandoned() {
+                // Re-check ring availability after observing abandonment: the producer may
+                // have pushed samples (e.g. during `flush_and_cut_at_gap`) before dropping.
+                if consumer.buffered_samples() >= cap_ch {
+                    continue;
+                }
                 while let Some(gap) = consumer.pop_gap() {
                     pending_gaps.push_back(gap);
                 }
