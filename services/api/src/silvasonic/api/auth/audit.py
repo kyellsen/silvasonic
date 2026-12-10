@@ -37,15 +37,12 @@ def is_refusal_audit_action(action: str) -> bool:
 def audit_refusal_clause() -> ColumnElement[bool]:
     """Single shared SQLAlchemy predicate for refusal rows in ``audit_log`` (M-6).
 
-    Refusal rows (``denied`` and ``*_failed`` / ``*.failed`` / ``*.denied``) are
-    capped apart from operational mutation rows in retention so a flood of
-    refusals can never push out records of what was done.
+    Derived from :data:`AUDIT_ACTION_DENIED` and :data:`AUDIT_REFUSAL_SUFFIXES`
+    so the Python classifier and SQLite query predicate share one vocabulary.
     """
     return or_(
         AuditLog.action == AUDIT_ACTION_DENIED,
-        AuditLog.action.op("GLOB")("*_failed"),
-        AuditLog.action.op("GLOB")("*.failed"),
-        AuditLog.action.op("GLOB")("*.denied"),
+        *(AuditLog.action.op("GLOB")(f"*{suffix}") for suffix in AUDIT_REFUSAL_SUFFIXES),
     )
 
 
