@@ -66,11 +66,14 @@ function silentSince(since: string): string {
   data-testid="fleet-station"
   data-state={station.state}
 >
-  <header class="flex items-start gap-3">
+  <header class="relative flex items-start gap-3">
     <StateDot tone={past ? "unknown" : stateTone(station.state)} class="mt-2" />
     <div class="min-w-0 flex-1">
       <h2 class="truncate text-base font-semibold">
-        <a href="/stations/{station.id}" class="hover:underline focus-visible:underline">
+        <a
+          href="/stations/{station.id}"
+          class="hover:underline focus-visible:underline pointer-coarse:after:absolute pointer-coarse:after:inset-0 pointer-coarse:after:content-['']"
+        >
           {station.name}
         </a>
       </h2>
