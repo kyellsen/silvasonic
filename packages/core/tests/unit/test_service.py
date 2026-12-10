@@ -816,3 +816,89 @@ class TestHoldUnhealthy:
 
         status = svc.health.get_status()
         assert (status["status"], status["live"]) == ("error", True)
+
+
+@pytest.mark.unit
+class TestSilvaServiceNativeMode:
+    """Subclasses omitting ``redis_url`` still disable Redis via ``SILVASONIC_REDIS_URL=''``."""
+
+    @patch("silvasonic.core.service_context.start_health_server")
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    @patch("silvasonic.core.service_context.get_redis_connection", new_callable=AsyncMock)
+    async def test_subclass_omitting_redis_url_respects_empty_env(
+        self,
+        mock_get_redis: AsyncMock,
+        mock_rc: MagicMock,
+        mock_log: MagicMock,
+        mock_hs: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from silvasonic.core.service import SilvaService
+
+        monkeypatch.setenv("SILVASONIC_REDIS_URL", "")
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+
+        class _NativeController(SilvaService):
+            service_name = "controller"
+            service_port = 9100
+
+            def __init__(self) -> None:
+                super().__init__(instance_id="controller")
+
+            async def run(self) -> None:
+                self._shutdown_event.set()
+
+        svc = _NativeController()
+        assert svc._ctx.redis_url is None
+
+        await svc._setup()
+        try:
+            mock_get_redis.assert_not_awaited()
+            mock_hs.assert_not_called()
+            assert svc._ctx._redis_retry_task is None
+            assert svc._ctx.heartbeat is not None
+            assert svc._ctx.heartbeat.redis is None
+        finally:
+            await svc._teardown()
+
+    @patch("silvasonic.core.service_context.configure_logging")
+    @patch("silvasonic.core.service_context.ResourceCollector")
+    async def test_first_status_file_includes_get_extra_meta(
+        self,
+        mock_rc: MagicMock,
+        mock_log: MagicMock,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The initial status.json of a SilvaService subclass already carries get_extra_meta."""
+        import json
+
+        from silvasonic.core.service import SilvaService
+
+        mock_rc.return_value.collect.return_value = {"cpu_percent": 1.0}
+        monkeypatch.setenv("SILVASONIC_REDIS_URL", "")
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(tmp_path))
+
+        class _MetaRecorder(SilvaService):
+            service_name = "recorder"
+            service_port = 9500
+
+            def get_extra_meta(self) -> dict[str, Any]:
+                return {"recording": {"active": False, "restarts": 0}}
+
+            async def run(self) -> None:
+                self._shutdown_event.set()
+
+        svc = _MetaRecorder(instance_id="rec-01", heartbeat_interval=10.0)
+        await svc._setup()
+        try:
+            status_file = tmp_path / "rec-01" / "status.json"
+            assert status_file.is_file()
+            raw = json.loads(status_file.read_text(encoding="utf-8"))
+            assert "recording" in raw["meta"]
+            assert "resources" in raw["meta"]
+            assert raw["meta"]["recording"] == {"active": False, "restarts": 0}
+        finally:
+            await svc._teardown()

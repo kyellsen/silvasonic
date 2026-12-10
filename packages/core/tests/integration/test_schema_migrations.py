@@ -422,6 +422,18 @@ def _step(path: Path, *arguments: str, release: tuple[Migration, ...] | None = N
     return step.main(["--database", str(path), *arguments], available=release)
 
 
+_DATED_BACKUP_RE = re.compile(r"\.pre-migration-\d{8}T\d{6}Z(?:-\d+)?$")
+
+
+def _backups(path: Path) -> list[Path]:
+    """All completed dated pre-migration backups beside *path*, sorted by name."""
+    return sorted(
+        candidate
+        for candidate in path.parent.glob(f"{path.name}.pre-migration-*")
+        if not candidate.name.endswith(".partial")
+    )
+
+
 @pytest.mark.integration
 class TestMigrationStep:
     """``python -m silvasonic.core.database.migrate``: backup, exit codes, nothing half-way."""
@@ -437,7 +449,7 @@ class TestMigrationStep:
             connection.close()
         assert schema_version(path) == V
         assert journal == "wal"
-        assert not step.backup_path(path).exists()
+        assert _backups(path) == []
 
     def test_nothing_pending_writes_no_backup(self, tmp_path: Path) -> None:
         """Started before the database clients at every start, mostly with nothing to do."""
@@ -445,19 +457,29 @@ class TestMigrationStep:
         _station(path).close()
         assert _step(path) == step.EXIT_OK
         assert schema_version(path) == V
-        assert not step.backup_path(path).exists()
+        assert _backups(path) == []
+
+    def test_no_function_predicts_a_backup_name(self) -> None:
+        """Callers use the path write_backup() returns or a glob, never a predicted name."""
+        assert not hasattr(step, "backup_path")
 
     def test_pending_file_is_applied_after_a_backup_of_the_state_before(
-        self, tmp_path: Path
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """The backup is the database as it was: old version, old schema, every row."""
         path = tmp_path / "silvasonic.db"
         _station(path).close()
+        capsys.readouterr()
 
         assert _step(path, release=next_release(REBUILD_MODULES)) == step.EXIT_OK
 
-        backup_file = step.backup_path(path)
-        assert backup_file == tmp_path / "silvasonic.db.pre-migration"
+        [backup_file] = _backups(path)
+        assert _DATED_BACKUP_RE.search(backup_file.name), backup_file.name
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        backup_events = [e for e in events if e["event"] == "migrate.backup_written"]
+        assert len(backup_events) == 1
+        assert backup_events[0]["backup"] == str(backup_file)
+
         assert schema_version(path) == V + 1
         assert schema_version(backup_file) == V
         backup = connect(backup_file)
@@ -475,18 +497,59 @@ class TestMigrationStep:
             migrated.close()
         assert sorted(p.name for p in tmp_path.iterdir() if "partial" in p.name) == []
 
-    def test_backup_is_one_copy_replaced_by_the_next_run(self, tmp_path: Path) -> None:
-        """A copy left lying would take room from the recordings for good."""
+    def test_sequential_migrations_keep_distinct_dated_backups(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A second migration writes its own dated backup and never overwrites the first."""
         path = tmp_path / "silvasonic.db"
         _station(path).close()
+        capsys.readouterr()
+
         assert _step(path, release=next_release(REBUILD_MODULES)) == step.EXIT_OK
         assert _step(path, release=next_release(REBUILD_MODULES, INDEX_MODULES)) == step.EXIT_OK
 
         assert schema_version(path) == V + 2
-        assert schema_version(step.backup_path(path)) == V + 1
-        assert sorted(p.name for p in tmp_path.iterdir() if "pre-migration" in p.name) == [
-            "silvasonic.db.pre-migration"
-        ]
+        backups = _backups(path)
+        assert len(backups) == 2
+        assert backups[0] != backups[1]
+        assert all(_DATED_BACKUP_RE.search(b.name) for b in backups)
+        assert [schema_version(b) for b in backups] == [V, V + 1]
+
+        lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        reported = [line["backup"] for line in lines if line["event"] == "migrate.backup_written"]
+        assert reported == [str(backups[0]), str(backups[1])]
+
+    def test_same_second_collision_appends_counter_suffix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two migrations in the same UTC second keep distinct files via counter suffix."""
+        from datetime import UTC, datetime
+
+        frozen = datetime(2026, 12, 10, 18, 30, 0, tzinfo=UTC)
+        seen_tzs: list[Any] = []
+
+        class _FrozenClock:
+            @staticmethod
+            def now(tz: Any = None) -> datetime:
+                seen_tzs.append(tz)
+                return frozen
+
+        monkeypatch.setattr(step, "datetime", _FrozenClock)
+        path = tmp_path / "silvasonic.db"
+        _station(path).close()
+
+        first = step.run(path, lock_timeout_s=5, available=next_release(REBUILD_MODULES))
+        second = step.run(
+            path, lock_timeout_s=5, available=next_release(REBUILD_MODULES, INDEX_MODULES)
+        )
+
+        assert seen_tzs
+        assert all(tz is UTC for tz in seen_tzs)
+        assert first.backup == tmp_path / "silvasonic.db.pre-migration-20261210T183000Z"
+        assert second.backup == tmp_path / "silvasonic.db.pre-migration-20261210T183000Z-1"
+        assert _backups(path) == [first.backup, second.backup]
+        assert schema_version(first.backup) == V
+        assert schema_version(second.backup) == V + 1
 
     def test_log_is_folded_into_the_file_after_a_migration(self, tmp_path: Path) -> None:
         """A rebuild writes its rows to the log; they do not stay there."""
@@ -526,7 +589,7 @@ class TestMigrationStep:
         connection.close()
         assert _step(path) == step.EXIT_NEWER
         assert schema_version(path) == V + 1
-        assert not step.backup_path(path).exists()
+        assert _backups(path) == []
 
     @pytest.mark.parametrize("wal", [True, False])
     def test_locked_database_exits_3(self, tmp_path: Path, wal: bool) -> None:
@@ -541,7 +604,7 @@ class TestMigrationStep:
             holder.close()
         assert code == step.EXIT_LOCKED
         assert schema_version(path) == V
-        assert not step.backup_path(path).exists()
+        assert _backups(path) == []
 
     def test_lock_timeout_comes_from_the_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -626,7 +689,7 @@ class TestMigrationStep:
 
         assert code == step.EXIT_NO_SPACE
         assert schema_version(path) == V
-        assert not step.backup_path(path).exists()
+        assert _backups(path) == []
 
     def test_free_space_covers_backup_and_rebuild_of_file_and_log(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -654,34 +717,40 @@ class TestMigrationStep:
         finally:
             connection.close()
 
-    def test_backup_that_cannot_be_written_exits_1_before_any_change(self, tmp_path: Path) -> None:
+    def test_backup_that_cannot_be_written_exits_1_before_any_change(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """No backup, no migration."""
         path = tmp_path / "silvasonic.db"
         _station(path).close()
-        occupied = step.backup_path(path)
-        occupied.mkdir()
-        (occupied / "in-the-way").touch()
+
+        def fail_replace(_src: object, _dst: object) -> None:
+            raise OSError("disk read-only")
+
+        monkeypatch.setattr(step.os, "replace", fail_replace)
 
         code = _step(path, release=next_release(REBUILD_MODULES))
 
         assert code == step.EXIT_FAILED
         assert schema_version(path) == V
+        assert _backups(path) == []
         assert sorted(p.name for p in tmp_path.iterdir() if "partial" in p.name) == []
 
     def test_partial_backup_of_an_interrupted_run_is_replaced(self, tmp_path: Path) -> None:
         """A run that lost power while it copied must not block every run after it."""
         path = tmp_path / "silvasonic.db"
         _station(path).close()
-        backup = step.backup_path(path)
-        leftover = backup.with_name(backup.name + ".partial")
+        leftover = tmp_path / "silvasonic.db.pre-migration-20260101T000000Z.partial"
         leftover.write_bytes(b"half a copy")
 
         code = _step(path, release=next_release(REBUILD_MODULES))
 
         assert code == step.EXIT_OK
         assert schema_version(path) == V + 1
+        [backup] = _backups(path)
         assert schema_version(backup) == V
         assert not leftover.exists()
+        assert sorted(p.name for p in tmp_path.iterdir() if "partial" in p.name) == []
 
     def test_missing_directory_exits_1(self, tmp_path: Path) -> None:
         """The step does not create a workspace that is not there."""
@@ -720,9 +789,11 @@ class TestMigrationStep:
             assert line["service"] == "database-migrate"
             assert line["timestamp"].endswith("Z")
         assert [line["level"] for line in lines] == ["info", "info", "error"]
+        [backup_file] = _backups(path)
         assert lines[0]["version"] == V
-        assert lines[0]["backup"] == str(step.backup_path(path))
+        assert lines[0]["backup"] == str(backup_file)
         assert (lines[1]["before"], lines[1]["version"], lines[1]["expected"]) == (V, V + 1, V + 1)
+        assert lines[1]["backup"] == str(backup_file)
         assert lines[1]["database"] == str(path)
         assert lines[2]["exit_code"] == step.EXIT_NEWER
         assert lines[2]["found"] == V + 1
@@ -801,9 +872,10 @@ class TestAnotherDatabase:
             connection.close()
         migrated = step.run(path, lock_timeout_s=5, available=files)
 
+        [backup_file] = _backups(path)
         assert (created.before, created.after, created.backup) == (0, 1, None)
         assert (migrated.before, migrated.after) == (1, 2)
-        assert migrated.backup == step.backup_path(path)
+        assert migrated.backup == backup_file
         connection = connect(path)
         try:
             assert table_names(connection) == ["stations"]
@@ -827,7 +899,9 @@ class TestAnotherDatabase:
 
         result = step.run(path, lock_timeout_s=5, available=files, on_backup=on_backup)
 
-        assert seen == [(step.backup_path(path), 1, 1, 1, ["0002_station_names.sql"])]
+        [backup_file] = _backups(path)
+        assert seen == [(backup_file, 1, 1, 1, ["0002_station_names.sql"])]
+        assert result.backup == backup_file
         assert result.after == 2
 
     def test_newer_database_is_refused_in_the_words_of_its_owner(self, tmp_path: Path) -> None:
