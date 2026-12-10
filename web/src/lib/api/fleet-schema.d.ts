@@ -451,18 +451,23 @@ export interface components {
              * @example unauthenticated
              * @example invalid_credentials
              * @example forbidden
+             * @example session_required
              * @example csrf_rejected
              * @example not_found
              * @example module_unavailable
              * @example conflict
              * @example setup_completed
+             * @example user_has_reviews
              * @example media_unavailable
              * @example precondition_failed
              * @example precondition_required
+             * @example payload_too_large
              * @example validation_failed
              * @example export_too_large
              * @example rate_limited
              * @example writes_disabled
+             * @example setup_code_unavailable
+             * @example auth_busy
              * @example database_busy
              * @example database_unavailable
              * @example database_schema_mismatch
@@ -843,7 +848,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`) */
+        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`, `user_has_reviews`) */
         Conflict: {
             headers: {
                 [name: string]: unknown;

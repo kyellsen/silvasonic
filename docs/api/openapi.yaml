@@ -158,9 +158,13 @@ paths:
           description: Station claimed; the response sets the session cookie
           headers: {Set-Cookie: {$ref: '#/components/headers/SessionCookie'}}
           content: {application/json: {schema: {$ref: '#/components/schemas/Session'}}}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
         '409': {$ref: '#/components/responses/Conflict'}
         '422': {$ref: '#/components/responses/ValidationFailed'}
         '429': {$ref: '#/components/responses/RateLimited'}
+        '503':
+          description: Setup is required, but the station's setup code is not available (`setup_code_unavailable`), or password hashing is saturated (`auth_busy`)
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Auth ───────────────────────────────
@@ -189,6 +193,7 @@ paths:
       summary: End the current session
       x-maturity: core
       x-required-role: viewer
+      security: [{sessionCookie: []}]
       responses:
         '204': {description: Session ended and cookie cleared}
         default: {$ref: '#/components/responses/Problem'}
@@ -199,6 +204,7 @@ paths:
       summary: Who am I, and until when
       x-maturity: core
       x-required-role: viewer
+      security: [{sessionCookie: []}]
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Session'}}}}
         '401': {$ref: '#/components/responses/Unauthenticated'}
@@ -231,9 +237,10 @@ paths:
       tags: [Auth]
       operationId: changePassword
       summary: Change the signed-in user's password
-      description: Ends every other session of the user.
+      description: Ends every other session of the user and revokes their personal API tokens and trusted devices.
       x-maturity: core
       x-required-role: viewer
+      security: [{sessionCookie: []}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PasswordChange'}}}}
       responses:
         '204': {description: Password changed}
@@ -327,6 +334,7 @@ paths:
       summary: Create an account
       x-maturity: core
       x-required-role: admin
+      security: [{sessionCookie: []}]
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/UserCreate'}}}}
       responses:
         '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
@@ -349,9 +357,10 @@ paths:
       tags: [Users]
       operationId: updateUser
       summary: Change role, state, language or reset the password
-      description: The last active administrator can be neither demoted nor deactivated (`409`).
+      description: 'The last active administrator can be neither demoted nor deactivated (`409`). Deactivating an account (`active: false`) revokes its sessions, personal API tokens and trusted devices.'
       x-maturity: core
       x-required-role: admin
+      security: [{sessionCookie: []}]
       requestBody: {required: true, content: {application/merge-patch+json: {schema: {$ref: '#/components/schemas/UserUpdate'}}}}
       responses:
         '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
@@ -363,12 +372,20 @@ paths:
       tags: [Users]
       operationId: deleteUser
       summary: Delete an account with its sessions and tokens
+      description: >-
+        Refused with `409` (`conflict`) for the last active administrator, or `409`
+        (`user_has_reviews`) when the account has reviewed detections; deactivate the
+        account with `PATCH /users/{user_id}` (`active: false`) instead so the review
+        record stays intact.
       x-maturity: core
       x-required-role: admin
+      security: [{sessionCookie: []}]
       responses:
         '204': {description: Deleted}
         '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
+        '409':
+          description: The last active administrator cannot be deleted (`conflict`), or the account has reviewed detections (`user_has_reviews`)
+          content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
         default: {$ref: '#/components/responses/Problem'}
 
   # ─────────────────────────────── Station ───────────────────────────────
@@ -1794,8 +1811,11 @@ components:
       name: __Host-Http-silvasonic_session
       description: |
         Opaque server-side session for browsers, set by `POST /auth/login` and
-        `POST /setup` as `Secure; HttpOnly; SameSite=Strict; Path=/`. Unsafe
-        methods must send `X-Silvasonic-Csrf: 1`.
+        `POST /setup` as `__Host-Http-silvasonic_session` with
+        `Secure; HttpOnly; SameSite=Strict; Path=/` on HTTPS requests. Before
+        HTTPS is enabled on every station hostname (ADR-0035), plain-HTTP
+        requests use `silvasonic_session` with `HttpOnly; SameSite=Strict; Path=/`
+        (ADR-0034 §5.3). Unsafe methods must send `X-Silvasonic-Csrf: 1`.
     bearerToken:
       type: http
       scheme: bearer
@@ -1850,7 +1870,7 @@ components:
       description: No such resource (`not_found`), or the feature is absent on this station (`module_unavailable`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Conflict:
-      description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`)
+      description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`, `user_has_reviews`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     WritesDisabled:
       description: The station accepts no changes (`writes_disabled`); `Info.writes_enabled` says so in advance
@@ -1939,7 +1959,7 @@ components:
         code:
           type: string
           description: Stable machine-readable code; open enum
-          examples: [unauthenticated, invalid_credentials, forbidden, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, media_unavailable, precondition_failed, precondition_required, validation_failed, export_too_large, rate_limited, writes_disabled, database_busy, database_unavailable, database_schema_mismatch, log_source_unavailable, internal_error]
+          examples: [unauthenticated, invalid_credentials, forbidden, session_required, csrf_rejected, not_found, module_unavailable, conflict, setup_completed, user_has_reviews, media_unavailable, precondition_failed, precondition_required, payload_too_large, validation_failed, export_too_large, rate_limited, writes_disabled, setup_code_unavailable, auth_busy, database_busy, database_unavailable, database_schema_mismatch, log_source_unavailable, internal_error]
         detail: {type: string}
         instance: {type: string, format: uri-reference}
         request_id: {type: string}
@@ -1978,7 +1998,7 @@ components:
       type: object
       required: [setup_code, admin, station]
       properties:
-        setup_code: {type: string, description: Printed on the station or shown on its console at first boot}
+        setup_code: {type: string, minLength: 1, maxLength: 64, description: 'Unique per-station setup code generated at installation and shown on the station, never logged or served (printed on the device once the OS image exists; ADR-0034 §5.1)'}
         admin:
           type: object
           required: [username, password]
@@ -1990,9 +2010,9 @@ components:
       type: object
       required: [username, password]
       properties:
-        username: {type: string}
-        password: {type: string, format: password, writeOnly: true}
-        totp_code: {type: string, description: Required when the account has a second factor; a recovery code is accepted too}
+        username: {type: string, minLength: 1, maxLength: 64}
+        password: {type: string, format: password, maxLength: 256, writeOnly: true}
+        totp_code: {type: string, maxLength: 64, description: Required when the account has a second factor; a recovery code is accepted too}
     Session:
       type: object
       required: [id, user, auth_method, created_at, expires_at, current]
@@ -2019,7 +2039,7 @@ components:
       type: object
       required: [current_password, new_password]
       properties:
-        current_password: {type: string, format: password, writeOnly: true}
+        current_password: {type: string, format: password, maxLength: 256, writeOnly: true}
         new_password: {$ref: '#/components/schemas/Password'}
     TotpEnrollment:
       type: object
@@ -2045,7 +2065,8 @@ components:
         name: {type: string, examples: [Home Assistant]}
         role: {$ref: '#/components/schemas/Role'}
         token_prefix: {type: string, description: 'First characters of the secret, to recognise it', examples: [sst_4f9a]}
-        owner_id: {$ref: '#/components/schemas/Uuid'}
+        owner_id: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}], description: '`null` for a station-owned token such as the fleet-agent''s (ADR-0034 §5.2)'}
+        scopes: {anyOf: [{type: array, minItems: 1, items: {type: string, enum: [read]}}, {type: 'null'}], description: 'Optional scope restriction; `null` grants the full permissions of `role`, `["read"]` restricts to read-only operations'}
         created_at: {$ref: '#/components/schemas/Timestamp'}
         expires_at: {$ref: '#/components/schemas/NullableTimestamp'}
         last_used_at: {$ref: '#/components/schemas/NullableTimestamp'}
@@ -2055,6 +2076,7 @@ components:
       properties:
         name: {type: string, minLength: 1, maxLength: 100}
         role: {$ref: '#/components/schemas/Role'}
+        scopes: {anyOf: [{type: array, minItems: 1, items: {type: string, enum: [read]}}, {type: 'null'}], description: 'Optional scope restriction; omitted or `null` grants the full permissions of `role`, `["read"]` restricts to read-only operations'}
         expires_at: {$ref: '#/components/schemas/NullableTimestamp'}
     ApiTokenCreated:
       allOf:

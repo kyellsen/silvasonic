@@ -488,17 +488,30 @@ export const ALL_ROUTES: RouteCase[] = [
         role: "viewer",
         token_prefix: "sst_9a4c",
         owner_id: ADMIN_USER.id,
+        scopes: ["read"],
         created_at: "2026-12-03T12:00:00Z",
         expires_at: "2027-06-03T12:00:00Z",
         last_used_at: "2026-12-05T18:10:00Z",
       };
+      const stationToken: Schemas["ApiToken"] = {
+        id: "00000000-0000-4000-8000-000000000202",
+        name: "fleet-agent",
+        role: "viewer",
+        token_prefix: "sst_0001",
+        owner_id: null,
+        scopes: ["read"],
+        created_at: "2026-12-01T10:00:00Z",
+        expires_at: null,
+        last_used_at: "2026-12-05T18:15:00Z",
+      };
       await page.route("**/api/v1/auth/tokens**", (route) =>
-        route.fulfill({ json: { items: [token], next_cursor: null } }),
+        route.fulfill({ json: { items: [token, stationToken], next_cursor: null } }),
       );
     },
     ready: async (page) => {
       await expect(page.getByTestId("session-row")).toHaveCount(1);
-      await expect(page.getByTestId("token-row")).toHaveCount(1);
+      await expect(page.getByTestId("token-row")).toHaveCount(2);
+      await expect(page.getByTestId("token-revoke")).toHaveCount(1);
     },
   },
   {
