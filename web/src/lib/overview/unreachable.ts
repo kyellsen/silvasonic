@@ -41,18 +41,24 @@ export function isOverviewUnreachable(
 }
 
 /**
- * True when any page-owned Overview query has resolved (`ok` or `problem`) or
- * any shared live singleton query has a fresh `ok` or `problem` state (so
- * stale-unreachable singletons never clear the unreachable notice during
- * automatic retries).
+ * True when any page-owned Overview query has resolved (`ok` or `problem`).
+ * Shared live singletons never clear the unreachable notice by themselves, so
+ * an out-of-phase `station.refresh()` recovery cannot expose still-unreachable
+ * range cards before Overview's own retry resolves.
  */
-export function hasResolvedOverviewState(
-  pageStates: readonly QueryState<unknown>[],
-  liveStates: readonly QueryState<unknown>[] = [],
-): boolean {
+export function hasResolvedOverviewState(pageStates: readonly QueryState<unknown>[]): boolean {
   for (const state of pageStates) {
     if (state.kind === "ok" || state.kind === "problem") return true;
   }
+  return false;
+}
+
+/**
+ * True when any shared live singleton query has a fresh `ok` or `problem`
+ * answer (used while Overview is unreachable to kick off an immediate retry of
+ * page-owned queries as soon as the shell hears from the station again).
+ */
+export function hasFreshLiveState(liveStates: readonly QueryState<unknown>[]): boolean {
   for (const state of liveStates) {
     if (state.kind === "problem") return true;
     if (state.kind === "ok" && !isStaleUnreachable(state)) return true;
