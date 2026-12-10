@@ -149,7 +149,7 @@ class _FakeStationEnv:
     ) -> None:
         self.tmp_path = tmp_path
         self.root = tmp_path / "root"
-        self.root.mkdir()
+        self.root.mkdir(parents=True, exist_ok=True)
         self.release_id = release_id
         self.instance_id = instance_id
         self.workspace_name = workspace_name
@@ -678,10 +678,21 @@ class TestNativeAcceptRecorder:
         original_config = env.config_file.read_text(encoding="utf-8")
 
         stop_watcher = threading.Event()
+        finalised_once = False
 
         def _fake_recorder_config_watcher() -> None:
+            nonlocal finalised_once
             while not stop_watcher.is_set():
                 if not env.config_file.exists():
+                    if not finalised_once:
+                        _write_segment(
+                            env.workspace,
+                            start=t0 + dt.timedelta(seconds=10),
+                            seq=1,
+                            raw_frames=384000 * 3,
+                            proc_frames=48000 * 3,
+                        )
+                        finalised_once = True
                     env.write_status(
                         version=env.release_id,
                         state="standby",
