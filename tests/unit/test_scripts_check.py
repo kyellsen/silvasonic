@@ -7,9 +7,14 @@ one as silencing its whole line, so the gate refuses both in the folders
 
 from __future__ import annotations
 
+import inspect
+import os
 import subprocess
+import sys
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import check
 import pytest
@@ -215,28 +220,64 @@ class TestCheckTestTiers:
         assert "<unknown>" not in out
 
 
+def _executable(path: Path) -> Path:
+    """Create a minimal executable file at ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 @pytest.mark.unit
 class TestTheStageRunsTheProjectsInterpreter:
     """``just`` starts check.py and ci.py with the system's python3; the scan must not run there."""
 
-    def test_runs_the_scan_with_uv_from_the_project_root(self) -> None:
-        """The project's interpreter (.python-version), as for ruff and ty."""
-        done = subprocess.CompletedProcess(args=[], returncode=0)
+    def test_runs_the_scan_directly_from_venv_when_present(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Uses ``.venv/bin/python`` directly when present instead of wrapping in ``uv run``."""
+        venv_python = _executable(tmp_path / ".venv" / "bin" / "python")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
         with patch("check.subprocess.run", return_value=done) as run:
             check.check_test_tiers()
         run.assert_called_once_with(
-            ["uv", "run", "python", "scripts/tier_scan.py"], cwd=check.PROJECT_ROOT
+            [str(venv_python), "scripts/tier_scan.py"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
         )
-        assert (check.PROJECT_ROOT / check.TIER_SCAN).is_file()
 
-    def test_a_finding_fails_the_stage(self) -> None:
-        """The scan's exit code is the stage's."""
-        done = subprocess.CompletedProcess(args=[], returncode=1)
+    def test_falls_back_to_uv_run_when_venv_python_is_absent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without ``.venv/bin/python``, falls back to ``uv run python`` from the project root."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with patch("check.subprocess.run", return_value=done) as run:
+            check.check_test_tiers()
+        run.assert_called_once_with(
+            ["uv", "run", "python", "scripts/tier_scan.py"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert (Path(__file__).resolve().parents[2] / check.TIER_SCAN).is_file()
+
+    def test_a_finding_fails_the_stage_and_prints_output(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The scan's exit code is the stage's and its captured output is printed."""
+        done = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="tests/unit/bad.py:1: 0 tier markers\n", stderr=""
+        )
         with (
             patch("check.subprocess.run", return_value=done),
             pytest.raises(SystemExit, match="1"),
         ):
             check.check_test_tiers()
+        out = capsys.readouterr().out
+        assert "tests/unit/bad.py:1: 0 tier markers" in out
 
     def test_check_does_not_parse_python_itself(self) -> None:
         """No ``ast`` in check.py: whatever it parses in-process, 3.12 parses too."""
@@ -389,8 +430,16 @@ class TestReleaseConsistency:
 class TestWorkflowAuditStage:
     """The Workflow Audit stage runs zizmor offline over ``.github/``."""
 
-    def test_included_in_static_stages(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """``--static`` includes Workflow Audit and runs zizmor offline."""
+    def test_included_in_static_stages_with_venv_tools(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--static`` invokes ``.venv/bin/{ruff,zizmor,ty}`` directly when present."""
+        venv_bin = tmp_path / ".venv" / "bin"
+        ruff_bin = _executable(venv_bin / "ruff")
+        zizmor_bin = _executable(venv_bin / "zizmor")
+        ty_bin = _executable(venv_bin / "ty")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+
         captured: dict[str, object] = {}
 
         def fake_pipeline(
@@ -415,10 +464,185 @@ class TestWorkflowAuditStage:
         assert "Workflow Audit" in stages
         assert "Workflow Audit" in check.ALWAYS_RUN_STAGES
 
-        done = subprocess.CompletedProcess(args=[], returncode=0)
-        with patch("check.subprocess.run", return_value=done) as run:
-            stages["Workflow Audit"]()
-        run.assert_called_once_with(
-            ["uv", "run", "zizmor", "--offline", "--quiet", ".github/"],
-            cwd=check.PROJECT_ROOT,
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        for stage_name, expected_cmd in (
+            ("Ruff Lint", [str(ruff_bin), "check", "."]),
+            ("Workflow Audit", [str(zizmor_bin), "--offline", "--quiet", ".github/"]),
+            ("ty", [str(ty_bin), "check", "."]),
+        ):
+            with patch("check.subprocess.run", return_value=done) as run:
+                stages[stage_name]()
+            run.assert_called_once_with(
+                expected_cmd,
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_falls_back_to_uv_run_when_venv_tools_absent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without ``.venv/bin/``, static stages fall back to ``uv run``."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        captured: dict[str, object] = {}
+
+        def fake_pipeline(
+            all_stages: list[tuple[str, object]],
+            **_kwargs: object,
+        ) -> bool:
+            captured["stages"] = dict(all_stages)
+            return True
+
+        monkeypatch.setattr(check.sys, "argv", ["scripts/check.py", "--static"])
+        with (
+            patch.object(check, "ensure_initialized"),
+            patch.object(check, "run_pipeline", side_effect=fake_pipeline),
+        ):
+            check.main()
+
+        stages = captured["stages"]
+        assert isinstance(stages, dict)
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        for stage_name, expected_cmd in (
+            ("Ruff Lint", ["uv", "run", "ruff", "check", "."]),
+            ("Workflow Audit", ["uv", "run", "zizmor", "--offline", "--quiet", ".github/"]),
+            ("ty", ["uv", "run", "ty", "check", "."]),
+        ):
+            with patch("check.subprocess.run", return_value=done) as run:
+                stages[stage_name]()
+            run.assert_called_once_with(
+                expected_cmd,
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+            )
+
+
+@pytest.mark.unit
+class TestValidationCommandFailureOutput:
+    """Every failing validation stage prints its command, exit code and captured output."""
+
+    def test_prints_captured_stdout_and_stderr_on_failure(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        done = subprocess.CompletedProcess(
+            args=["ruff", "check", "."],
+            returncode=1,
+            stdout="scripts/foo.py:10: F401 unused import\n",
+            stderr="warning: config notice\n",
         )
+        runner = check.make_cmd_runner(["ruff", "check", "."])
+        with (
+            patch("check.subprocess.run", return_value=done),
+            pytest.raises(SystemExit) as ended,
+        ):
+            runner()
+
+        assert ended.value.code == 1
+        out = capsys.readouterr().out
+        assert "ruff check ." in out
+        assert "exit 1" in out
+        assert "scripts/foo.py:10: F401 unused import" in out
+        assert "warning: config notice" in out
+
+    def test_prints_explicit_notice_when_failing_command_produces_no_output(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        done = subprocess.CompletedProcess(
+            args=["zizmor", "--offline"], returncode=2, stdout="", stderr="   \n"
+        )
+        runner = check.make_cmd_runner(["zizmor", "--offline"])
+        with (
+            patch("check.subprocess.run", return_value=done),
+            pytest.raises(SystemExit) as ended,
+        ):
+            runner()
+
+        assert ended.value.code == 2
+        out = capsys.readouterr().out
+        assert "zizmor --offline" in out
+        assert "exit 2" in out
+        assert "no output" in out.lower()
+
+
+@pytest.mark.unit
+class TestRootConftestSlimming:
+    """Root conftest avoids container imports, ffmpeg spawns, and event loops on unit runs."""
+
+    def test_importing_root_conftest_does_not_import_container_libraries(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        probe = (
+            f"import sys; sys.path.insert(0, {str(root)!r}); "
+            "import conftest; "
+            "forbidden = ('silvasonic.test_utils.containers', 'testcontainers', "
+            "'docker', 'redis'); "
+            "loaded = [m for m in forbidden if any("
+            "k == m or k.startswith(m + '.') for k in sys.modules)]; "
+            "print(','.join(loaded))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == ""
+
+    def test_sync_unit_test_does_not_spin_up_asyncio_event_loop(
+        self, request: pytest.FixtureRequest
+    ) -> None:
+        root = Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root))
+        try:
+            import conftest as root_conftest
+        finally:
+            sys.path.remove(str(root))
+
+        fn = inspect.unwrap(root_conftest._close_default_database_engine)
+        assert not inspect.iscoroutinefunction(fn)
+        assert not inspect.isasyncgenfunction(fn)
+        assert "_function_scoped_runner" not in request.fixturenames
+
+        # Unit item skips async DB disposal; integration item requests it.
+        unit_req = MagicMock()
+        unit_req.node.get_closest_marker.return_value = None
+        fn(unit_req)
+        unit_req.getfixturevalue.assert_not_called()
+
+        int_req = MagicMock()
+        int_req.node.get_closest_marker.return_value = object()
+        fn(int_req)
+        int_req.getfixturevalue.assert_called_once_with("_dispose_default_database_engine_async")
+
+    def test_pytest_report_header_skips_ffmpeg_on_unit_runs(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root))
+        try:
+            import conftest as root_conftest
+        finally:
+            sys.path.remove(str(root))
+
+        unit_by_marker: Any = SimpleNamespace(option=SimpleNamespace(markexpr="unit"), args=[])
+        unit_by_path: Any = SimpleNamespace(
+            option=SimpleNamespace(markexpr=""), args=["tests/unit/test_scripts_check.py"]
+        )
+        integration_run: Any = SimpleNamespace(
+            option=SimpleNamespace(markexpr="integration"), args=[]
+        )
+
+        with patch("subprocess.run") as run:
+            assert root_conftest.pytest_report_header(unit_by_marker) is None
+            assert root_conftest.pytest_report_header(unit_by_path) is None
+            run.assert_not_called()
+
+        fake_ffmpeg = subprocess.CompletedProcess(
+            args=["ffmpeg", "-version"], returncode=0, stdout="ffmpeg version 9.0\n", stderr=""
+        )
+        with (
+            patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+            patch("subprocess.run", return_value=fake_ffmpeg) as run,
+        ):
+            header = root_conftest.pytest_report_header(integration_run)
+        assert header == "ffmpeg: ffmpeg version 9.0 (/usr/bin/ffmpeg)"
+        run.assert_called_once()
