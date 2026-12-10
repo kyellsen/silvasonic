@@ -301,9 +301,12 @@ fn move_without_overwrite(src: &Path, dst: &Path) -> MoveNoOverwrite {
     }
 }
 
-fn read_magic4(path: &Path) -> Result<[u8; 4], std::io::Error> {
+fn read_magic4_with_opener(
+    path: &Path,
+    open_reader: &ReaderOpener,
+) -> Result<[u8; 4], std::io::Error> {
     let mut magic = [0u8; 4];
-    let mut f = File::open(path)?;
+    let mut f = open_reader(path)?;
     match f.read_exact(&mut magic) {
         Ok(()) => Ok(magic),
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok([0u8; 4]),
@@ -629,6 +632,10 @@ pub struct RescueReport {
 }
 
 impl RescueReport {
+    pub fn record_io_error(&mut self) {
+        self.rescue_io_errors = self.rescue_io_errors.saturating_add(1);
+    }
+
     pub fn record_damage(&mut self, damage: FlacRescueDamage, sample_rate_hz: u32) {
         if damage.is_damaged() {
             self.rescued_damaged_segments = self.rescued_damaged_segments.saturating_add(1);
@@ -818,6 +825,7 @@ fn verify_pending_sync_markers(
                     continue;
                 }
                 Err(err) => {
+                    report.record_io_error();
                     logging::warning(
                         "workspace.pending_sync_io_error",
                         &[
@@ -844,6 +852,7 @@ fn verify_pending_sync_markers(
                         );
                     }
                     Err(err) => {
+                        report.record_io_error();
                         logging::warning(
                             "workspace.pending_sync_io_error",
                             &[
@@ -864,6 +873,7 @@ fn verify_pending_sync_markers(
                         if let Err(err) =
                             fsync_path(&dst, false).and_then(|()| fsync_path(&data_dir, true))
                         {
+                            report.record_io_error();
                             logging::warning(
                                 "workspace.pending_sync_io_error",
                                 &[
@@ -898,6 +908,7 @@ fn verify_pending_sync_markers(
                             .and_then(|()| fsync_path(&data_dir, true))
                         {
                             let _ = fs::remove_file(&tmp_rescued);
+                            report.record_io_error();
                             logging::warning(
                                 "workspace.pending_sync_io_error",
                                 &[
@@ -951,6 +962,7 @@ fn verify_pending_sync_markers(
                                 );
                             }
                             Err(err) => {
+                                report.record_io_error();
                                 logging::warning(
                                     "workspace.pending_sync_io_error",
                                     &[
@@ -964,6 +976,7 @@ fn verify_pending_sync_markers(
                     }
                     Err(err) => {
                         let _ = fs::remove_file(&tmp_rescued);
+                        report.record_io_error();
                         logging::warning(
                             "workspace.pending_sync_io_error",
                             &[
@@ -980,6 +993,7 @@ fn verify_pending_sync_markers(
                         if let Err(err) =
                             fsync_path(&dst, false).and_then(|()| fsync_path(&data_dir, true))
                         {
+                            report.record_io_error();
                             logging::warning(
                                 "workspace.pending_sync_io_error",
                                 &[
@@ -1028,6 +1042,7 @@ fn verify_pending_sync_markers(
                                 );
                             }
                             Err(err) => {
+                                report.record_io_error();
                                 logging::warning(
                                     "workspace.pending_sync_io_error",
                                     &[
@@ -1040,6 +1055,7 @@ fn verify_pending_sync_markers(
                         }
                     }
                     Err(err) => {
+                        report.record_io_error();
                         logging::warning(
                             "workspace.pending_sync_io_error",
                             &[
@@ -1110,6 +1126,7 @@ pub(crate) fn rescue_orphans_with_opener(
                 Ok(m) => m,
                 Err(err) => {
                     // Never treat a transient stat() failure (EIO/EACCES) as a 0-byte file (rev1-F6).
+                    report.record_io_error();
                     logging::warning(
                         "workspace.orphan_stat_failed",
                         &[
@@ -1144,9 +1161,10 @@ pub(crate) fn rescue_orphans_with_opener(
                 None => None,
             };
 
-            let magic = match read_magic4(&path) {
+            let magic = match read_magic4_with_opener(&path, open_reader) {
                 Ok(m) => m,
                 Err(err) => {
+                    report.record_io_error();
                     logging::warning(
                         "workspace.orphan_rescue_io_error",
                         &[
@@ -1285,7 +1303,8 @@ pub(crate) fn rescue_orphans_with_opener(
                     Err(err) => {
                         let _ = fs::remove_file(&tmp_rescued);
                         // I/O error (full disk, EIO, EFBIG) -> keep orphan in `.buffer/`
-                        // so the next start retries instead of discarding it to recovered/ (C-3).
+                        // so the next start retries instead of discarding it to recovered/ (C-3 / H-1).
+                        report.record_io_error();
                         logging::warning(
                             "workspace.orphan_rescue_io_error",
                             &[
@@ -1354,6 +1373,7 @@ pub(crate) fn rescue_orphans_with_opener(
                         // Corrupt/unrecoverable WAV -> fall through to recovered/.
                     }
                     Err(err) => {
+                        report.record_io_error();
                         logging::warning(
                             "workspace.orphan_rescue_io_error",
                             &[
@@ -2864,11 +2884,12 @@ mod tests {
             let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
             let orig_bytes = make_10s_flac(&part, true);
 
-            let opens = AtomicUsize::new(0);
+            let opens = Arc::new(AtomicUsize::new(0));
+            let opens_cb = Arc::clone(&opens);
             let opener = move |p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
-                let n = opens.fetch_add(1, Ordering::Relaxed);
-                // Open #0 = header parse, #1 = Pass 1 inspect, #2 = Pass 2 reencode -> EIO!
-                let fail_at = if n >= 2 { 100_000 } else { u64::MAX };
+                let n = opens_cb.fetch_add(1, Ordering::Relaxed);
+                // Open #0 = read_magic4, #1 = header parse, #2 = Pass 1 inspect, #3 = Pass 2 reencode -> EIO!
+                let fail_at = if n >= 3 { 100_000 } else { u64::MAX };
                 Ok(Box::new(EioAtOffsetReader {
                     file: File::open(p)?,
                     pos: 0,
@@ -2876,6 +2897,12 @@ mod tests {
                 }))
             };
             let report = rescue_orphans_with_opener(tmp.path(), Some(10), &opener);
+
+            assert!(
+                opens.load(Ordering::Relaxed) >= 4,
+                "Case 2 must reach Pass 2 reencode (opens={})",
+                opens.load(Ordering::Relaxed)
+            );
 
             assert_eq!(
                 fs::read(&part).expect("orphan must remain after Pass 2 EIO"),

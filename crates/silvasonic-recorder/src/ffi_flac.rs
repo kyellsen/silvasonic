@@ -74,11 +74,8 @@ const FLAC_DECODER_TELL_STATUS_OK: c_int = 0;
 const FLAC_DECODER_TELL_STATUS_ERROR: c_int = 1;
 const FLAC_DECODER_LENGTH_STATUS_OK: c_int = 0;
 const FLAC_DECODER_LENGTH_STATUS_ERROR: c_int = 1;
-#[allow(dead_code)]
 const FLAC_DECODER_STATE_END_OF_STREAM: c_int = 4;
-#[allow(dead_code)]
 const FLAC_DECODER_STATE_ABORTED: c_int = 7;
-#[allow(dead_code)]
 const FLAC_DECODER_STATE_MEMORY_ALLOCATION_ERROR: c_int = 8;
 
 type FlacEncoderWriteCb = extern "C" fn(
@@ -226,9 +223,7 @@ extern "C" {
     ) -> c_int;
     fn FLAC__stream_decoder_process_until_end_of_stream(decoder: *mut FlacStreamDecoder) -> c_int;
     fn FLAC__stream_decoder_finish(decoder: *mut FlacStreamDecoder) -> c_int;
-    #[allow(dead_code)]
     fn FLAC__stream_decoder_get_state(decoder: *const FlacStreamDecoder) -> c_int;
-    #[allow(dead_code)]
     fn FLAC__stream_decoder_get_resolved_state_string(
         decoder: *const FlacStreamDecoder,
     ) -> *const c_char;
@@ -1135,8 +1130,8 @@ fn verify_complete_flac(
     path: &Path,
     info: &FlacHeaderInfo,
     open_reader: &ReaderOpener,
-) -> Option<u64> {
-    let reader = open_reader(path).ok()?;
+) -> Result<Option<u64>, String> {
+    let reader = open_reader(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut client = DecoderClient {
         source: FlacReadSource::new(reader),
         inner: VerifyDecodeState {
@@ -1152,9 +1147,12 @@ fn verify_complete_flac(
     unsafe {
         let dec = FLAC__stream_decoder_new();
         if dec.is_null() {
-            return None;
+            return Err("FLAC__stream_decoder_new returned null".to_string());
         }
-        let _ = FLAC__stream_decoder_set_md5_checking(dec, 1);
+        if FLAC__stream_decoder_set_md5_checking(dec, 1) == 0 {
+            FLAC__stream_decoder_delete(dec);
+            return Err("FLAC set_md5_checking(1) failed".to_string());
+        }
         let status = FLAC__stream_decoder_init_stream(
             dec,
             decoder_read_cb::<VerifyDecodeState>,
@@ -1169,21 +1167,50 @@ fn verify_complete_flac(
         );
         if status != FLAC_DECODER_INIT_STATUS_OK {
             FLAC__stream_decoder_delete(dec);
-            return None;
+            if let Some(io_err) = client.source.last_io_error {
+                return Err(format!(
+                    "FLAC verify init I/O error for {}: {io_err}",
+                    path.display()
+                ));
+            }
+            return Err(format!(
+                "FLAC verify init failed (status={status}) for {}",
+                path.display()
+            ));
         }
         let proc_ok = FLAC__stream_decoder_process_until_end_of_stream(dec) != 0;
+        let end_state = FLAC__stream_decoder_get_state(dec);
+        let state_str = CStr::from_ptr(FLAC__stream_decoder_get_resolved_state_string(dec))
+            .to_string_lossy()
+            .into_owned();
         let finish_ok = FLAC__stream_decoder_finish(dec) != 0;
         FLAC__stream_decoder_delete(dec);
+
+        if let Some(io_err) = client.source.last_io_error {
+            return Err(format!(
+                "FLAC verify read I/O error for {}: {io_err}",
+                path.display()
+            ));
+        }
+        if end_state == FLAC_DECODER_STATE_ABORTED
+            || end_state == FLAC_DECODER_STATE_MEMORY_ALLOCATION_ERROR
+        {
+            return Err(format!(
+                "FLAC verify aborted (state={state_str}) for {}",
+                path.display()
+            ));
+        }
         if proc_ok
             && finish_ok
+            && end_state == FLAC_DECODER_STATE_END_OF_STREAM
             && !client.inner.had_error
             && !client.inner.header_mismatch
             && client.inner.frames == info.total_samples
             && client.inner.frames > 0
         {
-            Some(client.inner.frames)
+            Ok(Some(client.inner.frames))
         } else {
-            None
+            Ok(None)
         }
     }
 }
@@ -1396,7 +1423,7 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
     drop(hdr_reader);
 
     if info.total_samples > 0 && info.md5 != [0u8; 16] {
-        if let Some(frames) = verify_complete_flac(src_path, &info, open_reader) {
+        if let Some(frames) = verify_complete_flac(src_path, &info, open_reader)? {
             return Ok(FlacRescueResult::AlreadyValid { info, frames });
         }
     }
@@ -1419,38 +1446,68 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
             corrupt_abort: false,
         },
     };
-    // SAFETY: stack-pinned callback state for synchronous decode.
-    unsafe {
-        let dec = FLAC__stream_decoder_new();
-        if dec.is_null() {
-            return Err("FLAC__stream_decoder_new returned null".to_string());
-        }
-        let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
-        let status = FLAC__stream_decoder_init_stream(
-            dec,
-            decoder_read_cb::<InspectDecodeState<'_>>,
-            Some(decoder_seek_cb::<InspectDecodeState<'_>>),
-            Some(decoder_tell_cb::<InspectDecodeState<'_>>),
-            Some(decoder_length_cb::<InspectDecodeState<'_>>),
-            Some(decoder_eof_cb::<InspectDecodeState<'_>>),
-            inspect_write_cb,
-            None,
-            inspect_error_cb,
-            (&mut inspect_client as *mut DecoderClient<InspectDecodeState<'_>>) as *mut c_void,
-        );
-        if status != FLAC_DECODER_INIT_STATUS_OK {
+    let (inspect_proc_ok, inspect_end_state, inspect_state_str) =
+        // SAFETY: stack-pinned callback state for synchronous decode.
+        unsafe {
+            let dec = FLAC__stream_decoder_new();
+            if dec.is_null() {
+                return Err("FLAC__stream_decoder_new returned null".to_string());
+            }
+            if FLAC__stream_decoder_set_md5_checking(dec, 0) == 0 {
+                FLAC__stream_decoder_delete(dec);
+                return Err("FLAC set_md5_checking(0) failed".to_string());
+            }
+            let status = FLAC__stream_decoder_init_stream(
+                dec,
+                decoder_read_cb::<InspectDecodeState<'_>>,
+                Some(decoder_seek_cb::<InspectDecodeState<'_>>),
+                Some(decoder_tell_cb::<InspectDecodeState<'_>>),
+                Some(decoder_length_cb::<InspectDecodeState<'_>>),
+                Some(decoder_eof_cb::<InspectDecodeState<'_>>),
+                inspect_write_cb,
+                None,
+                inspect_error_cb,
+                (&mut inspect_client as *mut DecoderClient<InspectDecodeState<'_>>) as *mut c_void,
+            );
+            if status != FLAC_DECODER_INIT_STATUS_OK {
+                FLAC__stream_decoder_delete(dec);
+                if let Some(io_err) = inspect_client.source.last_io_error {
+                    return Err(format!(
+                        "FLAC inspect init I/O error for {}: {io_err}",
+                        src_path.display()
+                    ));
+                }
+                return Err(format!(
+                    "FLAC decoder init failed (status={status}) for {}",
+                    src_path.display()
+                ));
+            }
+            let proc_ok = FLAC__stream_decoder_process_until_end_of_stream(dec) != 0;
+            let end_state = FLAC__stream_decoder_get_state(dec);
+            let state_str = CStr::from_ptr(FLAC__stream_decoder_get_resolved_state_string(dec))
+                .to_string_lossy()
+                .into_owned();
+            let _ = FLAC__stream_decoder_finish(dec);
             FLAC__stream_decoder_delete(dec);
-            return Err(format!(
-                "FLAC decoder init failed (status={status}) for {}",
-                src_path.display()
-            ));
-        }
-        let _ = FLAC__stream_decoder_process_until_end_of_stream(dec);
-        let _ = FLAC__stream_decoder_finish(dec);
-        FLAC__stream_decoder_delete(dec);
-    }
+            (proc_ok, end_state, state_str)
+        };
 
-    if inspect_client.inner.corrupt_abort || inspect_client.inner.assembler.total_frames() == 0 {
+    if let Some(io_err) = inspect_client.source.last_io_error {
+        return Err(format!(
+            "FLAC inspect read I/O error for {}: {io_err}",
+            src_path.display()
+        ));
+    }
+    if inspect_client.inner.corrupt_abort {
+        return Ok(FlacRescueResult::Unrecoverable);
+    }
+    if !inspect_proc_ok || inspect_end_state != FLAC_DECODER_STATE_END_OF_STREAM {
+        return Err(format!(
+            "FLAC inspect ended unexpectedly (proc_ok={inspect_proc_ok}, state={inspect_state_str}) for {}",
+            src_path.display()
+        ));
+    }
+    if inspect_client.inner.assembler.total_frames() == 0 {
         return Ok(FlacRescueResult::Unrecoverable);
     }
 
@@ -1503,45 +1560,79 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
         },
     };
 
-    // SAFETY: stack-pinned callback state for synchronous decode.
-    unsafe {
-        let dec = FLAC__stream_decoder_new();
-        if dec.is_null() {
-            drop(reencode_client.inner.encoder);
-            let _ = std::fs::remove_file(dst_path);
-            return Err("FLAC__stream_decoder_new returned null".to_string());
-        }
-        let _ = FLAC__stream_decoder_set_md5_checking(dec, 0);
-        let status = FLAC__stream_decoder_init_stream(
-            dec,
-            decoder_read_cb::<ReencodeDecodeState<'_>>,
-            Some(decoder_seek_cb::<ReencodeDecodeState<'_>>),
-            Some(decoder_tell_cb::<ReencodeDecodeState<'_>>),
-            Some(decoder_length_cb::<ReencodeDecodeState<'_>>),
-            Some(decoder_eof_cb::<ReencodeDecodeState<'_>>),
-            reencode_write_cb,
-            None,
-            reencode_error_cb,
-            (&mut reencode_client as *mut DecoderClient<ReencodeDecodeState<'_>>) as *mut c_void,
-        );
-        if status != FLAC_DECODER_INIT_STATUS_OK {
+    let (reenc_proc_ok, reenc_end_state, reenc_state_str, reenc_finish_ok) =
+        // SAFETY: stack-pinned callback state for synchronous decode.
+        unsafe {
+            let dec = FLAC__stream_decoder_new();
+            if dec.is_null() {
+                drop(reencode_client.inner.encoder);
+                let _ = std::fs::remove_file(dst_path);
+                return Err("FLAC__stream_decoder_new returned null".to_string());
+            }
+            if FLAC__stream_decoder_set_md5_checking(dec, 0) == 0 {
+                FLAC__stream_decoder_delete(dec);
+                drop(reencode_client.inner.encoder);
+                let _ = std::fs::remove_file(dst_path);
+                return Err("FLAC set_md5_checking(0) failed".to_string());
+            }
+            let status = FLAC__stream_decoder_init_stream(
+                dec,
+                decoder_read_cb::<ReencodeDecodeState<'_>>,
+                Some(decoder_seek_cb::<ReencodeDecodeState<'_>>),
+                Some(decoder_tell_cb::<ReencodeDecodeState<'_>>),
+                Some(decoder_length_cb::<ReencodeDecodeState<'_>>),
+                Some(decoder_eof_cb::<ReencodeDecodeState<'_>>),
+                reencode_write_cb,
+                None,
+                reencode_error_cb,
+                (&mut reencode_client as *mut DecoderClient<ReencodeDecodeState<'_>>)
+                    as *mut c_void,
+            );
+            if status != FLAC_DECODER_INIT_STATUS_OK {
+                FLAC__stream_decoder_delete(dec);
+                drop(reencode_client.inner.encoder);
+                let _ = std::fs::remove_file(dst_path);
+                if let Some(io_err) = reencode_client.source.last_io_error {
+                    return Err(format!(
+                        "FLAC rescue init I/O error for {}: {io_err}",
+                        src_path.display()
+                    ));
+                }
+                return Err(format!(
+                    "FLAC decoder init failed (status={status}) for {}",
+                    src_path.display()
+                ));
+            }
+            let proc_ok = FLAC__stream_decoder_process_until_end_of_stream(dec) != 0;
+            let end_state = FLAC__stream_decoder_get_state(dec);
+            let state_str = CStr::from_ptr(FLAC__stream_decoder_get_resolved_state_string(dec))
+                .to_string_lossy()
+                .into_owned();
+            let finish_ok = FLAC__stream_decoder_finish(dec) != 0;
             FLAC__stream_decoder_delete(dec);
-            drop(reencode_client.inner.encoder);
-            let _ = std::fs::remove_file(dst_path);
-            return Err(format!(
-                "FLAC decoder init failed (status={status}) for {}",
-                src_path.display()
-            ));
-        }
-        let _ = FLAC__stream_decoder_process_until_end_of_stream(dec);
-        let _ = FLAC__stream_decoder_finish(dec);
-        FLAC__stream_decoder_delete(dec);
-    }
+            (proc_ok, end_state, state_str, finish_ok)
+        };
 
+    if let Some(io_err) = reencode_client.source.last_io_error {
+        drop(reencode_client.inner.encoder);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(format!(
+            "FLAC rescue read I/O error for {}: {io_err}",
+            src_path.display()
+        ));
+    }
     if let Some(err) = reencode_client.inner.encode_err {
         drop(reencode_client.inner.encoder);
         let _ = std::fs::remove_file(dst_path);
         return Err(err);
+    }
+    if !reenc_proc_ok || !reenc_finish_ok || reenc_end_state != FLAC_DECODER_STATE_END_OF_STREAM {
+        drop(reencode_client.inner.encoder);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(format!(
+            "FLAC rescue ended unexpectedly (proc_ok={reenc_proc_ok}, finish_ok={reenc_finish_ok}, state={reenc_state_str}) for {}",
+            src_path.display()
+        ));
     }
 
     let written = match reencode_client.inner.encoder.finish() {
@@ -1551,9 +1642,12 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
             return Err(err);
         }
     };
-    if written == 0 {
+    if written == 0 || written != planned_frames {
         let _ = std::fs::remove_file(dst_path);
-        return Ok(FlacRescueResult::Unrecoverable);
+        return Err(format!(
+            "FLAC rescue incomplete for {}: wrote {written} frames, planned {planned_frames}",
+            src_path.display()
+        ));
     }
 
     Ok(FlacRescueResult::Reencoded {
@@ -2013,7 +2107,7 @@ mod tests {
             Some(expected_gap.to_string().as_str())
         );
         assert_eq!(
-            verify_complete_flac(&dst, &hdr, &open_file_reader),
+            verify_complete_flac(&dst, &hdr, &open_file_reader).unwrap(),
             Some(total_frames as u64)
         );
 
