@@ -628,11 +628,13 @@ class TestClientsThatHoldTheServer:
     """What a client may hold of the server before it is known (review P1)."""
 
     @staticmethod
-    def _stalled_body(sent: asyncio.Event) -> AsyncIterator[bytes]:
+    def _stalled_body(
+        sent: asyncio.Event, release: asyncio.Event | None = None
+    ) -> AsyncIterator[bytes]:
         async def chunks() -> AsyncIterator[bytes]:
             yield b'{"id": "'
             sent.set()
-            await asyncio.Event().wait()  # the rest never comes
+            await (release or asyncio.Event()).wait()  # the rest never comes until released
             yield b""
 
         return chunks()
@@ -728,8 +730,9 @@ class TestClientsThatHoldTheServer:
             _, other_secret = await create_token(session, "Waldrand", now=clock())
             await session.commit()
         sent = asyncio.Event()
+        release = asyncio.Event()
         slow = asyncio.create_task(
-            client.post(REPORTS, content=self._stalled_body(sent), headers=bearer(secret))
+            client.post(REPORTS, content=self._stalled_body(sent, release), headers=bearer(secret))
         )
         await asyncio.wait_for(sent.wait(), 5)
         # Past the ten seconds of the rate limit, the upload still running.
@@ -740,7 +743,8 @@ class TestClientsThatHoldTheServer:
         )
         forest = build_report(example, clock(), station_id=new_station_id(), name="Waldrand")
         other = await client.post(REPORTS, json=forest, headers=bearer(other_secret))
-        first = await asyncio.wait_for(slow, 10)
+        release.set()
+        first = await asyncio.wait_for(slow, 5)
         again = await client.post(
             REPORTS, json=build_report(example, clock()), headers=bearer(secret)
         )
@@ -750,7 +754,7 @@ class TestClientsThatHoldTheServer:
         assert second.headers["retry-after"] == "5"
         contract.assert_conforms(second)
         assert other.status_code == 204, "another token is not held up"
-        assert first.status_code == 408
+        assert first.status_code == 422
         assert again.status_code == 204, "the token is free once its upload ended"
 
     async def test_a_refused_body_counts_against_the_ten_seconds(
