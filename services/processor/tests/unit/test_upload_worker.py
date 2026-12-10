@@ -886,3 +886,80 @@ async def test_flac_recording_uploads_directly_without_unlinking_source(
     mock_log.assert_called_once()
     # Source recording MUST NOT be deleted by UploadWorker!
     assert source_flac.exists()
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+@patch("silvasonic.processor.upload_worker.RcloneClient")
+@patch("silvasonic.processor.upload_worker.log_upload_attempt")
+async def test_vanished_source_flac_during_failed_upload_still_audits_without_crashing(
+    mock_log: MagicMock,
+    mock_rclone_cls: MagicMock,
+    mock_find: MagicMock,
+    worker: UploadWorker,
+    tmp_path: Path,
+) -> None:
+    """A source FLAC unlinked mid-upload still audits the failure without crashing (A2-F6)."""
+    source_flac = tmp_path / "2026-12-09T20-00-00Z_10s_aabbccdd_00000001.flac"
+    payload = b"fLaC-source-bytes"
+    source_flac.write_bytes(payload)
+    mock_find.return_value = [_pending(1, source_flac)]
+
+    async def fail_and_unlink(local: Path, _remote: str) -> RcloneResult:
+        local.unlink()
+        return RcloneResult(
+            success=False,
+            bytes_transferred=0,
+            error_message="connection reset",
+            duration_s=0.2,
+            is_connection_error=False,
+        )
+
+    mock_rclone = AsyncMock()
+    mock_rclone.__aenter__.return_value = mock_rclone
+    mock_rclone.upload_file.side_effect = fail_and_unlink
+    mock_rclone_cls.return_value = mock_rclone
+
+    success = await worker._process_batch("my-station", S3_SETTINGS, b"dummy-key")
+
+    assert success is True
+    assert not source_flac.exists()
+    mock_log.assert_called_once()
+    # Size recorded in audit row must be the pre-upload size (or non-negative int), never crash.
+    assert mock_log.call_args.args[4] == len(payload)
+    assert mock_log.call_args.args[5] is False
+
+
+@pytest.mark.unit
+@patch("silvasonic.processor.upload_worker.find_pending_uploads")
+@patch("silvasonic.processor.upload_worker.RcloneClient")
+@patch("silvasonic.processor.upload_worker.log_upload_attempt")
+async def test_process_batch_uses_rclone_async_context_manager(
+    mock_log: MagicMock,
+    mock_rclone_cls: MagicMock,
+    mock_find: MagicMock,
+    worker: UploadWorker,
+    tmp_path: Path,
+) -> None:
+    """_process_batch enters and exits the RcloneClient context manager unconditionally (A2-F8)."""
+    source_flac = tmp_path / "2026-12-09T20-00-00Z_10s_aabbccdd_00000002.flac"
+    source_flac.write_bytes(b"fLaC-ctx-test")
+    mock_find.return_value = [_pending(1, source_flac)]
+
+    mock_rclone = AsyncMock()
+    mock_rclone.__aenter__.return_value = mock_rclone
+    mock_rclone.upload_file.return_value = RcloneResult(
+        success=True,
+        bytes_transferred=13,
+        error_message=None,
+        duration_s=0.1,
+        is_connection_error=False,
+    )
+    mock_rclone_cls.return_value = mock_rclone
+
+    success = await worker._process_batch("my-station", S3_SETTINGS, b"dummy-key")
+
+    assert success is True
+    mock_rclone.__aenter__.assert_awaited_once()
+    mock_rclone.__aexit__.assert_awaited_once()
+    mock_log.assert_called_once()
