@@ -891,6 +891,7 @@ pub fn spawn_heartbeat_thread(
         // Use Option<Instant> instead of `Instant::now() - interval` to avoid
         // monotonic clock underflow panic on freshly booted systems.
         let mut last: Option<Instant> = None;
+        let mut last_healthy: Option<bool> = None;
 
         let mut emit_once = || {
             let res = collector.collect();
@@ -906,8 +907,10 @@ pub fn spawn_heartbeat_thread(
         };
 
         while !stop.load(Ordering::Acquire) {
-            if last.is_none_or(|t| t.elapsed() >= interval) {
+            let cur_healthy = health.is_healthy();
+            if last.is_none_or(|t| t.elapsed() >= interval) || last_healthy != Some(cur_healthy) {
                 last = Some(Instant::now());
+                last_healthy = Some(cur_healthy);
                 emit_once();
             }
             thread::sleep(step);
