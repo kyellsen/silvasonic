@@ -13,12 +13,17 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-static JOURNAL_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static JOURNAL_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
-fn journal_lock() -> &'static Mutex<()> {
-    JOURNAL_WRITE_LOCK.get_or_init(|| Mutex::new(()))
+fn journal_lock_for(workspace: &Path) -> Arc<Mutex<()>> {
+    let map_mutex = JOURNAL_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(workspace.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// Deterministic I/O counters and causal event sequence numbers for journal/audio opens
@@ -140,7 +145,8 @@ pub fn append_journal_entry(
     workspace: &Path,
     entry: &SegmentJournalEntry,
 ) -> Result<PathBuf, String> {
-    let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let ws_lock = journal_lock_for(workspace);
+    let _guard = ws_lock.lock().unwrap_or_else(|e| e.into_inner());
     append_journal_entry_unlocked(workspace, entry)
 }
 
@@ -642,7 +648,8 @@ pub fn complete_last_run_journal_counted_with_extra_runs(
         };
 
         {
-            let _guard = journal_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let ws_lock = journal_lock_for(workspace);
+            let _guard = ws_lock.lock().unwrap_or_else(|e| e.into_inner());
             append_journal_entry_unlocked(workspace, &entry)?;
         }
         report.added += 1;
