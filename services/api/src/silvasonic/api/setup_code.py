@@ -20,10 +20,12 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from pathlib import Path
 
+import structlog
 from silvasonic.api.auth.setup import SetupCodeExistsError, create_setup_code_file
 from silvasonic.api.settings import ApiSettings
 
@@ -52,6 +54,19 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextlib.contextmanager
+def _cli_logging_to_stderr() -> Generator[None]:
+    """Route unconfigured structlog output to stderr so CLI stdout carries only the code."""
+    if structlog.is_configured():
+        yield
+        return
+    structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
+    try:
+        yield
+    finally:
+        structlog.reset_defaults()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Create the setup code file and print the generated code once to stdout."""
     parser = _parser()
@@ -65,19 +80,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return EXIT_USAGE
 
-    try:
-        code = create_setup_code_file(target)
-    except SetupCodeExistsError:
-        if args.if_missing:
-            return EXIT_OK
-        print(
-            f"Refused: setup code file already exists at {target} (never overwritten).",
-            file=sys.stderr,
-        )
-        return EXIT_EXISTS
-    except OSError as exc:
-        print(f"Error writing setup code file {target}: {exc}", file=sys.stderr)
-        return EXIT_FAILED
+    with _cli_logging_to_stderr():
+        try:
+            code = create_setup_code_file(target)
+        except SetupCodeExistsError:
+            if args.if_missing:
+                return EXIT_OK
+            print(
+                f"Refused: setup code file already exists at {target} (never overwritten).",
+                file=sys.stderr,
+            )
+            return EXIT_EXISTS
+        except OSError as exc:
+            print(f"Error writing setup code file {target}: {exc}", file=sys.stderr)
+            return EXIT_FAILED
 
     print(code)
     return EXIT_OK

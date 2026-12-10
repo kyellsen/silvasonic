@@ -29,11 +29,12 @@ import sqlite3
 import sys
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+import structlog
 from silvasonic.api.auth.audit import record_audit_sync
 from silvasonic.api.auth.crypto import hash_password_sync, validate_password_policy
 from silvasonic.api.auth.setup import (
@@ -395,57 +396,71 @@ def _read_new_password(*, from_stdin: bool) -> str:
     return first
 
 
+@contextlib.contextmanager
+def _cli_logging_to_stderr() -> Generator[None]:
+    """Route unconfigured structlog output to stderr so CLI stdout stays clean."""
+    if structlog.is_configured():
+        yield
+        return
+    structlog.configure(logger_factory=structlog.PrintLoggerFactory(file=sys.stderr))
+    try:
+        yield
+    finally:
+        structlog.reset_defaults()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the station-local recovery CLI and return an exit code."""
     parser = _parser()
     args = parser.parse_args(argv)
     database: Path = args.database or database_path()
 
-    try:
-        if args.mode == "issue-setup-code":
-            code_path: Path | None = args.setup_code_path or ApiSettings().API_SETUP_CODE_PATH
-            if code_path is None:
-                print(
-                    "Error: specify --setup-code-path or set SILVASONIC_API_SETUP_CODE_PATH.",
-                    file=sys.stderr,
+    with _cli_logging_to_stderr():
+        try:
+            if args.mode == "issue-setup-code":
+                code_path: Path | None = args.setup_code_path or ApiSettings().API_SETUP_CODE_PATH
+                if code_path is None:
+                    print(
+                        "Error: specify --setup-code-path or set SILVASONIC_API_SETUP_CODE_PATH.",
+                        file=sys.stderr,
+                    )
+                    return EXIT_USAGE
+                issue_result = recover_issue_setup_code(
+                    database,
+                    code_path,
+                    replace=bool(args.replace),
+                    lock_timeout_s=float(args.lock_timeout),
                 )
-                return EXIT_USAGE
-            issue_result = recover_issue_setup_code(
+                verb = "Replaced" if issue_result.replaced else "Issued"
+                print(
+                    f"{verb} recovery setup code at {issue_result.setup_code_path} "
+                    f"(audit {issue_result.audit_id}):"
+                )
+                print(issue_result.setup_code)
+                return EXIT_OK
+
+            new_password = _read_new_password(from_stdin=bool(args.password_stdin))
+            reset_result = recover_reset_admin_password(
                 database,
-                code_path,
-                replace=bool(args.replace),
+                str(args.username),
+                new_password,
+                reactivate=bool(args.reactivate),
                 lock_timeout_s=float(args.lock_timeout),
             )
-            verb = "Replaced" if issue_result.replaced else "Issued"
+            suffix = " (account reactivated)" if reset_result.reactivated else ""
             print(
-                f"{verb} recovery setup code at {issue_result.setup_code_path} "
-                f"(audit {issue_result.audit_id}):"
+                f"Reset password for administrator {reset_result.username!r}{suffix}; "
+                f"revoked {reset_result.sessions_revoked} session(s) and "
+                f"{reset_result.tokens_revoked} personal token(s) "
+                f"(audit {reset_result.audit_id})."
             )
-            print(issue_result.setup_code)
             return EXIT_OK
-
-        new_password = _read_new_password(from_stdin=bool(args.password_stdin))
-        reset_result = recover_reset_admin_password(
-            database,
-            str(args.username),
-            new_password,
-            reactivate=bool(args.reactivate),
-            lock_timeout_s=float(args.lock_timeout),
-        )
-        suffix = " (account reactivated)" if reset_result.reactivated else ""
-        print(
-            f"Reset password for administrator {reset_result.username!r}{suffix}; "
-            f"revoked {reset_result.sessions_revoked} session(s) and "
-            f"{reset_result.tokens_revoked} personal token(s) "
-            f"(audit {reset_result.audit_id})."
-        )
-        return EXIT_OK
-    except RecoveryLockedError as exc:
-        print(f"Refused (database locked): {exc}", file=sys.stderr)
-        return EXIT_LOCKED
-    except RecoveryError as exc:
-        print(f"Refused: {exc}", file=sys.stderr)
-        return EXIT_FAILED
+        except RecoveryLockedError as exc:
+            print(f"Refused (database locked): {exc}", file=sys.stderr)
+            return EXIT_LOCKED
+        except RecoveryError as exc:
+            print(f"Refused: {exc}", file=sys.stderr)
+            return EXIT_FAILED
 
 
 if __name__ == "__main__":  # pragma: no cover — CLI entry point
