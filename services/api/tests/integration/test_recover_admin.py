@@ -550,3 +550,95 @@ class TestRecoverAdminLockAndSchemaGuards:
         # Pre-existing file must be intact and no stray temp files left behind.
         assert code_path.read_text(encoding="utf-8") == original_content
         assert list(tmp_path.glob(".setup-code.*")) == []
+
+    def test_corrupt_readonly_and_failing_dbs_return_exit_failed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Corrupt, read-only, or failing SQLite DBs return EXIT_FAILED cleanly (R2-F2)."""
+        # 1. Corrupt / non-SQLite file.
+        corrupt_db = tmp_path / "corrupt.db"
+        corrupt_db.write_bytes(b"definitely not a sqlite database file")
+        corrupt_code = tmp_path / "corrupt.code"
+        rc_corrupt = recover_admin.main(
+            [
+                "--database",
+                str(corrupt_db),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(corrupt_code),
+            ]
+        )
+        assert rc_corrupt == recover_admin.EXIT_FAILED
+        assert not corrupt_code.exists()
+        assert "Refused:" in capsys.readouterr().err
+
+        # 2. Read-only migrated DB (0444): neither mode crashes nor writes/logs setup.code.
+        ro_db = tmp_path / "readonly.db"
+        con = sqlite3.connect(ro_db, isolation_level=None)
+        try:
+            migrate(con)
+        finally:
+            con.close()
+
+        if os.geteuid() != 0:
+            ro_db.chmod(0o444)
+            ro_code = tmp_path / "ro.code"
+            try:
+                with structlog.testing.capture_logs() as captured:
+                    rc_ro_issue = recover_admin.main(
+                        [
+                            "--database",
+                            str(ro_db),
+                            "issue-setup-code",
+                            "--setup-code-path",
+                            str(ro_code),
+                        ]
+                    )
+                assert rc_ro_issue == recover_admin.EXIT_FAILED
+                assert not ro_code.exists()
+                assert not any(e.get("event") == "auth.setup_code_created" for e in captured)
+                assert "Refused:" in capsys.readouterr().err
+
+                monkeypatch.setattr(sys, "stdin", io.StringIO("fake-new-admin-pass-2026\n"))
+                rc_ro_reset = recover_admin.main(
+                    [
+                        "--database",
+                        str(ro_db),
+                        "reset-password",
+                        "--username",
+                        "admin",
+                        "--password-stdin",
+                    ]
+                )
+                assert rc_ro_reset == recover_admin.EXIT_FAILED
+                assert "Refused:" in capsys.readouterr().err
+            finally:
+                ro_db.chmod(0o644)
+
+        # 3. SQLite error during audit insert returns EXIT_FAILED cleanly and leaves no code file.
+        con = sqlite3.connect(ro_db)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_audit_main BEFORE INSERT ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'injected main failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        trig_code = tmp_path / "trig.code"
+        rc_trig = recover_admin.main(
+            [
+                "--database",
+                str(ro_db),
+                "issue-setup-code",
+                "--setup-code-path",
+                str(trig_code),
+            ]
+        )
+        assert rc_trig == recover_admin.EXIT_FAILED
+        assert not trig_code.exists()
+        assert "injected main failure" in capsys.readouterr().err
