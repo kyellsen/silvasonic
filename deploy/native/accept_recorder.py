@@ -43,6 +43,8 @@ EXIT_FAIL = 1
 
 #: Default timeout (seconds) for config-change and config-remove faults (R2a R1/R3: 5 s).
 DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
+#: Brief pause before re-reading the journal when a promoted file lacks a journal line yet.
+_JOURNAL_RETRY_PAUSE_S = 0.05
 
 _STATION_ENV_REL = "etc/silvasonic/station.env"
 _CURRENT_REL = "opt/silvasonic/current"
@@ -111,6 +113,27 @@ def _parse_iso_utc(raw: str) -> dt.datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
     return parsed.astimezone(dt.UTC)
+
+
+def _try_parse_iso_utc(raw: Any) -> dt.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return _parse_iso_utc(raw)
+    except ValueError as _exc:
+        return None
+
+
+def _extract_start_count(doc: dict[str, Any] | None) -> int | None:
+    if not isinstance(doc, dict):
+        return None
+    rec = doc.get("recorder")
+    if not isinstance(rec, dict):
+        return None
+    sc = rec.get("start_count")
+    if isinstance(sc, bool) or not isinstance(sc, int) or sc < 1:
+        return None
+    return sc
 
 
 def _parse_segment_filename_ts(filename: str) -> dt.datetime | None:
@@ -348,14 +371,20 @@ def _load_journal_entries(workspace_dir: Path) -> tuple[list[dict[str, Any]], li
             if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > _MAX_CONTRACT_VERSION:
                 errors.append(f"{jfile.name}:{line_no}: unsupported journal version v={v!r}")
                 continue
+            started_raw = entry.get("started_at")
+            if _try_parse_iso_utc(started_raw) is None:
+                errors.append(f"{jfile.name}:{line_no}: invalid started_at={started_raw!r}")
+                continue
+            seq_raw = entry.get("sequence")
+            if isinstance(seq_raw, bool) or not isinstance(seq_raw, int) or seq_raw < 0:
+                errors.append(f"{jfile.name}:{line_no}: invalid sequence={seq_raw!r}")
+                continue
             entries.append(entry)
 
     entries.sort(
         key=lambda e: (
-            _parse_iso_utc(str(e["started_at"]))
-            if "started_at" in e
-            else dt.datetime.min.replace(tzinfo=dt.UTC),
-            int(e.get("sequence", 0)),
+            _try_parse_iso_utc(e.get("started_at")) or dt.datetime.min.replace(tzinfo=dt.UTC),
+            int(e["sequence"]),
         )
     )
     return entries, errors
@@ -452,6 +481,7 @@ def _evaluate_window_for_target(
     wall_s: float,
     window_start: dt.datetime | None,
     journal_parse_errors: list[str],
+    is_live_window: bool = False,
 ) -> tuple[list[str], dict[str, Any], list[Path]]:
     """Verify segments, journal bijection, checksums, and frame arithmetic for one microphone."""
     issues: list[str] = list(journal_parse_errors)
@@ -536,13 +566,14 @@ def _evaluate_window_for_target(
         # Determine whether frames_lost_before of the first segment fell inside the window.
         include_lost = True
         if idx == 0 and window_start is not None and lost > 0:
-            start_dt = _parse_iso_utc(str(entry["started_at"]))
-            delta_s = (start_dt - window_start).total_seconds()
-            if delta_s < (lost / rate) - 1.0:
-                in_window_gap_s = max(0.0, delta_s)
-                gap_s += in_window_gap_s
-                total_frames_lost += round(in_window_gap_s * rate)
-                include_lost = False
+            start_dt = _try_parse_iso_utc(entry.get("started_at"))
+            if start_dt is not None:
+                delta_s = (start_dt - window_start).total_seconds()
+                if delta_s < (lost / rate) - 1.0:
+                    in_window_gap_s = max(0.0, delta_s)
+                    gap_s += in_window_gap_s
+                    total_frames_lost += round(in_window_gap_s * rate)
+                    include_lost = False
         if include_lost:
             gap_s += lost / rate
             total_frames_lost += lost
@@ -551,14 +582,16 @@ def _evaluate_window_for_target(
         if idx > 0:
             prev = window_entries[idx - 1]
             prev_raw = (prev.get("files") or {}).get("raw")
+            prev_start = _try_parse_iso_utc(prev.get("started_at"))
+            curr_start = _try_parse_iso_utc(entry.get("started_at"))
             if (
                 isinstance(prev_raw, dict)
+                and prev_start is not None
+                and curr_start is not None
                 and prev.get("run_id") == entry.get("run_id")
                 and int(prev_raw.get("sample_rate_hz", 0)) > 0
             ):
                 prev_rate = int(prev_raw["sample_rate_hz"])
-                prev_start = _parse_iso_utc(str(prev["started_at"]))
-                curr_start = _parse_iso_utc(str(entry["started_at"]))
                 prev_frames = int(prev_raw["frames"])
                 expected_start = prev_start + dt.timedelta(seconds=(prev_frames + lost) / prev_rate)
                 drift_s = abs((curr_start - expected_start).total_seconds())
@@ -573,11 +606,15 @@ def _evaluate_window_for_target(
     if window_entries and wall_s > 0:
         accounted_s = recorded_s + gap_s
         diff_s = abs(wall_s - accounted_s)
-        if diff_s > float(target.segment_duration_s):
+        live_jitter_s = (
+            min(1.5, max(0.5, float(target.segment_duration_s) * 0.1)) if is_live_window else 0.0
+        )
+        wall_limit_s = float(target.segment_duration_s) + live_jitter_s
+        if diff_s > wall_limit_s:
             issues.append(
                 f"frame arithmetic mismatch: wall={wall_s:.2f}s, "
                 f"recorded={recorded_s:.2f}s + gap={gap_s:.2f}s = {accounted_s:.2f}s "
-                f"(diff {diff_s:.2f}s > segment_duration {target.segment_duration_s}s)"
+                f"(diff {diff_s:.2f}s > limit {wall_limit_s:.2f}s)"
             )
 
     summary = {
@@ -748,7 +785,11 @@ def _sqlite_owner_runner(
         return subprocess.CompletedProcess(
             ["runuser", "-u", user, "--", *cmd], 127, "", "command not found: runuser"
         )
-    env = {**os.environ, "XDG_RUNTIME_DIR": f"/run/user/{uid}"}
+    env = {
+        **os.environ,
+        "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus",
+    }
     return subprocess.run(
         [exe, "-u", user, "--", *cmd],
         input=stdin_data,
@@ -913,11 +954,10 @@ def _check_indexed(
     for target in targets:
         entries, _ = _load_journal_entries(target.workspace_dir)
         for entry in entries:
-            started_raw = entry.get("started_at")
+            started_dt = _try_parse_iso_utc(entry.get("started_at"))
             raw_info = (entry.get("files") or {}).get("raw")
-            if not isinstance(started_raw, str) or not isinstance(raw_info, dict):
+            if started_dt is None or not isinstance(raw_info, dict):
                 continue
-            started_dt = _parse_iso_utc(started_raw)
             if started_dt <= cutoff:
                 raw_name = str(raw_info.get("name", ""))
                 rel = f"{target.workspace_name}/data/raw/{raw_name}"
@@ -1054,11 +1094,17 @@ def _run_fault_sigkill(
     gap_wait_s = float(target.segment_duration_s) + 10.0
 
     before_status, _ = _read_status(runtime_dir, target.instance_id)
-    before_sc = (
-        int(before_status["recorder"]["start_count"])
-        if before_status and isinstance(before_status.get("recorder"), dict)
-        else 0
-    )
+    before_sc = _extract_start_count(before_status)
+    if before_sc is None:
+        return {
+            "name": "fault_sigkill",
+            "ok": False,
+            "instance_id": target.instance_id,
+            "issues": [
+                f"{target.instance_id}: missing or invalid recorder.start_count "
+                "in status.json before SIGKILL"
+            ],
+        }
     before_entries, _ = _load_journal_entries(target.workspace_dir)
     before_stems = {str(e.get("segment")) for e in before_entries}
     before_run_ids = {str(e.get("run_id")) for e in before_entries if e.get("run_id")}
@@ -1091,7 +1137,7 @@ def _run_fault_sigkill(
         exe_ok = _exe_in_release(root, _read_proc_exe(root, cur_pid), release_id)
         doc, _ = _read_status(runtime_dir, target.instance_id)
         rec = doc.get("recorder") if isinstance(doc, dict) else None
-        cur_sc = int(rec.get("start_count", 0)) if isinstance(rec, dict) else 0
+        cur_sc = _extract_start_count(doc)
         state = rec.get("state") if isinstance(rec, dict) else None
 
         if (
@@ -1101,6 +1147,7 @@ def _run_fault_sigkill(
             and cur_pid != old_pid
             and exe_ok
             and state == "recording"
+            and cur_sc is not None
             and cur_sc > before_sc
         ):
             restarted_ok = True
@@ -1244,11 +1291,17 @@ def _run_fault_config_change(
     original_text = target.config_path.read_text(encoding="utf-8")
     original_doc = json.loads(original_text)
     before_status, _ = _read_status(runtime_dir, target.instance_id)
-    before_sc = (
-        int(before_status["recorder"]["start_count"])
-        if before_status and isinstance(before_status.get("recorder"), dict)
-        else None
-    )
+    before_sc = _extract_start_count(before_status)
+    if before_sc is None:
+        return {
+            "name": "fault_config_change",
+            "ok": False,
+            "instance_id": target.instance_id,
+            "issues": [
+                f"{target.instance_id}: missing or invalid recorder.start_count "
+                "in status.json before config-change"
+            ],
+        }
     orig_rev = int(original_doc["revision"])
     bumped_rev = orig_rev + 1
     issues: list[str] = []
@@ -1268,8 +1321,8 @@ def _run_fault_config_change(
                 and rec.get("state") == "recording"
                 and rec.get("config_revision") == bumped_rev
             ):
-                if before_sc is not None and rec.get("start_count") != before_sc:
-                    cur_sc = rec.get("start_count")
+                cur_sc = _extract_start_count(doc)
+                if cur_sc != before_sc:
                     issues.append(f"start_count changed on config change ({before_sc} -> {cur_sc})")
                 applied = True
                 break
@@ -1291,8 +1344,8 @@ def _run_fault_config_change(
             and rec.get("state") == "recording"
             and rec.get("config_revision") == orig_rev
         ):
-            if before_sc is not None and rec.get("start_count") != before_sc:
-                cur_sc = rec.get("start_count")
+            cur_sc = _extract_start_count(doc)
+            if cur_sc != before_sc:
                 issues.append(f"start_count changed on config restore ({before_sc} -> {cur_sc})")
             restored = True
             break
@@ -1380,48 +1433,64 @@ def _run_fault_config_remove(
 
 
 def _run_fault_usb_unbind(
+    root: Path,
     runtime_dir: Path,
     target: RecorderTarget,
     usb_device: str,
     timeout_s: float,
 ) -> dict[str, Any]:
-    """Root-only USB unbind/rebind fault check."""
-    unbind_path = Path("/sys/bus/usb/drivers/usb/unbind")
-    bind_path = Path("/sys/bus/usb/drivers/usb/bind")
+    """Root-only USB unbind/rebind fault check scoped under ``root``."""
+    unbind_path = _under_root(root, "/sys/bus/usb/drivers/usb/unbind")
+    bind_path = _under_root(root, "/sys/bus/usb/drivers/usb/bind")
     issues: list[str] = []
+    unbound = False
 
     try:
-        unbind_path.write_text(usb_device, encoding="utf-8")
+        try:
+            unbind_path.write_text(usb_device, encoding="utf-8")
+            unbound = True
+        except OSError as exc:
+            issues.append(f"failed to unbind USB device {usb_device!r} at {unbind_path}: {exc}")
+
+        if unbound:
+            deadline = time.monotonic() + timeout_s
+            missing_seen = False
+            while time.monotonic() < deadline:
+                doc, _ = _read_status(runtime_dir, target.instance_id)
+                rec = doc.get("recorder") if isinstance(doc, dict) else None
+                if (
+                    isinstance(rec, dict)
+                    and rec.get("state") == "standby"
+                    and rec.get("reason") == "device_missing"
+                ):
+                    missing_seen = True
+                    break
+                time.sleep(0.1)
+            if not missing_seen:
+                issues.append(
+                    f"recorder did not enter standby(device_missing) within {timeout_s:.1f}s"
+                )
+    finally:
+        if unbound:
+            try:
+                bind_path.write_text(usb_device, encoding="utf-8")
+            except OSError as exc:
+                issues.append(f"failed to rebind USB device {usb_device!r} at {bind_path}: {exc}")
+
+    if unbound:
         deadline = time.monotonic() + timeout_s
-        missing_seen = False
+        resumed = False
         while time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
             rec = doc.get("recorder") if isinstance(doc, dict) else None
-            if (
-                isinstance(rec, dict)
-                and rec.get("state") == "standby"
-                and rec.get("reason") == "device_missing"
-            ):
-                missing_seen = True
+            if isinstance(rec, dict) and rec.get("state") == "recording":
+                resumed = True
                 break
             time.sleep(0.1)
-        if not missing_seen:
-            issues.append(f"recorder did not enter standby(device_missing) within {timeout_s:.1f}s")
-    finally:
-        with contextlib.suppress(OSError):
-            bind_path.write_text(usb_device, encoding="utf-8")
-
-    deadline = time.monotonic() + timeout_s
-    resumed = False
-    while time.monotonic() < deadline:
-        doc, _ = _read_status(runtime_dir, target.instance_id)
-        rec = doc.get("recorder") if isinstance(doc, dict) else None
-        if isinstance(rec, dict) and rec.get("state") == "recording":
-            resumed = True
-            break
-        time.sleep(0.1)
-    if not resumed:
-        issues.append(f"recorder did not resume recording within {timeout_s:.1f}s after USB rebind")
+        if not resumed:
+            issues.append(
+                f"recorder did not resume recording within {timeout_s:.1f}s after USB rebind"
+            )
 
     return {
         "name": "fault_usb_unbind",
@@ -1452,11 +1521,13 @@ def _run_core_round(
     before_snapshots: dict[str, dict[str, Any]] = {}
     before_files: dict[str, dict[str, set[str]]] = {}
     before_stems: dict[str, set[str]] = {}
+    before_mono: dict[str, float] = {}
 
     for target in targets:
         # Snapshot in reverse write order (journal -> processed -> raw) before
         # `systemctl show` so a healthy segment promoted mid-snapshot cannot
         # enter `before_stems` while missing from `before_files`.
+        before_mono[target.instance_id] = time.monotonic()
         entries, _ = _load_journal_entries(target.workspace_dir)
         before_stems[target.instance_id] = {str(e.get("segment")) for e in entries}
         before_files[target.instance_id] = {
@@ -1477,14 +1548,9 @@ def _run_core_round(
         }
 
     live_start_utc = dt.datetime.now(dt.UTC)
-    live_start_mono = time.monotonic()
+    is_live_window = window_start is None or window_end is None
     if window_start is None and window_s > 0:
         time.sleep(window_s)
-    elapsed_wall = (
-        (window_end - window_start).total_seconds()
-        if window_start is not None and window_end is not None
-        else time.monotonic() - live_start_mono
-    )
     effective_window_start = window_start if window_start is not None else live_start_utc
 
     check_1 = _check_unit_and_status(root, runtime_dir, release_id, targets)
@@ -1498,6 +1564,7 @@ def _run_core_round(
 
     for target in targets:
         if window_start is not None and window_end is not None:
+            target_wall_s = (window_end - window_start).total_seconds()
             win_files: dict[str, set[str]] = {}
             for stream in ("raw", "processed") if target.processed_enabled else ("raw",):
                 all_f = _list_audio_files(target.workspace_dir, stream)
@@ -1511,8 +1578,8 @@ def _run_core_round(
             win_entries = [
                 e
                 for e in entries
-                if "started_at" in e
-                and window_start <= _parse_iso_utc(str(e["started_at"])) < window_end
+                if (st_dt := _try_parse_iso_utc(e.get("started_at"))) is not None
+                and window_start <= st_dt < window_end
             ]
         else:
             # Snapshot in write order (raw -> processed -> journal) so a healthy
@@ -1525,6 +1592,7 @@ def _run_core_round(
                 else set()
             )
             entries, parse_errors = _load_journal_entries(target.workspace_dir)
+            target_wall_s = max(0.0, time.monotonic() - before_mono[target.instance_id])
             before_stem_set = before_stems[target.instance_id]
             win_entries = [e for e in entries if str(e.get("segment")) not in before_stem_set]
             win_files = {
@@ -1541,12 +1609,13 @@ def _run_core_round(
                     if Path(fname).stem not in before_stem_set
                 }
             # Close the micro-race where audio files were promoted before the journal
-            # append flushed: re-read the journal once before counting any file as missing.
+            # append flushed: pause briefly and re-read the journal once before failing.
             journal_stems = {str(e.get("segment")) for e in win_entries}
             file_stems = {Path(fname).stem for fname in win_files["raw"]}
             if target.processed_enabled:
                 file_stems |= {Path(fname).stem for fname in win_files["processed"]}
             if file_stems - journal_stems:
+                time.sleep(_JOURNAL_RETRY_PAUSE_S)
                 entries, parse_errors = _load_journal_entries(target.workspace_dir)
                 win_entries = [e for e in entries if str(e.get("segment")) not in before_stem_set]
 
@@ -1554,9 +1623,10 @@ def _run_core_round(
             target,
             window_entries=win_entries,
             window_files=win_files,
-            wall_s=elapsed_wall,
+            wall_s=target_wall_s,
             window_start=effective_window_start,
             journal_parse_errors=parse_errors,
+            is_live_window=is_live_window,
         )
         c2_instances[target.instance_id] = t_summary
         verified_paths_by_instance[target.instance_id] = t_paths
@@ -1845,7 +1915,9 @@ def _run_main(args: argparse.Namespace) -> int:
 
     if args.fault_usb_unbind is not None:
         checks.append(
-            _run_fault_usb_unbind(runtime_dir, primary_target, args.fault_usb_unbind, fault_timeout)
+            _run_fault_usb_unbind(
+                args.root, runtime_dir, primary_target, args.fault_usb_unbind, fault_timeout
+            )
         )
 
     all_ok = all(c["ok"] for c in checks)
