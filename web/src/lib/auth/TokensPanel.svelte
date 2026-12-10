@@ -12,6 +12,7 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
 import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import {
@@ -35,6 +36,7 @@ let readOnly = $state(false);
 let expiry = $state<TokenExpiryPreset>("90d");
 let creating = $state(false);
 let revokingId = $state<string | null>(null);
+let question = $state<Question | null>(null);
 let created = $state<Schemas["ApiTokenCreated"] | null>(null);
 let copied = $state(false);
 let notice = $state<{ text: string; tone: "done" | "error"; sessionExpired?: boolean } | null>(
@@ -123,6 +125,16 @@ async function createToken(event: SubmitEvent): Promise<void> {
     return;
   }
   notice = { text: problemText(result.problem), tone: "error" };
+}
+
+function askRevoke(token: Schemas["ApiToken"]): void {
+  question = {
+    title: m.tokens_revoke_confirm_title({ name: token.name }),
+    text: [m.tokens_revoke_confirm_text({ name: token.name })],
+    action: m.tokens_revoke_confirm_action(),
+    destructive: true,
+    run: () => revoke(token.id),
+  };
 }
 
 async function revoke(tokenId: string): Promise<void> {
@@ -357,7 +369,7 @@ async function revoke(tokenId: string): Promise<void> {
                   variant="outline"
                   size="sm"
                   disabled={revokingId === token.id}
-                  onclick={() => revoke(token.id)}
+                  onclick={() => askRevoke(token)}
                   data-testid="token-revoke"
                 >
                   {revokingId === token.id ? m.tokens_revoking() : m.tokens_revoke()}
@@ -370,3 +382,5 @@ async function revoke(tokenId: string): Promise<void> {
     </QueryView>
   </div>
 </Panel>
+
+<ConfirmDialog bind:question />
