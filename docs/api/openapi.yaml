@@ -2956,7 +2956,7 @@ components:
         clip_padding_s: {type: number, minimum: 0, maximum: 5, default: 0.25, description: "Audio kept before and after a detection's strongest window in its clip"}
         thread_count: {type: integer, minimum: 1, maximum: 4, default: 1, description: Inference threads of the model; read when the worker starts}
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
-        trigger_threshold_db: {type: number, minimum: 3, maximum: 60, default: 16, description: "Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model"}
+        trigger_threshold_db: {type: number, minimum: 3, maximum: 60, default: 23, description: "Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model"}
         trigger_min_frequency_hz: {type: number, minimum: 9000, maximum: 100000, default: 9000, description: "Activity trigger: lower edge of the band it listens in; sound below it neither reaches the model nor counts as ultrasonic activity"}
     WeatherSettings:
       type: object

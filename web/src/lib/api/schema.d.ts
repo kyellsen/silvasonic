@@ -2822,7 +2822,7 @@ export interface components {
             processing_order: "oldest_first" | "newest_first";
             /**
              * @description Activity trigger: a window is active when it rises above the recording's own noise floor by at least this many decibels; lower sends more windows to the model
-             * @default 16
+             * @default 23
              */
             trigger_threshold_db: number;
             /**
