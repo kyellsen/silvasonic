@@ -50,6 +50,7 @@ interface ReviewApiOptions {
   session?: Schemas["Session"] | null;
   items?: Schemas["Detection"][];
   delayMs?: number;
+  waitForPatch?: (id: string, body: Schemas["DetectionUpdate"], attempt: number) => Promise<void>;
   onPatch?: (
     id: string,
     body: Schemas["DetectionUpdate"],
@@ -194,6 +195,9 @@ async function setupReviewApi(page: Page, options: ReviewApiOptions = {}) {
         csrf: headers["x-silvasonic-csrf"] ?? "",
         body,
       });
+      if (options.waitForPatch) {
+        await options.waitForPatch(id, body, patches.length);
+      }
 
       const refusal = options.onPatch?.(id, body, patches.length) ?? null;
       if (refusal) {
@@ -669,4 +673,94 @@ test("German locale and dark theme render review controls cleanly", async ({ pag
   await expect(details.getByTestId("review-reset")).toContainText("Auf ungeprüft zurücksetzen");
 
   await capture(page, testInfo, "dark-de");
+});
+
+test("switching detections while a review PATCH is in flight keeps the newly selected detection intact", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let releasePatch: (() => void) | null = null;
+  let notifyArrived: (() => void) | null = null;
+
+  function armGate(): { arrived: Promise<void>; release: () => void } {
+    const arrived = new Promise<void>((resolve) => {
+      notifyArrived = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      releasePatch = resolve;
+    });
+    currentHold = hold;
+    return {
+      arrived,
+      release: () => {
+        releasePatch?.();
+        releasePatch = null;
+      },
+    };
+  }
+  let currentHold: Promise<void> = Promise.resolve();
+
+  await setupReviewApi(page, {
+    writesEnabled: true,
+    waitForPatch: async () => {
+      notifyArrived?.();
+      notifyArrived = null;
+      await currentHold;
+    },
+    onPatch: (_id, _body, attempt) =>
+      attempt === 2 ? { status: 503, code: "database_busy", title: "Database busy" } : null,
+  });
+
+  await page.goto("/discover?range=season");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(recorded.detections.season.items.length);
+
+  // Start rejecting detection A with a note, held in flight.
+  const firstGate = armGate();
+  await rows.nth(0).click();
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-note").fill("Power supply hum");
+  await details.getByTestId("review-reject").click();
+  await firstGate.arrived;
+
+  // Switch to detection B before A's PATCH resolves.
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  }
+  await rows.nth(1).click();
+  await expect(details.getByTestId("review-note")).toHaveValue("");
+  await expect(details.getByTestId("review-confirm")).toBeEnabled();
+
+  // Release A's PATCH (200 OK): A's row updates, while B's draft & state stay untouched.
+  firstGate.release();
+  await expect(rows.nth(0).getByTestId("review-badge")).toHaveText("Rejected");
+  await expect(details.getByTestId("review-note")).toHaveValue("");
+  await expect(details.getByTestId("review-badge")).toHaveText("Not reviewed");
+  await expect(details.getByTestId("review-notice")).toHaveCount(0);
+
+  // Repeat with a failing PATCH (503) for detection A: switching to B must not show A's error on B.
+  const failGate = armGate();
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  }
+  await rows.nth(0).click();
+  const failResponse = page.waitForResponse(
+    (response) =>
+      response.request().method() === "PATCH" &&
+      response.url().includes("/api/v1/detections/") &&
+      response.status() === 503,
+  );
+  await details.getByTestId("review-confirm").click();
+  await failGate.arrived;
+
+  if (phone) {
+    await page.getByTestId("inspector-sheet").getByRole("button", { name: "Close" }).click();
+  }
+  await rows.nth(1).click();
+  await expect(details.getByTestId("review-confirm")).toBeEnabled();
+  failGate.release();
+  await failResponse;
+  await page.waitForTimeout(100);
+  await expect(details.getByTestId("review-notice")).toHaveCount(0);
+  await expect(details.getByTestId("review-note")).toHaveValue("");
 });
