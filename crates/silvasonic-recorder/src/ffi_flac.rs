@@ -77,6 +77,7 @@ const FLAC_DECODER_LENGTH_STATUS_ERROR: c_int = 1;
 const FLAC_DECODER_STATE_END_OF_STREAM: c_int = 4;
 const FLAC_DECODER_STATE_ABORTED: c_int = 7;
 const FLAC_DECODER_STATE_MEMORY_ALLOCATION_ERROR: c_int = 8;
+const FLAC_DECODER_ERROR_STATUS_LOST_SYNC: c_int = 0;
 
 type FlacEncoderWriteCb = extern "C" fn(
     encoder: *const FlacStreamEncoder,
@@ -721,6 +722,16 @@ impl Drop for FlacEncoder {
 /// replaced with zeros to preserve the recording timeline (C-1 / M-2).
 pub const RESCUED_REPLACED_FRAMES_TAG: &str = "SILVASONIC_RESCUED_REPLACED_FRAMES";
 
+/// Vorbis comment tag written on rescued FLAC files when audio at the tail was
+/// lost (an undecodable last frame, or a finished/marked file shorter than its
+/// `STREAMINFO.total_samples`). Holds a positive frame count or `"unknown"` —
+/// never `"0"` (M-2).
+pub const RESCUED_DROPPED_TAIL_FRAMES_TAG: &str = "SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES";
+
+/// Vorbis comment tag written on cleanly cut unfinished orphans whose stream
+/// simply ended at EOF without corruption (Outcome 1 of M-2, not counted as damage).
+pub const RESCUED_TAIL_TAG: &str = "SILVASONIC_RESCUED_TAIL";
+
 /// Vorbis comment tag written on rescued FLAC files whose `STREAMINFO` audio
 /// parameters disagreed with decoded frame headers and were repaired from the
 /// frame headers (L-1).
@@ -915,15 +926,48 @@ fn parse_vorbis_comment_block(payload: &[u8], out: &mut Vec<(String, String)>) {
     }
 }
 
-/// Damage summary observed while rescuing a partial or corrupted FLAC stream (C-1 / L-1).
+/// Quantified audio lost at the tail of a rescued FLAC segment (M-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailLoss {
+    /// Exact number of frames lost at the end (always > 0).
+    Exact(u64),
+    /// Tail audio could not be kept (e.g. corrupt last frame on an unfinished
+    /// orphan whose final frame length cannot be known); tagged `"unknown"`, never `"0"`.
+    Unknown,
+}
+
+impl TailLoss {
+    pub fn frames(self) -> Option<u64> {
+        match self {
+            TailLoss::Exact(n) => Some(n),
+            TailLoss::Unknown => None,
+        }
+    }
+
+    pub fn tag_value(self) -> String {
+        match self {
+            TailLoss::Exact(n) => n.to_string(),
+            TailLoss::Unknown => "unknown".to_string(),
+        }
+    }
+}
+
+/// Damage summary observed while rescuing a partial or corrupted FLAC stream (C-1 / L-1 / M-2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlacRescueDamage {
-    /// Number of decoder error callbacks fired while reading the source file.
+    /// Number of decoder error callbacks fired on interior or corrupt-tail audio
+    /// (excludes clean EOF mid-frame cuts on unfinished orphans).
     pub decode_errors: u64,
-    /// Number of audio frames filled with zeros to preserve the recording timeline
+    /// Number of audio frames filled with zeros inside the recording timeline
     /// (covering both sample-number gaps filled directly by us and synthetic silent
     /// frames inserted by `libFLAC >= 1.5` during error recovery).
     pub replaced_frames: u64,
+    /// Audio dropped at the end (undecodable last frame, or finished/marked file
+    /// shorter than `STREAMINFO.total_samples`). Never `Some(TailLoss::Exact(0))`.
+    pub dropped_tail: Option<TailLoss>,
+    /// True when an unfinished orphan was cleanly cut at EOF (possibly mid-frame)
+    /// without corruption — Outcome 1 of M-2, NOT counted as damage.
+    pub clean_tail_cut: bool,
     /// True when `STREAMINFO` sample rate, channel count, or bit depth disagreed
     /// with the first decodable frame header and was repaired from the frames (L-1).
     pub header_mismatch: bool,
@@ -931,7 +975,10 @@ pub struct FlacRescueDamage {
 
 impl FlacRescueDamage {
     pub fn is_damaged(&self) -> bool {
-        self.decode_errors > 0 || self.replaced_frames > 0 || self.header_mismatch
+        self.decode_errors > 0
+            || self.replaced_frames > 0
+            || self.dropped_tail.is_some()
+            || self.header_mismatch
     }
 }
 
@@ -960,7 +1007,10 @@ pub enum FlacRescueResult {
 #[derive(Debug, Default)]
 pub(crate) struct RescueStreamAssembler {
     expected_next_sample: u64,
-    decode_errors: u64,
+    interior_decode_errors: u64,
+    trailing_errors: u64,
+    trailing_corrupt_frame: bool,
+    last_good_frame_end_pos: Option<u64>,
     replaced_frames: u64,
     in_error_recovery: bool,
     pending_zero: Option<(u64, u64)>,
@@ -975,9 +1025,32 @@ impl RescueStreamAssembler {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn on_error(&mut self) {
-        self.decode_errors = self.decode_errors.saturating_add(1);
+        self.on_error_with_status(FLAC_DECODER_ERROR_STATUS_LOST_SYNC);
+    }
+
+    pub(crate) fn on_error_with_status(&mut self, status: c_int) {
+        self.trailing_errors = self.trailing_errors.saturating_add(1);
         self.in_error_recovery = true;
+        // Any error other than `LOST_SYNC` (e.g. `FRAME_CRC_MISMATCH`, `BAD_HEADER`,
+        // `UNPARSEABLE_STREAM`, `BAD_METADATA`) proves bitstream corruption rather than
+        // a clean EOF mid-frame cut.
+        if status != FLAC_DECODER_ERROR_STATUS_LOST_SYNC {
+            self.trailing_corrupt_frame = true;
+        }
+    }
+
+    pub(crate) fn mark_trailing_corrupt(&mut self) {
+        self.trailing_corrupt_frame = true;
+    }
+
+    pub(crate) fn last_good_frame_end_pos(&self) -> Option<u64> {
+        self.last_good_frame_end_pos
+    }
+
+    pub(crate) fn has_unclassified_trailing_error(&self) -> bool {
+        self.trailing_errors > 0 && !self.trailing_corrupt_frame
     }
 
     /// Process one decoded frame and return the number of missing zero frames
@@ -989,6 +1062,16 @@ impl RescueStreamAssembler {
         decode_pos: Option<u64>,
         all_zero: bool,
     ) -> Result<u64, String> {
+        if self.trailing_errors > 0 {
+            self.interior_decode_errors = self
+                .interior_decode_errors
+                .saturating_add(self.trailing_errors);
+            self.trailing_errors = 0;
+            self.trailing_corrupt_frame = false;
+        }
+        if decode_pos.is_some() {
+            self.last_good_frame_end_pos = decode_pos;
+        }
         if let Some((prev_pos, prev_blk)) = self.pending_zero.take() {
             // A real FLAC frame consumes bytes from the bitstream, so `decode_pos`
             // strictly advances. libFLAC >= 1.5 emits synthetic silent fill frames
@@ -1031,11 +1114,47 @@ impl RescueStreamAssembler {
         self.expected_next_sample
     }
 
+    #[cfg(test)]
     pub(crate) fn damage(&self) -> FlacRescueDamage {
+        self.finalize_damage(self.expected_next_sample, [0u8; 16], false, false)
+    }
+
+    pub(crate) fn finalize_damage(
+        &self,
+        expected_total_samples: u64,
+        orig_md5: [u8; 16],
+        is_finished_target: bool,
+        header_mismatch: bool,
+    ) -> FlacRescueDamage {
+        let decoded_frames = self.expected_next_sample;
+        let is_expected_complete = is_finished_target || orig_md5 != [0u8; 16];
+        let mut decode_errors = self.interior_decode_errors;
+        let mut dropped_tail: Option<TailLoss> = None;
+        let mut clean_tail_cut = false;
+
+        if is_expected_complete {
+            if expected_total_samples > decoded_frames {
+                dropped_tail = Some(TailLoss::Exact(expected_total_samples - decoded_frames));
+                decode_errors = decode_errors.saturating_add(self.trailing_errors);
+            } else if self.trailing_corrupt_frame || self.trailing_errors > 0 {
+                dropped_tail = Some(TailLoss::Unknown);
+                decode_errors = decode_errors.saturating_add(self.trailing_errors);
+            }
+        } else if self.trailing_corrupt_frame {
+            dropped_tail = Some(TailLoss::Unknown);
+            decode_errors = decode_errors.saturating_add(self.trailing_errors);
+        } else if self.trailing_errors > 0
+            || (expected_total_samples > 0 && decoded_frames < expected_total_samples)
+        {
+            clean_tail_cut = true;
+        }
+
         FlacRescueDamage {
-            decode_errors: self.decode_errors,
+            decode_errors,
             replaced_frames: self.replaced_frames,
-            header_mismatch: false,
+            dropped_tail,
+            clean_tail_cut,
+            header_mismatch,
         }
     }
 }
@@ -1048,6 +1167,8 @@ pub(crate) fn build_rescue_tags(
         .iter()
         .filter(|(k, _)| {
             !k.eq_ignore_ascii_case(RESCUED_REPLACED_FRAMES_TAG)
+                && !k.eq_ignore_ascii_case(RESCUED_DROPPED_TAIL_FRAMES_TAG)
+                && !k.eq_ignore_ascii_case(RESCUED_TAIL_TAG)
                 && !k.eq_ignore_ascii_case(RESCUED_HEADER_REPAIRED_TAG)
         })
         .cloned()
@@ -1058,8 +1179,14 @@ pub(crate) fn build_rescue_tags(
             damage.replaced_frames.to_string(),
         ));
     }
+    if let Some(loss) = damage.dropped_tail {
+        out.push((RESCUED_DROPPED_TAIL_FRAMES_TAG.to_string(), loss.tag_value()));
+    }
     if damage.header_mismatch {
         out.push((RESCUED_HEADER_REPAIRED_TAG.to_string(), "true".to_string()));
+    }
+    if !damage.is_damaged() && damage.clean_tail_cut {
+        out.push((RESCUED_TAIL_TAG.to_string(), "truncated".to_string()));
     }
     out
 }
@@ -1307,13 +1434,13 @@ extern "C" fn inspect_write_cb(
 
 extern "C" fn inspect_error_cb(
     _decoder: *const FlacStreamDecoder,
-    _status: c_int,
+    status: c_int,
     client_data: *mut c_void,
 ) {
     // SAFETY: `client_data` points to caller's `DecoderClient<InspectDecodeState>`.
     unsafe {
         let client = &mut *(client_data as *mut DecoderClient<InspectDecodeState<'_>>);
-        client.inner.assembler.on_error();
+        client.inner.assembler.on_error_with_status(status);
     }
 }
 
@@ -1385,34 +1512,57 @@ extern "C" fn reencode_write_cb(
 
 extern "C" fn reencode_error_cb(
     _decoder: *const FlacStreamDecoder,
-    _status: c_int,
+    status: c_int,
     client_data: *mut c_void,
 ) {
     // SAFETY: `client_data` points to caller's `DecoderClient<ReencodeDecodeState>`.
     unsafe {
         let client = &mut *(client_data as *mut DecoderClient<ReencodeDecodeState<'_>>);
-        client.inner.assembler.on_error();
+        client.inner.assembler.on_error_with_status(status);
     }
 }
 
 /// Inspect a FLAC file; if already complete and MD5-valid, report `AlreadyValid`.
 /// Otherwise decode every valid frame, fill any sample-number gaps with exact
-/// zero stretches to preserve the recording timeline, record damage via
-/// `SILVASONIC_RESCUED_REPLACED_FRAMES` when any decoder error or gap occurred
-/// (C-1), and re-encode into `dst_path` with exact `STREAMINFO.total_samples`
-/// and a valid MD5.
+/// zero stretches to preserve the recording timeline, classify clean tail cuts vs
+/// interior damage vs dropped tail audio (C-1 / L-1 / M-2), and re-encode into
+/// `dst_path` with exact `STREAMINFO.total_samples` and a valid MD5.
 pub fn verify_or_rescue_flac(
     src_path: &Path,
     dst_path: &Path,
     compression_level: u32,
 ) -> Result<FlacRescueResult, String> {
-    verify_or_rescue_flac_with_opener(src_path, dst_path, compression_level, &open_file_reader)
+    verify_or_rescue_flac_with_opener(
+        src_path,
+        dst_path,
+        compression_level,
+        false,
+        &open_file_reader,
+    )
+}
+
+/// Like [`verify_or_rescue_flac`], for a finished, promoted file marked in
+/// `.buffer/pending_sync/` where `STREAMINFO.total_samples` records the expected
+/// completed length and any shortfall is counted as dropped tail audio (M-2).
+pub fn verify_or_rescue_marked_flac(
+    src_path: &Path,
+    dst_path: &Path,
+    compression_level: u32,
+) -> Result<FlacRescueResult, String> {
+    verify_or_rescue_flac_with_opener(
+        src_path,
+        dst_path,
+        compression_level,
+        true,
+        &open_file_reader,
+    )
 }
 
 pub(crate) fn verify_or_rescue_flac_with_opener(
     src_path: &Path,
     dst_path: &Path,
     compression_level: u32,
+    is_finished_target: bool,
     open_reader: &ReaderOpener,
 ) -> Result<FlacRescueResult, String> {
     let mut hdr_reader =
@@ -1511,9 +1661,58 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
         return Ok(FlacRescueResult::Unrecoverable);
     }
 
+    // For an unfinished orphan whose only trailing error was `LOST_SYNC`, inspect the
+    // bytes right after the last valid frame: a clean mid-frame EOF cut begins with a valid
+    // FLAC frame sync (`0xFF 0xF8` / `0xFF 0xF9`, or a 1-byte `0xFF` cut); non-sync
+    // bytes (e.g. a wiped/corrupt last frame) indicate lost tail audio (M-2).
+    if !is_finished_target
+        && info.md5 == [0u8; 16]
+        && inspect_client
+            .inner
+            .assembler
+            .has_unclassified_trailing_error()
+    {
+        if let Some(pos) = inspect_client.inner.assembler.last_good_frame_end_pos() {
+            if inspect_client
+                .source
+                .reader
+                .seek(SeekFrom::Start(pos))
+                .is_ok()
+            {
+                let mut prefix = [0u8; 2];
+                let mut read_n = 0usize;
+                while read_n < 2 {
+                    match inspect_client.source.reader.read(&mut prefix[read_n..]) {
+                        Ok(0) => break,
+                        Ok(n) => read_n += n,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            return Err(format!(
+                                "FLAC inspect tail-check read I/O error for {}: {err}",
+                                src_path.display()
+                            ));
+                        }
+                    }
+                }
+                let valid_truncated_sync = match read_n {
+                    0 => true,
+                    1 => prefix[0] == 0xFF,
+                    _ => prefix[0] == 0xFF && (prefix[1] & 0xFE) == 0xF8,
+                };
+                if !valid_truncated_sync {
+                    inspect_client.inner.assembler.mark_trailing_corrupt();
+                }
+            }
+        }
+    }
+
     let planned_frames = inspect_client.inner.assembler.total_frames();
-    let mut damage = inspect_client.inner.assembler.damage();
-    damage.header_mismatch = inspect_client.inner.header_mismatch;
+    let damage = inspect_client.inner.assembler.finalize_damage(
+        info.total_samples,
+        info.md5,
+        is_finished_target,
+        inspect_client.inner.header_mismatch,
+    );
     let effective_format = inspect_client.inner.effective_format;
     drop(inspect_client);
 

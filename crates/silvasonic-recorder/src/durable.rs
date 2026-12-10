@@ -25,7 +25,7 @@ use crate::clock::{format_segment_stamp, now_utc_parts, parse_rfc3339_unix_secs}
 use crate::config::OutputFormat;
 use crate::ffi_flac::{
     open_file_reader, verify_or_rescue_flac_with_opener, FlacHeaderInfo, FlacRescueDamage,
-    FlacRescueResult, ReaderOpener,
+    FlacRescueResult, ReaderOpener, TailLoss,
 };
 use crate::logging;
 
@@ -622,12 +622,14 @@ fn move_to_unique_collision(
     ))
 }
 
-/// Summary of startup/restart orphan rescue and pending-sync verification (C-1 / C-2 / H-1).
+/// Summary of startup/restart orphan rescue and pending-sync verification (C-1 / C-2 / H-1 / M-2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RescueReport {
     pub rescued_damaged_segments: u64,
     pub rescued_replaced_frames: u64,
     pub rescued_replaced_ms: u64,
+    pub rescued_dropped_tail_frames: u64,
+    pub rescued_dropped_tail_ms: u64,
     pub rescue_io_errors: u64,
 }
 
@@ -645,7 +647,25 @@ impl RescueReport {
             let ms = ((damage.replaced_frames as f64 * 1000.0) / f64::from(sample_rate_hz.max(1)))
                 .round() as u64;
             self.rescued_replaced_ms = self.rescued_replaced_ms.saturating_add(ms);
+            if let Some(TailLoss::Exact(dropped)) = damage.dropped_tail {
+                self.rescued_dropped_tail_frames =
+                    self.rescued_dropped_tail_frames.saturating_add(dropped);
+                let tail_ms =
+                    ((dropped as f64 * 1000.0) / f64::from(sample_rate_hz.max(1))).round() as u64;
+                self.rescued_dropped_tail_ms = self.rescued_dropped_tail_ms.saturating_add(tail_ms);
+            }
         }
+    }
+}
+
+fn dropped_tail_log_fields(damage: FlacRescueDamage, sr: u32) -> (serde_json::Value, serde_json::Value) {
+    match damage.dropped_tail {
+        Some(TailLoss::Exact(n)) => {
+            let s = ((n as f64 / f64::from(sr.max(1))) * 1000.0).round() / 1000.0;
+            (json!(n), json!(s))
+        }
+        Some(TailLoss::Unknown) => (json!("unknown"), json!(null)),
+        None => (json!(null), json!(null)),
     }
 }
 
@@ -673,6 +693,7 @@ fn promote_or_preserve_collision(
                 report.record_damage(dmg, sr);
                 let replaced_s =
                     ((dmg.replaced_frames as f64 / f64::from(sr.max(1))) * 1000.0).round() / 1000.0;
+                let (dropped_tail_val, dropped_tail_s_val) = dropped_tail_log_fields(dmg, sr);
                 logging::warning(
                     "workspace.orphan_rescued_damaged",
                     &[
@@ -681,6 +702,18 @@ fn promote_or_preserve_collision(
                         ("decode_errors", json!(dmg.decode_errors)),
                         ("replaced_frames", json!(dmg.replaced_frames)),
                         ("replaced_s", json!(replaced_s)),
+                        ("dropped_tail_frames", dropped_tail_val),
+                        ("dropped_tail_s", dropped_tail_s_val),
+                        ("header_mismatch", json!(dmg.header_mismatch)),
+                    ],
+                );
+            } else if damage.is_some_and(|(d, _)| d.clean_tail_cut) {
+                logging::info(
+                    "workspace.orphan_rescued",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(target_name)),
+                        ("tail", json!("truncated")),
                     ],
                 );
             } else {
@@ -868,7 +901,7 @@ fn verify_pending_sync_markers(
 
             if final_name.ends_with(".flac") {
                 let tmp_rescued = buf_dir.join(format!(".verify_{pid}_{idx}.flac.tmp"));
-                match verify_or_rescue_flac_with_opener(&dst, &tmp_rescued, 5, open_reader) {
+                match verify_or_rescue_flac_with_opener(&dst, &tmp_rescued, 5, true, open_reader) {
                     Ok(FlacRescueResult::AlreadyValid { .. }) => {
                         if let Err(err) =
                             fsync_path(&dst, false).and_then(|()| fsync_path(&data_dir, true))
@@ -927,6 +960,8 @@ fn verify_pending_sync_markers(
                                 * 1000.0)
                                 .round()
                                 / 1000.0;
+                            let (dropped_tail_val, dropped_tail_s_val) =
+                                dropped_tail_log_fields(damage, info.sample_rate_hz);
                             logging::warning(
                                 "workspace.pending_sync_rescued",
                                 &[
@@ -936,6 +971,9 @@ fn verify_pending_sync_markers(
                                     ("decode_errors", json!(damage.decode_errors)),
                                     ("replaced_frames", json!(damage.replaced_frames)),
                                     ("replaced_s", json!(replaced_s)),
+                                    ("dropped_tail_frames", dropped_tail_val),
+                                    ("dropped_tail_s", dropped_tail_s_val),
+                                    ("header_mismatch", json!(damage.header_mismatch)),
                                 ],
                             );
                         }
@@ -1178,7 +1216,8 @@ pub(crate) fn rescue_orphans_with_opener(
             };
             if &magic == b"fLaC" {
                 let tmp_rescued = buf_dir.join(format!(".rescue_{pid}_{idx}.flac.tmp"));
-                match verify_or_rescue_flac_with_opener(&path, &tmp_rescued, 5, open_reader) {
+                match verify_or_rescue_flac_with_opener(&path, &tmp_rescued, 5, false, open_reader)
+                {
                     Ok(FlacRescueResult::AlreadyValid { info, frames }) => {
                         if let Some(target_name) = derive_rescued_target_name(
                             orig_mtime_s,
@@ -3068,6 +3107,7 @@ mod tests {
 
             let report = rescue_orphans_with_duration(tmp.path(), Some(10));
             assert_eq!(report.rescued_damaged_segments, 1);
+            assert_eq!(report.rescued_dropped_tail_frames, 0);
             assert!(report.rescued_replaced_frames > 0);
             let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
                 .unwrap()
@@ -3098,6 +3138,8 @@ mod tests {
 
             let report = rescue_orphans_with_duration(tmp.path(), Some(10));
             assert_eq!(report.rescued_damaged_segments, 1);
+            assert_eq!(report.rescued_dropped_tail_frames, 768);
+            assert_eq!(report.rescued_replaced_frames, 0);
             let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
                 .unwrap()
                 .flatten()
@@ -3131,6 +3173,8 @@ mod tests {
 
             let report = rescue_orphans_with_duration(tmp.path(), Some(10));
             assert_eq!(report.rescued_damaged_segments, 1);
+            assert_eq!(report.rescued_dropped_tail_frames, 0);
+            assert_eq!(report.rescued_replaced_frames, 0);
             let promoted: Vec<PathBuf> = fs::read_dir(tmp.path().join("data/raw"))
                 .unwrap()
                 .flatten()
@@ -3170,6 +3214,8 @@ mod tests {
                 report.rescued_damaged_segments, 1,
                 "finished marked file cut at a frame boundary must count as tail-loss damage"
             );
+            assert_eq!(report.rescued_dropped_tail_frames, full_frames - kept_frames);
+            assert_eq!(report.rescued_replaced_frames, 0);
             assert!(!marker_dir.join(seg_name).exists());
             let hdr = parse_flac_header(&dst).unwrap();
             assert_eq!(hdr.total_samples, kept_frames);
