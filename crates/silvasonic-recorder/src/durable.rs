@@ -3831,4 +3831,109 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn l5_marker_creation_failure_never_promotes_unsynced_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+        let marker_dir = tmp.path().join(".buffer/pending_sync/raw");
+
+        // Replace `.buffer/pending_sync/raw` with a regular file so marker creation fails
+        // deterministically (ENOTDIR) regardless of uid/permissions.
+        fs::remove_dir_all(&marker_dir).unwrap();
+        fs::write(&marker_dir, b"not-a-dir").unwrap();
+
+        // Scenario A: File fsync fails + marker creation fails -> must NOT rename into data/.
+        {
+            let mover = DurableMover::with_sync_fn(
+                "raw",
+                Duration::from_secs(1),
+                4,
+                Arc::new(|_p, is_dir| {
+                    if !is_dir {
+                        Err("EIO on file fsync".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }),
+            );
+            let src = buf_raw.join("1a2b3c4d_00000000.part.flac");
+            fs::write(&src, b"seg0-payload").unwrap();
+            let name = "2026-12-10T10-00-00Z_10s_1a2b3c4d_00000000.flac";
+            let res = mover.promote(&src, &data_raw, name);
+            assert!(
+                res.is_err(),
+                "promotion must fail when sync fails and pending_sync marker cannot be created"
+            );
+            assert_eq!(
+                fs::read(&src).expect("unsynced segment must remain in .buffer/raw"),
+                b"seg0-payload"
+            );
+            assert!(
+                !data_raw.join(name).exists(),
+                "unsynced file must NEVER reach data/raw without a marker"
+            );
+        }
+
+        // Scenario B: Busy-helper / timeout=0 debt path + marker creation fails -> stays in .buffer/.
+        {
+            let mover = DurableMover::with_sync_fn(
+                "raw",
+                Duration::ZERO,
+                4,
+                Arc::new(|_p, _is_dir| Ok(())),
+            );
+            let src = buf_raw.join("1a2b3c4d_00000001.part.flac");
+            fs::write(&src, b"seg1-payload").unwrap();
+            let name = "2026-12-10T10-00-10Z_10s_1a2b3c4d_00000001.flac";
+            let res = mover.promote(&src, &data_raw, name);
+            assert!(
+                res.is_err(),
+                "debt-path promotion must fail when pending_sync marker cannot be created"
+            );
+            assert_eq!(fs::read(&src).unwrap(), b"seg1-payload");
+            assert!(
+                !data_raw.join(name).exists(),
+                "unsynced debt file must NEVER reach data/raw without a marker"
+            );
+        }
+
+        // Scenario C: Slow sync exceeds budget + marker creation fails -> segment MUST stay
+        // in `.buffer/` until file sync finishes, and only enter `data/` once synced.
+        {
+            let dst_seen_before_sync_done = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&dst_seen_before_sync_done);
+            let name2 = "2026-12-10T10-00-20Z_10s_1a2b3c4d_00000002.flac";
+            let expected_dst = data_raw.join(name2);
+
+            let mover = DurableMover::with_sync_fn(
+                "raw",
+                Duration::from_millis(20),
+                4,
+                Arc::new(move |_p, is_dir| {
+                    if !is_dir {
+                        thread::sleep(Duration::from_millis(80));
+                        if expected_dst.exists() {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(())
+                }),
+            );
+            let src = buf_raw.join("1a2b3c4d_00000002.part.flac");
+            fs::write(&src, b"seg2-payload").unwrap();
+            let out = mover
+                .promote(&src, &data_raw, name2)
+                .expect("promotion must succeed once file sync finishes");
+            assert!(
+                !dst_seen_before_sync_done.load(Ordering::SeqCst),
+                "segment must stay in .buffer/ until sync finishes when marker creation fails"
+            );
+            assert!(out.final_path.is_file());
+            assert!(out.durable);
+            assert!(!src.exists());
+        }
+    }
 }
