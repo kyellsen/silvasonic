@@ -550,3 +550,56 @@ test("on a phone in German, all three operational tiles fit in the first viewpor
     expect(box.x + box.width).toBeLessThanOrEqual(412);
   }
 });
+
+test("operational tiles show state marks and words for warning, ok, critical, neutral and unknown", async ({
+  page,
+}) => {
+  await playBack(page, reported);
+  await page.goto("/");
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "warning");
+  await expect(page.getByTestId("tile-recording").locator('[data-tone="warning"]')).toBeVisible();
+  await expect(page.getByTestId("tile-recording")).toContainText("Degraded");
+  await expect(page.getByTestId("tile-storage")).toHaveAttribute("data-tile-state", "ok");
+  await expect(page.getByTestId("tile-storage").locator('[data-tone="success"]')).toBeVisible();
+  await expect(page.getByTestId("tile-storage")).toContainText("Normal");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "neutral");
+  await expect(page.getByTestId("tile-upload").locator('[data-tone="neutral"]')).toBeVisible();
+
+  // Critical states across all three tiles.
+  await page.unrouteAll();
+  await playBack(page, {
+    ...reported,
+    "/station/status": {
+      ...reported["/station/status"],
+      state: "error",
+      recording: {
+        ...reported["/station/status"].recording,
+        recording_count: 0,
+        expected_count: 2,
+      },
+    },
+    "/storage": { ...recorded.storage, used_percent: 85, retention_level: "critical" },
+    "/sync": { ...reported["/sync"], state: "failing" },
+  });
+  await page.reload();
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "critical");
+  await expect(page.getByTestId("tile-recording").locator('[data-tone="danger"]')).toBeVisible();
+  await expect(page.getByTestId("tile-recording")).toContainText("Not recording");
+  await expect(page.getByTestId("tile-storage")).toHaveAttribute("data-tile-state", "critical");
+  await expect(page.getByTestId("tile-storage").locator('[data-tone="danger"]')).toBeVisible();
+  await expect(page.getByTestId("tile-storage")).toContainText("Critical");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "critical");
+  await expect(page.getByTestId("tile-upload").locator('[data-tone="danger"]')).toBeVisible();
+  await expect(page.getByTestId("tile-upload")).toContainText("Failing");
+
+  // Unavailable endpoints show unknown with a hollow dot and a word.
+  await page.unrouteAll();
+  await playBack(page);
+  await page.reload();
+  await expect(page.getByTestId("tile-recording")).toHaveAttribute("data-tile-state", "unknown");
+  await expect(page.getByTestId("tile-recording").locator('[data-tone="unknown"]')).toBeVisible();
+  await expect(page.getByTestId("tile-recording")).toContainText("Unknown");
+  await expect(page.getByTestId("tile-upload")).toHaveAttribute("data-tile-state", "unknown");
+  await expect(page.getByTestId("tile-upload").locator('[data-tone="unknown"]')).toBeVisible();
+  await expect(page.getByTestId("tile-upload")).toContainText("Unknown");
+});
