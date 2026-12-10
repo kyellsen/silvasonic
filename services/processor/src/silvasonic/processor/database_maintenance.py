@@ -3,11 +3,12 @@
 Beside the file retention of :mod:`silvasonic.processor.janitor`, the
 Janitor keeps the database file itself in bounds:
 
-*   **Detection retention.**  Detections older than
-    ``storage.detection_max_age_days`` are deleted, oldest first.  The
-    retention is off while that setting is ``None``.  It deletes rows of
-    ``detections`` only; rollups are never touched.  SQLite has one writer
-    at a time, so the work is cut into batches of
+*   **Detection retention.**  Unreviewed detections older than
+    ``storage.detection_max_age_days`` are deleted, oldest first; reviewed
+    detections (``confirmed`` or ``rejected``) and their clips are never
+    deleted.  The retention is off while that setting is ``None``.  It
+    deletes rows of ``detections`` only; rollups are never touched.  SQLite
+    has one writer at a time, so the work is cut into batches of
     ``storage.detection_cleanup_batch_rows``: each batch is one short
     transaction, the Janitor pauses between two batches so that a waiting
     writer (BirdNET, the Indexer) gets the lock, and one Janitor cycle
@@ -74,6 +75,7 @@ _EXPIRED_COLUMNS = """
 _SELECT_EXPIRED = text(f"""
     {_EXPIRED_COLUMNS}
     WHERE d.started_at < :cutoff
+      AND d.review_state = 'unreviewed'
     ORDER BY d.started_at, d.id
     LIMIT :batch
 """)
@@ -82,14 +84,15 @@ _SELECT_EXPIRED = text(f"""
 _SELECT_EXPIRED_AFTER = text(f"""
     {_EXPIRED_COLUMNS}
     WHERE d.started_at < :cutoff
+      AND d.review_state = 'unreviewed'
       AND (d.started_at, d.id) > (:after_started_at, :after_id)
     ORDER BY d.started_at, d.id
     LIMIT :batch
 """)
 
-_DELETE_DETECTIONS = text("DELETE FROM detections WHERE id IN :ids").bindparams(
-    bindparam("ids", expanding=True)
-)
+_DELETE_DETECTIONS = text(
+    "DELETE FROM detections WHERE id IN :ids AND review_state = 'unreviewed'"
+).bindparams(bindparam("ids", expanding=True))
 
 
 class ExpiredDetection(NamedTuple):
@@ -283,7 +286,9 @@ async def delete_expired_detections(
     batch of which no clip could be removed ends the cycle early.
 
     Detections of a recording made with an unsynchronised clock are never
-    deleted: their ``started_at`` says nothing about their age.
+    deleted: their ``started_at`` says nothing about their age.  Reviewed
+    detections (``confirmed`` or ``rejected``) and their clips are never
+    deleted either: only ``unreviewed`` detections age out.
 
     Args:
         session_factory: Opens a database session.
