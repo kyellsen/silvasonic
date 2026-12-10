@@ -3787,6 +3787,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_16_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/milestone_1_0_0/" class="md-nav__link">
         
   
@@ -4821,6 +4849,11 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <td>🧩 Begun</td>
 </tr>
 <tr>
+<td>v0.16.0</td>
+<td>Animal Groups and Sound Classes — every class a model reports shown as what it is: the animal groups a station has heard, sound classes and human voices apart from the species, groups without a published accuracy marked unvalidated; the gain and calibration a sound level needs, recorded before continuous operation; a decided rule for audio that holds speech; noise levels and sources; a trial of a model for insects up to 48 kHz; from its fourth phase on it needs BirdNET+ V3.0 as the default (v0.15.0)</td>
+<td>🔨 In Progress</td>
+</tr>
+<tr>
 <td>v1.0.0</td>
 <td>MVP — a complete station that runs locally and autonomously, reachable on site and optionally via Tailscale: hardening, security and licensing review, field trial on the reference hardware, operator documentation</td>
 <td>⏳ Planned</td>
@@ -4893,7 +4926,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td>The API a person and the fleet need: login, sessions and the writes</td>
 <td>v0.10.0</td>
-<td>46 of 94 operations served, ten writes among them, no login</td>
+<td>47 of 95 operations served, ten writes among them, no login</td>
 </tr>
 <tr>
 <td>The interface: view and listen first, then settings and review</td>
@@ -4909,6 +4942,11 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <td>Bats: the worker switched on, with a trigger that stays quiet in a quiet room and a budget for clips</td>
 <td>v0.15.0</td>
 <td>8 of 14 tasks; the module is off on every station</td>
+</tr>
+<tr>
+<td>The capture facts a sound level needs: the gain of every recording and the calibration of every microphone, because neither can be recovered from the archive</td>
+<td>v0.16.0</td>
+<td>Planned on 2026-12-10 (Phase 2); follows the Rust Recorder</td>
 </tr>
 <tr>
 <td>The recording path under systemd <em>(superseded 2026-12-10 by ADR-0042 Stages 1–2 below)</em>: earlier 2026-12-07 plan to move only the Python Recorder first and defer the remaining container exit past 2027-01-01; the storage part of <strong>ADR-0051</strong> (FLAC locally, both streams, one channel per capsule) was accepted on 2026-12-10 (CPU figures unverified until soak)</td>
@@ -5061,6 +5099,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_14_0.md">Milestone v0.14.0</a></strong> — Rollout &amp; Updates (RAUC A/B OS image, ADR-0044 — deferred until after MVP, B-12)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_12_0.md">Milestone v0.12.0</a></strong> — Secure Access (native HTTPS, optional Tailscale)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_15_0.md">Milestone v0.15.0</a></strong> — Bats (on-device bat classification, ADR-0046)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_16_0.md">Milestone v0.16.0</a></strong> — Animal Groups and Sound Classes (the groups in the interface, the capture facts of a sound level, speech, noise, validation)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_1_0_0.md">Milestone v1.0.0</a></strong> — MVP (hardening, security and licensing review, field trial, operator docs)</li>
 </ul>
 <hr />
