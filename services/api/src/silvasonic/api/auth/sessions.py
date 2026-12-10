@@ -109,10 +109,16 @@ async def touch_session_last_used(
     *,
     now: datetime | None = None,
 ) -> bool:
-    """Refresh ``last_used_at`` when at least :data:`LAST_USED_TOUCH_INTERVAL` elapsed."""
+    """Refresh ``last_used_at`` on an active session when the touch interval elapsed.
+
+    Refuses to update an already idle-expired or absolute-expired session so a
+    stale touch can never revive an expired session.
+    """
     ts = now or datetime.now(UTC)
     row = await db.get(AuthSession, session_id)
-    if row is None or (ts - row.last_used_at) < LAST_USED_TOUCH_INTERVAL:
+    if row is None or is_session_expired(row, now=ts):
+        return False
+    if (ts - row.last_used_at) < LAST_USED_TOUCH_INTERVAL:
         return False
     row.last_used_at = ts
     return True
