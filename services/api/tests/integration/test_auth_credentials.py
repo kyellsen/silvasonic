@@ -8,6 +8,7 @@ hash-only storage of session and token secrets.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -320,6 +321,34 @@ class TestApiTokensAndScopes:
                 await verify_api_token(db, first_fleet, now=T0)
             assert (await verify_api_token(db, second_fleet, now=T0)).owner_type == "station"
         assert ro_row.id != full_row.id
+
+    async def test_issue_fleet_token_preserves_old_token_when_dir_unwritable(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """An unwritable runtime dir must not destroy the previously working fleet token (F3)."""
+        _, _, writers = db_pair
+        token_dir = tmp_path / "runtime" / "api"
+        token_path = token_dir / "fleet-agent.token"
+        first_token = await issue_fleet_agent_token(writers, token_path, now=T0)
+
+        if os.geteuid() == 0:
+            pytest.skip("chmod 0555 does not block root writes")
+
+        token_dir.chmod(0o555)
+        try:
+            with pytest.raises(OSError):
+                await issue_fleet_agent_token(writers, token_path, now=T0)
+        finally:
+            token_dir.chmod(0o700)
+
+        # Previous token must still be valid in SQLite and untouched on disk.
+        assert token_path.read_text(encoding="utf-8").strip() == first_token
+        async with writers() as db:
+            principal = await verify_api_token(db, first_token, now=T0)
+            assert principal.owner_type == "station"
+            assert principal.role == "viewer"
 
 
 @pytest.mark.integration
