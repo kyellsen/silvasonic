@@ -117,14 +117,12 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "uploads": frozenset({"processor.modules.audit_logger"}),
     # api.auth.setup creates the first administrator on claim;
     # api.auth.credentials updates password_hash on password change/reset;
-    # api.recover_admin resets an administrator's password offline;
-    # controller.seeder stays listed until part 2 retires legacy seeding.
+    # api.recover_admin resets an administrator's password offline.
     "users": frozenset(
         {
             "api.auth.credentials",
             "api.auth.setup",
             "api.recover_admin",
-            "controller.seeder",
         }
     ),
 }
