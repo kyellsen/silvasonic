@@ -1332,6 +1332,40 @@ test("tile headings stay readable and range chips never overflow on custom range
   }
 });
 
+test("on a 1280px desktop in German, 30d tile headings and range chips never truncate", async ({
+  page,
+}, testInfo) => {
+  test.skip(onPhone(testInfo.project.name), "desktop 1280px breakpoint check");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => localStorage.setItem("silvasonic.locale", "de"));
+  await playBack(page, reported);
+  await page.goto("/?range=30d");
+
+  for (const testid of ["tile-detections", "tile-species", "tile-recorded"] as const) {
+    const tile = page.getByTestId(testid);
+    await expect(tile).toBeVisible();
+    const heading = tile.locator("h3");
+    const chip = tile.locator('[data-follows="range"]');
+    const [tileBox, headingBox, chipBox, headingOverflow, chipOverflow] = await Promise.all([
+      tile.boundingBox(),
+      heading.boundingBox(),
+      chip.boundingBox(),
+      heading.evaluate((el) => el.scrollWidth - el.clientWidth),
+      chip.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ]);
+    expect(tileBox, `${testid} tile`).not.toBeNull();
+    expect(headingBox, `${testid} heading`).not.toBeNull();
+    expect(chipBox, `${testid} chip`).not.toBeNull();
+    if (!tileBox || !headingBox || !chipBox) continue;
+
+    expect(headingOverflow, `${testid} heading truncation`).toBeLessThanOrEqual(1);
+    expect(chipOverflow, `${testid} chip truncation`).toBeLessThanOrEqual(1);
+    expect(chipBox.x + chipBox.width, `${testid} right overflow`).toBeLessThanOrEqual(
+      tileBox.x + tileBox.width + 1,
+    );
+  }
+});
+
 test("bell badge recovers with overview after unreachable and updates when new alerts arrive", async ({
   page,
 }) => {
