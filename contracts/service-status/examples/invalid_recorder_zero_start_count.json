@@ -1,0 +1,21 @@
+{
+  "contract_version": 1,
+  "service": "recorder",
+  "instance_id": "0869-0389-00000000CAFE",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {}
+  },
+  "activity": "standby",
+  "meta": {},
+  "interval_s": 10.0,
+  "recorder": {
+    "state": "standby",
+    "reason": "no_config",
+    "start_count": 0,
+    "frames_dropped": 0,
+    "segments_promoted": 0
+  }
+}

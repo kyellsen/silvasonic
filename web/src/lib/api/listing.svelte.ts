@@ -115,4 +115,18 @@ export class Listing<T> {
       data: { items: [...shown.items, ...result.data.items], next: result.data.next_cursor },
     };
   }
+
+  /** Replaces loaded rows matching `predicate` with the server's updated row. */
+  replace(predicate: (item: T) => boolean, next: T): boolean {
+    if (this.state.kind !== "ok") return false;
+    let changed = false;
+    const items = this.state.data.items.map((item) => {
+      if (!predicate(item)) return item;
+      changed = true;
+      return next;
+    });
+    if (!changed) return false;
+    this.state = { kind: "ok", data: { ...this.state.data, items } };
+    return true;
+  }
 }

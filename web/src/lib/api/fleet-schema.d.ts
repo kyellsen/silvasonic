@@ -287,6 +287,8 @@ export interface components {
          *     there, from the reporter's memory if need be.
          */
         StationReport: {
+            /** @description Fleet report protocol major version. Optional for stations predating this field (treated as 1). The fleet server accepts the current and the previous protocol version. */
+            protocol_version?: number;
             /** @description Chosen by the station. A report delivered twice has no second effect. */
             id: components["schemas"]["Uuid"];
             /** @description The station clock when the report was sent */

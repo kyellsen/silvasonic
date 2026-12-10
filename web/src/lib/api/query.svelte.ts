@@ -133,6 +133,12 @@ export class Query<T> {
     this.#controller = null;
   }
 
+  /** Updates loaded data in place (for instance with a server answer to a write). */
+  patch(transform: (data: T) => T): void {
+    if (this.state.kind !== "ok") return;
+    this.state = { ...this.state, data: transform(this.state.data) };
+  }
+
   async #start(request: Request<T>, again: boolean): Promise<void> {
     this.#controller?.abort();
     const run = ++this.#run;

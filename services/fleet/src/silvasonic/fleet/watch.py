@@ -126,22 +126,6 @@ async def due_messages(
     the rate budget (in which case it is never pushed).  ``station.silent`` is
     never held back.
     """
-    since = now - timedelta(hours=1)
-    recent = await session.execute(
-        select(models.Alert.station_id, models.Alert.code, func.count())
-        .where(
-            models.Alert.raise_notified_at.is_not(None),
-            models.Alert.raise_notified_at >= since,
-            models.Alert.code != AlertCode.STATION_SILENT.value,
-        )
-        .group_by(models.Alert.station_id, models.Alert.code)
-    )
-    by_code: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
-    by_station: dict[uuid.UUID, int] = defaultdict(int)
-    for station_id, code, count in recent:
-        by_code[(station_id, code)] = int(count)
-        by_station[station_id] += int(count)
-
     # Query active pending raises and resolved pending resolves separately so SQLite
     # uses the partial indexes (alerts_pending_raise, alerts_pending_resolve) instead
     # of scanning the full unpruned alerts history on every pass.
@@ -168,10 +152,33 @@ async def due_messages(
             .order_by(models.Alert.raised_at, models.Alert.id)
         )
     ).all()
+    if not pending_raises and not pending_resolves:
+        return MessagePlan(due=[], mark_held=[], held={})
+
     rows = sorted(
         [*pending_raises, *pending_resolves],
         key=lambda pair: (pair[0].raised_at, pair[0].id),
     )
+    by_code: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
+    by_station: dict[uuid.UUID, int] = defaultdict(int)
+    if any(
+        alert.code != AlertCode.STATION_SILENT.value
+        and not (alert.resolved_at is not None and alert.raise_notified_at is not None)
+        for alert, _ in rows
+    ):
+        since = now - timedelta(hours=1)
+        recent = await session.execute(
+            select(models.Alert.station_id, models.Alert.code, func.count())
+            .where(
+                models.Alert.raise_notified_at.is_not(None),
+                models.Alert.raise_notified_at >= since,
+                models.Alert.code != AlertCode.STATION_SILENT.value,
+            )
+            .group_by(models.Alert.station_id, models.Alert.code)
+        )
+        for station_id, code, count in recent:
+            by_code[(station_id, code)] = int(count)
+            by_station[station_id] += int(count)
     due: list[Due] = []
     mark_held: list[uuid.UUID] = []
     held_counts: dict[tuple[uuid.UUID, str | None, str], int] = defaultdict(int)

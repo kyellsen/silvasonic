@@ -1,6 +1,6 @@
 # ADR-0014: Dual Deployment Strategy — Compose (Dev) / Quadlets (Prod)
 
-> **Status:** Accepted (Implementation planned for v1.0.0) • **Date:** 2026-02-17
+> **Status:** Retired (obsolete — superseded for stations by [ADR-0042](0042-native-units-rust-first.md)) • **Date:** 2026-02-17 — Podman Quadlets remain only for the off-station fleet server ([ADR-0047](0047-fleet-stage-1-status-reports.md)); stations use native systemd units and a single native process harness ([ADR-0042](0042-native-units-rust-first.md)).
 
 > **Note (2026-12-07):** It is decided that a station runs its services as native systemd units without containers, the Recorder first (see ROADMAP.md, Pending decisions). ADR-0042, to be written after a trial on the measuring station, will supersede this ADR. Until then it describes the system as built.
 

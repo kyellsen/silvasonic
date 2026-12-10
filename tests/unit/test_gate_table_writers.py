@@ -60,8 +60,10 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "detection_rollups": frozenset({"core.database.rollups"}),
     # The analyzers build the rows; core.database.rollups adds them in the
     # transaction that marks the recording analyzed (core.database.pull).
+    # The Station API writes only the review columns (PATCH /detections/{id}).
     "detections": frozenset(
         {
+            "api.routes.detections",
             "bats.detections",
             "birdnet.service",
             "processor.database_maintenance",

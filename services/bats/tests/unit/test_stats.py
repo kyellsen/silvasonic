@@ -62,7 +62,7 @@ class TestCounters:
 
 @pytest.mark.unit
 class TestTwoPhaseLogging:
-    """Verbose at start, summaries afterwards (ADR-0030)."""
+    """Verbose at start, summaries afterwards (ADR-0028)."""
 
     def test_startup_phase_logs_each_recording(self) -> None:
         stats = BatsStats(startup_duration_s=1000.0)
