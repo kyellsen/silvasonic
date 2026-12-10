@@ -136,6 +136,37 @@ class TestBlasThreadPinning:
 
             assert seen == {"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
 
+    def test_blas_runner_tests_do_not_leak_env_into_worker(self, tmp_path: Path) -> None:
+        """Running BLAS-pinning and CLI tests leaves originally unset vars unset."""
+        env = {k: v for k, v in os.environ.items() if k not in test_runner.BLAS_ENV_DEFAULTS}
+        basetemp_arg = f"--basetemp={tmp_path / 'inner'}"
+        probe = (
+            "import os, pytest, sys\n"
+            "leaked = []\n"
+            "class Check:\n"
+            "    def pytest_sessionfinish(self):\n"
+            "        for k in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS'):\n"
+            "            if k in os.environ:\n"
+            "                leaked.append(f'{k}={os.environ[k]}')\n"
+            "rc = pytest.main([\n"
+            f"    {str(Path(__file__).resolve())!r},\n"
+            "    '-k', 'test_pytest_runner_sets_blas_env or test_cli_cov_flag',\n"
+            "    '-p', 'no:cacheprovider', '-q',\n"
+            f"    {basetemp_arg!r},\n"
+            "], plugins=[Check()])\n"
+            "print('LEAKED:' + ','.join(leaked))\n"
+            "sys.exit(rc)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "LEAKED:\n" in result.stdout
+
 
 @pytest.mark.unit
 class TestOptInCoverage:
