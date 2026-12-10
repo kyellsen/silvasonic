@@ -51,6 +51,7 @@ from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.database.models.auth import ApiToken, AuthSession, SpentSetupCode
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError, check_version
+from silvasonic.core.database.session import apply_station_pragmas
 from sqlalchemy import create_engine, delete, event, func, select, update
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -142,8 +143,11 @@ def _open_for_recovery(database: Path, *, lock_timeout_s: float) -> sqlite3.Conn
     try:
         conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=lock_timeout_s)
         timeout_ms = max(1, int(lock_timeout_s * 1000))
-        conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
-        conn.execute("PRAGMA foreign_keys = ON")
+        cursor = conn.cursor()
+        try:
+            apply_station_pragmas(cursor, busy_timeout_ms=timeout_ms, foreign_keys=True)
+        finally:
+            cursor.close()
         return conn
     except sqlite3.Error as exc:
         if conn is not None:
