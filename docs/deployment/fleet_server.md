@@ -123,7 +123,7 @@ The six faults the review of 2026-12-05 found first. Each fix of these tables is
 | Start both stations | Both appear in the Console within two minutes, state `ok`, both microphones recording |
 | Pull one station's network cable | `station.silent` after two minutes; the other station stays `ok` |
 | Plug it back in | The alert resolves; the message says how long it lasted and that the station kept running (`dropped_count` fits the gap) |
-| Unplug one microphone | `recording.stalled` for that microphone after two minutes; resolved after it is plugged back in and records |
+| Unplug one microphone | `recording.stalled` for that microphone as soon as the station reports failure (or after two minutes by segment age); resolved after it is plugged back in, records again and stays clear for `ALERT_RESOLVE_HOLD_S` (default 10 minutes unless lowered in `.env`) |
 | Power one station off and on | Silent, then back with a short uptime and a small `dropped_count` |
 | Stop the fleet server for five minutes, start it | No station is reported silent; the stations' next reports carry a `dropped_count` of about five |
 | Set one station's clock an hour off | The station turns `degraded`; the Console shows the offset |
