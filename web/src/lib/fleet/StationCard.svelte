@@ -129,7 +129,7 @@ function silentSince(since: string): string {
         {#each report.microphones as microphone (microphone.id)}
           {@const activity = microphone.recording}
           <li class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5">
-            <span class="flex min-w-[60%] flex-1 items-center gap-2 sm:min-w-0">
+            <span class="flex min-w-[calc(60%+1.25rem)] flex-1 items-center gap-2 sm:min-w-0">
               <StateDot
                 tone={silent || past || activity.state === "unknown"
                   ? "unknown"
