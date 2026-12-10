@@ -1653,11 +1653,17 @@ def _cmd_install_unlocked(
                 rolled_back = False
                 rollback_info: dict[str, Any] | None = None
                 if previous_before is not None and previous_before != release_id:
+                    rollback_units = [
+                        unit
+                        for unit in active_units
+                        if unit in attempted
+                        or not _unit_matches_release(root, env, unit, previous_before)
+                    ]
                     rollback_info = _execute_rollback(
                         root,
                         env,
                         owner,
-                        target_units=active_units,
+                        target_units=rollback_units,
                         check_timeout_s=check_timeout_s,
                         dry_run=False,
                         actions=actions,
