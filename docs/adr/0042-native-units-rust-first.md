@@ -248,6 +248,7 @@ All units run as systemd **system units**. Unit files themselves are authored in
 | [ADR-0041](0041-service-status-and-logs-without-redis.md) | **Carried forward** | Status files at `/run/silvasonic/<id>/status.json` are standardized as the `service-status` contract; stage 2 logs land on `systemd-journald` instead of `log.jsonl`. |
 | [ADR-0044](0044-rollout-and-updates.md) | **Amended** | Read-only A/B OS image (RAUC) is deferred until after MVP to be decided again with operating experience; the `/opt/silvasonic/releases/<version>+<sha>/` tarball with `current` is the MVP update path (B-8, B-12). |
 | [ADR-0045](0045-rust-signal-kernels.md) | **Amended** | The Rust admission rule stays in force; "capture stays FFmpeg" and "one crate, one wheel" are replaced by ADR-0042 (B-12). |
+| [ADR-0048](0048-network-setup-wifi.md) | **Carried forward** | Network helper runs as a minimal root native systemd system unit behind `/run/silvasonic/network-helper/network-helper.sock` (`silvasonic-net`, A-3); Rust rewrite post-MVP strictly for security (B-12). |
 
 ---
 
