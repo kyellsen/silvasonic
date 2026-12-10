@@ -1403,6 +1403,10 @@ fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
         "raw and processed segment names must stay 1:1 synchronized across XRUN"
     );
 
+    for p in raw_files.iter().chain(proc_files.iter()) {
+        verify_flac_with_cli(p);
+    }
+
     let seg0 = decode_flac_to_pcm_i16(&raw_files[0]);
     let seg1 = decode_flac_to_pcm_i16(&raw_files[1]);
     let seg2 = decode_flac_to_pcm_i16(&raw_files[2]);
@@ -1421,6 +1425,36 @@ fn r3_injected_xrun_through_capture_source_cuts_at_exact_sample_both_streams() {
             s,
             mock_sine_sample_i16(xrun_at + lost + u64::from(2 * sr) + i as u64, sr)
         );
+    }
+
+    // Verify decoded 48 kHz processed segments match the exact cut lengths (1.5 s, 2.0 s,
+    // 0.25 s at 48 kHz) and contain no silent splices across any 50 ms window (rev2-F6).
+    let proc0 = decode_flac_to_pcm_i16(&proc_files[0]);
+    let proc1 = decode_flac_to_pcm_i16(&proc_files[1]);
+    let proc2 = decode_flac_to_pcm_i16(&proc_files[2]);
+    assert!(
+        (proc0.len() as i64 - 72_000).abs() <= 64,
+        "processed seg0 expected ~72_000 frames (1.5 s @ 48 kHz), got {}",
+        proc0.len()
+    );
+    assert_eq!(
+        proc1.len(),
+        96_000,
+        "processed seg1 must be exact 2.0 s (96_000 frames @ 48 kHz)"
+    );
+    assert!(
+        (proc2.len() as i64 - 12_000).abs() <= 64,
+        "processed seg2 expected ~12_000 frames (0.25 s @ 48 kHz), got {}",
+        proc2.len()
+    );
+    for (idx, pcm) in [&proc0, &proc1, &proc2].into_iter().enumerate() {
+        for (win_idx, chunk) in pcm.chunks_exact(2_400).enumerate() {
+            let peak = chunk.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+            assert!(
+                peak > 5_000,
+                "processed seg{idx} window {win_idx} looks silently spliced (peak={peak})"
+            );
+        }
     }
 
     // Both streams must report exact missing_s = 0.25 s (96_000 / 384_000), NOT 0.5 s remainder!

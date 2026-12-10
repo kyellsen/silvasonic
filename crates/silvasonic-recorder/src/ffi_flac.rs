@@ -1068,7 +1068,7 @@ mod tests {
     }
 
     struct DropTrackingWriter {
-        buf: std::io::Cursor<Vec<u8>>,
+        buf: std::sync::Arc<std::sync::Mutex<std::io::Cursor<Vec<u8>>>>,
         fail_writes: bool,
         dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
@@ -1085,30 +1085,31 @@ mod tests {
             if self.fail_writes {
                 return Err(std::io::Error::other("injected write error during init"));
             }
-            self.buf.write(data)
+            self.buf.lock().unwrap().write(data)
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            self.buf.flush()
+            self.buf.lock().unwrap().flush()
         }
     }
 
     impl Seek for DropTrackingWriter {
         fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            self.buf.seek(pos)
+            self.buf.lock().unwrap().seek(pos)
         }
     }
 
     #[test]
     fn f5_flac_encoder_owns_sink_as_raw_pointer_without_box_aliasing_or_leaks() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         // 1. FlacEncoder must store `sink` as `*mut FlacWriteSink` (created via
         //    `Box::into_raw`), never `Box<FlacWriteSink>` (which asserts `noalias`
         //    and causes aliasing UB while libFLAC holds `client_data`).
         let dropped_ok = Arc::new(AtomicBool::new(false));
+        let buf_ok = Arc::new(Mutex::new(std::io::Cursor::new(Vec::new())));
         let writer_ok = DropTrackingWriter {
-            buf: std::io::Cursor::new(Vec::new()),
+            buf: Arc::clone(&buf_ok),
             fail_writes: false,
             dropped: Arc::clone(&dropped_ok),
         };
@@ -1131,16 +1132,28 @@ mod tests {
         );
         enc.write_interleaved(&vec![42i32; 512]).expect("write");
         assert!(!dropped_ok.load(Ordering::SeqCst));
-        enc.finish().expect("finish");
+        assert_eq!(enc.finish().expect("finish"), 512);
         assert!(
             dropped_ok.load(Ordering::SeqCst),
             "FlacWriteSink must be freed on Drop after finish"
+        );
+        // Verify libFLAC genuinely exercised write/tell/seek callbacks through FlacEncoder
+        // to seek back and finalize exact STREAMINFO total_samples + non-zero MD5.
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("raw_ptr_ok.flac");
+        std::fs::write(&out_path, buf_ok.lock().unwrap().get_ref()).unwrap();
+        let hdr = parse_flac_header(&out_path).expect("valid finalized FLAC header");
+        assert_eq!(hdr.total_samples, 512);
+        assert_eq!(hdr.sample_rate_hz, 48_000);
+        assert_ne!(
+            hdr.md5, [0u8; 16],
+            "seek_cb/tell_cb must rewrite STREAMINFO MD5 on finish"
         );
 
         // 2. Setup/init_stream failure must free `sink` cleanly without leaking.
         let dropped_err = Arc::new(AtomicBool::new(false));
         let writer_err = DropTrackingWriter {
-            buf: std::io::Cursor::new(Vec::new()),
+            buf: Arc::new(Mutex::new(std::io::Cursor::new(Vec::new()))),
             fail_writes: true,
             dropped: Arc::clone(&dropped_err),
         };
@@ -1162,43 +1175,35 @@ mod tests {
             "FlacWriteSink must be freed on init_stream error path"
         );
 
-        // 3. Pure-Rust raw-pointer callback lifecycle (Miri-safe: Box::into_raw ->
-        //    callbacks -> read error after return -> Box::from_raw).
-        let dropped_cb = Arc::new(AtomicBool::new(false));
-        let raw_sink = Box::into_raw(Box::new(FlacWriteSink {
-            writer: Box::new(DropTrackingWriter {
-                buf: std::io::Cursor::new(Vec::new()),
-                fail_writes: false,
-                dropped: Arc::clone(&dropped_cb),
-            }),
-            last_io_error: None,
-        }));
-        unsafe {
-            let payload = b"fLaC";
-            assert_eq!(
-                encoder_write_cb(
-                    ptr::null(),
-                    payload.as_ptr(),
-                    payload.len(),
-                    0,
-                    0,
-                    raw_sink as *mut c_void,
-                ),
-                FLAC_ENCODER_WRITE_STATUS_OK
-            );
-            let mut pos = 0u64;
-            assert_eq!(
-                encoder_tell_cb(ptr::null(), &mut pos, raw_sink as *mut c_void),
-                FLAC_ENCODER_TELL_STATUS_OK
-            );
-            assert_eq!(pos, 4);
-            assert_eq!(
-                encoder_seek_cb(ptr::null(), 0, raw_sink as *mut c_void),
-                FLAC_ENCODER_SEEK_STATUS_OK
-            );
-            assert!((*raw_sink).last_io_error.take().is_none());
-            drop(Box::from_raw(raw_sink));
+        // 3. Dropping an open FlacEncoder mid-segment without calling finish()
+        //    (abort/error path) must finish/delete the C encoder and free `sink`
+        //    via Box::from_raw without leaking or double-freeing.
+        let dropped_abort = Arc::new(AtomicBool::new(false));
+        let writer_abort = DropTrackingWriter {
+            buf: Arc::new(Mutex::new(std::io::Cursor::new(Vec::new()))),
+            fail_writes: false,
+            dropped: Arc::clone(&dropped_abort),
+        };
+        {
+            let mut enc_abort = FlacEncoder::create_with_writer(
+                Box::new(writer_abort),
+                "raw_ptr_abort",
+                48_000,
+                1,
+                16,
+                5,
+                1024,
+                &[],
+            )
+            .expect("create encoder for drop-without-finish");
+            enc_abort
+                .write_interleaved(&vec![7i32; 512])
+                .expect("write mid-segment");
+            assert!(!dropped_abort.load(Ordering::SeqCst));
         }
-        assert!(dropped_cb.load(Ordering::SeqCst));
+        assert!(
+            dropped_abort.load(Ordering::SeqCst),
+            "FlacWriteSink must be freed when FlacEncoder is dropped without finish()"
+        );
     }
 }
