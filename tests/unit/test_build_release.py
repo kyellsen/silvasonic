@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -313,6 +314,51 @@ class TestBuildReleasePackaging:
         assert seen["cmd"][seen["cmd"].index("-j") : seen["cmd"].index("-j") + 2] == ["-j", "4"]
         assert seen["env"]["SILVASONIC_RELEASE_VERSION"] == "0.13.0+deadbeef"
 
+    def test_build_command_appends_homebrew_dirs_after_system_path_and_wraps_missing_cargo(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo, binary = _make_fake_repo(tmp_path)
+        fake_home = tmp_path / "home"
+        cargo_bin = fake_home / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True)
+        seen_env: dict[str, str] = {}
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_env.update(kwargs.get("env", {}))
+            target_dir = Path(seen_env["CARGO_TARGET_DIR"])
+            out_bin = target_dir / "release" / "silvasonic-recorder"
+            out_bin.parent.mkdir(parents=True, exist_ok=True)
+            out_bin.write_bytes(binary.read_bytes())
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(build_release.Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        monkeypatch.setenv("PKG_CONFIG_PATH", "/custom/pkgconfig")
+        monkeypatch.setattr(build_release.subprocess, "run", fake_run)
+
+        build_release.build_recorder_binary(
+            repo_root=repo,
+            release_id="0.13.0+deadbeef",
+            target_dir=tmp_path / "cargo-target",
+        )
+        path_parts = seen_env["PATH"].split(os.pathsep)
+        assert path_parts[:2] == ["/usr/bin", "/bin"]
+        assert str(cargo_bin) in path_parts
+        assert path_parts.index("/usr/bin") < path_parts.index(str(cargo_bin))
+        assert seen_env["PKG_CONFIG_PATH"].split(os.pathsep)[0] == "/custom/pkgconfig"
+
+        # Missing cargo binary raises ReleaseBuildError instead of raw FileNotFoundError.
+        def fake_run_missing(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError(2, "No such file or directory", "cargo")
+
+        monkeypatch.setattr(build_release.subprocess, "run", fake_run_missing)
+        with pytest.raises(build_release.ReleaseBuildError, match="cargo"):
+            build_release.build_recorder_binary(
+                repo_root=repo,
+                release_id="0.13.0+deadbeef",
+                target_dir=tmp_path / "cargo-target-2",
+            )
+
 
 @pytest.mark.unit
 class TestDebian13AbiCheck:
@@ -406,6 +452,22 @@ class TestCiReleaseJobAndJustfile:
         assert "github.sha" in upload["with"]["name"]
         for forbidden in ("gh release", "podman push", "docker push", "ghcr.io"):
             assert forbidden not in commands
+
+    def test_ci_release_job_uses_pr_head_sha_for_commit_and_artefact_name(self) -> None:
+        workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["release"]["steps"]
+        build_step = next(
+            step for step in steps if "scripts/build_release.py" in step.get("run", "")
+        )
+        upload_step = next(
+            step for step in steps if "uses" in step and "upload-artifact" in step["uses"]
+        )
+        commit_expr = str(build_step.get("env", {}).get("COMMIT_SHA", ""))
+        artefact_name = str(upload_step["with"]["name"])
+        assert "github.event.pull_request.head.sha" in commit_expr
+        assert "github.sha" in commit_expr
+        assert "github.event.pull_request.head.sha" in artefact_name
+        assert "github.sha" in artefact_name
 
     def test_justfile_exposes_release_local_recipe(self) -> None:
         text = _JUSTFILE.read_text(encoding="utf-8")
