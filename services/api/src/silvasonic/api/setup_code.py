@@ -10,7 +10,7 @@ so an installer or Ansible playbook can display it to the station owner.  The
 code is never written to logs.
 
 Exit codes:
-*   ``0``: created a new setup code (or file already existed with ``--if-missing``).
+*   ``0``: created a new setup code (or regular file already existed with ``--if-missing``).
 *   ``1``: filesystem error.
 *   ``2``: missing or invalid arguments (neither ``--path`` nor
     ``SILVASONIC_API_SETUP_CODE_PATH`` set).
