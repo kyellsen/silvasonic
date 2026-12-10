@@ -437,6 +437,28 @@ class TestResolution:
             "duration_s": 20 * 60,
         }
 
+    def test_a_stall_that_writes_one_segment_then_pauses_during_hold_keeps_full_duration(
+        self, example: dict[str, Any]
+    ) -> None:
+        """Round 3 Finding 3: pause after single recovery segment does not subtract hold time."""
+        microphone = example["microphones"][0]
+        # Stalled 06:10 -> 06:31 (21 min), wrote one segment at 06:31, no newer segment until 06:41.
+        recovery_at = datetime(2027, 1, 1, 6, 31, tzinfo=UTC)
+        hold_end = recovery_at + timedelta(minutes=10)
+        example["sent_at"] = timestamp(hold_end)
+        microphone["recording"]["last_segment_at"] = timestamp(recovery_at)
+        station = _station(example, last_report_at=hold_end)
+        alert = _alert(
+            STALLED,
+            {"last_segment_at": timestamp(recovery_at - timedelta(minutes=21))},
+            subject_id=microphone["id"],
+            absent_since=recovery_at,
+        )
+
+        resolution = resolution_of(alert, station, read_report(station), now=hold_end)
+
+        assert resolution == {"resolution": RECORDING, "duration_s": 21 * 60}
+
 
 @pytest.mark.unit
 class TestChanges:
