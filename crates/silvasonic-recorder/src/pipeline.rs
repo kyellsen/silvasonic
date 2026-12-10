@@ -1824,4 +1824,68 @@ mod tests {
             assert_eq!(s, i32::from(seg2_samples[i]), "seg2 mismatch at {i}");
         }
     }
+
+    #[test]
+    fn rev2_f1_watchdog_must_give_up_on_permanent_processed_failure() {
+        // Dual-stream mode (raw + processed): if `processed` fails permanently at
+        // rename() or finish(), `raw` promotes segment 0 first on every restart.
+        // The watchdog must NOT reset its failure streak from partial-stream progress;
+        // it must give up after `watchdog_max_restarts` attempts and return Err.
+        for kind in [WriterFaultKind::RenameFailed, WriterFaultKind::FinishFailed] {
+            let tmp = tempfile::tempdir().unwrap();
+            init_workspace(tmp.path()).unwrap();
+
+            let cfg = RecorderConfig {
+                workspace: tmp.path().to_path_buf(),
+                mock_source: true,
+                fast_mock: true,
+                sample_rate_hz: 48_000,
+                capture_channels: 1,
+                output_channels: 1,
+                segment_duration_s: 1,
+                raw_enabled: true,
+                processed_enabled: true,
+                watchdog_max_restarts: 2,
+                watchdog_base_backoff_s: 0.01,
+                redis_url: None,
+                ..Default::default()
+            };
+            let health = HealthState::new_from_config(&cfg);
+            let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let fault = Some(PipelineFault {
+                stream: "processed",
+                kind,
+            });
+
+            let mut attempts = 0u32;
+            let res = run_watchdog_loop(&cfg, &health, &stats, &stop, || {
+                attempts += 1;
+                if attempts >= 6 {
+                    // Emergency cap so a buggy infinite-restart loop fails cleanly.
+                    stop.store(true, Ordering::Relaxed);
+                }
+                run_pipeline_once_with_fault(&cfg, &health, &stats, &stop, fault)
+            });
+
+            assert!(
+                res.is_err(),
+                "{kind:?}: dual-stream watchdog must give up with Err on permanent processed failure (attempts={attempts}, total_promoted={})",
+                stats.total_promoted()
+            );
+            assert_eq!(
+                attempts, 2,
+                "{kind:?}: watchdog must give up after exactly watchdog_max_restarts=2 attempts"
+            );
+            let hb = health.heartbeat_json("mic-dual", 10.0, &stats, json!({}));
+            assert_eq!(
+                hb["meta"]["recording"]["watchdog_giving_up"], true,
+                "{kind:?}: heartbeat must report watchdog_giving_up=true"
+            );
+            assert_eq!(
+                hb["meta"]["recording"]["watchdog_restarts"], 2,
+                "{kind:?}: heartbeat must report watchdog_restarts=2"
+            );
+        }
+    }
 }
