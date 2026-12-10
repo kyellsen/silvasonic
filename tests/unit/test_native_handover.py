@@ -2381,6 +2381,61 @@ class TestNativeHandover:
         finally:
             h4.close()
 
+        # Step 5 fails (podman ps keeps failing after Step 4 disabled the mic) -> never exits 3.
+        h5 = _HandoverHarness(tmp_path / "fail-step5")
+        try:
+            marker5 = tmp_path / "fail-step5" / "mic-disabled"
+            orig_toggle5 = h5.api.on_toggle
+
+            def _toggle5(hw: str, enabled: bool) -> None:
+                if not enabled:
+                    marker5.write_text("x", encoding="utf-8")
+                orig_toggle5(hw, enabled)
+
+            h5.api.on_toggle = _toggle5
+            real_p5 = h5.bin_dir / "podman"
+            real_p5_copy = h5.bin_dir / "podman.real"
+            real_p5.rename(real_p5_copy)
+            real_p5.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"m = Path({str(marker5)!r})\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'ps' and m.exists():\n"
+                "    sys.stderr.write('Error: database is locked\\n')\n"
+                "    sys.exit(125)\n"
+                f"os.execv({str(real_p5_copy)!r}, [{str(real_p5_copy)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            real_p5.chmod(0o755)
+            code, out = h5.run(
+                [
+                    "forward",
+                    str(h5.tarball),
+                    "--microphone",
+                    h5.mic_id,
+                    "--config",
+                    str(h5.config_src),
+                    "--device-free-timeout",
+                    "0.5",
+                ]
+            )
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "wait_device_free"
+            assert out["steps_completed"] == [
+                "preconditions",
+                "install",
+                "check_config",
+                "disable_microphone",
+            ]
+            assert any(h5.mic_id in item and "disabled" in item for item in out["changed_so_far"])
+            assert "off" in out["error"].lower()
+            assert h5.mic_id in out["error"]
+            assert not (h5.data_root / "config" / "recorder" / f"{h5.mic_id}.json").exists()
+        finally:
+            h5.close()
+
         # Step 6 fails (config parent blocked by regular file) -> native unit never starts.
         h6 = _HandoverHarness(tmp_path / "fail-step6")
         try:
@@ -2731,3 +2786,106 @@ class TestNativeHandover:
             assert real_lstat(h.config_src).st_size > 0
         finally:
             h.close()
+
+    def test_o3_transient_helper_failures_retried_and_post_change_never_exits_precondition(
+        self, tmp_path: Path
+    ) -> None:
+        """O-3 (repro r5): transient podman/API errors retry; post-change failures never exit 3."""
+        # 1. Transient podman ps failure twice in Step 5 -> retried inside timeout -> passes.
+        h1 = _HandoverHarness(tmp_path / "transient-step5")
+        try:
+            marker1 = tmp_path / "transient-step5" / "mic-disabled"
+            counter1 = tmp_path / "transient-step5" / "podman-fail-count"
+            orig_toggle1 = h1.api.on_toggle
+
+            def _toggle1(hw: str, enabled: bool) -> None:
+                if not enabled:
+                    marker1.write_text("x", encoding="utf-8")
+                orig_toggle1(hw, enabled)
+
+            h1.api.on_toggle = _toggle1
+            real_p1 = h1.bin_dir / "podman"
+            real_p1_copy = h1.bin_dir / "podman.real"
+            real_p1.rename(real_p1_copy)
+            real_p1.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"marker = Path({str(marker1)!r})\n"
+                f"cnt_f = Path({str(counter1)!r})\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'ps' and marker.exists():\n"
+                "    n = int(cnt_f.read_text()) if cnt_f.exists() else 0\n"
+                "    if n < 2:\n"
+                "        cnt_f.write_text(str(n + 1))\n"
+                "        sys.stderr.write('Error: database is locked\\n')\n"
+                "        sys.exit(125)\n"
+                f"os.execv({str(real_p1_copy)!r}, [{str(real_p1_copy)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            real_p1.chmod(0o755)
+            code1, out1 = h1.run(
+                [
+                    "forward",
+                    str(h1.tarball),
+                    "--microphone",
+                    h1.mic_id,
+                    "--config",
+                    str(h1.config_src),
+                    "--device-free-timeout",
+                    "3",
+                    "--accept-window",
+                    "0",
+                    "--abort-after",
+                    "5",
+                ]
+            )
+            assert code1 == 0, out1
+            assert out1["ok"] is True
+            assert int(counter1.read_text()) == 2
+        finally:
+            h1.close()
+
+        # 2. Persistent podman ps failure in `back` -> exits 1 with failed_step + changed_so_far.
+        h2 = _HandoverHarness(tmp_path / "persistent-back-podman")
+        try:
+            cfg_dir2 = h2.data_root / "config" / "recorder"
+            cfg_dir2.mkdir(parents=True, exist_ok=True)
+            (cfg_dir2 / f"{h2.mic_id}.json").write_text(
+                h2.config_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            real_p2 = h2.bin_dir / "podman"
+            real_p2.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.stderr.write('Error: database is locked\\n')\n"
+                "sys.exit(125)\n",
+                encoding="utf-8",
+            )
+            real_p2.chmod(0o755)
+            code2, out2 = h2.run(["back", "--microphone", h2.mic_id, "--wait-timeout", "0.5"])
+            assert code2 == handover.EXIT_ERROR
+            assert out2["ok"] is False
+            assert out2["failed_step"] == "wait_container_recording"
+            assert any("stopped" in item for item in out2.get("changed_so_far", []))
+        finally:
+            h2.close()
+
+        # 3. Unreachable Station API during `back` after stopping native unit -> exits 1, never 3.
+        h3 = _HandoverHarness(tmp_path / "back-api-down")
+        try:
+            cfg_dir3 = h3.data_root / "config" / "recorder"
+            cfg_dir3.mkdir(parents=True, exist_ok=True)
+            (cfg_dir3 / f"{h3.mic_id}.json").write_text(
+                h3.config_src.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            # Shut down fake API before running `back` so PATCH fails after config move + stop.
+            h3.api.close()
+            code3, out3 = h3.run(["back", "--microphone", h3.mic_id, "--wait-timeout", "0.4"])
+            assert code3 == handover.EXIT_ERROR
+            assert out3["ok"] is False
+            assert out3["failed_step"] == "enable_microphone"
+            assert any("stopped" in item for item in out3.get("changed_so_far", []))
+            assert "off" in out3["error"].lower()
+            assert h3.mic_id in out3["error"]
+        finally:
+            h3.close()
