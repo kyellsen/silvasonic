@@ -2923,3 +2923,62 @@ class TestNativeInstaller:
         _, st = _run_installer(bin_dir, ["--root", str(root), "status"])
         assert st["current"] == v1_id
         assert {r["release"] for r in st["active_recorders"]} == {v1_id}
+
+    def test_review_f5_parent_dirs_are_0755_under_restrictive_umask(self, tmp_path: Path) -> None:
+        """Review F-5: init-env and install enforce 0755 on parent dirs even under umask 0077."""
+        fresh_dir = tmp_path / "fresh"
+        fresh_dir.mkdir()
+        root, _ = _setup_station_root(fresh_dir)
+        bin_dir, _, _ = _install_fake_tools(fresh_dir, root=root)
+        tarball, release_id = _build_test_tarball(
+            tmp_path / "pkg",
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+        )
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+        def _run_with_umask077(argv: list[str]) -> tuple[int, dict[str, Any]]:
+            proc = subprocess.run(
+                [sys.executable, str(_INSTALL_SCRIPT), *argv],
+                capture_output=True,
+                text=True,
+                env=env,
+                umask=0o077,
+                check=False,
+            )
+            raw = proc.stdout.strip() or proc.stderr.strip()
+            return proc.returncode, json.loads(raw)
+
+        c_env, out_env = _run_with_umask077(
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ]
+        )
+        assert c_env == 0, out_env
+
+        c_inst, out_inst = _run_with_umask077(
+            ["--root", str(root), "install", "--check-timeout", "3", str(tarball)]
+        )
+        assert c_inst == 0, out_inst
+
+        for rel_dir in (
+            "etc/silvasonic",
+            "opt/silvasonic",
+            "opt/silvasonic/releases",
+            f"opt/silvasonic/releases/{release_id}",
+            "etc/systemd/system/silvasonic-recorder@.service.d",
+            "etc/udev/rules.d",
+            "etc/tmpfiles.d",
+        ):
+            target_dir = root / rel_dir
+            assert target_dir.is_dir(), f"missing {rel_dir}"
+            mode = target_dir.stat().st_mode & 0o777
+            assert mode == 0o755, f"{rel_dir} has mode {oct(mode)}, expected 0o755"
+
+        assert ((root / "etc" / "silvasonic" / "station.env").stat().st_mode & 0o777) == 0o640
