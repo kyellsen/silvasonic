@@ -307,7 +307,6 @@ def _check_issue_preconditions(
     setup_code_path: Path,
     *,
     replace: bool,
-    prior_code_hash: str | None,
 ) -> tuple[bool, bool]:
     """Verify setup-code invariants and return ``(existed_before, replaced_spent)``."""
     active_admins = int(
@@ -326,9 +325,7 @@ def _check_issue_preconditions(
     existed_before = os.path.lexists(setup_code_path)
     replaced_spent = False
     if existed_before and not replace:
-        if (
-            prior_code_hash is not None and _is_spent_code_hash(db, prior_code_hash)
-        ) or _file_holds_spent_code(db, setup_code_path):
+        if _file_holds_spent_code(db, setup_code_path):
             replaced_spent = True
         else:
             raise RecoveryError(
@@ -371,13 +368,10 @@ def recover_issue_setup_code(
 
     ts = now or datetime.now(UTC)
 
-    # 1. Read any existing file (non-blocking, no dir creation) and verify DB preconditions
-    #    under a short BEGIN IMMEDIATE / ROLLBACK before creating directories or staging files.
-    prior_code_hash = _read_setup_code_hash(setup_code_path) if not replace else None
+    # 1. Verify DB preconditions and existing-file state under a short
+    #    BEGIN IMMEDIATE / ROLLBACK before creating directories or staging files.
     with _recovery_session(database, lock_timeout_s=lock_timeout_s, commit=False) as db:
-        _check_issue_preconditions(
-            db, setup_code_path, replace=replace, prior_code_hash=prior_code_hash
-        )
+        _check_issue_preconditions(db, setup_code_path, replace=replace)
         fresh_code, fresh_code_hash = _generate_unspent_setup_code(db)
 
     # 2. Capture rollback backup and stage + fsync outside SQLite's write lock.
@@ -404,7 +398,7 @@ def recover_issue_setup_code(
             # 3. Short BEGIN IMMEDIATE transaction: re-check invariants, flush audit, place file.
             with _recovery_session(database, lock_timeout_s=lock_timeout_s) as db:
                 existed_before, replaced_spent = _check_issue_preconditions(
-                    db, setup_code_path, replace=replace, prior_code_hash=prior_code_hash
+                    db, setup_code_path, replace=replace
                 )
                 if _is_spent_code_hash(db, fresh_code_hash):
                     collided_spent = True
