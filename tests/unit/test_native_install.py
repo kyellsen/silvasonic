@@ -2716,3 +2716,107 @@ class TestNativeInstaller:
         assert _tree_digest(root) == digest_before
         assert not (tmp_path / "escaped-abs.txt").exists()
         assert not (root / "opt" / "silvasonic" / "releases" / "escaped-dotdot.txt").exists()
+
+    def test_o10_exclusive_lock_blocks_concurrent_install_rollback_prune_and_uninstall(
+        self, tmp_path: Path
+    ) -> None:
+        """O-10: install/rollback/prune/uninstall hold exclusive lock; contender exits 3 + PID."""
+        root, data_root = _setup_station_root(tmp_path)
+        units = ["silvasonic-recorder@0869-0389-00000001.service"]
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=units)
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb, _ = _build_test_tarball(
+            tmp_path / "v1", version="0.13.0", commit="1111111111111111111111111111111111111111"
+        )
+        v2_tb, _ = _build_test_tarball(
+            tmp_path / "v2", version="0.13.1", commit="2222222222222222222222222222222222222222"
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+            )[0]
+            == 0
+        )
+
+        # Make systemctl restart pause inside the first install until released.
+        pause_marker = tmp_path / "in-restart"
+        release_marker = tmp_path / "release-restart"
+        real = bin_dir / "systemctl"
+        real_copy = bin_dir / "systemctl.real"
+        real.rename(real_copy)
+        real.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\n"
+            "from pathlib import Path\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'restart':\n"
+            f"    Path({str(pause_marker)!r}).write_text('1', encoding='utf-8')\n"
+            f"    while not Path({str(release_marker)!r}).exists():\n"
+            "        time.sleep(0.05)\n"
+            f"os.execv({str(real_copy)!r}, [{str(real_copy)!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        real.chmod(0o755)
+
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                str(_INSTALL_SCRIPT),
+                "--root",
+                str(root),
+                "install",
+                "--check-timeout",
+                "3",
+                str(v2_tb),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not pause_marker.exists():
+                time.sleep(0.05)
+            assert pause_marker.exists(), "first install did not reach restart step"
+
+            lock_file = root / "run" / "silvasonic-install.lock"
+            assert lock_file.is_file(), "lock file missing outside data root"
+            assert not lock_file.resolve().is_relative_to(data_root.resolve())
+            assert str(holder.pid) in lock_file.read_text(encoding="utf-8")
+
+            for subcmd in (
+                ["install", "--check-timeout", "3", str(v2_tb)],
+                ["rollback", "--check-timeout", "3"],
+                ["prune", "--keep", "1"],
+                ["uninstall"],
+            ):
+                code, out = _run_installer(bin_dir, ["--root", str(root), *subcmd])
+                assert code == 3, f"{subcmd} expected EXIT_PRECONDITION (3), got {code}: {out}"
+                assert out["ok"] is False
+                assert str(holder.pid) in out["error"], f"{subcmd} error missing PID: {out}"
+        finally:
+            release_marker.write_text("go", encoding="utf-8")
+            holder_out, holder_err = holder.communicate(timeout=15)
+        assert holder.returncode == 0, f"holder failed: {holder_out}\n{holder_err}"
+
+        # After holder exits, the lock is released and a subsequent prune succeeds.
+        code_after, out_after = _run_installer(
+            bin_dir, ["--root", str(root), "prune", "--keep", "1"]
+        )
+        assert code_after == 0, out_after
+        assert out_after["ok"] is True
