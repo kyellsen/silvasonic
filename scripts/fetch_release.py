@@ -10,6 +10,7 @@ place.  Refuses any run that is not green.  Standard library only.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import importlib
 import io
@@ -35,6 +36,25 @@ _TARGET_TO_ARCH: dict[str, str] = {
     "aarch64": "arm64",
     "x86_64": "amd64",
 }
+
+_ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
+    {
+        "binary",
+        "python_env",
+        "web_bundle",
+        "systemd_unit",
+        "udev_rule",
+        "tmpfiles_conf",
+        "migration",
+        "config",
+        "contract",
+        "other",
+    }
+)
+
+_CONTRACT_SEMVER_RE = re.compile(
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
+)
 
 _MAX_SUPPORTED_CONTRACT_VERSION = 1
 
@@ -140,7 +160,9 @@ def verify_tarball_manifest(tarball_path: Path, *, expected_commit: str) -> dict
 
     version = manifest.get("version")
     commit = manifest.get("commit")
+    built_at = manifest.get("built_at")
     target_arch = manifest.get("target_arch")
+    contracts = manifest.get("contracts")
     artifacts = manifest.get("artifacts")
 
     if not isinstance(version, str) or not _SEMVER_RE.match(version):
@@ -151,8 +173,26 @@ def verify_tarball_manifest(tarball_path: Path, *, expected_commit: str) -> dict
         raise FetchReleaseError(
             f"manifest commit {commit} does not match requested commit {expected_commit}"
         )
+    if not isinstance(built_at, str) or not built_at.strip():
+        raise FetchReleaseError(f"invalid manifest built_at: {built_at!r}")
+    try:
+        parsed_built_at = dt.datetime.fromisoformat(built_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise FetchReleaseError(f"invalid manifest built_at timestamp: {built_at!r}") from exc
+    if parsed_built_at.tzinfo is None:
+        raise FetchReleaseError(f"manifest built_at must include timezone offset: {built_at!r}")
     if not isinstance(target_arch, str) or target_arch not in _TARGET_TO_ARCH:
         raise FetchReleaseError(f"unsupported manifest target_arch: {target_arch!r}")
+    if not isinstance(contracts, dict) or not contracts:
+        raise FetchReleaseError("manifest contracts must be a non-empty object")
+    for cname, cver in contracts.items():
+        if (
+            not isinstance(cname, str)
+            or not cname.strip()
+            or not isinstance(cver, str)
+            or not _CONTRACT_SEMVER_RE.match(cver)
+        ):
+            raise FetchReleaseError(f"invalid manifest contract entry {cname!r}: {cver!r}")
 
     release_id = f"{version}+{commit[:8]}"
     expected_name = f"silvasonic-{release_id}-linux-{_TARGET_TO_ARCH[target_arch]}.tar.zst"
@@ -169,10 +209,18 @@ def verify_tarball_manifest(tarball_path: Path, *, expected_commit: str) -> dict
         if not isinstance(item, dict):
             raise FetchReleaseError("manifest artifact entry must be an object")
         rel_path = item.get("path")
+        kind = item.get("kind")
         size_bytes = item.get("size_bytes")
         sha256 = item.get("sha256")
+        executable = item.get("executable", False)
         if not isinstance(rel_path, str) or not _is_safe_relpath(rel_path):
             raise FetchReleaseError(f"invalid artifact path in manifest: {rel_path!r}")
+        if not isinstance(kind, str) or kind not in _ALLOWED_ARTIFACT_KINDS:
+            raise FetchReleaseError(f"unsupported artifact kind for {rel_path}: {kind!r}")
+        if not isinstance(executable, bool):
+            raise FetchReleaseError(
+                f"invalid artifact executable flag for {rel_path}: {executable!r}"
+            )
         if rel_path in listed_paths:
             raise FetchReleaseError(f"duplicate artifact path in manifest: {rel_path!r}")
         listed_paths.add(rel_path)
@@ -228,6 +276,13 @@ def _select_green_run(runs: list[dict[str, Any]], commit_prefix: str) -> dict[st
     ]
     if not matching:
         raise FetchReleaseError(f"no CI workflow run found for commit {commit_prefix}")
+
+    distinct_shas = sorted({run["headSha"].lower() for run in matching})
+    if len(distinct_shas) > 1:
+        matched_list = ", ".join(sha[:12] for sha in distinct_shas)
+        raise FetchReleaseError(
+            f"ambiguous commit prefix {commit_prefix!r}: matches multiple commits ({matched_list})"
+        )
 
     green = [
         run

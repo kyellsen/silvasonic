@@ -325,7 +325,10 @@ def build_recorder_binary(
     if jobs is not None:
         cmd.extend(["-j", str(jobs)])
 
-    proc = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
+    try:
+        proc = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
+    except FileNotFoundError as exc:
+        raise ReleaseBuildError(f"cargo executable not found on PATH: {exc}") from exc
     if proc.returncode != 0:
         raise ReleaseBuildError(f"cargo build failed with exit code {proc.returncode}")
 

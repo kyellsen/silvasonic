@@ -406,7 +406,7 @@ jobs:
       - name: Build and package release in Debian 13 userland
         env:
           TARGET_ARCH: ${{ matrix.arch }}
-          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           mkdir -p .tmp/releases
@@ -438,7 +438,7 @@ jobs:
       - name: Upload release tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: silvasonic-release-${{ github.sha }}-${{ matrix.arch }}
+          name: silvasonic-release-${{ github.event.pull_request.head.sha || github.sha }}-${{ matrix.arch }}
           path: .tmp/releases/silvasonic-*-linux-${{ matrix.arch }}.tar.zst
           if-no-files-found: error
           retention-days: 30
