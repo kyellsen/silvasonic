@@ -51,6 +51,31 @@ class TestApiSchemas:
         assert data["from"] == "2026-11-01T00:00:00Z"
         assert "from_" not in data
 
+    def test_category_stats_list_serialises_all_required_fields(self) -> None:
+        """``CategoryStatsList`` carries each category's counts, record_type and validation."""
+        body = api.CategoryStatsList(
+            items=[
+                api.CategoryStats(
+                    category="bird",
+                    record_type="species",
+                    detection_count=4,
+                    species_count=2,
+                    validation="benchmarked",
+                )
+            ]
+        )
+        assert json.loads(body.model_dump_json()) == {
+            "items": [
+                {
+                    "category": "bird",
+                    "record_type": "species",
+                    "detection_count": 4,
+                    "species_count": 2,
+                    "validation": "benchmarked",
+                }
+            ]
+        }
+
     def test_problem_leaves_out_what_it_does_not_know(self) -> None:
         """A problem document dumped without ``None`` fields keeps the required four."""
         problem = api.Problem(type="about:blank", title="Not Found", status=404, code="not_found")
