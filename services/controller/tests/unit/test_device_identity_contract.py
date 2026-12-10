@@ -79,9 +79,7 @@ class TestDeviceIdentityContract:
     def test_vector_coverage_includes_all_required_categories(self) -> None:
         vectors = _load_vectors()["vectors"]
 
-        has_serial = any(
-            c["expected_accepted"] and bool(c["usb_serial"]) for c in vectors
-        )
+        has_serial = any(c["expected_accepted"] and bool(c["usb_serial"]) for c in vectors)
         has_port_bound = any(
             c["expected_accepted"] and not c["usb_serial"] and bool(c["usb_bus_path"])
             for c in vectors
