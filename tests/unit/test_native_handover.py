@@ -331,6 +331,10 @@ class _HandoverHarness:
         release_container_on_disable: bool = True,
         alsa_closes_on_disable: bool = True,
         native_reaches_recording: bool = True,
+        write_status_on_start: bool = True,
+        status_version_on_start: str | None = None,
+        unit_active_after_start: bool = True,
+        stop_exit_code: int = 0,
         index_native_segment: bool = True,
         accept_ok: bool = True,
         init_station_env: bool = False,
@@ -549,6 +553,10 @@ sys.exit(0 if ok else 1)
         self.release_container_on_disable = release_container_on_disable
         self.alsa_closes_on_disable = alsa_closes_on_disable
         self.native_reaches_recording = native_reaches_recording
+        self.write_status_on_start = write_status_on_start
+        self.status_version_on_start = status_version_on_start
+        self.unit_active_after_start = unit_active_after_start
+        self.stop_exit_code = stop_exit_code
         self.index_native_segment = index_native_segment
         self.async_back_segment_delay_s = async_back_segment_delay_s
         self.native_start_time = native_start_time
@@ -750,6 +758,10 @@ db_path = Path({str(self.db_path)!r})
 release_id = {self.release_id!r}
 ws_name = {self.workspace_name!r}
 reaches_rec = {self.native_reaches_recording!r}
+write_status = {self.write_status_on_start!r}
+status_ver = {(self.status_version_on_start or self.release_id)!r}
+unit_active = {self.unit_active_after_start!r}
+stop_exit = {self.stop_exit_code!r}
 do_index = {self.index_native_segment!r}
 native_start_iso = {native_start_iso!r}
 final_stop_iso = {final_stop_iso!r}
@@ -768,27 +780,28 @@ if args and args[0] == "start":
     status_file.parent.mkdir(parents=True, exist_ok=True)
     state = "recording" if reaches_rec else "standby"
     reason = None if reaches_rec else "device_missing"
-    status_file.write_text(
-        json.dumps({{
-            "contract_version": 1,
-            "service": "recorder",
-            "instance_id": inst,
-            "timestamp": time.time(),
-            "health": {{"status": "ok", "live": reaches_rec, "components": {{}}}},
-            "activity": state,
-            "meta": {{}},
-            "interval_s": 10.0,
-            "version": release_id,
-            "recorder": {{
-                "state": state,
-                "reason": reason,
-                "start_count": 1,
-                "frames_dropped": 0,
-                "segments_promoted": 1 if reaches_rec else 0,
-            }},
-        }}),
-        encoding="utf-8",
-    )
+    if write_status:
+        status_file.write_text(
+            json.dumps({{
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": inst,
+                "timestamp": time.time(),
+                "health": {{"status": "ok", "live": reaches_rec, "components": {{}}}},
+                "activity": state,
+                "meta": {{}},
+                "interval_s": 10.0,
+                "version": status_ver,
+                "recorder": {{
+                    "state": state,
+                    "reason": reason,
+                    "start_count": 1,
+                    "frames_dropped": 0,
+                    "segments_promoted": 1 if reaches_rec else 0,
+                }},
+            }}),
+            encoding="utf-8",
+        )
     if reaches_rec:
         now = (
             dt.datetime.strptime(native_start_iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
@@ -842,6 +855,10 @@ if args and args[0] == "start":
     sys.exit(0)
 
 if args and args[0] == "stop":
+    if stop_exit != 0:
+        if stop_exit != 5:
+            sys.stderr.write("simulated systemctl stop failure\\n")
+        sys.exit(stop_exit)
     unit = args[-1]
     inst = unit.removeprefix("silvasonic-recorder@").removesuffix(".service")
     if final_stop_iso:
@@ -891,8 +908,11 @@ if args and args[0] == "stop":
     sys.exit(0)
 
 if args and args[0] == "is-active":
-    print("active")
-    sys.exit(0)
+    if unit_active:
+        print("active")
+        sys.exit(0)
+    print("inactive")
+    sys.exit(3)
 
 sys.exit(0)
 """,
@@ -1259,6 +1279,8 @@ class TestNativeHandover:
             assert code == 0
             assert out["ok"] is True
             assert h.api.patch_calls == []
+            assert "disable_microphone" not in out["steps_completed"]
+            assert "disable_microphone" in out.get("steps_skipped", [])
 
             # Back tells operator to switch mic back on in the app.
             b_code, b_out = h.run(["back", "--microphone", h.mic_id])
@@ -2086,3 +2108,116 @@ class TestNativeHandover:
             assert (h8.data_root / "config" / "recorder" / f"{h8.mic_id}.json").is_file()
         finally:
             h8.close()
+
+    @pytest.mark.parametrize("defect", ["stale", "wrong_version", "inactive_unit"])
+    def test_step7_rejects_stale_wrong_version_or_inactive_status_json(
+        self, tmp_path: Path, defect: str
+    ) -> None:
+        h = _HandoverHarness(
+            tmp_path / defect,
+            write_status_on_start=(defect != "stale"),
+            status_version_on_start=("0.1.0+staleold" if defect == "wrong_version" else None),
+            unit_active_after_start=(defect != "inactive_unit"),
+        )
+        try:
+            if defect == "stale":
+                status_file = h.root / "run" / "silvasonic" / h.mic_id / "status.json"
+                status_file.parent.mkdir(parents=True, exist_ok=True)
+                old_ts = time.time() - 7200.0
+                status_file.write_text(
+                    json.dumps(
+                        {
+                            "contract_version": 1,
+                            "service": "recorder",
+                            "instance_id": h.mic_id,
+                            "timestamp": old_ts,
+                            "health": {"status": "ok", "live": True, "components": {}},
+                            "activity": "recording",
+                            "meta": {},
+                            "interval_s": 10.0,
+                            "version": h.release_id,
+                            "recorder": {
+                                "state": "recording",
+                                "reason": None,
+                                "start_count": 1,
+                                "frames_dropped": 0,
+                                "segments_promoted": 1,
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(status_file, (old_ts, old_ts))
+
+            code, out = h.run(
+                [
+                    "forward",
+                    str(h.tarball),
+                    "--microphone",
+                    h.mic_id,
+                    "--config",
+                    str(h.config_src),
+                    "--start-timeout",
+                    "0.4",
+                ]
+            )
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "start_native_unit"
+            assert not h.accept_calls_file.exists()
+        finally:
+            h.close()
+
+    def test_back_fails_when_systemctl_stop_fails_without_reenabling_mic(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Non-zero stop error (exit 1) must fail back and NOT re-enable the microphone.
+        h_fail = _HandoverHarness(tmp_path / "stop-fail", stop_exit_code=1)
+        try:
+            code, out = h_fail.run(["back", "--microphone", h_fail.mic_id, "--wait-timeout", "2"])
+            assert code == handover.EXIT_ERROR
+            assert out["ok"] is False
+            assert out["failed_step"] == "stop_native_unit"
+            assert f"stopped silvasonic-recorder@{h_fail.mic_id}.service" not in out.get(
+                "changed_so_far", []
+            )
+            assert h_fail.api.patch_calls == []
+        finally:
+            h_fail.close()
+
+        # 2. Exit 5 (unit not loaded) remains idempotent and succeeds.
+        h_not_loaded = _HandoverHarness(tmp_path / "stop-not-loaded", stop_exit_code=5)
+        try:
+            code5, out5 = h_not_loaded.run(
+                ["back", "--microphone", h_not_loaded.mic_id, "--wait-timeout", "2"]
+            )
+            assert code5 == 0, out5
+            assert out5["ok"] is True
+        finally:
+            h_not_loaded.close()
+
+    def test_run_as_station_user_overrides_foreign_dbus_session_bus_address(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        fake_runuser = bin_dir / "runuser"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os\n"
+            "print(json.dumps({\n"
+            "    'XDG_RUNTIME_DIR': os.environ.get('XDG_RUNTIME_DIR'),\n"
+            "    'DBUS_SESSION_BUS_ADDRESS': os.environ.get('DBUS_SESSION_BUS_ADDRESS'),\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/bus")
+
+        owner = handover.OwnerInfo(uid=1000, gid=1000, user="station", group="station")
+        proc = handover._run_as_station_user(owner, ["podman", "ps"])
+        assert proc.returncode == 0
+        seen = json.loads(proc.stdout)
+        assert seen["XDG_RUNTIME_DIR"] == "/run/user/1000"
+        assert seen["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
