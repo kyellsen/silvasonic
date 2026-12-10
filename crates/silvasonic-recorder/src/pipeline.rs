@@ -1680,4 +1680,130 @@ mod tests {
             assert_eq!(s, i32::from(post_samples[i]));
         }
     }
+
+    #[test]
+    fn f2_concurrent_gap_during_flush_never_splices_audio() {
+        use crate::capture::mock_sine_sample_i16;
+        use crate::wav::read_wav_file;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let sr = 384_000u32;
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            sample_rate_hz: sr,
+            capture_channels: 1,
+            output_channels: 1,
+            chunk_frames: 4096, // batch_samples = 16_384 > pre_gap2 (1_024)
+            segment_duration_s: 2,
+            output_format: OutputFormat::Wav,
+            raw_enabled: true,
+            processed_enabled: true,
+            fast_mock: true,
+            ..Default::default()
+        };
+
+        let seg0_frames = 16_384usize;
+        let gap1_lost = 4_800u64;
+        let seg1_frames = 1_024usize;
+        let gap2_lost = 12_345u64;
+        let seg2_frames = 2_048usize;
+        let ring_cap = 96_000usize;
+
+        let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, ring_cap, 1);
+        let seg0_samples: Vec<i16> = (0..seg0_frames as u64)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+        let seg1_start = seg0_frames as u64 + gap1_lost;
+        let seg1_samples: Vec<i16> = (seg1_start..seg1_start + seg1_frames as u64)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+        let seg2_start = seg1_start + seg1_frames as u64 + gap2_lost;
+        let seg2_samples: Vec<i16> = (seg2_start..seg2_start + seg2_frames as u64)
+            .map(|i| mock_sine_sample_i16(i, sr))
+            .collect();
+
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let health = HealthState::new_from_config(&cfg);
+        let last_promo = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(CaptureCounters::default());
+
+        let cfg_w = cfg.clone();
+        let stats_w = Arc::clone(&stats);
+        let health_w = Arc::clone(&health);
+        let last_promo_w = Arc::clone(&last_promo);
+        let counters_w = Arc::clone(&counters);
+
+        let writer = thread::spawn(move || {
+            run_writer_loop(
+                &cfg_w,
+                cons,
+                "f2000001".to_string(),
+                1_765_310_400,
+                true,
+                Instant::now(),
+                &stats_w,
+                &health_w,
+                &last_promo_w,
+                &counters_w,
+                None,
+            )
+        });
+
+        // Drain seg0 completely so the writer enters its idle loop.
+        assert_eq!(prod.push_i16(&seg0_samples), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while prod.slots() < ring_cap && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(prod.slots(), ring_cap);
+        thread::sleep(Duration::from_millis(10));
+
+        // Publish Gap 1 followed immediately by seg1 (1_024 frames < batch_samples 16_384).
+        // The writer observes `avail_samples = 1_024`, drains Gap 1, and enters
+        // `flush_and_cut_at_gap(Gap 1)` (setting `total_overruns == 1`).
+        prod.record_xrun(gap1_lost);
+        assert_eq!(prod.push_i16(&seg1_samples), 0);
+        while stats.total_overruns() == 0 && Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+        assert_eq!(stats.total_overruns(), 1);
+
+        // While Gap 1 is still being flushed, publish Gap 2 + seg2 and drop producer.
+        // Without capping `max_to_pop` by `avail_samples` and re-looping after Gap 1,
+        // the writer pops seg1 + seg2 together and splices across Gap 2 into one file.
+        prod.record_xrun(gap2_lost);
+        assert_eq!(prod.push_i16(&seg2_samples), 0);
+        drop(prod);
+
+        writer
+            .join()
+            .expect("writer thread panicked")
+            .expect("writer exited with error");
+
+        let mut raw_files: Vec<_> = std::fs::read_dir(tmp.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        raw_files.sort();
+        assert_eq!(
+            raw_files.len(),
+            3,
+            "Gap 2 arriving during Gap 1 flush must split seg1 and seg2, got {raw_files:?}"
+        );
+        let r0 = read_wav_file(&raw_files[0]).unwrap();
+        let r1 = read_wav_file(&raw_files[1]).unwrap();
+        let r2 = read_wav_file(&raw_files[2]).unwrap();
+        assert_eq!(r0.samples.len(), seg0_frames);
+        assert_eq!(r1.samples.len(), seg1_frames);
+        assert_eq!(r2.samples.len(), seg2_frames);
+        for (i, &s) in r1.samples.iter().enumerate() {
+            assert_eq!(s, i32::from(seg1_samples[i]), "seg1 mismatch at {i}");
+        }
+        for (i, &s) in r2.samples.iter().enumerate() {
+            assert_eq!(s, i32::from(seg2_samples[i]), "seg2 mismatch at {i}");
+        }
+    }
 }
