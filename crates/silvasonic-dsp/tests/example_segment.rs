@@ -478,3 +478,51 @@ fn cli_flags_multi_file_and_error_exit_codes() {
         assert_eq!(parsed.threshold_db, 20.5);
     }
 }
+
+#[test]
+fn unknown_flags_are_rejected_and_double_dash_allows_dash_filenames() {
+    use std::process::ExitCode;
+
+    for bad_flag in ["--treshold-db", "-z", "-"] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = segment_example::run_cli([bad_flag, "x.wav"], &mut out, &mut err);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(code, ExitCode::FAILURE, "expected failure for {bad_flag}");
+        assert!(
+            stderr.contains("unrecognized option"),
+            "expected unrecognized-option message for {bad_flag}, got: {stderr}"
+        );
+        assert!(out.is_empty());
+    }
+
+    // `--` ends option parsing so filenames starting with `-` are treated as paths.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = segment_example::run_cli(["--", "-dash_missing.wav"], &mut out, &mut err);
+    let stderr = String::from_utf8_lossy(&err);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(
+        stderr.contains("error processing -dash_missing.wav"),
+        "expected path error for -dash_missing.wav after `--`, got: {stderr}"
+    );
+    assert!(!stderr.contains("unrecognized option"));
+
+    // `--` followed by a valid WAV succeeds.
+    let wav_ok = std::env::temp_dir().join(format!(
+        "silvasonic_dsp_double_dash_{}.wav",
+        std::process::id()
+    ));
+    write_header_only_wav(&wav_ok, 1, 0);
+    out.clear();
+    err.clear();
+    let code_ok = segment_example::run_cli(["--", &wav_ok.to_string_lossy()], &mut out, &mut err);
+    let _ = std::fs::remove_file(&wav_ok);
+    assert_eq!(
+        code_ok,
+        ExitCode::SUCCESS,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+}
