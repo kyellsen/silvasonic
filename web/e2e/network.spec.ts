@@ -35,7 +35,7 @@ const STATUS: Schemas["NetworkStatus"] = {
   uplink: {
     type: "ethernet",
     connected_at: "2026-12-05T08:00:00Z",
-    ipv4_address: "192.168.178.40",
+    ipv4_address: "192.0.2.40",
     metered: false,
   },
   wifi: {
@@ -90,7 +90,7 @@ const ON_WIFI: Schemas["NetworkStatus"] = {
   uplink: {
     type: "wifi",
     connected_at: "2026-12-05T08:01:00Z",
-    ipv4_address: "192.168.178.41",
+    ipv4_address: "192.0.2.41",
     metered: false,
   },
 };
@@ -197,7 +197,7 @@ test("the page shows how the station is connected, with the Wi-Fi signal while t
   await expect(page).toHaveURL(/\/settings\/network$/);
   const connection = page.getByTestId("network-connection");
   await expect(connection).toContainText("Ethernet");
-  await expect(connection).toContainText("192.168.178.40");
+  await expect(connection).toContainText("192.0.2.40");
   const link = page.getByTestId("network-link");
   await expect(link).toContainText("Garden");
   await expect(link).toContainText("64%");
