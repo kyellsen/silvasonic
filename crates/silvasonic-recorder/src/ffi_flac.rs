@@ -723,7 +723,7 @@ impl Drop for FlacEncoder {
 pub const RESCUED_REPLACED_FRAMES_TAG: &str = "SILVASONIC_RESCUED_REPLACED_FRAMES";
 
 /// Vorbis comment tag written on rescued FLAC files when audio at the tail was
-/// lost (an undecodable last frame, or a finished/marked file shorter than its
+/// lost (an undecodable last frame, or a finished file shorter than its
 /// `STREAMINFO.total_samples`). Holds a positive frame count or `"unknown"` —
 /// never `"0"` (M-2).
 pub const RESCUED_DROPPED_TAIL_FRAMES_TAG: &str = "SILVASONIC_RESCUED_DROPPED_TAIL_FRAMES";
@@ -962,7 +962,7 @@ pub struct FlacRescueDamage {
     /// (covering both sample-number gaps filled directly by us and synthetic silent
     /// frames inserted by `libFLAC >= 1.5` during error recovery).
     pub replaced_frames: u64,
-    /// Audio dropped at the end (undecodable last frame, or finished/marked file
+    /// Audio dropped at the end (undecodable last frame, or finished file
     /// shorter than `STREAMINFO.total_samples`). Never `Some(TailLoss::Exact(0))`.
     pub dropped_tail: Option<TailLoss>,
     /// True when an unfinished orphan was cleanly cut at EOF (possibly mid-frame)
@@ -1116,18 +1116,17 @@ impl RescueStreamAssembler {
 
     #[cfg(test)]
     pub(crate) fn damage(&self) -> FlacRescueDamage {
-        self.finalize_damage(self.expected_next_sample, [0u8; 16], false, false)
+        self.finalize_damage(self.expected_next_sample, [0u8; 16], false)
     }
 
     pub(crate) fn finalize_damage(
         &self,
         expected_total_samples: u64,
         orig_md5: [u8; 16],
-        is_finished_target: bool,
         header_mismatch: bool,
     ) -> FlacRescueDamage {
         let decoded_frames = self.expected_next_sample;
-        let is_expected_complete = is_finished_target || orig_md5 != [0u8; 16];
+        let is_expected_complete = orig_md5 != [0u8; 16];
         let mut decode_errors = self.interior_decode_errors;
         let mut dropped_tail: Option<TailLoss> = None;
         let mut clean_tail_cut = false;
@@ -1535,37 +1534,13 @@ pub fn verify_or_rescue_flac(
     dst_path: &Path,
     compression_level: u32,
 ) -> Result<FlacRescueResult, String> {
-    verify_or_rescue_flac_with_opener(
-        src_path,
-        dst_path,
-        compression_level,
-        false,
-        &open_file_reader,
-    )
-}
-
-/// Like [`verify_or_rescue_flac`], for a finished, promoted file marked in
-/// `.buffer/pending_sync/` where `STREAMINFO.total_samples` records the expected
-/// completed length and any shortfall is counted as dropped tail audio (M-2).
-pub fn verify_or_rescue_marked_flac(
-    src_path: &Path,
-    dst_path: &Path,
-    compression_level: u32,
-) -> Result<FlacRescueResult, String> {
-    verify_or_rescue_flac_with_opener(
-        src_path,
-        dst_path,
-        compression_level,
-        true,
-        &open_file_reader,
-    )
+    verify_or_rescue_flac_with_opener(src_path, dst_path, compression_level, &open_file_reader)
 }
 
 pub(crate) fn verify_or_rescue_flac_with_opener(
     src_path: &Path,
     dst_path: &Path,
     compression_level: u32,
-    is_finished_target: bool,
     open_reader: &ReaderOpener,
 ) -> Result<FlacRescueResult, String> {
     let mut hdr_reader =
@@ -1668,8 +1643,7 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
     // bytes right after the last valid frame: a clean mid-frame EOF cut begins with a valid
     // FLAC frame sync (`0xFF 0xF8` / `0xFF 0xF9`, or a 1-byte `0xFF` cut); non-sync
     // bytes (e.g. a wiped/corrupt last frame) indicate lost tail audio (M-2).
-    if !is_finished_target
-        && info.md5 == [0u8; 16]
+    if info.md5 == [0u8; 16]
         && inspect_client
             .inner
             .assembler
@@ -1716,7 +1690,6 @@ pub(crate) fn verify_or_rescue_flac_with_opener(
     let damage = inspect_client.inner.assembler.finalize_damage(
         info.total_samples,
         info.md5,
-        is_finished_target,
         inspect_client.inner.header_mismatch,
     );
     let effective_format = inspect_client.inner.effective_format;
@@ -2791,9 +2764,8 @@ mod tests {
                 failed_tail_seek: Arc::clone(&dummy_flag),
             }))
         };
-        let probe_res =
-            verify_or_rescue_flac_with_opener(&src, &dst_probe, 5, false, &probe_opener)
-                .expect("baseline probe must succeed");
+        let probe_res = verify_or_rescue_flac_with_opener(&src, &dst_probe, 5, &probe_opener)
+            .expect("baseline probe must succeed");
         assert!(matches!(probe_res, FlacRescueResult::Reencoded { .. }));
         let total_pass1_seeks = pass1_seeks.load(Ordering::SeqCst);
         assert!(
@@ -2824,7 +2796,7 @@ mod tests {
             }))
         };
 
-        let res = verify_or_rescue_flac_with_opener(&src, &dst, 5, false, &opener);
+        let res = verify_or_rescue_flac_with_opener(&src, &dst, 5, &opener);
         assert!(
             failed_tail_seek.load(Ordering::SeqCst),
             "test must exercise the post-Pass-1 tail-check seek()"

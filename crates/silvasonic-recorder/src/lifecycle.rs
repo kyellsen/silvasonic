@@ -12,7 +12,7 @@ use crate::contracts::{
     is_valid_instance_id, parse_recorder_config, RecorderConfigDoc, RecorderStatusReason,
 };
 use crate::device::{resolve_device_selector, DeviceError};
-use crate::durable::init_workspace;
+use crate::durable::{generate_run_id, init_workspace, rescue_orphans_for_run};
 use crate::exit_codes::{
     EXIT_CAPTURE_FAILED, EXIT_INTERNAL, EXIT_OK, EXIT_STALL, EXIT_USAGE_OR_INSTALL,
     EXIT_WRITE_FAILED,
@@ -21,16 +21,13 @@ use crate::health::{
     collect_proc_only_resources, sd_notify, sd_watchdog_ping_interval, ResourceCollector,
 };
 use crate::journal::{complete_last_run_journal_counted, JournalOpenCounts};
+use crate::locks::{InstanceLock, WorkspaceLock};
 use crate::logging;
-use crate::pipeline::{run_pipeline_session_with_opened, OnCaptureStarted, PipelineOutcome};
+use crate::pipeline::{run_pipeline_session_with_options, OnCaptureStarted, PipelineOutcome};
 use crate::sha256::sha256_bytes;
 use crate::stats::RecordingStats;
 use crate::status::{
     bump_start_count, write_invocation_id, write_status_doc, ActiveConfigMeta, StatusTracker,
-};
-use crate::sync_check::{
-    rescue_buffer_orphans_only, snapshot_pending_sync_markers,
-    spawn_pending_sync_checker_with_delay, InstanceLock, WorkspaceLock,
 };
 use serde_json::json;
 use std::fs;
@@ -103,13 +100,7 @@ fn flush_status(
     status: &StatusTracker,
     stats: &RecordingStats,
     resources: &Mutex<ResourceCollector>,
-    refresh_pending_sync: bool,
 ) {
-    if refresh_pending_sync && status.pending_sync_files() > 0 {
-        if let Some(ws) = status.active_workspace() {
-            status.sync_pending_sync_files_from_workspace(&ws);
-        }
-    }
     let res_val = match resources.try_lock() {
         Ok(mut rc) => rc.collect(),
         Err(_) => collect_proc_only_resources(),
@@ -121,7 +112,7 @@ fn flush_status(
 }
 
 /// Write final terminal `stopped` status on exit without touching `resources.lock()`,
-/// calling `statvfs` on the data disk, or scanning `.buffer/pending_sync/` (N-8, A-2).
+/// calling `statvfs` on the data disk, or scanning `.buffer/` (N-8, A-2).
 fn flush_exit_status(runtime_path: &Path, status: &StatusTracker, stats: &RecordingStats) {
     let res_val = collect_proc_only_resources();
     let doc = status.build_status_doc(stats, res_val, now_unix_f64(), is_clock_synced(), None);
@@ -239,13 +230,7 @@ pub fn run_lifecycle_with_hooks(
 
     // Write initial standby status and announce READY=1 immediately (N-2, A-1).
     status.set_standby(RecorderStatusReason::NoConfig, None, None);
-    flush_status(
-        &opts.station_env.runtime_path,
-        &status,
-        &stats,
-        &resources,
-        false,
-    );
+    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
     sd_notify("READY=1");
     sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
 
@@ -302,7 +287,7 @@ pub fn run_lifecycle_with_hooks(
                     let cur_interval =
                         Duration::from_secs_f64(st.heartbeat_interval_s().clamp(1.0, 60.0));
                     if last_flush.elapsed() >= cur_interval {
-                        flush_status(&rt, &st, &stats_hb, &res_hb, true);
+                        flush_status(&rt, &st, &stats_hb, &res_hb);
                         last_flush = Instant::now();
                     }
                 }
@@ -356,26 +341,14 @@ pub fn run_lifecycle_with_hooks(
                     }
                     status.set_active_workspace(None);
                     status.set_standby(RecorderStatusReason::NoConfig, None, None);
-                    flush_status(
-                        &opts.station_env.runtime_path,
-                        &status,
-                        &stats,
-                        &resources,
-                        false,
-                    );
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                     sleep_interruptible(standby_sleep, &global_stop);
                     continue;
                 }
                 ConfigPoll::Rejected { error } => {
                     last_logged_busy = false;
                     status.set_standby(RecorderStatusReason::ConfigRejected, Some(error), None);
-                    flush_status(
-                        &opts.station_env.runtime_path,
-                        &status,
-                        &stats,
-                        &resources,
-                        false,
-                    );
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                     sleep_interruptible(standby_sleep, &global_stop);
                     continue;
                 }
@@ -398,13 +371,7 @@ pub fn run_lifecycle_with_hooks(
                     Some(err.to_string()),
                     Some(meta),
                 );
-                flush_status(
-                    &opts.station_env.runtime_path,
-                    &status,
-                    &stats,
-                    &resources,
-                    false,
-                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                 sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
@@ -422,13 +389,7 @@ pub fn run_lifecycle_with_hooks(
             Err(err) => {
                 last_logged_busy = false;
                 status.set_standby(RecorderStatusReason::ConfigRejected, Some(err), None);
-                flush_status(
-                    &opts.station_env.runtime_path,
-                    &status,
-                    &stats,
-                    &resources,
-                    false,
-                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                 sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
@@ -460,13 +421,7 @@ pub fn run_lifecycle_with_hooks(
                 }
                 let meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
                 status.set_standby(RecorderStatusReason::DeviceBusy, Some(msg), Some(meta));
-                flush_status(
-                    &opts.station_env.runtime_path,
-                    &status,
-                    &stats,
-                    &resources,
-                    false,
-                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                 sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
@@ -478,13 +433,7 @@ pub fn run_lifecycle_with_hooks(
                 }
                 let meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
                 status.set_standby(RecorderStatusReason::DeviceMissing, Some(msg), Some(meta));
-                flush_status(
-                    &opts.station_env.runtime_path,
-                    &status,
-                    &stats,
-                    &resources,
-                    false,
-                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                 sleep_interruptible(standby_sleep, &global_stop);
                 continue;
             }
@@ -497,13 +446,7 @@ pub fn run_lifecycle_with_hooks(
                     let meta =
                         ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
                     status.set_standby(RecorderStatusReason::DeviceMissing, Some(msg), Some(meta));
-                    flush_status(
-                        &opts.station_env.runtime_path,
-                        &status,
-                        &stats,
-                        &resources,
-                        false,
-                    );
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                     sleep_interruptible(poll_interval, &global_stop);
                     continue;
                 }
@@ -541,21 +484,18 @@ pub fn run_lifecycle_with_hooks(
             rc.set_storage_probe_path(session_cfg.workspace.clone());
         }
 
-        // 5. On initial start, rescue `.buffer/` orphans ONLY (safe: no writer running) and
-        //    snapshot pre-existing `pending_sync` markers for A-1 background verification.
+        // 5. Generate this session's `run_id` up front (R4) and, on initial start, rescue
+        //    `.buffer/` orphans belonging to other run ids (safe: no writer running).
         //    On an in-process reload (D-1), nothing crashed: read NO journal and list NO directory.
-        let pre_markers = if is_reload {
-            Vec::new()
-        } else {
-            let orphan_report = rescue_buffer_orphans_only(
+        let session_run_id = generate_run_id();
+        if !is_reload {
+            let orphan_report = rescue_orphans_for_run(
                 &session_cfg.workspace,
+                Some(&session_run_id),
                 Some(session_cfg.segment_duration_s),
             );
             status.record_rescue_report(&orphan_report);
-            let markers = snapshot_pending_sync_markers(&session_cfg.workspace);
-            status.set_pending_sync_files(markers.len() as u64);
-            markers
-        };
+        }
 
         // 6. Narrow systemd watchdog to 2 * stall_timeout_s before entering Recording (N-8).
         let rec_wd_usec = (doc.stall_timeout_s * 2.0 * 1_000_000.0).round() as u64;
@@ -564,13 +504,7 @@ pub fn run_lifecycle_with_hooks(
 
         let active_meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
         status.set_recording(active_meta.clone());
-        flush_status(
-            &opts.station_env.runtime_path,
-            &status,
-            &stats,
-            &resources,
-            false,
-        );
+        flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
 
         // 7. Spawn session config watcher thread (polls every poll_interval on content hash, N-4/N-5).
         let session_stop = Arc::new(AtomicBool::new(false));
@@ -621,7 +555,7 @@ pub fn run_lifecycle_with_hooks(
                                             &[("error", json!(error))],
                                         );
                                         if st_w.set_recording_config_rejected(error) {
-                                            flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
+                                            flush_status(&rt_w, &st_w, &stats_w, &res_w);
                                             rejected_reported = true;
                                         }
                                     }
@@ -645,7 +579,7 @@ pub fn run_lifecycle_with_hooks(
                                         if !w_done.load(Ordering::Acquire)
                                             && st_w.clear_recording_config_rejected()
                                         {
-                                            flush_status(&rt_w, &st_w, &stats_w, &res_w, false);
+                                            flush_status(&rt_w, &st_w, &stats_w, &res_w);
                                         }
                                         rejected_reported = false;
                                     }
@@ -658,69 +592,51 @@ pub fn run_lifecycle_with_hooks(
                 .ok()
         };
 
-        // A-1 + D-1: Spawn background low-priority pending-sync checker and last-run journal
-        // completion AFTER capture starts and the first WATCHDOG=1 ping is sent.
-        // On an in-process reload (D-1), neither runs.
-        let sync_stop = Arc::new(AtomicBool::new(false));
-        let sync_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(None));
+        // D-1: Spawn background low-priority last-run journal completion AFTER capture starts
+        // and the first WATCHDOG=1 ping is sent (and strictly after rescue of this workspace
+        // has ended). On an in-process reload (D-1), it does not run.
+        let journal_stop = Arc::new(AtomicBool::new(false));
         let journal_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
         let run_journal_completion = !is_reload;
-        let on_capture_started: Option<OnCaptureStarted> =
-            if pre_markers.is_empty() && !run_journal_completion {
-                None
-            } else {
-                let ws_bg = session_cfg.workspace.clone();
-                let st_bg = Arc::clone(&status);
-                let stop_bg = Arc::clone(&sync_stop);
-                let sync_slot_bg = Arc::clone(&sync_handle_slot);
-                let journal_slot_bg = Arc::clone(&journal_handle_slot);
-                let delay_ms = opts.test_opts.sync_check_delay_ms;
-                let counts_bg = journal_counts.clone();
-                Some(Box::new(move |current_run_id: &str| {
-                    if !pre_markers.is_empty() {
-                        let h = spawn_pending_sync_checker_with_delay(
-                            ws_bg.clone(),
-                            pre_markers,
-                            st_bg,
-                            Arc::clone(&stop_bg),
-                            delay_ms,
-                        );
-                        *sync_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
-                    }
-                    if run_journal_completion {
-                        let ws_j = ws_bg;
-                        let run_id_owned = current_run_id.to_string();
-                        let stop_j = stop_bg;
-                        let h = thread::Builder::new()
-                            .name("silva-journal-chk".to_string())
-                            .spawn(move || {
-                                // Lower priority of this background thread to absolute nice +10
-                                // (matching silva-sync-chk, independent of systemd Nice=-10).
-                                unsafe {
-                                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                                }
-                                if let Err(err) = complete_last_run_journal_counted(
-                                    &ws_j,
-                                    Some(&run_id_owned),
-                                    Some(&stop_j),
-                                    counts_bg.as_deref(),
-                                ) {
-                                    logging::warning(
-                                        "journal.completion_failed",
-                                        &[
-                                            ("workspace", json!(ws_j.display().to_string())),
-                                            ("error", json!(err)),
-                                        ],
-                                    );
-                                }
-                            })
-                            .ok();
-                        *journal_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
-                    }
-                }))
-            };
+        let on_capture_started: Option<OnCaptureStarted> = if !run_journal_completion {
+            None
+        } else {
+            let ws_bg = session_cfg.workspace.clone();
+            let stop_bg = Arc::clone(&journal_stop);
+            let journal_slot_bg = Arc::clone(&journal_handle_slot);
+            let counts_bg = journal_counts.clone();
+            Some(Box::new(move |current_run_id: &str| {
+                let ws_j = ws_bg;
+                let run_id_owned = current_run_id.to_string();
+                let stop_j = stop_bg;
+                let h = thread::Builder::new()
+                    .name("silva-journal-chk".to_string())
+                    .spawn(move || {
+                        // Lower priority of this background thread to absolute nice +10
+                        // (independent of systemd Nice=-10).
+                        unsafe {
+                            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                        }
+                        if let Err(err) = complete_last_run_journal_counted(
+                            &ws_j,
+                            Some(&run_id_owned),
+                            Some(&stop_j),
+                            counts_bg.as_deref(),
+                        ) {
+                            logging::warning(
+                                "journal.completion_failed",
+                                &[
+                                    ("workspace", json!(ws_j.display().to_string())),
+                                    ("error", json!(err)),
+                                ],
+                            );
+                        }
+                    })
+                    .ok();
+                *journal_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = h;
+            }))
+        };
 
         // Optional sysfs presence callback for mock-mode hot-unplug simulation (R3).
         let presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
@@ -736,7 +652,7 @@ pub fn run_lifecycle_with_hooks(
                 None
             };
 
-        let outcome = run_pipeline_session_with_opened(
+        let outcome = run_pipeline_session_with_options(
             &session_cfg,
             &status,
             &stats,
@@ -750,6 +666,8 @@ pub fn run_lifecycle_with_hooks(
             &[],
             !is_reload,
             journal_counts.clone(),
+            Some(session_run_id),
+            None,
         );
 
         // `run_pipeline_session` already restored `WATCHDOG_USEC=60000000` + `WATCHDOG=1`
@@ -759,19 +677,12 @@ pub fn run_lifecycle_with_hooks(
             last_standby_wd_ping = Instant::now();
         }
 
-        // Clean up session watcher and background checkers (strictly bounded, A-2).
+        // Clean up session watcher and background journal completion (strictly bounded, A-2).
         watcher_done.store(true, Ordering::Release);
         if let Some(h) = watcher_handle {
             join_bounded(h, Duration::from_millis(500));
         }
-        sync_stop.store(true, Ordering::Release);
-        if let Some(h) = sync_handle_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            join_bounded(h, Duration::from_millis(500));
-        }
+        journal_stop.store(true, Ordering::Release);
         if let Some(h) = journal_handle_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -812,13 +723,7 @@ pub fn run_lifecycle_with_hooks(
                     }
                     status.set_active_workspace(None);
                     status.set_standby(RecorderStatusReason::NoConfig, None, None);
-                    flush_status(
-                        &opts.station_env.runtime_path,
-                        &status,
-                        &stats,
-                        &resources,
-                        false,
-                    );
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                     continue;
                 }
                 None => {
@@ -836,13 +741,7 @@ pub fn run_lifecycle_with_hooks(
                     Some(msg),
                     Some(active_meta),
                 );
-                flush_status(
-                    &opts.station_env.runtime_path,
-                    &status,
-                    &stats,
-                    &resources,
-                    false,
-                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                 sleep_interruptible(poll_interval, &global_stop);
                 continue;
             }
@@ -852,13 +751,7 @@ pub fn run_lifecycle_with_hooks(
                     Some(msg),
                     Some(active_meta),
                 );
-                flush_status(
-                    &opts.station_env.runtime_path,
-                    &status,
-                    &stats,
-                    &resources,
-                    false,
-                );
+                flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                 sleep_interruptible(poll_interval, &global_stop);
                 continue;
             }
@@ -877,13 +770,7 @@ pub fn run_lifecycle_with_hooks(
                         Some(msg),
                         Some(active_meta),
                     );
-                    flush_status(
-                        &opts.station_env.runtime_path,
-                        &status,
-                        &stats,
-                        &resources,
-                        false,
-                    );
+                    flush_status(&opts.station_env.runtime_path, &status, &stats, &resources);
                     sleep_interruptible(poll_interval, &global_stop);
                     continue;
                 }
@@ -962,7 +849,7 @@ mod tests {
         let stats_c = Arc::clone(&stats);
         let res_c = Arc::clone(&resources);
         let flusher = thread::spawn(move || {
-            flush_status(&rt_c, &st_c, &stats_c, &res_c, false);
+            flush_status(&rt_c, &st_c, &stats_c, &res_c);
             let _ = done_tx.send(());
         });
 
@@ -972,7 +859,7 @@ mod tests {
         flusher.join().unwrap();
         assert!(
             finished_in_time,
-            "A-2 / Finding 2: flush_status(..., false) deadlocked waiting on resources.lock()"
+            "A-2 / Finding 2: flush_status(...) deadlocked waiting on resources.lock()"
         );
 
         let doc_a = parse_service_status(
