@@ -269,6 +269,13 @@ class TestArgon2NonBlockingAndSerialized:
         assert await crypto.verify_password(hashed, too_long) is False
         await crypto.verify_dummy_password(too_long)
 
+        with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+            crypto.hash_password_sync(too_long)
+        # Hold the per-loop semaphore to prove hash_password refuses before queuing or hashing.
+        async with crypto._loop_semaphore():
+            with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+                await asyncio.wait_for(crypto.hash_password(too_long), timeout=0.5)
+
     def test_token_generators_and_constant_time_equal(self) -> None:
         """Session and API tokens carry 256-bit entropy and SHA-256 hex digests."""
         raw_s, hash_s = crypto.generate_session_token()
