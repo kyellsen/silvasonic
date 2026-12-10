@@ -85,4 +85,16 @@ describe("a list read page by page", () => {
     expect(listing.state).toEqual({ kind: "ok", data: { items: [5], next: null } });
     expect(listing.adding).toBe("idle");
   });
+
+  it("replaces a loaded item in place and reports whether anything matched", async () => {
+    const listing = new Listing<number>();
+    expect(listing.replace((value) => value === 2, 20)).toBe(false);
+    const { ask, calls } = held();
+    const read = listing.load(ask);
+    calls[0]?.answer(page([1, 2, 3], "c2"));
+    await read;
+    expect(listing.replace((value) => value === 2, 20)).toBe(true);
+    expect(listing.state).toEqual({ kind: "ok", data: { items: [1, 20, 3], next: "c2" } });
+    expect(listing.replace((value) => value === 99, 100)).toBe(false);
+  });
 });

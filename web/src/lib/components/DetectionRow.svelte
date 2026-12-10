@@ -12,6 +12,7 @@ import { formatDateTime, formatTime } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import ReviewBadge from "#lib/review/ReviewBadge.svelte";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { speciesPictureUrl } from "#lib/species/picture.svelte.ts";
@@ -69,8 +70,9 @@ let selected = $derived(selection.key === `detection:${detection.id}`);
         </span>
       {/if}
     </span>
-    <span class="num block truncate text-sm text-muted-foreground">
-      {when}{#if microphone}{" · "}{microphone}{/if}
+    <span class="num flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground">
+      <span class="truncate">{when}{#if microphone}{" · "}{microphone}{/if}</span>
+      <ReviewBadge review={detection.review} />
     </span>
   </span>
   <!-- On a phone the name needs the room beside the picture; the number says it. -->

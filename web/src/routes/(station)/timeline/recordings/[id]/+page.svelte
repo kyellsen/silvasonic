@@ -26,6 +26,7 @@ import { formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import { subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
 import { recordingCaption } from "#lib/shell/held.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
@@ -61,6 +62,13 @@ $effect(() => {
     );
   });
 });
+
+// Keep loaded detections synchronized with review answers from the inspector.
+$effect(() =>
+  subscribeDetectionUpdates((updated) => {
+    listing.replace((item) => item.id === updated.id, updated);
+  }),
+);
 
 // Leaving the page calls off the requests still under way.
 $effect(() => () => {

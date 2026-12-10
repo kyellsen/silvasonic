@@ -15,9 +15,10 @@ import { formatDuration } from "#lib/format/duration.ts";
 import { formatConfidence } from "#lib/format/number.ts";
 import { formatDateTimeFull } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { analyzerLabel, reviewLabel } from "#lib/labels.ts";
+import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
+import DetectionReviewPanel from "#lib/review/DetectionReviewPanel.svelte";
 import { detectionCaption } from "#lib/shell/held.ts";
 import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
@@ -76,12 +77,13 @@ function play(): void {
     </p>
   {/if}
 
+  <DetectionReviewPanel {detection} />
+
   <Facts
     rows={[
       { term: m.detection_time(), value: when },
       { term: m.detection_duration(), value: formatDuration(seconds, i18n.locale) },
       { term: m.detection_microphone(), value: microphone },
-      { term: m.detection_review(), value: reviewLabel(detection.review.state) },
       {
         term: m.detection_analyzer(),
         value: [analyzerLabel(detection.analyzer), detection.model_version]

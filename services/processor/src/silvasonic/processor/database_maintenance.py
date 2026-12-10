@@ -3,20 +3,24 @@
 Beside the file retention of :mod:`silvasonic.processor.janitor`, the
 Janitor keeps the database file itself in bounds:
 
-*   **Detection retention.**  Detections older than
-    ``storage.detection_max_age_days`` are deleted, oldest first.  The
-    retention is off while that setting is ``None``.  It deletes rows of
-    ``detections`` only; rollups are never touched.  SQLite has one writer
-    at a time, so the work is cut into batches of
+*   **Detection retention.**  Unreviewed detections older than
+    ``storage.detection_max_age_days`` are deleted, oldest first; reviewed
+    detections (``confirmed`` or ``rejected``) and their clips are never
+    deleted.  The retention is off while that setting is ``None``.  It
+    deletes rows of ``detections`` only; rollups are never touched.  SQLite
+    has one writer at a time, so the work is cut into batches of
     ``storage.detection_cleanup_batch_rows``: each batch is one short
     transaction, the Janitor pauses between two batches so that a waiting
     writer (BirdNET, the Indexer) gets the lock, and one Janitor cycle
     stops after ``MAX_BATCHES_PER_CYCLE`` batches.  A backlog is worked off
     over several cycles.
 
-    The audio clip of a detection is removed before its row, and never
-    inside a transaction.  A row whose clip cannot be removed stays, so no
-    clip is left on disk without a row that names it.
+    The audio clip of a detection is staged in its workspace directory before
+    the row is deleted (with no transaction open), then unlinked once the
+    short ``DELETE ... RETURNING id`` transaction commits—or renamed back if
+    the row was reviewed mid-batch or the delete failed.  A row whose clip
+    cannot be staged stays, so no clip is left on disk without a row that
+    names it, and a reviewed detection never loses its clip.
 
 *   **WAL checkpoint.**  Every ``storage.wal_checkpoint_interval_s`` the
     Janitor runs a passive WAL checkpoint
@@ -31,14 +35,13 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import structlog
 from silvasonic.core.database.maintenance import WalCheckpointResult, checkpoint_wal
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.processor.clips import resolve_clip
 from sqlalchemy import bindparam, text
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
@@ -74,6 +77,7 @@ _EXPIRED_COLUMNS = """
 _SELECT_EXPIRED = text(f"""
     {_EXPIRED_COLUMNS}
     WHERE d.started_at < :cutoff
+      AND d.review_state = 'unreviewed'
     ORDER BY d.started_at, d.id
     LIMIT :batch
 """)
@@ -82,14 +86,15 @@ _SELECT_EXPIRED = text(f"""
 _SELECT_EXPIRED_AFTER = text(f"""
     {_EXPIRED_COLUMNS}
     WHERE d.started_at < :cutoff
+      AND d.review_state = 'unreviewed'
       AND (d.started_at, d.id) > (:after_started_at, :after_id)
     ORDER BY d.started_at, d.id
     LIMIT :batch
 """)
 
-_DELETE_DETECTIONS = text("DELETE FROM detections WHERE id IN :ids").bindparams(
-    bindparam("ids", expanding=True)
-)
+_DELETE_DETECTIONS = text(
+    "DELETE FROM detections WHERE id IN :ids AND review_state = 'unreviewed' RETURNING id"
+).bindparams(bindparam("ids", expanding=True))
 
 
 class ExpiredDetection(NamedTuple):
@@ -254,16 +259,136 @@ async def delete_clips(
     return await asyncio.to_thread(_unlink_sync)
 
 
+async def stage_clips(
+    workspace_root: Path, rows: Sequence[ExpiredDetection]
+) -> tuple[dict[str, tuple[Path, Path]], set[str]]:
+    """Stage clip files for deletion by atomically renaming them in place.
+
+    Staging runs before the ``DELETE`` transaction with no database lock open.
+    If the workspace is read-only or a file cannot be moved, its detection id
+    is returned in ``failed`` so its row stays in the database.  After
+    ``DELETE ... RETURNING id`` commits, :func:`finalize_clips` unlinks staged
+    clips whose rows were deleted and restores any whose rows stayed (for
+    instance because they were reviewed mid-batch).
+
+    Returns:
+        A mapping ``detection_id -> (original_path, staged_path)``, and the
+        ids of detections whose clip could not be staged.
+    """
+    with_clip = [row for row in rows if row.clip_path]
+    if not with_clip:
+        return {}, set()
+
+    def _stage_sync() -> tuple[dict[str, tuple[Path, Path]], set[str]]:
+        staged: dict[str, tuple[Path, Path]] = {}
+        failed: set[str] = set()
+        first_error: tuple[str, str] | None = None
+        for row in with_clip:
+            full_path = resolve_clip(workspace_root, row.analyzer, str(row.clip_path))
+            if full_path is None:
+                log.warning(
+                    "janitor.detection_clip_outside_workspace",
+                    detection_id=row.id,
+                    analyzer=row.analyzer,
+                    clip_path=row.clip_path,
+                )
+                continue
+            staged_path = full_path.with_name(f".{row.id}.deleting")
+            try:
+                full_path.rename(staged_path)
+                staged[row.id] = (full_path, staged_path)
+            except FileNotFoundError:
+                try:
+                    if staged_path.exists():
+                        staged[row.id] = (full_path, staged_path)
+                except OSError as exc:
+                    failed.add(row.id)
+                    first_error = first_error or (str(staged_path), repr(exc))
+            except OSError as exc:
+                failed.add(row.id)
+                first_error = first_error or (str(full_path), repr(exc))
+        if first_error is not None:
+            log.warning(
+                "janitor.detection_clips_not_deleted",
+                count=len(failed),
+                first_clip_path=first_error[0],
+                first_error=first_error[1],
+            )
+        return staged, failed
+
+    return await asyncio.to_thread(_stage_sync)
+
+
+async def finalize_clips(staged: dict[str, tuple[Path, Path]], deleted_ids: set[str]) -> int:
+    """Unlink staged clips whose rows were deleted; restore all others.
+
+    Runs after the ``DELETE`` transaction commits (or on failure, in a
+    ``finally`` block) with no database transaction open.
+
+    Returns:
+        The number of staged clip files unlinked.
+    """
+    if not staged:
+        return 0
+
+    def _finalize_sync() -> int:
+        removed = 0
+        unlink_failed = 0
+        first_unlink_error: tuple[str, str] | None = None
+        for detection_id, (original_path, staged_path) in staged.items():
+            if detection_id in deleted_ids:
+                try:
+                    staged_path.unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    unlink_failed += 1
+                    first_unlink_error = first_unlink_error or (str(staged_path), repr(exc))
+            else:
+                try:
+                    staged_path.rename(original_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log.warning(
+                        "janitor.detection_clip_restore_failed",
+                        detection_id=detection_id,
+                        staged_path=str(staged_path),
+                        original_path=str(original_path),
+                        error=repr(exc),
+                    )
+        if first_unlink_error is not None:
+            log.warning(
+                "janitor.detection_clips_not_deleted",
+                count=unlink_failed,
+                first_clip_path=first_unlink_error[0],
+                first_error=first_unlink_error[1],
+            )
+        return removed
+
+    return await asyncio.to_thread(_finalize_sync)
+
+
+async def delete_unreviewed_detections(session: AsyncSession, ids: Sequence[str]) -> set[str]:
+    """Delete unreviewed detections in ``ids`` in one transaction and commit it.
+
+    Returns:
+        The set of detection ids that were actually deleted.
+    """
+    result = await session.execute(_DELETE_DETECTIONS, {"ids": list(ids)})
+    deleted = {str(row[0]) for row in result.fetchall()}
+    await session.commit()
+    return deleted
+
+
 async def delete_detections(session: AsyncSession, ids: Sequence[str]) -> int:
-    """Delete the detections ``ids`` in one transaction and commit it.
+    """Delete the unreviewed detections ``ids`` in one transaction and commit it.
 
     Returns:
         The number of rows deleted.
     """
-    result = await session.execute(_DELETE_DETECTIONS, {"ids": list(ids)})
-    deleted = cast("CursorResult[Any]", result).rowcount
-    await session.commit()
-    return deleted
+    return len(await delete_unreviewed_detections(session, ids))
 
 
 async def delete_expired_detections(
@@ -277,13 +402,18 @@ async def delete_expired_detections(
 ) -> DetectionRetentionResult:
     """Delete detections that started before ``cutoff``, in short batches.
 
-    Per batch: read the expired rows and end that transaction, remove their
-    clips with no transaction open, delete the rows in a second short
-    transaction.  Between two batches the function sleeps ``pause_s``.  A
-    batch of which no clip could be removed ends the cycle early.
+    Per batch: read the expired rows and end that transaction, stage their
+    clips in place with no transaction open, delete still-unreviewed rows in
+    a second short ``DELETE ... RETURNING id`` transaction, and finally unlink
+    staged clips for deleted rows while restoring any clip whose row stayed
+    (for instance because it was reviewed mid-batch).  Between two batches the
+    function sleeps ``pause_s``.  A batch of which no clip could be staged
+    ends the cycle early.
 
     Detections of a recording made with an unsynchronised clock are never
-    deleted: their ``started_at`` says nothing about their age.
+    deleted: their ``started_at`` says nothing about their age.  Reviewed
+    detections (``confirmed`` or ``rejected``) and their clips are never
+    deleted either: only ``unreviewed`` detections age out.
 
     Args:
         session_factory: Opens a database session.
@@ -305,24 +435,34 @@ async def delete_expired_detections(
         if batch_number:
             await asyncio.sleep(pause_s)
 
-        async with session_factory() as session:
-            rows = await find_expired_detections(session, cutoff, batch_rows, after)
-            if not rows:
-                result.complete = True
-                break
+        staged: dict[str, tuple[Path, Path]] = {}
+        deleted_ids: set[str] = set()
+        failed: set[str] = set()
+        rows: list[ExpiredDetection] = []
+        deletable: list[ExpiredDetection] = []
+        ids: list[str] = []
+        try:
+            async with session_factory() as session:
+                rows = await find_expired_detections(session, cutoff, batch_rows, after)
+                if not rows:
+                    result.complete = True
+                    break
 
-            deletable = [row for row in rows if not row.clock_unsynced]
-            clips_deleted, failed = await delete_clips(workspace_root, deletable)
-            ids = [row.id for row in deletable if row.id not in failed]
-            if ids:
-                result.detections_deleted += await delete_detections(session, ids)
+                deletable = [row for row in rows if not row.clock_unsynced]
+                staged, failed = await stage_clips(workspace_root, deletable)
+                ids = [row.id for row in deletable if row.id not in failed]
+                if ids:
+                    deleted_ids = await delete_unreviewed_detections(session, ids)
+        finally:
+            clips_deleted = await finalize_clips(staged, deleted_ids)
 
         result.batches += 1
+        result.detections_deleted += len(deleted_ids)
         result.clips_deleted += clips_deleted
         result.errors += len(failed)
         result.kept_clock_unsynced += len(rows) - len(deletable)
         if deletable and not ids:
-            # Not one clip of the batch could be removed: the workspace is
+            # Not one clip of the batch could be staged: the workspace is
             # not writable.  The next cycle tries again.
             break
         # Continue behind this batch, so rows that had to stay are not read again.

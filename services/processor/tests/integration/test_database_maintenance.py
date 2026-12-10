@@ -108,6 +108,7 @@ async def _seed_detections(
     count: int,
     started_at: datetime,
     clip_paths: list[str] | None = None,
+    review_state: str = "unreviewed",
 ) -> None:
     """Insert ``count`` detections one second apart, starting at ``started_at``."""
     rows = [
@@ -117,6 +118,7 @@ async def _seed_detections(
             "recording_id": recording_id,
             "model_id": TEST_MODEL_ID,
             "clip_path": clip_paths[i] if clip_paths else None,
+            "review_state": review_state,
         }
         for i in range(count)
     ]
@@ -126,10 +128,10 @@ async def _seed_detections(
             text("""
                 INSERT INTO detections (
                     started_at, ended_at, recording_id, analyzer, model_id, label, confidence,
-                    clip_path
+                    clip_path, review_state
                 ) VALUES (
                     :started_at, :ended_at, :recording_id, 'birdnet', :model_id, 'Turdus merula',
-                    0.9, :clip_path
+                    0.9, :clip_path, :review_state
                 )
             """),
             rows,
@@ -206,6 +208,183 @@ class TestDetectionRetention:
             counts = {uuid.UUID(str(row[0])): int(row[1]) for row in left.fetchall()}
             await session.rollback()
         assert counts == {unsynced: 200}
+
+    async def test_reviewed_detections_and_their_clips_are_never_deleted(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """Confirmed and rejected detections stay with their clips; unreviewed ones age out."""
+        recording_id = await _seed_recording(factory, "ret-reviewed")
+        clips_dir = tmp_path / "birdnet" / "clips"
+        clips_dir.mkdir(parents=True)
+        confirmed_clip = clips_dir / "confirmed.wav"
+        rejected_clip = clips_dir / "rejected.wav"
+        unreviewed_clip = clips_dir / "unreviewed.wav"
+        for clip in (confirmed_clip, rejected_clip, unreviewed_clip):
+            clip.write_bytes(b"RIFF")
+
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=1,
+            started_at=OLD,
+            clip_paths=["clips/confirmed.wav"],
+            review_state="confirmed",
+        )
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=1,
+            started_at=OLD + timedelta(seconds=10),
+            clip_paths=["clips/rejected.wav"],
+            review_state="rejected",
+        )
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=1,
+            started_at=OLD + timedelta(seconds=20),
+            clip_paths=["clips/unreviewed.wav"],
+            review_state="unreviewed",
+        )
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 1
+        assert result.clips_deleted == 1
+        assert result.complete is True
+        assert result.errors == 0
+        assert confirmed_clip.exists()
+        assert rejected_clip.exists()
+        assert not unreviewed_clip.exists()
+        async with factory() as session:
+            left = await session.execute(
+                text("SELECT review_state, count(*) FROM detections GROUP BY review_state")
+            )
+            counts = {str(row[0]): int(row[1]) for row in left.fetchall()}
+            await session.rollback()
+        assert counts == {"confirmed": 1, "rejected": 1}
+
+    async def test_many_old_reviewed_detections_do_not_starve_unreviewed_retention(
+        self, factory: Factory, tmp_path: Path
+    ) -> None:
+        """Old reviewed rows ahead of unreviewed rows never block a single-batch cycle."""
+        recording_id = await _seed_recording(factory, "ret-reviewed-backlog")
+        await _seed_detections(
+            factory, recording_id, count=120, started_at=OLD, review_state="confirmed"
+        )
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=80,
+            started_at=OLD + timedelta(seconds=500),
+            review_state="rejected",
+        )
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=50,
+            started_at=OLD + timedelta(seconds=1_000),
+            review_state="unreviewed",
+        )
+
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=50, max_batches=1, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 50
+        assert result.batches == 1
+        async with factory() as session:
+            left = await session.execute(
+                text("SELECT review_state, count(*) FROM detections GROUP BY review_state")
+            )
+            counts = {str(row[0]): int(row[1]) for row in left.fetchall()}
+            await session.rollback()
+        assert counts == {"confirmed": 120, "rejected": 80}
+
+    async def test_delete_detections_skips_row_reviewed_mid_batch(self, factory: Factory) -> None:
+        """Even if a row becomes reviewed after selection, DELETE leaves it untouched."""
+        recording_id = await _seed_recording(factory, "ret-race")
+        await _seed_detections(
+            factory, recording_id, count=1, started_at=OLD, review_state="confirmed"
+        )
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=1,
+            started_at=OLD + timedelta(seconds=10),
+            review_state="unreviewed",
+        )
+        async with factory() as session:
+            ids = [
+                str(row[0])
+                for row in (await session.execute(text("SELECT id FROM detections"))).fetchall()
+            ]
+            deleted = await dm.delete_detections(session, ids)
+        assert deleted == 1
+        assert await _count_detections(factory) == 1
+
+    async def test_mid_batch_review_preserves_both_row_and_clip(
+        self,
+        factory: Factory,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Confirming a detection after batch selection keeps both its row and its clip."""
+        recording_id = await _seed_recording(factory, "ret-mid-batch-clip")
+        clips_dir = tmp_path / "birdnet" / "clips"
+        clips_dir.mkdir(parents=True)
+        reviewed_clip = clips_dir / "reviewed-mid-batch.wav"
+        unreviewed_clip = clips_dir / "still-unreviewed.wav"
+        reviewed_clip.write_bytes(b"RIFF-keep")
+        unreviewed_clip.write_bytes(b"RIFF-drop")
+
+        await _seed_detections(
+            factory,
+            recording_id,
+            count=2,
+            started_at=OLD,
+            clip_paths=["clips/reviewed-mid-batch.wav", "clips/still-unreviewed.wav"],
+            review_state="unreviewed",
+        )
+
+        real_find = dm.find_expired_detections
+        confirmed_once = False
+
+        async def _find_then_confirm(*args: Any, **kwargs: Any) -> list[dm.ExpiredDetection]:
+            nonlocal confirmed_once
+            rows = await real_find(*args, **kwargs)
+            if rows and not confirmed_once:
+                confirmed_once = True
+                async with factory() as reviewer_session:
+                    await reviewer_session.execute(
+                        text(
+                            "UPDATE detections SET review_state = 'confirmed' "
+                            "WHERE clip_path = 'clips/reviewed-mid-batch.wav'"
+                        )
+                    )
+                    await reviewer_session.commit()
+            return rows
+
+        monkeypatch.setattr(dm, "find_expired_detections", _find_then_confirm)
+        result = await delete_expired_detections(
+            factory, tmp_path, cutoff=_cutoff(), batch_rows=100, pause_s=0.0
+        )
+
+        assert result.detections_deleted == 1
+        assert result.clips_deleted == 1
+        assert result.errors == 0
+        assert reviewed_clip.exists()
+        assert reviewed_clip.read_bytes() == b"RIFF-keep"
+        assert not unreviewed_clip.exists()
+        assert not list(clips_dir.glob("*.deleting"))
+        async with factory() as session:
+            remaining = (
+                await session.execute(text("SELECT review_state, clip_path FROM detections"))
+            ).fetchall()
+            await session.rollback()
+        assert remaining == [("confirmed", "clips/reviewed-mid-batch.wav")]
 
     async def test_expired_query_uses_the_started_at_index(self, factory: Factory) -> None:
         """Both portions read along ix_detections_started_at, with no table scan.
