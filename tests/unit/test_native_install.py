@@ -2193,3 +2193,117 @@ class TestNativeInstaller:
         assert running_bin.read_bytes() == good_bytes
         assert _tree_digest(root) == digest_after_v2
         assert (root / "opt" / "silvasonic" / "current").resolve().name == v2_id
+
+    def test_f1_failed_apply_removes_added_v2_file_reloads_and_cleans_fresh_install(
+        self, tmp_path: Path
+    ) -> None:
+        """F-1: Failed apply_host_files leaves no orphaned /etc files on upgrade or fresh run."""
+        # Case 1a: Upgrade v1 -> v2 adding a new unit file with byte-identical shared files.
+        c1 = tmp_path / "upgrade"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        bin_dir1, log1, _ = _install_fake_tools(c1, root=root1)
+        assert (
+            _run_installer(
+                bin_dir1,
+                [
+                    "--root",
+                    str(root1),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_tb, v1_id = _build_test_tarball(
+            c1 / "v1", version="0.13.0", commit="1111111111111111111111111111111111111111"
+        )
+        v2_tb, _v2_id = _build_test_tarball(
+            c1 / "v2",
+            version="0.13.1",
+            commit="2222222222222222222222222222222222222222",
+            unit_extra={
+                "silvasonic-v2-new.service": "[Unit]\nDescription=New v2 service\n",
+            },
+        )
+        assert _run_installer(bin_dir1, ["--root", str(root1), "install", str(v1_tb)])[0] == 0
+
+        # Fail systemd-tmpfiles once during v2 install, then succeed during rollback.
+        fail_once = c1 / "fail-tmpfiles"
+        fail_once.write_text("1", encoding="utf-8")
+        tf_tool = bin_dir1 / "systemd-tmpfiles"
+        tf_tool.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"with Path({str(log1)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'systemd-tmpfiles', 'args': sys.argv[1:]}) + '\\n')\n"
+            f"flag = Path({str(fail_once)!r})\n"
+            "if flag.exists():\n"
+            "    flag.unlink()\n"
+            "    sys.stderr.write('simulated tmpfiles failure\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        tf_tool.chmod(0o755)
+        log1.write_text("", encoding="utf-8")
+
+        code_up, out_up = _run_installer(bin_dir1, ["--root", str(root1), "install", str(v2_tb)])
+        assert code_up == 1, out_up
+        assert out_up.get("rolled_back") is True
+        assert (root1 / "opt" / "silvasonic" / "current").resolve().name == v1_id
+        # Newly added v2 host file must be removed on rollback!
+        assert not (root1 / "etc" / "systemd" / "system" / "silvasonic-v2-new.service").exists()
+        # Both systemd daemon-reload and udevadm control --reload ran AGAIN during rollback!
+        calls = [json.loads(line) for line in log1.read_text(encoding="utf-8").splitlines() if line]
+        daemon_reloads = [
+            c for c in calls if c["tool"] == "systemctl" and c["args"] == ["daemon-reload"]
+        ]
+        udev_reloads = [
+            c for c in calls if c["tool"] == "udevadm" and c["args"] == ["control", "--reload"]
+        ]
+        assert len(daemon_reloads) >= 2
+        assert len(udev_reloads) >= 2
+
+        # Case 1b: Fresh install failing at systemd-tmpfiles leaves zero /etc host files behind.
+        c2 = tmp_path / "fresh"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        bin_dir2, _, _ = _install_fake_tools(c2, root=root2)
+        assert (
+            _run_installer(
+                bin_dir2,
+                [
+                    "--root",
+                    str(root2),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+        v1_fresh, _ = _build_test_tarball(
+            c2 / "v1", version="0.13.0", commit="3333333333333333333333333333333333333333"
+        )
+        tf2 = bin_dir2 / "systemd-tmpfiles"
+        tf2.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('tmpfiles failed\\n')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        tf2.chmod(0o755)
+        code_fr, out_fr = _run_installer(bin_dir2, ["--root", str(root2), "install", str(v1_fresh)])
+        assert code_fr == 1, out_fr
+        assert not (root2 / "opt" / "silvasonic" / "current").exists()
+        assert not (root2 / "etc" / "systemd" / "system" / "silvasonic-recorder@.service").exists()
+        assert not (root2 / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules").exists()
+        assert not (root2 / "etc" / "tmpfiles.d" / "silvasonic.conf").exists()
