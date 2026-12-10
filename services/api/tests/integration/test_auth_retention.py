@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,8 @@ from silvasonic.api.auth.retention import (
     prune_expired_sessions,
     prune_expired_trusted_devices,
     prune_stale_throttle,
+    prune_throttle_cap,
+    prune_trusted_devices_cap,
 )
 from silvasonic.api.auth.sessions import SESSION_ABSOLUTE_TTL, SESSION_IDLE_TTL
 from silvasonic.api.writes import write
@@ -656,6 +659,145 @@ class TestRetentionBoundaries:
                 con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0] == THROTTLE_MAX_ROWS
             )
             assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+        finally:
+            con.close()
+
+    async def test_concurrent_row_cap_prunes_never_delete_below_cap(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two overlapping pruning runs never delete below the cap on any table (L-1)."""
+        db_path, _, writers = db_pair
+        base_us = to_epoch_us(NOW - timedelta(days=5))
+        real_write = auth_retention.write
+
+        async def _run_synchronized_pair(coro_factory: Any) -> None:
+            # Synchronize both tasks right after their READ_SNAPSHOT pre-check and before their
+            # first BEGIN IMMEDIATE write, making overlap deterministic regardless of CPU load.
+            arrived: set[int] = set()
+            both_ready = asyncio.Event()
+
+            @asynccontextmanager
+            async def _barrier_write(
+                session_factory: async_sessionmaker[AsyncSession],
+            ) -> AsyncIterator[AsyncSession]:
+                task_id = id(asyncio.current_task())
+                if task_id not in arrived:
+                    arrived.add(task_id)
+                    if len(arrived) >= 2:
+                        both_ready.set()
+                    else:
+                        await asyncio.wait_for(both_ready.wait(), timeout=5.0)
+                async with real_write(session_factory) as db:
+                    yield db
+
+            monkeypatch.setattr(auth_retention, "write", _barrier_write)
+            try:
+                await asyncio.gather(coro_factory(), coro_factory())
+            finally:
+                monkeypatch.setattr(auth_retention, "write", real_write)
+
+        # 1. Operational audit_log: 5,000 rows, cap 1,000, batch 500 -> exactly 1,000 remain.
+        con = sqlite3.connect(db_path)
+        try:
+            con.executemany(
+                "INSERT INTO audit_log "
+                "(id, occurred_at, actor_type, actor_name, action, outcome) "
+                "VALUES (?, ?, 'user', 'owner', 'user.created', 'success')",
+                ((f"{i:032x}", base_us + i) for i in range(5_000)),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        await _run_synchronized_pair(
+            lambda: prune_auth_row_caps(
+                writers, audit_max_rows=1_000, batch_size=500, batch_pause_s=0.0
+            )
+        )
+        con = sqlite3.connect(db_path)
+        try:
+            op_count, op_min, op_max = con.execute(
+                "SELECT COUNT(*), MIN(id), MAX(id) FROM audit_log WHERE action = 'user.created'"
+            ).fetchone()
+        finally:
+            con.close()
+        assert op_count == 1_000
+        assert op_min == f"{4_000:032x}"
+        assert op_max == f"{4_999:032x}"
+
+        # 2. Refusal audit_log: 1,050 rows, cap 1,000 (single-batch excess) -> exactly 1,000 remain.
+        con = sqlite3.connect(db_path)
+        try:
+            con.executemany(
+                "INSERT INTO audit_log "
+                "(id, occurred_at, actor_type, actor_name, action, outcome) "
+                "VALUES (?, ?, 'system', NULL, 'denied', 'denied')",
+                ((f"{10_000 + i:032x}", base_us + i) for i in range(1_050)),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        await _run_synchronized_pair(
+            lambda: prune_auth_row_caps(
+                writers,
+                audit_max_rows=1_000,
+                audit_refusal_max_rows=1_000,
+                batch_size=2_000,
+                batch_pause_s=0.0,
+            )
+        )
+        con = sqlite3.connect(db_path)
+        try:
+            ref_count = con.execute(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'denied'"
+            ).fetchone()[0]
+        finally:
+            con.close()
+        assert ref_count == 1_000
+
+        # 3. auth_throttle & trusted_devices: 500 rows each, cap 100 -> exactly 100 remain each.
+        pw_hash = await hash_password(f"pw-{secrets.token_hex(12)}")
+        user = User(username="overlap-owner", password_hash=pw_hash, role="admin", active=True)
+        async with write(writers) as db:
+            db.add(user)
+            await db.flush()
+            owner_id_hex = user.id.hex
+
+        con = sqlite3.connect(db_path)
+        try:
+            con.executemany(
+                "INSERT INTO auth_throttle (key_hash, scope, updated_at) VALUES (?, 'account', ?)",
+                ((f"{i:064x}", base_us + (i // 5)) for i in range(500)),
+            )
+            con.executemany(
+                "INSERT INTO trusted_devices "
+                "(token_hash, user_id, failed_attempts, created_at, expires_at) "
+                "VALUES (?, ?, 0, ?, ?)",
+                (
+                    (f"{i:064x}", owner_id_hex, base_us + (i // 5), base_us + 86_400_000_000)
+                    for i in range(500)
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        await _run_synchronized_pair(
+            lambda: prune_throttle_cap(writers, max_rows=100, batch_size=50, batch_pause_s=0.0)
+        )
+        await _run_synchronized_pair(
+            lambda: prune_trusted_devices_cap(
+                writers, max_rows=100, batch_size=50, batch_pause_s=0.0
+            )
+        )
+
+        con = sqlite3.connect(db_path)
+        try:
+            assert con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0] == 100
+            assert con.execute("SELECT COUNT(*) FROM trusted_devices").fetchone()[0] == 100
         finally:
             con.close()
 
