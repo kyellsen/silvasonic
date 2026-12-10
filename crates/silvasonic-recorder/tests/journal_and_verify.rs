@@ -1478,3 +1478,44 @@ fn r11_2b_utc_rollover_new_run_only_and_stops_at_one_file_back() {
         "R11.2: gap detection must look at most 1 file back (never 3rd file)"
     );
 }
+
+#[test]
+fn r11_3_verify_emits_single_format_mismatch_per_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("r11-3-ws");
+    setup_workspace(&ws);
+
+    let stem0 = "2026-12-09T06-30-00Z_1s_beef0001_00000000";
+    let p0 = ws.join(format!("data/raw/{stem0}.flac"));
+    write_valid_flac(&p0, 48_000, 1, 48_000, "2026-12-09T06:30:00Z");
+    append_journal_entry(
+        &ws,
+        &SegmentJournalEntry {
+            v: 1,
+            segment: stem0.to_string(),
+            run_id: "beef0001".to_string(),
+            sequence: 0,
+            started_at: "2026-12-09T06:30:00Z".to_string(),
+            clock_synced: true,
+            frames_lost_before: 0,
+            files: SegmentFiles {
+                raw: make_file_entry(&p0, 48_000, 1, 48_000),
+                processed: None,
+            },
+        },
+    )
+    .unwrap();
+
+    let report = verify_paths(OutputFormatKind::Wav, std::slice::from_ref(&ws));
+    assert!(!report.ok);
+    let fmt_errs: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|e| e.code == "format_mismatch")
+        .collect();
+    assert_eq!(
+        fmt_errs.len(),
+        1,
+        "R11.3: verify must emit exactly one format_mismatch per mismatched file, got: {fmt_errs:#?}"
+    );
+}
