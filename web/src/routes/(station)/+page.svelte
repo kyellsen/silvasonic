@@ -18,6 +18,7 @@ import { ReadPace } from "#lib/overview/refresh.ts";
 import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import TopSpecies from "#lib/overview/TopSpecies.svelte";
 import {
+  EdgeCooldown,
   hasFreshLiveState,
   hasResolvedOverviewState,
   isOverviewUnreachable,
@@ -38,6 +39,7 @@ const storage = new Query<Schemas["Storage"]>({ within: REFRESH_MS });
 const alerts = new Query<Schemas["AlertPage"]>({ within: REFRESH_MS });
 
 const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage, alerts];
+let needsLiveRecheck = false;
 
 /**
  * Reads every card: `anew` for another window (a read still under way is
@@ -45,6 +47,7 @@ const QUERIES = [summary, latest, species, timeline, heatmap, coverage, storage,
  * way is skipped, so a slow answer never piles up requests on the station).
  */
 function load(how: "anew" | "again"): void {
+  if (how === "anew") needsLiveRecheck = true;
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
@@ -161,32 +164,44 @@ $effect(() => {
   else if (anyResolved) showUnreachable = false;
 });
 
-// If every page-owned Overview query failed as unreachable while the shell's
-// live singletons still hold an unrefreshed answer from an earlier view,
-// re-verify them now so the single unreachable notice and header status dot
-// settle immediately instead of repeating per-card alerts until the next tick.
+// If every page-owned Overview query failed as unreachable after a fresh load
+// while the shell's live singletons still hold an unrefreshed answer from an
+// earlier view, re-verify them once. This effect reads only `pageUnreachable`
+// (never `station.status` or `station.sync`, which `station.refresh()` writes)
+// and enforces a minimum REFRESH_MS cooldown so it can never storm.
+const liveRecheck = new EdgeCooldown(REFRESH_MS);
 $effect(() => {
-  if (
-    !showUnreachable &&
-    pageUnreachable &&
-    liveStates.some((state) => state.kind === "ok" && state.stale === undefined)
-  ) {
-    untrack(() => {
-      void station.refresh();
-    });
-  }
+  const active = pageUnreachable;
+  untrack(() => {
+    const hasUnverifiedLive =
+      (station.status.state.kind === "ok" && station.status.state.stale === undefined) ||
+      (station.sync.state.kind === "ok" && station.sync.state.stale === undefined);
+    if (
+      !liveRecheck.trigger(
+        active,
+        Date.now(),
+        needsLiveRecheck && !showUnreachable && hasUnverifiedLive,
+      )
+    ) {
+      return;
+    }
+    needsLiveRecheck = false;
+    void station.refresh();
+  });
 });
 
-// If the shell's live singletons hear from the station again while Overview is
-// unreachable (e.g. out-of-phase 30 s timers after navigating from another
-// page), retry Overview's own queries immediately while keeping the single
-// unreachable notice up until they answer.
+// If the shell's live singletons transition from not-ok to ok while Overview
+// is unreachable (e.g. out-of-phase 30 s timers after navigating from another
+// page), retry Overview's own queries once. This effect reads only
+// `liveRecovered` (never `pageStates` or `showUnreachable`, which `load`
+// writes) and enforces a minimum REFRESH_MS cooldown.
+const recoveryRetry = new EdgeCooldown(REFRESH_MS);
 $effect(() => {
-  if (showUnreachable && liveRecovered) {
-    untrack(() => {
-      load("again");
-    });
-  }
+  const recovered = liveRecovered;
+  untrack(() => {
+    if (!recoveryRetry.trigger(recovered, Date.now(), showUnreachable)) return;
+    load("again");
+  });
 });
 
 // Keep storage and open alerts refreshed alongside live status so stale
