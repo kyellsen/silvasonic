@@ -25,6 +25,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -39,6 +40,17 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ARCH_TO_TARGET: dict[str, str] = {
     "arm64": "aarch64",
     "amd64": "x86_64",
+}
+
+#: Tarball architecture token -> expected 64-bit ELF ``e_machine`` value.
+_ARCH_TO_ELF_MACHINE: dict[str, int] = {
+    "amd64": 62,
+    "arm64": 183,
+}
+
+_ELF_MACHINE_NAMES: dict[int, str] = {
+    62: "x86_64 (EM_X86_64)",
+    183: "aarch64 (EM_AARCH64)",
 }
 
 #: Host ``platform.machine()`` -> tarball architecture token.
@@ -272,8 +284,48 @@ def check_debian13_abi_outputs(readelf_d: str, readelf_v: str, ldd_out: str) -> 
     return errors
 
 
-def verify_debian13_abi(binary_path: Path) -> None:
+def verify_binary_architecture(binary_path: Path, arch: str, *, require_elf: bool = False) -> None:
+    """Verify an ELF binary's class and ``e_machine`` match ``arch`` (``amd64`` / ``arm64``).
+
+    Non-ELF script fakes (used in unit tests) are permitted when ``require_elf=False``.
+    """
+    if arch not in _ARCH_TO_ELF_MACHINE:
+        expected = sorted(_ARCH_TO_ELF_MACHINE)
+        raise ReleaseBuildError(f"unsupported arch {arch!r}; expected one of {expected}")
+    with binary_path.open("rb") as fh:
+        header = fh.read(20)
+    is_valid_elf = (
+        len(header) >= 20
+        and header[:4] == b"\x7fELF"
+        and header[4] in (1, 2)
+        and header[5] in (1, 2)
+        and header[6] == 1
+    )
+    if not is_valid_elf:
+        if require_elf:
+            raise ReleaseBuildError(
+                f"binary {binary_path} is not a valid ELF executable for architecture {arch!r}"
+            )
+        return
+    ei_class = header[4]
+    ei_data = header[5]
+    fmt = "<H" if ei_data == 1 else ">H"
+    e_machine = struct.unpack_from(fmt, header, 18)[0]
+    expected_machine = _ARCH_TO_ELF_MACHINE[arch]
+    if ei_class != 2 or e_machine != expected_machine:
+        actual_label = _ELF_MACHINE_NAMES.get(e_machine, f"e_machine={e_machine}")
+        expected_label = _ELF_MACHINE_NAMES[expected_machine]
+        raise ReleaseBuildError(
+            f"binary architecture mismatch for {binary_path}: "
+            f"ELF class={32 if ei_class == 1 else 64}-bit {actual_label}, "
+            f"expected 64-bit {expected_label} for --arch {arch!r}"
+        )
+
+
+def verify_debian13_abi(binary_path: Path, *, expected_arch: str | None = None) -> None:
     """Run ``readelf`` and ``ldd`` on ``binary_path`` and raise on Debian 13 ABI mismatches."""
+    if expected_arch is not None:
+        verify_binary_architecture(binary_path, expected_arch, require_elf=True)
     readelf = shutil.which("readelf")
     ldd = shutil.which("ldd")
     if readelf is None or ldd is None:
@@ -327,12 +379,20 @@ def build_recorder_binary(
     *,
     repo_root: Path,
     release_id: str,
+    arch: str | None = None,
     offline: bool = False,
     jobs: int | None = None,
     cargo_home: Path | None = None,
     target_dir: Path | None = None,
 ) -> Path:
     """Compile the release ``silvasonic-recorder`` binary with ``SILVASONIC_RELEASE_VERSION``."""
+    if arch is not None:
+        host_arch = _default_arch()
+        if arch != host_arch:
+            raise ReleaseBuildError(
+                f"cannot natively compile for --arch {arch!r} on host architecture "
+                f"{host_arch!r}; build on a matching host or pass --binary <path>"
+            )
     env = dict(os.environ)
     env["SILVASONIC_RELEASE_VERSION"] = release_id
     path_val = _append_existing_dirs(
@@ -443,6 +503,7 @@ def package_release(
         raise ReleaseBuildError(f"unsupported arch {arch!r}; expected one of {expected}")
     if not binary_path.is_file():
         raise ReleaseBuildError(f"release binary is missing: {binary_path}")
+    verify_binary_architecture(binary_path, arch, require_elf=False)
 
     version = read_workspace_version(repo_root)
     full_commit = resolve_commit(repo_root, commit)
@@ -639,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
             binary_path = build_recorder_binary(
                 repo_root=PROJECT_ROOT,
                 release_id=release_id,
+                arch=arch,
                 offline=args.offline,
                 jobs=args.jobs,
                 cargo_home=args.cargo_home,
@@ -646,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.verify_debian13_abi:
-            verify_debian13_abi(binary_path)
+            verify_debian13_abi(binary_path, expected_arch=arch)
 
         required: tuple[str, ...] = (
             (
