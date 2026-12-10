@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -377,39 +378,61 @@ pub fn process_file(
 pub fn run_cli<I, S, W, E>(args: I, out: &mut W, err: &mut E) -> ExitCode
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
     W: Write,
     E: Write,
 {
     let mut min_frequency_hz = DEFAULT_MIN_FREQUENCY_HZ;
     let mut threshold_db = DEFAULT_THRESHOLD_DB;
     let mut files: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
 
     let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_ref() {
+    while let Some(raw_arg) = iter.next() {
+        let Some(arg) = raw_arg.as_ref().to_str() else {
+            let _ = writeln!(err, "invalid argument: non-UTF-8 bytes are not supported");
+            return ExitCode::FAILURE;
+        };
+
+        if after_double_dash {
+            files.push(arg.to_string());
+            continue;
+        }
+
+        match arg {
+            "--" => {
+                after_double_dash = true;
+            }
             "--min-frequency-hz" => {
-                let Some(val) = iter.next() else {
+                let Some(raw_val) = iter.next() else {
                     let _ = writeln!(err, "missing value for --min-frequency-hz");
                     return ExitCode::FAILURE;
                 };
-                match val.as_ref().parse::<f64>() {
+                let Some(val) = raw_val.as_ref().to_str() else {
+                    let _ = writeln!(err, "invalid argument: non-UTF-8 bytes are not supported");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<f64>() {
                     Ok(v) if v.is_finite() => min_frequency_hz = v,
                     _ => {
-                        let _ = writeln!(err, "invalid --min-frequency-hz: {}", val.as_ref());
+                        let _ = writeln!(err, "invalid --min-frequency-hz: {val}");
                         return ExitCode::FAILURE;
                     }
                 }
             }
             "--threshold-db" => {
-                let Some(val) = iter.next() else {
+                let Some(raw_val) = iter.next() else {
                     let _ = writeln!(err, "missing value for --threshold-db");
                     return ExitCode::FAILURE;
                 };
-                match val.as_ref().parse::<f64>() {
+                let Some(val) = raw_val.as_ref().to_str() else {
+                    let _ = writeln!(err, "invalid argument: non-UTF-8 bytes are not supported");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<f64>() {
                     Ok(v) if v.is_finite() => threshold_db = v,
                     _ => {
-                        let _ = writeln!(err, "invalid --threshold-db: {}", val.as_ref());
+                        let _ = writeln!(err, "invalid --threshold-db: {val}");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -417,9 +440,13 @@ where
             "--help" | "-h" => {
                 let _ = writeln!(
                     err,
-                    "Usage: segment [--min-frequency-hz <Hz>] [--threshold-db <dB>] <file.wav> [...]"
+                    "Usage: segment [--min-frequency-hz <Hz>] [--threshold-db <dB>] [--] <file.wav> [...]"
                 );
                 return ExitCode::SUCCESS;
+            }
+            opt if opt.starts_with('-') => {
+                let _ = writeln!(err, "unrecognized option: {opt}");
+                return ExitCode::FAILURE;
             }
             other => files.push(other.to_string()),
         }
@@ -428,7 +455,7 @@ where
     if files.is_empty() {
         let _ = writeln!(
             err,
-            "Usage: segment [--min-frequency-hz <Hz>] [--threshold-db <dB>] <file.wav> [...]"
+            "Usage: segment [--min-frequency-hz <Hz>] [--threshold-db <dB>] [--] <file.wav> [...]"
         );
         return ExitCode::FAILURE;
     }
@@ -453,5 +480,5 @@ where
 fn main() -> ExitCode {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_cli(env::args().skip(1), &mut stdout, &mut stderr)
+    run_cli(env::args_os().skip(1), &mut stdout, &mut stderr)
 }
