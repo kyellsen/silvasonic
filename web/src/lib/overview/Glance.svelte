@@ -10,7 +10,7 @@ import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { reportedLabel, retentionLabel, syncStateLabel } from "#lib/labels.ts";
+import { reportedLabel, retentionLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
@@ -22,6 +22,7 @@ import {
   type TileState,
   uploadTileState,
 } from "./tile-states.ts";
+import { uploadTileText } from "./upload.ts";
 
 let {
   summary,
@@ -86,21 +87,15 @@ function uploadBadge(
 ): { state: TileState; label: string } | undefined {
   if (query.kind === "loading") return undefined;
   const state = uploadTileState(query);
-  if (query.kind === "ok" && !query.stale) {
-    const { state: syncState, pending_count } = query.data;
-    if (syncState === "idle" && pending_count !== null && pending_count > 0) {
-      return { state, label: m.overview_upload_waiting() };
-    }
-    if (syncState === "waiting_for_window") {
-      return { state, label: m.overview_upload_window() };
-    }
-    return { state, label: syncStateLabel(syncState) };
+  if (query.kind === "ok") {
+    const view = uploadTileText(query.data, {
+      locale: i18n.locale,
+      now: range.now,
+      stale: query.stale !== undefined,
+    });
+    return { state, label: view.badge };
   }
-  return {
-    state,
-    label:
-      query.kind === "ok" && query.stale ? m.overview_state_stale() : m.overview_state_unknown(),
-  };
+  return { state, label: m.overview_state_unknown() };
 }
 
 let recordingStatus = $derived(recordingBadge(station.status.state));
@@ -195,36 +190,16 @@ let uploadStatus = $derived(uploadBadge(station.sync.state));
         unavailable={{ title: m.sync_unavailable_title(), text: m.sync_unavailable_text() }}
       >
         {#snippet children(data, stale)}
-          {#if data.pending_count !== null}
-            <p class={NOW_NUMBER}>{formatNumber(data.pending_count, i18n.locale)}</p>
+          {@const view = uploadTileText(data, {
+            locale: i18n.locale,
+            now: range.now,
+            stale: stale !== null,
+          })}
+          <p class={NOW_NUMBER}>{view.value}</p>
+          {#if view.detail || view.lastSuccess}
             <div class={NOW_LINES}>
-              <p class={NOW_SUB}>
-                {reportedLabel(`${m.sync_pending()} · ${syncStateLabel(data.state)}`, stale !== null)}
-              </p>
-              {#if data.last_success_at}
-                <p class={NOW_SUB}>
-                  {m.sync_last_success()}: {formatRelative(
-                    new Date(data.last_success_at),
-                    range.now,
-                    i18n.locale,
-                  )}
-                </p>
-              {/if}
-            </div>
-          {:else}
-            <!-- No archive is set up, so nothing waits for one (`target_state`). -->
-            <p class={NOW_NUMBER}>{syncStateLabel(data.state)}</p>
-            <div class={NOW_LINES}>
-              {#if stale}<p class={NOW_SUB}>{reportedLabel(m.status_upload(), true)}</p>{/if}
-              {#if data.last_success_at}
-                <p class={NOW_SUB}>
-                  {m.sync_last_success()}: {formatRelative(
-                    new Date(data.last_success_at),
-                    range.now,
-                    i18n.locale,
-                  )}
-                </p>
-              {/if}
+              {#if view.detail}<p class={NOW_SUB}>{view.detail}</p>{/if}
+              {#if view.lastSuccess}<p class={NOW_SUB}>{view.lastSuccess}</p>{/if}
             </div>
           {/if}
         {/snippet}
