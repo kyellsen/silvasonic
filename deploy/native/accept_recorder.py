@@ -1794,6 +1794,21 @@ def _run_fault_config_change(
     orig_rev = int(original_doc["revision"])
     bumped_rev = orig_rev + 1
     issues: list[str] = []
+    written = False
+    restored_file = False
+
+    handled_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        raise _FaultInterrupted(signum)
+
+    interrupted_signum: int | None = None
+    if is_main_thread:
+        for sig in handled_signals:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
 
     try:
         updated = dict(original_doc)
@@ -1803,6 +1818,7 @@ def _run_fault_config_change(
             json.dumps(updated, indent=2) + "\n",
             data_root_dir=target.data_root_dir,
         )
+        written = True
 
         deadline = time.monotonic() + timeout_s
         applied = False
@@ -1823,8 +1839,25 @@ def _run_fault_config_change(
 
         if not applied:
             issues.append(f"config revision {bumped_rev} not applied within {timeout_s:.1f}s")
+    except _FaultInterrupted as exc:
+        interrupted_signum = exc.signum
     finally:
-        _atomic_write_text(target.config_path, original_text, data_root_dir=target.data_root_dir)
+        if is_main_thread:
+            for sig in handled_signals:
+                signal.signal(sig, signal.SIG_IGN)
+        try:
+            if written and not restored_file:
+                _atomic_write_text(
+                    target.config_path, original_text, data_root_dir=target.data_root_dir
+                )
+                restored_file = True
+        finally:
+            if is_main_thread:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
+
+    if interrupted_signum is not None:
+        raise SystemExit(128 + interrupted_signum)
 
     # Wait for restored original revision to take effect.
     deadline = time.monotonic() + timeout_s
@@ -1982,6 +2015,20 @@ def _run_fault_usb_unbind(
     bind_path = _under_root(root, "/sys/bus/usb/drivers/usb/bind")
     issues: list[str] = []
     unbound = False
+    rebound = False
+
+    handled_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        raise _FaultInterrupted(signum)
+
+    interrupted_signum: int | None = None
+    if is_main_thread:
+        for sig in handled_signals:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
 
     try:
         try:
@@ -2008,12 +2055,28 @@ def _run_fault_usb_unbind(
                 issues.append(
                     f"recorder did not enter standby(device_missing) within {timeout_s:.1f}s"
                 )
+    except _FaultInterrupted as exc:
+        interrupted_signum = exc.signum
     finally:
-        if unbound:
-            try:
-                bind_path.write_text(usb_device, encoding="utf-8")
-            except OSError as exc:
-                issues.append(f"failed to rebind USB device {usb_device!r} at {bind_path}: {exc}")
+        if is_main_thread:
+            for sig in handled_signals:
+                signal.signal(sig, signal.SIG_IGN)
+        try:
+            if unbound and not rebound:
+                try:
+                    bind_path.write_text(usb_device, encoding="utf-8")
+                    rebound = True
+                except OSError as exc:
+                    issues.append(
+                        f"failed to rebind USB device {usb_device!r} at {bind_path}: {exc}"
+                    )
+        finally:
+            if is_main_thread:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
+
+    if interrupted_signum is not None:
+        raise SystemExit(128 + interrupted_signum)
 
     if unbound:
         deadline = time.monotonic() + timeout_s
