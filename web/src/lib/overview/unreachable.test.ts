@@ -1,12 +1,30 @@
 import { describe, expect, it } from "vitest";
 import type { QueryState } from "#lib/api/query.svelte.ts";
-import { isOverviewUnreachable } from "./unreachable.ts";
+import { hasResolvedOverviewState, isOverviewUnreachable } from "./unreachable.ts";
 
 const OK: QueryState<number> = { kind: "ok", data: 1 };
 const STALE_OK: QueryState<number> = {
   kind: "ok",
   data: 1,
   stale: { asOf: new Date("2026-12-05T18:49:00Z"), reason: { kind: "unreachable" } },
+};
+const STALE_PROBLEM_OK: QueryState<number> = {
+  kind: "ok",
+  data: 1,
+  stale: {
+    asOf: new Date("2026-12-05T18:49:00Z"),
+    reason: {
+      kind: "problem",
+      problem: {
+        title: "Internal Server Error",
+        status: 500,
+        code: "internal_error",
+        detail: null,
+        request_id: null,
+        extra: {},
+      },
+    },
+  },
 };
 const UNREACHABLE: QueryState<number> = { kind: "unreachable" };
 const UNAVAILABLE: QueryState<number> = { kind: "unavailable" };
@@ -46,5 +64,36 @@ describe("isOverviewUnreachable", () => {
   it("is false for empty lists or unavailable-only lists", () => {
     expect(isOverviewUnreachable([])).toBe(false);
     expect(isOverviewUnreachable([UNAVAILABLE, UNAVAILABLE])).toBe(false);
+  });
+
+  it("treats stale-unreachable live singleton states as unreachable when all page queries are unreachable", () => {
+    expect(isOverviewUnreachable([UNREACHABLE, UNAVAILABLE], [STALE_OK, STALE_OK])).toBe(true);
+    expect(isOverviewUnreachable([UNREACHABLE, UNREACHABLE], [STALE_OK, UNAVAILABLE])).toBe(true);
+    expect(isOverviewUnreachable([UNREACHABLE, UNREACHABLE], [OK, STALE_OK])).toBe(false);
+    expect(isOverviewUnreachable([UNREACHABLE, UNREACHABLE], [STALE_PROBLEM_OK, STALE_OK])).toBe(
+      false,
+    );
+    expect(isOverviewUnreachable([UNREACHABLE, UNREACHABLE], [PROBLEM, STALE_OK])).toBe(false);
+    expect(isOverviewUnreachable([UNREACHABLE, UNREACHABLE], [LOADING, STALE_OK])).toBe(false);
+  });
+});
+
+describe("hasResolvedOverviewState", () => {
+  it("is true when any page query is ok or problem", () => {
+    expect(hasResolvedOverviewState([OK, LOADING], [STALE_OK])).toBe(true);
+    expect(hasResolvedOverviewState([PROBLEM, LOADING], [STALE_OK])).toBe(true);
+  });
+
+  it("is false when page queries are loading or unreachable and live queries are stale-unreachable", () => {
+    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [STALE_OK, STALE_OK])).toBe(false);
+    expect(hasResolvedOverviewState([UNREACHABLE, UNAVAILABLE], [UNREACHABLE, UNAVAILABLE])).toBe(
+      false,
+    );
+  });
+
+  it("is true when a live singleton query has a fresh ok or problem state", () => {
+    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [OK, STALE_OK])).toBe(true);
+    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [PROBLEM, STALE_OK])).toBe(true);
+    expect(hasResolvedOverviewState([LOADING, UNREACHABLE], [STALE_PROBLEM_OK])).toBe(true);
   });
 });
