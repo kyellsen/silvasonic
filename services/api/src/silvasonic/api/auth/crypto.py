@@ -24,6 +24,8 @@ import hmac
 import secrets
 import threading
 import weakref
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 
 from argon2 import PasswordHasher, Type
@@ -164,6 +166,38 @@ def _loop_semaphore() -> asyncio.Semaphore:
     return semaphore
 
 
+@cache
+def _argon2_executor() -> ThreadPoolExecutor:
+    """Dedicated single-thread executor so Argon2id never occupies the default pool."""
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="silvasonic-argon2")
+
+
+async def _run_argon2[T](func: Callable[..., T], *args: object) -> T:
+    """Run one Argon2id operation on the dedicated single-thread executor behind a semaphore of 1.
+
+    A caller cancelled while waiting on the semaphore exits before submitting any
+    work.  A caller cancelled after submission keeps the semaphore held until the
+    in-flight worker thread finishes, then propagates ``CancelledError``.
+    """
+    loop = asyncio.get_running_loop()
+    async with _loop_semaphore():
+        fut: asyncio.Future[T] = loop.run_in_executor(_argon2_executor(), func, *args)
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if fut.done() and not fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    fut.result()
+            raise
+
+
 def hash_password_sync(password: str) -> str:
     """Hash *password* with Argon2id synchronously (for CLI tools without an event loop)."""
     with _ARGON2_THREAD_LOCK:
@@ -193,20 +227,17 @@ def _verify_dummy_password_sync(password: str) -> None:
 
 async def hash_password(password: str) -> str:
     """Hash *password* with Argon2id off the event loop behind a semaphore of 1."""
-    async with _loop_semaphore():
-        return await asyncio.to_thread(hash_password_sync, password)
+    return await _run_argon2(hash_password_sync, password)
 
 
 async def verify_password(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* off the event loop."""
-    async with _loop_semaphore():
-        return await asyncio.to_thread(verify_password_sync, password_hash, password)
+    return await _run_argon2(verify_password_sync, password_hash, password)
 
 
 async def verify_dummy_password(password: str) -> None:
     """Run one off-loop Argon2id verification against a dummy hash for timing parity."""
-    async with _loop_semaphore():
-        await asyncio.to_thread(_verify_dummy_password_sync, password)
+    await _run_argon2(_verify_dummy_password_sync, password)
 
 
 def needs_rehash(password_hash: str) -> bool:
