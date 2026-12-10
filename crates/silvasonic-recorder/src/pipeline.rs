@@ -28,20 +28,22 @@ use crate::wav::WavWriter;
 const REANCHOR_DRIFT_THRESHOLD_S: i64 = 2;
 
 /// Shared per-sequence segment metadata registry ensuring `raw` and `processed`
-/// streams always receive identical timestamps and `_unsynced` flags, while
-/// re-anchoring cleanly on NTP sync transitions, XRUN/overrun gaps, or wall drift.
+/// streams always receive identical microsecond-precision timestamps and
+/// `_unsynced` flags, anchoring lazily when the first audio frames arrive (C-6)
+/// and re-anchoring on NTP sync transitions, XRUN/overrun gaps, or wall drift
+/// `>= REANCHOR_DRIFT_THRESHOLD_S` (2 s).
 pub struct SegmentMetaRegistry {
-    anchor_unix_secs: i64,
+    anchor: Option<(i64, u32)>,
     anchor_seq: u64,
     last_synced: bool,
     fast_mock: bool,
-    by_seq: HashMap<u64, (i64, bool)>,
+    by_seq: HashMap<u64, (i64, u32, bool)>,
 }
 
 impl SegmentMetaRegistry {
     pub fn new(anchor_unix_secs: i64, initial_synced: bool, fast_mock: bool) -> Self {
         Self {
-            anchor_unix_secs,
+            anchor: Some((anchor_unix_secs, 0)),
             anchor_seq: 0,
             last_synced: initial_synced,
             fast_mock,
@@ -49,13 +51,105 @@ impl SegmentMetaRegistry {
         }
     }
 
-    /// Resolve `(start_unix_secs, clock_synced)` for `seq`.
+    /// Create a registry whose first anchor is deferred until the first audio
+    /// frames arrive at the writer (`wall_now - buffered_s`, C-6).
+    pub fn new_deferred(fast_mock: bool) -> Self {
+        Self {
+            anchor: None,
+            anchor_seq: 0,
+            last_synced: false,
+            fast_mock,
+            by_seq: HashMap::new(),
+        }
+    }
+
+    /// Resolve `(start_unix_secs, start_micros, clock_synced)` for `seq`.
     ///
     /// - Returns the cached value if the sibling stream already opened `seq`.
-    /// - Re-anchors to `wall_now_secs - buffered_s` on `false -> true` NTP sync
+    /// - When deferred (`anchor == None`), anchors cleanly to `wall_now - buffered_s`
+    ///   at first-frame arrival without logging a bogus drift re-anchor.
+    /// - Re-anchors to `wall_now - buffered_s` on `false -> true` NTP sync
     ///   transition so synced filenames never inherit stale pre-NTP boot times.
     /// - In real-time mode (`!fast_mock`), re-anchors after an XRUN/ring-drop gap
-    ///   or when capture-time drift exceeds `REANCHOR_DRIFT_THRESHOLD_S`.
+    ///   or when capture-time drift reaches `REANCHOR_DRIFT_THRESHOLD_S` (2 s).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_precise(
+        &mut self,
+        seq: u64,
+        segment_duration_s: u32,
+        wall_now_secs: i64,
+        wall_now_micros: u32,
+        buffered_s: f64,
+        clock_synced: bool,
+        gap_occurred: bool,
+    ) -> (i64, u32, bool) {
+        if let Some(&cached) = self.by_seq.get(&seq) {
+            return cached;
+        }
+
+        let wall_us =
+            i128::from(wall_now_secs) * 1_000_000 + i128::from(wall_now_micros.min(999_999));
+        let buf_us = (buffered_s.max(0.0) * 1_000_000.0).round() as i128;
+        let cap_us = wall_us - buf_us;
+        let cap_secs = cap_us.div_euclid(1_000_000) as i64;
+        let cap_micros = cap_us.rem_euclid(1_000_000) as u32;
+
+        let (seg_secs, seg_micros) = match self.anchor {
+            None => {
+                self.anchor = Some((cap_secs, cap_micros));
+                self.anchor_seq = seq;
+                (cap_secs, cap_micros)
+            }
+            Some((anchor_secs, anchor_micros)) => {
+                let nominal_secs = anchor_secs
+                    + (seq as i64 - self.anchor_seq as i64) * i64::from(segment_duration_s);
+                let nominal_us = i128::from(nominal_secs) * 1_000_000 + i128::from(anchor_micros);
+                let drift_us = cap_us - nominal_us;
+
+                let ntp_just_synced = !self.last_synced && clock_synced;
+                let drift_exceeded = !self.fast_mock
+                    && drift_us.abs() >= i128::from(REANCHOR_DRIFT_THRESHOLD_S) * 1_000_000;
+                let gap_reanchor = !self.fast_mock && gap_occurred;
+
+                if ntp_just_synced || gap_reanchor || drift_exceeded {
+                    let reason = if ntp_just_synced {
+                        "ntp_synced"
+                    } else if gap_reanchor {
+                        "audio_gap"
+                    } else {
+                        "wall_drift"
+                    };
+                    let drift_s = ((drift_us as f64 / 1_000_000.0) * 1000.0).round() / 1000.0;
+                    logging::info(
+                        "clock.reanchored",
+                        &[
+                            ("reason", json!(reason)),
+                            ("seq", json!(seq)),
+                            ("nominal_unix_s", json!(nominal_secs)),
+                            ("reanchored_unix_s", json!(cap_secs)),
+                            ("drift_s", json!(drift_s)),
+                        ],
+                    );
+                    self.anchor = Some((cap_secs, cap_micros));
+                    self.anchor_seq = seq;
+                    (cap_secs, cap_micros)
+                } else {
+                    (nominal_secs, anchor_micros)
+                }
+            }
+        };
+
+        self.last_synced = clock_synced;
+        self.by_seq
+            .insert(seq, (seg_secs, seg_micros, clock_synced));
+        if self.by_seq.len() > 64 {
+            let cutoff = seq.saturating_sub(16);
+            self.by_seq.retain(|&k, _| k >= cutoff);
+        }
+        (seg_secs, seg_micros, clock_synced)
+    }
+
+    /// Resolve whole-second `(start_unix_secs, clock_synced)` for `seq`.
     pub fn resolve(
         &mut self,
         seq: u64,
@@ -65,51 +159,16 @@ impl SegmentMetaRegistry {
         clock_synced: bool,
         gap_occurred: bool,
     ) -> (i64, bool) {
-        if let Some(&cached) = self.by_seq.get(&seq) {
-            return cached;
-        }
-
-        let nominal = self.anchor_unix_secs
-            + (seq as i64 - self.anchor_seq as i64) * i64::from(segment_duration_s);
-        let capture_now = (wall_now_secs as f64 - buffered_s.max(0.0)).round() as i64;
-
-        let ntp_just_synced = !self.last_synced && clock_synced;
-        let drift_exceeded =
-            !self.fast_mock && (capture_now - nominal).abs() >= REANCHOR_DRIFT_THRESHOLD_S;
-        let gap_reanchor = !self.fast_mock && gap_occurred;
-
-        let seg_start = if ntp_just_synced || gap_reanchor || drift_exceeded {
-            let reason = if ntp_just_synced {
-                "ntp_synced"
-            } else if gap_reanchor {
-                "audio_gap"
-            } else {
-                "wall_drift"
-            };
-            logging::info(
-                "clock.reanchored",
-                &[
-                    ("reason", json!(reason)),
-                    ("seq", json!(seq)),
-                    ("nominal_unix_s", json!(nominal)),
-                    ("reanchored_unix_s", json!(capture_now)),
-                    ("drift_s", json!(capture_now - nominal)),
-                ],
-            );
-            self.anchor_unix_secs = capture_now;
-            self.anchor_seq = seq;
-            capture_now
-        } else {
-            nominal
-        };
-
-        self.last_synced = clock_synced;
-        self.by_seq.insert(seq, (seg_start, clock_synced));
-        if self.by_seq.len() > 64 {
-            let cutoff = seq.saturating_sub(16);
-            self.by_seq.retain(|&k, _| k >= cutoff);
-        }
-        (seg_start, clock_synced)
+        let (secs, _micros, synced) = self.resolve_precise(
+            seq,
+            segment_duration_s,
+            wall_now_secs,
+            0,
+            buffered_s,
+            clock_synced,
+            gap_occurred,
+        );
+        (secs, synced)
     }
 }
 
@@ -283,21 +342,22 @@ impl StreamWriter {
     }
 
     fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), String> {
-        let (wall_now, _) = now_utc_parts();
+        let (wall_now_secs, wall_now_micros) = now_utc_parts();
         let clock_synced = is_clock_synced();
-        let (seg_start, synced) = {
+        let (seg_start_secs, seg_start_micros, synced) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.resolve(
+            reg.resolve_precise(
                 self.seq,
                 self.segment_duration_s,
-                wall_now,
+                wall_now_secs,
+                wall_now_micros,
                 buffered_s,
                 clock_synced,
                 gap_occurred,
             )
         };
         let final_name = build_segment_filename(
-            seg_start,
+            seg_start_secs,
             self.segment_duration_s,
             &self.run_id,
             self.seq,
@@ -313,7 +373,7 @@ impl StreamWriter {
         let encoder = match self.output_format {
             OutputFormat::Flac => {
                 let seq_str = self.seq.to_string();
-                let started_str = format_rfc3339(seg_start, 0);
+                let started_str = format_rfc3339(seg_start_secs, seg_start_micros);
                 let synced_str = if synced { "true" } else { "false" };
                 let recorder_tag = format!("silvasonic-recorder/{}", env!("CARGO_PKG_VERSION"));
                 let tags = [
@@ -569,8 +629,6 @@ pub fn run_pipeline_once_with_hooks(
     injected_xruns: &[InjectedXrun],
 ) -> Result<(), String> {
     let run_id = generate_run_id();
-    let (anchor_unix_secs, _) = now_utc_parts();
-    let initial_synced = is_clock_synced();
     let epoch = Instant::now();
     let last_promo = Arc::new(LastPromoTracker::default());
     let run_stop = Arc::new(AtomicBool::new(false));
@@ -659,8 +717,7 @@ pub fn run_pipeline_once_with_hooks(
                 &writer_cfg,
                 consumer,
                 writer_run_id,
-                anchor_unix_secs,
-                initial_synced,
+                None,
                 epoch,
                 &writer_stats,
                 &writer_health,
@@ -859,8 +916,7 @@ fn run_writer_loop(
     cfg: &RecorderConfig,
     mut consumer: SampleConsumer,
     run_id: String,
-    anchor_unix_secs: i64,
-    initial_synced: bool,
+    initial_anchor: Option<(i64, bool)>,
     epoch: Instant,
     stats: &RecordingStats,
     health: &HealthState,
@@ -871,11 +927,12 @@ fn run_writer_loop(
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
     let samples_per_sec = f64::from(cfg.sample_rate_hz) * (cap_ch as f64);
-    let registry = Arc::new(Mutex::new(SegmentMetaRegistry::new(
-        anchor_unix_secs,
-        initial_synced,
-        cfg.fast_mock,
-    )));
+    let registry = Arc::new(Mutex::new(match initial_anchor {
+        Some((anchor_unix_secs, initial_synced)) => {
+            SegmentMetaRegistry::new(anchor_unix_secs, initial_synced, cfg.fast_mock)
+        }
+        None => SegmentMetaRegistry::new_deferred(cfg.fast_mock),
+    }));
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);
     let proc_fault = fault.filter(|f| f.stream == "processed").map(|f| f.kind);
@@ -1329,8 +1386,7 @@ mod tests {
             &cfg,
             cons,
             "1a2b3c4d".to_string(),
-            1_765_310_400,
-            true,
+            Some((1_765_310_400, true)),
             Instant::now(),
             &stats,
             &health,
@@ -1545,8 +1601,7 @@ mod tests {
             &cfg,
             cons,
             "1a2b3c4d".to_string(),
-            1_765_310_400,
-            true,
+            Some((1_765_310_400, true)),
             Instant::now(),
             &stats,
             &health,
@@ -1665,8 +1720,7 @@ mod tests {
                 &cfg_w,
                 cons,
                 "f1000001".to_string(),
-                1_765_310_400,
-                true,
+                Some((1_765_310_400, true)),
                 Instant::now(),
                 &stats_w,
                 &health_w,
@@ -1784,8 +1838,7 @@ mod tests {
                 &cfg_w,
                 cons,
                 "f2000001".to_string(),
-                1_765_310_400,
-                true,
+                Some((1_765_310_400, true)),
                 Instant::now(),
                 &stats_w,
                 &health_w,
@@ -1972,6 +2025,108 @@ mod tests {
         assert!(
             saw_subsecond,
             "SILVASONIC_STARTED_AT must preserve real clock microsecond precision instead of hardcoded .000000Z"
+        );
+    }
+
+    #[test]
+    fn c6_deferred_first_frame_anchor_uses_arrival_minus_buffered() {
+        // 1. Unit check on `SegmentMetaRegistry::new_deferred`: first frames arrive at
+        //    1_700_000_005.250000Z with 0.500 s buffered -> anchored cleanly at
+        //    1_700_000_004.750000Z, preserving microsecond fraction on subsequent segments.
+        let mut reg = SegmentMetaRegistry::new_deferred(false);
+        assert_eq!(
+            reg.resolve_precise(0, 10, 1_700_000_005, 250_000, 0.5, true, false),
+            (1_700_000_004, 750_000, true)
+        );
+        // Sibling stream sees exact cached microsecond start time.
+        assert_eq!(
+            reg.resolve_precise(0, 10, 1_700_000_006, 999_000, 0.1, true, false),
+            (1_700_000_004, 750_000, true)
+        );
+        // Drift < 2.0 s keeps nominal microsecond anchor.
+        assert_eq!(
+            reg.resolve_precise(1, 10, 1_700_000_016, 0, 0.0, true, false),
+            (1_700_000_014, 750_000, true)
+        );
+        // Drift >= 2.0 s re-anchors cleanly with exact microsecond precision.
+        assert_eq!(
+            reg.resolve_precise(2, 10, 1_700_000_027, 123_456, 0.0, true, false),
+            (1_700_000_027, 123_456, true)
+        );
+
+        // 2. End-to-end delayed first-frame arrival on `run_writer_loop(..., None, ...)`:
+        //    start writer BEFORE audio arrives, wait 1.1 s (simulating slow ALSA open),
+        //    then push 0.25 s of audio. Segment 0 must anchor to arrival - buffered_s
+        //    (after the delay), NOT to writer startup time.
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let cfg = RecorderConfig {
+            workspace: tmp.path().to_path_buf(),
+            sample_rate_hz: 48_000,
+            capture_channels: 1,
+            output_channels: 1,
+            segment_duration_s: 2,
+            raw_enabled: true,
+            processed_enabled: false,
+            fast_mock: false,
+            ..Default::default()
+        };
+        let (mut prod, cons) = create_sample_ring_with_stride(SampleFormat::S16LE, 96_000, 1);
+        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+        let health = HealthState::new_from_config(&cfg);
+        let last_promo = Arc::new(LastPromoTracker::default());
+        let counters = Arc::new(CaptureCounters::default());
+
+        let (pre_open_s, pre_open_us) = now_utc_parts();
+        let pre_open = (pre_open_s as f64) + f64::from(pre_open_us) / 1_000_000.0;
+
+        let cfg_w = cfg.clone();
+        let stats_w = Arc::clone(&stats);
+        let health_w = Arc::clone(&health);
+        let last_promo_w = Arc::clone(&last_promo);
+        let counters_w = Arc::clone(&counters);
+        let writer = thread::spawn(move || {
+            run_writer_loop(
+                &cfg_w,
+                cons,
+                "c6000001".to_string(),
+                None,
+                Instant::now(),
+                &stats_w,
+                &health_w,
+                &last_promo_w,
+                &counters_w,
+                None,
+            )
+        });
+
+        thread::sleep(Duration::from_millis(1100));
+        let (arrival_s, arrival_us) = now_utc_parts();
+        let arrival = (arrival_s as f64) + f64::from(arrival_us) / 1_000_000.0;
+        prod.push_i16(&vec![500i16; 12_000]); // 0.25 s buffered
+        drop(prod);
+        writer.join().unwrap().expect("writer exits cleanly");
+
+        let raw_path = std::fs::read_dir(tmp.path().join("data/raw"))
+            .unwrap()
+            .flatten()
+            .next()
+            .expect("raw segment")
+            .path();
+        let hdr = crate::ffi_flac::parse_flac_header(&raw_path).unwrap();
+        let started_str = hdr.tag("SILVASONIC_STARTED_AT").unwrap();
+        let started_whole_s = crate::clock::parse_rfc3339_unix_secs(started_str).unwrap() as f64;
+        let frac_us: u32 = started_str
+            .split('.')
+            .nth(1)
+            .and_then(|f| f.strip_suffix('Z'))
+            .and_then(|f| f.parse().ok())
+            .expect("RFC3339 fractional microseconds");
+        let started_s = started_whole_s + f64::from(frac_us) / 1_000_000.0;
+        let expected_s = arrival - 0.25;
+        assert!(
+            (started_s - expected_s).abs() < 0.15 && started_s > pre_open + 0.7,
+            "first segment must anchor at arrival - 0.25s ({expected_s:.3}), not pre-open ({pre_open:.3}): got {started_str} ({started_s:.6})"
         );
     }
 }
