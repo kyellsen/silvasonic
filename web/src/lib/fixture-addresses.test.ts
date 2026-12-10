@@ -44,17 +44,49 @@ function walk(dir: string): string[] {
   return out;
 }
 
+function findPrivateAddresses(text: string): string[] {
+  const hits: string[] = [];
+  for (const regex of [PRIVATE_IPV4, PRIVATE_IPV6]) {
+    for (const match of text.matchAll(regex)) {
+      hits.push(match[0]);
+    }
+  }
+  return hits;
+}
+
 describe("public fixture addresses (RFC 5737 / RFC 3849)", () => {
+  it("catches private IPv6 addresses ending in :: and link-local ranges while allowing RFC 3849", () => {
+    for (const sample of [
+      "fd00::",
+      "fe80::",
+      "fc00::",
+      "fd00::/48",
+      "fe90::1",
+      "fd00::1",
+      'address: "fd00::"',
+      "http://[fe80::]/api",
+    ]) {
+      expect(findPrivateAddresses(sample), sample).not.toEqual([]);
+    }
+    for (const allowed of [
+      "2001:db8::1",
+      "2001:db8:fd00::1",
+      "192.0.2.40",
+      "198.51.100.42",
+      "203.0.113.7",
+    ]) {
+      expect(findPrivateAddresses(allowed), allowed).toEqual([]);
+    }
+  });
+
   it("uses documentation ranges rather than private LAN addresses anywhere in web/", () => {
     const findings: string[] = [];
     for (const file of walk(WEB_ROOT)) {
       const rel = path.relative(WEB_ROOT, file);
       const lines = readFileSync(file, "utf8").split("\n");
       lines.forEach((line, index) => {
-        for (const regex of [PRIVATE_IPV4, PRIVATE_IPV6]) {
-          for (const match of line.matchAll(regex)) {
-            findings.push(`${rel}:${index + 1}: ${match[0]}`);
-          }
+        for (const hit of findPrivateAddresses(line)) {
+          findings.push(`${rel}:${index + 1}: ${hit}`);
         }
       });
     }
