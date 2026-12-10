@@ -23,7 +23,7 @@
 Full field types, defaults, and bounds live in the generated schema; this section records the cross-service invariants:
 
 *   **`revision`** (`integer >= 1`): Monotonically increasing counter per microphone maintained by the Controller. Replaces Podman `config_hash` drift tracking and is echoed in the Recorder's `service-status` telemetry (`meta.recording.config_revision`).
-*   **`instance_id`**: Stable hardware identifier (`microphones.hardware_id`), also used as the systemd template instance `%i` and the subdirectory name under `/run/silvasonic/`.
+*   **`instance_id`**: Stable hardware identifier (`microphones.hardware_id`), also used as the systemd template instance `%i` and the subdirectory name under `/run/silvasonic/`. Must satisfy `INSTANCE_ID_PATTERN` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`); when a USB device reports a sysfs serial containing punctuation or whitespace, the Controller and udev rule sanitize `instance_id` deterministically while preserving the verbatim sysfs string in `device.usb_serial` for hardware matching.
 *   **`workspace_name`**: Stable directory name under `<data_root>/recorder/` allocated once by the Controller at enrollment and stored in `microphones.workspace_name`. The Processor Indexer resolves recordings back to `microphone_id` through this directory name; it never changes when a profile is reassigned.
 *   **`device`** (discriminated union on `kind`): Replaces transient `hw:N,0` card indexes that shift across reboots:
     *   `usb_serial`: matches sysfs USB vendor ID, product ID, and serial number (`alsa_subdevice` defaults to `0`).
