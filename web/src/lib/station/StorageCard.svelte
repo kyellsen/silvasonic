@@ -82,9 +82,10 @@ function bytes(value: number | undefined): string | null {
         </div>
         <p class="num mt-2 text-sm text-muted-foreground">
           {m.storage_thresholds()}:
-          {thresholds(data)
-            .map((t) => `${t.name} ${formatPercent(t.percent, i18n.locale)}`)
-            .join(" · ")}
+          {#each thresholds(data) as threshold, index (threshold.name)}{#if index > 0}{" · "}{/if}<span
+              class="whitespace-nowrap"
+              >{threshold.name} {formatPercent(threshold.percent, i18n.locale)}</span
+            >{/each}
         </p>
         <p class="mt-3 text-base">
           {m.storage_retention()}: <span class="font-medium">{retentionLabel(data.retention_level)}</span>
