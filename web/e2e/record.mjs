@@ -11,7 +11,18 @@
 //
 // A recording is a snapshot of one station's data; the tests read their
 // expectations from the recorded files, so recording again needs no new
-// numbers in a test. The descriptions of the species are dropped: no view
+// numbers in a test.
+//
+// NOTE (multi-category Discover specs): until a station running a multi-group
+// model (e.g. BirdNET+ V3.0) is recorded here, `recorded/categories.json`,
+// `recorded/detections.season.json` and `recorded/species.season.json` carry
+// hand-added amphibian, insect, human and environment entries on top of the
+// bird-only snapshot, paired with `EXTRA_CATEGORIES` in `e2e/api.ts`. Running
+// `pnpm record:api` against a bird-only station will overwrite those files and
+// drop the non-bird categories that `e2e/discover.spec.ts` and
+// `e2e/discover-tabs.spec.ts` expect.
+//
+// The descriptions of the species are dropped: no view
 // tested here shows them, and they are third-party text with a licence of its
 // own. The recordings of a range are its newest ones and its newest ones with
 // detections, so that the filter for those has something to show. One small
@@ -142,6 +153,7 @@ await save("station", station);
 await save("microphones", await get("/microphones"));
 await save("storage", await get("/storage"));
 await save("settings", await get("/settings"));
+await save("categories", await get("/stats/categories"));
 
 for (const [name, { from, to, bucket }] of Object.entries(clock.ranges)) {
   const timezone = clock.timezone;

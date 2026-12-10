@@ -319,9 +319,11 @@ no ID: they warn and give the images' age.
 Playwright browser image) are pulled by `scripts/pull_images.py` (standard
 library only). It discovers every reference from its single source rather than
 repeating tags, skips images already in the local store, and pulls missing
-ones concurrently with up to three attempts each. Both pull steps of
-`.github/workflows/ci.yml` call it (`--no-browser` before `just setup`, and
-the Playwright image afterwards).
+ones concurrently with up to three attempts each. Each attempt has a time
+limit (default 600 s; killed and retried on timeout) and prints a progress
+line every 30 s while it runs. Both pull steps of `.github/workflows/ci.yml`
+call it (`--no-browser` before `just setup`, and the Playwright image
+afterwards).
 
 **Recorder Image Tests** proves the Recorder's FFmpeg statements with the
 FFmpeg a station records with (§4). It builds the `test` target of
@@ -346,7 +348,13 @@ network and writes two fixed host entries (`extra_hosts`): `api` in the
 gateway container and `test-gateway` in the browser container, keeping the
 Caddyfile and base URL unchanged. This avoids per-request lookups against the
 test network's container DNS, which timed out under the load of four browser
-workers.
+workers. When Playwright exits non-zero, its 480 s wait raises, or a host-side
+HTTP check fails before the browser starts, the failure text carries the stack
+diagnostics: API and gateway log tails, `podman network inspect`, each stack
+container's live address, and from the gateway container both the container's
+`/etc/hosts` entry (`getent hosts api`) and one direct query against the
+network's name service using whichever DNS tool the image carries (or a note
+when none is present).
 
 ---
 

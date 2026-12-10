@@ -15,14 +15,18 @@ import { overlays } from "#lib/shell/overlays.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
 import { page } from "$app/state";
 
-let { title, children }: { title: string; children?: Snippet } = $props();
+let {
+  title,
+  italic = false,
+  children,
+}: { title: string; italic?: boolean; children?: Snippet } = $props();
 
 let timeAxis = $derived(entryOf(page.url.pathname)?.timeAxis ?? false);
 let label = $derived(rangeLabel(range.choice, range.now, i18n.locale, range.zone));
 </script>
 
 <div class="mb-5 space-y-2">
-  <h1 class="text-[1.75rem] leading-tight font-semibold">{title}</h1>
+  <h1 class="text-[1.75rem] leading-tight font-semibold" class:italic>{title}</h1>
   {@render children?.()}
   {#if !viewport.wide}
     {#if timeAxis}

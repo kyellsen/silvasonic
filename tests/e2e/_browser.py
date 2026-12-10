@@ -110,6 +110,17 @@ class BrowserRun:
     output: str
 
 
+def _partial_container_logs(container: DockerContainer) -> str:
+    """Return decoded logs collected so far from ``container``, or empty if unreadable."""
+    try:
+        raw = container.get_wrapped_container().logs()
+    except Exception:
+        return ""
+    if not isinstance(raw, bytes | bytearray):
+        return ""
+    return raw.decode(errors="replace").strip()
+
+
 def run_playwright(
     network: Network,
     base_url: str,
@@ -164,6 +175,12 @@ def run_playwright(
         ended = wrapped.wait(timeout=timeout_s)
         output = wrapped.logs().decode(errors="replace")
         return BrowserRun(exit_code=int(ended["StatusCode"]), output=output)
+    except Exception as exc:
+        partial = _partial_container_logs(browser)
+        if partial:
+            msg = f"Playwright wait failed ({type(exc).__name__}: {exc})\n{partial}"
+            raise RuntimeError(msg) from exc
+        raise
     finally:
         browser.stop()
 

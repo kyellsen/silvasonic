@@ -14,6 +14,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { speciesPath } from "#lib/shell/nav.ts";
+import { speciesDisplayName } from "#lib/species/name.ts";
 
 let { species }: { species: QueryState<Schemas["SpeciesPage"]> } = $props();
 
@@ -31,6 +32,7 @@ function count(entry: Schemas["Species"]): number {
       {:else}
         <ol class="space-y-3" data-testid="top-species">
           {#each page.items as entry (entry.id)}
+            {@const name = speciesDisplayName(entry)}
             <li class="group relative flex items-center gap-3">
               <SpeciesPicture
                 url={entry.image_url}
@@ -48,9 +50,9 @@ function count(entry: Schemas["Species"]): number {
                     href={range.href(speciesPath(entry.id))}
                     class="min-w-0 truncate rounded-sm text-base outline-none group-hover:underline after:absolute after:inset-0 after:rounded-lg after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-ring"
                   >
-                    {entry.common_name}
-                    {#if entry.scientific_name !== entry.common_name}
-                      <span class="text-sm text-muted-foreground italic">{entry.scientific_name}</span>
+                    <span class:italic={name.scientificOnly}>{name.primary}</span>
+                    {#if name.secondary}
+                      <span class="text-sm text-muted-foreground italic">{name.secondary}</span>
                     {/if}
                   </a>
                   <span class="num shrink-0 text-sm font-medium">

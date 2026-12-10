@@ -47,8 +47,12 @@ test("each format is a link of its own, and the limit is said beforehand", async
   const ndjson = page.getByTestId("discover-export-ndjson");
   await expect(csv).toHaveAttribute("href", /\/api\/v1\/detections\/export\?format=csv&lang=en&/);
   await expect(ndjson).toHaveAttribute("href", /\/api\/v1\/detections\/export\?format=ndjson&/);
-  // No group: every detection, as the list shows it.
-  await expect(csv).not.toHaveAttribute("href", /category=/);
+  // At "all", export asks for animal species categories only, never sound classes.
+  const csvHref = await csv.getAttribute("href");
+  expect(csvHref).not.toBeNull();
+  expect(new URL(csvHref ?? "", "http://localhost").searchParams.get("category")).toBe(
+    "bird,bat,mammal,amphibian,reptile,fish,insect,arachnid",
+  );
   await expect(csv).toHaveAccessibleDescription(
     "The station refuses a very large selection; then narrow the range or the filters.",
   );
