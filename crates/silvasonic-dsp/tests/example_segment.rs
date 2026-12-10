@@ -526,3 +526,31 @@ fn unknown_flags_are_rejected_and_double_dash_allows_dash_filenames() {
     );
     assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_os_arguments_exit_cleanly_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::ExitCode;
+
+    let bad = OsStr::from_bytes(b"\xff\xfe");
+    let cases: [Vec<&OsStr>; 4] = [
+        vec![bad],
+        vec![OsStr::new("--min-frequency-hz"), bad, OsStr::new("x.wav")],
+        vec![OsStr::new("--threshold-db"), bad, OsStr::new("x.wav")],
+        vec![OsStr::new("--"), bad],
+    ];
+    for args in cases {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = segment_example::run_cli(args, &mut out, &mut err);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            stderr.contains("non-UTF-8"),
+            "expected non-UTF-8 error message, got: {stderr}"
+        );
+        assert!(out.is_empty());
+    }
+}
