@@ -464,6 +464,47 @@ Version needs section '.gnu.version_r' contains 3 entries:
         help_text = build_release.build_parser().format_help()
         assert "exit codes" in help_text.lower()
 
+    def test_compress_zstd_cli_fallback_when_stdlib_zstd_unavailable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_import = build_release.importlib.import_module
+
+        def _no_stdlib_zstd(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "compression.zstd":
+                raise ImportError("simulated Python 3.13 without compression.zstd")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(build_release.importlib, "import_module", _no_stdlib_zstd)
+
+        # 1. Missing zstd binary raises ReleaseBuildError clearly.
+        monkeypatch.setattr(build_release.shutil, "which", lambda _cmd: None)
+        with pytest.raises(build_release.ReleaseBuildError, match="zstd"):
+            build_release._compress_zstd(b"hello")
+
+        # 2. Fake zstd CLI succeeding returns its stdout bytes.
+        fake_zstd = tmp_path / "zstd"
+        fake_zstd.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "data = sys.stdin.buffer.read()\n"
+            "sys.stdout.buffer.write(b'ZSTD:' + data)\n",
+            encoding="utf-8",
+        )
+        fake_zstd.chmod(0o755)
+        monkeypatch.setattr(build_release.shutil, "which", lambda _cmd: str(fake_zstd))
+        assert build_release._compress_zstd(b"payload") == b"ZSTD:payload"
+
+        # 3. Failing zstd CLI raises ReleaseBuildError with stderr detail.
+        bad_zstd = tmp_path / "zstd-fail"
+        bad_zstd.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stderr.write('zstd boom\\n')\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        bad_zstd.chmod(0o755)
+        monkeypatch.setattr(build_release.shutil, "which", lambda _cmd: str(bad_zstd))
+        with pytest.raises(build_release.ReleaseBuildError, match="zstd boom"):
+            build_release._compress_zstd(b"payload")
+
 
 @pytest.mark.unit
 class TestCiReleaseJobAndJustfile:
