@@ -15,9 +15,11 @@ import httpx
 import pytest
 import structlog
 import yaml
+from silvasonic.api import station_settings
+from silvasonic.api.routes import station as station_route
 from silvasonic.core.database import session as database_session
 from silvasonic.core.database.models import SettingsSection
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ._factories import StaticStatus, Station
 from .test_contract import CONTRACT_FILE, assert_conforms
@@ -439,3 +441,46 @@ class TestRefused:
         _assert_problem(response, 503, "station_not_initialized")
         assert_conforms(contract, response)
         assert response.headers["retry-after"] == "5"
+
+    async def test_patch_validates_and_logs_invalid_stored_settings_once(
+        self,
+        writable: httpx.AsyncClient,
+        station: Station,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``PATCH /station`` validates once and logs invalid stored fields once (L-6)."""
+        stored, _ = await _stored(station)
+        async with station.engine.begin() as connection:
+            await connection.execute(
+                update(SettingsSection)
+                .where(SettingsSection.section == "station")
+                .values(value={**stored, "latitude": 999, "longitude": 10.0})
+            )
+
+        etag = (await writable.get(STATION)).headers["etag"]
+
+        validate_calls = 0
+        real_validate = station_settings.validate_station_update
+
+        def _counting_validate(*args: Any, **kwargs: Any) -> Any:
+            nonlocal validate_calls
+            validate_calls += 1
+            return real_validate(*args, **kwargs)
+
+        monkeypatch.setattr(station_settings, "validate_station_update", _counting_validate)
+        monkeypatch.setattr(station_route, "validate_station_update", _counting_validate)
+
+        with structlog.testing.capture_logs() as logs:
+            response = await _patch(
+                writable,
+                {"location": {"latitude": 53.5, "longitude": 10.0}},
+                etag,
+            )
+
+        assert response.status_code == 200, response.text
+        assert validate_calls == 1
+        invalid_logs = [
+            entry for entry in logs if entry.get("event") == "api.station_settings_invalid"
+        ]
+        assert len(invalid_logs) == 1
+        assert invalid_logs[0]["fields"] == ["latitude"]
