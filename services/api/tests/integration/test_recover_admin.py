@@ -537,7 +537,7 @@ class TestRecoverAdminLockAndSchemaGuards:
             con.close()
 
         try:
-            with pytest.raises(sqlite3.Error, match="injected audit failure"):
+            with pytest.raises(recover_admin.RecoveryError, match="injected audit failure"):
                 recover_admin.recover_issue_setup_code(db_path, code_path, replace=True)
         finally:
             con = sqlite3.connect(db_path)
