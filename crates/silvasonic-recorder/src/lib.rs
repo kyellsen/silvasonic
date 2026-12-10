@@ -28,6 +28,7 @@ pub mod pipeline;
 pub mod ring;
 pub mod sha256;
 pub mod stats;
+pub mod status;
 pub mod verify;
 pub mod version;
 pub mod wav;
