@@ -13,7 +13,7 @@ import contextlib
 import errno
 import os
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -471,7 +471,7 @@ class TestApiTokensAndScopes:
         @contextlib.asynccontextmanager
         async def _staggered_write(
             factory: async_sessionmaker[AsyncSession],
-        ) -> AsyncIterator[AsyncSession]:
+        ) -> AsyncGenerator[AsyncSession]:
             nonlocal calls
             calls += 1
             call_num = calls
