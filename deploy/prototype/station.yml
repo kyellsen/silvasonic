@@ -932,6 +932,91 @@
       when: silvasonic_checkout is changed or not silvasonic_installed.stat.exists
       changed_when: true
 
+    # --- Network helper -----------------------------------------------------
+
+    # Host daemon that manages Wi-Fi via NetworkManager D-Bus over a Unix
+    # socket (ADR-0048). Guarded on the unit file so older refs still deploy.
+    # Runs with MemoryMax and high OOMScoreAdjust so it never competes with
+    # recording Recorders; restarting it never touches any container.
+    - name: Check whether the checked-out ref ships the network helper unit
+      ansible.builtin.stat:
+        path: "{{ silvasonic_dir }}/deploy/network-helper/silvasonic-network-helper.service"
+      register: silvasonic_network_helper_unit_src
+      tags: [network-helper, wifi]
+
+    - name: Install the network helper systemd unit
+      become: true
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ silvasonic_dir }}/deploy/network-helper/silvasonic-network-helper.service"
+        dest: /etc/systemd/system/silvasonic-network-helper.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: silvasonic_network_helper_unit
+      when: silvasonic_network_helper_unit_src.stat.exists
+      tags: [network-helper, wifi]
+
+    - name: Create the network helper systemd drop-in directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/systemd/system/silvasonic-network-helper.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: silvasonic_network_helper_unit_src.stat.exists
+      tags: [network-helper, wifi]
+
+    # Point ExecStart at the station checkout's .venv and match the socket
+    # group and SO_PEERCRED allowlist to the station user running rootless
+    # Podman. ProtectHome=read-only allows reading the venv under /home while
+    # keeping home directories non-writable.
+    - name: Configure the network helper unit for the prototype station
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/silvasonic-network-helper.service.d/10-prototype.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Written by deploy/prototype/station.yml of Silvasonic.
+          [Service]
+          ExecStart=
+          ExecStart={{ silvasonic_dir }}/.venv/bin/python3 -m silvasonic.network_helper
+          Environment=SILVASONIC_NETWORK_HELPER_SOCKET_GROUP={{ ansible_facts['user_gid'] }}
+          Environment=SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS={{ ansible_facts['user_uid'] }}
+          ProtectHome=read-only
+      register: silvasonic_network_helper_dropin
+      when: silvasonic_network_helper_unit_src.stat.exists
+      tags: [network-helper, wifi]
+
+    - name: Enable and start the network helper service
+      become: true
+      ansible.builtin.systemd_service:
+        name: silvasonic-network-helper.service
+        daemon_reload: true
+        enabled: true
+        state: started
+      register: silvasonic_network_helper_started
+      when: silvasonic_network_helper_unit_src.stat.exists
+      tags: [network-helper, wifi]
+
+    - name: Restart the network helper when its unit or code changed
+      become: true
+      ansible.builtin.systemd_service:
+        name: silvasonic-network-helper.service
+        daemon_reload: true
+        state: restarted
+      when:
+        - silvasonic_network_helper_unit_src.stat.exists
+        - silvasonic_network_helper_started is not changed
+        - >-
+          (silvasonic_network_helper_unit is changed)
+          or (silvasonic_network_helper_dropin is changed)
+          or (silvasonic_checkout is defined and silvasonic_checkout is changed)
+      tags: [network-helper, wifi]
+
     # --- Start --------------------------------------------------------------
 
     # The compose file and the Controller ask for :latest.
