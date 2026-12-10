@@ -2701,4 +2701,139 @@ mod tests {
             other => panic!("expected Reencoded for middle-frame damage, got {other:?}"),
         }
     }
+
+    #[test]
+    fn rev4_f5_tail_check_seek_io_error_fails_rescue_instead_of_classifying_clean_cut() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct TailSeekEioReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            hit_eof: bool,
+            post_eof_start_seeks: usize,
+            fail_on_seek_idx: Option<usize>,
+            observed_seeks: Arc<std::sync::atomic::AtomicUsize>,
+            failed_tail_seek: Arc<AtomicBool>,
+        }
+
+        impl Read for TailSeekEioReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                if n == 0 {
+                    self.hit_eof = true;
+                }
+                Ok(n)
+            }
+        }
+
+        impl Seek for TailSeekEioReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let len = self.inner.get_ref().len() as u64;
+                if self.hit_eof && matches!(pos, SeekFrom::Start(off) if off < len) {
+                    let idx = self.post_eof_start_seeks;
+                    self.post_eof_start_seeks += 1;
+                    self.observed_seeks.store(self.post_eof_start_seeks, Ordering::SeqCst);
+                    if self.fail_on_seek_idx == Some(idx) {
+                        self.failed_tail_seek.store(true, Ordering::SeqCst);
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                }
+                self.inner.seek(pos)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("unfinished.part.flac");
+        let dst_probe = dir.path().join("probe.flac.tmp");
+        let dst = dir.path().join("rescued.flac.tmp");
+
+        let sr = 48_000u32;
+        let total_frames = 96_000usize;
+        let samples: Vec<i32> = (0..total_frames)
+            .map(|i| ((i as f64 * 0.0576).sin() * 12_000.0) as i32)
+            .collect();
+        let mut enc = FlacEncoder::create(&src, sr, 1, 16, 5, total_frames as u64, &[]).unwrap();
+        enc.write_interleaved(&samples).unwrap();
+        enc.finish().unwrap();
+
+        // Simulate an unfinished `.part.flac` cut mid-frame (md5 == 0, trailing LOST_SYNC).
+        let mut bytes = std::fs::read(&src).unwrap();
+        bytes[26..42].fill(0);
+        let cut = bytes.len() * 7 / 10 + 13;
+        bytes.truncate(cut);
+        std::fs::write(&src, &bytes).unwrap();
+
+        // Dry run to count post-EOF backward seeks on Pass 1 (open #1); the last one is
+        // deterministically the post-Pass-1 tail-check `seek(SeekFrom::Start(pos))` regardless
+        // of how many internal seeks libFLAC performs before END_OF_STREAM.
+        let probe_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pass1_seeks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dummy_flag = Arc::new(AtomicBool::new(false));
+        let probe_bytes = bytes.clone();
+        let probe_opens_cl = Arc::clone(&probe_opens);
+        let pass1_seeks_cl = Arc::clone(&pass1_seeks);
+        let probe_opener = move |_p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
+            let open_n = probe_opens_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TailSeekEioReader {
+                inner: std::io::Cursor::new(probe_bytes.clone()),
+                hit_eof: false,
+                post_eof_start_seeks: 0,
+                fail_on_seek_idx: None,
+                observed_seeks: if open_n == 1 {
+                    Arc::clone(&pass1_seeks_cl)
+                } else {
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0))
+                },
+                failed_tail_seek: Arc::clone(&dummy_flag),
+            }))
+        };
+        let probe_res = verify_or_rescue_flac_with_opener(&src, &dst_probe, 5, false, &probe_opener)
+            .expect("baseline probe must succeed");
+        assert!(matches!(probe_res, FlacRescueResult::Reencoded { .. }));
+        let total_pass1_seeks = pass1_seeks.load(Ordering::SeqCst);
+        assert!(
+            total_pass1_seeks >= 1,
+            "Pass 1 must perform the tail-check backward seek"
+        );
+        let tail_seek_idx = total_pass1_seeks - 1;
+
+        // Real test: inject EIO specifically on that post-Pass-1 tail-check seek().
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failed_tail_seek = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&failed_tail_seek);
+        let opens_cl = Arc::clone(&opens);
+        let raw_bytes = bytes.clone();
+        let opener = move |_p: &Path| -> std::io::Result<Box<dyn ReadSeek>> {
+            let open_n = opens_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TailSeekEioReader {
+                inner: std::io::Cursor::new(raw_bytes.clone()),
+                hit_eof: false,
+                post_eof_start_seeks: 0,
+                fail_on_seek_idx: if open_n == 1 {
+                    Some(tail_seek_idx)
+                } else {
+                    None
+                },
+                observed_seeks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                failed_tail_seek: Arc::clone(&flag),
+            }))
+        };
+
+        let res = verify_or_rescue_flac_with_opener(&src, &dst, 5, false, &opener);
+        assert!(
+            failed_tail_seek.load(Ordering::SeqCst),
+            "test must exercise the post-Pass-1 tail-check seek()"
+        );
+        let err = res.expect_err(
+            "seek() EIO during unfinished-orphan tail check must fail rescue as an I/O error (F5)",
+        );
+        assert!(
+            err.contains("tail-check seek"),
+            "expected tail-check seek error, got: {err}"
+        );
+        assert!(
+            !dst.exists(),
+            "no rescued output file may remain after tail-check seek I/O error"
+        );
+    }
 }
