@@ -1,6 +1,7 @@
 """Where the agent may report to, and with what (ADR-0047 §2.2)."""
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -79,6 +80,49 @@ class TestSettings:
         settings = FleetAgentSettings()  # from the environment
 
         assert settings.TOKEN.get_secret_value() == TOKEN
+
+    def test_station_token_path_defaults_to_none(self) -> None:
+        assert _settings().STATION_TOKEN_PATH is None
+
+    def test_station_token_path_is_read_from_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
+        monkeypatch.setenv(
+            "SILVASONIC_FLEET_STATION_TOKEN_PATH",
+            "/run/silvasonic/api/fleet-agent.token",
+        )
+
+        settings = FleetAgentSettings()
+
+        assert Path("/run/silvasonic/api/fleet-agent.token") == settings.STATION_TOKEN_PATH
+
+    @pytest.mark.parametrize("raw", ["", "   ", "\t\n"])
+    def test_blank_station_token_path_in_environment_is_treated_as_none(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
+        monkeypatch.setenv("SILVASONIC_FLEET_STATION_TOKEN_PATH", raw)
+
+        settings = FleetAgentSettings()
+
+        assert settings.STATION_TOKEN_PATH is None
+
+    def test_station_token_path_strips_surrounding_whitespace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
+        monkeypatch.setenv(
+            "SILVASONIC_FLEET_STATION_TOKEN_PATH",
+            "  /run/silvasonic/api/fleet-agent.token \n",
+        )
+
+        settings = FleetAgentSettings()
+
+        assert Path("/run/silvasonic/api/fleet-agent.token") == settings.STATION_TOKEN_PATH
 
 
 @pytest.mark.unit

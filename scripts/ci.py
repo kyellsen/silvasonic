@@ -225,11 +225,16 @@ def _validate_caddyfile(relative: str, stand_ins: dict[str, str]) -> bool:
             text=True,
         )
     if result.returncode != 0:
-        output = f"{result.stdout or ''}{result.stderr or ''}"
-        errors = [line for line in output.splitlines() if '"error"' in line] or [output]
-        print(f"  ❌ {relative}:")
-        for line in errors[-3:]:
-            print(f"     {line}")
+        lines = [
+            *(result.stdout or "").splitlines(),
+            *(result.stderr or "").splitlines(),
+        ]
+        if not any(line.strip() for line in lines):
+            print(f"  ❌ {relative} (exit {result.returncode}): no output")
+        else:
+            print(f"  ❌ {relative} (exit {result.returncode}):")
+            for line in lines[-40:]:
+                print(f"     {line}")
         return False
     return True
 

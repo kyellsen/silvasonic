@@ -17,6 +17,7 @@ import uuid
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 from silvasonic.test_utils.built_images import require_image
@@ -40,7 +41,7 @@ API_ALIAS = "api"
 REDIS_ALIAS = "test-redis"
 
 
-def container(image: str) -> DockerContainer:
+def container(image: str, **kwargs: Any) -> DockerContainer:
     """A testcontainer whose logs go to a file, not the host's default journald.
 
     journald rate-limits user@1000.service across all containers of the
@@ -48,7 +49,7 @@ def container(image: str) -> DockerContainer:
     tests (database errors, startup lines) pass or fail without having read a
     line.
     """
-    return DockerContainer(image).with_kwargs(log_config={"type": "k8s-file"})
+    return DockerContainer(image).with_kwargs(log_config={"type": "k8s-file"}, **kwargs)
 
 
 @contextmanager
@@ -120,15 +121,21 @@ def api_on(
 
 
 @contextmanager
-def gateway_on(network: Network, *aliases: str) -> Generator[DockerContainer]:
+def gateway_on(
+    network: Network,
+    *aliases: str,
+    extra_hosts: Mapping[str, str] | None = None,
+) -> Generator[DockerContainer]:
     """The built gateway on ``network`` with the test login, port 80 published.
 
     The image a station runs, with its Caddyfile and the Station app's build
-    inside, not Caddy with the file mounted.
+    inside, not Caddy with the file mounted. ``extra_hosts`` writes fixed
+    ``/etc/hosts`` entries when the container starts (``--add-host``).
     """
     require_image("silvasonic_gateway")
+    kwargs: dict[str, Any] = {"extra_hosts": dict(extra_hosts)} if extra_hosts else {}
     gateway = (
-        container("silvasonic_gateway")
+        container("silvasonic_gateway", **kwargs)
         .with_exposed_ports(80)
         .with_env("SILVASONIC_DOMAIN_NAME", "localhost")
         .with_env("SILVASONIC_GATEWAY_USER", GATEWAY_TEST_USER)

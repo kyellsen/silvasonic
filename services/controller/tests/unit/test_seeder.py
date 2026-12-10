@@ -1,8 +1,8 @@
-"""Unit tests for ConfigSeeder, ProfileBootstrapper, ModuleSeeder, AuthSeeder, run_all_seeders.
+"""Unit tests for ConfigSeeder, ProfileBootstrapper, ModuleSeeder, run_all_seeders.
 
 Covers defaults insertion, skip-existing, Pydantic validation, YAML loading,
-bcrypt hashing, edge cases (missing files, invalid YAML, .gitkeep), and
-schema_map ↔ defaults.yml parity.
+edge cases (missing files, invalid YAML, .gitkeep), and schema_map ↔
+defaults.yml parity.
 """
 
 import uuid
@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from silvasonic.controller.seeder import (
-    AuthSeeder,
     ConfigSeeder,
     ModuleSeeder,
     ProfileBootstrapper,
@@ -45,11 +44,11 @@ class TestPathResolvers:
 
     def test_find_service_root_fallback(self, tmp_path: Path) -> None:
         """_find_service_root returns start.parent when no pyproject.toml found."""
-        # No pyproject.toml anywhere — uses /tmp which has no pyproject.toml above
         leaf = tmp_path / "nowhere" / "deep" / "file.py"
         leaf.parent.mkdir(parents=True)
 
-        result = _find_service_root(start=leaf)
+        with patch.object(Path, "exists", return_value=False):
+            result = _find_service_root(start=leaf)
         # Fallback: start.parent
         assert result == leaf.parent
 
@@ -104,11 +103,10 @@ def _uuid_session() -> AsyncMock:
 
 
 def _make_defaults_yml(tmp_path: Path) -> Path:
-    """Create a valid defaults.yml covering ALL seeder keys.
+    """Create a valid defaults.yml covering seeder keys.
 
     Mirrors the real defaults.yml structure so that ConfigSeeder exercises
-    every entry in its schema_map (station, recording, storage, sync, birdnet)
-    plus the auth block handled by AuthSeeder.
+    entries in its schema_map (station, recording, storage, sync, birdnet).
     """
     yml = tmp_path / "defaults.yml"
     yml.write_text(
@@ -121,10 +119,6 @@ station:
 recording:
   auto_enrollment: true
   max_microphones: 5
-
-auth:
-  default_username: "admin"
-  default_password: "testpass"
 
 storage:
   warning_percent: 70.0
@@ -211,7 +205,7 @@ class TestConfigSeeder:
 
         await seeder.seed(session)
 
-        # Should seed all 5 sections (auth is handled by AuthSeeder)
+        # Should seed all 5 sections
         assert session.add.call_count == 5
         added_sections = {call[0][0].section for call in session.add.call_args_list}
         assert added_sections == {"station", "recording", "storage", "sync", "birdnet"}
@@ -374,6 +368,28 @@ birdnet:
         assert added["station"]["longitude"] is None  # Untouched by override
         assert added["station"]["name"] == "Override Station"
         assert added["birdnet"]["min_confidence"] == 0.99
+
+    async def test_retired_auth_section_is_ignored(self, tmp_path: Path) -> None:
+        """A legacy auth section (e.g. in defaults.override.yml) is never written to settings."""
+        yml = tmp_path / "defaults.yml"
+        yml.write_text(
+            """
+station:
+  name: "Station"
+
+auth:
+  legacy_key: "ignored"
+""",
+            encoding="utf-8",
+        )
+        seeder = ConfigSeeder(defaults_path=yml)
+        session = _uuid_session()
+        session.get = AsyncMock(return_value=None)
+
+        await seeder.seed(session)
+
+        added_sections = {call[0][0].section for call in session.add.call_args_list}
+        assert added_sections == {"station"}
 
 
 # ===================================================================
@@ -617,89 +633,6 @@ class TestAllRealProfilesValid:
 
 
 # ===================================================================
-# AuthSeeder
-# ===================================================================
-
-
-@pytest.mark.unit
-class TestAuthSeeder:
-    """Tests for the AuthSeeder class."""
-
-    async def test_seed_creates_admin(self, tmp_path: Path) -> None:
-        """AuthSeeder creates default admin user with bcrypt hash."""
-        yml = _make_defaults_yml(tmp_path)
-        seeder = AuthSeeder(defaults_path=yml)
-
-        # Mock: no existing user
-        result_mock = MagicMock()
-        result_mock.scalar_one_or_none.return_value = None
-        session = AsyncMock(add=MagicMock())
-        session.execute = AsyncMock(return_value=result_mock)
-
-        # Mock bcrypt to avoid ~200ms CPU-intensive hashing in unit tests.
-        # Real bcrypt behaviour is covered by integration tests.
-        with patch(
-            "silvasonic.controller.seeder.bcrypt.hashpw",
-            return_value=b"$2b$12$mockhashvalue",
-        ):
-            await seeder.seed(session)
-
-        assert session.add.call_count == 1
-        added = session.add.call_args[0][0]
-        assert added.username == "admin"
-        # Verify bcrypt hash format
-        assert added.password_hash.startswith("$2")
-
-    async def test_seed_skips_existing_user(self, tmp_path: Path) -> None:
-        """AuthSeeder skips if admin user already exists."""
-        yml = _make_defaults_yml(tmp_path)
-        seeder = AuthSeeder(defaults_path=yml)
-
-        existing = MagicMock()
-        result_mock = MagicMock()
-        result_mock.scalar_one_or_none.return_value = existing
-        session = AsyncMock(add=MagicMock())
-        session.execute = AsyncMock(return_value=result_mock)
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-    async def test_missing_defaults_file(self, tmp_path: Path) -> None:
-        """AuthSeeder gracefully handles missing defaults.yml."""
-        seeder = AuthSeeder(defaults_path=tmp_path / "nonexistent.yml")
-        session = AsyncMock(add=MagicMock())
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-    async def test_no_auth_section(self, tmp_path: Path) -> None:
-        """AuthSeeder skips when defaults.yml has no auth section."""
-        yml = tmp_path / "defaults.yml"
-        yml.write_text(
-            """
-system:
-  latitude: null
-""",
-            encoding="utf-8",
-        )
-        seeder = AuthSeeder(defaults_path=yml)
-        session = AsyncMock(add=MagicMock())
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-    async def test_invalid_yaml_content(self, tmp_path: Path) -> None:
-        """AuthSeeder handles non-dict YAML content."""
-        yml = tmp_path / "defaults.yml"
-        yml.write_text("just a string\n", encoding="utf-8")
-        seeder = AuthSeeder(defaults_path=yml)
-        session = AsyncMock(add=MagicMock())
-
-        await seeder.seed(session)
-        session.add.assert_not_called()
-
-
-# ===================================================================
 # ModuleSeeder
 # ===================================================================
 
@@ -765,7 +698,7 @@ class TestRunAllSeeders:
         return factory, sessions
 
     async def test_run_all_seeders_happy_path(self) -> None:
-        """Happy path: all seeders succeed → empty list, 6 commits."""
+        """Happy path: all seeders succeed → empty list, 5 commits."""
         factory, sessions = self._make_session_factory()
 
         with (
@@ -789,15 +722,11 @@ class TestRunAllSeeders:
                 "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
                 new_callable=AsyncMock,
             ),
-            patch(
-                "silvasonic.controller.seeder.AuthSeeder.seed",
-                new_callable=AsyncMock,
-            ),
         ):
             result = await run_all_seeders(factory)
 
         assert result == [], "All seeders succeeded → no failures"
-        assert len(sessions) == 6, "Each seeder gets its own session"
+        assert len(sessions) == 5, "Each seeder gets its own session"
         for i, s in enumerate(sessions):
             s.commit.assert_awaited_once(), f"Session {i} must commit exactly once"
 
@@ -826,9 +755,6 @@ class TestRunAllSeeders:
         def _track_budget(*a: object, **kw: object) -> None:
             call_order.append("archive_budget")
 
-        def _track_auth(*a: object, **kw: object) -> None:
-            call_order.append("auth")
-
         with (
             patch(
                 "silvasonic.controller.seeder.ConfigSeeder.seed",
@@ -855,11 +781,6 @@ class TestRunAllSeeders:
                 new_callable=AsyncMock,
                 side_effect=_track_budget,
             ),
-            patch(
-                "silvasonic.controller.seeder.AuthSeeder.seed",
-                new_callable=AsyncMock,
-                side_effect=_track_auth,
-            ),
         ):
             await run_all_seeders(factory)
 
@@ -869,7 +790,6 @@ class TestRunAllSeeders:
             "modules",
             "cloud_sync",
             "archive_budget",
-            "auth",
         ]
 
     async def test_single_seeder_failure_does_not_block_others(self) -> None:
@@ -902,15 +822,11 @@ class TestRunAllSeeders:
                 "silvasonic.controller.seeder.ArchiveBudgetSeeder.seed",
                 new_callable=AsyncMock,
             ),
-            patch(
-                "silvasonic.controller.seeder.AuthSeeder.seed",
-                new_callable=AsyncMock,
-            ),
         ):
             result = await run_all_seeders(factory)
 
         assert result == ["config"], "Only the failed seeder should be in the list"
-        assert len(sessions) == 6, "All 6 seeders attempted (each gets a session)"
+        assert len(sessions) == 5, "All 5 seeders attempted (each gets a session)"
 
         # First session (config) should have been rolled back
         sessions[0].rollback.assert_awaited_once()
@@ -919,6 +835,31 @@ class TestRunAllSeeders:
         # Remaining 4 sessions should have committed
         for s in sessions[1:]:
             s.commit.assert_awaited_once()
+
+    async def test_run_all_seeders_adds_no_users(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Fresh run_all_seeders() never inserts any User rows (ADR-0034)."""
+        from silvasonic.core.database.models.system import User
+
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        factory, sessions = self._make_session_factory()
+        failed = await run_all_seeders(factory)
+
+        assert failed == []
+        added_models = [call.args[0] for s in sessions for call in s.add.call_args_list]
+        assert not any(isinstance(obj, User) for obj in added_models)
 
 
 # ===================================================================
@@ -958,12 +899,16 @@ class TestDefaultsYamlParity:
 
         return dict(SETTINGS_SECTIONS)
 
+    def test_yaml_has_no_auth_section(self) -> None:
+        """defaults.yml must not contain a legacy auth section (ADR-0034)."""
+        defaults = self._load_real_defaults()
+        assert "auth" not in defaults
+
     def test_yaml_keys_covered_by_schema_map(self) -> None:
-        """Every config key in defaults.yml (except 'auth') has a schema_map entry."""
+        """Every config key in defaults.yml has a schema_map entry."""
         defaults = self._load_real_defaults()
         schema_map = self._get_schema_map()
-        yaml_config_keys = {k for k in defaults if k != "auth"}
-        missing = yaml_config_keys - set(schema_map)
+        missing = set(defaults) - set(schema_map)
         assert not missing, f"YAML keys without schema_map entry: {missing}"
 
     def test_schema_map_keys_present_in_yaml(self) -> None:

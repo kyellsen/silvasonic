@@ -1,7 +1,8 @@
 """Integration tests: Seeders ↔ real station database (SQLite).
 
-Verifies that ConfigSeeder, ProfileBootstrapper, ModuleSeeder and AuthSeeder
-actually insert data into a real station database file.
+Verifies that ConfigSeeder, ProfileBootstrapper and ModuleSeeder
+actually insert data into a real station database file, and that
+run_all_seeders() leaves the users table empty (ADR-0034).
 
 Uses the shared ``station_db`` fixture from ``silvasonic-test-utils``
 (surfaced via root ``conftest.py``).
@@ -15,7 +16,6 @@ from pathlib import Path
 
 import pytest
 from silvasonic.controller.seeder import (
-    AuthSeeder,
     ConfigSeeder,
     ModuleSeeder,
     ProfileBootstrapper,
@@ -39,10 +39,6 @@ station:
 recording:
   auto_enrollment: true
   max_microphones: 5
-
-auth:
-  default_username: "admin"
-  default_password: "testpass123"
 """,
         encoding="utf-8",
     )
@@ -222,40 +218,6 @@ class TestProfileBootstrapperIntegration:
 
 
 @pytest.mark.integration
-class TestAuthSeederIntegration:
-    """Verify AuthSeeder creates an admin user in a real station database."""
-
-    async def test_seed_creates_admin_with_bcrypt(
-        self,
-        tmp_path: Path,
-        station_db: Path,
-    ) -> None:
-        """AuthSeeder inserts an admin user with bcrypt-hashed password."""
-        engine = create_station_engine(station_db)
-        session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-        yml = _make_defaults_yml(tmp_path)
-        seeder = AuthSeeder(defaults_path=yml)
-
-        async with session_factory() as session:
-            await seeder.seed(session)
-            await session.commit()
-
-        # Verify the user exists and password is bcrypt-hashed
-        async with session_factory() as session:
-            result = await session.execute(
-                text("SELECT username, password_hash FROM users WHERE username = 'admin'")
-            )
-            row = result.one_or_none()
-
-        await engine.dispose()
-
-        assert row is not None, "admin user not found after seeding"
-        assert row[0] == "admin"
-        assert row[1].startswith("$2"), f"Expected bcrypt hash, got: {row[1][:10]}..."
-
-
-@pytest.mark.integration
 class TestRunAllSeedersIntegration:
     """Verify run_all_seeders executes all seeders against a real DB."""
 
@@ -264,7 +226,7 @@ class TestRunAllSeedersIntegration:
         tmp_path: Path,
         station_db: Path,
     ) -> None:
-        """Seeders populate settings, microphone_profiles, modules, and users."""
+        """Seeders populate settings, microphone_profiles and modules with zero users."""
         engine = create_station_engine(station_db)
         session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
@@ -277,11 +239,10 @@ class TestRunAllSeedersIntegration:
         async with session_factory() as session:
             await ConfigSeeder(defaults_path=yml).seed(session)
             await ProfileBootstrapper(profiles_dir=profiles_dir).seed(session)
-            await AuthSeeder(defaults_path=yml).seed(session)
             await ModuleSeeder().seed(session)
             await session.commit()
 
-        # Verify all tables have data
+        # Verify all tables have expected data and users stays empty
         async with session_factory() as session:
             settings_count = (
                 await session.execute(text("SELECT count(*) FROM settings"))
@@ -296,8 +257,55 @@ class TestRunAllSeedersIntegration:
 
         assert settings_count >= 1, "settings should have at least 1 row"
         assert profile_count >= 1, "microphone_profiles should have at least 1 row"
-        assert user_count >= 1, "users should have at least 1 row"
+        assert user_count == 0, "users table must remain empty after seeding (ADR-0034)"
         assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
+
+    async def test_run_all_seeders_leaves_users_table_empty(
+        self,
+        station_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """run_all_seeders() seeds defaults, profiles and modules with zero users (ADR-0034)."""
+        from silvasonic.controller.seeder import run_all_seeders
+
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(
+            engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+
+        failed = await run_all_seeders(session_factory)
+
+        async with session_factory() as session:
+            settings_count = (
+                await session.execute(text("SELECT count(*) FROM settings"))
+            ).scalar_one()
+            profile_count = (
+                await session.execute(text("SELECT count(*) FROM microphone_profiles"))
+            ).scalar_one()
+            user_count = (await session.execute(text("SELECT count(*) FROM users"))).scalar_one()
+            modules = dict((await session.execute(text("SELECT id, enabled FROM modules"))).all())
+
+        await engine.dispose()
+
+        assert failed == []
+        assert settings_count >= 1
+        assert profile_count >= 1
+        assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
+        assert user_count == 0, "fresh seeding must create zero users (ADR-0034)"
 
 
 @pytest.mark.integration

@@ -99,6 +99,8 @@ CREATE TABLE users (
 
 **Seeding:** A default admin account is seeded from the `auth` section of `config/defaults.yml` by the Controller on startup. The password is hashed with bcrypt before insertion. Production deployments must change the default password via the Web-Interface settings page.
 
+> **Amended 2026-12-10 ([ADR-0034](0034-authentication-and-authorization.md)):** Default bcrypt admin seeding (`AuthSeeder` and the `auth` section of `config/defaults.yml`) was retired. Fresh stations start with an empty `users` table; the first administrator is created during first-boot setup (`POST /setup`) with an Argon2id password hash and the station's unique setup code.
+
 ### 2.5. Pydantic Validation — `schemas/settings.py`
 
 All configuration blobs are parsed and validated via Pydantic `BaseModel` classes in `silvasonic.core.schemas.settings`. This ensures:

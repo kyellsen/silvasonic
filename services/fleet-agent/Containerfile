@@ -24,6 +24,9 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
+# Pre-create runtime mountpoints so read-only mounts leave the container layer clean.
+RUN mkdir -p /run/silvasonic/api /run/silvasonic/fleet-agent
+
 # Health only: the agent serves nothing else and makes outgoing requests.
 EXPOSE 9300
 

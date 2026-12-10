@@ -3,7 +3,7 @@
 Each schema corresponds to a row (``section``) in the ``settings`` table.
 Defaults here MUST mirror ``config/defaults.yml``.
 
-Order: cross-cutting (station, recording, auth) first, then by roadmap
+Order: cross-cutting (station, recording) first, then by roadmap
 milestone (storage v0.5, sync v0.6, birdnet v0.7).
 
 Keys follow the naming rules of ADR-0033: a quantity carries its unit
@@ -83,13 +83,6 @@ class RecordingSettings(BaseModel):
     #: 1 to 32, as in the Station API contract (``RecordingSettings``); the
     #: bound keeps a client from storing a number no station could reach.
     max_microphones: int = Field(default=5, ge=1, le=32)
-
-
-class AuthDefaults(BaseModel):
-    """Default admin credentials (section: ``auth``)."""
-
-    default_username: str = "admin"
-    default_password: str = "1234"
 
 
 #: Bounds of a storage threshold an operator sets through the Station API
@@ -297,8 +290,7 @@ class BirdnetSettings(BaseModel):
 
 
 #: The model of each section a ``settings`` row can hold, in the order of
-#: ``config/defaults.yml``.  ``auth`` is not among them: its values become a
-#: ``users`` row.  A row holds every field of its model (ADR-0039 §2).
+#: ``config/defaults.yml``.  A row holds every field of its model (ADR-0039 §2).
 SETTINGS_SECTIONS: dict[str, type[BaseModel]] = {
     "station": StationSettings,
     "recording": RecordingSettings,
