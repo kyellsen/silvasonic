@@ -2327,7 +2327,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     tarball: Path = args.tarball
     config_src: Path = args.config
     install_script: Path = args.install_script
-    accept_script: Path = args.accept_script
+    accept_script: Path | None = args.accept_script
 
     config_text, config_doc = _load_config_file(config_src)
     workspace_name = str(config_doc.get("workspace_name", ""))
@@ -2701,12 +2701,22 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     steps_completed.append("start_native_unit")
 
     # Step 8: Run acceptance check as station user with --window and --fault sigkill
+    resolved_accept = (
+        accept_script
+        if accept_script is not None
+        else (
+            release_dir / "deploy" / "native" / "accept_recorder.py"
+            if release_dir is not None
+            and (release_dir / "deploy" / "native" / "accept_recorder.py").is_file()
+            else Path(__file__).resolve().parent / "accept_recorder.py"
+        )
+    )
     proc_acc = _run_as_station_user(
         owner,
         [
             sys.executable,
             "-I",
-            str(accept_script),
+            str(resolved_accept),
             "--root",
             str(root),
             "--window",
@@ -2868,8 +2878,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--accept-script",
         type=Path,
-        default=here / "accept_recorder.py",
-        help="Path to deploy/native/accept_recorder.py.",
+        default=None,
+        help=(
+            "Optional path to accept_recorder.py "
+            "(default: installed release's deploy/native/accept_recorder.py)."
+        ),
     )
 
     sub = parser.add_subparsers(dest="command", required=True)

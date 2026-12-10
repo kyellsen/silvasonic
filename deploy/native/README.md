@@ -135,12 +135,11 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
        <station-user>@<station-host>:/tmp/
    ```
 
-   On the station, move the scripts and configuration into a `0700` root-owned directory before running anything as `root` (running as `root`, each tool refuses to execute if its file, `--install-script`, `--config`, or holding directory is writable by anyone other than `root`):
+   On the station, move the scripts and configuration into a `0700` root-owned directory before running anything as `root` (running as `root`, each tool refuses to execute if its file, `--install-script`, `--config`, or holding directory is writable by anyone other than `root`; Step 8 runs the installed release's world-readable, root-owned `/opt/silvasonic/releases/<version>+<sha>/deploy/native/accept_recorder.py` as `<station-user>`):
 
    ```bash
    sudo install -d -m 0700 /root/silvasonic-stage1
    sudo install -m 0644 /tmp/install.py /root/silvasonic-stage1/install.py
-   sudo install -m 0644 /tmp/accept_recorder.py /root/silvasonic-stage1/accept_recorder.py
    sudo install -m 0644 /tmp/handover.py /root/silvasonic-stage1/handover.py
    sudo install -m 0644 /tmp/<instance-id>.json /root/silvasonic-stage1/<instance-id>.json
    sudo install -m 0644 /tmp/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
