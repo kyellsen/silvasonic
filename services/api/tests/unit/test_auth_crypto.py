@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import tracemalloc
 from collections.abc import Awaitable, Callable
 
 import pytest
@@ -451,3 +452,61 @@ class TestPasswordUnicodeNormalization:
         async with crypto._loop_semaphore():
             with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
                 await asyncio.wait_for(crypto.hash_password(expanding_overlong), timeout=0.5)
+
+    async def test_oversized_expanding_unicode_rejected_before_nfkc_without_stall_or_ram_spike(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Oversized NFKC-expanding payloads fail in O(1) before unicodedata.normalize runs."""
+        hashed = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$aGFzaA"
+        # U+FDFA expands 18x under NFKC (200,000 -> 3,600,000 chars, >20 MiB if normalized).
+        payload = "\ufdfa" * 200_000
+
+        class FailIfCalledHasher:
+            def verify(self, _password_hash: str, _password: str) -> bool:
+                raise AssertionError("Argon2 verify must not run on oversized payload")
+
+            def hash(self, _password: str) -> str:
+                raise AssertionError("Argon2 hash must not run on oversized payload")
+
+        monkeypatch.setattr(crypto, "_hasher", FailIfCalledHasher)
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            t0 = time.perf_counter()
+
+            assert await crypto.verify_password(hashed, payload) is False
+            assert crypto.verify_password_sync(hashed, payload) is False
+            await crypto.verify_dummy_password(payload)
+            with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+                await crypto.hash_password(payload)
+            with pytest.raises(ValueError, match=str(crypto.PASSWORD_MAX_LENGTH)):
+                crypto.hash_password_sync(payload)
+            with pytest.raises(ApiError) as policy_exc:
+                crypto.validate_password_policy(payload)
+            assert policy_exc.value.status == 422
+            assert policy_exc.value.errors is not None
+            assert policy_exc.value.errors[0].code == "password_too_long"
+
+            # Valid password with an oversized NFKC-expanding username must also stay O(1).
+            crypto.validate_password_policy("valid-field-station-2026", username=payload)
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert elapsed_ms < 25.0, f"Oversized NFKC payload stalled for {elapsed_ms:.1f} ms"
+        assert peak_bytes < 1024 * 1024, (
+            f"Oversized NFKC payload allocated {peak_bytes / (1024 * 1024):.1f} MiB"
+        )
+
+        # Maximum lossless 4:1 canonical composition shrinkage (1,021 raw -> 256 NFKC) stays valid.
+        monkeypatch.undo()
+        max_4to1_nfd = "\u03b1\u0313\u0300\u0345" * 255 + "x"
+        max_4to1_nfc = "\u1f82" * 255 + "x"
+        assert len(max_4to1_nfd) == 1021
+        assert len(max_4to1_nfc) == 256
+        crypto.validate_password_policy(max_4to1_nfd)
+        hashed_4to1 = await crypto.hash_password(max_4to1_nfd)
+        assert await crypto.verify_password(hashed_4to1, max_4to1_nfc) is True
