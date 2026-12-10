@@ -1990,3 +1990,119 @@ class TestNativeInstaller:
         out3 = json.loads(capsys.readouterr().out)
         assert code3 == 0, out3
         assert out3["ok"] is True
+
+    def test_o4_rerun_after_interrupted_rolling_restart_converges_and_restarts_lagging_units(
+        self, tmp_path: Path
+    ) -> None:
+        """O-4 (repro r2): re-running install after a killed rolling restart converges all units."""
+        import signal as _signal
+
+        root, _ = _setup_station_root(tmp_path)
+        units = [
+            "silvasonic-recorder@0869-0389-00000001.service",
+            "silvasonic-recorder@0869-0389-00000002.service",
+        ]
+        bin_dir, _log_file, _state_file = _install_fake_tools(
+            tmp_path, root=root, active_units=units
+        )
+        code_env, _ = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "init-env",
+                "--data-root",
+                "/var/lib/silvasonic",
+                "--runtime-path",
+                "/run/silvasonic",
+            ],
+        )
+        assert code_env == 0
+        v1_tb, v1_id = _build_test_tarball(
+            tmp_path, version="0.13.0", commit="4444444444444444444444444444444444444444"
+        )
+        code1, _ = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v1_tb)]
+        )
+        assert code1 == 0
+        v2_tb, v2_id = _build_test_tarball(
+            tmp_path, version="0.13.1", commit="5555555555555555555555555555555555555555"
+        )
+
+        # Hang `systemctl restart` to simulate an SSH drop / kill mid-rolling-restart.
+        real = bin_dir / "systemctl"
+        real_copy = bin_dir / "systemctl.real"
+        real.rename(real_copy)
+        real.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'restart':\n"
+            "    time.sleep(60)\n"
+            f"os.execv({str(real_copy)!r}, [{str(real_copy)!r}, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        real.chmod(0o755)
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(_INSTALL_SCRIPT),
+                "--root",
+                str(root),
+                "install",
+                "--check-timeout",
+                "3",
+                str(v2_tb),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            cur_link = root / "opt" / "silvasonic" / "current"
+            if cur_link.is_symlink() and cur_link.resolve().name == v2_id:
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        os.killpg(proc.pid, _signal.SIGKILL)
+        proc.wait()
+
+        # Restore normal systemctl and re-run the same install: must restart both v1 units!
+        real.unlink()
+        real_copy.rename(real)
+        code_rerun, out_rerun = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert code_rerun == 0, out_rerun
+        assert out_rerun["ok"] is True
+        assert out_rerun["already_current"] is False
+        assert out_rerun["changed"] is True
+        assert out_rerun["restarted_units"] == units
+
+        _, st = _run_installer(bin_dir, ["--root", str(root), "status"])
+        assert st["current"] == v2_id
+        assert {r["release"] for r in st["active_recorders"]} == {v2_id}
+
+        # Third run (now converged): already_current=True, restarted_units=[], changed=False.
+        code_third, out_third = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert code_third == 0, out_third
+        assert out_third["already_current"] is True
+        assert out_third["changed"] is False
+        assert out_third["restarted_units"] == []
+
+        # Also verify: if unit 1 has stale/wrong status.json version while exe is v2,
+        # install restarts ONLY unit 1.
+        st1 = root / "run" / "silvasonic" / "0869-0389-00000001" / "status.json"
+        doc1 = json.loads(st1.read_text(encoding="utf-8"))
+        doc1["version"] = v1_id
+        st1.write_text(json.dumps(doc1), encoding="utf-8")
+        code_partial, out_partial = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(v2_tb)]
+        )
+        assert code_partial == 0, out_partial
+        assert out_partial["already_current"] is False
+        assert out_partial["restarted_units"] == [units[0]]
