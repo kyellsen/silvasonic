@@ -467,7 +467,30 @@ test("review actions work on the recording page and the species page", async ({
 test("bulk reject asks first with ConfirmDialog and names the number; bulk confirm runs sequentially", async ({
   page,
 }, testInfo) => {
-  const apiState = await setupReviewApi(page, { writesEnabled: true, delayMs: 25 });
+  const gates = new Map<number, { arrived: Promise<void>; release: () => void }>();
+  const resolvers = new Map<number, { arrive: () => void; hold: Promise<void> }>();
+  for (const step of [1, 2]) {
+    let arrive = () => {};
+    let release = () => {};
+    const arrived = new Promise<void>((resolve) => {
+      arrive = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    gates.set(step, { arrived, release });
+    resolvers.set(step, { arrive, hold });
+  }
+
+  const apiState = await setupReviewApi(page, {
+    writesEnabled: true,
+    waitForPatch: async (_id, _body, attempt) => {
+      const gate = resolvers.get(attempt);
+      if (!gate) return;
+      gate.arrive();
+      await gate.hold;
+    },
+  });
   await page.goto("/discover?range=season");
 
   const checkboxes = page.getByTestId("select-detection");
@@ -504,6 +527,17 @@ test("bulk reject asks first with ConfirmDialog and names the number; bulk confi
   await expect(confirmButton).toBeEnabled();
   await confirmButton.click();
 
+  // Progress line counts sequentially as each PATCH finishes.
+  const progress = page.getByTestId("bulk-review-progress");
+  await gates.get(1)?.arrived;
+  await expect(progress).toHaveText("Updating 0 of 3…");
+  gates.get(1)?.release();
+
+  await gates.get(2)?.arrived;
+  await expect(progress).toHaveText("Updating 1 of 3…");
+  gates.get(2)?.release();
+
+  await expect(progress).toHaveCount(0);
   await expect(page.getByTestId("bulk-review-status")).toHaveText("Rejected 3 of 3.");
   expect(apiState.patches).toHaveLength(3);
   expect(apiState.maxConcurrent()).toBe(1);
