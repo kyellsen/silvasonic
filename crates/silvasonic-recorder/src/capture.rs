@@ -185,6 +185,50 @@ pub fn run_capture_with_xruns(
     )
 }
 
+/// Capture handle opened and prepared before acquiring workspace/announcing `recording`.
+///
+/// Holding the open ALSA `PCM` across startup guarantees no other process (such as a legacy
+/// container Recorder during Stage 1 handover) owns the microphone before `.buffer/` orphan
+/// rescue runs or `status.json` transitions to `recording` (Finding 1).
+pub enum OpenedCapture {
+    Alsa { pcm: PCM, negotiated_fmt: Format },
+    Mock,
+}
+
+/// Open and prepare the configured capture source before entering `recording` (Finding 1).
+///
+/// Both production ALSA (`PCM::new` + `HwParams` + `prepare`) and mock mode (`busy_file` /
+/// `capture_error_file`) go through this single entry point so busy or unavailable devices
+/// fail cleanly in `standby` before `.buffer/` rescue, ring allocation, or watchdog narrowing.
+pub fn open_capture(cfg: &RecorderConfig) -> Result<OpenedCapture, CaptureError> {
+    if cfg.mock_source {
+        if let Some(ref busy) = cfg.busy_file {
+            if busy.exists() {
+                return Err(CaptureError::DeviceBusy(format!(
+                    "mock capture device {} busy ({})",
+                    cfg.device,
+                    busy.display()
+                )));
+            }
+        }
+        if let Some(ref err_file) = cfg.capture_error_file {
+            if err_file.exists() {
+                return Err(CaptureError::Fatal(format!(
+                    "injected capture error ({})",
+                    err_file.display()
+                )));
+            }
+        }
+        Ok(OpenedCapture::Mock)
+    } else {
+        let (pcm, negotiated_fmt) = open_alsa_pcm(cfg)?;
+        Ok(OpenedCapture::Alsa {
+            pcm,
+            negotiated_fmt,
+        })
+    }
+}
+
 /// Like [`run_capture_with_xruns`], with an optional mock-mode device-presence callback
 /// used by lifecycle tests (`SILVASONIC_RECORDER_TEST_SYSFS_ROOT`) to simulate hot-unplug.
 pub fn run_capture_with_hooks(
@@ -196,14 +240,41 @@ pub fn run_capture_with_hooks(
     injected_xruns: &[InjectedXrun],
     presence_check: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(), CaptureError> {
+    run_capture_with_opened(
+        cfg,
+        None,
+        producer,
+        stop,
+        counters,
+        max_frames,
+        injected_xruns,
+        presence_check,
+    )
+}
+
+/// Like [`run_capture_with_hooks`], taking an already-opened [`OpenedCapture`] handle so
+/// capture can start immediately without reopening ALSA.
+#[allow(clippy::too_many_arguments)]
+pub fn run_capture_with_opened(
+    cfg: &RecorderConfig,
+    opened: Option<OpenedCapture>,
+    producer: &mut SampleProducer,
+    stop: &Arc<AtomicBool>,
+    counters: &Arc<CaptureCounters>,
+    max_frames: Option<u64>,
+    injected_xruns: &[InjectedXrun],
+    presence_check: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<(), CaptureError> {
     if cfg.mock_source {
-        if let Some(ref busy) = cfg.busy_file {
-            if busy.exists() {
-                return Err(CaptureError::DeviceBusy(format!(
-                    "mock capture device {} busy ({})",
-                    cfg.device,
-                    busy.display()
-                )));
+        if opened.is_none() {
+            if let Some(ref busy) = cfg.busy_file {
+                if busy.exists() {
+                    return Err(CaptureError::DeviceBusy(format!(
+                        "mock capture device {} busy ({})",
+                        cfg.device,
+                        busy.display()
+                    )));
+                }
             }
         }
         if let Some(ref path) = cfg.mock_file {
@@ -228,7 +299,14 @@ pub fn run_capture_with_hooks(
             )
         }
     } else {
-        run_alsa_capture(cfg, producer, stop, counters, max_frames)
+        let opened_alsa = match opened {
+            Some(OpenedCapture::Alsa {
+                pcm,
+                negotiated_fmt,
+            }) => Some((pcm, negotiated_fmt)),
+            _ => None,
+        };
+        run_alsa_capture_with_opened(cfg, opened_alsa, producer, stop, counters, max_frames)
     }
 }
 
@@ -676,13 +754,7 @@ fn handle_alsa_read_error(
     }
 }
 
-fn run_alsa_capture(
-    cfg: &RecorderConfig,
-    producer: &mut SampleProducer,
-    stop: &Arc<AtomicBool>,
-    counters: &Arc<CaptureCounters>,
-    max_frames: Option<u64>,
-) -> Result<(), CaptureError> {
+fn open_alsa_pcm(cfg: &RecorderConfig) -> Result<(PCM, Format), CaptureError> {
     // Open non-blocking so neither `open()` nor `readi()` can block forever on a hung device.
     let pcm = PCM::new(&cfg.device, Direction::Capture, true)
         .map_err(|e| classify_alsa_error(&format!("ALSA open {} failed", cfg.device), e))?;
@@ -731,6 +803,21 @@ fn run_alsa_capture(
 
     pcm.prepare()
         .map_err(|e| classify_alsa_error("ALSA prepare failed", e))?;
+    Ok((pcm, negotiated_fmt))
+}
+
+fn run_alsa_capture_with_opened(
+    cfg: &RecorderConfig,
+    opened: Option<(PCM, Format)>,
+    producer: &mut SampleProducer,
+    stop: &Arc<AtomicBool>,
+    counters: &Arc<CaptureCounters>,
+    max_frames: Option<u64>,
+) -> Result<(), CaptureError> {
+    let (pcm, negotiated_fmt) = match opened {
+        Some(pair) => pair,
+        None => open_alsa_pcm(cfg)?,
+    };
     pcm.start()
         .map_err(|e| classify_alsa_error("ALSA start failed", e))?;
 

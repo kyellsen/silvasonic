@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::capture::{
-    run_capture_with_hooks, shift_s32_to_s24, CaptureCounters, CaptureError, InjectedXrun,
+    run_capture_with_opened, shift_s32_to_s24, CaptureCounters, CaptureError, InjectedXrun,
+    OpenedCapture,
 };
 use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
@@ -861,6 +862,37 @@ pub fn run_pipeline_session(
     fault: Option<PipelineFault>,
     injected_xruns: &[InjectedXrun],
 ) -> PipelineOutcome {
+    run_pipeline_session_with_opened(
+        cfg,
+        status,
+        stats,
+        session_stop,
+        global_stop,
+        stopping_sent,
+        None,
+        on_capture_started,
+        presence_check,
+        fault,
+        injected_xruns,
+    )
+}
+
+/// Like [`run_pipeline_session`], taking an already-opened [`OpenedCapture`] handle so
+/// capture can begin without reopening ALSA after pre-open validation (Finding 1).
+#[allow(clippy::too_many_arguments)]
+pub fn run_pipeline_session_with_opened(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    session_stop: &Arc<AtomicBool>,
+    global_stop: Option<&Arc<AtomicBool>>,
+    stopping_sent: Option<&Arc<AtomicBool>>,
+    opened_capture: Option<OpenedCapture>,
+    mut on_capture_started: Option<Box<dyn FnOnce()>>,
+    presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    fault: Option<PipelineFault>,
+    injected_xruns: &[InjectedXrun],
+) -> PipelineOutcome {
     let run_id = generate_run_id();
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
@@ -923,8 +955,9 @@ pub fn run_pipeline_session(
             let check_ref: Option<&(dyn Fn() -> bool + Sync)> = cap_presence
                 .as_deref()
                 .map(|f| f as &(dyn Fn() -> bool + Sync));
-            run_capture_with_hooks(
+            run_capture_with_opened(
                 &cap_cfg,
+                opened_capture,
                 &mut producer,
                 &cap_stop,
                 &cap_counters,
@@ -972,12 +1005,9 @@ pub fn run_pipeline_session(
         }
     };
 
-    // Capture has started: invoke A-1 post-capture hook (spawns low-priority sync checker).
-    if let Some(cb) = on_capture_started {
-        cb();
-    }
-
     // Supervisor loop (N-8):
+    // - Invokes `on_capture_started` (A-1 background pending-sync check) ONLY after capture
+    //   has actually delivered its first audio frames (`captured_frames > 0`, Finding 7).
     // - Feeds WATCHDOG=1 ONLY when `captured_frames` advances (independent of segment promotion).
     // - Triggers Stall ONLY when `captured_frames` fails to advance for `cfg.stall_timeout_s`.
     // - Wakes immediately when either thread exits or `session_stop` is set.
@@ -1014,6 +1044,11 @@ pub fn run_pipeline_session(
         if cur_frames != last_frames_seen {
             last_frames_seen = cur_frames;
             last_frame_at = Instant::now();
+        }
+        if cur_frames > 0 {
+            if let Some(cb) = on_capture_started.take() {
+                cb();
+            }
         }
 
         if should_ping_capture_watchdog(cur_frames, last_wd_frames, last_wd_ping, wd_interval) {

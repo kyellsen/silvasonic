@@ -5,6 +5,7 @@
 //! keeps recording when a changed config is invalid, and exits with a classified exit
 //! code only on signal or unrecoverable failure.
 
+use crate::capture::{open_capture, CaptureError};
 use crate::clock::{is_clock_synced, now_utc_parts};
 use crate::config::{RecorderConfig, StationEnv, TestOverrides};
 use crate::contracts::{
@@ -18,7 +19,7 @@ use crate::exit_codes::{
 };
 use crate::health::{collect_proc_only_resources, sd_notify, ResourceCollector};
 use crate::logging;
-use crate::pipeline::{run_pipeline_session, PipelineOutcome};
+use crate::pipeline::{run_pipeline_session_with_opened, PipelineOutcome};
 use crate::sha256::sha256_bytes;
 use crate::stats::RecordingStats;
 use crate::status::{
@@ -306,6 +307,7 @@ pub fn run_lifecycle_with_presence_override(
     let mut pending_reload: Option<(String, Box<RecorderConfigDoc>)> = None;
     let mut last_standby_wd_ping = Instant::now();
     let mut in_standby_wd = true;
+    let mut last_logged_busy = false;
     let stopping_sent = Arc::new(AtomicBool::new(false));
 
     let exit_code: u8 = loop {
@@ -332,6 +334,7 @@ pub fn run_lifecycle_with_presence_override(
 
             match poll_config_file(&opts.config_path, &opts.instance_id) {
                 ConfigPoll::Absent => {
+                    last_logged_busy = false;
                     workspace_lock = None;
                     if let Ok(mut rc) = resources.try_lock() {
                         rc.set_storage_probe_path(opts.station_env.data_root.clone());
@@ -349,6 +352,7 @@ pub fn run_lifecycle_with_presence_override(
                     continue;
                 }
                 ConfigPoll::Rejected { error } => {
+                    last_logged_busy = false;
                     status.set_standby(RecorderStatusReason::ConfigRejected, Some(error), None);
                     flush_status(
                         &opts.station_env.runtime_path,
@@ -368,6 +372,7 @@ pub fn run_lifecycle_with_presence_override(
         let resolved = match resolve_device_selector(&doc.device, &sysfs_root, strict_alsa_sysfs) {
             Ok(r) => r,
             Err(err) => {
+                last_logged_busy = false;
                 if !in_standby_wd {
                     sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
                     in_standby_wd = true;
@@ -390,36 +395,7 @@ pub fn run_lifecycle_with_presence_override(
             }
         };
 
-        // 3. In mock mode, honour test busy flag before announcing Recording.
-        if opts.test_opts.mock_source
-            && opts
-                .test_opts
-                .busy_file
-                .as_ref()
-                .is_some_and(|p| p.exists())
-        {
-            if !in_standby_wd {
-                sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
-                in_standby_wd = true;
-            }
-            let meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
-            status.set_standby(
-                RecorderStatusReason::DeviceBusy,
-                Some(format!("capture device {} is busy", resolved.alsa_device)),
-                Some(meta),
-            );
-            flush_status(
-                &opts.station_env.runtime_path,
-                &status,
-                &stats,
-                &resources,
-                false,
-            );
-            sleep_interruptible(poll_interval, &global_stop);
-            continue;
-        }
-
-        // 4. Build session config and acquire/retain exclusive workspace flock (N-8).
+        // 3. Build session config before touching ALSA or workspace.
         let session_cfg = match RecorderConfig::from_contract_doc(
             &doc,
             &opts.station_env.data_root,
@@ -429,6 +405,7 @@ pub fn run_lifecycle_with_presence_override(
         ) {
             Ok(c) => c,
             Err(err) => {
+                last_logged_busy = false;
                 status.set_standby(RecorderStatusReason::ConfigRejected, Some(err), None);
                 flush_status(
                     &opts.station_env.runtime_path,
@@ -442,6 +419,86 @@ pub fn run_lifecycle_with_presence_override(
             }
         };
 
+        // 4. Open and prepare the capture device BEFORE acquiring workspace flock, running
+        //    `.buffer/` orphan rescue, narrowing `WATCHDOG_USEC`, or announcing `recording`
+        //    (Finding 1: guarantees `EBUSY` / failed open never steals another Recorder's
+        //    `.buffer/` files or flaps `status.json` to `recording`).
+        let opened_capture = match open_capture(&session_cfg) {
+            Ok(opened) => {
+                last_logged_busy = false;
+                opened
+            }
+            Err(CaptureError::DeviceBusy(msg)) => {
+                if !in_standby_wd {
+                    sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
+                    in_standby_wd = true;
+                }
+                if !last_logged_busy {
+                    logging::warning(
+                        "device.busy",
+                        &[
+                            ("device", json!(resolved.alsa_device)),
+                            ("error", json!(msg)),
+                        ],
+                    );
+                    last_logged_busy = true;
+                }
+                let meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
+                status.set_standby(RecorderStatusReason::DeviceBusy, Some(msg), Some(meta));
+                flush_status(
+                    &opts.station_env.runtime_path,
+                    &status,
+                    &stats,
+                    &resources,
+                    false,
+                );
+                sleep_interruptible(poll_interval, &global_stop);
+                continue;
+            }
+            Err(CaptureError::DeviceRemoved(msg)) => {
+                last_logged_busy = false;
+                if !in_standby_wd {
+                    sd_notify(&format!("WATCHDOG_USEC={STANDBY_WATCHDOG_USEC}"));
+                    in_standby_wd = true;
+                }
+                let meta = ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
+                status.set_standby(RecorderStatusReason::DeviceMissing, Some(msg), Some(meta));
+                flush_status(
+                    &opts.station_env.runtime_path,
+                    &status,
+                    &stats,
+                    &resources,
+                    false,
+                );
+                sleep_interruptible(poll_interval, &global_stop);
+                continue;
+            }
+            Err(CaptureError::Fatal(msg)) => {
+                last_logged_busy = false;
+                if matches!(
+                    resolve_device_selector(&doc.device, &sysfs_root, strict_alsa_sysfs),
+                    Err(DeviceError::DeviceMissing(_))
+                ) {
+                    let meta =
+                        ActiveConfigMeta::from_config_doc(&doc, resolved.alsa_device.clone());
+                    status.set_standby(RecorderStatusReason::DeviceMissing, Some(msg), Some(meta));
+                    flush_status(
+                        &opts.station_env.runtime_path,
+                        &status,
+                        &stats,
+                        &resources,
+                        false,
+                    );
+                    sleep_interruptible(poll_interval, &global_stop);
+                    continue;
+                }
+                logging::error("pipeline.capture_failed", &[("error", json!(msg))]);
+                status.set_stopped(RecorderStatusReason::CaptureFailed, Some(msg));
+                break EXIT_CAPTURE_FAILED;
+            }
+        };
+
+        // 5. Acquire/retain exclusive workspace flock (N-8) now that capture device is exclusively held.
         let same_ws = workspace_lock
             .as_ref()
             .is_some_and(|l| l.workspace() == session_cfg.workspace.as_path());
@@ -450,6 +507,7 @@ pub fn run_lifecycle_with_presence_override(
             match WorkspaceLock::acquire(&session_cfg.workspace) {
                 Ok(lock) => workspace_lock = Some(lock),
                 Err(err) => {
+                    drop(opened_capture);
                     logging::error("workspace.lock_failed", &[("error", json!(err))]);
                     status.set_stopped(RecorderStatusReason::Crashed, Some(err));
                     break EXIT_USAGE_OR_INSTALL;
@@ -617,13 +675,14 @@ pub fn run_lifecycle_with_presence_override(
                 None
             };
 
-        let outcome = run_pipeline_session(
+        let outcome = run_pipeline_session_with_opened(
             &session_cfg,
             &status,
             &stats,
             &session_stop,
             Some(&global_stop),
             Some(&stopping_sent),
+            Some(opened_capture),
             on_capture_started,
             presence_check,
             None,
