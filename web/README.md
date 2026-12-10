@@ -61,7 +61,7 @@ The package is self-contained: `pnpm` in this directory, Node as `package.json` 
 | `pnpm run test:e2e:container` | Playwright against the build, in desktop and phone viewport, inside the official Playwright image (needs `pnpm run build` first) |
 | `pnpm run gen:api` | `src/lib/api/schema.d.ts` from `docs/api/openapi.yaml` and `src/lib/api/fleet-schema.d.ts` from `docs/api/fleet-openapi.yaml`; `gen:api:check` fails when either differs |
 | `pnpm run design:sync` | Fetches the pinned release of the design tokens into `vendor/arbo-design`; `design:check` verifies the copy |
-| `pnpm run record:api` | Records the answers of a running API into `e2e/recorded/` for the browser tests |
+| `pnpm run record:api` | Records the answers of a running API into `e2e/recorded/` (or `--out <dir>` / `SILVASONIC_RECORD_DIR`) for the browser tests |
 
 ## 3. Design tokens
 
