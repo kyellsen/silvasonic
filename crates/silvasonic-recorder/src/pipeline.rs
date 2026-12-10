@@ -13,7 +13,7 @@ use crate::capture::{run_capture, shift_s32_to_s24, CaptureCounters};
 use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
 use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
 use crate::dsp::{select_channels, ProcessedDsp};
-use crate::durable::{build_segment_filename, generate_run_id, DurableMover};
+use crate::durable::{build_segment_filename, generate_run_id, set_target_xattr, DurableMover};
 use crate::ffi_flac::FlacEncoder;
 use crate::health::{sd_notify, HealthState};
 use crate::logging;
@@ -263,6 +263,10 @@ impl StreamWriter {
                 self.sample_format,
             )?),
         };
+
+        // Tag the in-progress `.part` with its intended target name immediately so even
+        // an abrupt SIGKILL/power cut before `promote()` retains its target name on xattr FS.
+        let _ = set_target_xattr(&part_path, &final_name);
 
         self.open = Some(OpenSegment {
             encoder,
