@@ -397,10 +397,6 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                 permanent, reason = True, str(e)
                 log.error("bats.init_failed", error=reason)
             except Exception as e:
-                if self._shutdown_event.is_set():
-                    del model
-                    self._model = None
-                    return None
                 reason = str(e)
                 log.warning("bats.init_retry", error=reason, retry_in_s=INIT_RETRY_INTERVAL_S)
             del model
