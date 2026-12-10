@@ -15,7 +15,6 @@ from silvasonic.core.schemas.analysis import (
 )
 from silvasonic.core.schemas.bats import BatsSettings
 from silvasonic.core.schemas.settings import (
-    AuthDefaults,
     BirdnetSettings,
     RecordingSettings,
     StationSettings,
@@ -119,7 +118,6 @@ class TestSettingsDefaultsMatchYaml:
     SCHEMAS: dict[str, type[BaseModel]] = {  # noqa: RUF012
         "station": StationSettings,
         "recording": RecordingSettings,
-        "auth": AuthDefaults,
         "storage": StorageSettings,
         "sync": SyncSettings,
         "birdnet": BirdnetSettings,
@@ -144,6 +142,14 @@ class TestSettingsDefaultsMatchYaml:
             return found
 
         assert forbidden.isdisjoint(_collect_keys(defaults))
+
+    def test_auth_defaults_schema_removed(self) -> None:
+        """AuthDefaults is no longer defined or exported by core schemas (ADR-0034)."""
+        import silvasonic.core.schemas as core_schemas
+        import silvasonic.core.schemas.settings as settings_module
+
+        assert not hasattr(settings_module, "AuthDefaults")
+        assert "AuthDefaults" not in core_schemas.__all__
 
     @pytest.mark.parametrize("section", list(SCHEMAS))
     def test_values(self, defaults: dict[str, Any], section: str) -> None:
