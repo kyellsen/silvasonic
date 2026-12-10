@@ -4,7 +4,7 @@
 > **Source Model:** `silvasonic.core.schemas.recorder.RecorderConfig`
 > **JSON Schema:** [`contracts/recorder-config/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/schema.json)
 > **Identity Vectors:** [`contracts/recorder-config/examples/device_identity_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/examples/device_identity_vectors.json)
-> **Authority:** [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-3, D-8, B-1 to B-4, B-6)
+> **Authority:** [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-3, D-8, B-1 to B-4, B-3a, B-6, B-6a)
 
 ## 1. Purpose
 
@@ -16,12 +16,13 @@
 
 *   **Path:** `<data_root>/config/recorder/<instance_id>.json` (default `/var/lib/silvasonic/config/recorder/<instance_id>.json`), mode `0644`, owner `silvasonic:silvasonic`.
 *   **Atomic write & single Controller lever (B-6):** To enable or reconfigure a microphone, the Controller writes to a sibling temporary file, fsyncs, and renames onto `<instance_id>.json`, bumping `revision` on every material change. To disable a microphone, the Controller removes `<instance_id>.json`. The Controller never talks to systemd and no root `reconcile` service exists.
-*   **Self-waiting Recorder (B-3, B-6):** `udev` starts `silvasonic-recorder@<instance_id>.service` for every plugged USB capture device whose identity matches `INSTANCE_ID_PATTERN` (with no `ConditionPathExists=` and no `BindsTo=` on a device unit). The Recorder watches `<data_root>/config/recorder/<instance_id>.json` and its ALSA device by itself:
-    *   File absent: stays in `standby` (`reason: "no_config"`).
+*   **Self-waiting Recorder (B-3, B-3a, B-6, B-6a):** `udev` starts `silvasonic-recorder@<instance_id>.service` for every plugged USB capture device whose identity matches `INSTANCE_ID_PATTERN` (with no `ConditionPathExists=` and no `BindsTo=` on a device unit). The Recorder watches `<data_root>/config/recorder/<instance_id>.json` and its ALSA device by itself:
+    *   File absent: stays in `standby` (`reason: "no_config"`) and **never opens or probes the capture device** (during Stage 1 a microphone may still belong to a container Recorder, B-6a).
     *   File invalid, unreadable, higher major `contract_version`, or `instance_id != %i` at start: stays in `standby` (`reason: "config_rejected"` with `detail`), does **not** exit.
     *   File invalid, unreadable, higher major `contract_version`, or `instance_id != %i` while recording: **keeps recording with the active configuration** and reports `state: "recording", reason: "config_rejected"` with `detail` (B-3).
-    *   File valid and changed while recording: finalises the open segment and applies the new configuration (by re-initialising or exiting `0` for systemd restart; builder chooses and states which).
-    *   File removed while recording: finalises the open segment and returns to `standby` (`reason: "no_config"`).
+    *   File valid and changed while recording: taken over **in the running process** — finalises the open segment and re-initialises on the same path as a device that went and returned (B-3a). The Recorder **never exits for a configuration change** (with `Restart=always` and growing delay, exiting would cost up to the restart delay cap after earlier restarts); every exit is a failure or the answer to a signal.
+    *   File removed while recording: finalises the open segment and returns to `standby` (`reason: "no_config"`), closing the capture device and never probing it while unconfigured.
+    *   Device present but busy (`EBUSY`): stays in `standby` (`reason: "device_busy"`) and retries on a fixed interval (B-6a).
 *   **Device identity mapping (B-4):** `device` is the **sole** input for locating the sound card; `instance_id` is an opaque identifier that must equal the systemd unit instance `%i` (otherwise rejected per B-3). The function "USB identity → `instance_id`" exists in **exactly two places** — the `udev` rule and the Controller's `device_scanner` — bound by [`device_identity_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/examples/device_identity_vectors.json):
     *   `{usb_vendor_id}-{usb_product_id}-{usb_serial}` when `usb_serial` is present and non-empty.
     *   `{usb_vendor_id}-{usb_product_id}-port{usb_bus_path}` when `usb_serial` is absent or empty.
@@ -43,7 +44,7 @@ Every field in `RecorderConfig` and the exact component that reads it:
 | `audio.channels` | Optional (`1`, `>= 1`) | **Rust Recorder ALSA capture setup & encoder:** configures hardware channel count (one channel per capsule by default, B-1). |
 | `audio.sample_format` | Optional (`"S16LE"`) | **Rust Recorder ALSA capture setup & sample converter:** selects ALSA PCM capture format (`"S16LE"`, `"S24LE"`, or `"S32LE"`). |
 | `processing.gain_db` | Optional (`0.0`) | **Rust Recorder DSP stage:** applies software gain in dB to the processed stream (`0.0` disables gain). |
-| `stream.raw_enabled` | Optional (`true`) | **Rust Recorder pipeline:** enables writing the native-rate raw stream under `data/raw/`. |
+| `stream.raw_enabled` | Optional (`true`, `Literal[True]`) | **Rust Recorder pipeline:** native-rate raw stream under `data/raw/` is always enabled ([ADR-0011](../../adr/0011-audio-recording-strategy.md) and [`segment-journal`](segment_journal.md) require `files.raw`; `false` is rejected by both JSON Schema and Pydantic). |
 | `stream.processed_enabled` | Optional (`true`) | **Rust Recorder resampler & pipeline:** enables 48 kHz resampling (`libsoxr`) and writing under `data/processed/`. |
 | `stream.segment_duration_s` | Optional (`10`, `>= 1`) | **Rust Recorder segment cutter & naming:** sets nominal segment rotation length in seconds (no 60 s cap, B-4) and the `<duration>s` token in segment names. |
 | `output_format` | **Required (no default, B-1)** | **Rust Recorder encoder & `verify` tool:** selects local segment container format (`"flac"` or `"wav"`) and filename extension. FLAC is the station default (B-1), with no schema default so the choice is always explicit. |
