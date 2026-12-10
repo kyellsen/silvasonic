@@ -2373,6 +2373,7 @@ class TestNativeAcceptRecorder:
                 time.sleep(0.02)
 
         monkeypatch.setattr(accept_mod.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(accept_mod, "_verify_root_only_writable", lambda *_a, **_kw: None)
         monkeypatch.setattr(
             accept_mod,
             "_sqlite_owner_runner",
@@ -2560,6 +2561,7 @@ class TestNativeAcceptRecorder:
         spec.loader.exec_module(accept_mod)
 
         env = _FakeStationEnv(tmp_path)
+        assert accept_mod.__file__ is not None
         script_path = os.path.normpath(str(Path(accept_mod.__file__).resolve()))
         script_dir = os.path.normpath(str(Path(accept_mod.__file__).resolve().parent))
         cfg_path = os.path.normpath(str(env.config_file.resolve()))

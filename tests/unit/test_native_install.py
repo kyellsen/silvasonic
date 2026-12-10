@@ -1940,6 +1940,7 @@ class TestNativeInstaller:
         spec.loader.exec_module(inst_mod)
 
         root, _ = _setup_station_root(tmp_path)
+        assert inst_mod.__file__ is not None
         script_path = os.path.normpath(str(Path(inst_mod.__file__).resolve()))
         script_dir = os.path.normpath(str(Path(inst_mod.__file__).resolve().parent))
         real_stat = os.stat

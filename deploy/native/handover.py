@@ -875,6 +875,71 @@ def _check_no_symlinks_below_data_root(data_root_dir: Path, rel_parts: list[str]
             return
 
 
+_STAGE_HINT = (
+    "stage scripts and config in a root-owned directory first: "
+    "sudo install -d -m 0700 /root/silvasonic-stage1 && "
+    "sudo install -m 0644 <files> /root/silvasonic-stage1/ && "
+    "sudo python3 -I /root/silvasonic-stage1/handover.py ..."
+)
+
+
+def _verify_root_only_writable(path: Path, *, label: str) -> None:
+    """When running as root, refuse if ``path`` or its directory is writable by non-root."""
+    if os.geteuid() != 0:
+        return
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"cannot inspect {label} ({path}) when running as root: {exc}; {_STAGE_HINT}",
+            failed_step="preconditions",
+        ) from exc
+    if stat.S_ISLNK(lst.st_mode) and lst.st_uid != 0:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"refusing non-root symlink for {label} ({path}, uid={lst.st_uid}); {_STAGE_HINT}",
+            failed_step="preconditions",
+        )
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"cannot inspect {label} ({path}) when running as root: {exc}; {_STAGE_HINT}",
+            failed_step="preconditions",
+        ) from exc
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        raise HandoverError(
+            EXIT_PRECONDITION,
+            f"refusing {label} ({path}) writable by non-root "
+            f"(uid={st.st_uid}, mode={oct(st.st_mode & 0o7777)}); {_STAGE_HINT}",
+            failed_step="preconditions",
+        )
+    dirs_to_check = [path.parent]
+    resolved_parent = path.resolve().parent
+    if resolved_parent != path.parent:
+        dirs_to_check.append(resolved_parent)
+    for directory in dirs_to_check:
+        try:
+            dir_st = os.stat(directory)
+        except OSError as exc:
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"cannot inspect directory for {label} ({directory}): {exc}; {_STAGE_HINT}",
+                failed_step="preconditions",
+            ) from exc
+        if dir_st.st_uid != 0 or (dir_st.st_mode & 0o022) != 0:
+            raise HandoverError(
+                EXIT_PRECONDITION,
+                f"refusing {label} in directory {directory} writable by non-root "
+                f"(uid={dir_st.st_uid}, mode={oct(dir_st.st_mode & 0o7777)}); {_STAGE_HINT}",
+                failed_step="preconditions",
+            )
+
+
 def _api_request(
     api_url: str,
     method: str,
@@ -2062,6 +2127,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             proc_env = subprocess.run(
                 [
                     sys.executable,
+                    "-I",
                     str(install_script),
                     "--root",
                     str(root),
@@ -2123,7 +2189,15 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     # Step 2: Install release
     proc_inst = subprocess.run(
-        [sys.executable, str(install_script), "--root", str(root), "install", str(tarball)],
+        [
+            sys.executable,
+            "-I",
+            str(install_script),
+            "--root",
+            str(root),
+            "install",
+            str(tarball),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -2304,6 +2378,7 @@ def cmd_forward(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         owner,
         [
             sys.executable,
+            "-I",
             str(accept_script),
             "--root",
             str(root),
@@ -2552,6 +2627,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        _verify_root_only_writable(Path(__file__), label="handover.py")
+        _verify_root_only_writable(args.install_script, label="--install-script")
+        cfg_arg = getattr(args, "config", None)
+        if cfg_arg is not None:
+            _verify_root_only_writable(cfg_arg, label="--config")
         code, payload = args.func(args)
     except HandoverError as exc:
         err_payload: dict[str, Any] = {
