@@ -64,7 +64,9 @@
 }
 
 /* Coarse-pointer hit targets (44 x 44 CSS px minimum) without changing fine-pointer
-   (desktop) density. A hit area may extend beyond the drawn control (switches). */
+   (desktop) density. A hit area may extend beyond the drawn control (switches).
+   Only `min-height` is set on flow/flex controls so Flexbox keeps `min-width: auto`
+   and never crushes text in horizontal rows or tab bars. */
 @media (pointer: coarse) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="hidden"]),
   select,
@@ -73,13 +75,11 @@
   label:has(> input[type="checkbox"]),
   label:has(> input[type="radio"]) {
     min-height: 2.75rem;
-    min-width: 2.75rem;
   }
 
   /* Standalone links outside running text and list-item stretched card links. */
   a[href]:not(.sr-only):not(:is(p, li, dd, td, figcaption) a) {
     min-height: 2.75rem;
-    min-width: 2.75rem;
   }
 
   /* Switches keep their 44 x 24 px visual track while expanding the tap hit box. */
