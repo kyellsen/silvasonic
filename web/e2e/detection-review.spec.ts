@@ -998,3 +998,95 @@ test("reopening a reviewed detection from PlayerBar shows its updated review sta
   await expect(details.getByTestId("review-corrected-display")).toContainText("Eurasian Blackbird");
   await expect(details.getByTestId("review-note")).toHaveValue("Verified song");
 });
+
+test("bulk review keeps its failure notice visible when 403 writes_disabled flips the station read-only", async ({
+  page,
+}) => {
+  let writesEnabled = true;
+  await setupReviewApi(page, {
+    writesEnabled: true,
+    onPatch: (_id, _body, attempt) => {
+      if (attempt === 3) {
+        writesEnabled = false;
+        return { status: 403, code: "writes_disabled", title: "Writes disabled" };
+      }
+      return null;
+    },
+  });
+  await page.route("**/api/v1/info", async (route) => {
+    await route.fulfill({
+      status: 200,
+      json: {
+        ...recorded.info,
+        setup_required: false,
+        auth_methods: [],
+        writes_enabled: writesEnabled,
+      },
+    });
+  });
+
+  await page.goto("/discover?range=season");
+  const checkboxes = page.getByTestId("select-detection");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await expect(rows).toHaveCount(recorded.detections.season.items.length);
+
+  await checkboxes.nth(0).check();
+  await checkboxes.nth(1).check();
+  await checkboxes.nth(2).check();
+  await checkboxes.nth(3).check();
+  await page.getByTestId("bulk-confirm").click();
+
+  // Wait for /info reload to hide the now-disallowed bulk controls.
+  await expect(page.getByTestId("bulk-review-bar")).toHaveCount(0);
+  await expect(page.getByTestId("select-detection")).toHaveCount(0);
+
+  // The status line telling how many succeeded and remain unchanged must stay visible.
+  const status = page.getByTestId("bulk-review-status");
+  await expect(status).toBeVisible();
+  await expect(status).toHaveAttribute("role", "alert");
+  await expect(status).toContainText("Stopped after 2 of 4:");
+  await expect(status).toContainText("The remaining 2 are unchanged.");
+  await expect(rows.nth(0).getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(rows.nth(1).getByTestId("review-badge")).toHaveText("Confirmed");
+  await expect(rows.nth(2).getByTestId("review-badge")).toHaveCount(0);
+});
+
+test("single review keeps its calm notice visible when 403 writes_disabled flips the station read-only", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  let writesEnabled = true;
+  await setupReviewApi(page, {
+    writesEnabled: true,
+    onPatch: () => {
+      writesEnabled = false;
+      return { status: 403, code: "writes_disabled", title: "Writes disabled" };
+    },
+  });
+  await page.route("**/api/v1/info", async (route) => {
+    await route.fulfill({
+      status: 200,
+      json: {
+        ...recorded.info,
+        setup_required: false,
+        auth_methods: [],
+        writes_enabled: writesEnabled,
+      },
+    });
+  });
+
+  await page.goto("/discover?range=season");
+  const rows = page.getByTestId("discover-detections").getByRole("button");
+  await rows.first().click();
+
+  const details = detailsPanel(page, phone);
+  await details.getByTestId("review-confirm").click();
+
+  // Wait for /info reload to hide review action buttons.
+  await expect(details.getByTestId("review-actions")).toHaveCount(0);
+
+  // The calm writes-disabled notice must remain visible in the review panel.
+  const notice = details.getByTestId("review-notice");
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveAttribute("role", "status");
+});
