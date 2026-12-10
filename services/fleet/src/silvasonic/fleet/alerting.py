@@ -1,19 +1,29 @@
 """Raising and resolving alerts (ADR-0047 §2.6).
 
-Two conditions make an alert, both judged from what the server stores:
+Three kinds of condition make an alert, all judged from what the server stores:
 
-*   ``station.silent``: no report within the silence period.
-*   ``recording.stalled``: the last report shows a microphone that should
-    record without a segment for the stalled period.  The subject is the
-    microphone.
+*   ``station.silent``: no report within the silence period; resolves as soon as
+    a report arrives.
+*   ``recording.stalled``: one condition per microphone with two witnesses —
+    the last report shows an expected microphone without a segment for the
+    stalled period, or the station reports its own critical ``recording.stalled``
+    alert (including for a microphone that has never written a segment).
+*   Forwarded station critical alerts: any other active critical alert carried
+    in the station's report (up to :data:`JUDGED_STATION_ALERTS` per report,
+    filtered by :mod:`silvasonic.fleet.alert_bounds`).
 
 One pass looks at every station, raises what is wrong and not raised yet,
-and resolves what is raised and over.  What cannot be told is left alone:
-silence while the server has not listened for a whole period, a stall
-while the report carries no microphones.
+and resolves what is raised and over.  Conditions opened from a station's
+report (``recording.stalled`` and forwarded critical alerts) resolve only after
+staying absent for the configured resolve hold (:data:`DEFAULT_RESOLVE_HOLD`),
+and their resolved duration excludes the hold span.  What cannot be told is
+left alone (and clears any in-progress resolve hold): silence while the server
+has not listened for a whole period, a stall while ``microphones`` is missing
+(or ``alerts`` is missing for a station-opened stall), and forwarded station
+alerts while ``alerts`` is missing.
 
 An alert is a row from the moment it is raised, and the row stays when it
-is resolved: the table is the history of what was disturbed when.  A
+is resolved: the table is the permanent history of what was disturbed when.  A
 condition that returns gets a new row.  The id therefore names one
 occurrence, unlike a station's own alerts, which are derived anew on every
 request and named by their condition
@@ -21,10 +31,12 @@ request and named by their condition
 
 A station is judged on its own: what one station's stored state makes
 fail is logged, its alerts stay as they are, and the others are judged
-(review P2).  A station raises at most :data:`MAX_STALLS_PER_HOUR` stalls
-an hour; a report that makes its microphones stall and recover by turns
-would otherwise send a message for every turn (review P4).  Silence is
-never held back.
+(review P2).  Row creation per station per hour is capped by
+:data:`MAX_STALLS_PER_HOUR` for stalls and
+:data:`MAX_STORED_STATION_ALERTS_PER_HOUR` for other station alerts (above the
+push budgets enforced in :mod:`silvasonic.fleet.watch`), logging
+``fleet.stalls_held`` and ``fleet.station_alert_rows_held`` once per held
+episode.  Silence is never held back.
 """
 
 import uuid
