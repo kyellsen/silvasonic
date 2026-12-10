@@ -490,11 +490,23 @@ class Recording(BaseModel):
 class DetectionReview(BaseModel):
     """Review of a detection (``DetectionReview``)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     state: ReviewState
-    corrected_species_id: str | None
-    note: str | None
-    reviewed_at: AwareDatetime | None
-    reviewed_by: uuid.UUID | None
+    corrected_species_id: str | None = Field(
+        default=None, strict=True, max_length=100, pattern=SLUG_PATTERN
+    )
+    note: str | None = Field(default=None, strict=True, max_length=1000)
+    reviewed_at: AwareDatetime | None = None
+    reviewed_by: uuid.UUID | None = None
+
+
+class DetectionUpdate(BaseModel):
+    """Confirm, reject or correct a detection (``DetectionUpdate``, a merge patch)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    review: DetectionReview
 
 
 class Detection(BaseModel):
