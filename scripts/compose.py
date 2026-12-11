@@ -94,6 +94,10 @@ def _fallback_runtime_paths(configured: Path | None = None) -> list[Path]:
     return candidates
 
 
+class RuntimePathConflictError(PermissionError):
+    """An already-existing runtime path cannot be used (foreign owner, symlink, or bad mode)."""
+
+
 def _make_runtime_dir(path: Path) -> None:
     """Make ``path`` and the Tier 1 subdirectories; refuse a path not this user's own.
 
@@ -104,19 +108,27 @@ def _make_runtime_dir(path: Path) -> None:
     subdirectories may be a symlink: Podman's bind mount would follow it.
 
     Raises:
-        OSError: a directory cannot be made, or is a link or another user's.
+        RuntimePathConflictError: ``path`` already exists on disk (e.g. owned by
+            another user or a symlink) and cannot be prepared safely.
+        OSError: an absent directory cannot be created.
     """
     is_shared_default = path == DEFAULT_RUNTIME_PATH
-    path.mkdir(mode=0o755 if is_shared_default else 0o700, parents=True, exist_ok=True)
-    _require_own_directory(path)
-    if is_shared_default:
-        if stat.S_IMODE(path.lstat().st_mode) & 0o022:
-            path.chmod(0o755)
-    else:
-        path.chmod(0o700)
-    for name in RUNTIME_SUBDIRS:
-        (path / name).mkdir(exist_ok=True)
-        _require_own_directory(path / name)
+    existed = os.path.lexists(path)
+    try:
+        path.mkdir(mode=0o755 if is_shared_default else 0o700, parents=True, exist_ok=True)
+        _require_own_directory(path)
+        if is_shared_default:
+            if stat.S_IMODE(path.lstat().st_mode) & 0o022:
+                path.chmod(0o755)
+        else:
+            path.chmod(0o700)
+        for name in RUNTIME_SUBDIRS:
+            (path / name).mkdir(exist_ok=True)
+            _require_own_directory(path / name)
+    except OSError as exc:
+        if existed:
+            raise RuntimePathConflictError(str(exc)) from exc
+        raise
 
 
 def _require_own_directory(path: Path) -> None:
@@ -131,13 +143,15 @@ def prepare_runtime_dir() -> Path:
 
     compose.yml mounts the path from the environment, and Podman refuses a
     mount whose source is missing. When ``SILVASONIC_RUNTIME_PATH`` is unset
-    and ``/run/silvasonic`` cannot be created (e.g. on a developer machine
-    without system ``tmpfiles.d``), fall back quietly to
+    and ``/run/silvasonic`` does not exist and cannot be created (e.g. on a
+    developer machine without system ``tmpfiles.d``), fall back quietly to
     ``$XDG_RUNTIME_DIR/silvasonic`` so status files remain in tmpfs without
-    spamming every command. Any failure of an explicitly configured path, or
-    any fallback past the per-user tmpfs, is reported to stderr. Only if no
-    candidate can be made is the configured path exported anyway, so that a
-    command that mounts nothing (``down``, ``logs``) still runs.
+    spamming every command. If the default path already exists on disk but
+    cannot be used (for instance because another user owns it or it is a
+    symlink), any explicitly configured path fails, or fallback goes past the
+    per-user tmpfs, the problem and fallback destination are reported to stderr.
+    Only if no candidate can be made is the configured path exported anyway, so
+    that a command that mounts nothing (``down``, ``logs``) still runs.
     """
     explicit = _configured_runtime_path()
     configured = explicit or DEFAULT_RUNTIME_PATH
@@ -149,9 +163,17 @@ def prepare_runtime_dir() -> Path:
             _make_runtime_dir(path)
         except OSError as exc:
             msg = f"Runtime directory {path} cannot be made: {exc}"
-            if quiet_xdg is not None and path == configured:
+            if (
+                quiet_xdg is not None
+                and path == configured
+                and not isinstance(exc, RuntimePathConflictError)
+            ):
                 deferred_error = msg
             else:
+                if path == configured:
+                    # An existing default path failed (e.g. foreign owner or symlink):
+                    # report both the failure and the fallback path loudly.
+                    quiet_xdg = None
                 if deferred_error is not None:
                     print_error(deferred_error)
                     deferred_error = None
