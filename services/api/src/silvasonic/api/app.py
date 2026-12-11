@@ -55,7 +55,7 @@ from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.api import API_VERSION
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.core.settings import DatabaseSettings
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
@@ -137,8 +137,45 @@ def _status_source(settings: ApiSettings) -> StatusSource:
     return RedisStatusSource(settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S)
 
 
-def _error_fingerprint(exc: BaseException) -> tuple[str, str]:
-    return (type(exc).__name__, str(exc))
+def _error_fingerprint(exc: BaseException) -> tuple[str, ...]:
+    """Return a stable, secret-free error key for retry log rate-limiting (M-1, M-2)."""
+    if isinstance(exc, ApiError):
+        return (type(exc).__name__, str(exc.status), exc.code)
+    if isinstance(exc, ForeignDatabaseError):
+        return (type(exc).__name__, str(exc.found), str(exc.expected), hex(exc.application_id))
+    if isinstance(exc, SchemaVersionError):
+        return (type(exc).__name__, str(exc.found), str(exc.expected))
+    if isinstance(exc, OSError):
+        if exc.errno is not None:
+            return (type(exc).__name__, str(exc.errno), exc.strerror or "")
+        return (type(exc).__name__, str(exc))
+    if isinstance(exc, DBAPIError):
+        orig = exc.orig
+        if orig is not None:
+            sqlite_code = getattr(orig, "sqlite_errorcode", None)
+            if sqlite_code is not None:
+                return (type(exc).__name__, type(orig).__name__, str(sqlite_code))
+            return (type(exc).__name__, type(orig).__name__, str(orig))
+        return (type(exc).__name__,)
+    return (type(exc).__name__,)
+
+
+def _safe_error_detail(exc: BaseException) -> str:
+    """Format *exc* without SQL statement parameters or random temp filenames (M-1, M-2)."""
+    if isinstance(exc, DBAPIError):
+        orig = exc.orig
+        if orig is not None:
+            return f"{type(orig).__name__}: {orig}"
+        return type(exc).__name__
+    if isinstance(exc, OSError):
+        if exc.errno is not None:
+            return f"[Errno {exc.errno}] {exc.strerror}" if exc.strerror else f"errno={exc.errno}"
+        return str(exc)
+    if isinstance(exc, ApiError):
+        return exc.detail or exc.code
+    if isinstance(exc, SchemaVersionError):
+        return str(exc)
+    return type(exc).__name__
 
 
 async def _fleet_token_retry_loop(
@@ -147,7 +184,7 @@ async def _fleet_token_retry_loop(
     *,
     retry_delays: tuple[float, ...],
     monotonic: Callable[[], float],
-    initial_error: tuple[str, str],
+    initial_error: tuple[str, ...],
     initial_logged_at: float,
 ) -> None:
     """Single-flight background retry for ``fleet-agent.token`` until it succeeds once."""
@@ -174,8 +211,8 @@ async def _fleet_token_retry_loop(
                 logger.warning(
                     "api.fleet_agent_token_retry_failed",
                     path=str(token_path),
-                    error_type=fingerprint[0],
-                    error=fingerprint[1],
+                    error_type=type(exc).__name__,
+                    error=_safe_error_detail(exc),
                     attempts=attempt,
                 )
                 last_error = fingerprint
@@ -202,8 +239,8 @@ async def _start_fleet_token_issuance(
         logger.warning(
             "api.fleet_agent_token_deferred",
             path=str(token_path),
-            error_type=fingerprint[0],
-            error=fingerprint[1],
+            error_type=type(exc).__name__,
+            error=_safe_error_detail(exc),
         )
         return asyncio.create_task(
             _fleet_token_retry_loop(
@@ -236,7 +273,7 @@ async def _retention_loop(
                 "api.auth_retention_failed",
                 clock_synchronized=synced,
                 error_type=type(exc).__name__,
-                error=str(exc),
+                error=_safe_error_detail(exc),
             )
         else:
             if result.total_deleted > 0:
