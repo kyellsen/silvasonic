@@ -2829,7 +2829,7 @@ class TestPasswordAndTokenRoutes:
                     async with orig_write(factory) as pre_db:
                         row = await pre_db.get(AuthSession, s3_id)
                         assert row is not None
-                        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+                        row.expires_at = env.clock.utc() - timedelta(seconds=1)
                     async with orig_write(factory) as db:
                         yield db
 
