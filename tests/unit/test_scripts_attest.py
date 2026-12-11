@@ -6,10 +6,8 @@ Uses real temporary Git repositories with a fake pipeline runner and a fake
 
 from __future__ import annotations
 
-import getpass
 import os
 import re
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -300,8 +298,6 @@ class TestAttestGuardsAndFlow:
         description = fields["description"]
         assert description == "full pipeline green locally in 04:12"
         assert re.fullmatch(r"full pipeline green locally in \d{2,}:\d{2}", description)
-        assert socket.gethostname() not in description
-        assert getpass.getuser() not in description
         assert str(repo) not in description
         assert "/" not in description
 
@@ -363,6 +359,37 @@ class TestAttestGuardsAndFlow:
             cwd=tmp_path,
             check=False,
         )
+
+    def test_default_pipeline_runner_invokes_run_full_pipeline(self, tmp_path: Path) -> None:
+        repo, sha = _init_repo(tmp_path)
+        gh_calls: list[list[str]] = []
+
+        with patch.object(attest, "run_full_pipeline", return_value=0) as run_pipeline:
+            code = attest.run_attest(
+                cwd=repo,
+                gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+                gh_bin="/usr/bin/gh",
+            )
+
+        assert code == 0
+        run_pipeline.assert_called_once_with(repo)
+        assert len(gh_calls) == 1
+        assert f"repos/example-org/silvasonic/statuses/{sha}" in gh_calls[0]
+
+    def test_default_pipeline_runner_failure_stops_before_posting(self, tmp_path: Path) -> None:
+        repo, _ = _init_repo(tmp_path)
+        gh_calls: list[list[str]] = []
+
+        with patch.object(attest, "run_full_pipeline", return_value=5) as run_pipeline:
+            code = attest.run_attest(
+                cwd=repo,
+                gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+                gh_bin="/usr/bin/gh",
+            )
+
+        assert code == 5
+        run_pipeline.assert_called_once_with(repo)
+        assert gh_calls == []
 
     def test_main_propagates_non_zero_exit_code(self) -> None:
         with (
