@@ -3839,3 +3839,67 @@ class TestR2cReviewFixes:
             spec.loader.exec_module(mod)
             assert "/root/silvasonic-release" in mod._STAGE_HINT, script_path
             assert "/root/silvasonic-stage1" not in mod._STAGE_HINT, script_path
+
+    def test_r2_f3_verify_passes_no_timeout_for_root_and_station_user(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 F3: verify passes timeout=None to subprocess.run for both root and user."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_r2f3", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env = _FakeStationEnv(tmp_path / "verify-timeout-arg", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        seg_path = env.workspace / "data" / "raw" / entry["files"]["raw"]["name"]
+        targets = accept_mod._load_targets(env.data_root, None)
+
+        fake_runuser = env.bin_dir / "runuser"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "sep = sys.argv.index('--')\n"
+            "proc = subprocess.run(sys.argv[sep + 1:], check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+
+        real_run = subprocess.run
+
+        # 1. Root path (via runuser): subprocess.run must receive timeout=None (not 15s or 300s).
+        root_timeouts: list[Any] = []
+
+        def _spy_root_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "verify" in cmd:
+                root_timeouts.append(kwargs.get("timeout"))
+            return real_run(cmd, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod.subprocess, "run", _spy_root_run)
+            mp.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            res_root = accept_mod._check_recorder_verify(
+                env.release_dir, targets, {targets[0].instance_id: [seg_path]}
+            )
+        assert res_root["ok"] is True, res_root
+        assert root_timeouts == [None], f"root verify received timeout={root_timeouts!r}"
+
+        # 2. Station-user path: subprocess.run must also receive timeout=None.
+        user_timeouts: list[Any] = []
+
+        def _spy_user_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "verify" in cmd:
+                user_timeouts.append(kwargs.get("timeout"))
+            return real_run(cmd, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 1000)
+            mp.setattr(accept_mod.subprocess, "run", _spy_user_run)
+            res_user = accept_mod._check_recorder_verify(
+                env.release_dir, targets, {targets[0].instance_id: [seg_path]}
+            )
+        assert res_user["ok"] is True, res_user
+        assert user_timeouts == [None], f"station-user verify received timeout={user_timeouts!r}"
