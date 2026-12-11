@@ -2391,8 +2391,21 @@ _STAGE_HINT = (
 )
 
 
+def _ancestor_dirs(path: Path) -> list[Path]:
+    """Return every ancestor directory along both the lexical and resolved path up to ``/``."""
+    seen: set[str] = set()
+    dirs: list[Path] = []
+    for base in (path.absolute(), path.resolve()):
+        for ancestor in base.parents:
+            norm = os.path.normpath(os.fspath(ancestor))
+            if norm not in seen:
+                seen.add(norm)
+                dirs.append(ancestor)
+    return dirs
+
+
 def _verify_root_only_writable(path: Path, *, label: str) -> None:
-    """When running as root, refuse if ``path`` or its directory is writable by non-root."""
+    """When running as root, refuse if ``path`` or any ancestor dir is writable by non-root."""
     if os.geteuid() != 0:
         return
     try:
@@ -2418,17 +2431,19 @@ def _verify_root_only_writable(path: Path, *, label: str) -> None:
             f"refusing {label} ({path}) writable by non-root "
             f"(uid={st.st_uid}, mode={oct(st.st_mode & 0o7777)}); {_STAGE_HINT}"
         )
-    dirs_to_check = [path.parent]
-    resolved_parent = path.resolve().parent
-    if resolved_parent != path.parent:
-        dirs_to_check.append(resolved_parent)
-    for directory in dirs_to_check:
+    for directory in _ancestor_dirs(path):
         try:
+            dir_lst = os.lstat(directory)
             dir_st = os.stat(directory)
         except OSError as exc:
             raise RuntimeError(
                 f"cannot inspect directory for {label} ({directory}): {exc}; {_STAGE_HINT}"
             ) from exc
+        if stat.S_ISLNK(dir_lst.st_mode) and dir_lst.st_uid != 0:
+            raise RuntimeError(
+                f"refusing non-root symlink directory {directory} for {label} "
+                f"(uid={dir_lst.st_uid}); {_STAGE_HINT}"
+            )
         if dir_st.st_uid != 0 or (dir_st.st_mode & 0o022) != 0:
             raise RuntimeError(
                 f"refusing {label} in directory {directory} writable by non-root "

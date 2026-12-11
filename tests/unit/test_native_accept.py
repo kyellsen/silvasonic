@@ -2600,6 +2600,15 @@ class TestNativeAcceptRecorder:
         assert out1["ok"] is False
         assert "sudo install -d -m 0700" in out1["error"]
 
+        script_ancestors = {
+            os.path.normpath(str(anc)): (0, 0o755)
+            for candidate in (
+                Path(accept_mod.__file__).absolute(),
+                Path(accept_mod.__file__).resolve(),
+            )
+            for anc in candidate.parents
+        }
+
         # 2. Script root-owned in 0700 dir, non-root --config OUTSIDE <data-root>/config/recorder/
         #    -> refused.
         ext_cfg = tmp_path / "external-untrusted.json"
@@ -2609,6 +2618,7 @@ class TestNativeAcceptRecorder:
         with monkeypatch.context() as mp:
             mp.setattr(accept_mod.os, "geteuid", lambda: 0)
             ov2 = {
+                **script_ancestors,
                 script_path: (0, 0o644),
                 script_dir: (0, 0o700),
                 ext_cfg_path: (1000, 0o644),
@@ -2629,7 +2639,7 @@ class TestNativeAcceptRecorder:
         sym_cfg.symlink_to(ext_cfg)
         with monkeypatch.context() as mp:
             mp.setattr(accept_mod.os, "geteuid", lambda: 0)
-            ov3 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
+            ov3 = {**script_ancestors, script_path: (0, 0o644), script_dir: (0, 0o700)}
             mp.setattr(accept_mod.os, "stat", _fake_stat(ov3))
             mp.setattr(accept_mod.os, "lstat", _fake_lstat(ov3))
             code3 = accept_mod.main(
@@ -2708,7 +2718,7 @@ class TestNativeAcceptRecorder:
         try:
             with monkeypatch.context() as mp:
                 mp.setattr(accept_mod.os, "geteuid", lambda: 0)
-                ov4 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
+                ov4 = {**script_ancestors, script_path: (0, 0o644), script_dir: (0, 0o700)}
                 mp.setattr(accept_mod.os, "stat", _fake_stat(ov4))
                 mp.setattr(accept_mod.os, "lstat", _fake_lstat(ov4))
                 mp.setattr(
