@@ -26,9 +26,20 @@ import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
+import { detectionClipFilename } from "#lib/timeline/audio.ts";
+import DownloadLink from "#lib/timeline/DownloadLink.svelte";
+import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 import { page } from "$app/state";
 
 let { detection }: { detection: Schemas["Detection"] } = $props();
+
+const downloader = new MediaDownloader();
+
+$effect(() => {
+  void detection.id;
+  untrack(() => downloader.reset());
+  return () => downloader.reset();
+});
 
 let started = $derived(new Date(detection.started_at));
 let seconds = $derived((new Date(detection.ended_at).getTime() - started.getTime()) / 1000);
@@ -81,9 +92,37 @@ function play(): void {
   </div>
 
   {#if detection.clip_url && !player.failedOn(detection.clip_url)}
-    <Button class="w-full" onclick={play}>
-      <Play aria-hidden="true" />{m.detection_play()}
-    </Button>
+    <div class="space-y-2">
+      <div class="grid gap-2">
+        <Button class="w-full" onclick={play}>
+          <Play aria-hidden="true" />{m.detection_play()}
+        </Button>
+        <DownloadLink
+          {downloader}
+          key="clip"
+          url={detection.clip_url}
+          id={detection.id}
+          fallbackName={detectionClipFilename(detection)}
+          label={m.detection_download_clip()}
+          class="w-full"
+          testid="detection-download-clip"
+        />
+      </div>
+      {#if downloader.busy}
+        <p
+          class="text-xs text-muted-foreground"
+          role="status"
+          data-testid="detection-download-status"
+        >
+          {m.media_download_preparing()}
+        </p>
+      {/if}
+      {#if downloader.error}
+        <p class="text-sm text-danger-text" role="alert" data-testid="detection-download-error">
+          {downloader.error}
+        </p>
+      {/if}
+    </div>
   {:else}
     <EmptyState
       kind="unavailable"
