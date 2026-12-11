@@ -27,7 +27,7 @@ from pathlib import Path
 
 import structlog
 from silvasonic.api.auth.setup import SetupCodeExistsError, create_setup_code_file
-from silvasonic.api.settings import ApiSettings
+from silvasonic.api.settings import setup_code_path_from_env
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -78,7 +78,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
 
-    target: Path | None = args.path or ApiSettings().API_SETUP_CODE_PATH
+    target: Path | None = args.path or setup_code_path_from_env()
     if target is None:
         print(
             "Error: specify --path or set SILVASONIC_API_SETUP_CODE_PATH.",
