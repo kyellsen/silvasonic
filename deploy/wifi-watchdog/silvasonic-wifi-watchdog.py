@@ -100,6 +100,7 @@ class DeviceState:
     last_success_at: float | None = None
     reconnect_count: int = 0
     tried_uuids: tuple[str, ...] = ()
+    round_remaining: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -297,7 +298,12 @@ def eligible_profiles_for_device(
 
 def _reset_outage(prev: DeviceState) -> DeviceState:
     return replace(
-        prev, first_seen_down=None, failed_attempts=0, next_attempt_at=None, tried_uuids=()
+        prev,
+        first_seen_down=None,
+        failed_attempts=0,
+        next_attempt_at=None,
+        tried_uuids=(),
+        round_remaining=(),
     )
 
 
@@ -405,26 +411,45 @@ def decide(
             continue
 
         all_uuids = tuple(p.uuid for p in available)
-        untried = tuple(u for u in all_uuids if u not in prev.tried_uuids)
-        if not untried:
-            prev = replace(prev, tried_uuids=())
-            untried = all_uuids
-        chosen = untried[:max_profiles_per_tick]
+        resume = tuple(u for u in prev.round_remaining if u in all_uuids)
+        if resume:
+            chosen = resume[:max_profiles_per_tick]
+            after_tried = set(prev.tried_uuids) | set(chosen)
+            has_more = len(all_uuids) > max_profiles_per_tick and any(
+                u not in after_tried for u in all_uuids[1:]
+            )
+        elif len(all_uuids) <= max_profiles_per_tick:
+            prev = replace(prev, tried_uuids=(), round_remaining=())
+            chosen = all_uuids
+            has_more = False
+        else:
+            prev = replace(prev, round_remaining=())
+            best, rest = all_uuids[0], all_uuids[1:]
+            untried_rest = tuple(u for u in rest if u not in prev.tried_uuids)
+            if not untried_rest:
+                prev = replace(prev, tried_uuids=())
+                untried_rest = rest
+            rest_slots = max(0, max_profiles_per_tick - 1)
+            chosen = (best, *untried_rest[:rest_slots])
+            has_more = len(untried_rest) > rest_slots
         claimed_uuids.update(chosen)
-        actions.append(ReconnectAction(dev.name, chosen, has_more=len(untried) > len(chosen)))
+        actions.append(ReconnectAction(dev.name, chosen, has_more=has_more))
         new_devices[dev.name] = prev
 
     return Decision(tuple(actions), WatchdogState(new_devices), tuple(logs))
 
 
 def record_partial_progress(
-    state: WatchdogState, device: str, tried_uuids: Sequence[str]
+    state: WatchdogState,
+    device: str,
+    tried_uuids: Sequence[str],
+    round_remaining: Sequence[str] = (),
 ) -> WatchdogState:
     """Persist profiles already tried in a budget-truncated round without starting back-off."""
     new_devices = dict(state.devices)
     prev = new_devices.get(device, DeviceState())
     merged = tuple(dict.fromkeys((*prev.tried_uuids, *tried_uuids)))
-    new_devices[device] = replace(prev, tried_uuids=merged)
+    new_devices[device] = replace(prev, tried_uuids=merged, round_remaining=tuple(round_remaining))
     return WatchdogState(new_devices)
 
 
@@ -453,7 +478,11 @@ def record_attempt_result(
     next_at = now + delay
     next_tried = tuple(dict.fromkeys((*prev.tried_uuids, *keep_tried))) if keep_tried else ()
     new_devices[device] = replace(
-        prev, failed_attempts=failed, next_attempt_at=next_at, tried_uuids=next_tried
+        prev,
+        failed_attempts=failed,
+        next_attempt_at=next_at,
+        tried_uuids=next_tried,
+        round_remaining=(),
     )
     until_label = (
         datetime.fromtimestamp(wall_now + delay, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -483,6 +512,14 @@ def _non_neg_int(value: object) -> int:
     return value
 
 
+def _token_tuple(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and _is_safe_token(item) for item in value
+    ):
+        raise ValueError
+    return tuple(value)
+
+
 def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
     """Load watchdog state JSON; return ``(WatchdogState(), was_corrupt)`` on bad files."""
     try:
@@ -501,18 +538,14 @@ def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
                 return WatchdogState(), True
             if not isinstance(entry, Mapping):
                 return WatchdogState(), True
-            raw_tried = entry.get("tried_uuids", [])
-            if not isinstance(raw_tried, list) or not all(
-                isinstance(item, str) and _is_safe_token(item) for item in raw_tried
-            ):
-                return WatchdogState(), True
             devices[dev_name] = DeviceState(
                 first_seen_down=_opt_float(entry.get("first_seen_down")),
                 failed_attempts=_non_neg_int(entry.get("failed_attempts", 0)),
                 next_attempt_at=_opt_float(entry.get("next_attempt_at")),
                 last_success_at=_opt_float(entry.get("last_success_at")),
                 reconnect_count=_non_neg_int(entry.get("reconnect_count", 0)),
-                tried_uuids=tuple(raw_tried),
+                tried_uuids=_token_tuple(entry.get("tried_uuids", [])),
+                round_remaining=_token_tuple(entry.get("round_remaining", [])),
             )
     except _STATE_READ_ERRORS:
         return WatchdogState(), True
@@ -728,7 +761,10 @@ def run_tick(
                 )
             else:
                 pre_state = record_partial_progress(
-                    current_state, action.device, [*tried_this_tick, uuid]
+                    current_state,
+                    action.device,
+                    [*tried_this_tick, uuid],
+                    round_remaining=action.profile_uuids[idx + 1 :],
                 )
             save_state(state_path, pre_state, emit)
             state_saved = True
@@ -782,7 +818,10 @@ def run_tick(
         else:
             if tried_this_tick:
                 current_state = record_partial_progress(
-                    current_state, action.device, tried_this_tick
+                    current_state,
+                    action.device,
+                    tried_this_tick,
+                    round_remaining=action.profile_uuids[len(tried_this_tick) :],
                 )
                 save_state(state_path, current_state, emit)
                 state_saved = True
