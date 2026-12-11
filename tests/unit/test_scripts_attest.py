@@ -6,10 +6,14 @@ Uses real temporary Git repositories with a fake pipeline runner and a fake
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import signal
 import subprocess
 import sys
+import textwrap
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -399,6 +403,134 @@ class TestAttestGuardsAndFlow:
             attest.main(["--dry-run"])
         assert ended.value.code == 4
         run_attest_mock.assert_called_once_with(dry_run=True, remote="origin")
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if process ``pid`` still exists (works across PID namespaces)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@pytest.mark.unit
+class TestAttestSignalHandling:
+    """Interrupting ``just attest`` (SIGTERM or Ctrl-C) lets ``ci.py`` end its stage."""
+
+    @pytest.mark.parametrize("signal_mode", ["sigterm", "sigint_group"])
+    def test_interrupted_attest_does_not_leave_pipeline_stage_running(
+        self,
+        tmp_path: Path,
+        signal_mode: str,
+    ) -> None:
+        repo, _ = _init_repo(tmp_path)
+        ready_file = tmp_path / "stage.pid"
+        stdout_file = tmp_path / "attest.stdout"
+        scripts_dir = _ROOT / "scripts"
+
+        stage_script = tmp_path / "stage.py"
+        stage_script.write_text(
+            textwrap.dedent(
+                f"""\
+                import os, signal, time
+                from pathlib import Path
+
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                Path({str(ready_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+                time.sleep(300)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        stand_in_ci = repo / "scripts" / "ci.py"
+        stand_in_ci.parent.mkdir(parents=True, exist_ok=True)
+        stand_in_ci.write_text(
+            textwrap.dedent(
+                f"""\
+                import sys
+                from pathlib import Path
+
+                sys.path.insert(0, {str(scripts_dir)!r})
+                import memory_cap
+
+                memory_cap.cap_available = lambda: False
+                memory_cap.GRACE_S = 1.0
+                memory_cap.run_capped(
+                    [sys.executable, {str(stage_script)!r}],
+                    stage="signal-test",
+                    cwd=Path.cwd(),
+                )
+                """
+            ),
+            encoding="utf-8",
+        )
+        _git(repo, "add", "--", "scripts/ci.py")
+        _git(repo, "commit", "-q", "-m", "test: add stand-in ci.py")
+
+        driver = textwrap.dedent(
+            f"""\
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, {str(scripts_dir)!r})
+            import attest
+
+            sys.exit(attest.run_attest(dry_run=True, cwd=Path({str(repo)!r})))
+            """
+        )
+        env = {**_clean_git_env(), "CI": "true"}
+        with stdout_file.open("w", encoding="utf-8") as out_handle:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", driver],
+                cwd=repo,
+                env=env,
+                stdout=out_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        stage_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if ready_file.is_file():
+                    raw = ready_file.read_text(encoding="utf-8").strip()
+                    if raw.isdigit():
+                        stage_pid = int(raw)
+                        break
+                assert proc.poll() is None, "attest exited before stage started"
+                time.sleep(0.05)
+
+            assert stage_pid is not None, "stand-in stage never started"
+            assert _pid_alive(stage_pid)
+
+            if signal_mode == "sigterm":
+                os.kill(proc.pid, signal.SIGTERM)
+            else:
+                os.killpg(proc.pid, signal.SIGINT)
+
+            returncode = proc.wait(timeout=15.0)
+            assert returncode != 0
+            assert "Dry run — would run:" not in stdout_file.read_text(encoding="utf-8")
+
+            gone_deadline = time.monotonic() + 2.0
+            while _pid_alive(stage_pid) and time.monotonic() < gone_deadline:
+                time.sleep(0.05)
+            assert not _pid_alive(stage_pid), (
+                f"stage process {stage_pid} outlived interrupted attest ({signal_mode})"
+            )
+        finally:
+            if stage_pid is not None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.kill(stage_pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
 
 
 @pytest.mark.unit
