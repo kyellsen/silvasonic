@@ -65,7 +65,9 @@ info:
     with an API token (ADR-0034). A cookie-authenticated request with an unsafe
     method must send `X-Silvasonic-Csrf: 1` and comes from the station's own
     origin, or it is rejected with `403` and code `csrf_rejected`. Token
-    requests carry no ambient credentials and are exempt.
+    requests carry no ambient credentials and are exempt. Request bodies under
+    `/api/v1` are capped at 64 KiB by default; larger bodies are rejected with
+    `413` and code `payload_too_large`.
 
     ## Compatibility
 

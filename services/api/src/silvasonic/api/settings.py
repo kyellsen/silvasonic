@@ -1,13 +1,53 @@
 """Infrastructure settings of the API service, from ``SILVASONIC_*`` variables."""
 
+import ipaddress
+import os
 from pathlib import Path
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from silvasonic.core.schemas.network import DEFAULT_SOCKET
 
+type TrustedProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
 #: The contract in a checkout of the repository; the image sets its own path.
 _REPOSITORY_CONTRACT = Path(__file__).resolve().parents[5] / "docs" / "api" / "openapi.yaml"
+
+
+def parse_trusted_proxies(value: str) -> tuple[TrustedProxyNetwork, ...]:
+    """Parse comma-separated IP addresses or CIDR networks for ``SILVASONIC_API_TRUSTED_PROXIES``.
+
+    An empty or whitespace-only string returns ``()`` (trust no proxy).  Any
+    malformed or empty comma-separated entry raises :class:`ValueError` naming
+    ``SILVASONIC_API_TRUSTED_PROXIES``.
+    """
+    stripped = value.strip()
+    if not stripped:
+        return ()
+    networks: list[TrustedProxyNetwork] = []
+    for raw_entry in stripped.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            raise ValueError(
+                "SILVASONIC_API_TRUSTED_PROXIES contains an empty entry; "
+                "use comma-separated IP addresses or CIDR networks."
+            )
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=True))
+        except ValueError:
+            raise ValueError(
+                f"SILVASONIC_API_TRUSTED_PROXIES entry {entry!r} is not a valid IP address "
+                "or CIDR network."
+            ) from None
+    return tuple(networks)
+
+
+def setup_code_path_from_env() -> Path | None:
+    """Read ``SILVASONIC_API_SETUP_CODE_PATH`` without validating unrelated HTTP settings."""
+    raw = os.environ.get("SILVASONIC_API_SETUP_CODE_PATH")
+    if raw is None or not raw.strip():
+        return None
+    return Path(raw)
 
 
 class ApiSettings(BaseSettings):
@@ -95,10 +135,38 @@ class ApiSettings(BaseSettings):
     #: deleted once the first administrator claims the station.
     API_SETUP_CODE_PATH: Path | None = None
 
-    @field_validator("API_SETUP_CODE_PATH", mode="before")
+    #: Comma-separated IP addresses or CIDR networks of reverse proxies trusted
+    #: to supply ``X-Forwarded-For``, ``X-Forwarded-Proto`` and
+    #: ``X-Forwarded-Host`` (M-4).  Empty means trust no proxy headers at all.
+    API_TRUSTED_PROXIES: str = ""
+
+    #: Path where the API writes the station-owned ``fleet-agent`` Bearer token
+    #: file (mode 0600, ADR-0034 §5.2).  When unset, no token is issued and no
+    #: background retry task is started.
+    API_FLEET_TOKEN_PATH: Path | None = None
+
+    #: Default maximum request body size in bytes under ``/api/v1`` (64 KiB, M-5).
+    API_AUTH_BODY_MAX_BYTES: int = Field(default=65_536, ge=1024, le=1_048_576)
+
+    #: Seconds between background auth retention pruning passes (default 1 hour).
+    API_RETENTION_INTERVAL_S: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("API_SETUP_CODE_PATH", "API_FLEET_TOKEN_PATH", mode="before")
     @classmethod
-    def _empty_setup_code_path_is_none(cls, value: object) -> object:
+    def _empty_optional_path_is_none(cls, value: object) -> object:
         """Treat empty or whitespace-only env values as unset instead of ``Path('.')``."""
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("API_TRUSTED_PROXIES")
+    @classmethod
+    def _validate_trusted_proxies(cls, value: str) -> str:
+        """Validate comma-separated IP addresses/CIDRs at startup (M-4)."""
+        parse_trusted_proxies(value)
+        return value.strip()
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[TrustedProxyNetwork, ...]:
+        """Parsed IPv4/IPv6 networks from :attr:`API_TRUSTED_PROXIES`."""
+        return parse_trusted_proxies(self.API_TRUSTED_PROXIES)
