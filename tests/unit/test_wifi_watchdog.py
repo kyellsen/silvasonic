@@ -431,7 +431,8 @@ class TestWifiWatchdogDecisions:
             for uuid in (_UUID_1, _UUID_2, _UUID_3, _UUID_4)
         }
 
-        # Case 1: all four fail -> round 1 tries 1..3, round 2 tries 4, round 3 wraps to 1..3.
+        # Case 1: all four fail -> round 1 tries 1..3, round 2 tries [1, 4] (best network is
+        # never skipped), round 3 wraps to 1..3.
         state_fail = tmp_path / "rotate_fail.json"
         fake_fail = _FakeNmcli(
             mod,
@@ -461,11 +462,11 @@ class TestWifiWatchdogDecisions:
         assert per_tick_uuids == [
             [],
             [_UUID_1, _UUID_2, _UUID_3],
-            [_UUID_4],
+            [_UUID_1, _UUID_4],
             [_UUID_1, _UUID_2, _UUID_3],
         ]
 
-        # Case 2: only the fourth profile succeeds -> connects on round 2.
+        # Case 2: only the fourth profile succeeds -> connects on round 2 after checking #1.
         state_ok = tmp_path / "rotate_ok.json"
         fake_ok = _FakeNmcli(
             mod,
@@ -494,6 +495,7 @@ class TestWifiWatchdogDecisions:
             _UUID_1,
             _UUID_2,
             _UUID_3,
+            _UUID_1,
             _UUID_4,
         ]
         assert any(f"event=success device=wlan0 uuid={_UUID_4}" in line for line in logs_ok)
@@ -501,6 +503,121 @@ class TestWifiWatchdogDecisions:
         assert not was_corrupt
         assert saved.devices["wlan0"].reconnect_count == 1
         assert saved.devices["wlan0"].failed_attempts == 0
+        assert saved.devices["wlan0"].tried_uuids == ()
+
+        # Case 3: best network returns after round 1 -> connects immediately on round 2.
+        state_top_back = tmp_path / "top_returns.json"
+        fake_top_back = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                uuid: (4, "Error: Connection activation failed")
+                for uuid in (_UUID_1, _UUID_2, _UUID_3, _UUID_4)
+            },
+        )
+        for now in (100.0, 280.0):
+            assert (
+                mod.run_tick(
+                    state_top_back,
+                    nmcli_runner=fake_top_back,
+                    clock=lambda t=now: t,
+                    wall_clock=lambda t=now: 1700000000.0 + t,
+                    emit=lambda _line: None,
+                )
+                == 0
+            )
+        fake_top_back.up_results[_UUID_1] = (0, "")
+        before_r2 = len(fake_top_back.calls)
+        assert (
+            mod.run_tick(
+                state_top_back,
+                nmcli_runner=fake_top_back,
+                clock=lambda: 400.0,
+                wall_clock=lambda: 1700000400.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        r2_ups = [
+            cmd[cmd.index("uuid") + 1] for cmd, _ in fake_top_back.calls[before_r2:] if "up" in cmd
+        ]
+        assert r2_ups == [_UUID_1]
+
+    def test_slow_six_profile_rounds_cap_at_three_and_backoff_each_round(
+        self, tmp_path: Path
+    ) -> None:
+        mod = _load_watchdog()
+        uuids = [f"{i:08d}-0000-4000-8000-000000000000" for i in range(1, 7)]
+        connections = "\n".join(
+            f"SiteNet{i}:{uuid}:802-11-wireless:yes:{60 - i * 10}:" for i, uuid in enumerate(uuids)
+        )
+        details = {
+            uuid: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n"
+            for uuid in uuids
+        }
+        now = [100.0]
+        base = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={uuid: (4, "Error: not found") for uuid in uuids},
+        )
+
+        def slow_runner(cmd: Sequence[str], timeout: float) -> Any:
+            res = base(cmd, timeout)
+            now[0] += 28.0 if "up" in cmd else 0.3
+            return res
+
+        state_file = tmp_path / "six_slow.json"
+        # Initial seen_down tick.
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=slow_runner,
+                clock=lambda: now[0],
+                wall_clock=lambda: 1700000000.0 + now[0],
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        # Advance across 3 complete rounds (2 + 2 + 1 ticks), verifying each round tries
+        # at most 3 profiles, starts with uuids[0], backs off 2m / 4m / 8m, and stays < 120 s.
+        now[0] = 280.0
+        schedule_gaps = [0.0, 120.0, 240.0, 120.0, 360.0]
+        expected_ticks = [
+            ([uuids[0], uuids[1]], 0),
+            ([uuids[2]], 1),
+            ([uuids[0], uuids[3]], 1),
+            ([uuids[4]], 2),
+            ([uuids[0], uuids[5]], 3),
+        ]
+        for gap, (expected_uuids, expected_failed) in zip(
+            schedule_gaps, expected_ticks, strict=True
+        ):
+            now[0] += gap
+            tick_start = now[0]
+            before = len(base.calls)
+            assert (
+                mod.run_tick(
+                    state_file,
+                    nmcli_runner=slow_runner,
+                    clock=lambda: now[0],
+                    wall_clock=lambda: 1700000000.0 + now[0],
+                    emit=lambda _line: None,
+                )
+                == 0
+            )
+            assert now[0] - tick_start < 120.0
+            tick_uuids = [
+                cmd[cmd.index("uuid") + 1] for cmd, _ in base.calls[before:] if "up" in cmd
+            ]
+            assert tick_uuids == expected_uuids
+            saved, was_corrupt = mod.load_state(state_file)
+            assert not was_corrupt
+            assert saved.devices["wlan0"].failed_attempts == expected_failed
+
+        saved, _ = mod.load_state(state_file)
         assert saved.devices["wlan0"].tried_uuids == ()
 
     def test_all_profiles_already_tried_wraps_and_schedules_attempts(self) -> None:
