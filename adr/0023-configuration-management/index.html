@@ -4792,18 +4792,16 @@
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span><span class="nt">auto_enrollment</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">   </span><span class="c1"># Auto-enroll devices with exact profile match (runtime-changeable)</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">  </span><span class="nt">max_microphones</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">5</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="nt">auth</span><span class="p">:</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="w">  </span><span class="nt">default_username</span><span class="p">:</span><span class="w"> </span><span class="s">"admin"</span>
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="w">  </span><span class="nt">default_password</span><span class="p">:</span><span class="w"> </span><span class="s">"silvasonic"</span><span class="w">  </span><span class="c1"># MUST be changed in production!</span>
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="c1"># Service settings are added here when each service is implemented:</span>
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="c1"># storage:                             # v0.5.0</span>
-<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="c1">#   warning_percent: 70.0</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="c1"># Authentication is governed by ADR-0034; config/defaults.yml holds no auth section.</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="c1"># Service settings are added here when each service is implemented:</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="c1"># storage:                             # v0.5.0</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="c1">#   warning_percent: 70.0</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="c1">#   ...</span>
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="c1"># sync:                                # v0.6.0</span>
 <a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="c1">#   ...</span>
-<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="c1"># sync:                                # v0.6.0</span>
-<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="c1">#   ...</span>
-<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="c1"># birdnet:                             # v0.8.0</span>
-<a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="c1">#   min_confidence: 0.65</span>
+<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="c1"># birdnet:                             # v0.8.0</span>
+<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="c1">#   min_confidence: 0.65</span>
 </code></pre></div>
 <p><strong>Seeding behavior:</strong>
 1.  On every Controller startup, the YAML is loaded and validated against Pydantic schemas.
@@ -4829,7 +4827,7 @@ If present during Controller startup, the ConfigSeeder performs a deep-merge of 
 <p><strong>Rationale:</strong> Credentials have a fundamentally different structure (username + bcrypt hash) and lifecycle (RBAC readiness for v1.9.0+) than settings sections. A separate table keeps the schema clean and enables future multi-user support without schema changes.</p>
 <p><strong>Seeding:</strong> A default admin account is seeded from the <code>auth</code> section of <code>config/defaults.yml</code> by the Controller on startup. The password is hashed with bcrypt before insertion. Production deployments must change the default password via the Web-Interface settings page.</p>
 <blockquote>
-<p><strong>Amended 2026-12-10 (<a href="../0034-authentication-and-authorization/">ADR-0034</a>):</strong> Default bcrypt admin seeding (<code>AuthSeeder</code> and the <code>auth</code> section of <code>config/defaults.yml</code>) was retired. Fresh stations start with an empty <code>users</code> table; the first administrator is created during first-boot setup (<code>POST /setup</code>) with an Argon2id password hash and the station's unique setup code.</p>
+<p><strong>Amended 2026-12-10 (<a href="../0034-authentication-and-authorization/">ADR-0034</a>) — AS-IS / TO-BE:</strong> <strong>AS-IS:</strong> Default bcrypt admin seeding (<code>AuthSeeder</code> and the <code>auth</code> section of <code>config/defaults.yml</code>) was retired; fresh stations start with an empty <code>users</code> table, and the Station API serves <code>POST /setup</code>, <code>/auth/*</code>, <code>/users</code> and <code>GET /audit-log</code> (Argon2id hashes) while existing domain routes do not enforce sign-in yet. <strong>TO-BE (Stage 2):</strong> The Stage 2 native stack provisions the station's unique setup code so fresh stations create their first administrator via <code>POST /setup</code>.</p>
 </blockquote>
 <h3 id="25-pydantic-validation-schemassettingspy">2.5. Pydantic Validation — <code>schemas/settings.py</code><a class="headerlink" href="#25-pydantic-validation-schemassettingspy" title="Permanent link">&para;</a></h3>
 <p>All configuration blobs are parsed and validated via Pydantic <code>BaseModel</code> classes in <code>silvasonic.core.schemas.settings</code>. This ensures:</p>

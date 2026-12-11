@@ -6279,10 +6279,10 @@
 <td>Bootstrapping on start — result visible in profile list</td>
 </tr>
 <tr>
-<td><strong>Auth Seeder</strong> (bcrypt Default-Admin)</td>
+<td><strong>Auth Seeder</strong> <em>(retired — ADR-0034)</em></td>
 <td>US-C08</td>
 <td>Controller</td>
-<td>One-time initialization — result visible at login</td>
+<td>Retired; fresh stations seed no default user and claim their first admin through <code>POST /setup</code> with a per-station setup code (provisioned in Stage 2)</td>
 </tr>
 <tr>
 <td><strong>Stable Device ID</strong> (Vendor+Product+Serial)</td>
