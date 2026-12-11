@@ -55,7 +55,7 @@ The `oom_score_adj` parameter tells the Linux kernel which processes to kill fir
 *   **Analysis workers** keep `500`, set by the Controller.
 *   The native **Recorder** runs as a systemd system unit (`silvasonic-recorder@.service`) and receives true kernel `OOMScoreAdjust=-999`, `CPUWeight=1000`, `IOWeight=1000`, and `Nice=-10` without rootless Podman clamping ([ADR-0042](0042-native-units-rust-first.md), [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)). Remaining Tier 1 containers stay at `300` and analysis worker containers at `500`, strictly above the Recorder.
 
-Rootless, the Recorder is therefore killed last among Silvasonic's containers, but no earlier than other host processes at the same floor.
+With the Recorder moved to a native systemd unit at `OOMScoreAdjust=-999`, it sits below both host user processes and every remaining container (Tier 1 at `300`, analysis workers at `500`).
 
 ## 3. Options Considered
 

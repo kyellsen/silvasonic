@@ -11,7 +11,7 @@ Every Silvasonic station service periodically writes a single JSON document desc
 
 ## 2. File Location, Ownership & Transport
 
-*   **AS-IS (containers):** Written to `$XDG_RUNTIME_DIR/silvasonic/<instance_id>/status.json` (mounted at `/run/silvasonic` in containers) alongside legacy Redis `SET`/`PUBLISH`.
+*   **AS-IS (containers + native Recorder):** Written to `<runtime_path>/<instance_id>/status.json` (default `/run/silvasonic/<instance_id>/status.json` on stations, mounted at `/run/silvasonic` in containers; on developer hosts without `/run/silvasonic`, `scripts/compose.py` falls back quietly to `$XDG_RUNTIME_DIR/silvasonic`). Containerized Python services still write legacy Redis `SET`/`PUBLISH` alongside the file; the native Rust Recorder writes only `status.json`.
 *   **TO-BE (native units, [ADR-0042](../../adr/0042-native-units-rust-first.md)):** Written to `<runtime_path>/<instance_id>/status.json` (default `/run/silvasonic/<instance_id>/status.json`, tmpfs). `/run/silvasonic` is created and owned exclusively by one `systemd-tmpfiles` rule (`silvasonic:silvasonic`, `0755`); no service unit declares `RuntimeDirectory=silvasonic`. Redis is removed.
 *   **Atomic replace:** Writers write to `.status.json.tmp` in the instance's subdirectory and call `rename(2)` onto `status.json`. Readers never observe a partial document.
 *   **Safety limits:** Readers open files with `O_NOFOLLOW | O_NONBLOCK`, require a regular file, and ignore any document larger than **64 KiB** (`MAX_STATUS_BYTES`).

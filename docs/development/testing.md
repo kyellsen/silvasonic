@@ -82,7 +82,7 @@ just v               # Manual local verification:
                      #   Fast Check + DB-Integration Tests (Podman / Testcontainers)
 just ci              # Full CI pipeline (> 4m):
                      #   Lock → Audit → Lint → Type → Rust → Web → Unit → Int
-                     #   → Containerfile → Build → System → Smoke → E2E
+                     #   → Containerfile → Build → Build Recorder → System → Smoke → E2E
 just attest          # Run `just ci` on a clean tree and post the `local-ci` commit status
 just attest --dry-run  # Same full run, prints the `gh api` call without posting
 ```
@@ -102,7 +102,7 @@ just attest --dry-run  # Same full run, prints the `gh api` call without posting
 | Attest PR head locally | `just attest`      | Clean-tree `just ci` + `local-ci` commit status |
 | Before release         | `just ci`          | All automated gates (see Release Checklist)     |
 | Release test audit     | `just test-cov-all`| Combined coverage map for Changed-Path Audit    |
-| With USB mic connected | `just test-hw-all` | Real hardware detection + spawning              |
+| With USB mic connected | `just test-hw-all` | Real hardware detection + native capture        |
 
 ### Memory and Runtime Cap
 
@@ -111,11 +111,7 @@ its own systemd user scope (`scripts/memory_cap.py`): `MemoryMax`
 `SILVASONIC_TEST_MEMORY_MAX` (default `8G`, swap off) and `RuntimeMaxSec`
 `SILVASONIC_TEST_RUNTIME_MAX_S` (default `3600`). The scope is stopped when
 the stage returns, so no worker outlives it; a stage over the cap ends with a
-message instead of the whole session being ended by systemd-oomd. Recorder
-Image Tests (§6) runs its pytest in a container, which lives in Podman's
-cgroup and not in the scope: the container gets the same cap (`--memory`,
-no swap), a process limit and an init, and the stage removes it by name
-however it ends. The cap is
+message instead of the whole session being ended by systemd-oomd. The cap is
 off on CI, whose runner limits the job, and wherever `systemd-run --user
 --scope` does not work; there the stage leads a process group of its own,
 which is ended the same way, on Ctrl-C and on SIGTERM too.
@@ -200,7 +196,7 @@ that list, visible in review.
 To guarantee that the entire cross-container data pipeline remains unbroken from ingestion to deep-learning inference, the CI suite includes explicit "Vertrauensanker" (trust anchor) System Tests. These tests bypass unit-level mocking to confirm that real audio translates to real SQL insertions:
 
 1. **`test_birdnet_full_pipeline.py` (Marker: `.system`)**:
-   Runs automatically in the CI pipeline. It boots the `database` and `redis` containers, launches the native `silvasonic-recorder` binary with a deterministic mock capture source (`SILVASONIC_RECORDER_MOCK_SOURCE=1`) driven by a Controller-format config file, and runs the `processor` and `birdnet` containers sequentially. It verifies the complete data flow: FLAC segment creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.
+   Runs automatically in the CI pipeline. It boots the `database` and `redis` containers, launches the native `silvasonic-recorder` binary with a deterministic mock capture source (`SILVASONIC_RECORDER_TEST_MOCK_SOURCE=1`) driven by a Controller-format config file, and runs the `processor` and `birdnet` containers sequentially. It verifies the complete data flow: FLAC segment creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.
 
 2. **`test_hw_birdnet_full_pipeline.py` (Marker: `.system_hw_manual`)**:
    An optional physical analog. Instead of mocking the file stream, it uses `ffplay` to output sound out of the workstation's physical speakers, capturing the waveform back through a connected USB microphone. This validates the host ALSA stack, hardware constraints, and the real-world acoustic transfer paths.

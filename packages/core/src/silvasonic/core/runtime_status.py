@@ -1,7 +1,8 @@
 """Service status as files in the station's runtime directory (ADR-0041 §5).
 
 Every service writes its heartbeat to ``<runtime>/<instance_id>/status.json``,
-a directory in memory (``$XDG_RUNTIME_DIR/silvasonic`` on the host, mounted at
+a directory in memory (``/run/silvasonic`` on a station, or
+``$XDG_RUNTIME_DIR/silvasonic`` on a developer host, mounted at
 ``SILVASONIC_RUNTIME_PATH`` in a container).  The writer replaces the file
 atomically, so a reader never sees half of it, and never lets a failure reach
 the service: a heartbeat is best-effort.
