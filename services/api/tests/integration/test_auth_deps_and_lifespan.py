@@ -43,6 +43,7 @@ from silvasonic.api.auth.retention import (
     AUDIT_LOG_REFUSAL_MAX_ROWS,
     THROTTLE_MAX_ROWS,
     prune_auth_row_caps,
+    prune_auth_tables,
 )
 from silvasonic.api.auth.sessions import LAST_USED_TOUCH_INTERVAL, create_session
 from silvasonic.api.auth.tokens import (
@@ -1116,6 +1117,138 @@ class TestResilientLifespan:
                 assert not re.search(r"[0-9a-f]{64}", serialized)
         finally:
             event.remove(writer.sync_engine, "before_cursor_execute", inject_io_error)
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_corrupt_database_does_not_abort_startup(self, tmp_path: Path) -> None:
+        """A damaged database file never aborts startup even with API_FLEET_TOKEN_PATH set (M-3)."""
+        corrupt_path = tmp_path / "corrupt.db"
+        corrupt_path.write_bytes(b"not a valid sqlite database file\x00" * 64)
+        token_path = tmp_path / "runtime" / "fleet-agent.token"
+
+        reader = create_station_engine(corrupt_path, read_only=True)
+        writer = create_station_engine(corrupt_path)
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.01,),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+                    ) as client:
+                        resp = await client.get("/healthy")
+                    assert resp.status_code == 200
+                    assert not token_path.exists()
+                    retry_task = app.state.fleet_token_retry_task
+                    assert retry_task is not None and not retry_task.done()
+
+                    # Replace the damaged file with a fresh valid schema-5 database: retry recovers.
+                    replacement_path = tmp_path / "replacement.db"
+                    rep_con = sqlite3.connect(replacement_path, isolation_level=None)
+                    try:
+                        migrate(rep_con)
+                    finally:
+                        rep_con.close()
+                    os.replace(replacement_path, corrupt_path)
+
+                    await asyncio.wait_for(retry_task, timeout=5.0)
+                    assert token_path.is_file()
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_retention_loop_survives_database_error_and_unexpected_exception(
+        self, tmp_path: Path
+    ) -> None:
+        """Retention loop outlives DatabaseError on corrupt DB and unexpected tick errors (M-3)."""
+        corrupt_path = tmp_path / "corrupt-ret.db"
+        corrupt_path.write_bytes(b"damaged sqlite disk image bytes\x00" * 64)
+        c_reader = create_station_engine(corrupt_path, read_only=True)
+        c_writer = create_station_engine(corrupt_path)
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_RETENTION_INTERVAL_S=0.01,
+                ),
+                engine=c_reader,
+                auth_writer=c_writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with app.router.lifespan_context(app):
+                    await asyncio.wait_for(app.state.retention_cycle_event.wait(), timeout=5.0)
+                    # Wait for a second cycle too so we know the loop kept running.
+                    app.state.retention_cycle_event.clear()
+                    await asyncio.wait_for(app.state.retention_cycle_event.wait(), timeout=5.0)
+                    assert app.state.retention_task is not None
+                    assert not app.state.retention_task.done()
+            assert any(e.get("event") == "api.auth_retention_failed" for e in captured_logs)
+        finally:
+            await c_reader.dispose()
+            await c_writer.dispose()
+
+        # Also prove recovery after an unexpected RuntimeError on tick 1 -> tick 2 prunes cleanly.
+        db_path = tmp_path / "glitch-ret.db"
+        reader, writer, writers = await _init_db(db_path)
+        now = datetime.now(UTC)
+        try:
+            user = await _add_user(writers, username="glitch-admin", role="admin")
+            async with write(writers) as db:
+                db.add(
+                    AuthSession(
+                        token_hash=hash_token(secrets.token_hex(16)),
+                        user_id=user.id,
+                        created_at=now - timedelta(days=60),
+                        last_used_at=now - timedelta(days=60),
+                        expires_at=now - timedelta(days=30),
+                    )
+                )
+
+            calls = 0
+
+            async def flaky_prune(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("unexpected pool error")
+                return await prune_auth_tables(*args, **kwargs)
+
+            app2 = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path, API_RETENTION_INTERVAL_S=0.01),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                clock_synchronized=lambda: True,
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                patch("silvasonic.api.app.prune_auth_tables", side_effect=flaky_prune),
+            ):
+                async with app2.router.lifespan_context(app2):
+                    await asyncio.wait_for(app2.state.retention_cycle_event.wait(), timeout=5.0)
+                    assert app2.state.retention_task is not None
+                    assert not app2.state.retention_task.done()
+                    app2.state.retention_cycle_event.clear()
+                    await asyncio.wait_for(app2.state.retention_cycle_event.wait(), timeout=5.0)
+
+            async with writers() as db:
+                remaining = (await db.execute(select(AuthSession))).scalars().all()
+            assert remaining == []
+            assert calls >= 2
+        finally:
             await reader.dispose()
             await writer.dispose()
 
