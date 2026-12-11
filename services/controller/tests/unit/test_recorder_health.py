@@ -252,6 +252,19 @@ class TestRecorderHealthMonitor:
         assert obs[INSTANCE_A].healthy is False
         assert obs[INSTANCE_A].status == "malformed"
 
+    def test_summarize_labels_awaiting_workspace_name_distinct_from_config_invalid(self) -> None:
+        """L3: mic waiting for workspace name gets awaiting_workspace_name, not config_invalid."""
+        healthy, details = RecorderHealthMonitor.summarize(
+            {},
+            failed_config_ids=[INSTANCE_A, INSTANCE_B],
+            awaiting_workspace_ids=[INSTANCE_A],
+        )
+
+        assert healthy is False
+        assert f"{INSTANCE_A}: awaiting_workspace_name" in details
+        assert f"{INSTANCE_A}: config_invalid" not in details
+        assert f"{INSTANCE_B}: config_invalid" in details
+
 
 class _StaticRecorders(MicrophoneStateEvaluator):
     def __init__(
@@ -587,6 +600,93 @@ class TestReconcilerNeverCallsPodmanForRecorder:
         rec_comp = health.get_status()["components"]["recorders"]
         assert rec_comp["healthy"] is False
         assert INSTANCE_A in rec_comp["details"]
+
+    async def test_unclaimed_workspace_name_reports_awaiting_workspace_name_not_config_invalid(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: real evaluator + reconciler report awaiting_workspace_name and preserve K-01."""
+        config_dir = tmp_path / "config" / "recorder"
+        config_dir.mkdir(parents=True)
+        existing_cfg = config_dir / f"{INSTANCE_A}.json"
+        existing_cfg.write_text('{"revision": 1}\n', encoding="utf-8")
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        mic = Microphone(
+            hardware_id=INSTANCE_A,
+            name="UltraMic",
+            serial_number="00000000CAFE",
+            model="UltraMic",
+            connection_state="connected",
+            enrollment_state="enrolled",
+            enabled=True,
+            profile_slug="ultramic_384_evo",
+            workspace_name=None,
+            hardware={
+                "usb_vendor_id": "0869",
+                "usb_product_id": "0389",
+                "usb_serial": "00000000CAFE",
+                "usb_bus_path": "1-1.2",
+                "alsa_device": "hw:2,0",
+            },
+        )
+        profile = MicProfileDB(
+            slug="ultramic_384_evo",
+            name="UltraMic",
+            config={
+                "audio": {"sample_rate_hz": 384_000, "channels": 1, "sample_format": "S16LE"},
+                "processing": {"gain_db": 12.0},
+                "stream": {
+                    "raw_enabled": True,
+                    "processed_enabled": True,
+                    "segment_duration_s": 10,
+                },
+            },
+        )
+
+        class _FakeSession:
+            async def execute(self, _stmt: Any) -> Any:
+                res = MagicMock()
+                res.scalars.return_value.all.return_value = [mic]
+                return res
+
+            async def get(self, _model: Any, slug: str) -> Any:
+                return profile if slug == profile.slug else None
+
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=MicrophoneStateEvaluator(),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=_FakeSession())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+
+        # K-01 preservation still holds while awaiting workspace name.
+        assert existing_cfg.is_file()
+        rec_comp = health.get_status()["components"]["recorders"]
+        assert rec_comp["healthy"] is False
+        assert f"{INSTANCE_A}: awaiting_workspace_name" in rec_comp["details"]
+        assert "config_invalid" not in rec_comp["details"]
 
     async def test_legacy_recorder_container_ignored_when_redis_url_is_none(
         self, tmp_path: Path
