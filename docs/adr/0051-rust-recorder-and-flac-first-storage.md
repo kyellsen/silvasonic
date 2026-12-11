@@ -49,7 +49,7 @@ Implement the recording pipeline as a single native Rust binary (`silvasonic-rec
 
 - **Processor:** `Indexer` and `Janitor` panic fallback handle both `.flac` and `.wav`. `UploadWorker` uploads `.flac` recordings directly without re-encoding or copying (and never unlinks source `.flac` files), encodes legacy `.wav` files in-process via `soundfile`/`libFLAC` into `<system temp>/silvasonic-upload` (local/container temporary directory — not a RAM tmpfs unless mounted as one), uses `async with rclone:` to cache `rclone.conf` once per batch, and removes `ffmpeg` from `services/processor/Containerfile`.
 - **Archive Selection:** Unchanged from [ADR-0040](0040-storage-classes.md) §2.2 — every stream (`raw` and `processed`) goes up unless an opted-in microphone's ultrasonic `raw` file is judged silent (`release_silent`).
-- **Profiles:** RØDE NT-USB sets `capture_channels: 2`, `channels: 1`. Audible 48 kHz profiles (`rode_nt_usb`, `generic_usb`, `focusrite_scarlett`, `behringer_uphoria`) use `segment_duration_s: 30`; ultrasonic profiles stay at `10 s` for `release_silent` granularity.
+- **Profiles:** Schema supports `capture_channels` in `AudioConfig` (`packages/core`). Shipped YAML profiles under `config/profiles/` stay at `main`'s settings (`rode_nt_usb` at `channels: 2`, all profiles at `segment_duration_s: 10`) while the Python/FFmpeg Recorder still runs; switching `rode_nt_usb` to mono with `capture_channels: 2` and audible 48 kHz profiles to `segment_duration_s: 30` moves with the Recorder cut-over (`rc2`).
 - **Analyzers:** BirdNET and Bats workers write detection clips as lossless `.flac` (both decode `.flac` and legacy `.wav` via `soundfile`).
 - **Station API & OpenAPI:** `spectrogram.py` decodes `.flac` and `.wav` sequentially via `soundfile` (`libsndfile1` in API image) without backwards seeks. `GET /recordings/{id}/audio` and `GET /detections/{id}/clip` serve `audio/flac` for `.flac` and `audio/wav` for `.wav`; `docs/api/openapi.yaml` declares both.
 
@@ -57,7 +57,7 @@ Implement the recording pipeline as a single native Rust binary (`silvasonic-rec
 
 - **AS-IS on this branch:** `services/recorder/Containerfile` stays on the Python+FFmpeg entrypoint as the Stage 1 fallback without a Rust stage. Native host deployment is defined under `deploy/native/` (`systemd/silvasonic-recorder@.service`, `systemd/silvasonic-capture.slice`, `systemd/silvasonic.slice`, `udev/90-silvasonic-recorder.rules`, `tmpfiles/silvasonic.conf`).
 - **Rollback caveats (honest assessment):** Rolling back to the Python+FFmpeg recorder is **not** a one-flag switch without preparation:
-  - The legacy Python `FFmpegPipeline` currently reads `config.audio.channels` and ignores `capture_channels` (`A2-F1`, tracked separately), so the RØDE NT-USB profile (`channels: 1`, `capture_channels: 2`) fails under FFmpeg unless reverted or fixed.
+  - The legacy Python `FFmpegPipeline` reads `config.audio.channels` and ignores `capture_channels` (`A2-F1`, tracked separately), so switching the RØDE NT-USB profile to `channels: 1` with `capture_channels: 2` requires retiring or updating FFmpeg first.
   - Existing stations keep seeded profile rows in SQLite (`ProfileBootstrapper` skips existing slugs), and `.flac` files already written to `data/` require the FLAC-capable Processor/API/analyzers.
   - The Controller does not select between Rust and Python entrypoints at runtime.
 - **TO-BE:** Do not remove the Python+FFmpeg fallback or switch ADR-0051 to `Accepted` until the device verification plan in §4 passes on a bench Raspberry Pi 5.
