@@ -39,7 +39,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -457,85 +457,108 @@ def _parse_rfc3339(value: Any) -> float | None:
     return parsed.timestamp()
 
 
-def read_journal_segments(workspace_dir: Path) -> dict[tuple[str, str], Segment]:
+JOURNAL_FILE_DATE_RE = re.compile(r"^segments-(\d{4}-\d{2}-\d{2})\.jsonl$")
+
+
+def _journal_file_date(name: str) -> date | None:
+    """Return the UTC date encoded in ``segments-YYYY-MM-DD.jsonl``, or ``None``."""
+    match = JOURNAL_FILE_DATE_RE.match(name)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def read_journal_segments(
+    workspace_dir: Path, *, since: float | None = None
+) -> dict[tuple[str, str], Segment]:
     """Read complete v1 segment-journal lines for one microphone workspace.
 
     Returns a mapping from ``(stream_name, filename)`` to :class:`Segment`.
-    Incomplete trailing lines without a newline, malformed JSON lines, and
-    entries with a higher major version (``v > 1``) are ignored.
+    Incomplete trailing lines without a newline, malformed or undecodable lines,
+    entries with a higher major version (``v > 1``), and daily files dated
+    before the UTC day of ``since`` are ignored.
     """
     journal_dir = workspace_dir / "journal"
     if not journal_dir.is_dir():
         return {}
+    since_day = datetime.fromtimestamp(since, tz=UTC).date() if since is not None else None
     found: dict[tuple[str, str], Segment] = {}
     for jpath in sorted(journal_dir.glob("segments-*.jsonl")):
+        if since_day is not None:
+            file_day = _journal_file_date(jpath.name)
+            if file_day is not None and file_day < since_day:
+                continue
         try:
-            text = jpath.read_text(encoding="utf-8")
+            with jpath.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    if not raw_line.endswith("\n"):
+                        # Drop trailing crash fragment without newline (segment-journal §2).
+                        break
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    version = _strict_int(entry.get("v", 1), min_value=1)
+                    if version is None or version > MAX_JOURNAL_VERSION:
+                        continue
+                    stem = entry.get("segment")
+                    stem_match = SEGMENT_STEM_RE.match(stem) if isinstance(stem, str) else None
+                    if stem_match is None:
+                        continue
+                    run_id = entry.get("run_id")
+                    sequence = _strict_int(entry.get("sequence"), min_value=0)
+                    start_ts = _parse_rfc3339(entry.get("started_at"))
+                    frames_lost = _strict_int(entry.get("frames_lost_before"), min_value=0)
+                    files_obj = entry.get("files")
+                    if (
+                        not isinstance(run_id, str)
+                        or not run_id
+                        or sequence is None
+                        or start_ts is None
+                        or frames_lost is None
+                        or not isinstance(files_obj, dict)
+                    ):
+                        continue
+                    if since is not None and start_ts < since:
+                        continue
+                    raw_info = files_obj.get("raw")
+                    if not isinstance(raw_info, dict):
+                        continue
+                    raw_rate = _strict_int(raw_info.get("sample_rate_hz"), min_value=1)
+                    if raw_rate is None:
+                        continue
+                    duration_s = int(stem_match["duration"])
+                    gap_before_s = frames_lost / raw_rate
+                    for stream_name, finfo in files_obj.items():
+                        if not isinstance(stream_name, str) or not isinstance(finfo, dict):
+                            continue
+                        fname = finfo.get("name")
+                        sr = _strict_int(finfo.get("sample_rate_hz"), min_value=1)
+                        frames = _strict_int(finfo.get("frames"), min_value=1)
+                        size_bytes = _strict_int(finfo.get("size_bytes"), min_value=1)
+                        if not isinstance(fname, str) or not fname or sr is None or frames is None:
+                            continue
+                        if size_bytes is None:
+                            continue
+                        found[(stream_name, fname)] = Segment(
+                            start=start_ts,
+                            duration_s=duration_s,
+                            run=run_id,
+                            seq=sequence,
+                            size=size_bytes,
+                            audio_s=frames / sr,
+                            journal_gap_before_s=gap_before_s,
+                        )
         except OSError:
             continue
-        lines = text.splitlines()
-        if text and not text.endswith("\n") and lines:
-            # Drop trailing crash fragment without newline (segment-journal §2).
-            lines = lines[:-1]
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            version = _strict_int(entry.get("v", 1), min_value=1)
-            if version is None or version > MAX_JOURNAL_VERSION:
-                continue
-            stem = entry.get("segment")
-            stem_match = SEGMENT_STEM_RE.match(stem) if isinstance(stem, str) else None
-            if stem_match is None:
-                continue
-            run_id = entry.get("run_id")
-            sequence = _strict_int(entry.get("sequence"), min_value=0)
-            start_ts = _parse_rfc3339(entry.get("started_at"))
-            frames_lost = _strict_int(entry.get("frames_lost_before"), min_value=0)
-            files_obj = entry.get("files")
-            if (
-                not isinstance(run_id, str)
-                or not run_id
-                or sequence is None
-                or start_ts is None
-                or frames_lost is None
-                or not isinstance(files_obj, dict)
-            ):
-                continue
-            raw_info = files_obj.get("raw")
-            if not isinstance(raw_info, dict):
-                continue
-            raw_rate = _strict_int(raw_info.get("sample_rate_hz"), min_value=1)
-            if raw_rate is None:
-                continue
-            duration_s = int(stem_match["duration"])
-            gap_before_s = frames_lost / raw_rate
-            for stream_name, finfo in files_obj.items():
-                if not isinstance(stream_name, str) or not isinstance(finfo, dict):
-                    continue
-                fname = finfo.get("name")
-                sr = _strict_int(finfo.get("sample_rate_hz"), min_value=1)
-                frames = _strict_int(finfo.get("frames"), min_value=1)
-                size_bytes = _strict_int(finfo.get("size_bytes"), min_value=1)
-                if not isinstance(fname, str) or not fname or sr is None or frames is None:
-                    continue
-                if size_bytes is None:
-                    continue
-                found[(stream_name, fname)] = Segment(
-                    start=start_ts,
-                    duration_s=duration_s,
-                    run=run_id,
-                    seq=sequence,
-                    size=size_bytes,
-                    audio_s=frames / sr,
-                    journal_gap_before_s=gap_before_s,
-                )
     return found
 
 
@@ -678,7 +701,7 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
     for ws_dir in sorted(recorder_root.iterdir()):
         if not ws_dir.is_dir():
             continue
-        journal_map = read_journal_segments(ws_dir)
+        journal_map = read_journal_segments(ws_dir, since=since)
         seen: set[tuple[str, str]] = set()
         for path in ws_dir.glob("data/*/*"):
             if path.suffix.lower() not in (".wav", ".flac"):
