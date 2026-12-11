@@ -53,7 +53,7 @@ The API is also the new reader of service status and logs. ADR-0041 takes status
 
 ### Tasks
 
-In progress: schemas v4/v5, the HTTP security layer, `POST /setup`, and the nine `/auth/*` operations are served via `app.state.auth_writers` (independently of `SILVASONIC_API_WRITES_ENABLED`). The five `/users` operations, `GET /audit-log`, route guards on existing domain routes, `GET /info` auth-method reporting, removal of the seeded `admin` user and the Gateway handover are still pending; until enforcement lands, existing domain routes remain behind the Gateway's `basic_auth`, and domain write routes remain behind `SILVASONIC_API_WRITES_ENABLED`.
+In progress: schemas v4/v5, the HTTP security layer, `POST /setup`, and the nine `/auth/*` operations are served via `app.state.auth_writers` (independently of `SILVASONIC_API_WRITES_ENABLED`), and `AuthSeeder` / the seeded `admin` default were retired in `6ad2bba6` (migration `0004` removes legacy non-Argon2id rows). The five `/users` operations, `GET /audit-log`, route guards on existing domain routes, `GET /info` auth-method reporting, mounting the setup code file in `compose.yml` and the Gateway handover are still pending; until enforcement lands, existing domain routes remain behind the Gateway's `basic_auth`, and domain write routes remain behind `SILVASONIC_API_WRITES_ENABLED`.
 
 - [ ] Server-side sessions in a cookie (`__Host-` on HTTPS) for browsers, revocable `sst_` API tokens (with optional `read_only` scope and expiry) for scripts and the station-owned `fleet-agent` token in tmpfs
 - [ ] Three roles enforced declaratively per endpoint (`viewer` / `operator` / `admin` via `x-required-role`, extensible by design; confirmed by Kyell on 2026-12-09)
@@ -98,7 +98,7 @@ Moved to [v0.13.0](milestone_0_13_0.md) with the second stage of ADR-0041: the l
 **Needed before a station can be operated without the Gateway's basic auth:**
 
 - ~~ADR-0034 accepted~~ (accepted on 2026-12-09).
-- `POST /setup` is served; mounting the setup code file in `compose.yml` and removing the seeded `admin`/`1234` remain pending.
+- `POST /setup` is served and the seeded `admin`/`1234` default was retired (`6ad2bba6`, migration `0004`); mounting the setup code file in `compose.yml` remains pending.
 - ~~Sessions: `POST /auth/login`, `POST /auth/logout`, `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `PUT /auth/password`~~ (served; enforcement on domain routes pending).
 - ~~Revocable API tokens: `GET`/`POST /auth/tokens`, `DELETE /auth/tokens/{id}`~~ (served; enforcement on domain routes pending).
 - Users and three roles enforced per endpoint: the five operations under `/users`.

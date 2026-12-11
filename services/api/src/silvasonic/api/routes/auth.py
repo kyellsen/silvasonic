@@ -910,7 +910,7 @@ async def list_api_tokens(
     principal: Annotated[Principal, Depends(require_role("viewer"))],
     owner: Annotated[Literal["me", "all"], Query()] = "me",
 ) -> v1.Page[v1.ApiToken]:
-    """List the caller's active API tokens, or all active tokens (incl. station) for ``admin``."""
+    """List the caller's non-revoked API tokens, or all non-revoked tokens for ``admin``."""
     sessions: async_sessionmaker[AsyncSession] = request.app.state.sessions
     now = current_utc_time(request)
 
