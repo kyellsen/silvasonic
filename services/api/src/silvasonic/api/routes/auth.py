@@ -136,7 +136,7 @@ class FailedAuthAuditLimiter:
     Bounds persisted failed-auth audit rows (``auth.login_failed``,
     ``auth.setup_failed``, ``auth.password_change_failed``) globally to
     :data:`FAILED_AUTH_AUDIT_GLOBAL_LIMIT` (20/min) on an injectable monotonic
-    clock, emitting at most one warning per saturated burst.
+    clock, emitting at most one warning per window while saturated.
     """
 
     def __init__(
@@ -151,7 +151,7 @@ class FailedAuthAuditLimiter:
         self._window_s = window_s
         self._monotonic = monotonic
         self._timestamps: deque[float] = deque()
-        self._warned = False
+        self._last_warned_at: float | None = None
 
     def allow(self, *, now: float | None = None) -> tuple[bool, bool]:
         """Return ``(allowed, should_warn)`` for one failed-auth audit event."""
@@ -161,10 +161,9 @@ class FailedAuthAuditLimiter:
             self._timestamps.popleft()
         if len(self._timestamps) < self._global_limit:
             self._timestamps.append(ts)
-            self._warned = False
             return True, False
-        if not self._warned:
-            self._warned = True
+        if self._last_warned_at is None or (ts - self._last_warned_at) >= self._window_s:
+            self._last_warned_at = ts
             return False, True
         return False, False
 
