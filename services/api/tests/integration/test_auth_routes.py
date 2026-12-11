@@ -33,6 +33,7 @@ from silvasonic.api.auth.audit import (
     is_refusal_audit_action,
 )
 from silvasonic.api.auth.crypto import hash_password, hash_token, needs_rehash
+from silvasonic.api.auth.deps import OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS
 from silvasonic.api.auth.middleware import (
     CSRF_HEADER,
     DEVICE_COOKIE_NAME,
@@ -65,8 +66,8 @@ from silvasonic.core.database.models.auth import (
     TrustedDevice,
 )
 from silvasonic.core.database.models.system import SettingsSection, User
-from silvasonic.core.database.session import create_station_engine
-from sqlalchemy import select
+from silvasonic.core.database.session import BUSY_TIMEOUT_MS, create_station_engine
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import QueuePool
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -2596,6 +2597,60 @@ class TestPasswordAndTokenRoutes:
 
             async with env.writers() as db:
                 assert (await db.execute(select(ApiToken))).scalars().all() == []
+
+    async def test_route_denied_audit_uses_short_busy_timeout_and_restores_default(
+        self, tmp_path: Path
+    ) -> None:
+        """L6: route-level 403 denied audit uses 50 ms busy_timeout and restores 5000 ms."""
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            _, viewer_pw = await _add_user(
+                env.writers, username="viewer-u", role="viewer", now=clock.utc()
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                _, sess_tok, _ = await _login_client(
+                    client, username="viewer-u", password=viewer_pw
+                )
+                client.cookies.clear()
+
+                observed_timeouts: list[int] = []
+
+                def _on_exec(
+                    conn: Any,
+                    _cursor: Any,
+                    statement: str,
+                    _parameters: Any,
+                    _context: Any,
+                    _executemany: bool,
+                ) -> None:
+                    if "INSERT INTO audit_log" in statement:
+                        raw_cursor = conn.connection.cursor()
+                        try:
+                            raw_cursor.execute("PRAGMA busy_timeout")
+                            row = raw_cursor.fetchone()
+                            assert row is not None
+                            observed_timeouts.append(int(row[0]))
+                        finally:
+                            raw_cursor.close()
+
+                event.listen(env.writer.sync_engine, "before_cursor_execute", _on_exec)
+                try:
+                    resp = await client.get(
+                        f"{PREFIX}/auth/tokens",
+                        params={"owner": "all"},
+                        headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={sess_tok}"},
+                    )
+                finally:
+                    event.remove(env.writer.sync_engine, "before_cursor_execute", _on_exec)
+
+                assert (resp.status_code, resp.json()["code"]) == (403, "forbidden")
+                assert observed_timeouts == [OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS]
+
+            async with write(env.writers) as db:
+                restored = int((await db.execute(text("PRAGMA busy_timeout"))).scalar_one())
+            assert restored == BUSY_TIMEOUT_MS
 
 
 @pytest.mark.integration
