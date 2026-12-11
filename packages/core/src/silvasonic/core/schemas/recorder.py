@@ -1,8 +1,7 @@
-"""Boundary schemas for the Recorder service (ADR-0016, ADR-0042).
+"""Boundary schemas for the native Recorder service (ADR-0042, ADR-0051).
 
-``RecorderRuntimeConfig`` is the legacy container-era payload serialized into
-``SILVASONIC_RECORDER_CONFIG_JSON``.  ``RecorderConfig`` is its own standalone
-native configuration file written atomically by the Controller to
+``RecorderConfig`` is the standalone native configuration file written
+atomically by the Controller to
 ``<data_root>/config/recorder/<instance_id>.json`` and watched directly by the
 udev-started Recorder unit without database or network access.
 """
@@ -12,7 +11,6 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
-from silvasonic.core.schemas.microphones import AudioConfig, ProcessingConfig, StreamConfig
 
 #: Valid stable hardware/instance ID matching ``status_dir_name`` in ``runtime_status``.
 INSTANCE_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
@@ -39,22 +37,6 @@ RecorderOutputFormat = Literal["flac", "wav"]
 
 #: Supported PCM capture sample formats for native ALSA capture.
 RecorderSampleFormat = Literal["S16LE", "S24LE", "S32LE"]
-
-
-class RecorderRuntimeConfig(BaseModel):
-    """Runtime config payload injected by the Controller (ADR-0016).
-
-    The Controller serializes ``profile.config`` (JSONB) which contains
-    exactly ``audio``, ``processing``, and ``stream`` sections.  This
-    schema validates that payload at the Recorder's service boundary
-    and guarantees a strong cross-service data contract.
-    """
-
-    audio: AudioConfig = Field(..., description="Hardware capture settings")
-    processing: ProcessingConfig = Field(
-        default_factory=ProcessingConfig, description="DSP settings"
-    )
-    stream: StreamConfig = Field(default_factory=StreamConfig, description="Output stream settings")
 
 
 class RecorderAudioConfig(BaseModel):

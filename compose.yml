@@ -117,7 +117,6 @@ services:
     environment:
       SILVASONIC_CONTAINER_SOCKET: /var/run/container.sock
       SILVASONIC_NETWORK: silvasonic-net
-      SILVASONIC_RECORDER_WORKSPACE_LOCAL: /app/recorder-workspace
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_CONTROLLER_PORT: "9100"  # Container port; .env picks the host port
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
@@ -130,7 +129,8 @@ services:
       # keeps its WAL and lock index beside the file.
       - ${SILVASONIC_WORKSPACE_PATH}/database:/data/database:z
       - ${SILVASONIC_WORKSPACE_PATH}/controller:/app/workspace:z
-      - ${SILVASONIC_WORKSPACE_PATH}/recorder:/app/recorder-workspace:z
+      # Native Recorder config files written atomically by the Controller (ADR-0042, ADR-0051).
+      - ${SILVASONIC_WORKSPACE_PATH}/config/recorder:/data/config/recorder:z
       - ${SILVASONIC_PODMAN_SOCKET}:/var/run/container.sock:z
       - ${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:z  # Runtime directory (ADR-0041)
       - ./config:/app/config:ro,z  # Factory defaults + microphone profiles
@@ -161,8 +161,8 @@ services:
       labels: *build-labels
     restart: unless-stopped
     # Resource Limits & QoS (ADR-0020 §2.1): measured at most 83 MiB private on the
-    # Pi 5 (2026-12-05) without uploads; 192m adds room for the FLAC encode of
-    # an upload (an ffmpeg child), which that run did not measure.
+    # Pi 5 (2026-12-05) without uploads; 192m adds room for in-process libFLAC
+    # encoding of legacy WAV segments on upload.
     # scripts/compose.py passes oom_score_adj 300.
     mem_limit: 192m
     cpus: 1.0
@@ -202,46 +202,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
-
-  # --- Recorder (Audio Capture) ---
-  # Immutable Tier 2 service. Managed by Controller via podman-py, NOT auto-started.
-  # Multiple instances may run concurrently. No database access. No host ports.
-  # This profile serves as documentation/template only (see ADR-0013).
-  # Resource limits are passed at runtime by the Controller (see ADR-0020).
-  recorder:
-    build:
-      context: .
-      dockerfile: services/recorder/Containerfile
-      labels: *build-labels
-    restart: unless-stopped
-    profiles: [ "managed" ]
-    # No host port exposure — Controller reaches Recorder via container-internal IP.
-    # Health endpoint (port 9500) is accessible within silvasonic-net only.
-    volumes:
-      - ${SILVASONIC_WORKSPACE_PATH}/recorder:/app/workspace:z
-    networks:
-      - silvasonic-net
-    healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:9500/healthy" ]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-    # Hardware access (audio devices via ALSA)
-    # Privileged mode grants /dev/snd access on all Linux distros.
-    # Podman rootless user namespaces are the actual security boundary (ADR-0007).
-    privileged: true
-    devices:
-      - /dev/snd:/dev/snd
-    # Not the container's audio group: rootless, /dev/snd keeps the host's.
-    group_add:
-      - keep-groups
-    # Resource Limits & QoS (ADR-0020) — template only. The Controller's
-    # RecorderEnv holds the values a station runs with; a unit test keeps these
-    # equal to them (tests/unit/test_compose_limits.py).
-    mem_limit: 256m
-    cpus: 1.0
-    oom_score_adj: -999 # Protected: OOM Killer kills this LAST
 
   # --- BirdNET (Inference Worker) ---
   # Tier 2 background worker. Controlled via runtime profiles.

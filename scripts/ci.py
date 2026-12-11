@@ -1,7 +1,7 @@
 """Full CI pipeline.
 
 Lock → Audit → Containerfile → Lint → Tiers → Release → Type → Rust Static → Web → Unit → Rust Tests
-→ Int → Clear → Build → Recorder Image → System → Smoke → E2E.
+→ Int → Clear → Build → System → Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 
@@ -417,168 +417,6 @@ def _stage_build() -> None:
     build.main()
 
 
-# The Recorder's integration tests with the FFmpeg of its image, which a station
-# runs (testing.md §4): the Containerfile's `test` target, under its own name.
-RECORDER_CONTAINERFILE = "services/recorder/Containerfile"
-RECORDER_IMAGE = "localhost/silvasonic_recorder:latest"
-RECORDER_TEST_IMAGE = "localhost/silvasonic_recorder-test:latest"
-RECORDER_TEST_CONTAINER = "silvasonic-recorder-image-test"
-# Workers of its pytest run: the write-stall cases take 8 s each in real time,
-# 108 s in a row (2026-12-06); the CI runner has 4 vCPUs.
-RECORDER_IMAGE_TEST_WORKERS = 4
-# Processes the run may start: pytest, its workers and their FFmpeg children.
-RECORDER_IMAGE_TEST_PIDS = 4096
-
-
-def recorder_test_build_command(build_id: str) -> list[str]:
-    """Build the test target with this run's build label.
-
-    The layers it shares with the runtime image Build Images just made
-    (system, FFmpeg, sources) come from the build cache; it installs the
-    Recorder with the test group of the lockfile.
-    """
-    import build
-
-    return [
-        "podman",
-        "build",
-        "--target",
-        "test",
-        "--tag",
-        RECORDER_TEST_IMAGE,
-        "--file",
-        RECORDER_CONTAINERFILE,
-        "--label",
-        f"{build.BUILD_LABEL}={build_id}",
-        ".",
-    ]
-
-
-def recorder_test_run_command(junit_dir: Path, memory: str) -> list[str]:
-    """Run the Recorder's integration tests in the test image.
-
-    No network: test_recorder_lifecycle.py needs Redis and stays in the
-    host's Integration Tests. The container has a name (the stage removes it
-    however it ends), the stage's memory cap without swap, a process limit,
-    and an init that hands a stop signal on to pytest; ``memory`` is
-    ``memory_max()``, and ``infinity`` sets no cap.
-    """
-    cap = [] if memory == "infinity" else ["--memory", memory, "--memory-swap", memory]
-    return [
-        "podman",
-        "run",
-        "--rm",
-        "--replace",
-        "--name",
-        RECORDER_TEST_CONTAINER,
-        "--pull=never",
-        "--network",
-        "none",
-        "--init",
-        *cap,
-        "--pids-limit",
-        str(RECORDER_IMAGE_TEST_PIDS),
-        "--volume",
-        f"{junit_dir}:/junit:z",
-        RECORDER_TEST_IMAGE,
-        "pytest",
-        "-m",
-        "integration",
-        "-n",
-        str(RECORDER_IMAGE_TEST_WORKERS),
-        "-p",
-        "no:cacheprovider",
-        "-rs",
-        "services/recorder/tests/integration",
-        "--ignore=services/recorder/tests/integration/test_recorder_lifecycle.py",
-        "--junitxml=/junit/junit.xml",
-    ]
-
-
-def ffmpeg_version(image: str) -> str:
-    """The first line of ``ffmpeg -version`` in ``image``, or why there is none."""
-    shown = subprocess.run(
-        [
-            "podman",
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network",
-            "none",
-            "--entrypoint",
-            "ffmpeg",
-            image,
-            "-version",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    first = shown.stdout.splitlines()[:1]
-    return first[0] if shown.returncode == 0 and first else f"none ({shown.stderr.strip()})"
-
-
-def skips_in(xml_path: Path) -> list[str]:
-    """Each test a JUnit report shows as skipped, as ``class::name: reason``."""
-    import xml.etree.ElementTree as ET
-
-    skipped = []
-    for case in ET.parse(xml_path).getroot().iter("testcase"):
-        for skip in case.iter("skipped"):
-            name = f"{case.get('classname', '')}::{case.get('name', '')}"
-            skipped.append(f"{name}: {skip.get('message', '')}")
-    return skipped
-
-
-def _stage_recorder_image_tests() -> None:
-    """After Build Images: the Recorder's integration tests inside its own image.
-
-    The stage exists to show what the image's FFmpeg does, so a test that
-    skips there fails it, unlike on the host (testing.md §4).
-    """
-    import build
-    from memory_cap import memory_max
-
-    label = "Recorder Image Tests"
-    junit_dir = PROJECT_ROOT / ".tmp" / "recorder-image-tests"
-    junit_dir.mkdir(parents=True, exist_ok=True)
-    junit = junit_dir / "junit.xml"
-    junit.unlink(missing_ok=True)
-
-    build_cmd = recorder_test_build_command(os.environ.get(build.BUILD_ID_VAR, ""))
-    if subprocess.run(build_cmd, cwd=PROJECT_ROOT, check=False).returncode != 0:
-        print(f"  ❌ {label}: building {RECORDER_TEST_IMAGE} failed")
-        sys.exit(1)
-    shipped, tested = ffmpeg_version(RECORDER_IMAGE), ffmpeg_version(RECORDER_TEST_IMAGE)
-    if shipped != tested:
-        print(f"  ❌ {label}: the test image has another FFmpeg than {RECORDER_IMAGE}:")
-        print(f"     {RECORDER_IMAGE}: {shipped}\n     {RECORDER_TEST_IMAGE}: {tested}")
-        sys.exit(1)
-
-    # The container lives in Podman's cgroup, not in the stage's scope, which
-    # ends only the client: it is removed here however the stage ends.
-    try:
-        result = run_capped(
-            recorder_test_run_command(junit_dir, memory_max()), stage=label, cwd=PROJECT_ROOT
-        )
-    finally:
-        subprocess.run(
-            ["podman", "rm", "--force", "--time", "0", "--ignore", RECORDER_TEST_CONTAINER],
-            capture_output=True,
-            check=False,
-        )
-    exit_on_pytest_failure(result.returncode, label)
-    if not junit.exists():
-        print(f"  ❌ {label}: the run left no JUnit report, so its skips are unknown")
-        sys.exit(1)
-    skipped = skips_in(junit)
-    if skipped:
-        print(f"  ❌ {label}: {len(skipped)} test(s) skipped in the image, where none may:")
-        for line in skipped:
-            print(f"     {line}")
-        sys.exit(1)
-
-
 def _stage_smoke_tests() -> int:
     """Stage 11: Smoke tests via testcontainers (self-contained).
 
@@ -618,7 +456,6 @@ def main() -> None:
         ("Integration Tests", _stage_integration_tests),
         ("Clear", _stage_clear),
         ("Build Images", _stage_build),
-        ("Recorder Image Tests", _stage_recorder_image_tests),
         ("System Tests", _stage_system_tests),
         ("Smoke Tests", _stage_smoke_tests),
         ("E2E Tests", _stage_e2e_tests),

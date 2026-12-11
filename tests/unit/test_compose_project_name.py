@@ -20,7 +20,6 @@ _IMAGE = re.compile(r"localhost/([a-z0-9-]+)_([a-z0-9-]+):latest")
 
 # Where an image built by `just build` is started by its name.
 _STARTERS = [
-    _ROOT / "services/controller/src/silvasonic/controller/container_spec.py",
     _ROOT / "services/controller/src/silvasonic/controller/worker_registry.py",
     _ROOT / "tests/system/_system_helpers.py",
 ]
