@@ -20,6 +20,8 @@ import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import ExportMenu from "#lib/discover/ExportMenu.svelte";
+import { recordingListFilter } from "#lib/discover/export.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatDateTimeFull } from "#lib/format/time.ts";
@@ -56,6 +58,7 @@ let id = $derived(page.params.id ?? "");
 
 $effect(() => {
   const recording_id = id;
+  const filter = recordingListFilter(recording_id);
   untrack(() => {
     downloader.reset();
     void recording.load((signal) =>
@@ -64,7 +67,7 @@ $effect(() => {
     void listing.load((cursor, signal) =>
       call(
         api.GET("/detections", {
-          params: { query: { recording_id, sort: "started_at", limit: PAGE_SIZE, cursor } },
+          params: { query: { ...filter, sort: "started_at", limit: PAGE_SIZE, cursor } },
           signal,
         }),
       ),
@@ -214,6 +217,13 @@ function pick(detection: Schemas["Detection"]): void {
 
       <div class="grid gap-3.5 lg:grid-cols-2">
         <Panel title={m.recording_page_detections()}>
+          {#snippet action()}
+            <ExportMenu
+              query={recordingListFilter(data.id)}
+              note={m.recording_export_note()}
+              testid="recording-export"
+            />
+          {/snippet}
           <QueryView state={listing.state} lines={3}>
             {#snippet children(rows)}
               {#if rows.items.length === 0}
