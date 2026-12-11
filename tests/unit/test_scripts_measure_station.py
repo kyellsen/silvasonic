@@ -923,3 +923,120 @@ class TestNativeFlacAndJournal:
         report = scan_streams(tmp_path, since=RUN_START, elapsed_s=10.0)["aspen-mesa-mic/raw"]
         assert report.segments == 1
         assert opened_journals == ["segments-2027-01-15.jsonl"]
+
+    def test_journal_unrecorded_hole_with_zero_frames_lost_counts_as_lost_audio(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F2: an unrecorded >2.5 s timeline hole with frames_lost_before=0 counts."""
+        # Case A: 10 s segments at 0, 10, 80, 90 s (60 s hole, frames_lost_before=0).
+        ws_a = tmp_path / "case-a" / "recorder" / "hemlock-gap-mic"
+        (ws_a / "journal").mkdir(parents=True)
+        entries_a = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-01-20Z",
+                started_at="2027-01-15T08:01:20.000000Z",
+                seq=2,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-01-30Z",
+                started_at="2027-01-15T08:01:30.000000Z",
+                seq=3,
+                raw_size=64,
+                proc_frames=None,
+            ),
+        ]
+        _write_journaled_files(ws_a, entries_a)
+        (ws_a / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_a), encoding="utf-8"
+        )
+        rep_a = scan_streams(tmp_path / "case-a", since=RUN_START, elapsed_s=100.0)[
+            "hemlock-gap-mic/raw"
+        ]
+        assert rep_a.lost_s == pytest.approx(60.0)
+        assert rep_a.irregular == 1
+        assert rep_a.max_gap_s == pytest.approx(60.0)
+        assert (rep_a.short, rep_a.fragments) == (0, 0)
+
+        # Case B: same timestamps, seq=1 only 4 s long -> 66 s lost, 1 short, 0 fragments.
+        ws_b = tmp_path / "case-b" / "recorder" / "hemlock-short-mic"
+        (ws_b / "journal").mkdir(parents=True)
+        entries_b = [
+            entries_a[0],
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_frames=4 * 384_000,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            entries_a[2],
+            entries_a[3],
+        ]
+        _write_journaled_files(ws_b, entries_b)
+        (ws_b / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_b), encoding="utf-8"
+        )
+        rep_b = scan_streams(tmp_path / "case-b", since=RUN_START, elapsed_s=100.0)[
+            "hemlock-short-mic/raw"
+        ]
+        assert rep_b.lost_s == pytest.approx(66.0)
+        assert rep_b.irregular == 1
+        assert rep_b.short == 1
+        assert rep_b.fragments == 0
+        assert rep_b.max_gap_s == pytest.approx(66.0)
+
+        # Case C: ordinary 2.0 s clock reanchor (within 2.5 s tolerance) is NOT loss.
+        ws_c = tmp_path / "case-c" / "recorder" / "hemlock-drift-mic"
+        (ws_c / "journal").mkdir(parents=True)
+        entries_c = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-12Z",
+                started_at="2027-01-15T08:00:12.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-22Z",
+                started_at="2027-01-15T08:00:22.000000Z",
+                seq=2,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+        ]
+        _write_journaled_files(ws_c, entries_c)
+        (ws_c / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_c), encoding="utf-8"
+        )
+        rep_c = scan_streams(tmp_path / "case-c", since=RUN_START, elapsed_s=32.0)[
+            "hemlock-drift-mic/raw"
+        ]
+        assert rep_c.lost_s == pytest.approx(0.0)
+        assert rep_c.irregular == 0
