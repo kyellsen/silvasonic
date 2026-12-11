@@ -26,3 +26,30 @@ effort = "high"
 [[reviewer]] # asked only when the one above leaves no review
 harness = "agy"
 model = "gemini-4-neon-xhigh"
+
+# Profiles: `workpack run <id> --profile <name>`. A profile replaces what it
+# names and keeps the rest; without the flag the tables above apply. Which
+# package gets which profile is a rule of AGENTS.md (section 9).
+
+# light: wording, documentation, layout, tests only.
+[[profile.light.reviewer]]
+harness = "claude"
+model = "sonnet"
+
+[[profile.light.reviewer]] # asked only when the one above leaves no review
+harness = "agy"
+model = "gemini-4-neon-xhigh"
+
+# deep: architecture and contracts, sign-in and secrets, the capture path,
+# privileged code. The builder stays the one above.
+[profile.deep]
+fix_rounds = 3
+
+[[profile.deep.reviewer]]
+harness = "claude"
+model = "opus"
+effort = "xhigh"
+
+[[profile.deep.reviewer]] # asked only when the one above leaves no review
+harness = "agy"
+model = "gemini-4-neon-xhigh"
