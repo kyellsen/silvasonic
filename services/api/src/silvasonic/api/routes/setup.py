@@ -157,7 +157,7 @@ async def complete_setup(
             now=now,
         )
     except ApiError as exc:
-        if exc.status in (409, 503):
+        if exc.status in (409, 422, 503):
             await rollback_unjudged_throttle_lease(auth_writers, lease, now=now)
         raise
 
