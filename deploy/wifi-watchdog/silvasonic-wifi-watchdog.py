@@ -220,10 +220,11 @@ def parse_connection_summaries(
     return tuple(summaries), tuple(sensitive_names)
 
 
-def parse_profile_details(stdout: str) -> tuple[str | None, str | None]:
-    """Parse ``802-11-wireless.mode`` and ``connection.interface-name`` from profile details."""
+def parse_profile_details(stdout: str) -> tuple[str | None, str | None, str | None]:
+    """Parse mode, ``interface-name``, and ``ssid`` (for redaction only) from profile details."""
     mode: str | None = None
     interface_name: str | None = None
+    ssid: str | None = None
     for raw_line in stdout.splitlines():
         if not raw_line.strip():
             continue
@@ -231,12 +232,30 @@ def parse_profile_details(stdout: str) -> tuple[str | None, str | None]:
         if len(fields) < 2:
             continue
         key = fields[0].strip()
-        value = ":".join(fields[1:]).strip()
+        value = ":".join(fields[1:])
+        stripped = value.strip()
         if key == "802-11-wireless.mode":
-            mode = "infrastructure" if value in _ALLOWED_INFRASTRUCTURE_MODES else value
+            mode = "infrastructure" if stripped in _ALLOWED_INFRASTRUCTURE_MODES else stripped
         elif key == "connection.interface-name":
-            interface_name = None if value in ("", "--") else value
-    return mode, interface_name
+            interface_name = None if stripped in ("", "--") else stripped
+        elif key == "802-11-wireless.ssid":
+            ssid = None if stripped in ("", "--") else value
+    return mode, interface_name, ssid
+
+
+def _redact_tokens(text: str, tokens: Sequence[str]) -> str:
+    """Replace sensitive network names in ``text`` longest-first."""
+    result = text
+    for name in tokens:
+        if len(name) >= 2:
+            result = result.replace(name, "<redacted>")
+            escaped = name.replace("\\", "\\\\").replace(":", "\\:")
+            if escaped != name:
+                result = result.replace(escaped, "<redacted>")
+        else:
+            result = result.replace(f"'{name}'", "'<redacted>'")
+            result = result.replace(f'"{name}"', '"<redacted>"')
+    return result
 
 
 def sanitize_stderr(
@@ -245,18 +264,16 @@ def sanitize_stderr(
     *,
     max_chars: int = STDERR_MAX_CHARS,
 ) -> str:
-    """Collapse ``nmcli`` stderr to one line, redact known profile names, and cap length."""
-    cleaned = " ".join(stderr.split())
-    names = sorted({name for name in sensitive_names if name}, key=len, reverse=True)
-    for name in names:
-        if len(name) >= 2:
-            cleaned = cleaned.replace(name, "<redacted>")
-            escaped = name.replace("\\", "\\\\").replace(":", "\\:")
-            if escaped != name:
-                cleaned = cleaned.replace(escaped, "<redacted>")
-        else:
-            cleaned = cleaned.replace(f"'{name}'", "'<redacted>'")
-            cleaned = cleaned.replace(f'"{name}"', '"<redacted>"')
+    """Redact known profile names and SSIDs, collapse ``nmcli`` stderr to one line, and cap."""
+    raw_names = sorted({name for name in sensitive_names if name}, key=len, reverse=True)
+    redacted_raw = _redact_tokens(stderr, raw_names)
+    collapsed = " ".join(redacted_raw.split())
+    normalized_names = sorted(
+        {" ".join(name.split()) for name in raw_names if name.strip()},
+        key=len,
+        reverse=True,
+    )
+    cleaned = _redact_tokens(collapsed, normalized_names)
     return cleaned[:max_chars]
 
 
@@ -672,7 +689,7 @@ def run_tick(
                         "-e",
                         "yes",
                         "-f",
-                        "802-11-wireless.mode,connection.interface-name",
+                        "802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid",
                         "connection",
                         "show",
                         "uuid",
@@ -685,7 +702,9 @@ def run_tick(
                 if detail_res is None:
                     return 0
                 if detail_res.returncode == 0:
-                    mode, iface = parse_profile_details(detail_res.stdout)
+                    mode, iface, ssid = parse_profile_details(detail_res.stdout)
+                    if ssid:
+                        sensitive_names.append(ssid)
                 else:
                     mode, iface = None, None
                 profiles.append(
