@@ -23,6 +23,7 @@ Strictly relies on the Python Standard Library (no .venv required).
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -289,7 +290,7 @@ def fetch_commit_statuses(
                 link_header = response.headers.get("Link")
         except urllib.error.HTTPError as exc:
             raise StatusFetchError(f"GitHub API HTTP {exc.code}: {exc.reason}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError) as exc:
             raise StatusFetchError(f"GitHub API request failed: {exc}") from exc
 
         try:
@@ -368,7 +369,7 @@ def main(
         fetch = _default_fetcher if fetcher is None else fetcher
         try:
             statuses = fetch(args.repo, args.sha, token, args.api_url)
-        except StatusFetchError as exc:
+        except Exception as exc:
             decision = TierDecision(
                 "full",
                 f"could not read commit statuses ({exc}); falling back to the full pipeline",
