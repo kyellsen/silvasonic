@@ -308,6 +308,69 @@ class TestXdistDistributionAndDurations:
         """Keep collection order so larger files cannot run before structlog capture_logs tests."""
         assert "--no-loadscope-reorder" in test_runner.cmd_unit()
 
+    def test_system_uses_dist_loadscope_for_serialized_preflight_tests(self) -> None:
+        """System stage uses ``--dist loadscope`` so fixed-name migration tests serialize."""
+        cmd = test_runner.cmd_system()
+        dist_idx = cmd.index("--dist")
+        assert cmd[dist_idx + 1] == "loadscope"
+
+    def test_migration_playbook_step_tests_share_one_xdist_scope_and_group(self) -> None:
+        """Playbook-step migration tests stay module-level (one loadscope) and share xdist_group."""
+        import ast
+
+        from xdist.scheduler.loadscope import LoadScopeScheduling
+
+        path = _ROOT / "tests" / "system" / "test_database_migration_image.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+        # Resolve module-level aliases like `_PREFLIGHT_XDIST_GROUP = pytest.mark.xdist_group(...)`
+        group_aliases: dict[str, str] = {}
+
+        def _extract_xdist_group(expr: ast.expr) -> str | None:
+            if isinstance(expr, ast.Name):
+                return group_aliases.get(expr.id)
+            if (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "xdist_group"
+            ):
+                if expr.args and isinstance(expr.args[0], ast.Constant):
+                    return str(expr.args[0].value)
+                for kw in expr.keywords:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        return str(kw.value.value)
+            return None
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                group = _extract_xdist_group(stmt.value)
+                if group:
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            group_aliases[target.id] = group
+
+        funcs = {
+            stmt.name: stmt
+            for stmt in tree.body
+            if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef)
+        }
+        groups: set[str] = set()
+        scopes: set[str] = set()
+        scheduler = LoadScopeScheduling.__new__(LoadScopeScheduling)
+        for fn_name in (
+            "test_step_migrates_a_predecessor_database_and_keeps_a_backup",
+            "test_step_on_the_database_a_release_left",
+        ):
+            assert fn_name in funcs, f"{fn_name} must stay a module-level function for loadscope"
+            fn = funcs[fn_name]
+            found = [g for dec in fn.decorator_list if (g := _extract_xdist_group(dec))]
+            assert len(found) == 1, f"{fn_name} must carry exactly one xdist_group mark"
+            groups.add(found[0])
+            nodeid = f"tests/system/test_database_migration_image.py::{fn_name}[param]"
+            scopes.add(scheduler._split_scope(nodeid))
+        assert len(groups) == 1, f"expected one shared xdist_group, got {groups}"
+        assert scopes == {"tests/system/test_database_migration_image.py"}
+
     @pytest.mark.parametrize(
         "cmd_fn", [test_runner.cmd_smoke, test_runner.cmd_system, test_runner.cmd_e2e]
     )

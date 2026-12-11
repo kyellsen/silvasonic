@@ -175,6 +175,8 @@ def cmd_system() -> list[str]:
         "system",
         "-n",
         str(SYSTEM_WORKERS),
+        "--dist",
+        "loadscope",
         "-p",
         "no:cov",
         "--override-ini",
