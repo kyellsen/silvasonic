@@ -46,7 +46,7 @@ def _iter_leaf_tasks(entries: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
 
 
 def _jinja_env() -> jinja2.Environment:
-    env = jinja2.Environment()
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
 
     def _ansible_bool(value: Any) -> bool:
         if isinstance(value, bool):
@@ -148,15 +148,17 @@ class TestStationPlaybookFleetSelection:
 
     def test_fleet_profile_comes_from_target_env_fact_not_play_var(self) -> None:
         tasks = _load_play()["tasks"]
-        read_idx, _ = _find_fleet_env_read_task(tasks)
+        read_idx, read_task = _find_fleet_env_read_task(tasks)
         fact_idx, fact_task = _find_task_by_name(
             tasks, "Record whether this station enables the fleet profile"
         )
         list_idx, list_task = _find_task_by_name(tasks, "List the images the ref needs")
 
         assert read_idx < fact_idx < list_idx
-        assert "silvasonic_fleet_enabled" in fact_task["ansible.builtin.set_fact"]
+        read_register = read_task.get("register")
+        assert isinstance(read_register, str) and read_register
 
+        fact_expr = str(fact_task["ansible.builtin.set_fact"]["silvasonic_fleet_enabled"])
         profiles_expr = list_task["vars"]["silvasonic_profiles"]
         assert "silvasonic_env" not in profiles_expr, (
             "silvasonic_profiles must not depend on the play var silvasonic_env"
@@ -164,43 +166,42 @@ class TestStationPlaybookFleetSelection:
         assert "silvasonic_fleet_enabled" in profiles_expr
 
         env = _jinja_env()
+        fact_tmpl = env.from_string(fact_expr)
         profiles_tmpl = env.from_string(profiles_expr)
         images_tmpl = env.from_string(list_task["ansible.builtin.set_fact"]["silvasonic_images"])
         compose_text = _COMPOSE.read_text(encoding="utf-8")
 
-        # Even if silvasonic_env holds SILVASONIC_FLEET_URL, disabled target .env omits fleet-agent.
-        for disabled in (False, "False", "false"):
+        cases = [
+            # Disabled target .env must omit fleet-agent even if silvasonic_env carries the URL.
+            (
+                "false\n",
+                {"SILVASONIC_FLEET_URL": "https://fleet.silvasonic.de"},
+                "False",
+                ["managed"],
+                False,
+            ),
+            # Enabled target .env must include fleet-agent even with empty silvasonic_env.
+            ("true\n", {}, "True", ["managed", "fleet"], True),
+        ]
+        for stdout, play_env, expected_fact, expected_profiles, expect_agent in cases:
+            rendered_fact = fact_tmpl.render(
+                **{read_register: {"stdout": stdout}, "silvasonic_env": play_env}
+            )
+            assert rendered_fact == expected_fact
             profiles = yaml.safe_load(
                 profiles_tmpl.render(
-                    silvasonic_fleet_enabled=disabled,
-                    silvasonic_env={"SILVASONIC_FLEET_URL": "https://fleet.silvasonic.de"},
+                    silvasonic_fleet_enabled=rendered_fact,
+                    silvasonic_env=play_env,
                 )
             )
-            assert profiles == ["managed"]
+            assert profiles == expected_profiles
             images = yaml.safe_load(
                 images_tmpl.render(
                     silvasonic_compose={"stdout": compose_text},
                     silvasonic_profiles=profiles,
                 )
             )
-            assert "fleet-agent" not in images
-
-        # Enabled target .env selects fleet-agent even with empty silvasonic_env.
-        for enabled in (True, "True", "true"):
-            profiles = yaml.safe_load(
-                profiles_tmpl.render(
-                    silvasonic_fleet_enabled=enabled,
-                    silvasonic_env={},
-                )
-            )
-            assert profiles == ["managed", "fleet"]
-            images = yaml.safe_load(
-                images_tmpl.render(
-                    silvasonic_compose={"stdout": compose_text},
-                    silvasonic_profiles=profiles,
-                )
-            )
-            assert "fleet-agent" in images
+            assert ("fleet-agent" in images) is expect_agent
 
     def test_every_task_touching_env_content_for_fleet_carries_no_log(self) -> None:
         tasks = _load_play()["tasks"]
@@ -210,11 +211,23 @@ class TestStationPlaybookFleetSelection:
         assert read_task.get("changed_when") is False
         assert read_task.get("check_mode") is False
 
-        # Guard: no task in the playbook may slurp .env without no_log: true.
-        for task in _iter_leaf_tasks(tasks):
-            slurp = task.get("ansible.builtin.slurp")
-            if isinstance(slurp, dict) and ".env" in str(slurp.get("src", "")):
-                assert task.get("no_log") is True
+        # Every leaf task that reads or executes against .env must carry no_log: true.
+        env_read_modules = (
+            "ansible.builtin.slurp",
+            "ansible.builtin.command",
+            "ansible.builtin.shell",
+            "ansible.builtin.raw",
+        )
+        checked = [
+            task
+            for task in _iter_leaf_tasks(tasks)
+            if any(module in task and ".env" in str(task[module]) for module in env_read_modules)
+        ]
+        assert checked, "Expected at least one task reading .env to be guarded by no_log"
+        for task in checked:
+            assert task.get("no_log") is True, (
+                f"Task {task.get('name')!r} reads .env without no_log"
+            )
 
     @pytest.mark.parametrize(
         ("env_content", "expected"),
