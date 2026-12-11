@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -100,6 +100,7 @@ class DeviceState:
     next_attempt_at: float | None = None
     last_success_at: float | None = None
     reconnect_count: int = 0
+    tried_uuids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -306,25 +307,19 @@ def eligible_profiles_for_device(
 
 
 def _reset_outage(prev: DeviceState) -> DeviceState:
-    """Clear outage and back-off tracking while keeping boot reconnect history."""
-    return DeviceState(
+    """Clear outage, round progress, and back-off while keeping boot reconnect history."""
+    return replace(
+        prev,
         first_seen_down=None,
         failed_attempts=0,
         next_attempt_at=None,
-        last_success_at=prev.last_success_at,
-        reconnect_count=prev.reconnect_count,
+        tried_uuids=(),
     )
 
 
 def _clear_grace_only(prev: DeviceState) -> DeviceState:
-    """Restart the down-grace timer without discarding active back-off state."""
-    return DeviceState(
-        first_seen_down=None,
-        failed_attempts=prev.failed_attempts,
-        next_attempt_at=prev.next_attempt_at,
-        last_success_at=prev.last_success_at,
-        reconnect_count=prev.reconnect_count,
-    )
+    """Restart the down-grace timer without discarding active back-off or round progress."""
+    return replace(prev, first_seen_down=None)
 
 
 def _is_connected_state(state: str) -> bool:
@@ -417,9 +412,13 @@ def decide(
             new_devices[dev.name] = prev
             continue
 
-        chosen = tuple(profile.uuid for profile in available[:max_profiles_per_tick])
-        claimed_uuids.update(chosen)
-        actions.append(ReconnectAction(device=dev.name, profile_uuids=chosen))
+        top_uuids = tuple(profile.uuid for profile in available[:max_profiles_per_tick])
+        remaining_uuids = tuple(u for u in top_uuids if u not in prev.tried_uuids)
+        if not remaining_uuids:
+            prev = replace(prev, tried_uuids=())
+            remaining_uuids = top_uuids
+        claimed_uuids.update(remaining_uuids)
+        actions.append(ReconnectAction(device=dev.name, profile_uuids=remaining_uuids))
         new_devices[dev.name] = prev
 
     return Decision(
@@ -427,6 +426,19 @@ def decide(
         state=WatchdogState(devices=new_devices),
         logs=tuple(logs),
     )
+
+
+def record_partial_progress(
+    state: WatchdogState,
+    device: str,
+    tried_uuids: Sequence[str],
+) -> WatchdogState:
+    """Persist profiles already tried in a budget-truncated round without starting back-off."""
+    new_devices: dict[str, DeviceState] = dict(state.devices)
+    prev = new_devices.get(device, DeviceState())
+    merged = tuple(dict.fromkeys((*prev.tried_uuids, *tried_uuids)))
+    new_devices[device] = replace(prev, tried_uuids=merged)
+    return WatchdogState(devices=new_devices)
 
 
 def record_attempt_result(
@@ -449,6 +461,7 @@ def record_attempt_result(
             next_attempt_at=None,
             last_success_at=now,
             reconnect_count=count,
+            tried_uuids=(),
         )
         log = f"event=success device={device} uuid={succeeded_uuid} reconnects={count}"
         return WatchdogState(devices=new_devices), (log,)
@@ -456,12 +469,11 @@ def record_attempt_result(
     failed = prev.failed_attempts + 1
     delay = compute_backoff_seconds(failed)
     next_at = now + delay
-    new_devices[device] = DeviceState(
-        first_seen_down=prev.first_seen_down,
+    new_devices[device] = replace(
+        prev,
         failed_attempts=failed,
         next_attempt_at=next_at,
-        last_success_at=prev.last_success_at,
-        reconnect_count=prev.reconnect_count,
+        tried_uuids=(),
     )
     if wall_now is not None:
         until_label = datetime.fromtimestamp(wall_now + delay, tz=UTC).strftime(
@@ -526,7 +538,11 @@ def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
         ok_next, next_attempt_at = _parse_optional_float(entry.get("next_attempt_at"))
         ok_succ, last_success_at = _parse_optional_float(entry.get("last_success_at"))
         ok_count, reconnect_count = _parse_non_negative_int(entry.get("reconnect_count", 0))
-        if not (ok_down and ok_failed and ok_next and ok_succ and ok_count):
+        raw_tried = entry.get("tried_uuids", [])
+        ok_tried = isinstance(raw_tried, list) and all(
+            isinstance(item, str) and _is_safe_token(item) for item in raw_tried
+        )
+        if not (ok_down and ok_failed and ok_next and ok_succ and ok_count and ok_tried):
             return WatchdogState(), True
 
         devices[dev_name] = DeviceState(
@@ -535,6 +551,7 @@ def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
             next_attempt_at=next_attempt_at,
             last_success_at=last_success_at,
             reconnect_count=reconnect_count,
+            tried_uuids=tuple(raw_tried),
         )
     return WatchdogState(devices=devices), False
 
@@ -551,6 +568,7 @@ def save_state(state_path: Path, state: WatchdogState) -> None:
                 "next_attempt_at": dev_state.next_attempt_at,
                 "last_success_at": dev_state.last_success_at,
                 "reconnect_count": dev_state.reconnect_count,
+                "tried_uuids": list(dev_state.tried_uuids),
             }
             for dev_name, dev_state in sorted(state.devices.items())
         },
@@ -766,35 +784,34 @@ def run_tick(
     current_state = decision.state
     state_saved = False
     for action in decision.actions:
-        remaining = tick_budget_s - (clock() - tick_start)
-        if remaining < NMCLI_UP_TIMEOUT_S:
-            emit(
-                f"event=budget_exceeded device={action.device} remaining_s={max(0, int(remaining))}"
-            )
-            break
-
-        # Persist pessimistic failure state before the first attempt so an
-        # external kill (e.g. systemd TimeoutStartSec) never loses the backoff.
-        pre_state, _ = record_attempt_result(
-            current_state,
-            action.device,
-            None,
-            clock(),
-            wall_now=wall_clock(),
-        )
-        save_state(state_path, pre_state)
-        state_saved = True
-
         succeeded_uuid: str | None = None
+        tried_this_tick: list[str] = []
+        cut_by_budget = False
+        last_idx = len(action.profile_uuids) - 1
+
         for idx, uuid in enumerate(action.profile_uuids):
-            if idx > 0:
-                remaining = tick_budget_s - (clock() - tick_start)
-                if remaining < NMCLI_UP_TIMEOUT_S:
-                    emit(
-                        f"event=budget_exceeded device={action.device} "
-                        f"remaining_s={max(0, int(remaining))}"
-                    )
-                    break
+            remaining = tick_budget_s - (clock() - tick_start)
+            if remaining < NMCLI_UP_TIMEOUT_S:
+                emit(
+                    f"event=budget_exceeded device={action.device} "
+                    f"remaining_s={max(0, int(remaining))}"
+                )
+                cut_by_budget = True
+                break
+
+            # Pre-save pessimistic state before each attempt so an external kill
+            # preserves either round progress or the full-round back-off.
+            if idx == last_idx:
+                pre_state, _ = record_attempt_result(
+                    current_state, action.device, None, clock(), wall_now=wall_clock()
+                )
+            else:
+                pre_state = record_partial_progress(
+                    current_state, action.device, [*tried_this_tick, uuid]
+                )
+            save_state(state_path, pre_state)
+            state_saved = True
+
             emit(f"event=attempt device={action.device} uuid={uuid}")
             cmd = [
                 "nmcli",
@@ -823,6 +840,7 @@ def run_tick(
                     f"event=failure device={action.device} uuid={uuid} "
                     "rc=timeout stderr=nmcli timed out"
                 )
+                tried_this_tick.append(uuid)
                 continue
 
             if up_res.returncode == 0:
@@ -837,17 +855,24 @@ def run_tick(
                 f"event=failure device={action.device} uuid={uuid} "
                 f"rc={up_res.returncode} stderr={detail}"
             )
+            tried_this_tick.append(uuid)
 
-        current_state, outcome_logs = record_attempt_result(
-            current_state,
-            action.device,
-            succeeded_uuid,
-            clock(),
-            wall_now=wall_clock(),
-        )
-        for line in outcome_logs:
-            emit(line)
-        save_state(state_path, current_state)
+        if succeeded_uuid is not None or not cut_by_budget:
+            current_state, outcome_logs = record_attempt_result(
+                current_state, action.device, succeeded_uuid, clock(), wall_now=wall_clock()
+            )
+            for line in outcome_logs:
+                emit(line)
+            save_state(state_path, current_state)
+            state_saved = True
+        else:
+            if tried_this_tick:
+                current_state = record_partial_progress(
+                    current_state, action.device, tried_this_tick
+                )
+                save_state(state_path, current_state)
+                state_saved = True
+            break
 
     if not state_saved and (state_was_corrupt or current_state != loaded_state):
         save_state(state_path, current_state)
