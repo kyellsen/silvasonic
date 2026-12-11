@@ -55,7 +55,7 @@ from silvasonic.api.auth.throttle import (
     clear_setup_throttle_sync,
     revoke_user_trusted_devices_sync,
 )
-from silvasonic.api.settings import ApiSettings
+from silvasonic.api.settings import setup_code_path_from_env
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.location import DB_PATH_ENV, database_path
 from silvasonic.core.database.models.auth import ApiToken, AuthSession, SpentSetupCode
@@ -706,7 +706,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     with _cli_logging_to_stderr():
         try:
             if args.mode == "issue-setup-code":
-                code_path: Path | None = args.setup_code_path or ApiSettings().API_SETUP_CODE_PATH
+                code_path: Path | None = args.setup_code_path or setup_code_path_from_env()
                 if code_path is None:
                     print(
                         "Error: specify --setup-code-path or set SILVASONIC_API_SETUP_CODE_PATH.",
