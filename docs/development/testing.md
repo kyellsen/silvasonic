@@ -383,32 +383,48 @@ name for branch ruleset compatibility and runs in one of three tiers chosen by
 
 #### Local Attestation (`just attest`)
 
-A maintainer who has run the full pipeline locally can attest the head commit
-with `just attest` (`scripts/attest.py`):
+A maintainer can run and attest the full pipeline for the current commit with
+`just attest` (`scripts/attest.py`). It always executes the pipeline itself and
+ignores any earlier run:
 
 1. Refuses any working tree with uncommitted or untracked-unignored changes.
 2. Records `HEAD` and resolves `owner/repo` from the `origin` remote.
 3. Runs the full pipeline (`scripts/ci.py`, identically to `just ci`).
-4. Only when the pipeline exits `0` and `HEAD` is still the same commit, posts
-   the commit status `local-ci` = `success` for that SHA via `gh api`
-   (`repos/{owner}/{repo}/statuses/{sha}`) with description
-   `full pipeline green locally in <mm:ss>` (free of host name, user name, or
-   local paths). On failure, nothing is posted and the pipeline's exit code is
-   preserved.
+4. Only when the pipeline exits `0`, `HEAD` is still the same commit, and the
+   working tree is still clean, posts the commit status `local-ci` = `success`
+   for that SHA via `gh api` (`repos/{owner}/{repo}/statuses/{sha}`) with
+   description `full pipeline green locally in <mm:ss>` (free of host name,
+   user name, or local paths). On failure, nothing is posted and the pipeline's
+   exit code is preserved.
 
 `just attest --dry-run` runs the full pipeline with the same guards and prints
 the `gh api` command without posting.
 
+**Order of steps to get the `fast` tier:** GitHub accepts a commit status only
+for a commit that is already on the remote, and `scripts/ci_tier.py` reads
+statuses once when the workflow run starts (posting a status does not trigger a
+run):
+
+- **Before opening a PR:** push the branch (`git push -u origin <branch>`), run
+  `just attest`, then open the PR (`just pr`). Running `just attest` before
+  pushing runs the whole pipeline locally and then fails when `gh api` posts to
+  an unknown commit; running `just pr` first starts an unattested `full` run.
+- **On an already open PR:** push the commit, run `just attest`, and re-run
+  `Full Pipeline (ci)` on GitHub if an unattested run already started.
+
 #### Trust Model & Neutral Proof
 
-- **Why a commit status is trustworthy for fork PRs:** GitHub commit statuses
-  can only be created by an account with write access to this repository. The
-  workflow reads statuses for `github.event.pull_request.head.sha` with the
-  job's own token (`statuses: read`, nothing wider) and never trusts anything
-  pull-request code or contributors control (no files in the tree, no labels,
-  no PR title or body). The newest `local-ci` status by timestamp decides, so a
-  later `failure` or `error` withdraws an earlier `success`; any malformed
-  payload or API error falls back to `full`.
+- **Why the attestation is trustworthy for fork PRs:** GitHub commit statuses
+  can only be created by an account with write access to this repository, so a
+  pull request cannot forge `local-ci` (no attestation file in the tree, label,
+  or PR title/body is consulted). The workflow reads statuses for
+  `github.event.pull_request.head.sha` with the job's own token
+  (`statuses: read`, nothing wider). The newest `local-ci` status by timestamp
+  decides, so a later `failure` or `error` withdraws an earlier `success`; any
+  malformed payload or error while reading statuses falls back to `full`. As in
+  every `pull_request` run, `.github/workflows/ci.yml`, `scripts/ci_tier.py`,
+  and the tests themselves are checked out from the pull request's merge
+  commit, so code review must still inspect edits to `.github/` and `scripts/`.
 - **Neutral test bench on GitHub:** Local attestation only speeds up pull
   requests from maintainers. The nightly `schedule` run on `main` (02:30 UTC)
   and every release tag (`v*`) always execute the `full` tier on GitHub's
