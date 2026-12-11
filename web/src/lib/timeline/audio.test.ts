@@ -3,13 +3,10 @@ import type { Schemas } from "#lib/api/client.ts";
 import {
   audioGone,
   audioOf,
-  detectionClipFilename,
   downloadableStreams,
   downloadMedia,
   MEDIA_HEAD_TIMEOUT_MS,
-  parseContentDispositionFilename,
-  recordingDownloadFilename,
-  resolveDownloadFilename,
+  triggerBrowserDownload,
 } from "./audio.ts";
 
 function file(
@@ -50,25 +47,6 @@ function recording(overrides: Partial<Schemas["Recording"]>): Schemas["Recording
     detection_count: 1,
     ...overrides,
   } as Schemas["Recording"];
-}
-
-function detection(overrides: Partial<Schemas["Detection"]> = {}): Schemas["Detection"] {
-  return {
-    id: "01a2474d-2dff-7f46-9f1c-a94fdfad4297",
-    recording_id: "01a24749-990a-7177-9f28-40a4b03d1dd4",
-    microphone_id: "01a24748-a3ed-7e11-8048-b9c8d01814e4",
-    analyzer: "birdnet",
-    species_id: "turdus-merula",
-    scientific_name: "Turdus merula",
-    common_name: "Common Blackbird",
-    started_at: "2026-12-05T17:38:47Z",
-    ended_at: "2026-12-05T17:38:50Z",
-    offset_s: 3,
-    confidence: 0.91,
-    clip_url: "/api/v1/detections/01a2474d-2dff-7f46-9f1c-a94fdfad4297/clip",
-    review: { state: "unreviewed" },
-    ...overrides,
-  } as Schemas["Detection"];
 }
 
 describe("the audio of a recording", () => {
@@ -144,68 +122,31 @@ describe("downloadableStreams", () => {
   });
 });
 
-describe("download filenames", () => {
-  it("builds timestamped non-id filenames for recordings and detection clips", () => {
-    const rec = recording({});
-    const rawName = recordingDownloadFilename(rec, "raw", "Meadow North (1)");
-    expect(rawName).toBe("2026-12-05T17-38-44Z_meadow-north-1_raw.wav");
-    expect(rawName).not.toContain(rec.id);
-
-    const procName = recordingDownloadFilename(rec, "processed", null, ".flac");
-    expect(procName).toBe("2026-12-05T17-38-44Z_processed.flac");
-
-    const det = detection();
-    const clipName = detectionClipFilename(det, ".flac");
-    expect(clipName).toBe("2026-12-05T17-38-47Z_turdus-merula.flac");
-    expect(clipName).not.toContain(det.id);
-  });
-
-  it("parses Content-Disposition filenames and strips unsafe path segments", () => {
-    expect(
-      parseContentDispositionFilename(
-        'inline; filename="2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac"',
-      ),
-    ).toBe("2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac");
-    expect(
-      parseContentDispositionFilename("attachment; filename*=UTF-8''2026-12-05T17-38-44Z_raw.flac"),
-    ).toBe("2026-12-05T17-38-44Z_raw.flac");
-    expect(parseContentDispositionFilename('inline; filename="../secret/clip.wav"')).toBe(
-      "clip.wav",
-    );
-    expect(parseContentDispositionFilename("inline")).toBeNull();
-  });
-
-  it("keeps a server-stored non-id filename, and replaces id-only or missing names while keeping the true extension", () => {
-    const id = "01a24749-990a-7177-9f28-40a4b03d1dd4";
-    const fallbackName = "2026-12-05T17-38-44Z_meadow-north_raw.wav";
-
-    // Stored filename from Content-Disposition is preserved verbatim.
-    expect(
-      resolveDownloadFilename(
-        new Headers({
-          "Content-Type": "audio/flac",
-          "Content-Disposition":
-            'inline; filename="2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac"',
-        }),
-        { id, fallbackName },
-      ),
-    ).toBe("2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac");
-
-    // ID-only Content-Disposition filename yields the non-ID name with the server's .flac extension.
-    expect(
-      resolveDownloadFilename(
-        new Headers({
-          "Content-Type": "audio/flac",
-          "Content-Disposition": `inline; filename="${id}_raw.flac"`,
-        }),
-        { id, fallbackName },
-      ),
-    ).toBe("2026-12-05T17-38-44Z_meadow-north_raw.flac");
-
-    // Absent Content-Disposition infers the extension from Content-Type.
-    expect(
-      resolveDownloadFilename(new Headers({ "Content-Type": "audio/flac" }), { id, fallbackName }),
-    ).toBe("2026-12-05T17-38-44Z_meadow-north_raw.flac");
+describe("triggerBrowserDownload", () => {
+  it("triggers a native link download with an empty download attribute so the server header names the file", () => {
+    const link = {
+      href: "",
+      download: "preset.wav",
+      style: { display: "" },
+      click: vi.fn(),
+      remove: vi.fn(),
+    };
+    const append = vi.fn();
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() => link),
+      body: { append },
+    });
+    try {
+      const url = "/api/v1/recordings/01a24749-990a-7177-9f28-40a4b03d1dd4/audio?stream=raw";
+      triggerBrowserDownload(url);
+      expect(link.href).toBe(url);
+      expect(link.download).toBe("");
+      expect(append).toHaveBeenCalledWith(link);
+      expect(link.click).toHaveBeenCalledTimes(1);
+      expect(link.remove).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -218,25 +159,20 @@ describe("downloadMedia", () => {
           headers: {
             "Content-Type": "audio/flac",
             "Content-Disposition":
-              'inline; filename="2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac"',
+              'inline; filename="01a24749-990a-7177-9f28-40a4b03d1dd4_raw.flac"',
           },
         }),
     );
-    const trigger = vi.fn<(url: string, filename: string) => void>();
+    const trigger = vi.fn<(url: string) => void>();
     const url = "/api/v1/recordings/01a24749-990a-7177-9f28-40a4b03d1dd4/audio?stream=raw";
 
     const outcome = await downloadMedia(url, {
-      id: "01a24749-990a-7177-9f28-40a4b03d1dd4",
-      fallbackName: "2026-12-05T17-38-44Z_raw.wav",
       locale: "en",
       fetchImpl,
       trigger,
     });
 
-    expect(outcome).toEqual({
-      kind: "ok",
-      filename: "2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac",
-    });
+    expect(outcome).toEqual({ kind: "ok" });
     expect(fetchImpl).toHaveBeenCalledWith(
       url,
       expect.objectContaining({
@@ -245,7 +181,7 @@ describe("downloadMedia", () => {
         headers: { "Accept-Language": "en" },
       }),
     );
-    expect(trigger).toHaveBeenCalledWith(url, "2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac");
+    expect(trigger).toHaveBeenCalledWith(url);
   });
 
   it("reports 404, 410, 500 and 503 without starting a download", async () => {
@@ -261,8 +197,6 @@ describe("downloadMedia", () => {
       const trigger = vi.fn();
       const headers = item.contentType ? { "Content-Type": item.contentType } : undefined;
       const outcome = await downloadMedia("/api/v1/detections/123/clip", {
-        id: "123",
-        fallbackName: "2026-12-05T17-38-47Z_turdus-merula.wav",
         fetchImpl: async () => new Response(null, { status: item.status, headers }),
         trigger,
       });
@@ -279,8 +213,6 @@ describe("downloadMedia", () => {
     const onUnauthenticated = vi.fn();
     const trigger = vi.fn();
     const unauth = await downloadMedia("/api/v1/detections/123/clip", {
-      id: "123",
-      fallbackName: "clip.wav",
       fetchImpl: async () => new Response(null, { status: 401 }),
       trigger,
       onUnauthenticated,
@@ -290,8 +222,6 @@ describe("downloadMedia", () => {
     expect(unauth.kind).toBe("problem");
 
     const unreachable = await downloadMedia("/api/v1/detections/123/clip", {
-      id: "123",
-      fallbackName: "clip.wav",
       fetchImpl: async () => {
         throw new TypeError("network down");
       },
@@ -302,8 +232,6 @@ describe("downloadMedia", () => {
     const controller = new AbortController();
     controller.abort();
     const aborted = await downloadMedia("/api/v1/detections/123/clip", {
-      id: "123",
-      fallbackName: "clip.wav",
       signal: controller.signal,
       fetchImpl: async () => {
         throw new DOMException("Aborted", "AbortError");
@@ -333,8 +261,6 @@ describe("downloadMedia", () => {
       const trigger = vi.fn();
 
       const pending = downloadMedia("/api/v1/recordings/r1/audio?stream=raw", {
-        id: "r1",
-        fallbackName: "2026-12-05T17-38-44Z_raw.wav",
         fetchImpl,
         trigger,
       });
