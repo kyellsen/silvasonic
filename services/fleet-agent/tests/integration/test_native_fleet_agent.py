@@ -15,9 +15,12 @@ import json
 import os
 import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -50,6 +53,35 @@ def _free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return int(probe.getsockname()[1])
+
+
+@contextmanager
+def _unrelated_tcp_listener() -> Iterator[int]:
+    """Open a TCP LISTEN socket in a separate process, emulating a sibling xdist worker."""
+    code = (
+        "import socket, sys\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.bind(('127.0.0.1', 0))\n"
+        "s.listen(1)\n"
+        "print(s.getsockname()[1], flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line, "unrelated listener subprocess did not print its bound port"
+        yield int(line)
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.terminate()
+        proc.wait(timeout=5.0)
 
 
 def _drain_datagrams(server: socket.socket) -> list[bytes]:
@@ -302,16 +334,17 @@ class TestNativeFleetAgentLifecycle:
             assert payload.meta["dropped_count"] == 0
             assert not (runtime_dir / "fleet-agent" / ".status.json.tmp").exists()
 
-            # 5. Zero listening TCP ports opened by fleet-agent.
-            assert service._ctx._health_server is None
-            assert service._ctx._redis is None
-            during_proc = _process_listening_sockets()
-            if before_proc is not None and during_proc is not None:
-                assert during_proc - before_proc == set()
-            assert unused_agent_port not in _listening_tcp_ports_proc()
-            assert _listening_tcp_ports_proc() - ports_before == set()
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_unbound:
-                verify_unbound.bind(("0.0.0.0", unused_agent_port))
+            # 5. Zero listening TCP ports opened by fleet-agent (tolerant of sibling listeners).
+            with _unrelated_tcp_listener():
+                assert service._ctx._health_server is None
+                assert service._ctx._redis is None
+                during_proc = _process_listening_sockets()
+                if before_proc is not None and during_proc is not None:
+                    assert during_proc - before_proc == set()
+                assert unused_agent_port not in _listening_tcp_ports_proc()
+                assert _listening_tcp_ports_proc() - ports_before == set()
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_unbound:
+                    verify_unbound.bind(("0.0.0.0", unused_agent_port))
 
             # 6. Real SIGTERM triggers graceful shutdown and emits STOPPING=1.
             _drain_datagrams(notify_sock)
@@ -385,8 +418,9 @@ class TestNativeFleetAgentLifecycle:
 
             await _wait_for_datagram_value(notify_sock, b"WATCHDOG=1", timeout=5.0)
             assert not task.done(), "degraded fleet-agent must stay alive, never crash-loop"
-            assert service._ctx._health_server is None
-            assert _listening_tcp_ports_proc() - ports_before == set()
+            with _unrelated_tcp_listener():
+                assert service._ctx._health_server is None
+                assert _listening_tcp_ports_proc() - ports_before == set()
             assert received == []
 
             _drain_datagrams(notify_sock)
