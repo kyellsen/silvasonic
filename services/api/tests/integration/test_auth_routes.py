@@ -2847,6 +2847,74 @@ class TestPasswordAndTokenRoutes:
             async with env.writers() as db:
                 assert (await db.execute(select(ApiToken))).scalars().all() == []
 
+    async def test_token_create_rejects_utc_overflow_expiry_and_keeps_token_list_healthy(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: expires_at overflowing UTC year 1..9999 returns 422 and never breaks token reads."""
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            _, admin_pw = await _add_user(
+                env.writers, username="admin", role="admin", now=clock.utc()
+            )
+            _, viewer_pw = await _add_user(
+                env.writers, username="viewer", role="viewer", now=clock.utc()
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                _, admin_sess, _ = await _login_client(client, username="admin", password=admin_pw)
+                client.cookies.clear()
+                _, viewer_sess, _ = await _login_client(
+                    client, username="viewer", password=viewer_pw
+                )
+                client.cookies.clear()
+
+                for bad_expiry in (
+                    "9999-12-31T23:59:59-23:00",
+                    "0001-01-01T00:00:00+23:00",
+                ):
+                    r_bad = await client.post(
+                        f"{PREFIX}/auth/tokens",
+                        json={
+                            "name": "overflow-tok",
+                            "role": "viewer",
+                            "expires_at": bad_expiry,
+                        },
+                        headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={viewer_sess}"),
+                    )
+                    assert r_bad.status_code == 422, (bad_expiry, r_bad.text)
+                    assert r_bad.json()["code"] == "validation_failed"
+                    assert any(
+                        err.get("pointer") == "/expires_at" for err in r_bad.json()["errors"]
+                    )
+
+                # Valid max-year UTC expiry round-trips cleanly through list and revoke.
+                r_max = await client.post(
+                    f"{PREFIX}/auth/tokens",
+                    json={
+                        "name": "max-utc-tok",
+                        "role": "viewer",
+                        "expires_at": "9999-12-31T23:59:59Z",
+                    },
+                    headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={viewer_sess}"),
+                )
+                assert r_max.status_code == 201, r_max.text
+                max_id = r_max.json()["id"]
+
+                r_all = await client.get(
+                    f"{PREFIX}/auth/tokens",
+                    params={"owner": "all"},
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={admin_sess}"},
+                )
+                assert r_all.status_code == 200, r_all.text
+                assert [t["id"] for t in r_all.json()["items"]] == [max_id]
+
+                r_del = await client.delete(
+                    f"{PREFIX}/auth/tokens/{max_id}",
+                    headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={admin_sess}"),
+                )
+                assert r_del.status_code == 204
+
     async def test_route_denied_audit_uses_short_busy_timeout_and_restores_default(
         self, tmp_path: Path
     ) -> None:
