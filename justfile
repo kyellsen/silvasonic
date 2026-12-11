@@ -116,6 +116,11 @@ verify *targets:
 ci:
     @{{ BOOTSTRAP_PYTHON }} scripts/ci.py
 
+# 🔏 Run full CI locally on a clean tree and attest HEAD via GitHub commit status (local-ci)
+[positional-arguments]
+attest *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/attest.py "$@"
+
 # 🔀 Push feature branch, open (or reuse) PR against main, and enable auto-merge
 [positional-arguments]
 pr *args:
