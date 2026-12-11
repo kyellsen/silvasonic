@@ -107,7 +107,7 @@ async def complete_setup(
                 settings.API_SETUP_CODE_PATH,
             )
     except ApiError as exc:
-        if exc.status == 503:
+        if exc.status in (409, 503):
             await rollback_unjudged_throttle_lease(auth_writers, lease, now=now)
         raise
 
@@ -140,7 +140,7 @@ async def complete_setup(
             now=now,
         )
     except ApiError as exc:
-        if exc.status == 503:
+        if exc.status in (409, 503):
             await rollback_unjudged_throttle_lease(auth_writers, lease, now=now)
         raise
 
