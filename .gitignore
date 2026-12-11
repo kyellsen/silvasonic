@@ -83,3 +83,7 @@ temp/*
 
 # Agent worktrees (git worktrees of this repository, one per session)
 .claude/
+
+# Rust build artifacts
+/target/
+

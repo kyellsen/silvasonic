@@ -19,10 +19,11 @@ See: Log Analysis Report 2026-03-30 — Bug #1 (Name-Mismatch).
 
 from __future__ import annotations
 
-import wave
 from pathlib import Path
 
+import numpy as np
 import pytest
+import soundfile as sf
 from silvasonic.controller.container_spec import build_recorder_spec, generate_workspace_name
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
@@ -36,15 +37,11 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 
-def _create_wav(path: Path, *, duration_s: float = 10.0, sample_rate: int = 48000) -> None:
-    """Create a minimal valid WAV file for testing."""
+def _create_segment(path: Path, *, duration_s: float = 10.0, sample_rate: int = 48000) -> None:
+    """Create a minimal valid FLAC or WAV segment file for testing."""
     path.parent.mkdir(parents=True, exist_ok=True)
     n_frames = int(duration_s * sample_rate)
-    with wave.open(str(path), "w") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(b"\x00\x00" * n_frames)
+    sf.write(str(path), np.zeros(n_frames, dtype=np.int16), sample_rate, subtype="PCM_16")
 
 
 @pytest.mark.integration
@@ -69,8 +66,9 @@ class TestWorkspaceMicrophoneContract:
         _get_session_factory.cache_clear()
         monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
 
+    @pytest.mark.parametrize("ext", [".flac", ".wav"])
     async def test_controller_workspace_matches_processor_lookup(
-        self, station_db: Path, tmp_path: Path
+        self, station_db: Path, tmp_path: Path, ext: str
     ) -> None:
         """Recordings in Controller-created workspace are indexed by Processor.
 
@@ -144,11 +142,11 @@ class TestWorkspaceMicrophoneContract:
             spec = build_recorder_spec(microphone_row, profile)
             workspace_dir = spec.name.removeprefix("silvasonic-recorder-")
 
-        # --- Step 4: Recorder creates WAV files in the workspace ---
+        # --- Step 4: Recorder creates FLAC/WAV segment files in the workspace ---
         processed_dir = tmp_path / workspace_dir / "data" / "processed"
         raw_dir = tmp_path / workspace_dir / "data" / "raw"
-        _create_wav(processed_dir / "2026-03-30T14-52-47Z_15s_1a2b3c4d_00000000.wav")
-        _create_wav(raw_dir / "2026-03-30T14-52-47Z_15s_1a2b3c4d_00000000.wav")
+        _create_segment(processed_dir / f"2026-03-30T14-52-47Z_15s_1a2b3c4d_00000000{ext}")
+        _create_segment(raw_dir / f"2026-03-30T14-52-47Z_15s_1a2b3c4d_00000000{ext}")
 
         # --- Step 5: Processor indexes the workspace ---
         async with factory() as session:

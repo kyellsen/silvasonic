@@ -1,9 +1,10 @@
 """Hardware-dependent recording tests — require real USB microphone.
 
-Tests the full recording pipeline with real audio hardware:
-- Device validation (ALSA query, sample rate acceptance)
-- Live audio capture via FFmpegPipeline → WAV file verification
-- Full lifecycle: Plug → Scan → DB → Container with /dev/snd → WAV output
+Tests the full recording pipeline with real audio hardware (ADR-0051 native Rust
+Recorder + FLAC-first storage):
+- Device validation (ALSA query + native Rust Recorder capture check)
+- Live audio capture via native ``silvasonic-recorder`` → lossless FLAC verification
+- Full lifecycle: Plug → Scan → DB → Container with /dev/snd → FLAC output
 
 These tests are **never** included in CI or ``just ci``.
 Run manually with:
@@ -24,12 +25,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import subprocess
 import time
 from pathlib import Path
 from typing import cast
 
 import pytest
+import soundfile as sf
 import structlog
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
@@ -41,22 +45,20 @@ from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
-from silvasonic.recorder.ffmpeg_pipeline import (
-    PROCESSED_SAMPLE_RATE,
-    FFmpegConfig,
-    FFmpegPipeline,
-    probe_alsa_channel_option,
-)
-from silvasonic.recorder.workspace import ensure_workspace
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._hw_helpers import has_usb_audio_device
+from ._hw_helpers import (
+    has_usb_audio_device,
+    require_recorder_binary,
+    verify_flac_integrity,
+)
 from ._system_helpers import (
     PODMAN_CLI_TIMEOUT_S,
     PROCESSOR_IMAGE,
     active_database,
     create_test_database,
     db_query,
+    list_audio_segments,
     make_processor_env,
     podman_logs,
     podman_run,
@@ -64,7 +66,7 @@ from ._system_helpers import (
     require_processor_image,
     seed_test_microphones,
     wait_for_db_rows,
-    wait_for_wavs,
+    wait_for_segments,
 )
 from .conftest import (
     PODMAN_SOCKET,
@@ -74,6 +76,8 @@ from .conftest import (
     require_primary_mic,
     require_recorder_image,
 )
+
+PROCESSED_SAMPLE_RATE = 48_000
 
 log = structlog.get_logger()
 
@@ -90,34 +94,13 @@ _USB_PRESENT = has_usb_audio_device()
 # ---------------------------------------------------------------------------
 
 
-def _ffprobe_wav(path: Path) -> tuple[int, int, str]:
-    """Return (sample_rate, channels, codec) via ffprobe.
-
-    Args:
-        path: Path to the WAV file.
-
-    Returns:
-        Tuple of (sample_rate, channels, codec_name).
-    """
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=sample_rate,channels,codec_name",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert result.returncode == 0, f"ffprobe failed on {path.name}: {result.stderr}"
-    parts = result.stdout.strip().split(",")
-    assert len(parts) >= 3, f"Unexpected ffprobe output: {result.stdout}"
-    return int(parts[1]), int(parts[2]), parts[0]
+def _inspect_audio_segment(path: Path) -> tuple[int, int, str]:
+    """Return ``(sample_rate, channels, format_name)`` via libsndfile and verify FLAC integrity."""
+    info = sf.info(str(path))
+    assert info.frames > 0, f"Audio segment {path.name} has 0 frames"
+    if path.suffix.lower() == ".flac":
+        verify_flac_integrity(path)
+    return info.samplerate, info.channels, info.format
 
 
 def _dump_container_logs(container_name: str) -> None:
@@ -171,152 +154,173 @@ class TestDeviceValidation:
                 break
         log.info("test.alsa_queryable", device=alsa_device, card_info=card_line)
 
-    def test_ffmpeg_accepts_device(self, primary_device: DeviceInfo) -> None:
-        """FFmpeg can open the ALSA device for a brief capture.
-
-        This is the host's FFmpeg, not the Recorder image's, so the channel
-        option is the one the Recorder would pick for it.
-        """
+    def test_rust_recorder_opens_device(self, primary_device: DeviceInfo, tmp_path: Path) -> None:
+        """Native Rust ``silvasonic-recorder`` opens the ALSA device and writes 1 FLAC segment."""
+        recorder_bin = require_recorder_binary()
         mic = require_primary_mic()
         alsa_device = primary_device.alsa_device
-        sample_rate = mic.sample_rate_hz
-        channel_args = FFmpegConfig(channels=1).alsa_channel_args(probe_alsa_channel_option())
-
+        workspace = tmp_path / "open_check"
+        workspace.mkdir(parents=True, exist_ok=True)
+        cfg_json = json.dumps(
+            {
+                "audio": {
+                    "sample_rate_hz": mic.sample_rate_hz,
+                    "channels": mic.channels,
+                    "capture_channels": mic.capture_channels,
+                    "sample_format": "S16LE",
+                },
+                "stream": {
+                    "raw_enabled": True,
+                    "processed_enabled": False,
+                    "segment_duration_s": 1,
+                },
+            }
+        )
+        env = {
+            **os.environ,
+            "SILVASONIC_RECORDER_DEVICE": alsa_device,
+            "SILVASONIC_RECORDER_WORKSPACE": str(workspace),
+            "SILVASONIC_RECORDER_PORT": "0",
+            "SILVASONIC_REDIS_URL": "",
+            "SILVASONIC_RECORDER_CONFIG_JSON": cfg_json,
+        }
         result = subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-nostdin",
-                "-f",
-                "alsa",
-                "-sample_rate",
-                str(sample_rate),
-                *channel_args,
-                "-i",
-                alsa_device,
-                "-t",
-                "0.5",
-                "-f",
-                "null",
-                "-",
-            ],
+            [str(recorder_bin), "--oneshot-segments", "1"],
+            env=env,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=15,
         )
         assert result.returncode == 0, (
-            f"FFmpeg failed to open {alsa_device} at {sample_rate} Hz: {result.stderr}"
+            f"silvasonic-recorder failed on {alsa_device} at {mic.sample_rate_hz} Hz:\n"
+            f"stdout={result.stdout}\nstderr={result.stderr}"
         )
-        log.info("test.ffmpeg_accepted", device=alsa_device, sample_rate=sample_rate)
+        raw_flacs = list((workspace / "data" / "raw").glob("*.flac"))
+        assert len(raw_flacs) == 1, f"Expected 1 FLAC segment, found {raw_flacs}"
+        sr, ch, fmt = _inspect_audio_segment(raw_flacs[0])
+        assert sr == mic.sample_rate_hz
+        assert ch == mic.channels
+        assert fmt == "FLAC"
+        log.info(
+            "test.rust_recorder_accepted",
+            device=alsa_device,
+            sample_rate=sr,
+            channels=ch,
+            format=fmt,
+        )
 
 
 # ---------------------------------------------------------------------------
-# Test: Real Audio Capture (FFmpeg pipeline → WAV + header validation)
+# Test: Real Audio Capture (Native Rust Recorder → FLAC + integrity validation)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
 class TestRealAudioCapture:
-    """Verify that FFmpegPipeline produces valid WAV files with real hardware.
+    """Verify native Rust ``silvasonic-recorder`` produces valid dual-stream FLAC with real HW."""
 
-    Uses a short segment duration (3s) to keep test runtime reasonable.
-    The pipeline runs for ~8s to ensure at least one segment is promoted.
-    Validates both file creation and WAV header metadata.
-    """
-
-    _SEGMENT_S = 3
-    _CAPTURE_S = 3.5
-
-    def _make_pipeline(
-        self,
-        workspace: Path,
-        device: str,
-        sample_rate: int,
-    ) -> FFmpegPipeline:
-        """Create a pipeline with test-friendly short segment duration."""
-        ensure_workspace(workspace)
-        cfg = FFmpegConfig(
-            sample_rate_hz=sample_rate,
-            channels=1,
-            sample_format="S16LE",
-            segment_duration_s=self._SEGMENT_S,
-            gain_db=0.0,
-        )
-        return FFmpegPipeline(config=cfg, workspace=workspace, device=device)
-
-    @staticmethod
-    def _run_pipeline(pipeline: FFmpegPipeline, duration_s: float) -> None:
-        """Start pipeline, wait for *duration_s*, then stop.
-
-        FFmpeg runs as a separate process — no drain loop needed.
-        """
-        pipeline.start()
-        time.sleep(duration_s)
-        pipeline.stop()
+    _SEGMENT_S = 2
 
     def test_pipeline_captures_valid_audio(
         self,
         primary_device: DeviceInfo,
         tmp_path: Path,
     ) -> None:
-        """FFmpegPipeline with real device produces valid WAV files.
+        """Native Rust Recorder with real USB mic produces valid dual-stream FLAC files.
 
         Verifies:
-        1. At least 1 raw and 1 processed WAV file created.
-        2. Raw WAV header matches expected sample rate and codec.
-        3. Processed WAV has correct downsampled rate.
+        1. At least 1 raw and 1 processed FLAC file created via ``--oneshot-segments 1``.
+        2. Raw FLAC matches native sample rate and configured output channels (e.g. RØDE 2→1 mono).
+        3. Processed FLAC has 48 kHz rate and passes ``flac -t``.
+        4. ``.buffer/`` is empty after clean exit.
         """
+        recorder_bin = require_recorder_binary()
+        mic = require_primary_mic()
         workspace = tmp_path / "capture_test"
-        pipeline = self._make_pipeline(
-            workspace,
-            primary_device.alsa_device,
-            require_primary_mic().sample_rate_hz,
+        workspace.mkdir(parents=True, exist_ok=True)
+        cfg_json = json.dumps(
+            {
+                "audio": {
+                    "sample_rate_hz": mic.sample_rate_hz,
+                    "channels": mic.channels,
+                    "capture_channels": mic.capture_channels,
+                    "sample_format": "S16LE",
+                },
+                "processing": {"gain_db": 0.0},
+                "stream": {
+                    "raw_enabled": True,
+                    "processed_enabled": True,
+                    "segment_duration_s": self._SEGMENT_S,
+                },
+            }
+        )
+        env = {
+            **os.environ,
+            "SILVASONIC_RECORDER_DEVICE": primary_device.alsa_device,
+            "SILVASONIC_RECORDER_WORKSPACE": str(workspace),
+            "SILVASONIC_RECORDER_PORT": "0",
+            "SILVASONIC_REDIS_URL": "",
+            "SILVASONIC_RECORDER_CONFIG_JSON": cfg_json,
+        }
+        result = subprocess.run(
+            [str(recorder_bin), "--oneshot-segments", "1"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 0, (
+            f"silvasonic-recorder failed:\nstdout={result.stdout}\nstderr={result.stderr}"
         )
 
-        self._run_pipeline(pipeline, self._CAPTURE_S)
-        assert not pipeline.is_active, "Pipeline should be inactive after stop()"
-
-        # Verify raw WAV files
+        # Verify raw FLAC files
         data_dir = workspace / "data" / "raw"
-        wav_files = list(data_dir.glob("*.wav"))
-        assert len(wav_files) >= 1, (
-            f"Expected at least 1 WAV file in {data_dir}, "
-            f"found {len(wav_files)}. "
+        raw_files = list_audio_segments(data_dir)
+        assert len(raw_files) >= 1, (
+            f"Expected at least 1 raw FLAC in {data_dir}, found {len(raw_files)}. "
             f"Buffer dir contents: {list((workspace / '.buffer' / 'raw').glob('*'))}"
         )
 
-        # Verify processed WAV files
+        # Verify processed FLAC files
         proc_dir = workspace / "data" / "processed"
-        proc_wavs = list(proc_dir.glob("*.wav"))
-        assert len(proc_wavs) >= 1, (
-            f"Expected at least 1 processed WAV in {proc_dir}, found {len(proc_wavs)}"
+        proc_files = list_audio_segments(proc_dir)
+        assert len(proc_files) >= 1, (
+            f"Expected at least 1 processed FLAC in {proc_dir}, found {len(proc_files)}"
         )
+
+        for stream in ("raw", "processed"):
+            left = list((workspace / ".buffer" / stream).glob("*"))
+            assert left == [], f".buffer/{stream} not empty after clean exit: {left}"
 
         log.info(
             "test.capture_complete",
-            raw_count=len(wav_files),
-            processed_count=len(proc_wavs),
+            raw_count=len(raw_files),
+            processed_count=len(proc_files),
         )
 
-        # Validate raw WAV header
-        raw_sr, raw_ch, raw_codec = _ffprobe_wav(wav_files[0])
-        assert raw_ch >= 1
+        # Validate raw FLAC header + MD5 integrity
+        raw_sr, raw_ch, raw_fmt = _inspect_audio_segment(raw_files[0])
+        assert raw_sr == mic.sample_rate_hz
+        assert raw_ch == mic.channels
+        assert raw_fmt == "FLAC"
         log.info(
-            "test.raw_wav_valid",
-            file=wav_files[0].name,
+            "test.raw_segment_valid",
+            file=raw_files[0].name,
             sample_rate=raw_sr,
             channels=raw_ch,
-            codec=raw_codec,
+            format=raw_fmt,
         )
 
-        # Validate processed WAV header
-        proc_sr, _proc_ch, _proc_codec = _ffprobe_wav(proc_wavs[0])
+        # Validate processed FLAC header + MD5 integrity
+        proc_sr, proc_ch, proc_fmt = _inspect_audio_segment(proc_files[0])
         assert proc_sr == PROCESSED_SAMPLE_RATE, (
-            f"Processed WAV SR {proc_sr} != {PROCESSED_SAMPLE_RATE}"
+            f"Processed SR {proc_sr} != {PROCESSED_SAMPLE_RATE}"
         )
+        assert proc_ch == mic.channels
+        assert proc_fmt == "FLAC"
         log.info(
-            "test.processed_wav_valid",
-            file=proc_wavs[0].name,
+            "test.processed_segment_valid",
+            file=proc_files[0].name,
             sample_rate=proc_sr,
         )
 
@@ -449,44 +453,44 @@ class TestFullHardwareLifecycle:
             assert info is not None, "Container start failed"
             assert info.get("name") == test_name
 
-            # Step 6: Poll for WAV files (replaces fixed 20s sleep)
+            # Step 6: Poll for audio segments (FLAC default per ADR-0051, or WAV)
             data_dir = workspace / "data" / "raw"
-            log.info("test.waiting_for_wavs", directory=str(data_dir), timeout_s=20)
-            wait_for_wavs(data_dir, min_count=1, timeout=20)
+            log.info("test.waiting_for_segments", directory=str(data_dir), timeout_s=40)
+            wait_for_segments(data_dir, min_count=1, timeout=40)
 
             # Step 7: Stop container gracefully (promotes final segment)
             mgr.stop(test_name, timeout=10)
 
-            # Step 8: Verify WAV files exist in the workspace
+            # Step 8: Verify audio segment files exist in the workspace
             buffer_dir = workspace / ".buffer" / "raw"
-            wav_in_data = list(data_dir.glob("*.wav")) if data_dir.exists() else []
-            wav_in_buffer = list(buffer_dir.glob("*.wav")) if buffer_dir.exists() else []
-            total_wavs = len(wav_in_data) + len(wav_in_buffer)
+            segs_in_data = list_audio_segments(data_dir)
+            segs_in_buffer = list_audio_segments(buffer_dir)
+            total_segs = len(segs_in_data) + len(segs_in_buffer)
 
-            if total_wavs < 1:
+            if total_segs < 1:
                 _dump_container_logs(test_name)
 
-            assert total_wavs >= 1, (
-                f"No WAV files found in workspace {workspace}. "
-                f"data/raw: {wav_in_data}, .buffer/raw: {wav_in_buffer}. "
+            assert total_segs >= 1, (
+                f"No audio segments found in workspace {workspace}. "
+                f"data/raw: {segs_in_data}, .buffer/raw: {segs_in_buffer}. "
                 f"Check container logs with: podman logs {test_name}"
             )
 
-            # Verify processed WAV files
+            # Verify processed segments
             proc_data_dir = workspace / "data" / "processed"
             proc_buffer_dir = workspace / ".buffer" / "processed"
-            proc_in_data = list(proc_data_dir.glob("*.wav")) if proc_data_dir.exists() else []
-            proc_in_buffer = list(proc_buffer_dir.glob("*.wav")) if proc_buffer_dir.exists() else []
+            proc_in_data = list_audio_segments(proc_data_dir)
+            proc_in_buffer = list_audio_segments(proc_buffer_dir)
             total_proc = len(proc_in_data) + len(proc_in_buffer)
             assert total_proc >= 1, (
-                f"No processed WAV files found in {workspace}. "
+                f"No processed audio segments found in {workspace}. "
                 f"data/processed: {proc_in_data}, .buffer/processed: {proc_in_buffer}"
             )
 
             log.info(
                 "test.lifecycle_verified",
-                raw_promoted=len(wav_in_data),
-                raw_buffered=len(wav_in_buffer),
+                raw_promoted=len(segs_in_data),
+                raw_buffered=len(segs_in_buffer),
                 processed_total=total_proc,
             )
 
@@ -628,53 +632,54 @@ class TestFullPipelineE2E:
             assert info is not None, "Container start failed"
             assert info.get("name") == test_name
 
-            # ── Step 5: Poll for WAV files (replaces fixed 18s sleep) ──
+            # ── Step 5: Poll for audio segments (FLAC default, or WAV) ──
             raw_data = workspace / "data" / "raw"
             proc_data = workspace / "data" / "processed"
 
-            log.info("test.waiting_for_wavs", directory=str(raw_data), timeout_s=20)
-            raw_wavs = wait_for_wavs(raw_data, min_count=1, timeout=20)
-            proc_wavs = wait_for_wavs(proc_data, min_count=1, timeout=5)
+            log.info("test.waiting_for_segments", directory=str(raw_data), timeout_s=40)
+            raw_segs = wait_for_segments(raw_data, min_count=1, timeout=40)
+            proc_segs = wait_for_segments(proc_data, min_count=1, timeout=5)
 
-            if not raw_wavs and not proc_wavs:
+            if not raw_segs and not proc_segs:
                 _dump_container_logs(test_name)
 
-            assert len(raw_wavs) >= 1, (
-                f"No raw WAV files in {raw_data}. Check container logs: podman logs {test_name}"
+            assert len(raw_segs) >= 1, (
+                f"No raw audio segments in {raw_data}. "
+                f"Check container logs: podman logs {test_name}"
             )
-            assert len(proc_wavs) >= 1, (
-                f"No processed WAV files in {proc_data}. "
+            assert len(proc_segs) >= 1, (
+                f"No processed audio segments in {proc_data}. "
                 f"Check container logs: podman logs {test_name}"
             )
             log.info(
-                "test.wav_files_found",
-                raw_count=len(raw_wavs),
-                processed_count=len(proc_wavs),
+                "test.segments_found",
+                raw_count=len(raw_segs),
+                processed_count=len(proc_segs),
             )
 
-            # ── Step 6: Validate WAV headers (via ffprobe) ────────
-            raw_sr, raw_ch, raw_codec = _ffprobe_wav(raw_wavs[0])
+            # ── Step 6: Validate audio headers & FLAC MD5 integrity ──
+            raw_sr, raw_ch, raw_fmt = _inspect_audio_segment(raw_segs[0])
             assert raw_ch >= 1
             assert raw_sr == require_primary_mic().sample_rate_hz, (
-                f"Raw WAV sample rate {raw_sr} != expected {require_primary_mic().sample_rate_hz}"
+                f"Raw sample rate {raw_sr} != expected {require_primary_mic().sample_rate_hz}"
             )
             log.info(
-                "test.raw_wav_valid",
+                "test.raw_segment_valid",
                 sample_rate=raw_sr,
                 channels=raw_ch,
-                codec=raw_codec,
+                format=raw_fmt,
             )
 
-            proc_sr, proc_ch, proc_codec = _ffprobe_wav(proc_wavs[0])
+            proc_sr, proc_ch, proc_fmt = _inspect_audio_segment(proc_segs[0])
             assert proc_ch >= 1
             assert proc_sr == PROCESSED_SAMPLE_RATE, (
-                f"Processed WAV sample rate {proc_sr} != expected {PROCESSED_SAMPLE_RATE}"
+                f"Processed sample rate {proc_sr} != expected {PROCESSED_SAMPLE_RATE}"
             )
             log.info(
-                "test.processed_wav_valid",
+                "test.processed_segment_valid",
                 sample_rate=proc_sr,
                 channels=proc_ch,
-                codec=proc_codec,
+                format=proc_fmt,
             )
 
             # ── Step 7: Assert Redis heartbeat ─────────────────────
@@ -716,8 +721,10 @@ class TestFullPipelineE2E:
             assert payload["service"] == "recorder"
             assert payload["health"]["status"] == "ok"
             assert "recording" in payload["meta"]
+            assert payload["meta"]["recording"]["active"] is True
             assert payload["meta"]["recording"]["raw_enabled"] is True
             assert payload["meta"]["recording"]["processed_enabled"] is True
+            assert "clock_synchronized" in payload["meta"]["recording"]
 
             assert "watchdog_restarts" in payload["meta"]["recording"], (
                 "Watchdog metadata missing from heartbeat"
@@ -893,25 +900,25 @@ class TestFullPipelineE2E:
             info = mgr.start(test_spec)
             assert info is not None, "Recorder container start failed"
 
-            # ── Step 5: Poll for WAV segments (replaces fixed 20s sleep) ──
+            # ── Step 5: Poll for audio segments (FLAC default, or WAV) ──
             proc_dir = device_dir / "data" / "processed"
-            log.info("test.waiting_for_recorder", directory=str(proc_dir), timeout_s=20)
-            proc_wavs = wait_for_wavs(proc_dir, min_count=1, timeout=20)
+            log.info("test.waiting_for_recorder", directory=str(proc_dir), timeout_s=40)
+            proc_segs = wait_for_segments(proc_dir, min_count=1, timeout=40)
 
             raw_dir = device_dir / "data" / "raw"
-            raw_wavs = list(raw_dir.glob("*.wav")) if raw_dir.exists() else []
+            raw_segs = list_audio_segments(raw_dir)
 
-            if not proc_wavs:
+            if not proc_segs:
                 _dump_container_logs(test_name)
 
-            assert len(proc_wavs) >= 1, (
-                f"Recorder did not produce processed WAV files. "
-                f"raw: {len(raw_wavs)}, processed: {len(proc_wavs)}"
+            assert len(proc_segs) >= 1, (
+                f"Recorder did not produce processed audio segments. "
+                f"raw: {len(raw_segs)}, processed: {len(proc_segs)}"
             )
             log.info(
                 "test.recorder_output",
-                raw_count=len(raw_wavs),
-                processed_count=len(proc_wavs),
+                raw_count=len(raw_segs),
+                processed_count=len(proc_segs),
             )
 
             # ── Step 6: Start Processor ────────────────────────────
@@ -943,7 +950,7 @@ class TestFullPipelineE2E:
 
             assert count >= 1, (
                 f"Processor did not index any recordings from real hardware. "
-                f"WAV files on disk: {len(proc_wavs)}"
+                f"Audio segments on disk: {len(proc_segs)}"
             )
 
             # Verify metadata (duration_s, native sample_rate_hz, microphone)
@@ -971,7 +978,7 @@ class TestFullPipelineE2E:
             log.info(
                 "test.processor_pipeline_passed",
                 recordings_indexed=count,
-                wav_files=len(proc_wavs),
+                segments=len(proc_segs),
                 mic=require_primary_mic().name,
             )
 

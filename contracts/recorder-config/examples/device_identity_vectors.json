@@ -101,6 +101,46 @@
       "expected_accepted": false,
       "expected_instance_id": null,
       "rejection_reason": "missing_usb_identity"
+    },
+    {
+      "name": "identical_mic_a_port_path",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": null,
+      "usb_bus_path": "1-2.1",
+      "expected_accepted": true,
+      "expected_instance_id": "0869-0389-port1-2.1",
+      "rejection_reason": null
+    },
+    {
+      "name": "identical_mic_b_port_path",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": null,
+      "usb_bus_path": "1-2.2",
+      "expected_accepted": true,
+      "expected_instance_id": "0869-0389-port1-2.2",
+      "rejection_reason": null
+    },
+    {
+      "name": "identical_mic_second_serial_preserves_case",
+      "usb_vendor_id": "0869",
+      "usb_product_id": "0389",
+      "usb_serial": "00000000BeEf",
+      "usb_bus_path": "1-1.4",
+      "expected_accepted": true,
+      "expected_instance_id": "0869-0389-00000000BeEf",
+      "rejection_reason": null
+    },
+    {
+      "name": "reject_non_usb_sound_card",
+      "usb_vendor_id": null,
+      "usb_product_id": null,
+      "usb_serial": null,
+      "usb_bus_path": null,
+      "expected_accepted": false,
+      "expected_instance_id": null,
+      "rejection_reason": "non_usb_card"
     }
   ]
 }

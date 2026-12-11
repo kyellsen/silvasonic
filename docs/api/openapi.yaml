@@ -1909,6 +1909,7 @@ components:
         Accept-Ranges: {schema: {type: string, const: bytes}}
         Content-Range: {schema: {type: string}}
       content:
+        audio/flac: {schema: {type: string, format: binary}}
         audio/wav: {schema: {type: string, format: binary}}
 
   schemas:
@@ -2480,6 +2481,7 @@ components:
           properties:
             sample_rate_hz: {type: integer, minimum: 1}
             channels: {type: integer, minimum: 1, default: 1}
+            capture_channels: {type: [integer, 'null'], minimum: 1}
             sample_format: {type: string, enum: [S16LE, S24LE, S32LE], default: S16LE}
             match:
               type: [object, 'null']
@@ -2501,6 +2503,7 @@ components:
             processed_enabled: {type: boolean, default: true}
             live_stream_enabled: {type: boolean, default: false}
             segment_duration_s: {type: integer, minimum: 1, default: 10}
+            format: {type: string, enum: [flac, wav], default: flac}
     MicrophoneProfilePage:
       type: object
       required: [items, next_cursor]

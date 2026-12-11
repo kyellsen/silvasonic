@@ -9,7 +9,8 @@ manufacturer: RODE Microphones
 model: NT-USB
 audio:
   sample_rate_hz: 48000
-  channels: 2  # Hardware requires stereo capture (ALSA constraint)
+  channels: 1           # Single-capsule mic: stored as mono (ADR-0051)
+  capture_channels: 2   # Hardware requires stereo ALSA capture
   sample_format: S16LE
   match:
     usb_vendor_id: "19f7"
@@ -22,4 +23,4 @@ stream:
   raw_enabled: true
   processed_enabled: false    # Native 48kHz = no downsampling needed
   live_stream_enabled: true
-  segment_duration_s: 10
+  segment_duration_s: 30      # Exact multiple of BirdNET V2.4 (3s) & V3.0 (5s) windows

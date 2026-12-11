@@ -37,6 +37,11 @@ NO_PROFILE = "no_profile"
 #: Service name in a Recorder's heartbeat.
 RECORDER_SERVICE = "recorder"
 
+#: Native Recorder standby reasons that represent a transient wait (no operator action).
+#: Every other standby reason (``config_rejected``, ``device_missing``, ``device_busy``)
+#: requires operator or hardware intervention and maps to ``failed`` (ADR-0042, N-7).
+_STANDBY_STARTING_REASONS = frozenset({"no_config"})
+
 
 def expected_to_record(microphone: Microphone) -> bool:
     """Connected, enrolled and enabled: the microphone should record (contract)."""
@@ -59,10 +64,40 @@ def recorder_beat(heartbeats: Heartbeats, microphone: Microphone) -> HeartbeatPa
     return beat if beat is not None and beat.service == RECORDER_SERVICE else None
 
 
+def _activity_from_native_recorder(
+    beat: HeartbeatPayload, last_segment_at: datetime | None
+) -> v1.RecordingActivity:
+    """Map a native Recorder's typed ``recorder`` block into ``RecordingActivity`` (N-7)."""
+    rec = beat.recorder
+    assert rec is not None  # caller checks beat.recorder is not None
+    if rec.state == "recording":
+        state: v1.ActivityState = "recording"
+        failure: str | None = rec.reason
+    elif rec.state == "stopped":
+        state = "failed"
+        failure = rec.reason or "stopped"
+    elif rec.reason in _STANDBY_STARTING_REASONS:
+        state = "starting"
+        failure = rec.reason
+    else:
+        state = "failed"
+        failure = rec.reason or "standby"
+    return v1.RecordingActivity(
+        state=state,
+        last_segment_at=last_segment_at,
+        segment_count=rec.segments_promoted,
+        restart_count=max(0, rec.start_count - 1),
+        restart_limit=None,
+        failure_reason=failure,
+    )
+
+
 def activity_from_beat(
     beat: HeartbeatPayload, last_segment_at: datetime | None
 ) -> v1.RecordingActivity:
     """The recording state a Recorder's heartbeat reports."""
+    if beat.recorder is not None:
+        return _activity_from_native_recorder(beat, last_segment_at)
     meta = recorder_meta(beat)
     failure: str | None = None
     if meta.get("watchdog_giving_up") is True:
@@ -102,16 +137,25 @@ def activity_of(
     )
 
 
-def clock_synced(heartbeats: Heartbeats) -> bool | None:
-    """Whether the station clock is synchronised, as the Recorders check it.
+def _clock_synced_of_beat(beat: HeartbeatPayload) -> object:
+    """Read clock sync from a live Recorder beat, ignoring terminal ``stopped`` beats."""
+    if beat.recorder is not None:
+        if beat.recorder.state == "stopped":
+            return None
+        if beat.recorder.clock_synchronized is not None:
+            return beat.recorder.clock_synchronized
+    return recorder_meta(beat).get("clock_synchronized")
 
-    Every Recorder checks the kernel clock per segment (Issue 002).  One that
-    reports ``False`` wins; ``None`` while no Recorder reports a value.
+
+def clock_synced(heartbeats: Heartbeats) -> bool | None:
+    """Whether the station clock is synchronised, as live Recorders check it.
+
+    Every live Recorder checks the kernel clock per segment (Issue 002).  One
+    that reports ``False`` wins; terminal ``stopped`` status files never expire
+    so they are excluded, and ``None`` is returned while no live Recorder
+    reports a value.
     """
-    values = {
-        recorder_meta(beat).get("clock_synchronized")
-        for beat in heartbeats.of_service(RECORDER_SERVICE)
-    }
+    values = {_clock_synced_of_beat(beat) for beat in heartbeats.of_service(RECORDER_SERVICE)}
     if False in values:
         return False
     if True in values:

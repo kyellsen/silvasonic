@@ -31,7 +31,7 @@ def clip_filename(recording_id: uuid.UUID, start_s: float, end_s: float, label: 
     instead of adding new ones.
     """
     species = re.sub(r"[^a-zA-Z0-9]", "", label)
-    return f"{recording_id}_{round(start_s * 1000)}_{round(end_s * 1000)}_{species}.wav"
+    return f"{recording_id}_{round(start_s * 1000)}_{round(end_s * 1000)}_{species}.flac"
 
 
 def partial_path(dest: Path) -> Path:
@@ -62,7 +62,7 @@ def remove_partial_clips(clips_dir: Path, modified_before: float) -> int:
     """
     removed = 0
     for path in clips_dir.iterdir():
-        if not (path.name.startswith(".") and path.name.endswith(".part.wav")):
+        if not (path.name.startswith(".") and path.name.endswith((".part.flac", ".part.wav"))):
             continue
         try:
             if not path.is_file() or path.stat().st_mtime >= modified_before:
@@ -103,7 +103,18 @@ def write_clip(source: Path, dest: Path, start_s: float, end_s: float) -> bool:
             dtype = "int32" if audio.subtype.startswith("PCM_") else "float32"
             audio.seek(start)
             samples = audio.read(stop - start, dtype=dtype, always_2d=True)
-            sf.write(str(tmp), samples, audio.samplerate, subtype=audio.subtype)
+            if dest.suffix.lower() == ".flac":
+                flac_subtype = "PCM_24" if audio.subtype in ("PCM_24", "PCM_32") else "PCM_16"
+                sf.write(
+                    str(tmp),
+                    samples,
+                    audio.samplerate,
+                    format="FLAC",
+                    subtype=flac_subtype,
+                    compression_level=0.625,
+                )
+            else:
+                sf.write(str(tmp), samples, audio.samplerate, subtype=audio.subtype)
         os.replace(tmp, dest)
         return True
     except Exception as e:

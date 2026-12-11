@@ -308,3 +308,56 @@ jobs:
         # A fresh checkout: any change is the install's or the gate's. `just ci`
         # compares only web/'s manifests, since its checkout may be shared.
         run: git diff --exit-code -- .
+
+  rust:
+    name: Rust recorder (${{ matrix.arch }})
+    needs: changes
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Skip Rust gate on docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "Docs-only PR (no crates/ changes) — skipping Rust gate"
+
+      - name: Checkout repository
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native audio libraries and Rust toolchain
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --component rustfmt,clippy
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          elif command -v rustup >/dev/null; then
+            rustup component add rustfmt clippy
+          fi
+
+      - name: Check Rust formatting
+        if: needs.changes.outputs.docs_only != 'true'
+        run: cargo fmt --check
+
+      - name: Lint Rust with clippy
+        if: needs.changes.outputs.docs_only != 'true'
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: cargo test --workspace --locked
