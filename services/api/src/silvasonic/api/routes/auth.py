@@ -33,7 +33,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -82,10 +82,13 @@ from silvasonic.apikit.problems import ApiError, not_found
 from silvasonic.core.database.models.auth import ApiToken, AuthSession
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError
+from silvasonic.core.database.session import READ_SNAPSHOT
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import SessionTransaction
 
 logger = structlog.get_logger()
 
@@ -670,6 +673,63 @@ async def revoke_session_route(
         clear_session_cookie(response, is_https=is_https_request(request))
 
 
+class _RevocationCaptureSessionMaker(async_sessionmaker[AsyncSession]):
+    """Sessionmaker proxy capturing exact revoked session/token IDs under ``BEGIN IMMEDIATE``.
+
+    ``change_user_password()`` opens a ``READ_SNAPSHOT`` session first (ignored)
+    and then one ``BEGIN IMMEDIATE`` write transaction that deletes other
+    sessions and marks active personal tokens revoked.  Capturing their IDs in
+    ``after_begin`` inside that write lock yields the exact revoked sets with
+    zero extra transactions and zero post-commit database reads.
+    """
+
+    def __init__(
+        self,
+        inner: async_sessionmaker[AsyncSession],
+        *,
+        user_id: uuid.UUID,
+        keep_session_id: uuid.UUID,
+    ) -> None:
+        super().__init__(class_=inner.class_, **inner.kw)
+        self._inner = inner
+        self._user_id = user_id
+        self._keep_session_id = keep_session_id
+        self.captured = False
+        self.session_ids: list[uuid.UUID] = []
+        self.token_ids: list[uuid.UUID] = []
+
+    def __call__(self, **local_kw: Any) -> AsyncSession:
+        session = self._inner(**local_kw)
+        event.listen(session.sync_session, "after_begin", self._on_after_begin)
+        return session
+
+    def _on_after_begin(
+        self,
+        _session: Any,
+        _transaction: SessionTransaction,
+        connection: Connection,
+    ) -> None:
+        if connection.get_execution_options().get(READ_SNAPSHOT):
+            return
+        self.session_ids = list(
+            connection.execute(
+                select(AuthSession.id).where(
+                    AuthSession.user_id == self._user_id,
+                    AuthSession.id != self._keep_session_id,
+                )
+            ).scalars()
+        )
+        self.token_ids = list(
+            connection.execute(
+                select(ApiToken.id).where(
+                    ApiToken.user_id == self._user_id,
+                    ApiToken.revoked_at.is_(None),
+                )
+            ).scalars()
+        )
+        self.captured = True
+
+
 @router.put("/password", status_code=204, response_class=Response)
 async def change_password(
     body: v1.PasswordChange,
@@ -689,16 +749,6 @@ async def change_password(
         user_row = await read_db.get(User, principal.user_id)
         if user_row is None or not user_row.active:
             raise ApiError(401, "unauthenticated", "Authentication is required.")
-        other_session_ids = list(
-            (
-                await read_db.execute(
-                    select(AuthSession.id).where(
-                        AuthSession.user_id == principal.user_id,
-                        AuthSession.id != principal.session_id,
-                    )
-                )
-            ).scalars()
-        )
 
     # L-8: wrong current password counts in the shared account throttle bucket
     # (never device-exempted) like an untrusted failed sign-in.
@@ -729,9 +779,14 @@ async def change_password(
             )
         raise
 
+    capturing_writers = _RevocationCaptureSessionMaker(
+        auth_writers,
+        user_id=principal.user_id,
+        keep_session_id=principal.session_id,
+    )
     try:
         sessions_revoked, tokens_revoked = await change_user_password(
-            auth_writers,
+            capturing_writers,
             user_id=principal.user_id,
             current_password=body.current_password,
             new_password=body.new_password,
@@ -759,28 +814,21 @@ async def change_password(
             await rollback_unjudged_throttle_lease(auth_writers, lease, now=now)
         raise
 
-    await release_throttle_lease(auth_writers, lease, now=now)
-
-    async with sessions() as read_db:
-        revoked_token_ids = list(
-            (
-                await read_db.execute(
-                    select(ApiToken.id).where(
-                        ApiToken.user_id == principal.user_id,
-                        ApiToken.revoked_at == now,
-                    )
-                )
-            ).scalars()
-        )
-
-    if sessions_revoked > len(other_session_ids) or tokens_revoked > len(revoked_token_ids):
-        # Concurrent session/token created during Argon2id and revoked in the same tx: fail closed.
-        revocation_bus.publish(user_id=principal.user_id)
-    else:
-        for sid in other_session_ids:
+    if capturing_writers.captured:
+        for sid in capturing_writers.session_ids:
             revocation_bus.publish(session_id=sid)
-        for tid in revoked_token_ids:
+        for tid in capturing_writers.token_ids:
             revocation_bus.publish(token_id=tid)
+    elif sessions_revoked > 0 or tokens_revoked > 0:
+        revocation_bus.publish(user_id=principal.user_id)
+
+    try:
+        await release_throttle_lease(auth_writers, lease, now=now)
+    except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
+        logger.warning(
+            "auth.password_change_lease_release_failed",
+            error=type(exc).__name__,
+        )
 
 
 @router.get("/tokens", response_model=v1.Page[v1.ApiToken])
