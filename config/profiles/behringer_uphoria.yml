@@ -22,4 +22,4 @@ stream:
   raw_enabled: true
   processed_enabled: false
   live_stream_enabled: false
-  segment_duration_s: 30
+  segment_duration_s: 10
