@@ -460,6 +460,112 @@ class TestBodySizeLimitMiddleware:
         assert b'"payload_too_large"' in body
         assert b'"req-no-read-413"' in body
 
+    async def test_get_with_oversized_body_rejected_before_dependencies_and_in_guarded_receive(
+        self,
+    ) -> None:
+        """GET with body pre-reads before deps (D7); guarded_receive catches stray GET bodies."""
+        dep_calls: list[str] = []
+        app = FastAPI()
+
+        def track_dep() -> None:
+            dep_calls.append("called")
+
+        @app.get("/api/v1/auth/read-body")
+        async def get_read_body(
+            request: Request,
+            _dep: None = Depends(track_dep),
+        ) -> dict[str, int]:
+            return {"size": len(await request.body())}
+
+        app.add_middleware(AuthHttpMiddleware, default_body_max_bytes=1024)
+        app.add_middleware(RequestIdMiddleware)
+        register_problem_handlers(app)
+
+        # D7: GET with Transfer-Encoding: chunked and oversized chunks -> 413 BEFORE track_dep.
+        async def chunked_get_over() -> AsyncIterator[bytes]:
+            for _ in range(10):
+                yield b"g" * 256
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+        ) as client:
+            r_chunked = await client.request(
+                "GET",
+                "/api/v1/auth/read-body",
+                content=chunked_get_over(),
+            )
+        assert (r_chunked.status_code, r_chunked.json()["code"]) == (413, "payload_too_large")
+        assert dep_calls == []
+
+        # D7 (Content-Length > 0): GET with non-zero Content-Length within cap whose body overflows.
+        sent_cl: list[Message] = []
+        cl_chunks = iter(
+            [
+                {"type": "http.request", "body": b"a" * 600, "more_body": True},
+                {"type": "http.request", "body": b"b" * 600, "more_body": False},
+            ]
+        )
+
+        async def cl_receive() -> Message:
+            return next(cl_chunks, {"type": "http.disconnect"})
+
+        async def cl_send(message: Message) -> None:
+            sent_cl.append(message)
+
+        cl_scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/auth/read-body",
+            "raw_path": b"/api/v1/auth/read-body",
+            "query_string": b"",
+            "headers": [(b"host", b"station.local"), (b"content-length", b"500")],
+            "client": ("127.0.0.1", 55002),
+            "server": ("station.local", 80),
+        }
+        await app(cl_scope, cl_receive, cl_send)
+        start_cl = next(msg for msg in sent_cl if msg["type"] == "http.response.start")
+        assert start_cl["status"] == 413
+        assert dep_calls == []
+
+        # C37: Raw ASGI GET with NO Content-Length and NO Transfer-Encoding delivering > cap bytes.
+        sent_raw: list[Message] = []
+        raw_chunks = iter(
+            [
+                {"type": "http.request", "body": b"c" * 700, "more_body": True},
+                {"type": "http.request", "body": b"d" * 700, "more_body": False},
+            ]
+        )
+
+        async def raw_receive() -> Message:
+            return next(raw_chunks, {"type": "http.disconnect"})
+
+        async def raw_send(message: Message) -> None:
+            sent_raw.append(message)
+
+        raw_scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/auth/read-body",
+            "raw_path": b"/api/v1/auth/read-body",
+            "query_string": b"",
+            "headers": [(b"host", b"station.local")],
+            "client": ("127.0.0.1", 55003),
+            "server": ("station.local", 80),
+        }
+        await app(raw_scope, raw_receive, raw_send)
+        start_raw = next(msg for msg in sent_raw if msg["type"] == "http.response.start")
+        assert start_raw["status"] == 413
+        raw_body = b"".join(
+            msg.get("body", b"") for msg in sent_raw if msg["type"] == "http.response.body"
+        )
+        assert b'"payload_too_large"' in raw_body
+
 
 @pytest.mark.unit
 class TestNoStoreHeaders:
@@ -694,6 +800,7 @@ class TestCookieHelpers:
         assert "httponly" in lower_https
         assert "samesite=strict" in lower_https
         assert "path=/" in lower_https
+        assert "max-age=2592000" in lower_https
         assert "domain=" not in lower_https
 
         resp_http = Response()
@@ -705,6 +812,7 @@ class TestCookieHelpers:
         assert "httponly" in lower_http
         assert "samesite=strict" in lower_http
         assert "path=/" in lower_http
+        assert "max-age=2592000" in lower_http
         assert "domain=" not in lower_http
 
     def test_clear_session_cookie_both_schemes(self) -> None:
@@ -799,10 +907,21 @@ class TestCookieHelpers:
         req = _make_request(headers={"Cookie": f"{DEVICE_COOKIE_NAME}=dev-id-1"})
         assert read_device_cookie(req) == "dev-id-1"
 
-        clear_resp = Response()
-        clear_device_cookie(clear_resp, is_https=True)
-        assert "max-age=0" in clear_resp.headers["set-cookie"].lower()
-        assert "secure" in clear_resp.headers["set-cookie"].lower()
+        clear_https = Response()
+        clear_device_cookie(clear_https, is_https=True)
+        clear_https_hdr = clear_https.headers["set-cookie"].lower()
+        assert "max-age=0" in clear_https_hdr
+        assert "secure" in clear_https_hdr
+        assert "httponly" in clear_https_hdr
+        assert "samesite=strict" in clear_https_hdr
+
+        clear_http = Response()
+        clear_device_cookie(clear_http, is_https=False)
+        clear_http_hdr = clear_http.headers["set-cookie"].lower()
+        assert "max-age=0" in clear_http_hdr
+        assert "secure" not in clear_http_hdr
+        assert "httponly" in clear_http_hdr
+        assert "samesite=strict" in clear_http_hdr
 
 
 @pytest.mark.unit

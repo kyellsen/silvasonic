@@ -733,30 +733,61 @@ class TestAuthResolutionCsrfRolesAndAudit:
             monkeypatch.setattr(deps_mod, "touch_session_last_used", spy_touch_session)
             monkeypatch.setattr(deps_mod, "touch_token_last_used", spy_touch_token)
 
-            app = create_app(
-                ApiSettings(API_STORAGE_PATH=tmp_path),
-                engine=reader,
-                auth_writer=writer,
-                status_source=StaticStatus(beats=[]),
-            )
-            _mount_test_routes(app)
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
-            ) as client:
-                r_sess = await client.get(
-                    "/api/v1/_test/viewer",
-                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+            def on_writer_exec(
+                conn: Any,
+                _cursor: Any,
+                statement: str,
+                _parameters: Any,
+                _context: Any,
+                _executemany: bool,
+            ) -> None:
+                if "INSERT INTO audit_log" in statement:
+                    raw_cursor = conn.connection.cursor()
+                    try:
+                        raw_cursor.execute("PRAGMA busy_timeout")
+                        row = raw_cursor.fetchone()
+                        assert row is not None
+                        observed_timeouts.append(("denied_audit", int(row[0])))
+                    finally:
+                        raw_cursor.close()
+
+            event.listen(writer.sync_engine, "before_cursor_execute", on_writer_exec)
+            try:
+                app = create_app(
+                    ApiSettings(API_STORAGE_PATH=tmp_path),
+                    engine=reader,
+                    auth_writer=writer,
+                    status_source=StaticStatus(beats=[]),
                 )
-                r_tok = await client.get(
-                    "/api/v1/_test/viewer",
-                    headers={"Authorization": f"Bearer {raw_token}"},
-                )
+                _mount_test_routes(app)
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+                ) as client:
+                    r_sess = await client.get(
+                        "/api/v1/_test/viewer",
+                        headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                    )
+                    r_tok = await client.get(
+                        "/api/v1/_test/viewer",
+                        headers={"Authorization": f"Bearer {raw_token}"},
+                    )
+                    r_denied = await client.post(
+                        "/api/v1/_test/operator",
+                        headers={"Authorization": f"Bearer {raw_token}"},
+                    )
+            finally:
+                event.remove(writer.sync_engine, "before_cursor_execute", on_writer_exec)
 
             assert r_sess.status_code == 200
             assert r_tok.status_code == 200
-            assert len(observed_timeouts) == 2
+            assert r_denied.status_code == 403
+            assert [label for label, _ in observed_timeouts] == [
+                "session",
+                "token",
+                "denied_audit",
+            ]
             assert all(0 < ms <= 250 for _, ms in observed_timeouts), (
-                f"Expected short busy_timeout for opportunistic touch, got {observed_timeouts}"
+                f"Expected short busy_timeout for opportunistic writes, got {observed_timeouts}"
             )
 
             # Regular writes on the pooled connection must still have the full default timeout.
@@ -1067,7 +1098,8 @@ class TestAuthResolutionCsrfRolesAndAudit:
             ) as client:
                 r_bearer = await client.get(
                     "/api/v1/_test/viewer",
-                    headers={"Authorization": f"Bearer {'a' * 600}"},
+                    # Valid sst_ prefix so verify_api_token would query SQLite without length guard.
+                    headers={"Authorization": f"Bearer sst_{'a' * 600}"},
                 )
                 r_cookie = await client.get(
                     "/api/v1/_test/viewer",
@@ -1130,6 +1162,106 @@ class TestAuthResolutionCsrfRolesAndAudit:
             assert rows[0].target_id is not None
             assert len(rows[0].target_id) <= 256
             assert rows[0].target_id.startswith("POST /api/v1/_test/long/")
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_denied_audit_records_target_and_changes_for_role_scope_and_session_required(
+        self, tmp_path: Path
+    ) -> None:
+        """403 refusals record target_type, target_id, and reason details for all paths (D4/D5)."""
+        db_path = tmp_path / "denied_details.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            viewer = await _add_user(writers, username="det-viewer", role="viewer")
+            admin = await _add_user(writers, username="det-admin", role="admin")
+            async with write(writers) as db:
+                _, viewer_token = create_personal_token(db, viewer, name="v-tok", role="viewer")
+                _, ro_admin_token = create_personal_token(
+                    db, admin, name="ro-adm", role="admin", scopes=["read"]
+                )
+                _, full_admin_token = create_personal_token(
+                    db, admin, name="full-adm", role="admin", scopes=None
+                )
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                r_role = await client.post(
+                    "/api/v1/_test/operator",
+                    headers={
+                        "Authorization": f"Bearer {viewer_token}",
+                        "X-Request-Id": "req-role-403",
+                    },
+                )
+                r_scope = await client.post(
+                    "/api/v1/_test/scoped",
+                    headers={
+                        "Authorization": f"Bearer {ro_admin_token}",
+                        "X-Request-Id": "req-scope-403",
+                    },
+                )
+                r_session = await client.post(
+                    "/api/v1/_test/admin-session",
+                    headers={
+                        "Authorization": f"Bearer {full_admin_token}",
+                        "X-Request-Id": "req-sess-403",
+                    },
+                )
+
+            assert (r_role.status_code, r_role.json()["code"]) == (403, "forbidden")
+            assert (r_scope.status_code, r_scope.json()["code"]) == (403, "forbidden")
+            assert (r_session.status_code, r_session.json()["code"]) == (403, "session_required")
+
+            async with writers() as db:
+                rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            by_req = {row.request_id: row for row in rows}
+            assert set(by_req) == {"req-role-403", "req-scope-403", "req-sess-403"}
+
+            role_row = by_req["req-role-403"]
+            assert role_row.target_type == "endpoint"
+            assert role_row.target_id == "POST /api/v1/_test/operator"
+            assert role_row.changes == {
+                "required_role": "operator",
+                "actual_role": "viewer",
+                "reason": "forbidden",
+            }
+
+            scope_row = by_req["req-scope-403"]
+            assert scope_row.target_type == "endpoint"
+            assert scope_row.target_id == "POST /api/v1/_test/scoped"
+            assert scope_row.changes == {
+                "required_role": "operator",
+                "actual_role": "admin",
+                "reason": "forbidden",
+                "required_scope": "env.write",
+            }
+
+            sess_row = by_req["req-sess-403"]
+            assert sess_row.target_type == "endpoint"
+            assert sess_row.target_id == "POST /api/v1/_test/admin-session"
+            assert sess_row.changes == {
+                "required_role": "admin",
+                "actual_role": "admin",
+                "reason": "session_required",
+                "session_required": True,
+            }
         finally:
             await reader.dispose()
             await writer.dispose()
