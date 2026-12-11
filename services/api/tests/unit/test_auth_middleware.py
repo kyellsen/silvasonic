@@ -50,6 +50,8 @@ from silvasonic.api.settings import ApiSettings
 from silvasonic.apikit.problems import ApiError, register_problem_handlers
 from silvasonic.apikit.request_id import RequestIdMiddleware
 from silvasonic.core.database.session import create_station_engine
+from starlette.requests import ClientDisconnect
+from starlette.types import Message
 
 CONTRACT_PATH = Path(__file__).resolve().parents[4] / "docs" / "api" / "openapi.yaml"
 HTTP_METHODS = frozenset({"get", "put", "post", "delete", "patch", "head", "options"})
@@ -327,6 +329,70 @@ class TestBodySizeLimitMiddleware:
             )
             == DEFAULT_BODY_MAX_BYTES
         )
+
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            pytest.param(
+                [
+                    {"type": "http.request", "body": b"half", "more_body": True},
+                    {"type": "http.disconnect"},
+                ],
+                id="partial-body-then-disconnect",
+            ),
+            pytest.param(
+                [
+                    {"type": "http.disconnect"},
+                ],
+                id="immediate-disconnect-before-body",
+            ),
+        ],
+    )
+    async def test_truncated_body_on_client_disconnect_raises_client_disconnect(
+        self, messages: list[Message]
+    ) -> None:
+        """Disconnect before more_body=False raises ClientDisconnect, never a complete body."""
+        app = FastAPI()
+        seen_bodies: list[bytes] = []
+
+        @app.post("/api/v1/auth/login")
+        async def login_route(request: Request) -> dict[str, int]:
+            body = await request.body()
+            seen_bodies.append(body)
+            return {"size": len(body)}
+
+        app.add_middleware(AuthHttpMiddleware, default_body_max_bytes=DEFAULT_BODY_MAX_BYTES)
+        app.add_middleware(RequestIdMiddleware)
+        register_problem_handlers(app)
+
+        incoming = iter(messages)
+
+        async def receive() -> Message:
+            return next(incoming, {"type": "http.disconnect"})
+
+        async def send(_message: Message) -> None:
+            return None
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/auth/login",
+            "raw_path": b"/api/v1/auth/login",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"station.local"),
+                (b"content-length", b"1000"),
+            ],
+            "client": ("127.0.0.1", 55000),
+            "server": ("station.local", 80),
+        }
+
+        with pytest.raises(ClientDisconnect):
+            await app(scope, receive, send)
+        assert seen_bodies == []
 
 
 @pytest.mark.unit
