@@ -127,7 +127,7 @@ class TestHardwareTestContract:
                 lambda: mod.TestDeviceValidation().test_rust_recorder_opens_device(
                     dummy_device, tmp_path
                 ),
-                lambda: mod.TestRealAudioCapture().test_pipeline_captures_valid_audio(
+                lambda: mod.TestRealAudioCapture().test_rust_pipeline_captures_valid_audio(
                     dummy_device, tmp_path
                 ),
             ):
