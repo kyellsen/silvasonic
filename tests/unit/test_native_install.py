@@ -3300,3 +3300,131 @@ class TestNativeInstaller:
         assert (root2 / "opt" / "silvasonic" / "current").resolve().name == v1_id
         udev2 = root2 / "etc" / "udev" / "rules.d" / "90-silvasonic-recorder.rules"
         assert udev2.read_text(encoding="utf-8") == "# udev v1\n"
+
+
+@pytest.mark.unit
+class TestR2cReviewFixes:
+    """Regression tests for R2c review findings on install.py."""
+
+    def test_f1_root_install_refuses_non_root_tarball_and_untrusted_ancestors(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Finding 1: root install verifies tarball ownership and every ancestor dir up to /."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("silvasonic_install_f1", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[])
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "init-env",
+                    "--data-root",
+                    "/var/lib/silvasonic",
+                    "--runtime-path",
+                    "/run/silvasonic",
+                ],
+            )[0]
+            == 0
+        )
+
+        # Build a valid tarball inside a nested directory under tmp_path.
+        grandparent = tmp_path / "user-grandparent"
+        stage_dir = grandparent / "root-stage"
+        stage_dir.mkdir(parents=True)
+        tb_built, _ = _build_test_tarball(
+            tmp_path, version="0.13.0", commit="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        tb = stage_dir / tb_built.name
+        tb.write_bytes(tb_built.read_bytes())
+
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        def _make_stat(orig: Any, overrides: dict[str, tuple[int, int]]) -> Any:
+            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                res = orig(p, *args, **kwargs)
+                if not isinstance(p, int):
+                    key = os.path.normpath(os.fspath(p))
+                    if key in overrides:
+                        uid, mode = overrides[key]
+                        lst = list(res)
+                        lst[stat.ST_UID] = uid
+                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                        return os.stat_result(lst)
+                return res
+
+            return _inner
+
+        def _root_chain(p: Path, file_mode: int = 0o644) -> dict[str, tuple[int, int]]:
+            ov: dict[str, tuple[int, int]] = {}
+            for candidate in (p.absolute(), p.resolve()):
+                ov[os.path.normpath(str(candidate))] = (0, file_mode)
+                for anc in candidate.parents:
+                    ov[os.path.normpath(str(anc))] = (0, 0o755)
+            return ov
+
+        script_path = Path(inst_mod.__file__)
+
+        # 1. Script root-staged, tarball owned by uid=1000 (mode 0o666) -> exit 3 before unpack.
+        ov1 = {
+            **_root_chain(script_path),
+            **_root_chain(tb),
+            os.path.normpath(str(tb.resolve())): (1000, 0o666),
+            os.path.normpath(str(tb.absolute())): (1000, 0o666),
+        }
+        with monkeypatch.context() as mp:
+            mp.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            mp.setattr(inst_mod.os, "stat", _make_stat(real_stat, ov1))
+            mp.setattr(inst_mod.os, "lstat", _make_stat(real_lstat, ov1))
+            code1 = inst_mod.main(["--root", str(root), "--dry-run", "install", str(tb)])
+        out1 = json.loads(capsys.readouterr().out)
+        assert code1 == inst_mod.EXIT_PRECONDITION, out1
+        assert out1["ok"] is False
+        assert "tarball" in out1["error"].lower()
+        assert "sudo install -d -m 0700" in out1["error"]
+
+        # 2. Tarball and immediate parent root-owned 0700, but grandparent owned by uid=1000
+        #    -> refused with exit 3.
+        ov2 = {
+            **_root_chain(script_path),
+            **_root_chain(tb),
+            os.path.normpath(str(stage_dir.resolve())): (0, 0o700),
+            os.path.normpath(str(stage_dir.absolute())): (0, 0o700),
+            os.path.normpath(str(grandparent.resolve())): (1000, 0o755),
+            os.path.normpath(str(grandparent.absolute())): (1000, 0o755),
+        }
+        with monkeypatch.context() as mp:
+            mp.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            mp.setattr(inst_mod.os, "stat", _make_stat(real_stat, ov2))
+            mp.setattr(inst_mod.os, "lstat", _make_stat(real_lstat, ov2))
+            code2 = inst_mod.main(["--root", str(root), "--dry-run", "install", str(tb)])
+        out2 = json.loads(capsys.readouterr().out)
+        assert code2 == inst_mod.EXIT_PRECONDITION, out2
+        assert out2["ok"] is False
+        assert "tarball" in out2["error"].lower()
+
+        # 3. Both script and tarball root-owned all the way to / -> dry-run install succeeds.
+        ov3 = {**_root_chain(script_path), **_root_chain(tb)}
+        with monkeypatch.context() as mp:
+            mp.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            mp.setattr(inst_mod.os, "stat", _make_stat(real_stat, ov3))
+            mp.setattr(inst_mod.os, "lstat", _make_stat(real_lstat, ov3))
+            code3 = inst_mod.main(["--root", str(root), "--dry-run", "install", str(tb)])
+        out3 = json.loads(capsys.readouterr().out)
+        assert code3 == 0, out3
+        assert out3["ok"] is True

@@ -3359,3 +3359,61 @@ class TestNativeAcceptRecorder:
             )
             assert proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr!r}"
             assert "--soak" in proc.stderr, proc.stderr
+
+
+@pytest.mark.unit
+class TestR2cReviewFixes:
+    """Regression tests for R2c review findings on accept_recorder.py."""
+
+    def test_f1_root_only_writable_walks_every_ancestor_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 1: _verify_root_only_writable refuses a 0700 root dir under a user parent."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f1", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        grandparent = tmp_path / "user-parent"
+        stage_dir = grandparent / "root-0700"
+        stage_dir.mkdir(parents=True)
+        staged_file = stage_dir / "accept_recorder.py"
+        staged_file.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        def _make_stat(orig: Any, overrides: dict[str, tuple[int, int]]) -> Any:
+            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                res = orig(p, *args, **kwargs)
+                if not isinstance(p, int):
+                    key = os.path.normpath(os.fspath(p))
+                    if key in overrides:
+                        uid, mode = overrides[key]
+                        lst = list(res)
+                        lst[stat.ST_UID] = uid
+                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                        return os.stat_result(lst)
+                return res
+
+            return _inner
+
+        ov: dict[str, tuple[int, int]] = {}
+        for candidate in (staged_file.absolute(), staged_file.resolve()):
+            ov[os.path.normpath(str(candidate))] = (0, 0o644)
+            for anc in candidate.parents:
+                ov[os.path.normpath(str(anc))] = (0, 0o755)
+        ov[os.path.normpath(str(stage_dir.resolve()))] = (0, 0o700)
+        ov[os.path.normpath(str(stage_dir.absolute()))] = (0, 0o700)
+        ov[os.path.normpath(str(grandparent.resolve()))] = (1000, 0o755)
+        ov[os.path.normpath(str(grandparent.absolute()))] = (1000, 0o755)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod.os, "stat", _make_stat(real_stat, ov))
+            mp.setattr(accept_mod.os, "lstat", _make_stat(real_lstat, ov))
+            with pytest.raises(RuntimeError, match="writable by non-root"):
+                accept_mod._verify_root_only_writable(staged_file, label="accept_recorder.py")
