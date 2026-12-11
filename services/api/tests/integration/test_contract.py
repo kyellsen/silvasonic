@@ -25,6 +25,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from silvasonic.api.app import create_app
 from silvasonic.api.auth.middleware import CSRF_HEADER, HTTP_SESSION_COOKIE_NAME
 from silvasonic.api.auth.setup import create_setup_code_file
+from silvasonic.api.auth.throttle import ACCOUNT_LIMIT
 from silvasonic.api.auth.tokens import issue_fleet_agent_token
 from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import SettingsSection
@@ -391,7 +392,7 @@ class TestContract:
     async def test_setup_and_auth_operations_conform(
         self, tmp_path: Path, contract: dict[str, Any]
     ) -> None:
-        """All 10 setup and auth operations conform to docs/api/openapi.yaml."""
+        """All 10 setup/auth operations and error statuses conform to docs/api/openapi.yaml."""
         db_path = tmp_path / "auth-contract.db"
         writer = create_station_engine(db_path)
         async with writer.connect() as conn:
@@ -399,10 +400,10 @@ class TestContract:
         reader = create_station_engine(db_path, read_only=True)
         writers = async_sessionmaker(writer, class_=AsyncSession, expire_on_commit=False)
         code_path = tmp_path / "setup.code"
-        setup_code = create_setup_code_file(code_path)
         pw1 = f"contract-a-{secrets.token_hex(12)}"
         pw2 = f"contract-b-{secrets.token_hex(12)}"
         csrf = {CSRF_HEADER: "1"}
+        statuses: set[int] = set()
         try:
             await issue_fleet_agent_token(writers, tmp_path / "fleet.token")
             app = create_app(
@@ -414,7 +415,22 @@ class TestContract:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://station.local"
             ) as http:
-                # 1. POST /setup (401 + 201 + 409)
+                # 1. POST /setup (503 missing code + 401 + 201 + 409)
+                r_setup_503 = await http.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ",
+                        "admin": {"username": "owner", "password": pw1},
+                        "station": {"name": "Contract Station"},
+                    },
+                    headers=csrf,
+                )
+                assert r_setup_503.status_code == 503
+                assert_conforms(contract, r_setup_503)
+                statuses.add(r_setup_503.status_code)
+
+                setup_code = create_setup_code_file(code_path)
+
                 r_bad_setup = await http.post(
                     f"{PREFIX}/setup",
                     json={
@@ -426,6 +442,7 @@ class TestContract:
                 )
                 assert r_bad_setup.status_code == 401
                 assert_conforms(contract, r_bad_setup)
+                statuses.add(r_bad_setup.status_code)
 
                 r_setup = await http.post(
                     f"{PREFIX}/setup",
@@ -438,6 +455,7 @@ class TestContract:
                 )
                 assert r_setup.status_code == 201
                 assert_conforms(contract, r_setup)
+                statuses.add(r_setup.status_code)
                 s1_id = r_setup.json()["id"]
 
                 r_dup_setup = await http.post(
@@ -451,9 +469,18 @@ class TestContract:
                 )
                 assert r_dup_setup.status_code == 409
                 assert_conforms(contract, r_dup_setup)
+                statuses.add(r_dup_setup.status_code)
 
-                # 2. POST /auth/login (401 + 200)
+                # 2. POST /auth/login (403 CSRF + 401 + 200)
                 http.cookies.clear()
+                r_csrf_403 = await http.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "owner", "password": pw1},
+                )
+                assert r_csrf_403.status_code == 403
+                assert_conforms(contract, r_csrf_403)
+                statuses.add(r_csrf_403.status_code)
+
                 r_bad_login = await http.post(
                     f"{PREFIX}/auth/login",
                     json={"username": "owner", "password": f"bad-{secrets.token_hex(8)}"},
@@ -461,6 +488,7 @@ class TestContract:
                 )
                 assert r_bad_login.status_code == 401
                 assert_conforms(contract, r_bad_login)
+                statuses.add(r_bad_login.status_code)
 
                 r_login = await http.post(
                     f"{PREFIX}/auth/login",
@@ -469,6 +497,7 @@ class TestContract:
                 )
                 assert r_login.status_code == 200
                 assert_conforms(contract, r_login)
+                statuses.add(r_login.status_code)
                 session_cookie = r_login.cookies[HTTP_SESSION_COOKIE_NAME]
                 auth_cookie = {"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={session_cookie}"}
                 auth_csrf = {**csrf, **auth_cookie}
@@ -478,17 +507,30 @@ class TestContract:
                 r_unauth = await http.get(f"{PREFIX}/auth/session")
                 assert r_unauth.status_code == 401
                 assert_conforms(contract, r_unauth)
+                statuses.add(r_unauth.status_code)
 
                 r_session = await http.get(f"{PREFIX}/auth/session", headers=auth_cookie)
                 assert r_session.status_code == 200
                 assert_conforms(contract, r_session)
+                statuses.add(r_session.status_code)
 
                 # 4. GET /auth/sessions (200)
                 r_sessions = await http.get(f"{PREFIX}/auth/sessions", headers=auth_cookie)
                 assert r_sessions.status_code == 200
                 assert_conforms(contract, r_sessions)
+                statuses.add(r_sessions.status_code)
 
-                # 5. POST /auth/tokens, GET /auth/tokens (me & all), DELETE /auth/tokens/{id}
+                # 5. POST /auth/tokens (422 + 201), GET /auth/tokens (me & all),
+                #    DELETE /auth/tokens/{id} (403 station + 204 + 404)
+                r_tok_422 = await http.post(
+                    f"{PREFIX}/auth/tokens",
+                    json={"name": "bad-scopes", "role": "admin", "scopes": []},
+                    headers=auth_csrf,
+                )
+                assert r_tok_422.status_code == 422
+                assert_conforms(contract, r_tok_422)
+                statuses.add(r_tok_422.status_code)
+
                 r_tok = await http.post(
                     f"{PREFIX}/auth/tokens",
                     json={"name": "contract-cli", "role": "admin", "scopes": ["read"]},
@@ -496,37 +538,66 @@ class TestContract:
                 )
                 assert r_tok.status_code == 201
                 assert_conforms(contract, r_tok)
+                statuses.add(r_tok.status_code)
                 tok_id = r_tok.json()["id"]
+                tok_secret = r_tok.json()["token"]
 
+                # Bearer token on session-only route -> 403 session_required
+                r_sess_403 = await http.get(
+                    f"{PREFIX}/auth/session",
+                    headers={"Authorization": f"Bearer {tok_secret}"},
+                )
+                assert r_sess_403.status_code == 403
+                assert_conforms(contract, r_sess_403)
+                statuses.add(r_sess_403.status_code)
+
+                station_id: str | None = None
                 for params in ({}, {"owner": "all"}):
                     r_toks = await http.get(
                         f"{PREFIX}/auth/tokens", params=params, headers=auth_cookie
                     )
                     assert r_toks.status_code == 200
                     assert_conforms(contract, r_toks)
+                    statuses.add(r_toks.status_code)
+                    if params.get("owner") == "all":
+                        station_id = next(
+                            t["id"] for t in r_toks.json()["items"] if t["owner_id"] is None
+                        )
+                assert station_id is not None
+
+                r_station_403 = await http.delete(
+                    f"{PREFIX}/auth/tokens/{station_id}", headers=auth_csrf
+                )
+                assert r_station_403.status_code == 403
+                assert_conforms(contract, r_station_403)
+                statuses.add(r_station_403.status_code)
 
                 r_del_tok = await http.delete(f"{PREFIX}/auth/tokens/{tok_id}", headers=auth_csrf)
                 assert r_del_tok.status_code == 204
                 assert_conforms(contract, r_del_tok)
+                statuses.add(r_del_tok.status_code)
 
                 r_del_tok_404 = await http.delete(
                     f"{PREFIX}/auth/tokens/{UNKNOWN}", headers=auth_csrf
                 )
                 assert r_del_tok_404.status_code == 404
                 assert_conforms(contract, r_del_tok_404)
+                statuses.add(r_del_tok_404.status_code)
 
                 # 6. DELETE /auth/sessions/{id} (204 + 404)
                 r_del_s1 = await http.delete(f"{PREFIX}/auth/sessions/{s1_id}", headers=auth_csrf)
                 assert r_del_s1.status_code == 204
                 assert_conforms(contract, r_del_s1)
+                statuses.add(r_del_s1.status_code)
 
                 r_del_s_404 = await http.delete(
                     f"{PREFIX}/auth/sessions/{UNKNOWN}", headers=auth_csrf
                 )
                 assert r_del_s_404.status_code == 404
                 assert_conforms(contract, r_del_s_404)
+                statuses.add(r_del_s_404.status_code)
 
-                # 7. PUT /auth/password (401 + 204)
+                # 7. PUT /auth/password (401 + 422 + 204)
                 r_pw_401 = await http.put(
                     f"{PREFIX}/auth/password",
                     json={"current_password": f"bad-{secrets.token_hex(8)}", "new_password": pw2},
@@ -534,6 +605,16 @@ class TestContract:
                 )
                 assert r_pw_401.status_code == 401
                 assert_conforms(contract, r_pw_401)
+                statuses.add(r_pw_401.status_code)
+
+                r_pw_422 = await http.put(
+                    f"{PREFIX}/auth/password",
+                    json={"current_password": pw1, "new_password": "password1234"},
+                    headers=auth_csrf,
+                )
+                assert r_pw_422.status_code == 422
+                assert_conforms(contract, r_pw_422)
+                statuses.add(r_pw_422.status_code)
 
                 r_pw = await http.put(
                     f"{PREFIX}/auth/password",
@@ -542,11 +623,35 @@ class TestContract:
                 )
                 assert r_pw.status_code == 204
                 assert_conforms(contract, r_pw)
+                statuses.add(r_pw.status_code)
 
                 # 8. POST /auth/logout (204)
                 r_logout = await http.post(f"{PREFIX}/auth/logout", headers=auth_csrf)
                 assert r_logout.status_code == 204
                 assert_conforms(contract, r_logout)
+                statuses.add(r_logout.status_code)
+
+                # 9. POST /auth/login throttle -> 429 with Retry-After conforms to contract
+                http.cookies.clear()
+                for _ in range(ACCOUNT_LIMIT):
+                    await http.post(
+                        f"{PREFIX}/auth/login",
+                        json={
+                            "username": "throttle-target",
+                            "password": f"x-{secrets.token_hex(8)}",
+                        },
+                        headers=csrf,
+                    )
+                r_429 = await http.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "throttle-target", "password": f"x-{secrets.token_hex(8)}"},
+                    headers=csrf,
+                )
+                assert r_429.status_code == 429
+                assert_conforms(contract, r_429)
+                statuses.add(r_429.status_code)
+
+                assert statuses == {200, 201, 204, 401, 403, 404, 409, 422, 429, 503}
         finally:
             await reader.dispose()
             await writer.dispose()
