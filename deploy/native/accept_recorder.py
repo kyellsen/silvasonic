@@ -414,10 +414,40 @@ def _exe_in_release(root: Path, exe_path: str | None, release_id: str) -> bool:
     return any(exe_path.startswith(prefix) for prefix in prefixes)
 
 
+def _validate_safe_identifier(value: Any, *, field: str, path: Path) -> str:
+    """Require a non-empty single path component without separators or ``..``."""
+    if not isinstance(value, str) or not _is_safe_segment_filename(value) or ".." in value:
+        raise ValueError(f"invalid {field} {value!r} in {path}")
+    return value
+
+
+def _read_config_text(path: Path) -> str:
+    """Read a recorder config file, refusing symlinks and non-regular files when run as root."""
+    if os.geteuid() != 0:
+        return path.read_text(encoding="utf-8")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(f"refusing or unreadable config {path} as root: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing non-regular config {path} as root")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _load_targets(data_root_dir: Path, config_overrides: list[Path] | None) -> list[RecorderTarget]:
     cfg_dir = data_root_dir / "config" / "recorder"
     if config_overrides:
         cfg_files = sorted(config_overrides)
+    elif os.geteuid() == 0:
+        cfg_files = _verify_root_live_config_dir(data_root_dir)
     elif cfg_dir.is_dir():
         cfg_files = sorted(
             p for p in cfg_dir.glob("*.json") if p.is_file() and not p.name.startswith(".")
@@ -427,9 +457,13 @@ def _load_targets(data_root_dir: Path, config_overrides: list[Path] | None) -> l
 
     targets: list[RecorderTarget] = []
     for path in cfg_files:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        instance_id = str(doc["instance_id"])
-        workspace_name = str(doc["workspace_name"])
+        doc = json.loads(_read_config_text(path))
+        instance_id = _validate_safe_identifier(
+            doc.get("instance_id"), field="instance_id", path=path
+        )
+        workspace_name = _validate_safe_identifier(
+            doc.get("workspace_name"), field="workspace_name", path=path
+        )
         stream = doc.get("stream") or {}
         audio = doc.get("audio") or {}
         targets.append(
@@ -954,7 +988,27 @@ def _check_recorder_verify(
             results[target.instance_id] = {"ok": False, "checked": 0}
             continue
         cmd = [str(binary), "verify", "--config", str(target.config_path), *(str(p) for p in paths)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if os.geteuid() == 0:
+            try:
+                dr_st = os.stat(target.data_root_dir)
+            except OSError as exc:
+                issues.append(f"{target.instance_id}: cannot inspect data root for verify: {exc}")
+                results[target.instance_id] = {"ok": False, "exit_code": 1, "checked": len(paths)}
+                continue
+            if dr_st.st_uid == 0:
+                issues.append(
+                    f"{target.instance_id}: refusing to run recorder verify as root "
+                    f"(data root {target.data_root_dir} is owned by uid 0)"
+                )
+                results[target.instance_id] = {"ok": False, "exit_code": 1, "checked": len(paths)}
+                continue
+            try:
+                owner_user = pwd.getpwuid(dr_st.st_uid).pw_name
+            except KeyError:
+                owner_user = str(dr_st.st_uid)
+            proc = _sqlite_owner_runner(dr_st.st_uid, owner_user, cmd, "")
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         parsed_out: Any = None
         if proc.stdout.strip():
             with contextlib.suppress(json.JSONDecodeError):
@@ -2573,6 +2627,44 @@ def _verify_root_config_path(cfg_path: Path, data_root_dir: Path) -> None:
     _verify_root_only_writable(cfg_path, label="--config")
 
 
+def _verify_root_live_config_dir(data_root_dir: Path) -> list[Path]:
+    """Validate live ``<data-root>/config/recorder/*.json`` when running as root.
+
+    Used when ``--config`` is omitted. Refuses symlinks anywhere along
+    ``<data-root>/config/recorder`` or on any ``.json`` entry inside it, and
+    enforces ``_verify_root_config_path`` on every discovered config before read.
+    """
+    cur = data_root_dir
+    for idx, part in enumerate(("", "config", "recorder")):
+        if part:
+            cur = cur / part
+        try:
+            p_st = os.lstat(cur)
+        except FileNotFoundError:
+            if idx == 0:
+                raise RuntimeError(f"data root does not exist: {cur}") from None
+            return []
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot inspect live config directory {cur} when running as root: {exc}"
+            ) from exc
+        if stat.S_ISLNK(p_st.st_mode):
+            raise RuntimeError(f"refusing symlink directory {cur} when running as root")
+        if not stat.S_ISDIR(p_st.st_mode):
+            raise RuntimeError(f"not a directory: {cur}")
+
+    discovered: list[Path] = []
+    with os.scandir(cur) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.name.endswith(".json"):
+            continue
+        entry_path = Path(entry.path)
+        _verify_root_config_path(entry_path, data_root_dir)
+        discovered.append(entry_path)
+    return discovered
+
+
 def _run_main(args: argparse.Namespace) -> int:
     """Execute the acceptance CLI with validated arguments."""
     try:
@@ -2600,6 +2692,8 @@ def _run_main(args: argparse.Namespace) -> int:
         if args.config:
             for cfg_path in args.config:
                 _verify_root_config_path(cfg_path, data_root_dir)
+        elif os.geteuid() == 0:
+            _verify_root_live_config_dir(data_root_dir)
         release_id, release_dir = _resolve_current_release(args.root)
         runtime_dir = _under_root(args.root, runtime_path_str)
         targets = _load_targets(data_root_dir, args.config)
