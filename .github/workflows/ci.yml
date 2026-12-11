@@ -3,12 +3,23 @@ name: Silvasonic CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
+  schedule:
+    # Nightly full pipeline on main at 02:30 UTC (neutral test bench).
+    - cron: "30 2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# One run per ref, cancelling superseded pull-request runs. The nightly
+# schedule uses its own group and non-PR runs never cancel in-progress work,
+# so a push to main cannot cancel a tag run or the nightly run.
+concurrency:
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Scale down parallel workers for 2-vCPU GitHub Runner
@@ -67,6 +78,9 @@ jobs:
   ci:
     name: Full Pipeline (ci)
     needs: changes
+    permissions:
+      contents: read
+      statuses: read
     # Pinned, not ubuntu-latest: on ubuntu-26.04 (the latest since 2026-11)
     # rootless Podman cannot tear down a testcontainer's network ("rootless
     # netns: kill network process: permission denied"), and the integration
@@ -92,28 +106,48 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Select CI tier
+        id: tier
+        # Safe for fork pull requests: a commit status can only be created by an
+        # account with write access to this repository. The workflow never trusts
+        # anything pull-request code or contributors can write (no tree file, no
+        # label, no PR text).
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_tier.py
+
       - name: Setup uv
+        # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "latest"
           enable-cache: true
 
-      - name: Setup just (docs-only fast path)
-        if: needs.changes.outputs.docs_only == 'true'
+      - name: Setup just (docs and fast tiers)
+        if: steps.tier.outputs.tier != 'full'
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
         with:
           just-version: "1.59.0"
 
       - name: Run Docs-Only Checks
-        if: needs.changes.outputs.docs_only == 'true'
+        if: steps.tier.outputs.tier == 'docs'
         run: |
           uv sync --locked
           just install-hooks
           just check --static
           NO_MKDOCS_2_WARNING=1 uv run mkdocs build --strict -d /tmp/silvasonic-mkdocs-ci
 
+      - name: Run Fast Checks
+        if: steps.tier.outputs.tier == 'fast'
+        run: |
+          uv sync --locked
+          just install-hooks
+          just check
+
       - name: Install system tools
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         run: |
           # ffmpeg (recorder) & rclone (processor integration tests)
           sudo apt-get update -qq
@@ -134,7 +168,7 @@ jobs:
           pipx install ansible-lint==26.11.1
 
       - name: Configure Rootless Podman
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         run: |
           # Ensure XDG_RUNTIME_DIR is set for rootless Podman
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
@@ -182,7 +216,7 @@ jobs:
           cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
 
       - name: Create CI Environment
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         run: |
           # Generate .env with CI-appropriate values (NOT the dev defaults).
           # Lines must NOT have leading whitespace — dotenv and podman-compose
@@ -206,7 +240,7 @@ jobs:
           sed -i 's/^[[:space:]]*//' .env
 
       - name: Pre-pull Test Container Images
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         run: |
           # Pull base, build-tool and test-service images upfront with retries
           # so image builds and testcontainers fixtures do not fail on a
@@ -214,13 +248,14 @@ jobs:
           python3 scripts/pull_images.py --no-browser
 
       - name: Setup pnpm
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
 
       - name: Setup Node
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
+        # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
@@ -228,7 +263,7 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install the Station app's dependencies
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         # The stage E2E Tests runs web/'s stack specs with web/node_modules,
         # which the skipped Web Gate stage would install on a developer
         # machine. The job `web` below runs the gate itself.
@@ -236,11 +271,11 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Initialize Project
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         run: just setup
 
       - name: Pull the e2e browser image
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         # The Playwright image web/scripts/e2e-container.mjs pins, about
         # 2.6 GB. The stage E2E Tests never pulls: without the image it fails
         # and names this command (tests/e2e/_browser.py, which prints the pin).
@@ -250,7 +285,7 @@ jobs:
           df -h "$HOME"
 
       - name: Run Full Pipeline
-        if: needs.changes.outputs.docs_only != 'true'
+        if: steps.tier.outputs.tier == 'full'
         run: just ci
 
   web:
@@ -286,6 +321,7 @@ jobs:
 
       - name: Setup Node
         if: needs.changes.outputs.docs_only != 'true'
+        # zizmor: ignore[cache-poisoning] -- ci.yml is read-only and publishes no artifacts
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # The gateway image builds the app with node:26-alpine.
