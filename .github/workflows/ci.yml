@@ -357,3 +357,125 @@ jobs:
         # A fresh checkout: any change is the install's or the gate's. `just ci`
         # compares only web/'s manifests, since its checkout may be shared.
         run: git diff --exit-code -- .
+
+  rust:
+    name: Rust recorder (${{ matrix.arch }})
+    needs: changes
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Skip Rust gate on docs-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "Docs-only PR (no crates/ changes) — skipping Rust gate"
+
+      - name: Checkout repository
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native audio libraries and Rust toolchain
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --component rustfmt,clippy
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          elif command -v rustup >/dev/null; then
+            rustup component add rustfmt clippy
+          fi
+
+      - name: Check Rust formatting
+        if: needs.changes.outputs.docs_only != 'true'
+        run: cargo fmt --check
+
+      - name: Lint Rust with clippy
+        if: needs.changes.outputs.docs_only != 'true'
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: cargo test --workspace --locked
+
+  release:
+    name: Native release (${{ matrix.arch }})
+    needs: [changes, ci, web, rust]
+    if: needs.changes.outputs.docs_only != 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and package release in Debian 13 userland
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          # Always label the release with the exact commit checked out in the
+          # workspace (github.sha). On pull_request events this builds the tested
+          # merge commit as build proof; scripts/fetch_release.py accepts only
+          # completed green `push` runs on `main` for station rollouts.
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/releases
+          # Multi-arch Debian 13 (Trixie) Rust image pinned by index digest.
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e TARGET_ARCH \
+            -e COMMIT_SHA \
+            docker.io/library/rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 \
+            bash -euo pipefail -c '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                binutils \
+                git \
+                libasound2-dev \
+                libflac-dev \
+                libsoxr-dev \
+                pkg-config \
+                python3 \
+                zstd
+              git config --global --add safe.directory /work
+              python3 scripts/build_release.py \
+                --arch "$TARGET_ARCH" \
+                --commit "$COMMIT_SHA" \
+                --target-dir /tmp/cargo-target \
+                --output-dir /work/.tmp/releases \
+                --verify-debian13-abi
+            '
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: silvasonic-release-${{ github.sha }}-${{ matrix.arch }}
+          path: .tmp/releases/silvasonic-*-linux-${{ matrix.arch }}.tar.zst
+          if-no-files-found: error
+          retention-days: 30

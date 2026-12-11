@@ -158,3 +158,7 @@ The API reads status from the files alone once `SILVASONIC_RUNTIME_PATH` is set,
 
 *   Supervision by systemd units (v0.13.0), updates and rollback: the stack runs under `podman-compose`, as in development.
 *   Anything that needs `sudo` after the first run. The packages, the `audio` group, the memory controller of cgroups (`cgroup_enable=memory` on the kernel command line) and lingering are set once; the group change and the command line reboot the station.
+
+## Native Recorder Release Bundle and Tools (TO-BE)
+
+The native Rust Recorder release bundle (`silvasonic-<version>+<sha>-linux-arm64.tar.zst`), station installer (`deploy/native/install.py`), and acceptance check (`deploy/native/accept_recorder.py`) live under [`deploy/native/README.md`](../native/README.md). They have not yet been rolled out to a physical station via `station.yml`.

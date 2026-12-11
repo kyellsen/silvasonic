@@ -561,7 +561,11 @@ def _finished_segment_files(
             streams_of.setdefault(workspace.name, []).append(stream_dir)
             with entries:
                 for entry in entries:
-                    if not entry.name.endswith(".wav"):
+                    if entry.name.endswith(".flac"):
+                        stem = entry.name[:-5]
+                    elif entry.name.endswith(".wav"):
+                        stem = entry.name[:-4]
+                    else:
                         continue
                     try:
                         if not entry.is_file(follow_symlinks=False):
@@ -570,7 +574,7 @@ def _finished_segment_files(
                     except OSError:
                         continue
                     totals[0] += stat.st_size
-                    yield _SegmentFile(stat.st_mtime, stat.st_size, workspace.name, entry.name[:-4])
+                    yield _SegmentFile(stat.st_mtime, stat.st_size, workspace.name, stem)
 
 
 def _unlink_segment(
@@ -579,21 +583,22 @@ def _unlink_segment(
     """Remove every stream file of one segment and add what went to ``outcome``."""
     removed = False
     for stream_dir in stream_dirs:
-        path = stream_dir / f"{stem}.wav"
-        try:
-            size = path.lstat().st_size
-            path.unlink()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            log.exception(
-                "janitor.panic_fallback_error", file=str(path.relative_to(recordings_dir))
-            )
-            continue
-        removed = True
-        outcome.bytes_freed += size
-        outcome.deleted_paths.append(str(path.relative_to(recordings_dir)))
-        log.debug("janitor.panic_fallback_deleted", file=outcome.deleted_paths[-1])
+        for ext in (".flac", ".wav"):
+            path = stream_dir / f"{stem}{ext}"
+            try:
+                size = path.lstat().st_size
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                log.exception(
+                    "janitor.panic_fallback_error", file=str(path.relative_to(recordings_dir))
+                )
+                continue
+            removed = True
+            outcome.bytes_freed += size
+            outcome.deleted_paths.append(str(path.relative_to(recordings_dir)))
+            log.debug("janitor.panic_fallback_deleted", file=outcome.deleted_paths[-1])
     outcome.segments += removed
 
 

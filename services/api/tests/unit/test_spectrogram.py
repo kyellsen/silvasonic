@@ -205,3 +205,22 @@ class TestRenderer:
             await anyio.sleep(0.05)
             gate.set()
         assert results == [b"png", b"png"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rate", [48_000, 384_000])
+def test_render_flac_recording(tmp_path: Path, rate: int) -> None:
+    """Spectrograms render cleanly from 48 kHz and 384 kHz lossless FLAC files (ADR-0051)."""
+    import soundfile as sf
+
+    path = tmp_path / f"tone_{rate}.flac"
+    t = np.arange(rate // 5, dtype=np.float32) / rate
+    freq = 4_000.0 if rate == 48_000 else 50_000.0
+    samples = (np.sin(2.0 * np.pi * freq * t) * 0.5).astype(np.float32)
+    sf.write(str(path), samples, rate, format="FLAC", subtype="PCM_16")
+
+    image = spectrogram.render(path, width=100, height=50, min_hz=0, max_hz=None)
+    assert image.shape == (50, 100)
+    assert image.max() > 150
+    png = spectrogram.encode_png(image)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")

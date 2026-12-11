@@ -23,8 +23,8 @@ SILENT = {"bat_state": "done", "bat_activity": False, "bat_detection_count": 0}
 def _ultrasonic(**overrides: Any) -> PendingRecording:
     fields: dict[str, Any] = {
         "recording_id": uuid.UUID(int=1),
-        "raw_path": Path("/r/ultra/data/raw/a.wav"),
-        "processed_path": Path("/r/ultra/data/processed/a.wav"),
+        "raw_path": Path("/r/ultra/data/raw/a.flac"),
+        "processed_path": Path("/r/ultra/data/processed/a.flac"),
         "sample_rate_hz": 384_000,
         "started_at": datetime(2027, 1, 5, 22, tzinfo=UTC),
         "hardware_id": ULTRA,
@@ -36,7 +36,7 @@ def _ultrasonic(**overrides: Any) -> PendingRecording:
 
 def _audible(**overrides: Any) -> PendingRecording:
     fields: dict[str, Any] = {
-        "raw_path": Path("/r/rode/data/raw/a.wav"),
+        "raw_path": Path("/r/rode/data/raw/a.flac"),
         "processed_path": None,
         "sample_rate_hz": 48_000,
         "hardware_id": RODE,
@@ -120,5 +120,6 @@ class TestReleaseSilent:
 @pytest.mark.unit
 def test_uploaded_streams_are_left_out() -> None:
     """A retry after a partial upload sends only what is missing."""
-    rec = _ultrasonic(uploaded_streams={"processed"})
-    assert _picked(rec) == {"raw"}
+    assert _picked(_ultrasonic(uploaded_streams={"processed"})) == {"raw"}
+    assert _picked(_ultrasonic(uploaded_streams={"raw"})) == {"processed"}
+    assert _picked(_ultrasonic(uploaded_streams={"raw", "processed"})) == set()

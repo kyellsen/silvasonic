@@ -106,7 +106,7 @@ class TestClipExtraction:
 
         # 1. Assert Database payload path
         # 42_0_3000_Turdusmerula.wav
-        assert detections[0].clip_path == "clips/42_0_3000_Turdusmerula.wav"
+        assert detections[0].clip_path == "clips/42_0_3000_Turdusmerula.flac"
 
         # 2. Assert padding slice
         # First chunk starts at 0. Window is 3.0s (144000 samples). Padding is 1.0s (48000 samples)
@@ -114,8 +114,8 @@ class TestClipExtraction:
         mock_sf_write.assert_called_once()
         args, _ = mock_sf_write.call_args
         # Written beside the clip under a temporary name, then renamed into place
-        assert args[0] == str(service.clips_dir / ".42_0_3000_Turdusmerula.part.wav")
-        assert (service.clips_dir / "42_0_3000_Turdusmerula.wav").exists()
+        assert args[0] == str(service.clips_dir / ".42_0_3000_Turdusmerula.part.flac")
+        assert (service.clips_dir / "42_0_3000_Turdusmerula.flac").exists()
         assert len(args[1]) == int(4.0 * INPUT_SR)
 
     async def _sync_to_async(self, func: Any, *args: Any) -> Any:
