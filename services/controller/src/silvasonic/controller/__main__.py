@@ -36,7 +36,9 @@ from silvasonic.controller.seeder import run_all_seeders
 from silvasonic.controller.settings import ControllerSettings
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.session import get_session_factory
+from silvasonic.core.paths import recorder_config_dir
 from silvasonic.core.resources import HostResourceCollector
+from silvasonic.core.runtime_status import RuntimeSettings
 from silvasonic.core.service import SilvaService
 
 log = structlog.get_logger()
@@ -77,6 +79,8 @@ class ControllerService(SilvaService):
             self._container_manager,
             device_scanner=self._device_scanner,
             profile_matcher=self._profile_matcher,
+            recorder_config_dir=recorder_config_dir(),
+            runtime_path=RuntimeSettings().SILVASONIC_RUNTIME_PATH,
             interval=self._cfg.RECONCILE_INTERVAL_S,
             grace_period_s=self._cfg.DEVICE_OFFLINE_GRACE_PERIOD_S,
             redis_url=self._cfg.REDIS_URL,

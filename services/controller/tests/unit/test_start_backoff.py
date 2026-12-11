@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from silvasonic.controller.container_spec import (
     Tier2ServiceSpec,
-    build_recorder_spec,
     build_worker_spec,
 )
 from silvasonic.controller.start_backoff import HELD_SERVICES, StartBackoff
@@ -193,40 +192,10 @@ class TestStartBackoff:
         assert relabelled.config_hash == worker.config_hash  # labels are not hashed
         assert _started(backoff, relabelled, 2.0)
 
-    @patch.dict("os.environ", _FACTORY_ENV)
-    def test_the_recorder_spec_of_the_factory_is_never_held(self) -> None:
-        """The spec ``build_recorder_spec`` builds, not one made by hand."""
-        microphone = MagicMock()
-        microphone.hardware_id = "0869-0389-00000000034F"
-        microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
-        profile = MagicMock()
-        profile.slug = "ultramic_384_evo"
-        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
-        recorder = build_recorder_spec(microphone, profile)
-
-        backoff = StartBackoff()
-        assert _started(backoff, recorder, 0.0)
-        for second in range(1, 50):
-            admission = backoff.admit([recorder], set(), float(second))
-            assert recorder in admission.specs
-            assert admission.held == []
-        assert backoff.short_runs() == {recorder.name: 49}
-
-    @patch.dict("os.environ", _FACTORY_ENV)
     def test_recorder_can_never_be_a_held_service(self) -> None:
-        """Neither the label value nor the label of the real factory's spec is in the set."""
-        microphone = MagicMock()
-        microphone.hardware_id = "0869-0389-00000000034F"
-        microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
-        profile = MagicMock()
-        profile.slug = "ultramic_384_evo"
-        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
-        recorder = build_recorder_spec(microphone, profile)
-
+        """Only registry workers are in HELD_SERVICES; non-worker services are never held."""
         assert "recorder" not in HELD_SERVICES
-        assert recorder.labels["io.silvasonic.service"] == "recorder"
-        assert recorder.labels["io.silvasonic.service"] not in HELD_SERVICES
-        assert recorder.labels["io.silvasonic.service"] not in StartBackoff()._held_services
+        assert "recorder" not in StartBackoff()._held_services
 
     @patch.dict("os.environ", _FACTORY_ENV)
     def test_the_worker_specs_of_the_factory_are_held(self) -> None:

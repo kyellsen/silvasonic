@@ -83,19 +83,19 @@ stream:
     evaluator = MicrophoneStateEvaluator()
 
     async with session_factory() as session:
-        specs = await evaluator.evaluate(session)
+        configs = await evaluator.evaluate(session)
 
     await engine.dispose()
 
-    assert len(specs) == 1
-    # Verify standard container naming
-    spec = specs[0]
-    assert spec.name.startswith("silvasonic-recorder-eval-profile")
-    assert "silvasonic" in spec.image
-
-    # Confirm volatile config propagation via environment dictionary
-    assert "SILVASONIC_RECORDER_DEVICE" in spec.environment
-    assert spec.environment["SILVASONIC_RECORDER_DEVICE"] == "hw:1,0"
-
-    # Check workspace bindings
-    assert len(spec.mounts) > 0
+    assert len(configs) == 1
+    cfg = configs[0]
+    assert cfg.instance_id == "aaaa-bbbb-EVAL-001"
+    assert cfg.profile_slug == "eval_profile"
+    assert cfg.workspace_name.startswith("eval-profile-")
+    assert cfg.device.kind == "usb_serial"
+    assert cfg.device.usb_vendor_id == "aaaa"
+    assert cfg.device.usb_product_id == "bbbb"
+    assert cfg.device.usb_serial == "EVAL-001"
+    assert cfg.audio.sample_rate_hz == 48_000
+    assert cfg.stream.segment_duration_s == 15
+    assert cfg.output_format == "flac"

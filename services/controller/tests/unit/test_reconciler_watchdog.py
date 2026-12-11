@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -44,12 +45,11 @@ def _spec(name: str, service: str) -> Tier2ServiceSpec:
         },
         memory_limit="512m",
         cpu_limit=1.0,
-        oom_score_adj=-999 if service == "recorder" else 500,
+        oom_score_adj=500,
     )
 
 
 WORKER = _spec("silvasonic-bats", "bats")
-RECORDER = _spec("silvasonic-recorder-mic", "recorder")
 
 
 def _running(spec: Tier2ServiceSpec) -> dict[str, object]:
@@ -58,11 +58,11 @@ def _running(spec: Tier2ServiceSpec) -> dict[str, object]:
 
 
 class _Evaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
-    def __init__(self, specs: list[Tier2ServiceSpec]) -> None:
+    def __init__(self, specs: list[Any]) -> None:
         self.specs = specs
         self.failed_hardware_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         return list(self.specs)
 
 
@@ -74,11 +74,12 @@ def _no_database() -> Generator[None]:
         yield
 
 
-def _loop(mgr: Any) -> ReconciliationLoop:
+def _loop(mgr: Any, config_dir: Path | None = None) -> ReconciliationLoop:
     return ReconciliationLoop(
         mgr,
-        hardware_evaluator=_Evaluator([RECORDER]),
+        hardware_evaluator=_Evaluator([]),
         sys_evaluator=_Evaluator([WORKER]),
+        recorder_config_dir=config_dir,
         interval=1.0,
     )
 
@@ -140,7 +141,7 @@ class TestCheckCycle:
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestWatchdog:
-    async def test_a_cycle_hung_in_a_thread_turns_red_and_recovers(self) -> None:
+    async def test_a_cycle_hung_in_a_thread_turns_red_and_recovers(self, tmp_path: Path) -> None:
         """The watchdog runs on the event loop while a Podman call hangs in its thread."""
         podman = MagicMock()
         podman.is_connected = True
@@ -148,11 +149,11 @@ class TestWatchdog:
 
         def hanging_listing(**filters: object) -> list[dict[str, object]]:
             release.wait(10)
-            return [_running(RECORDER), _running(WORKER)]
+            return [_running(WORKER)]
 
         podman.list_containers_or_raise.side_effect = hanging_listing
         mgr = ContainerManager(podman)
-        loop = _loop(mgr)
+        loop = _loop(mgr, tmp_path / "config" / "recorder")
         health = HealthMonitor()
         loop.set_health(health)
 

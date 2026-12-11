@@ -7,7 +7,6 @@ ContainerManager asserting zero Podman calls for any Recorder.
 
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -18,13 +17,14 @@ from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanner, Scan
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import ReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
-from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.models.system import Microphone, SettingsSection
 from silvasonic.core.database.session import get_session
 from silvasonic.core.health import HealthMonitor
-from silvasonic.core.runtime_status import STATUS_FILE
+from silvasonic.core.runtime_status import STATUS_FILE, Freshness
 from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.status import HeartbeatPayload, RecorderStatus
 from sqlalchemy import select
@@ -216,6 +216,11 @@ class TestRecorderConfigLeverFlow:
         mgr.list_managed.return_value = []
         mgr.sync_state.return_value = set()
 
+        mono_now = 100.0
+        recorder_health = RecorderHealthMonitor(
+            runtime_dir,
+            freshness=Freshness(monotonic=lambda: mono_now),
+        )
         health = HealthMonitor()
         loop = ReconciliationLoop(
             mgr,
@@ -223,7 +228,7 @@ class TestRecorderConfigLeverFlow:
             profile_matcher=ProfileMatcher(),
             sys_evaluator=_NoWorkers(),
             recorder_config_store=RecorderConfigStore(config_dir),
-            runtime_path=runtime_dir,
+            recorder_health=recorder_health,
             interval=1.0,
         )
         loop.set_health(health)
@@ -244,10 +249,12 @@ class TestRecorderConfigLeverFlow:
         assert health.get_status()["components"]["recorders"]["healthy"] is False
         assert "malformed" in health.get_status()["components"]["recorders"]["details"]
 
-        # Stale status file (mtime 1 hour in the past)
+        # Valid status file becomes healthy, then turns stale on the monotonic clock
         _write_recording_status(runtime_dir, MIC_A.stable_device_id)
-        old = time.time() - 3600.0
-        os.utime(status_path, (old, old))
+        await loop._reconcile_once()
+        assert health.get_status()["components"]["recorders"]["healthy"] is True
+
+        mono_now += 40.0  # past 3 * 10 s TTL
         await loop._reconcile_once()
         assert file_a.is_file()
         assert health.get_status()["components"]["recorders"]["healthy"] is False
@@ -256,3 +263,122 @@ class TestRecorderConfigLeverFlow:
         # Zero Podman calls ever issued
         mgr.start.assert_not_called()
         mgr.stop_and_remove.assert_not_called()
+
+    async def test_replug_reactivates_same_device_with_bumped_revision(
+        self, tmp_path: Path, runtime_dir: Path
+    ) -> None:
+        async with get_session() as session:
+            await ConfigSeeder().seed(session)
+            await ProfileBootstrapper().seed(session)
+            await session.commit()
+
+        config_dir = tmp_path / "workspace" / "config" / "recorder"
+        scanner = _FakeScanner([MIC_A])
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        loop = ReconciliationLoop(
+            mgr,
+            device_scanner=scanner,
+            profile_matcher=ProfileMatcher(),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+            grace_period_s=0.05,
+        )
+
+        # Plug in -> revision 1
+        await loop._reconcile_once()
+        file_a = config_dir / f"{MIC_A.stable_device_id}.json"
+        assert RecorderConfig.model_validate_json(file_a.read_text()).revision == 1
+
+        # Unplug -> grace expires -> removed
+        scanner.devices = []
+        await loop._reconcile_once()
+        time.sleep(0.08)
+        await loop._reconcile_once()
+        assert not file_a.exists()
+
+        # Replug -> file returns with revision 2
+        scanner.devices = [MIC_A]
+        await loop._reconcile_once()
+        assert file_a.is_file()
+        assert RecorderConfig.model_validate_json(file_a.read_text()).revision == 2
+
+    async def test_auto_enrollment_disabled_keeps_pending_and_writes_no_config(
+        self, tmp_path: Path, runtime_dir: Path
+    ) -> None:
+        async with get_session() as session:
+            await ConfigSeeder().seed(session)
+            await ProfileBootstrapper().seed(session)
+            await session.flush()
+            rec = await session.get(SettingsSection, "recording")
+            assert rec is not None
+            rec.value = {**rec.value, "auto_enrollment": False}
+            await session.commit()
+
+        config_dir = tmp_path / "workspace" / "config" / "recorder"
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        loop = ReconciliationLoop(
+            mgr,
+            device_scanner=_FakeScanner([MIC_A]),
+            profile_matcher=ProfileMatcher(),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        await loop._reconcile_once()
+
+        async with get_session() as session:
+            row = (
+                await session.execute(
+                    select(Microphone).where(Microphone.hardware_id == MIC_A.stable_device_id)
+                )
+            ).scalar_one()
+            assert row.enrollment_state == "pending"
+        assert not (config_dir / f"{MIC_A.stable_device_id}.json").exists()
+
+    async def test_unknown_usb_device_gets_generic_fallback_and_writes_config(
+        self, tmp_path: Path, runtime_dir: Path
+    ) -> None:
+        async with get_session() as session:
+            await ConfigSeeder().seed(session)
+            await ProfileBootstrapper().seed(session)
+            await session.commit()
+
+        unknown = DeviceInfo(
+            alsa_card_index=4,
+            alsa_name="Generic USB Mic",
+            alsa_device="hw:4,0",
+            usb_vendor_id="1234",
+            usb_product_id="abcd",
+            usb_serial="UNKNOWN99",
+            usb_bus_path="1-4",
+        )
+        config_dir = tmp_path / "workspace" / "config" / "recorder"
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        loop = ReconciliationLoop(
+            mgr,
+            device_scanner=_FakeScanner([unknown]),
+            profile_matcher=ProfileMatcher(),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        await loop._reconcile_once()
+
+        cfg_file = config_dir / f"{unknown.stable_device_id}.json"
+        assert cfg_file.is_file()
+        cfg = RecorderConfig.model_validate_json(cfg_file.read_text())
+        assert cfg.profile_slug == "generic_usb"
+        assert cfg.output_format == "flac"

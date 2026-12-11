@@ -175,15 +175,15 @@ class TestLogForwarderSync:
         assert len(forwarder._follow_tasks) == 0
 
     async def test_new_container_spawns_follow_task(self) -> None:
-        """New container detected → follow task created."""
+        """New worker container detected → follow task created."""
         containers: list[dict[str, Any]] = [
             {
                 "id": "abc123",
-                "name": "silvasonic-recorder-ultramic-034f",
+                "name": "silvasonic-birdnet",
                 "status": "running",
                 "labels": {
-                    "io.silvasonic.service": "recorder",
-                    "io.silvasonic.device_id": "2578-0001-ABC",
+                    "io.silvasonic.service": "birdnet",
+                    "io.silvasonic.device_id": "birdnet",
                 },
             },
         ]
@@ -204,7 +204,39 @@ class TestLogForwarderSync:
         ):
             await forwarder._sync_follow_tasks(mock_redis)
 
-        assert "silvasonic-recorder-ultramic-034f" in forwarder._follow_tasks
+        assert "silvasonic-birdnet" in forwarder._follow_tasks
+
+    async def test_recorder_container_is_ignored(self) -> None:
+        """Native Recorders log to journald; any container labelled recorder is ignored."""
+        containers: list[dict[str, Any]] = [
+            {
+                "id": "rec123",
+                "name": "silvasonic-recorder-ultramic-034f",
+                "status": "running",
+                "labels": {
+                    "io.silvasonic.service": "recorder",
+                    "io.silvasonic.device_id": "0869-0389-00000000034F",
+                },
+            },
+        ]
+        forwarder, _ = _make_forwarder(containers=containers)
+        mock_redis = AsyncMock()
+
+        with (
+            patch(
+                "silvasonic.controller.log_forwarder.asyncio.to_thread",
+                new_callable=AsyncMock,
+                return_value=containers,
+            ),
+            patch.object(
+                forwarder,
+                "_follow_container",
+                new_callable=AsyncMock,
+            ),
+        ):
+            await forwarder._sync_follow_tasks(mock_redis)
+
+        assert forwarder._follow_tasks == {}
 
     async def test_removed_container_cancels_task(self) -> None:
         """Container disappears from a non-empty listing → follow task cancelled."""
@@ -264,11 +296,11 @@ class TestLogForwarderSync:
         containers: list[dict[str, Any]] = [
             {
                 "id": "xyz789",
-                "name": "silvasonic-recorder-test-abcd",
+                "name": "silvasonic-birdnet",
                 "status": "running",
                 "labels": {
-                    "io.silvasonic.service": "recorder",
-                    "io.silvasonic.device_id": "test-device-id",
+                    "io.silvasonic.service": "birdnet",
+                    "io.silvasonic.device_id": "birdnet",
                 },
             },
         ]
@@ -293,10 +325,12 @@ class TestLogForwarderSync:
             ),
         ):
             await forwarder._sync_follow_tasks(mock_redis)
+            await asyncio.sleep(0)
 
-        # The task was created — verify the follow function was called
-        # with correct arguments by checking the task exists
-        assert "silvasonic-recorder-test-abcd" in forwarder._follow_tasks
+        assert "silvasonic-birdnet" in forwarder._follow_tasks
+        assert len(follow_calls) == 1
+        assert follow_calls[0]["service"] == "birdnet"
+        assert follow_calls[0]["instance_id"] == "birdnet"
 
 
 @pytest.mark.unit

@@ -86,7 +86,7 @@ class _Workers(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         self.specs = specs
         self.failed_hardware_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         return list(self.specs)
 
 

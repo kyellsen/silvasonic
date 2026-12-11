@@ -149,7 +149,7 @@ class HungPodman:
 @pytest.fixture
 def socket_dir() -> Iterator[Path]:
     # A short path: a Unix socket path may have at most 107 bytes
-    path = Path(tempfile.mkdtemp(prefix="hung-", dir="/var/tmp"))
+    path = Path(tempfile.mkdtemp(prefix="hung-", dir="/tmp"))
     try:
         yield path
     finally:
@@ -197,7 +197,7 @@ class _Evaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         self.specs = specs
         self.failed_hardware_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         return list(self.specs)
 
 
@@ -246,11 +246,10 @@ class TestPodmanThatNeverAnswers:
             client = _client(server)
             client.connect()
             mgr = ContainerManager(client, owner_profile="controller-test-hang")
-            recorder = _spec("silvasonic-recorder-hang", "recorder")
             worker = _spec("silvasonic-bats-hang", "bats")
             loop = ReconciliationLoop(
                 mgr,
-                hardware_evaluator=_Evaluator([recorder]),
+                hardware_evaluator=_Evaluator([]),
                 sys_evaluator=_Evaluator([worker]),
                 interval=1.0,
             )
@@ -319,7 +318,7 @@ def _listed(spec: Tier2ServiceSpec) -> dict[str, Any]:
 @pytest.mark.integration
 class TestPodmanThatStallsAndRecovers:
     @pytest.mark.timeout(60)
-    async def test_a_stall_then_recovery_never_touches_a_running_recorder(
+    async def test_a_stall_then_recovery_never_touches_a_running_worker(
         self, socket_dir: Path
     ) -> None:
         """Podman silent for a while, then answering in milliseconds again (2026-12-06).
@@ -329,20 +328,19 @@ class TestPodmanThatStallsAndRecovers:
         over it aborts the cycle, and after the recovery the next cycle finds
         everything running and does nothing.
         """
-        recorder = _spec("silvasonic-recorder-stall", "recorder")
         worker = _spec("silvasonic-bats-stall", "bats")
         with _hung(
             socket_dir,
             answer_ping=True,
             stall_s=0.5,
-            containers=[_listed(recorder), _listed(worker)],
+            containers=[_listed(worker)],
         ) as server:
             client = _client(server)
             client.connect()
             mgr = ContainerManager(client, owner_profile="controller-test-hang")
             loop = ReconciliationLoop(
                 mgr,
-                hardware_evaluator=_Evaluator([recorder]),
+                hardware_evaluator=_Evaluator([]),
                 sys_evaluator=_Evaluator([worker]),
                 interval=1.0,
             )
@@ -381,5 +379,5 @@ class TestPodmanThatStallsAndRecovers:
 
         start.assert_not_called()
         stop.assert_not_called()
-        assert [c["name"] for c in sync.call_args.args[1]] == [recorder.name, worker.name]
+        assert [c["name"] for c in sync.call_args.args[1]] == [worker.name]
         assert loop._backoff.short_runs() == {}
