@@ -17,8 +17,8 @@ before the stack starts:
 * the recording whose audio is gone: its files deleted, then the Processor's
   Reconciliation (``run_audit``) marks it ``deletion_reason = 'missing'``.
 
-Only the WAV files themselves have no product function: FFmpeg writes them on
-a station, here ``soundfile`` does.
+Only the audio files themselves have no Python product function: the native
+Recorder writes them on a station, here ``soundfile`` does.
 """
 
 import re

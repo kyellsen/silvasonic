@@ -1,8 +1,8 @@
 # ADR-0011: Audio Recording Strategy (Raw vs Processed)
 
-> **Status:** Accepted (amended 2026-03-30; amended 2026-12-10 by [ADR-0042](0042-native-units-rust-first.md) and ADR-0051 *Native Rust Recorder Binary & FLAC-First Storage*) • **Date:** 2026-01-31
+> **Status:** Accepted (amended 2026-03-30; amended 2026-12-10 by [ADR-0042](0042-native-units-rust-first.md) and 2026-12-11 by [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)) • **Date:** 2026-01-31
 >
-> **Amended 2026-12-10 ([ADR-0042](0042-native-units-rust-first.md), B-1):** The Dual Stream Architecture (`raw` and optional `processed`) and segment naming stay in force; local storage format moves from WAV to **FLAC** (both streams, one channel per capsule) under **ADR-0051** (*Native Rust Recorder Binary & FLAC-First Storage*, authored on the Recorder's branch; storage part accepted 2026-12-10; CPU figures stay marked unverified until measured during the Stage 1 soak).
+> **Amended 2026-12-10 / 2026-12-11 ([ADR-0042](0042-native-units-rust-first.md) B-1, [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)):** The Dual Stream Architecture (`raw` and optional `processed`) and segment naming stay in force; local storage format moved from WAV to **FLAC** (both streams) written directly by the native Rust Recorder binary (`crates/silvasonic-recorder`, `alsa-rs` + `libsoxr` + `libFLAC`), while legacy `.wav` files remain readable across the stack. CPU figures stay marked unverified until measured on the Raspberry Pi 5.
 
 > **NOTE:** The `processor` (v0.5.0) is implemented. The `uploader` has been archived as a standalone service and is being integrated into the Processor as a Cloud-Sync-Worker (v0.6.0). References to `birdnet`, `batdetect`, or `weather` refer to planned services.
 
@@ -53,7 +53,7 @@ We need a standardized way to handle audio streams to ensure downstream services
     *   **Cross-Service Contract**: The Controller stores `microphones.workspace_name` during enrollment, which the Processor Indexer uses to resolve filesystem paths to the device's stable identity (`microphones.hardware_id`).
 *   **Negative:**
     *   Requires up to double the storage for local recordings when both streams are active (raw + processed).
-    *   CPU overhead for real-time resampling to produce the processed stream (handled by FFmpeg, see ADR-0024).
+    *   CPU overhead for real-time resampling to produce the processed stream (handled natively by `libsoxr` in the Rust Recorder, see [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)).
 
 ## 5. Future: Live Opus Stream (v1.1.0)
 
@@ -103,12 +103,10 @@ If upload *is* enabled, the `uploaded_at` condition is strictly interpreted as m
 
 The exact implementation details, thresholds, and deletion rules are maintained authoritatively in the **[Processor Service Documentation](../services/processor.md)**.
 
-## 7. Implementation: FFmpeg Audio Engine (v0.4.0)
+## 7. Implementation: Native Rust Recorder (v0.13.0 — AS-IS)
 
-> **Status:** Implemented (since v0.4.0)
-> **See:** [ADR-0024](0024-ffmpeg-audio-engine.md) for the full architectural decision.
+> **Status:** Implemented (direct cut-over 2026-12-11, superseding v0.4.0 [ADR-0024](0024-ffmpeg-audio-engine.md))
+> **See:** [ADR-0051](0051-rust-recorder-and-flac-first-storage.md) and [ADR-0042](0042-native-units-rust-first.md) for the full architectural decision.
 
-The Dual Stream output (Raw + Processed) is produced by a single **FFmpeg subprocess** managed by the Recorder service. FFmpeg handles ALSA capture, resampling, segmentation, and WAV encoding in native C code — the Python GIL never touches the audio path.
-
-The Recorder's Python process manages FFmpeg's lifecycle and atomically promotes completed segments from `.buffer/` to `data/` via filesystem polling and `os.replace()`.
+The Dual Stream output (Raw + Processed) is produced by the standalone native Rust binary (`crates/silvasonic-recorder`), running as a `udev`-activated systemd template unit (`silvasonic-recorder@<instance_id>.service`). It captures directly from ALSA into a lock-free ring buffer, resamples to 48 kHz via `libsoxr`, encodes lossless `.flac` segments directly via `libFLAC`, and atomically promotes synced segments from `.buffer/` to `data/` alongside a daily UTC segment journal.
 

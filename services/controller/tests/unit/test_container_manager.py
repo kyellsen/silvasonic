@@ -24,7 +24,7 @@ from silvasonic.controller.recorder_config import build_recorder_config
 def _make_spec(**overrides: Any) -> Tier2ServiceSpec:
     """Create a minimal Tier2ServiceSpec for testing."""
     defaults: dict[str, Any] = {
-        "image": "localhost/silvasonic_recorder:latest",
+        "image": "localhost/silvasonic_birdnet:latest",
         "name": "silvasonic-recorder-test",
         "network": "silvasonic-net",
         "memory_limit": "512m",
@@ -52,7 +52,7 @@ class TestTier2ServiceSpec:
     def test_valid_spec(self) -> None:
         """Tier2ServiceSpec validates with all required fields."""
         spec = _make_spec()
-        assert spec.image == "localhost/silvasonic_recorder:latest"
+        assert spec.image == "localhost/silvasonic_birdnet:latest"
         assert spec.memory_limit == "512m"
         assert spec.oom_score_adj == -999
 

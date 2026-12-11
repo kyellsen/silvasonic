@@ -91,13 +91,15 @@ silvasonic/
 │   ├── analysis/        # silvasonic-analysis: the loop of the analysis workers
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
-├── services/            # Container service definitions & Containerfiles
+├── crates/              # Native Rust binaries
+│   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
+├── services/            # Container service definitions & service READMEs
 │   ├── api/             # Station API (/api/v1, read-only slice)
 │   ├── database/        # Station database docs (SQLite file, no container)
-│   ├── controller/      # Hardware/Container manager
+│   ├── controller/      # Hardware/config & analysis worker manager
 │   ├── gateway/         # Caddy reverse proxy, HTTPS termination & routing
 │   ├── processor/       # Data ingestion, indexing & retention (Janitor)
-│   └── recorder/        # Audio capture (FFmpeg, Dual Stream)
+│   └── recorder/        # Native Recorder documentation (binary in crates/silvasonic-recorder)
 ├── scripts/             # Build & lifecycle scripts (Python)
 └── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
 ```
@@ -117,7 +119,7 @@ silvasonic/
 | **processor**  | 1    | Data ingestion, metadata indexing, and retention management (Janitor)                    | ✅ Running  |
 | **api**        | 1    | Station API — read-only slice of the `/api/v1` contract (ADR-0032), behind the Gateway's basic auth | 🚧 Partial  |
 | **db-viewer**  | 1    | Dev Data UI — Database inspector, custom SQL execution & analytical data export tool (toggle via `COMPOSE_PROFILES=db-viewer`) | ✅ Running  |
-| **recorder**   | 2    | Audio Capture — FFmpeg engine, dual-stream WAV output (ADR-0024)                          | ✅ Running  |
+| **recorder**   | 2    | Audio Capture — Native Rust binary (`crates/silvasonic-recorder`), dual-stream FLAC output (ADR-0042, ADR-0051) | ✅ Running  |
 
 > For the full target architecture (13 services across two tiers) see **[VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md)**. For version milestones see **[ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)**.
 
