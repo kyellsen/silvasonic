@@ -229,11 +229,10 @@ def parse_profile_details(stdout: str) -> tuple[str | None, str | None, str | No
     for raw_line in stdout.splitlines():
         if not raw_line.strip():
             continue
-        fields = parse_terse_line(raw_line)
-        if len(fields) < 2:
+        key_raw, sep, value = raw_line.partition(":")
+        if not sep:
             continue
-        key = fields[0].strip()
-        value = ":".join(fields[1:])
+        key = key_raw.strip()
         stripped = value.strip()
         if key == "802-11-wireless.mode":
             mode = "infrastructure" if stripped in _ALLOWED_INFRASTRUCTURE_MODES else stripped
