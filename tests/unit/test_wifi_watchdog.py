@@ -655,6 +655,124 @@ class TestWifiWatchdogDecisions:
         assert any("event=failure" in line and "timeout" in line for line in logs)
         assert any("event=backoff" in line for line in logs)
 
+    def test_slow_attempts_stop_within_tick_budget_and_record_backoff(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        connections = "\n".join(
+            [
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30",
+                f"MidNet:{_UUID_2}:802-11-wireless:yes:20",
+                f"LowNet:{_UUID_3}:802-11-wireless:yes:10",
+            ]
+        )
+        details = {
+            uuid: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n"
+            for uuid in (_UUID_1, _UUID_2, _UUID_3)
+        }
+
+        for step_s, max_expected_attempts in ((55.0, 1), (45.0, 2)):
+            state_file = tmp_path / f"state_{int(step_s)}.json"
+            now = [100.0]
+
+            base_fake = _FakeNmcli(
+                mod,
+                connections_out=connections,
+                details=details,
+                up_results={
+                    uuid: (3, "Error: Timeout 45 sec expired.")
+                    for uuid in (_UUID_1, _UUID_2, _UUID_3)
+                },
+            )
+
+            def slow_runner(
+                cmd: Sequence[str],
+                timeout: float,
+                *,
+                _fake: _FakeNmcli = base_fake,
+                _now: list[float] = now,
+                _step: float = step_s,
+            ) -> Any:
+                res = _fake(cmd, timeout)
+                if "up" in cmd:
+                    _now[0] += _step
+                return res
+
+            logs: list[str] = []
+            assert (
+                mod.run_tick(
+                    state_file,
+                    nmcli_runner=slow_runner,
+                    clock=lambda _n=now: _n[0],
+                    wall_clock=lambda _n=now: 1700000000.0 + _n[0],
+                    emit=logs.append,
+                )
+                == 0
+            )
+            now[0] += 180.0
+            tick_start = now[0]
+            assert (
+                mod.run_tick(
+                    state_file,
+                    nmcli_runner=slow_runner,
+                    clock=lambda _n=now: _n[0],
+                    wall_clock=lambda _n=now: 1700000000.0 + _n[0],
+                    emit=logs.append,
+                )
+                == 0
+            )
+            up_calls = [cmd for cmd, _ in base_fake.calls if "up" in cmd]
+            assert 1 <= len(up_calls) <= max_expected_attempts
+            assert now[0] - tick_start < 120.0
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            assert saved["devices"]["wlan0"]["failed_attempts"] == 1
+            assert saved["devices"]["wlan0"]["next_attempt_at"] == now[0] + 120.0
+            assert any("event=backoff" in line for line in logs)
+
+    def test_killed_attempt_already_persisted_backoff_state(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        connections = "\n".join(
+            [
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30",
+                f"MidNet:{_UUID_2}:802-11-wireless:yes:20",
+            ]
+        )
+        details = {uuid: "802-11-wireless.mode:infrastructure\n" for uuid in (_UUID_1, _UUID_2)}
+        fake = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                _UUID_1: (4, "Error: Connection activation failed"),
+            },
+        )
+
+        def killing_runner(cmd: Sequence[str], timeout: float) -> Any:
+            if "up" in cmd and _UUID_2 in cmd:
+                raise SystemExit(143)
+            return fake(cmd, timeout)
+
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=killing_runner,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        with pytest.raises(SystemExit):
+            mod.run_tick(
+                state_file,
+                nmcli_runner=killing_runner,
+                clock=lambda: 280.0,
+                wall_clock=lambda: 1700000280.0,
+                emit=lambda _line: None,
+            )
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved["devices"]["wlan0"]["failed_attempts"] == 1
+        assert saved["devices"]["wlan0"]["next_attempt_at"] == 400.0
+
     def test_terse_escaping_and_log_and_command_redaction(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
         state_file = tmp_path / "state.json"
