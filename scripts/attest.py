@@ -219,6 +219,13 @@ def post_commit_status(
     return cmd
 
 
+def _format_dirty_preview(entries: list[str]) -> str:
+    """Format up to 10 dirty status lines for an error message."""
+    preview = "\n   ".join(entries[:10])
+    suffix = f"\n   ... and {len(entries) - 10} more" if len(entries) > 10 else ""
+    return f"   {preview}{suffix}"
+
+
 def run_attest(
     *,
     dry_run: bool = False,
@@ -237,11 +244,9 @@ def run_attest(
         return 1
 
     if dirty:
-        preview = "\n   ".join(dirty[:10])
-        suffix = f"\n   ... and {len(dirty) - 10} more" if len(dirty) > 10 else ""
         print_error(
             "Working tree is dirty. Commit or clean uncommitted and untracked changes "
-            f"before running 'just attest':\n   {preview}{suffix}"
+            f"before running 'just attest':\n{_format_dirty_preview(dirty)}"
         )
         return 1
 
@@ -272,6 +277,7 @@ def run_attest(
 
     try:
         sha_after = head_sha(cwd)
+        dirty_after = dirty_entries(cwd)
     except RuntimeError as exc:
         print_error(str(exc))
         return 1
@@ -280,6 +286,13 @@ def run_attest(
         print_error(
             f"HEAD moved during the pipeline run ({sha_before[:12]} -> {sha_after[:12]}); "
             "refusing to attest."
+        )
+        return 1
+
+    if dirty_after:
+        print_error(
+            "Working tree became dirty during the pipeline run; refusing to attest:\n"
+            f"{_format_dirty_preview(dirty_after)}"
         )
         return 1
 
