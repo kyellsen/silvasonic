@@ -394,6 +394,72 @@ class TestBodySizeLimitMiddleware:
             await app(scope, receive, send)
         assert seen_bodies == []
 
+    async def test_create_app_forwards_api_auth_body_max_bytes_setting(
+        self, tmp_path: Path
+    ) -> None:
+        """create_app passes API_AUTH_BODY_MAX_BYTES to AuthHttpMiddleware (L-5)."""
+        reader = create_station_engine(tmp_path / "cap.db", read_only=True)
+        try:
+            app = create_app(
+                ApiSettings(API_WRITES_ENABLED=False, API_AUTH_BODY_MAX_BYTES=2048),
+                engine=reader,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                r_over = await client.patch(
+                    "/api/v1/station",
+                    content=b"x" * 2049,
+                    headers={"Content-Type": "application/merge-patch+json"},
+                )
+                r_exact = await client.patch(
+                    "/api/v1/station",
+                    content=b"x" * 2048,
+                    headers={"Content-Type": "application/merge-patch+json"},
+                )
+        finally:
+            await reader.dispose()
+
+        assert (r_over.status_code, r_over.json()["code"]) == (413, "payload_too_large")
+        # Exact 2048-byte payload passes the body cap and reaches the route (403 writes_disabled).
+        assert r_exact.status_code != 413
+
+    async def test_declared_oversized_content_length_never_calls_receive(self) -> None:
+        """Declared Content-Length above limit answers 413 without reading from receive() (L-5)."""
+        app = _mini_app(max_body_bytes=1024)
+        sent: list[Message] = []
+
+        async def forbidden_receive() -> Message:
+            raise AssertionError("receive() must not be called when Content-Length exceeds cap")
+
+        async def send(message: Message) -> None:
+            sent.append(message)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/auth/login",
+            "raw_path": b"/api/v1/auth/login",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"station.local"),
+                (b"content-length", b"2048"),
+                (b"x-request-id", b"req-no-read-413"),
+            ],
+            "client": ("127.0.0.1", 55001),
+            "server": ("station.local", 80),
+        }
+
+        await app(scope, forbidden_receive, send)
+        start = next(msg for msg in sent if msg["type"] == "http.response.start")
+        assert start["status"] == 413
+        body = b"".join(msg.get("body", b"") for msg in sent if msg["type"] == "http.response.body")
+        assert b'"payload_too_large"' in body
+        assert b'"req-no-read-413"' in body
+
 
 @pytest.mark.unit
 class TestNoStoreHeaders:
