@@ -43,7 +43,7 @@ import sys
 import tarfile
 import time
 import traceback
-from collections.abc import Generator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -157,7 +157,7 @@ def _ensure_dir_mode(target: Path, *, mode: int = 0o755, root: Path | None = Non
 
 
 @contextlib.contextmanager
-def _acquire_install_lock(root: Path) -> Generator[Path]:
+def _acquire_install_lock(root: Path) -> Iterator[Path]:
     """Hold one exclusive non-blocking lock outside the data root for the whole run."""
     lock_path = root / _LOCK_REL
     _ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
