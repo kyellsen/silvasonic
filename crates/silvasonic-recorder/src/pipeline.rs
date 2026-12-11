@@ -604,6 +604,14 @@ fn journal_writer_loop(shared: Arc<JournalWriterShared>) {
                     }
                 }
                 if let Err(err) = append_journal_entry(&workspace, &entry) {
+                    logging::error(
+                        "journal.append_failed",
+                        &[
+                            ("run_id", json!(entry.run_id)),
+                            ("segment", json!(entry.segment)),
+                            ("error", json!(err)),
+                        ],
+                    );
                     fatal.record(WriterError::general(err));
                 } else {
                     status.record_segment_promoted(Some(entry.started_at));
