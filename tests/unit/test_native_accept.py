@@ -446,6 +446,7 @@ sys.exit(0)
         self.bin_dir.mkdir(exist_ok=True)
         self.sys_state_file = tmp_path / "systemctl-state.json"
         self.sys_log_file = tmp_path / "systemctl-calls.jsonl"
+        self.sys_barrier_file = tmp_path / "systemctl-barrier.json"
         self.sys_state: dict[str, Any] = {
             self.unit: {
                 "active": True,
@@ -462,13 +463,30 @@ sys.exit(0)
         systemctl = self.bin_dir / "systemctl"
         systemctl.write_text(
             f"""#!{sys.executable}
-import json, sys
+import json, sys, time
 from pathlib import Path
 
 state = json.loads(Path({str(self.sys_state_file)!r}).read_text(encoding="utf-8"))
 args = sys.argv[1:]
-with Path({str(self.sys_log_file)!r}).open("a", encoding="utf-8") as fh:
+log_path = Path({str(self.sys_log_file)!r})
+with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
+barrier_path = Path({str(self.sys_barrier_file)!r})
+if barrier_path.is_file() and args:
+    barrier = json.loads(barrier_path.read_text(encoding="utf-8"))
+    if args[0] == barrier.get("on_cmd"):
+        calls = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        seen = sum(1 for call in calls if call and call[0] == args[0])
+        if seen >= int(barrier.get("after_call", 1)):
+            wait_for = Path(barrier["wait_for"])
+            deadline = time.monotonic() + float(barrier.get("timeout_s", 20.0))
+            while not wait_for.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            state = json.loads(Path({str(self.sys_state_file)!r}).read_text(encoding="utf-8"))
 if args and args[0] == "is-active":
     unit = args[-1]
     if state.get(unit, {{}}).get("active"):
@@ -501,6 +519,27 @@ sys.exit(0)
         # Initialize empty DB
         self.db_path = self.data_root / "database" / "silvasonic.db"
         _init_recordings_db(self.db_path, [])
+
+    def set_systemctl_barrier(
+        self,
+        *,
+        on_cmd: str,
+        after_call: int,
+        wait_for: Path,
+        timeout_s: float = 20.0,
+    ) -> None:
+        """Pause fake ``systemctl <on_cmd>`` from call ``after_call`` until ``wait_for`` exists."""
+        _atomic_write_bytes(
+            self.sys_barrier_file,
+            json.dumps(
+                {
+                    "on_cmd": on_cmd,
+                    "after_call": after_call,
+                    "wait_for": str(wait_for),
+                    "timeout_s": timeout_s,
+                }
+            ).encode("utf-8"),
+        )
 
     def _save_sys_state(self) -> None:
         _atomic_write_bytes(
@@ -863,34 +902,46 @@ class TestNativeAcceptRecorder:
         env = _FakeStationEnv(tmp_path, start_count=1, n_restarts=0)
         t0 = dt.datetime.now(dt.UTC).replace(microsecond=0)
         stop_worker = threading.Event()
+        worker_done = tmp_path / "restart-worker.done"
+        worker_errors: list[BaseException] = []
+        # Hold post-window Check 1 (`systemctl is-active`) until the worker finishes publishing,
+        # eliminating any wall-clock race with `--window`.
+        env.set_systemctl_barrier(on_cmd="is-active", after_call=1, wait_for=worker_done)
 
         def _trigger_restart_and_segment() -> None:
-            # Wait deterministically until pre-window `systemctl show ... NRestarts` completes.
-            deadline = time.monotonic() + 20.0
-            while not stop_worker.is_set() and time.monotonic() < deadline:
-                if env.sys_log_file.is_file():
-                    lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
-                    if any("NRestarts" in line for line in lines):
-                        break
-                stop_worker.wait(0.01)
-            if stop_worker.is_set():
-                return
-            # Publish the restart counters before slower segment/DB writes so Check 4 sees them.
-            env.write_status(version=env.release_id, start_count=2)
-            env.sys_state[env.unit]["NRestarts"] = 1
-            env._save_sys_state()
-            entry = _write_segment(env.workspace, start=t0, seq=0)
-            _init_recordings_db(
-                env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
-            )
+            try:
+                # Wait deterministically until pre-window `systemctl show ... NRestarts` completes.
+                deadline = time.monotonic() + 20.0
+                while not stop_worker.is_set() and time.monotonic() < deadline:
+                    if env.sys_log_file.is_file():
+                        lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                        if any("NRestarts" in line for line in lines):
+                            break
+                    stop_worker.wait(0.01)
+                if stop_worker.is_set():
+                    return
+                env.write_status(version=env.release_id, start_count=2)
+                env.sys_state[env.unit]["NRestarts"] = 1
+                env._save_sys_state()
+                entry = _write_segment(env.workspace, start=t0, seq=0)
+                _init_recordings_db(
+                    env.db_path,
+                    [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"],
+                )
+            except BaseException as exc:
+                worker_errors.append(exc)
+            finally:
+                worker_done.write_text("done", encoding="utf-8")
 
         worker = threading.Thread(target=_trigger_restart_and_segment)
         worker.start()
         try:
-            res = env.run_accept(["--window", "1.0", "--index-grace", "999999999"])
+            res = env.run_accept(["--window", "0.1", "--index-grace", "999999999"])
         finally:
             stop_worker.set()
             worker.join()
+        if worker_errors:
+            raise worker_errors[0]
 
         assert_accept_exit(res, 1)
         assert _check_map(res.json)["stability_and_memory"]["ok"] is False
@@ -982,6 +1033,7 @@ class TestNativeAcceptRecorder:
         assert_accept_exit(res, 1)
         assert _check_map(res.json)["recorder_verify"]["ok"] is False
 
+    @pytest.mark.timeout(120)
     def test_fault_config_change_and_remove_restore_config(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
         t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
@@ -1068,6 +1120,7 @@ class TestNativeAcceptRecorder:
         # Original config file restored byte-for-byte.
         assert env.config_file.read_text(encoding="utf-8") == original_config
 
+    @pytest.mark.timeout(90)
     def test_fault_sigkill_verifies_restart_rescue_and_gap(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
         t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
@@ -1187,6 +1240,7 @@ class TestNativeAcceptRecorder:
         assert out["totals"]["frames_lost"] == 0
         assert out["totals"]["restarts"] == 0
 
+    @pytest.mark.timeout(60)
     def test_fault_sigkill_fails_when_open_segment_deleted_not_rescued(
         self, tmp_path: Path
     ) -> None:
@@ -1257,6 +1311,7 @@ class TestNativeAcceptRecorder:
         assert sig_chk["ok"] is False
         assert sig_chk["rescued"] is False
 
+    @pytest.mark.timeout(90)
     def test_fault_sigkill_allows_segment_duration_for_post_restart_gap_line(
         self, tmp_path: Path
     ) -> None:
@@ -1477,39 +1532,51 @@ class TestNativeAcceptRecorder:
         self, tmp_path: Path
     ) -> None:
         env = _FakeStationEnv(tmp_path)
-        # Anchor pre_start before launching the live window so thread scheduling delay cannot
-        # push it past window_start.
+        # Anchor pre_start 5 s before run_accept so the segment always starts before window_start
+        # (exercising the max(0.0, delta_s) pre-window clamping even if the worker thread stalls).
         pre_start = dt.datetime.now(dt.UTC).replace(microsecond=0) - dt.timedelta(seconds=5)
         stop_worker = threading.Event()
+        worker_done = tmp_path / "prewindow-worker.done"
+        worker_errors: list[BaseException] = []
+        # Hold post-window Check 1 (`systemctl is-active`) until the segment is promoted,
+        # eliminating any wall-clock race with `--window`.
+        env.set_systemctl_barrier(on_cmd="is-active", after_call=1, wait_for=worker_done)
 
         def _promote_segment_with_prewindow_gap() -> None:
-            deadline = time.monotonic() + 20.0
-            while not stop_worker.is_set() and time.monotonic() < deadline:
-                if env.sys_log_file.is_file() and any(
-                    "NRestarts" in line
-                    for line in env.sys_log_file.read_text(encoding="utf-8").splitlines()
-                ):
-                    break
-                stop_worker.wait(0.01)
-            if stop_worker.is_set():
-                return
-            # Segment started 5 s BEFORE live window after a 30 s pre-window crash gap,
-            # then got promoted during the live window.
-            _write_segment(
-                env.workspace,
-                start=pre_start,
-                duration_s=10,
-                seq=0,
-                frames_lost_before=30 * 384000,
-            )
+            try:
+                deadline = time.monotonic() + 20.0
+                while not stop_worker.is_set() and time.monotonic() < deadline:
+                    if env.sys_log_file.is_file() and any(
+                        "NRestarts" in line
+                        for line in env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                    ):
+                        break
+                    stop_worker.wait(0.01)
+                if stop_worker.is_set():
+                    return
+                # Segment started 5 s BEFORE live window after a 30 s pre-window crash gap,
+                # then got promoted during the live window.
+                _write_segment(
+                    env.workspace,
+                    start=pre_start,
+                    duration_s=10,
+                    seq=0,
+                    frames_lost_before=30 * 384000,
+                )
+            except BaseException as exc:
+                worker_errors.append(exc)
+            finally:
+                worker_done.write_text("done", encoding="utf-8")
 
         t = threading.Thread(target=_promote_segment_with_prewindow_gap)
         t.start()
         try:
-            res = env.run_accept(["--window", "1.5", "--index-grace", "999999999"])
+            res = env.run_accept(["--window", "0.1", "--index-grace", "999999999"])
         finally:
             stop_worker.set()
             t.join()
+        if worker_errors:
+            raise worker_errors[0]
 
         assert_accept_exit(res, 0)
         assert _check_map(res.json)["window_segments_and_journal"]["ok"] is True
@@ -1525,24 +1592,34 @@ class TestNativeAcceptRecorder:
         )
 
         # Wait until round 1's end-of-round `NRestarts` check runs, then simulate a crash/restart
-        # during the sleep BEFORE round 2 starts.
+        # before round 2's checks evaluate stability.
         stop_worker = threading.Event()
+        worker_done = tmp_path / "soak-worker.done"
+        worker_errors: list[BaseException] = []
+        # Hold round 2's Check 1 (`systemctl is-active`, call #2) until the inter-round restart
+        # counters have been written, removing any wall-clock race with `--soak-interval`.
+        env.set_systemctl_barrier(on_cmd="is-active", after_call=2, wait_for=worker_done)
 
         def _restart_between_rounds() -> None:
-            deadline = time.monotonic() + 20.0
-            while not stop_worker.is_set() and time.monotonic() < deadline:
-                if env.sys_log_file.is_file():
-                    lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
-                    # Round 1 calls `show ... NRestarts` twice (before + after); trigger right
-                    # after the second NRestarts query!
-                    if sum(1 for line in lines if "NRestarts" in line) >= 2:
-                        break
-                stop_worker.wait(0.01)
-            if stop_worker.is_set():
-                return
-            env.write_status(version=env.release_id, start_count=2)
-            env.sys_state[env.unit]["NRestarts"] = 1
-            env._save_sys_state()
+            try:
+                deadline = time.monotonic() + 20.0
+                while not stop_worker.is_set() and time.monotonic() < deadline:
+                    if env.sys_log_file.is_file():
+                        lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                        # Round 1 calls `show ... NRestarts` twice (before + after); trigger right
+                        # after the second NRestarts query!
+                        if sum(1 for line in lines if "NRestarts" in line) >= 2:
+                            break
+                    stop_worker.wait(0.01)
+                if stop_worker.is_set():
+                    return
+                env.write_status(version=env.release_id, start_count=2)
+                env.sys_state[env.unit]["NRestarts"] = 1
+                env._save_sys_state()
+            except BaseException as exc:
+                worker_errors.append(exc)
+            finally:
+                worker_done.write_text("done", encoding="utf-8")
 
         worker = threading.Thread(target=_restart_between_rounds)
         worker.start()
@@ -1559,7 +1636,7 @@ class TestNativeAcceptRecorder:
                     "--soak",
                     "0.001",
                     "--soak-interval",
-                    "1.0",
+                    "0.1",
                     "--soak-rounds",
                     "2",
                 ]
@@ -1567,6 +1644,8 @@ class TestNativeAcceptRecorder:
         finally:
             stop_worker.set()
             worker.join()
+        if worker_errors:
+            raise worker_errors[0]
         _ = time.monotonic() - started
 
         assert_accept_exit(res, 1)
@@ -1971,6 +2050,7 @@ class TestNativeAcceptRecorder:
         assert "synthetic accept crash" in payload["error"]
         assert "exit codes" in accept_mod.build_parser().format_help().lower()
 
+    @pytest.mark.timeout(60)
     def test_fault_sigkill_passes_with_zero_frames_lost_at_new_run_start(
         self, tmp_path: Path
     ) -> None:
@@ -2061,6 +2141,7 @@ class TestNativeAcceptRecorder:
         assert sig_chk["rescued"] is True
         assert sig_chk["cross_run_gap_s"] == pytest.approx(3.0, abs=0.01)
 
+    @pytest.mark.timeout(60)
     @pytest.mark.parametrize(
         "defect",
         ["nonpositive_gap", "oversized_gap", "nonzero_seq", "corrupt_rescue"],
@@ -2502,6 +2583,7 @@ class TestNativeAcceptRecorder:
         assert seen["XDG_RUNTIME_DIR"] == "/run/user/1000"
         assert seen["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
 
+    @pytest.mark.timeout(90)
     def test_fault_usb_unbind_scoped_under_root_and_handles_oserror(
         self,
         tmp_path: Path,
@@ -2734,6 +2816,7 @@ class TestNativeAcceptRecorder:
         assert res_rm["name"] == "fault_config_remove"
         assert target4.config_path.is_file()
 
+    @pytest.mark.timeout(90)
     def test_o2_root_refuses_non_root_writable_script_or_config(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -3062,6 +3145,7 @@ class TestNativeAcceptRecorder:
         assert expected_field in joined_issues, joined_issues
         assert expected_line in joined_issues, joined_issues
 
+    @pytest.mark.timeout(120)
     def test_o7_fault_config_remove_moves_aside_on_disk_and_restores_on_signal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3422,6 +3506,7 @@ class TestNativeAcceptRecorder:
             joined = "\n".join(win_b["issues"])
             assert expected_field in joined, joined
 
+    @pytest.mark.timeout(120)
     def test_review_f6_fault_config_change_restores_original_config_on_signal(
         self, tmp_path: Path
     ) -> None:
