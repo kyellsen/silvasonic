@@ -354,6 +354,7 @@ impl StatusTracker {
         g.rescued_replaced_ms = g
             .rescued_replaced_ms
             .saturating_add(report.rescued_replaced_ms);
+        g.failed_syncs = g.failed_syncs.saturating_add(report.failed_syncs);
     }
 
     pub fn heartbeat_interval_s(&self) -> f64 {

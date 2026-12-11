@@ -421,6 +421,20 @@ fn sanitize_recovered_name(orig_name: &str, ext_override: Option<&str>) -> Strin
     }
 }
 
+enum RescueMoveErr {
+    Sync(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for RescueMoveErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sync(msg) => f.write_str(msg),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
 /// Move `src` into `<workspace>/data/recovered/` under a guaranteed-unique name,
 /// syncing both destination file and `recovered_dir` before removing `src` (R1 / M-3).
 fn move_to_recovered(
@@ -430,9 +444,9 @@ fn move_to_recovered(
     orig_name: &str,
     ext_override: Option<&str>,
     sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
-) -> Result<PathBuf, std::io::Error> {
-    fs::create_dir_all(recovered_dir)?;
-    sync_fn(src, false).map_err(std::io::Error::other)?;
+) -> Result<PathBuf, RescueMoveErr> {
+    fs::create_dir_all(recovered_dir).map_err(RescueMoveErr::Io)?;
+    sync_fn(src, false).map_err(RescueMoveErr::Sync)?;
     let clean = sanitize_recovered_name(orig_name, ext_override);
     let stamp = format_segment_stamp(now_utc_parts().0);
     for attempt in 0..10_000u32 {
@@ -446,7 +460,7 @@ fn move_to_recovered(
             LinkMoveOutcome::Linked => {
                 if let Err(err) = sync_fn(recovered_dir, true) {
                     let _ = fs::remove_file(&dst);
-                    return Err(std::io::Error::other(err));
+                    return Err(RescueMoveErr::Sync(err));
                 }
                 let _ = fs::remove_file(src);
                 return Ok(dst);
@@ -454,18 +468,18 @@ fn move_to_recovered(
             LinkMoveOutcome::Renamed => {
                 if let Err(err) = sync_fn(recovered_dir, true) {
                     let _ = fs::rename(&dst, src);
-                    return Err(std::io::Error::other(err));
+                    return Err(RescueMoveErr::Sync(err));
                 }
                 return Ok(dst);
             }
             LinkMoveOutcome::AlreadyExists => continue,
-            LinkMoveOutcome::Error(err) => return Err(err),
+            LinkMoveOutcome::Error(err) => return Err(RescueMoveErr::Io(err)),
         }
     }
-    Err(std::io::Error::new(
+    Err(RescueMoveErr::Io(std::io::Error::new(
         ErrorKind::AlreadyExists,
         "exhausted unique names in recovered/",
-    ))
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,7 +571,7 @@ fn move_to_unique_collision(
     orig_path: &Path,
     file_name: &str,
     sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
-) -> Result<PathBuf, std::io::Error> {
+) -> Result<PathBuf, RescueMoveErr> {
     for n in 0u32..10_000 {
         let candidate_name = if n == 0 {
             format!("{file_name}.collision")
@@ -570,7 +584,7 @@ fn move_to_unique_collision(
                 if let Some(dir) = candidate.parent() {
                     if let Err(err) = sync_fn(dir, true) {
                         let _ = fs::remove_file(&candidate);
-                        return Err(std::io::Error::other(err));
+                        return Err(RescueMoveErr::Sync(err));
                     }
                 }
                 let _ = fs::remove_file(src);
@@ -580,22 +594,22 @@ fn move_to_unique_collision(
                 if let Some(dir) = candidate.parent() {
                     if let Err(err) = sync_fn(dir, true) {
                         let _ = fs::rename(&candidate, src);
-                        return Err(std::io::Error::other(err));
+                        return Err(RescueMoveErr::Sync(err));
                     }
                 }
                 return Ok(candidate);
             }
             LinkMoveOutcome::AlreadyExists => continue,
-            LinkMoveOutcome::Error(err) => return Err(err),
+            LinkMoveOutcome::Error(err) => return Err(RescueMoveErr::Io(err)),
         }
     }
-    Err(std::io::Error::new(
+    Err(RescueMoveErr::Io(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         format!("exhausted unique .collision names for {file_name}"),
-    ))
+    )))
 }
 
-/// Summary of startup/restart orphan rescue (C-1 / H-1 / M-2 / R4).
+/// Summary of startup/restart orphan rescue (C-1 / H-1 / M-2 / R4 / R5 / R9).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RescueReport {
     pub rescued_damaged_segments: u64,
@@ -604,10 +618,16 @@ pub struct RescueReport {
     pub rescued_dropped_tail_frames: u64,
     pub rescued_dropped_tail_ms: u64,
     pub rescue_io_errors: u64,
+    pub failed_syncs: u64,
 }
 
 impl RescueReport {
     pub fn record_io_error(&mut self) {
+        self.rescue_io_errors = self.rescue_io_errors.saturating_add(1);
+    }
+
+    pub fn record_failed_sync(&mut self) {
+        self.failed_syncs = self.failed_syncs.saturating_add(1);
         self.rescue_io_errors = self.rescue_io_errors.saturating_add(1);
     }
 
@@ -628,6 +648,7 @@ impl RescueReport {
             .rescued_dropped_tail_ms
             .saturating_add(other.rescued_dropped_tail_ms);
         self.rescue_io_errors = self.rescue_io_errors.saturating_add(other.rescue_io_errors);
+        self.failed_syncs = self.failed_syncs.saturating_add(other.failed_syncs);
     }
 
     pub fn record_damage(&mut self, damage: FlacRescueDamage, sample_rate_hz: u32) {
@@ -694,6 +715,29 @@ fn record_promoted_run(promoted_runs: &mut Vec<(String, OutputFormatKind)>, targ
     }
 }
 
+fn record_rescue_failed_sync(
+    orig_path: &Path,
+    report: &mut RescueReport,
+    failed_syncs: Option<&FailedSyncSet>,
+) {
+    report.record_failed_sync();
+    if let Some(fs_set) = failed_syncs {
+        fs_set.record(orig_path.to_path_buf());
+    }
+}
+
+fn record_rescue_move_err(
+    orig_path: &Path,
+    err: &RescueMoveErr,
+    report: &mut RescueReport,
+    failed_syncs: Option<&FailedSyncSet>,
+) {
+    match err {
+        RescueMoveErr::Sync(_) => record_rescue_failed_sync(orig_path, report, failed_syncs),
+        RescueMoveErr::Io(_) => report.record_io_error(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote_or_preserve_collision(
     src_to_move: &Path,
@@ -706,14 +750,16 @@ fn promote_or_preserve_collision(
     damage: Option<(FlacRescueDamage, u32)>,
     report: &mut RescueReport,
     promoted_runs: &mut Vec<(String, OutputFormatKind)>,
+    failed_syncs: Option<&FailedSyncSet>,
     sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
 ) {
-    // R1 / M-3: sync the replacement copy BEFORE linking it into `data/` or removing `orig_path`.
+    // R1 / M-3 / R5: sync the replacement copy BEFORE linking it into `data/` or removing
+    // `orig_path`; count and remember any failed sync so this process does not re-sync it.
     if let Err(err) = sync_fn(src_to_move, false) {
         if remove_orig_on_success && orig_path != src_to_move {
             let _ = fs::remove_file(src_to_move);
         }
-        report.record_io_error();
+        record_rescue_failed_sync(orig_path, report, failed_syncs);
         logging::warning(
             "workspace.orphan_rescue_io_error",
             &[
@@ -728,8 +774,9 @@ fn promote_or_preserve_collision(
     let dst = data_dir.join(target_name);
     match link_or_move_without_overwrite(src_to_move, &dst) {
         outcome @ (LinkMoveOutcome::Linked | LinkMoveOutcome::Renamed) => {
-            // R1 / M-3: sync `data_dir` BEFORE removing the original orphan. If dir sync fails,
-            // remove the copy so the orphan stays intact in `.buffer/` for retry.
+            // R1 / M-3 / R5: sync `data_dir` BEFORE removing the original orphan. If dir sync
+            // fails, roll back the link/rename, keep the orphan in `.buffer/`, count the failed
+            // sync, and remember the orphan path so this process does not re-sync it.
             if let Err(err) = sync_fn(data_dir, true) {
                 match outcome {
                     LinkMoveOutcome::Linked => {
@@ -747,7 +794,7 @@ fn promote_or_preserve_collision(
                     }
                     _ => {}
                 }
-                report.record_io_error();
+                record_rescue_failed_sync(orig_path, report, failed_syncs);
                 logging::warning(
                     "workspace.orphan_rescue_io_error",
                     &[
@@ -809,7 +856,7 @@ fn promote_or_preserve_collision(
                     if remove_orig_on_success && orig_path != src_to_move {
                         let _ = fs::remove_file(src_to_move);
                     }
-                    report.record_io_error();
+                    record_rescue_failed_sync(orig_path, report, failed_syncs);
                     logging::warning(
                         "workspace.orphan_rescue_io_error",
                         &[
@@ -852,7 +899,7 @@ fn promote_or_preserve_collision(
                     if remove_orig_on_success && orig_path != src_to_move {
                         let _ = fs::remove_file(src_to_move);
                     }
-                    report.record_io_error();
+                    record_rescue_move_err(orig_path, &err, report, failed_syncs);
                     logging::warning(
                         "workspace.orphan_move_failed",
                         &[
@@ -1333,6 +1380,7 @@ fn rescue_orphans_with_hooks(
                                 None,
                                 report,
                                 promoted_runs,
+                                failed_syncs,
                                 sync_fn,
                             );
                         } else {
@@ -1353,7 +1401,7 @@ fn rescue_orphans_with_hooks(
                                     ],
                                 ),
                                 Err(err) => {
-                                    report.record_io_error();
+                                    record_rescue_move_err(&path, &err, report, failed_syncs);
                                     logging::warning(
                                         "workspace.orphan_move_failed",
                                         &[
@@ -1395,6 +1443,7 @@ fn rescue_orphans_with_hooks(
                                 Some((damage, info.sample_rate_hz)),
                                 report,
                                 promoted_runs,
+                                failed_syncs,
                                 sync_fn,
                             );
                         } else {
@@ -1424,7 +1473,7 @@ fn rescue_orphans_with_hooks(
                                 }
                                 Err(err) => {
                                     let _ = fs::remove_file(&tmp_rescued);
-                                    report.record_io_error();
+                                    record_rescue_move_err(&path, &err, report, failed_syncs);
                                     logging::warning(
                                         "workspace.orphan_move_failed",
                                         &[
@@ -1481,6 +1530,7 @@ fn rescue_orphans_with_hooks(
                                 None,
                                 report,
                                 promoted_runs,
+                                failed_syncs,
                                 sync_fn,
                             );
                         } else {
@@ -1501,7 +1551,7 @@ fn rescue_orphans_with_hooks(
                                     ],
                                 ),
                                 Err(err) => {
-                                    report.record_io_error();
+                                    record_rescue_move_err(&path, &err, report, failed_syncs);
                                     logging::warning(
                                         "workspace.orphan_move_failed",
                                         &[
@@ -1542,7 +1592,7 @@ fn rescue_orphans_with_hooks(
                     ],
                 ),
                 Err(err) => {
-                    report.record_io_error();
+                    record_rescue_move_err(&path, &err, report, failed_syncs);
                     logging::warning(
                         "workspace.orphan_move_failed",
                         &[
@@ -2462,6 +2512,7 @@ mod tests {
             None,
             &mut report,
             &mut promoted_runs,
+            None,
             &fsync_path,
         );
         let fallback_collision = buf_raw.join("1a2b3c4d_00000004.part.flac.1.collision");
@@ -2489,6 +2540,7 @@ mod tests {
             None,
             &mut report,
             &mut promoted_runs,
+            None,
             &fsync_path,
         );
         assert!(
@@ -2537,6 +2589,7 @@ mod tests {
                 None,
                 &mut report,
                 &mut promoted_runs,
+                None,
                 &fsync_path,
             );
             assert!(
@@ -3651,6 +3704,10 @@ mod tests {
             },
         );
         assert_eq!(out1.report.rescue_io_errors, 2);
+        assert_eq!(
+            out1.report.failed_syncs, 2,
+            "Finding 1: both failed rescue syncs must be counted in RescueReport.failed_syncs"
+        );
         assert!(
             p_file_fail.is_file(),
             "file-sync failed orphan stays in .buffer"
@@ -3686,6 +3743,7 @@ mod tests {
             },
         );
         assert_eq!(out2.report.rescue_io_errors, 0);
+        assert_eq!(out2.report.failed_syncs, 0);
         assert!(
             synced_second.lock().unwrap().is_empty(),
             "Finding 1: same process must not re-sync orphans after rescue fsync failed: {:?}",
