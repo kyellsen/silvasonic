@@ -5,7 +5,9 @@ station's own ``.env`` sets a non-empty ``SILVASONIC_FLEET_URL``, matching
 ``scripts/compose.py::fleet_agent_runs()`` (which delegates to
 ``scripts/common.py::load_env_value()``), rather than reading a play variable.
 Every task touching ``.env`` content for this check must carry ``no_log: true``,
-and ``SILVASONIC_FLEET_TOKEN`` must never appear anywhere in the playbook.
+no play variable or non-assert task may reference ``SILVASONIC_FLEET_TOKEN``,
+and the playbook must refuse fleet keys in ``silvasonic_env`` before making any
+change to the host.
 """
 
 from __future__ import annotations
@@ -106,16 +108,19 @@ class TestStationPlaybookFleetSelection:
                 continue
             assert "SILVASONIC_FLEET_TOKEN" not in str(task)
 
-    def test_play_refuses_fleet_keys_in_silvasonic_env_before_images_and_env_write(self) -> None:
-        """Finding 4: fleet keys in silvasonic_env must fail early, never mismatch image/profile."""
+    def test_play_refuses_fleet_keys_in_silvasonic_env_before_any_host_change(self) -> None:
+        """Finding 4: fleet keys in silvasonic_env must fail before any host change or reboot."""
         play = _load_play()
         tasks = play["tasks"]
         assert_idx, assert_task = _find_task_by_name(
             tasks, "Refuse fleet settings in silvasonic_env play variable"
         )
+        first_non_assert_idx = next(
+            idx for idx, task in enumerate(tasks) if "ansible.builtin.assert" not in task
+        )
         list_idx, _ = _find_task_by_name(tasks, "List the images the ref needs")
         write_idx, _ = _find_task_by_name(tasks, "Point the station at its own paths")
-        assert assert_idx < list_idx < write_idx
+        assert assert_idx < first_non_assert_idx < list_idx < write_idx
 
         that = assert_task["ansible.builtin.assert"]["that"]
         assert isinstance(that, list) and that
@@ -212,6 +217,8 @@ class TestStationPlaybookFleetSelection:
         assert read_task.get("check_mode") is False
 
         # Every leaf task that reads or executes against .env must carry no_log: true.
+        # (Pre-existing copy/lineinfile tasks on .env in # --- Configuration --- are
+        # outside f2's allowed station.yml edit scope and tracked as a follow-up.)
         env_read_modules = (
             "ansible.builtin.slurp",
             "ansible.builtin.command",
