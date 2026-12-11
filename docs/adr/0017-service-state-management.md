@@ -1,6 +1,6 @@
 # ADR-0017: Service State Management — Desired vs. Actual State
 
-> **Status:** Accepted • **Date:** 2026-02-18 • **Updated:** 2026-02-21
+> **Status:** Accepted (amended 2026-12-11 for the native Recorder by [ADR-0042](0042-native-units-rust-first.md) and [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)) • **Date:** 2026-02-18 • **Updated:** 2026-12-11
 
 ## 1. Context & Problem
 
@@ -36,7 +36,10 @@ This is the **Read + Subscribe Pattern:** The Web-Interface reads all `silvasoni
 
 ### Unified Heartbeat — All Services, Including Recorder
 
-**Every** Python service publishes its own heartbeat to Redis via the `SilvaService` base class (see [ADR-0019](0019-unified-service-infrastructure.md)). This includes the Recorder.
+> [!NOTE]
+> **Amended 2026-12-11 (AS-IS):** The native Rust Recorder has no Redis access and writes its typed status exclusively to `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json` ([ADR-0041](0041-service-status-and-logs-without-redis.md), [ADR-0042](0042-native-units-rust-first.md), [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)). The Controller and API read Recorder state from that file only. Redis heartbeats remain in force for Tier 1 services and containerized Tier 2 analysis workers.
+
+**Originally (v0.2.0):** **Every** Python service published its own heartbeat to Redis via the `SilvaService` base class (see [ADR-0019](0019-unified-service-infrastructure.md)). This included the former container Recorder.
 
 *   The heartbeat runs in an isolated `asyncio.Task`, completely decoupled from the service's core logic.
 *   `PUBLISH` and `SET` operations are fire-and-forget with a 50ms timeout.
@@ -70,7 +73,7 @@ For details see [controller.md](../services/controller.md) and [Messaging Patter
 *   **Podman** → Restart policy (`on-failure`) as the last safety net.
 
 > [!NOTE]
-> **Amended 2026-12-06 (AS-IS):** Podman's restart policy is the last safety net for the Recorders only; the analysis workers have none and are restarted by the Controller's reconciler alone ([ADR-0013](0013-tier2-container-management.md) §2.4).
+> **Amended 2026-12-11 (AS-IS):** Native Recorders are supervised and restarted by systemd (`silvasonic-recorder@.service`, `Restart=always`); the Controller configures them solely through atomic files at `<data_root>/config/recorder/<instance_id>.json` and never calls Podman for Recorders. Analysis workers have Podman restart policy `no` and are restarted by the Controller's reconciler alone ([ADR-0013](0013-tier2-container-management.md) §2.4).
 
 A dedicated Monitor service was rejected as over-engineering for a single-node edge device. External alerting (e-mail on failure) can be a future Web-Interface feature.
 

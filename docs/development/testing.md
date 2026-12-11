@@ -436,11 +436,6 @@ run):
 | `pytest-timeout` | Global timeout per test (default: 120s) |
 | `pytest-asyncio` | Async test support (auto mode) |
 
-A slow or hanging disk is `write_stall` in `silvasonic.test_utils.write_stall`: it holds
-one rootless container's `fsync` through its cgroup's `io.max`, without root, and needs
-the `io` controller delegated to the user session; without it the test fails with the
-missing step. Its docstring states what it holds and what it does not.
-
 ---
 
 ## 8. Naming Conventions
