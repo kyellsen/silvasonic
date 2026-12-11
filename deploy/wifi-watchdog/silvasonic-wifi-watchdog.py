@@ -290,6 +290,17 @@ def _reset_outage(prev: DeviceState) -> DeviceState:
     )
 
 
+def _clear_grace_only(prev: DeviceState) -> DeviceState:
+    """Restart the down-grace timer without discarding active back-off state."""
+    return DeviceState(
+        first_seen_down=None,
+        failed_attempts=prev.failed_attempts,
+        next_attempt_at=prev.next_attempt_at,
+        last_success_at=prev.last_success_at,
+        reconnect_count=prev.reconnect_count,
+    )
+
+
 def _is_connected_state(state: str) -> bool:
     """Return True for NetworkManager ``connected`` device states."""
     return state == "connected" or state.startswith("connected ")
@@ -319,15 +330,18 @@ def decide(
         prev = new_devices.get(dev.name, DeviceState())
 
         if dev.state != "disconnected":
-            was_down = (
-                prev.first_seen_down is not None
-                or prev.failed_attempts > 0
-                or prev.next_attempt_at is not None
-            )
-            if tracked:
-                new_devices[dev.name] = _reset_outage(prev)
-            if was_down and _is_connected_state(dev.state):
-                logs.append(f"event=recovered device={dev.name}")
+            if _is_connected_state(dev.state):
+                was_down = (
+                    prev.first_seen_down is not None
+                    or prev.failed_attempts > 0
+                    or prev.next_attempt_at is not None
+                )
+                if tracked:
+                    new_devices[dev.name] = _reset_outage(prev)
+                if was_down:
+                    logs.append(f"event=recovered device={dev.name}")
+            elif tracked:
+                new_devices[dev.name] = _clear_grace_only(prev)
             continue
 
         candidates = eligible_profiles_for_device(facts.profiles, dev.name)
@@ -339,11 +353,20 @@ def decide(
         if prev.first_seen_down is not None and prev.first_seen_down > now:
             prev = _reset_outage(prev)
 
+        if prev.next_attempt_at is not None and prev.next_attempt_at - now > BACKOFF_MAX_S:
+            prev = DeviceState(
+                first_seen_down=prev.first_seen_down,
+                failed_attempts=prev.failed_attempts,
+                next_attempt_at=None,
+                last_success_at=prev.last_success_at,
+                reconnect_count=prev.reconnect_count,
+            )
+
         if prev.first_seen_down is None:
             new_devices[dev.name] = DeviceState(
                 first_seen_down=now,
-                failed_attempts=0,
-                next_attempt_at=None,
+                failed_attempts=prev.failed_attempts,
+                next_attempt_at=prev.next_attempt_at,
                 last_success_at=prev.last_success_at,
                 reconnect_count=prev.reconnect_count,
             )
@@ -354,11 +377,7 @@ def decide(
             new_devices[dev.name] = prev
             continue
 
-        if (
-            prev.next_attempt_at is not None
-            and prev.next_attempt_at - now <= BACKOFF_MAX_S
-            and now < prev.next_attempt_at
-        ):
+        if prev.next_attempt_at is not None and now < prev.next_attempt_at:
             new_devices[dev.name] = prev
             continue
 
