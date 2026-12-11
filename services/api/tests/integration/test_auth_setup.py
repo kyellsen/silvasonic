@@ -11,6 +11,7 @@ import contextlib
 import errno
 import logging
 import os
+import secrets
 import sqlite3
 import threading
 from collections.abc import AsyncIterator
@@ -25,9 +26,11 @@ from silvasonic.api.auth.crypto import hash_password, verify_password
 from silvasonic.api.auth.sessions import verify_session
 from silvasonic.api.auth.setup import (
     SetupCodeState,
+    active_admin_count,
     claim_station,
     create_setup_code_file,
     get_setup_status,
+    inspect_setup_code_file,
     is_setup_required,
     normalize_setup_code,
     verify_setup_code,
@@ -38,7 +41,7 @@ from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database import migrate as migration_step
 from silvasonic.core.database.models.auth import AuditLog, AuthSession, SpentSetupCode
 from silvasonic.core.database.models.system import SettingsSection, User
-from silvasonic.core.database.schema import migrate, migrations
+from silvasonic.core.database.schema import SCHEMA_VERSION, migrate, migrations
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import event as sa_event
@@ -478,9 +481,9 @@ class TestStationClaimAndRace:
 
         assert len(recordings_before) >= 2
 
-        # Migrate v0.9.2 (v2) -> head (v4).
+        # Migrate v0.9.2 (v2) -> head.
         result = migration_step.run(db_path, lock_timeout_s=5)
-        assert (result.before, result.after) == (2, 4)
+        assert (result.before, result.after) == (2, SCHEMA_VERSION)
 
         engine = create_station_engine(db_path)
         writers = async_sessionmaker(engine, expire_on_commit=False)
@@ -1070,3 +1073,79 @@ class TestStationClaimAndRace:
         assert sym_exc.value.status == 503
         assert sym_exc.value.code == "setup_code_unavailable"
         assert recover_admin._read_setup_code_hash(symlink) is None
+
+        # 3. Writer-open FIFO holding a valid setup code MUST still fail S_ISREG (R1.3 / M1).
+        open_fifo = tmp_path / "writer_open.code"
+        os.mkfifo(open_fifo)
+        writer_fd = os.open(open_fifo, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer_fd, f"{real_code}\n".encode())
+
+            assert inspect_setup_code_file(open_fifo) == (
+                SetupCodeState.UNREADABLE,
+                None,
+                "not_a_regular_file",
+            )
+            with structlog.testing.capture_logs() as fifo_logs:
+                async with writers() as db:
+                    open_status = await get_setup_status(db, open_fifo)
+            assert open_status.setup_required is True
+            assert open_status.code_state is SetupCodeState.UNREADABLE
+            assert any(
+                e.get("event") == "auth.setup_code_unavailable"
+                and e.get("error") == "not_a_regular_file"
+                for e in fifo_logs
+            )
+
+            with pytest.raises(ApiError) as open_fifo_exc:
+                await claim_station(
+                    writers,
+                    setup_code=real_code,
+                    setup_code_path=open_fifo,
+                    username="owner",
+                    password=f"pw-{secrets.token_hex(12)}",
+                    now=T0,
+                )
+            assert open_fifo_exc.value.status == 503
+            assert open_fifo_exc.value.code == "setup_code_unavailable"
+            assert recover_admin._read_setup_code_hash(open_fifo) is None
+        finally:
+            os.close(writer_fd)
+
+        # 4. Character device (/dev/null) is also rejected by S_ISREG.
+        assert inspect_setup_code_file(Path("/dev/null"))[2] == "not_a_regular_file"
+
+    async def test_legacy_non_argon2id_admin_does_not_close_setup(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+    ) -> None:
+        """An active admin without an $argon2id$ hash cannot sign in and keeps setup open (L-2)."""
+        _, _, writers = db_pair
+        async with write(writers) as db:
+            db.add(
+                User(
+                    username="legacy-bcrypt-admin",
+                    password_hash="$2b$12$fakelegacybcrypthashvalue0000000000000000000000000000",
+                    role="admin",
+                    active=True,
+                )
+            )
+            db.add(
+                User(
+                    username="legacy-argon2i-admin",
+                    password_hash="$argon2i$v=19$m=65536,t=3,p=4$c2FsdA$aGFzaA",
+                    role="admin",
+                    active=True,
+                )
+            )
+
+        code_path = tmp_path / "setup.code"
+        create_setup_code_file(code_path)
+
+        async with writers() as db:
+            assert await active_admin_count(db) == 0
+            assert await is_setup_required(db) is True
+            status = await get_setup_status(db, code_path)
+        assert status.setup_required is True
+        assert status.code_state is SetupCodeState.READY

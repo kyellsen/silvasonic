@@ -27,6 +27,7 @@ import unicodedata
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import cache
 
 from argon2 import PasswordHasher, Type
@@ -49,6 +50,15 @@ PASSWORD_RAW_MAX_LENGTH = PASSWORD_MAX_LENGTH * 4
 #: Prefix of every station API token (ADR-0034 §2).
 API_TOKEN_PREFIX = "sst_"
 
+#: Required Argon2id encoded hash prefix (ADR-0034 §2, L-2).
+ARGON2ID_HASH_PREFIX = "$argon2id$"
+
+#: SQLite GLOB pattern matching verifiable Argon2id hashes (matches migrations 0004/0005).
+ARGON2ID_HASH_GLOB = f"{ARGON2ID_HASH_PREFIX}*"
+
+#: Maximum coroutines allowed to wait behind the active Argon2id call before 503 auth_busy (B1-F5).
+ARGON2_MAX_WAITERS = 8
+
 #: Explicit RFC 9106 low-memory Argon2id parameters (matching ``argon2-cffi`` 25.1 defaults).
 #: Pinned explicitly so a future library bump cannot push peak memory past the
 #: API container's 256 MiB limit.
@@ -61,8 +71,17 @@ ARGON2_SALT_LEN = 16
 #: Process-wide lock guaranteeing at most one 64 MiB Argon2id computation at a time.
 _ARGON2_THREAD_LOCK = threading.Lock()
 
-#: Per-event-loop semaphore of 1 so waiting coroutines suspend without occupying threads.
-_LOOP_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+
+@dataclass
+class _LoopArgon2Gate:
+    """Per-event-loop Argon2id concurrency semaphore (capacity 1) and waiter counter."""
+
+    semaphore: asyncio.Semaphore
+    waiters: int = 0
+
+
+#: Per-event-loop gate so waiting coroutines suspend without occupying threads and queue is capped.
+_LOOP_GATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopArgon2Gate] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -163,14 +182,33 @@ def _dummy_hash() -> str:
     return _hasher().hash("silvasonic-dummy-timing-equalizer-value")
 
 
+def is_argon2id_hash(password_hash: str) -> bool:
+    """Return ``True`` iff *password_hash* carries the verifiable ``$argon2id$`` prefix."""
+    return password_hash.startswith(ARGON2ID_HASH_PREFIX)
+
+
+def is_valid_utf8(value: str) -> bool:
+    """Return ``True`` iff *value* encodes as UTF-8 (no lone UTF-16 surrogates)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _loop_gate() -> _LoopArgon2Gate:
+    """Return the per-event-loop Argon2id semaphore and waiter counter."""
+    loop = asyncio.get_running_loop()
+    gate = _LOOP_GATES.get(loop)
+    if gate is None:
+        gate = _LoopArgon2Gate(semaphore=asyncio.Semaphore(1))
+        _LOOP_GATES[loop] = gate
+    return gate
+
+
 def _loop_semaphore() -> asyncio.Semaphore:
     """Return the per-event-loop Argon2id concurrency semaphore (capacity 1)."""
-    loop = asyncio.get_running_loop()
-    semaphore = _LOOP_SEMAPHORES.get(loop)
-    if semaphore is None:
-        semaphore = asyncio.Semaphore(1)
-        _LOOP_SEMAPHORES[loop] = semaphore
-    return semaphore
+    return _loop_gate().semaphore
 
 
 @cache
@@ -180,14 +218,37 @@ def _argon2_executor() -> ThreadPoolExecutor:
 
 
 async def _run_argon2[T](func: Callable[..., T], *args: object) -> T:
-    """Run one Argon2id operation on the dedicated single-thread executor behind a semaphore of 1.
+    """Run one Argon2id operation on the dedicated single-thread executor behind a bounded gate.
 
-    A caller cancelled while waiting on the semaphore exits before submitting any
-    work.  A caller cancelled after submission keeps the semaphore held until the
-    in-flight worker thread finishes, then propagates ``CancelledError``.
+    At most :data:`ARGON2_MAX_WAITERS` callers may queue behind the active hash;
+    additional callers fail fast with ``ApiError(503, "auth_busy")`` and
+    ``Retry-After: 2``.  A caller cancelled while waiting releases its queue
+    slot immediately without submitting work.  A caller cancelled after
+    submission keeps the semaphore held until the in-flight worker finishes,
+    then propagates ``CancelledError``.
     """
     loop = asyncio.get_running_loop()
-    async with _loop_semaphore():
+    gate = _loop_gate()
+    if gate.semaphore.locked() or gate.waiters > 0:
+        if gate.waiters >= ARGON2_MAX_WAITERS:
+            raise ApiError(
+                503,
+                "auth_busy",
+                "Authentication service is busy; try again shortly.",
+                headers={"Retry-After": "2"},
+            )
+        gate.waiters += 1
+        waited = True
+    else:
+        waited = False
+
+    try:
+        await gate.semaphore.acquire()
+    finally:
+        if waited:
+            gate.waiters -= 1
+
+    try:
         fut: asyncio.Future[T] = loop.run_in_executor(_argon2_executor(), func, *args)
         try:
             return await asyncio.shield(fut)
@@ -203,6 +264,8 @@ async def _run_argon2[T](func: Callable[..., T], *args: object) -> T:
                 with contextlib.suppress(BaseException):
                     fut.result()
             raise
+    finally:
+        gate.semaphore.release()
 
 
 def normalize_password(password: str) -> str:
@@ -211,13 +274,16 @@ def normalize_password(password: str) -> str:
 
 
 def _normalize_if_within_limit(password: str) -> str | None:
-    """Normalize *password* to NFKC, returning ``None`` if it exceeds ``PASSWORD_MAX_LENGTH``.
+    """Normalize *password* to NFKC, returning ``None`` if oversized or containing surrogates.
 
-    Rejects inputs longer than :data:`PASSWORD_RAW_MAX_LENGTH` in O(1) before
-    calling ``unicodedata.normalize`` so oversized inputs cannot stall the
-    event loop or amplify memory under NFKC expansion.
+    Rejects inputs longer than :data:`PASSWORD_RAW_MAX_LENGTH` in O(1) and
+    lone UTF-16 surrogates via UTF-8 encoding before calling
+    ``unicodedata.normalize`` so oversized or malformed inputs cannot stall the
+    event loop, amplify memory under NFKC expansion, or crash Argon2id.
     """
     if len(password) > PASSWORD_RAW_MAX_LENGTH:
+        return None
+    if not is_valid_utf8(password):
         return None
     normalized = normalize_password(password)
     if len(normalized) > PASSWORD_MAX_LENGTH:
@@ -225,18 +291,28 @@ def _normalize_if_within_limit(password: str) -> str | None:
     return normalized
 
 
+def _require_valid_normalized_password(password: str) -> str:
+    """Return NFKC-normalized *password* or raise ``ValueError`` for length/surrogate errors."""
+    if len(password) > PASSWORD_RAW_MAX_LENGTH:
+        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
+    if not is_valid_utf8(password):
+        raise ValueError("Password must be valid UTF-8 without lone Unicode surrogates.")
+    normalized = normalize_password(password)
+    if len(normalized) > PASSWORD_MAX_LENGTH:
+        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
+    return normalized
+
+
 def hash_password_sync(password: str) -> str:
     """Hash *password* with Argon2id synchronously (for CLI tools without an event loop)."""
-    normalized = _normalize_if_within_limit(password)
-    if normalized is None:
-        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
+    normalized = _require_valid_normalized_password(password)
     with _ARGON2_THREAD_LOCK:
         return _hasher().hash(normalized)
 
 
 def verify_password_sync(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* synchronously."""
-    if not password_hash.startswith("$argon2id$"):
+    if not is_argon2id_hash(password_hash) or not is_valid_utf8(password_hash):
         return False
     normalized = _normalize_if_within_limit(password)
     if normalized is None:
@@ -261,17 +337,28 @@ def _verify_dummy_password_sync(password: str) -> None:
         _hasher().verify(dummy, normalized)
 
 
+def _warm_dummy_hash_sync() -> str:
+    """Populate the cached dummy Argon2id hash inside the Argon2 worker thread."""
+    with _ARGON2_THREAD_LOCK:
+        return _dummy_hash()
+
+
+async def warm_dummy_hash() -> None:
+    """Precompute the cached dummy Argon2id hash off the event loop (B1-F5)."""
+    if _dummy_hash.cache_info().currsize > 0:
+        return
+    await _run_argon2(_warm_dummy_hash_sync)
+
+
 async def hash_password(password: str) -> str:
     """Hash *password* with Argon2id off the event loop behind a semaphore of 1."""
-    normalized = _normalize_if_within_limit(password)
-    if normalized is None:
-        raise ValueError(f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.")
+    normalized = _require_valid_normalized_password(password)
     return await _run_argon2(hash_password_sync, normalized)
 
 
 async def verify_password(password_hash: str, password: str) -> bool:
     """Verify *password* against an Argon2id *password_hash* off the event loop."""
-    if not password_hash.startswith("$argon2id$"):
+    if not is_argon2id_hash(password_hash) or not is_valid_utf8(password_hash):
         return False
     normalized = _normalize_if_within_limit(password)
     if normalized is None:
@@ -289,7 +376,7 @@ async def verify_dummy_password(password: str) -> None:
 
 def needs_rehash(password_hash: str) -> bool:
     """Return ``True`` if *password_hash* should be rehashed with current parameters."""
-    if not password_hash.startswith("$argon2id$"):
+    if not is_argon2id_hash(password_hash):
         return True
     try:
         return bool(_hasher().check_needs_rehash(password_hash))
@@ -306,11 +393,37 @@ def validate_password_policy(
     """Enforce the station password policy (ADR-0034 §2).
 
     At least 12 characters, at most 256 characters (counted after Unicode NFKC
-    normalization), no composition rules, common/leaked passwords and trivial
-    single-character repetitions refused.
+    normalization), valid UTF-8 (no lone surrogates), no composition rules,
+    common/leaked passwords and trivial single-character repetitions refused.
     """
-    canonical = _normalize_if_within_limit(password)
-    if canonical is None:
+    if len(password) > PASSWORD_RAW_MAX_LENGTH:
+        raise ApiError(
+            422,
+            "validation_failed",
+            f"Password must be at most {PASSWORD_MAX_LENGTH} characters long.",
+            errors=[
+                ProblemFieldError(
+                    pointer=pointer,
+                    code="password_too_long",
+                    detail=f"Must be at most {PASSWORD_MAX_LENGTH} characters.",
+                )
+            ],
+        )
+    if not is_valid_utf8(password):
+        raise ApiError(
+            422,
+            "validation_failed",
+            "Password contains invalid Unicode characters.",
+            errors=[
+                ProblemFieldError(
+                    pointer=pointer,
+                    code="invalid_format",
+                    detail="Must be valid UTF-8 without lone surrogate code points.",
+                )
+            ],
+        )
+    canonical = normalize_password(password)
+    if len(canonical) > PASSWORD_MAX_LENGTH:
         raise ApiError(
             422,
             "validation_failed",
@@ -355,6 +468,7 @@ def validate_password_policy(
         if (
             stripped_username
             and len(stripped_username) <= PASSWORD_RAW_MAX_LENGTH
+            and is_valid_utf8(stripped_username)
             and normalized == normalize_password(stripped_username).strip().lower()
         ):
             raise ApiError(
@@ -396,5 +510,8 @@ def generate_device_id() -> str:
 
 
 def constant_time_equal(a: str, b: str) -> bool:
-    """Compare two strings in constant time."""
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    """Compare two strings in constant time, returning ``False`` on invalid UTF-8."""
+    try:
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False

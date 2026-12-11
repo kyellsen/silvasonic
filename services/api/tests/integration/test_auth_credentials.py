@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import errno
 import os
+import secrets
 import sqlite3
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -32,6 +33,7 @@ from silvasonic.api.auth.sessions import (
     touch_session_last_used,
     verify_session,
 )
+from silvasonic.api.auth.throttle import issue_trusted_device, verify_trusted_device
 from silvasonic.api.auth.tokens import (
     create_personal_token,
     issue_fleet_agent_token,
@@ -879,3 +881,113 @@ class TestPasswordChangeAndResetAtomicity:
             refreshed = await db.get(User, target.id)
             assert refreshed is not None
             assert refreshed.password_hash == old_hash
+
+    async def test_change_and_reset_password_revoke_trusted_devices_in_same_tx(
+        self, db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
+    ) -> None:
+        """Both password change and admin reset delete the user's trusted_devices atomically."""
+        db_path, engine, writers = db_pair
+        admin_pw = f"pw-{secrets.token_hex(12)}"
+        target_pw1 = f"pw-{secrets.token_hex(12)}"
+        target_pw2 = f"pw-{secrets.token_hex(12)}"
+        target_pw3 = f"pw-{secrets.token_hex(12)}"
+        admin = await _add_user(writers, username="adm-td", password=admin_pw, role="admin")
+        target = await _add_user(writers, username="usr-td", password=target_pw1, role="operator")
+
+        async with write(writers) as db:
+            _, admin_dev = await issue_trusted_device(db, admin.id, now=T0)
+            _, target_dev1 = await issue_trusted_device(db, target.id, now=T0)
+            _, target_dev2 = await issue_trusted_device(db, target.id, now=T0)
+
+        # 1. Trigger abort on trusted_devices rolls back change_user_password completely.
+        old_hash = target.password_hash
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "CREATE TRIGGER fail_td_change BEFORE DELETE ON trusted_devices "
+                "BEGIN SELECT RAISE(ABORT, 'injected td change failure'); END"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        try:
+            with pytest.raises(DatabaseError, match="injected td change failure"):
+                await change_user_password(
+                    writers,
+                    user_id=target.id,
+                    current_password=target_pw1,
+                    new_password=target_pw2,
+                    now=T0 + timedelta(minutes=1),
+                )
+        finally:
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("DROP TRIGGER IF EXISTS fail_td_change")
+                con.commit()
+            finally:
+                con.close()
+
+        async with writers() as db:
+            refreshed = await db.get(User, target.id)
+            assert refreshed is not None
+            assert refreshed.password_hash == old_hash
+            assert await verify_trusted_device(db, target_dev1, target.id, now=T0) is not None
+
+        # 2. Clean change_user_password revokes target's devices in 1 BEGIN IMMEDIATE tx.
+        begin_count = 0
+
+        def _count_tx(
+            _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _execmany: bool
+        ) -> None:
+            nonlocal begin_count
+            if statement.strip().upper().startswith("BEGIN IMMEDIATE"):
+                begin_count += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _count_tx)
+        try:
+            await change_user_password(
+                writers,
+                user_id=target.id,
+                current_password=target_pw1,
+                new_password=target_pw2,
+                now=T0 + timedelta(minutes=2),
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _count_tx)
+
+        assert begin_count == 1
+        async with writers() as db:
+            assert await verify_trusted_device(db, target_dev1, target.id, now=T0) is None
+            assert await verify_trusted_device(db, target_dev2, target.id, now=T0) is None
+            assert await verify_trusted_device(db, admin_dev, admin.id, now=T0) is not None
+
+            # Issue another device for target, then verify reset_user_password revokes it too.
+            _, target_dev3 = await issue_trusted_device(db, target.id, now=T0)
+            await db.commit()
+
+        actor = Principal(
+            kind="session",
+            role="admin",
+            owner_type="user",
+            user_id=admin.id,
+            username=admin.username,
+            session_id=None,
+        )
+        begin_count = 0
+        event.listen(engine.sync_engine, "before_cursor_execute", _count_tx)
+        try:
+            await reset_user_password(
+                writers,
+                user_id=target.id,
+                new_password=target_pw3,
+                actor=actor,
+                now=T0 + timedelta(minutes=3),
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _count_tx)
+
+        assert begin_count == 1
+        async with writers() as db:
+            assert await verify_trusted_device(db, target_dev3, target.id, now=T0) is None
+            assert await verify_trusted_device(db, admin_dev, admin.id, now=T0) is not None
