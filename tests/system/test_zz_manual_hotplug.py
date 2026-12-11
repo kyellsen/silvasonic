@@ -516,6 +516,12 @@ class TestRecorderLiveHotPlug:
     4. ``SIGTERM`` drains cleanly with exit code 0 and an empty ``.buffer/``.
     """
 
+    @pytest.mark.skip(
+        reason=(
+            "blocked on rc2: invokes silvasonic-recorder without subcommand "
+            "(retired pre-R2a CLI) and awaits rc2 native hardware harness"
+        )
+    )
     def test_rust_recorder_recovers_across_usb_unplug_and_replug(self, tmp_path: Path) -> None:
         """Run native Rust Recorder across physical UNPLUG + RE-PLUG and clean SIGTERM."""
         assert PRIMARY_MIC is not None
