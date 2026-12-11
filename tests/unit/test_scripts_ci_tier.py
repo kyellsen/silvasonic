@@ -7,6 +7,7 @@ status resolution, malformed payload handling, API failure fallback to ``full``,
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import urllib.error
@@ -406,6 +407,78 @@ class TestMainCli:
         assert len(lines) == 1
         assert "full" in lines[0]
         assert "502" in lines[0]
+
+    @pytest.mark.parametrize(
+        "failure_kind",
+        ["incomplete_read", "bad_status_line", "url_error", "timeout", "invalid_json"],
+    )
+    def test_broken_http_reads_and_transport_errors_through_main_fall_back_to_full(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        failure_kind: str,
+    ) -> None:
+        class _TruncatedResponse(_FakeHttpResponse):
+            def read(self) -> bytes:
+                raise http.client.IncompleteRead(b"[", 499)
+
+        def fake_urlopen(*_args: object, **_kwargs: object) -> _FakeHttpResponse:
+            if failure_kind == "incomplete_read":
+                return _TruncatedResponse(b"")
+            if failure_kind == "bad_status_line":
+                raise http.client.BadStatusLine("not http")
+            if failure_kind == "url_error":
+                raise urllib.error.URLError("connection refused")
+            if failure_kind == "timeout":
+                raise TimeoutError("read timed out")
+            return _FakeHttpResponse(b"{not valid json")
+
+        output_file = tmp_path / f"github_output_{failure_kind}.txt"
+        env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REPOSITORY": "org/silvasonic",
+            "DOCS_ONLY": "false",
+            "HEAD_SHA": self._SHA,
+            "GH_TOKEN": "tok",
+            "GITHUB_OUTPUT": str(output_file),
+        }
+        with patch("ci_tier.urllib.request.urlopen", side_effect=fake_urlopen):
+            decision = ci_tier.main([], env=env)
+
+        assert decision.tier == "full"
+        assert output_file.read_text(encoding="utf-8") == "tier=full\n"
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert "full" in lines[0]
+
+    def test_unexpected_exception_from_fetcher_falls_back_to_full(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        output_file = tmp_path / "github_output.txt"
+
+        def crashing_fetcher(_repo: str, _sha: str, _token: str | None, _api_url: str) -> object:
+            raise RuntimeError("unexpected transport crash")
+
+        env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REPOSITORY": "org/silvasonic",
+            "DOCS_ONLY": "false",
+            "HEAD_SHA": self._SHA,
+            "GH_TOKEN": "tok",
+            "GITHUB_OUTPUT": str(output_file),
+        }
+        decision = ci_tier.main([], env=env, fetcher=crashing_fetcher)
+
+        assert decision.tier == "full"
+        assert output_file.read_text(encoding="utf-8") == "tier=full\n"
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        assert "full" in lines[0]
+        assert "unexpected transport crash" in lines[0]
 
     @pytest.mark.parametrize(
         ("event_name", "ref", "docs_only", "expected_tier"),
