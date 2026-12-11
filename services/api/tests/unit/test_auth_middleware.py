@@ -615,6 +615,66 @@ class TestTrustedProxyAndSchemeDetection:
         )
         assert client_ip_from_request(malformed) == "10.0.0.2"
 
+    @pytest.mark.parametrize(
+        ("method", "path", "expected_target"),
+        [
+            ("GET", "/api/v1/info/", "/api/v1/info"),
+            ("PATCH", "/api/v1/station/", "/api/v1/station"),
+        ],
+    )
+    @pytest.mark.parametrize("forwarded_proto", ["http", "https"])
+    async def test_trailing_slash_redirects_honor_trusted_forwarded_proto_for_both_schemes(
+        self,
+        tmp_path: Path,
+        method: str,
+        path: str,
+        expected_target: str,
+        forwarded_proto: str,
+    ) -> None:
+        """Trailing-slash redirects use the trusted proxy scheme for HTTP and HTTPS (M-1, B2)."""
+        reader = create_station_engine(tmp_path / "redir.db", read_only=True)
+        try:
+            trusted_app = create_app(
+                ApiSettings(API_WRITES_ENABLED=False, API_TRUSTED_PROXIES="127.0.0.1"),
+                engine=reader,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=trusted_app),
+                base_url="http://station.example",
+                follow_redirects=False,
+            ) as client:
+                resp = await client.request(
+                    method,
+                    path,
+                    headers={"X-Forwarded-Proto": forwarded_proto},
+                )
+            assert resp.status_code == 307
+            assert resp.headers["location"] == (
+                f"{forwarded_proto}://station.example{expected_target}"
+            )
+
+            # Untrusted peer must NEVER upgrade redirect scheme via spoofed X-Forwarded-Proto.
+            untrusted_app = create_app(
+                ApiSettings(API_WRITES_ENABLED=False, API_TRUSTED_PROXIES=""),
+                engine=reader,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=untrusted_app),
+                base_url="http://station.example",
+                follow_redirects=False,
+            ) as client:
+                resp_untrusted = await client.request(
+                    method,
+                    path,
+                    headers={"X-Forwarded-Proto": forwarded_proto},
+                )
+            assert resp_untrusted.status_code == 307
+            assert resp_untrusted.headers["location"] == (
+                f"http://station.example{expected_target}"
+            )
+        finally:
+            await reader.dispose()
+
 
 @pytest.mark.unit
 class TestCookieHelpers:
