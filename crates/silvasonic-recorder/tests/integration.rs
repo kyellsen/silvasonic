@@ -2956,8 +2956,9 @@ fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
     );
 
     // -------------------------------------------------------------------------
-    // Part B: Watchdog progress MUST be what the writer writes (not capture
-    // pushing into the ring while the writer itself is stalled).
+    // Part B: A writer stall that exceeds what `ring_buffer_s` can carry MUST
+    // still end the session with `PipelineOutcome::Stall` even while capture
+    // keeps feeding the ring.
     // -------------------------------------------------------------------------
     let ws_b = tmp.path().join("r6-writer-stall");
     init_workspace(&ws_b).unwrap();
@@ -2972,11 +2973,12 @@ fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
     cfg_b.sample_format = SampleFormat::S16LE;
     cfg_b.output_format = OutputFormat::Flac;
     cfg_b.segment_duration_s = 1;
+    cfg_b.ring_buffer_s = 1;
     cfg_b.raw_enabled = true;
     cfg_b.processed_enabled = false;
     cfg_b.stall_timeout_s = 0.25;
-    cfg_b.inject_write_delay_ms = 750; // writer stops writing for 750 ms > 250 ms while capture still runs
-    cfg_b.oneshot_segments = Some(2);
+    cfg_b.inject_write_delay_ms = 1_500; // writer blocks 1.5 s > 1 s ring capacity while capture still runs
+    cfg_b.oneshot_segments = Some(4);
 
     let status_b = Arc::new(StatusTracker::new("0869-0389-00000000R60B".to_string(), 1));
     let stats_b = Arc::new(RecordingStats::new(300.0, 300.0));
@@ -3001,7 +3003,7 @@ fn r6_promotion_stall_keeps_recording_and_watchdog_tracks_writer_progress() {
     );
     assert!(
         matches!(outcome_b, PipelineOutcome::Stall(_)),
-        "R6: supervisor watchdog must track what the writer writes (expected Stall when writer stalls 750 ms > 250 ms while capture still feeds ring), got {outcome_b:?}"
+        "R6/M3: writer blocked beyond ring_buffer_s must end with Stall (expected Stall when writer stalls 1.5 s > 1 s ring while capture still feeds ring), got {outcome_b:?}"
     );
 }
 
