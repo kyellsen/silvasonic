@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -559,3 +560,91 @@ class TestRecorderConfigStore:
 
         # Nothing written outside config_dir
         assert list(tmp_path.rglob("*.json")) == []
+
+    def test_failed_write_of_one_microphone_still_removes_a_disabled_one(
+        self, tmp_path: Path
+    ) -> None:
+        """Disk full on mic B write must still remove disabled mic A's config file (Finding 2)."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg_a = build_recorder_config(
+            _make_mic("0869-0389-00000000AAAA", workspace_name="mic-a", usb_serial="00000000AAAA"),
+            _make_profile(),
+        )
+        cfg_b = build_recorder_config(
+            _make_mic("0869-0389-00000000BBBB", workspace_name="mic-b", usb_serial="00000000BBBB"),
+            _make_profile(),
+        )
+        store.sync([cfg_a])
+
+        with patch(
+            "silvasonic.controller.recorder_config.tempfile.NamedTemporaryFile",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            result = store.sync([cfg_b])
+
+        assert not (config_dir / f"{cfg_a.instance_id}.json").exists()
+        assert result.removed == {cfg_a.instance_id}
+        assert result.failed == {cfg_b.instance_id}
+
+    def test_failed_write_of_one_microphone_still_writes_the_other(self, tmp_path: Path) -> None:
+        """An I/O error writing mic A must not stop mic B's config file from being written."""
+        config_dir = tmp_path / "config" / "recorder"
+        config_dir.mkdir(parents=True)
+        store = RecorderConfigStore(config_dir)
+        cfg_a = build_recorder_config(
+            _make_mic("0869-0389-00000000AAAA", workspace_name="mic-a", usb_serial="00000000AAAA"),
+            _make_profile(),
+        )
+        cfg_b = build_recorder_config(
+            _make_mic("0869-0389-00000000BBBB", workspace_name="mic-b", usb_serial="00000000BBBB"),
+            _make_profile(),
+        )
+
+        real_replace = os.replace
+
+        def fail_only_a(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            if cfg_a.instance_id in str(dst):
+                raise OSError(errno.EIO, "Input/output error")
+            real_replace(src, dst)
+
+        with patch("silvasonic.controller.recorder_config.os.replace", side_effect=fail_only_a):
+            result = store.sync([cfg_a, cfg_b])
+
+        assert (config_dir / f"{cfg_b.instance_id}.json").is_file()
+        assert not (config_dir / f"{cfg_a.instance_id}.json").exists()
+        assert result.written == {cfg_b.instance_id}
+        assert result.failed == {cfg_a.instance_id}
+
+    def test_revision_rises_after_removal_and_controller_restart(self, tmp_path: Path) -> None:
+        """Revision must keep rising after disable/removal and a Controller restart (Finding 4)."""
+        config_dir = tmp_path / "config" / "recorder"
+        mic = _make_mic("0869-0389-00000000AAAA", workspace_name="mic-a", usb_serial="00000000AAAA")
+        store = RecorderConfigStore(config_dir)
+        store.sync([build_recorder_config(mic, _make_profile(gain_db=0.0))])
+        store.sync([build_recorder_config(mic, _make_profile(gain_db=6.0))])
+        store.sync([])
+
+        # Fresh store simulates Controller restart after the file was removed.
+        RecorderConfigStore(config_dir).sync(
+            [build_recorder_config(mic, _make_profile(gain_db=12.0))]
+        )
+        doc = RecorderConfig.model_validate_json(
+            (config_dir / f"{mic.hardware_id}.json").read_text(encoding="utf-8")
+        )
+        assert doc.revision > 2
+
+    def test_sync_cleans_up_stale_tmp_files_from_power_loss(self, tmp_path: Path) -> None:
+        """Stale .*.tmp files left by power loss are cleaned up during sync (Finding 8)."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+        store.sync([cfg])
+
+        stale_tmp = config_dir / f".{cfg.instance_id}.crash123.tmp"
+        stale_tmp.write_text("partial-write", encoding="utf-8")
+
+        store.sync([cfg])
+
+        assert not stale_tmp.exists()
+        assert (config_dir / f"{cfg.instance_id}.json").is_file()

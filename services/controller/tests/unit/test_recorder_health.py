@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore, build_recorder_config
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
@@ -237,17 +239,48 @@ class TestRecorderHealthMonitor:
 
 
 class _StaticRecorders(MicrophoneStateEvaluator):
-    def __init__(self, configs: list[RecorderConfig]) -> None:
+    def __init__(
+        self,
+        configs: list[RecorderConfig],
+        *,
+        failed_ids: frozenset[str] = frozenset(),
+    ) -> None:
         super().__init__()
         self._configs = configs
+        self._failed_ids = failed_ids
 
     async def evaluate(self, session: Any) -> list[RecorderConfig]:
+        self.failed_hardware_ids = self._failed_ids
         return list(self._configs)
 
 
 class _NoWorkers(SystemWorkerEvaluator):
     async def evaluate(self, session: Any) -> list[Any]:
         return []
+
+
+class _StaticWorkers(SystemWorkerEvaluator):
+    def __init__(self, specs: list[Tier2ServiceSpec]) -> None:
+        self._specs = specs
+
+    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+        return list(self._specs)
+
+
+def _worker_spec(name: str = "silvasonic-birdnet", service: str = "birdnet") -> Tier2ServiceSpec:
+    return Tier2ServiceSpec(
+        image=f"localhost/silvasonic_{service}:latest",
+        name=name,
+        network="silvasonic-net",
+        labels={
+            "io.silvasonic.owner": "controller",
+            "io.silvasonic.service": service,
+            "io.silvasonic.device_id": service,
+        },
+        memory_limit="512m",
+        cpu_limit=1.0,
+        oom_score_adj=500,
+    )
 
 
 @pytest.mark.unit
@@ -373,3 +406,169 @@ class TestReconcilerNeverCallsPodmanForRecorder:
             assert "1 recording" in rec_comp2["details"]
             mgr.stop_and_remove.assert_not_called()
             redis.get.assert_not_called()
+
+    async def test_reconciler_still_syncs_workers_when_config_store_raises(
+        self, tmp_path: Path
+    ) -> None:
+        """An unexpected config-store error must not abort worker reconciliation (Finding 2)."""
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        worker = _worker_spec()
+
+        failing_store = MagicMock(spec=RecorderConfigStore)
+        failing_store.sync.side_effect = OSError(errno.ENOSPC, "No space left on device")
+
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([]),
+            sys_evaluator=_StaticWorkers([worker]),
+            recorder_config_store=failing_store,
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+
+        mgr.sync_state.assert_called_once_with([worker], [])
+        rec_comp = health.get_status()["components"]["recorders"]
+        assert rec_comp["healthy"] is False
+        assert "No space left on device" in rec_comp["details"]
+
+    async def test_recorders_health_is_unhealthy_when_config_write_fails_for_a_microphone(
+        self, tmp_path: Path
+    ) -> None:
+        """A failed config write marks recorders unhealthy while still syncing workers."""
+        config_dir = tmp_path / "config" / "recorder"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        mic = Microphone(
+            hardware_id=INSTANCE_A,
+            name="UltraMic",
+            serial_number="00000000CAFE",
+            model="UltraMic",
+            connection_state="connected",
+            enrollment_state="enrolled",
+            enabled=True,
+            profile_slug="ultramic_384_evo",
+            workspace_name="ultramic-384-evo-cafe",
+            hardware={
+                "usb_vendor_id": "0869",
+                "usb_product_id": "0389",
+                "usb_serial": "00000000CAFE",
+                "alsa_device": "hw:2,0",
+            },
+        )
+        profile_v1 = MicProfileDB(
+            slug="ultramic_384_evo",
+            name="UltraMic",
+            config={"audio": {"sample_rate_hz": 48_000}, "processing": {"gain_db": 0.0}},
+        )
+        profile_v2 = MicProfileDB(
+            slug="ultramic_384_evo",
+            name="UltraMic",
+            config={"audio": {"sample_rate_hz": 48_000}, "processing": {"gain_db": 18.0}},
+        )
+        store = RecorderConfigStore(config_dir)
+        store.sync([build_recorder_config(mic, profile_v1)])
+        _write_status(
+            runtime_dir,
+            INSTANCE_A,
+            _status_payload(INSTANCE_A),
+            mtime_s=os.path.getmtime(config_dir / f"{INSTANCE_A}.json"),
+        )
+
+        worker = _worker_spec()
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([build_recorder_config(mic, profile_v2)]),
+            sys_evaluator=_StaticWorkers([worker]),
+            recorder_config_store=store,
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+            patch(
+                "silvasonic.controller.recorder_config.tempfile.NamedTemporaryFile",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+
+        mgr.sync_state.assert_called_once_with([worker], [])
+        rec_comp = health.get_status()["components"]["recorders"]
+        assert rec_comp["healthy"] is False
+        assert INSTANCE_A in rec_comp["details"]
+
+    async def test_recorders_health_is_unhealthy_when_evaluator_has_failed_hardware_ids(
+        self, tmp_path: Path
+    ) -> None:
+        """An enabled microphone whose config could not be built must mark recorders unhealthy."""
+        config_dir = tmp_path / "config" / "recorder"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([], failed_ids=frozenset({INSTANCE_A})),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+
+        rec_comp = health.get_status()["components"]["recorders"]
+        assert rec_comp["healthy"] is False
+        assert INSTANCE_A in rec_comp["details"]
