@@ -12,6 +12,7 @@ Standard library only; compatible with Python 3.11 and newer.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -38,7 +39,13 @@ DEFAULT_STATE_FILENAME: str = "state.json"
 
 _WIFI_CONNECTION_TYPES: frozenset[str] = frozenset({"802-11-wireless", "wifi"})
 _ALLOWED_INFRASTRUCTURE_MODES: frozenset[str] = frozenset({"infrastructure", "", "--"})
-_STATE_READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError)
+_STATE_READ_ERRORS = (
+    OSError,
+    UnicodeDecodeError,
+    json.JSONDecodeError,
+    ValueError,
+    RecursionError,
+)
 
 
 @dataclass(frozen=True)
@@ -330,18 +337,23 @@ def _clear_all_grace(state: WatchdogState) -> WatchdogState:
 
 def _persist_cleared_grace(
     state_path: Path,
+    emit: Callable[[str], None],
     loaded: WatchdogState | None = None,
     *,
     was_corrupt: bool = False,
 ) -> None:
     """Clear ``first_seen_down`` on disk after a tick that could not query NetworkManager."""
     if loaded is None:
-        if not state_path.exists():
+        try:
+            exists = state_path.exists()
+        except OSError:
+            return
+        if not exists:
             return
         loaded, was_corrupt = load_state(state_path)
     cleared = _clear_all_grace(loaded)
     if was_corrupt or cleared != loaded:
-        save_state(state_path, cleared)
+        save_state(state_path, cleared, emit)
 
 
 def _is_connected_state(state: str) -> bool:
@@ -541,10 +553,13 @@ def _parse_non_negative_int(value: object) -> tuple[bool, int]:
 
 def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
     """Load watchdog state JSON; return ``(WatchdogState(), was_corrupt)`` on bad files."""
-    if not state_path.exists():
-        return WatchdogState(), False
     try:
         raw_text = state_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return WatchdogState(), False
+    except _STATE_READ_ERRORS:
+        return WatchdogState(), True
+    try:
         payload = json.loads(raw_text)
     except _STATE_READ_ERRORS:
         return WatchdogState(), True
@@ -585,9 +600,12 @@ def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
     return WatchdogState(devices=devices), False
 
 
-def save_state(state_path: Path, state: WatchdogState) -> None:
-    """Write watchdog state JSON atomically into ``state_path``."""
-    state_path.parent.mkdir(parents=True, exist_ok=True)
+def save_state(
+    state_path: Path,
+    state: WatchdogState,
+    emit: Callable[[str], None] | None = None,
+) -> bool:
+    """Write watchdog state JSON atomically; return False without raising on I/O errors."""
     serialized = {
         "version": STATE_VERSION,
         "devices": {
@@ -603,8 +621,19 @@ def save_state(state_path: Path, state: WatchdogState) -> None:
         },
     }
     tmp_path = state_path.with_name(f".{state_path.name}.tmp.{os.getpid()}")
-    tmp_path.write_text(json.dumps(serialized, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp_path, state_path)
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(
+            json.dumps(serialized, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp_path, state_path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        if emit is not None:
+            emit(f"event=state_write_error detail={sanitize_stderr(str(exc), ())}")
+        return False
+    return True
 
 
 def run_nmcli(cmd: Sequence[str], timeout: float) -> CommandResult:
@@ -616,6 +645,8 @@ def run_nmcli(cmd: Sequence[str], timeout: float) -> CommandResult:
         list(cmd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
         env=env,
@@ -692,7 +723,7 @@ def run_tick(
         emit,
     )
     if radio_res is None:
-        _persist_cleared_grace(state_path)
+        _persist_cleared_grace(state_path, emit)
         return 0
     wifi_radio_enabled = parse_radio_status(radio_res.stdout)
 
@@ -703,7 +734,7 @@ def run_tick(
         emit,
     )
     if device_res is None:
-        _persist_cleared_grace(state_path)
+        _persist_cleared_grace(state_path, emit)
         return 0
     devices = parse_wifi_devices(device_res.stdout)
     loaded_state, state_was_corrupt = load_state(state_path)
@@ -714,7 +745,7 @@ def run_tick(
         }
         cleared_state = WatchdogState(devices=cleared_devices)
         if state_was_corrupt or cleared_state != loaded_state:
-            save_state(state_path, cleared_state)
+            save_state(state_path, cleared_state, emit)
         emit("event=skip reason=no_wifi_device")
         return 0
 
@@ -737,7 +768,7 @@ def run_tick(
             emit,
         )
         if conn_res is None:
-            _persist_cleared_grace(state_path, loaded_state, was_corrupt=state_was_corrupt)
+            _persist_cleared_grace(state_path, emit, loaded_state, was_corrupt=state_was_corrupt)
             return 0
         summaries, names = parse_connection_summaries(conn_res.stdout)
         sensitive_names.extend(names)
@@ -767,7 +798,9 @@ def run_tick(
                     allow_nonzero=True,
                 )
                 if detail_res is None:
-                    _persist_cleared_grace(state_path, loaded_state, was_corrupt=state_was_corrupt)
+                    _persist_cleared_grace(
+                        state_path, emit, loaded_state, was_corrupt=state_was_corrupt
+                    )
                     return 0
                 if detail_res.returncode == 0:
                     mode, iface, ssid = parse_profile_details(detail_res.stdout)
@@ -842,7 +875,7 @@ def run_tick(
                 pre_state = record_partial_progress(
                     current_state, action.device, [*tried_this_tick, uuid]
                 )
-            save_state(state_path, pre_state)
+            save_state(state_path, pre_state, emit)
             state_saved = True
 
             emit(f"event=attempt device={action.device} uuid={uuid}")
@@ -861,12 +894,12 @@ def run_tick(
                 up_res = nmcli_runner(cmd, NMCLI_UP_TIMEOUT_S)
             except FileNotFoundError:
                 emit("event=skip reason=nmcli_missing")
-                save_state(state_path, _clear_all_grace(current_state))
+                save_state(state_path, _clear_all_grace(current_state), emit)
                 return 0
             except OSError as exc:
                 detail = sanitize_stderr(str(exc), sensitive_names)
                 emit(f"event=skip reason=nmcli_unusable cmd=connection_up detail={detail}")
-                save_state(state_path, _clear_all_grace(current_state))
+                save_state(state_path, _clear_all_grace(current_state), emit)
                 return 0
             except subprocess.TimeoutExpired:
                 emit(
@@ -881,7 +914,7 @@ def run_tick(
                 break
             if _is_nm_not_running(up_res):
                 emit("event=skip reason=networkmanager_not_running")
-                save_state(state_path, _clear_all_grace(current_state))
+                save_state(state_path, _clear_all_grace(current_state), emit)
                 return 0
             detail = sanitize_stderr(up_res.stderr, sensitive_names)
             emit(
@@ -896,19 +929,19 @@ def run_tick(
             )
             for line in outcome_logs:
                 emit(line)
-            save_state(state_path, current_state)
+            save_state(state_path, current_state, emit)
             state_saved = True
         else:
             if tried_this_tick:
                 current_state = record_partial_progress(
                     current_state, action.device, tried_this_tick
                 )
-                save_state(state_path, current_state)
+                save_state(state_path, current_state, emit)
                 state_saved = True
             break
 
     if not state_saved and (state_was_corrupt or current_state != loaded_state):
-        save_state(state_path, current_state)
+        save_state(state_path, current_state, emit)
     return 0
 
 
