@@ -28,10 +28,12 @@ Implements the nine sign-in, session, password and API token operations:
 
 from __future__ import annotations
 
+import contextlib
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -48,6 +50,7 @@ from silvasonic.api.auth.crypto import (
 )
 from silvasonic.api.auth.deps import (
     DENIED_AUDIT_TARGET_MAX_LEN,
+    OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS,
     DeniedAuditLimiter,
     require_csrf,
     require_role,
@@ -81,12 +84,12 @@ from silvasonic.apikit.problems import ApiError, not_found
 from silvasonic.core.database.models.auth import ApiToken, AuthSession, TrustedDevice
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError
-from silvasonic.core.database.session import READ_SNAPSHOT
+from silvasonic.core.database.session import BUSY_TIMEOUT_MS, READ_SNAPSHOT
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import delete, event, select
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
 logger = structlog.get_logger()
@@ -167,15 +170,12 @@ class FailedAuthAuditLimiter:
 
 
 def get_failed_auth_audit_limiter(request: Request) -> FailedAuthAuditLimiter:
-    """Return the app-scoped :class:`FailedAuthAuditLimiter`, inheriting its monotonic clock."""
+    """Return the app-scoped :class:`FailedAuthAuditLimiter`, honoring ``monotonic_clock``."""
     limiter: FailedAuthAuditLimiter | None = getattr(
         request.app.state, "failed_auth_audit_limiter", None
     )
     if limiter is None:
         clock: Callable[[], float] | None = getattr(request.app.state, "monotonic_clock", None)
-        if clock is None:
-            denied_limiter = getattr(request.app.state, "denied_audit_limiter", None)
-            clock = getattr(denied_limiter, "_monotonic", None)
         limiter = FailedAuthAuditLimiter(monotonic=clock or time.monotonic)
         request.app.state.failed_auth_audit_limiter = limiter
     return limiter
@@ -256,6 +256,45 @@ async def record_failed_auth_audit(
     return True
 
 
+@asynccontextmanager
+async def _opportunistic_auth_write(
+    auth_writers: async_sessionmaker[AsyncSession],
+    *,
+    busy_timeout_ms: int = OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS,
+) -> AsyncGenerator[AsyncSession]:
+    """Run one best-effort route-level 403 audit write with a short SQLite ``busy_timeout``."""
+    bind = auth_writers.kw.get("bind")
+    if not isinstance(bind, AsyncEngine):
+        async with write(auth_writers) as session:
+            yield session
+        return
+    try:
+        async with bind.connect() as conn:
+            raw = await conn.get_raw_connection()
+            dbapi = raw.driver_connection
+            if dbapi is not None:
+                cursor = await dbapi.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+                await cursor.close()
+            try:
+                async with auth_writers(bind=conn) as session, session.begin():
+                    yield session
+            finally:
+                if dbapi is not None:
+                    with contextlib.suppress(Exception):
+                        restore_cursor = await dbapi.execute(
+                            f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}"
+                        )
+                        await restore_cursor.close()
+    except OperationalError as error:
+        if "locked" not in str(error.orig) and "busy" not in str(error.orig):
+            raise
+        raise ApiError(
+            503,
+            "database_busy",
+            "The station database stayed locked; try again.",
+        ) from error
+
+
 async def _record_route_denied_audit(
     request: Request,
     principal: Principal,
@@ -287,7 +326,7 @@ async def _record_route_denied_audit(
         else raw_target
     )
     try:
-        async with write(auth_writers) as db:
+        async with _opportunistic_auth_write(auth_writers) as db:
             record_audit(
                 db,
                 actor_type=principal.actor_type,

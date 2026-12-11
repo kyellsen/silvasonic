@@ -179,6 +179,7 @@ async def _auth_env(
         monotonic=active_clock.monotonic,
     )
     app.state.utc_clock = active_clock.utc
+    app.state.monotonic_clock = active_clock.monotonic
     try:
         yield _AuthEnv(
             db_path=db_path,
