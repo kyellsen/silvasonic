@@ -520,16 +520,17 @@ class TestAuthContractAlignment:
         assert dumped["owner_id"] is None
         assert dumped["scopes"] == ["read"]
 
-        default_owner = v1.ApiToken(
-            id=uuid.UUID(int=2),
-            name="fleet-agent",
-            role="viewer",
-            token_prefix="sst_0002",
-            scopes=["read"],
-            created_at=now,
-        )
-        assert default_owner.owner_id is None
-        assert json.loads(default_owner.model_dump_json())["owner_id"] is None
+        with pytest.raises(ValidationError):
+            v1.ApiToken.model_validate(
+                {
+                    "id": uuid.UUID(int=2),
+                    "name": "fleet-agent",
+                    "role": "viewer",
+                    "token_prefix": "sst_0002",
+                    "scopes": ["read"],
+                    "created_at": now,
+                }
+            )
 
     def test_openapi_auth_security_responses_and_problem_codes(self) -> None:
         """Session-only security, POST /setup error responses, and Problem.code examples match."""
