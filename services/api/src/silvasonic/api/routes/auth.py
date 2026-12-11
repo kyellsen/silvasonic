@@ -516,57 +516,68 @@ async def login(
 
     while True:
         retry_hash: str | None = None
-        async with write(auth_writers) as db:
-            db_user = await db.get(User, user_snapshot.id)
-            if db_user is None or not db_user.active:
-                break
-            if db_user.password_hash != expected_hash:
-                if allow_reverify_after_rehash and is_argon2id_hash(db_user.password_hash):
-                    retry_hash = db_user.password_hash
-                else:
+        try:
+            async with write(auth_writers) as db:
+                db_user = await db.get(User, user_snapshot.id)
+                if db_user is None or not db_user.active:
                     break
-            else:
-                if (
-                    rehashed_password is not None
-                    and db_user.password_hash == user_snapshot.password_hash
-                ):
-                    db_user.password_hash = rehashed_password
-                    db_user.updated_at = now
-                db_user.last_login_at = now
-                session_row, raw_session_token = create_session(
-                    db,
-                    db_user,
-                    auth_method="password",
-                    user_agent=user_agent,
-                    client_ip=client_ip,
-                    now=now,
-                )
-                if lease.trusted_device_used:
-                    if lease.trusted_device_hash is not None:
-                        await db.execute(
-                            delete(TrustedDevice).where(
-                                TrustedDevice.token_hash == lease.trusted_device_hash
-                            ),
-                            execution_options={"synchronize_session": False},
-                        )
+                if db_user.password_hash != expected_hash:
+                    if allow_reverify_after_rehash and is_argon2id_hash(db_user.password_hash):
+                        retry_hash = db_user.password_hash
+                    else:
+                        break
                 else:
-                    await record_throttle_success(db, lease, now=now)
-                _, device_cookie = await issue_trusted_device(db, db_user.id, now=now)
-                record_audit(
-                    db,
-                    actor_type="user",
-                    actor_id=str(db_user.id),
-                    actor_name=db_user.username,
-                    action="auth.login_succeeded",
-                    target_type="session",
-                    target_id=str(session_row.id),
-                    outcome="success",
-                    client_ip=client_ip,
-                    request_id=request_id,
-                    occurred_at=now,
-                )
-                committed_user = db_user
-                break
+                    if (
+                        rehashed_password is not None
+                        and db_user.password_hash == user_snapshot.password_hash
+                    ):
+                        db_user.password_hash = rehashed_password
+                        db_user.updated_at = now
+                    db_user.last_login_at = now
+                    session_row, raw_session_token = create_session(
+                        db,
+                        db_user,
+                        auth_method="password",
+                        user_agent=user_agent,
+                        client_ip=client_ip,
+                        now=now,
+                    )
+                    if lease.trusted_device_used:
+                        if lease.trusted_device_hash is not None:
+                            await db.execute(
+                                delete(TrustedDevice).where(
+                                    TrustedDevice.token_hash == lease.trusted_device_hash
+                                ),
+                                execution_options={"synchronize_session": False},
+                            )
+                    else:
+                        await record_throttle_success(db, lease, now=now)
+                    _, device_cookie = await issue_trusted_device(db, db_user.id, now=now)
+                    record_audit(
+                        db,
+                        actor_type="user",
+                        actor_id=str(db_user.id),
+                        actor_name=db_user.username,
+                        action="auth.login_succeeded",
+                        target_type="session",
+                        target_id=str(session_row.id),
+                        outcome="success",
+                        client_ip=client_ip,
+                        request_id=request_id,
+                        occurred_at=now,
+                    )
+                    committed_user = db_user
+                    break
+        except ApiError as exc:
+            if exc.status == 503:
+                try:
+                    await rollback_unjudged_throttle_lease(auth_writers, lease, now=now)
+                except (ApiError, SQLAlchemyError, SchemaVersionError) as rollback_exc:
+                    logger.warning(
+                        "auth.login_lease_rollback_failed",
+                        error=type(rollback_exc).__name__,
+                    )
+            raise
 
         if retry_hash is None:
             break
