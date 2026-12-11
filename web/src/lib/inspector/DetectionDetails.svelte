@@ -26,7 +26,6 @@ import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
-import { detectionClipFilename } from "#lib/timeline/audio.ts";
 import DownloadLink from "#lib/timeline/DownloadLink.svelte";
 import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 import { page } from "$app/state";
@@ -101,8 +100,6 @@ function play(): void {
           {downloader}
           key="clip"
           url={detection.clip_url}
-          id={detection.id}
-          fallbackName={detectionClipFilename(detection)}
           label={m.detection_download_clip()}
           class="w-full"
           testid="detection-download-clip"

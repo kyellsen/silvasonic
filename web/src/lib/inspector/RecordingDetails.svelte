@@ -25,12 +25,7 @@ import { recordingPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
-import {
-  audioGone,
-  audioOf,
-  downloadableStreams,
-  recordingDownloadFilename,
-} from "#lib/timeline/audio.ts";
+import { audioGone, audioOf, downloadableStreams } from "#lib/timeline/audio.ts";
 import DownloadLink from "#lib/timeline/DownloadLink.svelte";
 import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 
@@ -111,8 +106,6 @@ let analysis = $derived(
             {downloader}
             key={stream.kind}
             url={stream.url}
-            id={recording.id}
-            fallbackName={recordingDownloadFilename(recording, stream.kind, microphone)}
             label={stream.kind === "raw"
               ? m.recording_download_raw()
               : m.recording_download_processed()}
