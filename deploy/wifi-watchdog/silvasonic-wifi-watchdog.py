@@ -66,6 +66,7 @@ class ConnectionSummary:
     conn_type: str
     autoconnect: bool
     autoconnect_priority: int
+    active_device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ class WifiProfile:
     autoconnect_priority: int
     mode: str | None
     interface_name: str | None = None
+    active_device: str | None = None
 
 
 @dataclass(frozen=True)
@@ -192,9 +194,9 @@ def parse_connection_summaries(
         if not raw_line.strip():
             continue
         fields = parse_terse_line(raw_line)
-        if len(fields) != 5:
+        if len(fields) != 6:
             continue
-        name, uuid, conn_type, autoconnect_raw, priority_raw = fields
+        name, uuid, conn_type, autoconnect_raw, priority_raw, active_raw = fields
         if name:
             sensitive_names.append(name)
         uuid_clean = uuid.strip()
@@ -204,12 +206,15 @@ def parse_connection_summaries(
             priority = int(priority_raw.strip()) if priority_raw.strip() else 0
         except ValueError:
             priority = 0
+        active_clean = active_raw.strip()
+        active_device = None if active_clean in ("", "--") else active_clean
         summaries.append(
             ConnectionSummary(
                 uuid=uuid_clean,
                 conn_type=conn_type.strip(),
                 autoconnect=autoconnect_raw.strip().lower() == "yes",
                 autoconnect_priority=priority,
+                active_device=active_device,
             )
         )
     return tuple(summaries), tuple(sensitive_names)
@@ -266,6 +271,8 @@ def compute_backoff_seconds(failed_attempts: int) -> int:
 def eligible_profiles_for_device(
     profiles: Sequence[WifiProfile],
     device_name: str,
+    *,
+    excluded_uuids: frozenset[str] = frozenset(),
 ) -> list[WifiProfile]:
     """Select saved infrastructure autoconnect Wi-Fi profiles ordered by priority."""
     eligible = [
@@ -275,6 +282,8 @@ def eligible_profiles_for_device(
         and profile.autoconnect
         and profile.mode == "infrastructure"
         and (profile.interface_name is None or profile.interface_name == device_name)
+        and (profile.active_device is None or profile.active_device == device_name)
+        and profile.uuid not in excluded_uuids
     ]
     return sorted(eligible, key=lambda profile: (-profile.autoconnect_priority, profile.uuid))
 
@@ -318,6 +327,7 @@ def decide(
     new_devices: dict[str, DeviceState] = dict(state.devices)
     actions: list[ReconnectAction] = []
     logs: list[str] = []
+    claimed_uuids: set[str] = set()
 
     if not facts.wifi_radio_enabled:
         for dev in facts.devices:
@@ -381,7 +391,13 @@ def decide(
             new_devices[dev.name] = prev
             continue
 
-        chosen = tuple(profile.uuid for profile in candidates[:max_profiles_per_tick])
+        available = [profile for profile in candidates if profile.uuid not in claimed_uuids]
+        if not available:
+            new_devices[dev.name] = prev
+            continue
+
+        chosen = tuple(profile.uuid for profile in available[:max_profiles_per_tick])
+        claimed_uuids.update(chosen)
         actions.append(ReconnectAction(device=dev.name, profile_uuids=chosen))
         new_devices[dev.name] = prev
 
@@ -630,7 +646,7 @@ def run_tick(
                 "-e",
                 "yes",
                 "-f",
-                "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY",
+                "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,DEVICE",
                 "connection",
                 "show",
             ],
@@ -643,7 +659,11 @@ def run_tick(
         sensitive_names.extend(names)
 
         for summary in summaries:
-            if summary.conn_type in _WIFI_CONNECTION_TYPES and summary.autoconnect:
+            if (
+                summary.conn_type in _WIFI_CONNECTION_TYPES
+                and summary.autoconnect
+                and summary.active_device is None
+            ):
                 detail_res = _query_nmcli(
                     nmcli_runner,
                     [
@@ -676,6 +696,7 @@ def run_tick(
                         autoconnect_priority=summary.autoconnect_priority,
                         mode=mode,
                         interface_name=iface,
+                        active_device=summary.active_device,
                     )
                 )
             else:
@@ -687,6 +708,7 @@ def run_tick(
                         autoconnect_priority=summary.autoconnect_priority,
                         mode=None,
                         interface_name=None,
+                        active_device=summary.active_device,
                     )
                 )
 
