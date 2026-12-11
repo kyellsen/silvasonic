@@ -20,6 +20,7 @@ the header it answers ``428 precondition_required``, with another version's
 tag ``412 precondition_failed`` (:func:`require_match`).
 """
 
+import contextlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -28,13 +29,18 @@ from typing import Annotated, Any
 import structlog
 from fastapi import Depends, Request
 from silvasonic.apikit.problems import ApiError
+from silvasonic.core.database.session import BUSY_TIMEOUT_MS
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
 #: Seconds a client should wait before it retries a write on a busy database.
 RETRY_AFTER_S = 5
+
+#: Short SQLite ``busy_timeout`` (ms) for opportunistic auth writes (touches, 403 audit)
+#: so a busy writer never stalls read or ``403`` responses for the full 5 s default timeout.
+OPPORTUNISTIC_BUSY_TIMEOUT_MS = 50
 
 
 def writes_disabled() -> ApiError:
@@ -72,6 +78,51 @@ async def write(writers: async_sessionmaker[AsyncSession]) -> AsyncGenerator[Asy
             "database_busy",
             "The station database stayed locked; try again.",
             headers={"Retry-After": str(RETRY_AFTER_S)},
+        ) from error
+
+
+@asynccontextmanager
+async def opportunistic_write(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    busy_timeout_ms: int = OPPORTUNISTIC_BUSY_TIMEOUT_MS,
+) -> AsyncGenerator[AsyncSession]:
+    """Run one best-effort write with a short SQLite ``busy_timeout``.
+
+    Lowers ``PRAGMA busy_timeout`` on the checked-out driver connection before
+    ``BEGIN IMMEDIATE`` so a contending writer never stalls read or ``403``
+    responses for the full 5 s default timeout, and restores
+    :data:`BUSY_TIMEOUT_MS` before returning the connection to the pool.
+    """
+    bind = writers.kw.get("bind")
+    if not isinstance(bind, AsyncEngine):
+        async with write(writers) as session:
+            yield session
+        return
+    try:
+        async with bind.connect() as conn:
+            raw = await conn.get_raw_connection()
+            dbapi = raw.driver_connection
+            if dbapi is not None:
+                cursor = await dbapi.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+                await cursor.close()
+            try:
+                async with writers(bind=conn) as session, session.begin():
+                    yield session
+            finally:
+                if dbapi is not None:
+                    with contextlib.suppress(Exception):
+                        restore_cursor = await dbapi.execute(
+                            f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}"
+                        )
+                        await restore_cursor.close()
+    except OperationalError as error:
+        if "locked" not in str(error.orig) and "busy" not in str(error.orig):
+            raise
+        raise ApiError(
+            503,
+            "database_busy",
+            "The station database stayed locked; try again.",
         ) from error
 
 
