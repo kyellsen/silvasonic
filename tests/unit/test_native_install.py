@@ -3380,6 +3380,7 @@ class TestR2cReviewFixes:
                     ov[os.path.normpath(str(anc))] = (0, 0o755)
             return ov
 
+        assert inst_mod.__file__ is not None
         script_path = Path(inst_mod.__file__)
 
         # 1. Script root-staged, tarball owned by uid=1000 (mode 0o666) -> exit 3 before unpack.
