@@ -354,15 +354,10 @@ class TestAttestGuardsAndFlow:
         assert "403" in capsys.readouterr().err
 
     def test_run_full_pipeline_invokes_scripts_ci_py(self, tmp_path: Path) -> None:
-        done = _done(3)
-        with patch("attest.subprocess.run", return_value=done) as run:
-            code = attest.run_full_pipeline(cwd=tmp_path)
-        assert code == 3
-        run.assert_called_once_with(
-            [sys.executable, str(tmp_path / "scripts" / "ci.py")],
-            cwd=tmp_path,
-            check=False,
-        )
+        ci_script = tmp_path / "scripts" / "ci.py"
+        ci_script.parent.mkdir(parents=True)
+        ci_script.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+        assert attest.run_full_pipeline(cwd=tmp_path) == 3
 
     def test_default_pipeline_runner_invokes_run_full_pipeline(self, tmp_path: Path) -> None:
         repo, sha = _init_repo(tmp_path)

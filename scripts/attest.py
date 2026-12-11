@@ -15,12 +15,15 @@ Strictly relies on the Python Standard Library (no .venv required).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -163,13 +166,52 @@ def origin_owner_repo(remote: str = "origin", cwd: Path = PROJECT_ROOT) -> tuple
 
 
 def run_full_pipeline(cwd: Path = PROJECT_ROOT) -> int:
-    """Run the full CI pipeline exactly as ``just ci`` does and return its exit code."""
-    result = subprocess.run(
-        [sys.executable, str(cwd / "scripts" / "ci.py")],
-        cwd=cwd,
-        check=False,
+    """Run ``scripts/ci.py`` with clean interruption handling and return its exit code.
+
+    Keeps ``scripts/ci.py`` in the same process group, forwards ``SIGTERM`` to
+    it, and waits for it to finish its own stage and container cleanup on either
+    ``SIGTERM`` or ``SIGINT`` (Ctrl-C) instead of leaving it orphaned or sending
+    ``SIGKILL`` before ``memory_cap`` cleans up.
+    """
+    cmd = [sys.executable, str(cwd / "scripts" / "ci.py")]
+    is_main = threading.current_thread() is threading.main_thread()
+    proc: subprocess.Popen[bytes] | None = None
+    interrupted_by: int | None = None
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        nonlocal interrupted_by
+        if interrupted_by is None:
+            interrupted_by = signum
+        if signum == signal.SIGTERM and proc is not None and proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.send_signal(signal.SIGTERM)
+
+    previous = (
+        {sig: signal.signal(sig, _on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+        if is_main
+        else {}
     )
-    return result.returncode
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd)
+        if interrupted_by == signal.SIGTERM and proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.send_signal(signal.SIGTERM)
+        while True:
+            try:
+                returncode = proc.wait()
+                break
+            except KeyboardInterrupt:
+                if interrupted_by is None:
+                    interrupted_by = signal.SIGINT
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+    if returncode < 0:
+        return 128 + (-returncode)
+    if interrupted_by is not None and returncode == 0:
+        return 128 + interrupted_by
+    return returncode
 
 
 def post_commit_status(
