@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -489,6 +490,33 @@ class TestWifiWatchdogDecisions:
         assert len(decision.actions) == 1
         assert decision.state.devices["wlan0"].next_attempt_at is None
 
+    def test_impossible_future_first_seen_down_resets_outage(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        initial = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=9999.0,
+                    failed_attempts=3,
+                    next_attempt_at=500.0,
+                    last_success_at=50.0,
+                    reconnect_count=2,
+                )
+            }
+        )
+        decision = mod.decide(facts, initial, now=500.0)
+        assert decision.actions == ()
+        dev_after = decision.state.devices["wlan0"]
+        assert dev_after.first_seen_down == 500.0
+        assert dev_after.failed_attempts == 0
+        assert dev_after.next_attempt_at is None
+        assert dev_after.reconnect_count == 2
+        assert decision.logs == ("event=seen_down device=wlan0 grace_s=180",)
+
     def test_no_infrastructure_autoconnect_profile_does_nothing(self) -> None:
         mod = _load_watchdog()
         facts = mod.NetworkFacts(
@@ -789,7 +817,13 @@ class TestWifiWatchdogDecisions:
             dev_state = state.devices["wlan0"]
             assert dev_state.failed_attempts == attempt_idx
             assert dev_state.next_attempt_at == now + expected_delay
-            assert any(f"backoff_s={expected_delay}" in line for line in outcome_logs)
+            expected_until = datetime.fromtimestamp(
+                1700000000.0 + now + expected_delay, tz=UTC
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            assert outcome_logs == (
+                f"event=backoff device=wlan0 failed_attempts={attempt_idx} "
+                f"backoff_s={expected_delay} until={expected_until}",
+            )
 
             d_early = mod.decide(facts, state, now=now + expected_delay - 1.0)
             assert d_early.actions == ()
@@ -799,6 +833,20 @@ class TestWifiWatchdogDecisions:
 
         d_seventh = mod.decide(facts, state, now=now)
         assert len(d_seventh.actions) == 1
+
+        # Literal UTC check and monotonic fallback (wall_now=None).
+        _, wall_logs = mod.record_attempt_result(
+            mod.WatchdogState(), "wlan0", None, now=1000.0, wall_now=1700000000.0
+        )
+        assert wall_logs == (
+            "event=backoff device=wlan0 failed_attempts=1 backoff_s=120 until=2023-11-14T22:15:20Z",
+        )
+        _, mono_logs = mod.record_attempt_result(
+            mod.WatchdogState(), "wlan0", None, now=1000.0, wall_now=None
+        )
+        assert mono_logs == (
+            "event=backoff device=wlan0 failed_attempts=1 backoff_s=120 until=1120",
+        )
 
     def test_success_resets_outage_and_backoff_state(self) -> None:
         mod = _load_watchdog()
@@ -948,6 +996,214 @@ class TestWifiWatchdogDecisions:
         )
         assert len(logs_perm) == 1
         assert "nmcli_unusable" in logs_perm[0]
+
+        query_calls = 0
+
+        def nmcli_nonzero(_cmd: Sequence[str], _timeout: float) -> Any:
+            nonlocal query_calls
+            query_calls += 1
+            return mod.CommandResult(1, "", "Error: D-Bus failure\n")
+
+        logs_err: list[str] = []
+        assert mod.run_tick(state_file, nmcli_runner=nmcli_nonzero, emit=logs_err.append) == 0
+        assert query_calls == 1
+        assert len(logs_err) == 1
+        assert "reason=nmcli_error" in logs_err[0]
+        assert "cmd=radio" in logs_err[0]
+        assert "rc=1" in logs_err[0]
+
+    def test_run_tick_emits_seen_down_attempt_and_recovered_logs(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+            up_results={_UUID_1: (0, "")},
+        )
+        logs_t1: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs_t1.append,
+            )
+            == 0
+        )
+        assert logs_t1 == ["event=seen_down device=wlan0 grace_s=180"]
+
+        logs_t2: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 280.0,
+                wall_clock=lambda: 1700000280.0,
+                emit=logs_t2.append,
+            )
+            == 0
+        )
+        assert f"event=attempt device=wlan0 uuid={_UUID_1}" in logs_t2
+        assert f"event=success device=wlan0 uuid={_UUID_1} reconnects=1" in logs_t2
+
+        # Down again, then recovered on its own before grace elapses.
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 400.0,
+                wall_clock=lambda: 1700000400.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        fake.device_out = "wlan0:wifi:connected\n"
+        logs_t4: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 460.0,
+                wall_clock=lambda: 1700000460.0,
+                emit=logs_t4.append,
+            )
+            == 0
+        )
+        assert logs_t4 == ["event=recovered device=wlan0"]
+
+    def test_unreadable_profile_details_are_skipped_as_ineligible(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        # details={} causes _FakeNmcli to return rc=10 for `connection show uuid`.
+        fake = _FakeNmcli(
+            mod,
+            connections_out=f"Mystery:{_UUID_1}:802-11-wireless:yes:50:\n",
+            details={},
+        )
+        for now in (100.0, 300.0):
+            assert (
+                mod.run_tick(
+                    state_file,
+                    nmcli_runner=fake,
+                    clock=lambda t=now: t,
+                    wall_clock=lambda t=now: 1700000000.0 + t,
+                    emit=lambda _line: None,
+                )
+                == 0
+            )
+        assert [cmd for cmd, _ in fake.calls if "up" in cmd] == []
+
+    def test_timeout_on_first_profile_still_tries_second_profile(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        current_t = 100.0
+        base = _FakeNmcli(
+            mod,
+            connections_out=(
+                f"Primary:{_UUID_1}:802-11-wireless:yes:20:\n"
+                f"Backup:{_UUID_2}:802-11-wireless:yes:10:\n"
+            ),
+            details={
+                _UUID_1: "802-11-wireless.mode:infrastructure\n",
+                _UUID_2: "802-11-wireless.mode:infrastructure\n",
+            },
+            up_results={
+                _UUID_1: subprocess.TimeoutExpired(
+                    cmd=["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_1],
+                    timeout=50.0,
+                ),
+                _UUID_2: (0, ""),
+            },
+        )
+
+        def advancing_runner(cmd: Sequence[str], timeout: float) -> Any:
+            nonlocal current_t
+            if "up" in cmd:
+                current_t += 45.0
+            return base(cmd, timeout)
+
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=advancing_runner,
+                clock=lambda: current_t,
+                wall_clock=lambda: 1700000000.0 + current_t,
+                emit=logs.append,
+            )
+            == 0
+        )
+        current_t = 280.0
+        logs.clear()
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=advancing_runner,
+                clock=lambda: current_t,
+                wall_clock=lambda: 1700000000.0 + current_t,
+                emit=logs.append,
+            )
+            == 0
+        )
+        up_uuids = [cmd[cmd.index("uuid") + 1] for cmd, _ in base.calls if "up" in cmd]
+        assert up_uuids == [_UUID_1, _UUID_2]
+        assert any("rc=timeout" in line for line in logs)
+        assert any(f"event=success device=wlan0 uuid={_UUID_2}" in line for line in logs)
+        saved, was_corrupt = mod.load_state(state_file)
+        assert not was_corrupt
+        assert saved.devices["wlan0"].failed_attempts == 0
+        assert saved.devices["wlan0"].reconnect_count == 1
+
+    def test_two_disconnected_devices_both_attempted_in_one_tick(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            device_out="wlan0:wifi:disconnected\nwlan1:wifi:disconnected\n",
+            connections_out=(
+                f"NetZero:{_UUID_1}:802-11-wireless:yes:20:\n"
+                f"NetOne:{_UUID_2}:802-11-wireless:yes:10:\n"
+            ),
+            details={
+                _UUID_1: "802-11-wireless.mode:infrastructure\nconnection.interface-name:wlan0\n",
+                _UUID_2: "802-11-wireless.mode:infrastructure\nconnection.interface-name:wlan1\n",
+            },
+            up_results={_UUID_1: (0, ""), _UUID_2: (0, "")},
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        logs.clear()
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 280.0,
+                wall_clock=lambda: 1700000280.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        up_pairs = [
+            (cmd[cmd.index("ifname") + 1], cmd[cmd.index("uuid") + 1])
+            for cmd, _ in fake.calls
+            if "up" in cmd
+        ]
+        assert up_pairs == [("wlan0", _UUID_1), ("wlan1", _UUID_2)]
+        saved, was_corrupt = mod.load_state(state_file)
+        assert not was_corrupt
+        assert saved.devices["wlan0"].reconnect_count == 1
+        assert saved.devices["wlan1"].reconnect_count == 1
 
     def test_grace_restarts_after_networkmanager_outage_while_preserving_backoff(
         self, tmp_path: Path
