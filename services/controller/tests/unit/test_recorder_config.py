@@ -234,11 +234,10 @@ class TestBuildRecorderConfig:
         with pytest.raises((ValueError, ValidationError)):
             build_recorder_config(mic, profile)
 
-    def test_matches_device_identity_vectors_and_udev_identify_binary(self, tmp_path: Path) -> None:
-        """Controller config ``instance_id`` equals ``DeviceInfo.stable_device_id`` and udev."""
+    def test_matches_device_identity_vectors(self) -> None:
+        """Controller ``instance_id`` equals ``DeviceInfo.stable_device_id`` on all vectors."""
         doc = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
         profile = _make_profile()
-        binary = REPO_ROOT / "target" / "debug" / "silvasonic-recorder"
 
         for idx, case in enumerate(doc["vectors"]):
             vendor = case["usb_vendor_id"]
@@ -268,33 +267,6 @@ class TestBuildRecorderConfig:
                 )
                 cfg = build_recorder_config(mic, profile)
                 assert cfg.instance_id == case["expected_instance_id"], case["name"]
-
-                if binary.is_file():
-                    sysfs = tmp_path / f"sysfs-{idx}"
-                    devpath = _create_synthetic_sysfs_card(
-                        sysfs,
-                        card_index=idx,
-                        vendor_id=vendor,
-                        product_id=product,
-                        serial=serial,
-                        bus_path=bus_path,
-                    )
-                    proc = subprocess.run(
-                        [
-                            str(binary),
-                            "udev-identify",
-                            "--sysfs-root",
-                            str(sysfs),
-                            "--devpath",
-                            devpath,
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=5,
-                    )
-                    assert proc.returncode == 0, f"{case['name']}: {proc.stderr}"
-                    assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={cfg.instance_id}"
             elif vendor and product:
                 mic = _make_mic(
                     hardware_id=info.stable_device_id,
@@ -306,6 +278,68 @@ class TestBuildRecorderConfig:
                 )
                 with pytest.raises((ValueError, ValidationError)):
                     build_recorder_config(mic, profile)
+
+    def test_udev_identify_binary_matches_all_device_identity_vectors(self, tmp_path: Path) -> None:
+        """When built, ``udev-identify`` agrees with Controller on all device identity vectors."""
+        binary = REPO_ROOT / "target" / "debug" / "silvasonic-recorder"
+        if not binary.is_file():
+            pytest.skip("target/debug/silvasonic-recorder not built")
+
+        doc = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+        profile = _make_profile()
+        for idx, case in enumerate(doc["vectors"]):
+            if not case["expected_accepted"]:
+                continue
+            vendor = case["usb_vendor_id"]
+            product = case["usb_product_id"]
+            serial = case["usb_serial"] or None
+            bus_path = case["usb_bus_path"]
+
+            info = DeviceInfo(
+                alsa_card_index=idx,
+                alsa_name="Synthetic",
+                alsa_device=f"hw:{idx},0",
+                usb_vendor_id=vendor,
+                usb_product_id=product,
+                usb_serial=serial,
+                usb_bus_path=bus_path,
+            )
+            mic = _make_mic(
+                hardware_id=info.stable_device_id,
+                workspace_name=f"mic-{idx}",
+                usb_vendor_id=vendor,
+                usb_product_id=product,
+                usb_serial=serial,
+                usb_bus_path=bus_path,
+                alsa_device=info.alsa_device,
+            )
+            cfg = build_recorder_config(mic, profile)
+
+            sysfs = tmp_path / f"sysfs-{idx}"
+            devpath = _create_synthetic_sysfs_card(
+                sysfs,
+                card_index=idx,
+                vendor_id=vendor,
+                product_id=product,
+                serial=serial,
+                bus_path=bus_path,
+            )
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "udev-identify",
+                    "--sysfs-root",
+                    str(sysfs),
+                    "--devpath",
+                    devpath,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            assert proc.returncode == 0, f"{case['name']}: {proc.stderr}"
+            assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={cfg.instance_id}"
 
 
 @pytest.mark.unit

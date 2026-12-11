@@ -235,3 +235,123 @@ class TestRecorderSegmentIntegrity:
         for earlier, later in itertools.pairwise(stamps):
             gap = (later - earlier).total_seconds()
             assert SEGMENT_S - 1 <= gap <= SEGMENT_S + 1, f"start times {earlier} -> {later}"
+
+
+@pytest.mark.system
+class TestRecorderBinaryContracts:
+    """Mandatory system-tier binary checks after ``Build Recorder`` (never silent)."""
+
+    def test_udev_identify_matches_controller_on_all_device_identity_vectors(
+        self, tmp_path: Path
+    ) -> None:
+        """``silvasonic-recorder udev-identify`` matches ``DeviceInfo.stable_device_id``."""
+        from silvasonic.controller.device_scanner import DeviceInfo
+        from silvasonic.test_utils.recorder_binary import (
+            create_test_sysfs_usb_card,
+            require_recorder_binary,
+        )
+
+        binary = require_recorder_binary()
+        repo_root = Path(__file__).resolve().parents[2]
+        vectors = json.loads(
+            (
+                repo_root
+                / "contracts"
+                / "recorder-config"
+                / "examples"
+                / "device_identity_vectors.json"
+            ).read_text(encoding="utf-8")
+        )["vectors"]
+
+        for idx, case in enumerate(vectors):
+            if not case["expected_accepted"]:
+                continue
+            vendor = case["usb_vendor_id"]
+            product = case["usb_product_id"]
+            serial = case["usb_serial"] or None
+            bus_path = case["usb_bus_path"]
+
+            info = DeviceInfo(
+                alsa_card_index=idx,
+                alsa_name="Synthetic",
+                alsa_device=f"hw:{idx},0",
+                usb_vendor_id=vendor,
+                usb_product_id=product,
+                usb_serial=serial,
+                usb_bus_path=bus_path,
+            )
+            sysfs = tmp_path / f"sysfs-{idx}"
+            create_test_sysfs_usb_card(
+                sysfs,
+                card_index=idx,
+                vendor_id=vendor,
+                product_id=product,
+                serial=serial,
+                bus_path=bus_path,
+            )
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "udev-identify",
+                    "--sysfs-root",
+                    str(sysfs),
+                    "--devpath",
+                    f"/class/sound/card{idx}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            assert proc.returncode == 0, f"{case['name']}: {proc.stderr}"
+            assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={info.stable_device_id}"
+
+    def test_check_config_accepts_every_shipped_profile(self, tmp_path: Path) -> None:
+        """``silvasonic-recorder check-config`` accepts every shipped YAML profile."""
+        import yaml
+        from silvasonic.controller.recorder_config import build_recorder_config
+        from silvasonic.core.database.models.profiles import MicrophoneProfile
+        from silvasonic.core.database.models.system import Microphone
+        from silvasonic.test_utils.recorder_binary import require_recorder_binary
+
+        binary = require_recorder_binary()
+        repo_root = Path(__file__).resolve().parents[2]
+        profile_paths = sorted((repo_root / "config" / "profiles").glob("*.yml"))
+        assert profile_paths
+
+        for idx, profile_path in enumerate(profile_paths):
+            raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+            audio = raw.get("audio", {})
+            match = audio.get("match") or {}
+            vendor = match.get("usb_vendor_id") or "0869"
+            product = match.get("usb_product_id") or f"{idx:04x}"
+            serial = f"PROF{idx:04d}"
+            mic = Microphone(
+                hardware_id=f"{vendor}-{product}-{serial}",
+                name=raw["name"],
+                serial_number=serial,
+                model=raw["model"],
+                connection_state="connected",
+                enrollment_state="enrolled",
+                enabled=True,
+                profile_slug=raw["slug"],
+                workspace_name=f"{raw['slug'].replace('_', '-')}-test",
+                hardware={
+                    "usb_vendor_id": vendor,
+                    "usb_product_id": product,
+                    "usb_serial": serial,
+                    "alsa_device": f"hw:{idx},0",
+                },
+            )
+            profile = MicrophoneProfile(slug=raw["slug"], name=raw["name"], config=raw)
+            cfg = build_recorder_config(mic, profile)
+            cfg_file = tmp_path / f"{profile_path.stem}.json"
+            cfg_file.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+            proc = subprocess.run(
+                [str(binary), "check-config", "--instance", cfg.instance_id, str(cfg_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            assert proc.returncode == 0, f"{profile_path.name} rejected: {proc.stderr}"
