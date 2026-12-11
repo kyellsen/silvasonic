@@ -554,15 +554,27 @@ class AuthHttpMiddleware:
                         break
 
                 body_bytes = bytes(buffered)
-                replayed = False
+                replay_messages: list[Message] = []
+                if disconnected:
+                    if body_bytes:
+                        replay_messages.append(
+                            {"type": "http.request", "body": body_bytes, "more_body": True}
+                        )
+                    replay_messages.append({"type": "http.disconnect"})
+                else:
+                    replay_messages.append(
+                        {"type": "http.request", "body": body_bytes, "more_body": False}
+                    )
+                replay_index = 0
 
                 async def replay_receive() -> Message:
-                    nonlocal replayed
-                    if not replayed:
-                        replayed = True
-                        if disconnected and not body_bytes:
-                            return {"type": "http.disconnect"}
-                        return {"type": "http.request", "body": body_bytes, "more_body": False}
+                    nonlocal replay_index
+                    if replay_index < len(replay_messages):
+                        next_message = replay_messages[replay_index]
+                        replay_index += 1
+                        return next_message
+                    if disconnected:
+                        return {"type": "http.disconnect"}
                     return await receive()
 
                 next_receive = replay_receive
