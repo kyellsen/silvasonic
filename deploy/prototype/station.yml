@@ -1170,6 +1170,11 @@
             path: /usr/local/sbin/silvasonic-wifi-watchdog.py
           register: silvasonic_wifi_watchdog_installed_script
 
+        - name: Check whether the Wi-Fi watchdog runtime directory exists
+          ansible.builtin.stat:
+            path: /run/silvasonic-wifi-watchdog
+          register: silvasonic_wifi_watchdog_installed_runtime_dir
+
         - name: Stop and disable the Wi-Fi watchdog timer
           become: true
           ansible.builtin.systemd_service:
@@ -1207,6 +1212,13 @@
             path: /usr/local/sbin/silvasonic-wifi-watchdog.py
             state: absent
           when: silvasonic_wifi_watchdog_installed_script.stat.exists
+
+        - name: Remove the Wi-Fi watchdog runtime directory
+          become: true
+          ansible.builtin.file:
+            path: /run/silvasonic-wifi-watchdog
+            state: absent
+          when: silvasonic_wifi_watchdog_installed_runtime_dir.stat.exists
 
         - name: Reload systemd after removing the Wi-Fi watchdog units
           become: true

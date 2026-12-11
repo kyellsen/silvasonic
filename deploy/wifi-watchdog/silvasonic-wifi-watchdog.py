@@ -347,10 +347,14 @@ def decide(
     claimed_uuids: set[str] = set()
 
     if not facts.wifi_radio_enabled:
-        for dev in facts.devices:
-            if dev.name in new_devices:
-                new_devices[dev.name] = _reset_outage(new_devices[dev.name])
+        for dev_name in list(new_devices):
+            new_devices[dev_name] = _reset_outage(new_devices[dev_name])
         return Decision(actions=(), state=WatchdogState(devices=new_devices), logs=())
+
+    present_devices = {dev.name for dev in facts.devices}
+    for dev_name in list(new_devices):
+        if dev_name not in present_devices:
+            new_devices[dev_name] = _reset_outage(new_devices[dev_name])
 
     for dev in facts.devices:
         tracked = dev.name in new_devices
@@ -653,11 +657,17 @@ def run_tick(
     if device_res is None:
         return 0
     devices = parse_wifi_devices(device_res.stdout)
+    loaded_state, state_was_corrupt = load_state(state_path)
     if not devices:
+        cleared_devices = {
+            dev_name: _reset_outage(dev_state)
+            for dev_name, dev_state in loaded_state.devices.items()
+        }
+        cleared_state = WatchdogState(devices=cleared_devices)
+        if state_was_corrupt or cleared_state != loaded_state:
+            save_state(state_path, cleared_state)
         emit("event=skip reason=no_wifi_device")
         return 0
-
-    loaded_state, state_was_corrupt = load_state(state_path)
 
     profiles: list[WifiProfile] = []
     sensitive_names: list[str] = []
