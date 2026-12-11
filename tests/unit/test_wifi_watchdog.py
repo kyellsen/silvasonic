@@ -157,7 +157,7 @@ def _assert_allowed_commands(
                 "-e",
                 "yes",
                 "-f",
-                "802-11-wireless.mode,connection.interface-name",
+                "802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid",
                 "connection",
                 "show",
                 "uuid",
@@ -1013,23 +1013,88 @@ class TestWifiWatchdogDecisions:
         for name in _INVENTED_NAMES:
             assert name not in state_text
 
+    def test_redaction_handles_double_spaces_and_distinct_ssid(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        spaced_name = "Camp  North"
+        sanitized = mod.sanitize_stderr(
+            f"Error: Connection '{spaced_name}' failed to activate",
+            [spaced_name],
+        )
+        assert "Camp  North" not in sanitized
+        assert "Camp North" not in sanitized
+        assert "<redacted>" in sanitized
+
+        # Profile name differs from 802-11-wireless.ssid; both must be redacted from stderr.
+        profile_alias = "StationAlias"
+        distinct_ssid = "Hidden:Meadow  5G"
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            connections_out=f"{profile_alias}:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={
+                _UUID_1: (
+                    "802-11-wireless.mode:infrastructure\n"
+                    "connection.interface-name:--\n"
+                    f"802-11-wireless.ssid:{_escape_terse(distinct_ssid)}\n"
+                )
+            },
+            up_results={
+                _UUID_1: (
+                    4,
+                    f"Error: No network with SSID '{distinct_ssid}' for '{profile_alias}'.",
+                )
+            },
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 300.0,
+                wall_clock=lambda: 1700000300.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert any("event=failure" in line for line in logs)
+        for line in logs:
+            assert profile_alias not in line
+            assert distinct_ssid not in line
+            assert "Hidden:Meadow 5G" not in line
+
     def test_profile_detail_parsing_handles_blank_as_infrastructure_and_rejects_missing(
         self,
     ) -> None:
         mod = _load_watchdog()
         assert mod.parse_profile_details(
-            "802-11-wireless.mode:infrastructure\nconnection.interface-name:wlan0\n"
-        ) == ("infrastructure", "wlan0")
+            "802-11-wireless.mode:infrastructure\n"
+            "connection.interface-name:wlan0\n"
+            "802-11-wireless.ssid:Birch\\:Net\n"
+        ) == ("infrastructure", "wlan0", "Birch:Net")
         assert mod.parse_profile_details(
             "802-11-wireless.mode:\nconnection.interface-name:--\n"
-        ) == ("infrastructure", None)
+        ) == ("infrastructure", None, None)
         assert mod.parse_profile_details(
-            "802-11-wireless.mode:--\nconnection.interface-name:\n"
-        ) == ("infrastructure", None)
+            "802-11-wireless.mode:--\nconnection.interface-name:\n802-11-wireless.ssid:--\n"
+        ) == ("infrastructure", None, None)
         assert mod.parse_profile_details(
             "802-11-wireless.mode:ap\nconnection.interface-name:wlan0\n"
-        ) == ("ap", "wlan0")
-        assert mod.parse_profile_details("connection.interface-name:wlan0\n") == (None, "wlan0")
+        ) == ("ap", "wlan0", None)
+        assert mod.parse_profile_details("connection.interface-name:wlan0\n") == (
+            None,
+            "wlan0",
+            None,
+        )
 
     def test_runtime_directory_and_grace_resolution(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
