@@ -7,6 +7,7 @@ import AudioLines from "@lucide/svelte/icons/audio-lines";
 import Bird from "@lucide/svelte/icons/bird";
 import Play from "@lucide/svelte/icons/play";
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
+import { untrack } from "svelte";
 import type { Schemas } from "#lib/api/client.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
@@ -19,7 +20,7 @@ import { analyzerLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import DetectionReviewPanel from "#lib/review/DetectionReviewPanel.svelte";
-import { cachedSpeciesName } from "#lib/review/updates.svelte.ts";
+import { cachedSpeciesName, resolveSpeciesName } from "#lib/review/updates.svelte.ts";
 import { detectionCaption } from "#lib/shell/held.ts";
 import { SPECIES_PATH, speciesPath } from "#lib/shell/nav.ts";
 import { player } from "#lib/shell/player.svelte.ts";
@@ -39,6 +40,20 @@ let name = $derived(
     category: cachedSpeciesName(detection.species_id, i18n.locale)?.category,
   }),
 );
+
+// Resolve the species' category so biological species show italic scientific
+// names (as primary or secondary) while sound classes never do, including
+// translated sound classes whose common and scientific names differ.
+$effect(() => {
+  const id = detection.species_id;
+  const locale = i18n.locale;
+  const controller = new AbortController();
+  untrack(() => {
+    if (cachedSpeciesName(id, locale)?.category !== undefined) return;
+    void resolveSpeciesName(id, locale, controller.signal);
+  });
+  return () => controller.abort();
+});
 
 function play(): void {
   if (!detection.clip_url) return;

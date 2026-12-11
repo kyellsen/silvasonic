@@ -8,14 +8,42 @@ from typing import Any
 from silvasonic.api.redaction import is_encrypted, is_secret_key
 from silvasonic.core.database.models.auth import AuditLog
 from silvasonic.core.ids import uuid7
+from sqlalchemy import ColumnElement, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session as SyncSession
+
+#: Audit action recorded for denied authorization checks (M-6).
+AUDIT_ACTION_DENIED = "denied"
+
+#: Action suffixes that identify refusal or failed authentication/setup rows (M-6).
+#: Includes ``_failed`` (e.g. ``auth.login_failed``), ``.failed`` (``setup.failed``),
+#: and ``.denied`` (namespaced authorization denials).
+AUDIT_REFUSAL_SUFFIXES: tuple[str, ...] = ("_failed", ".failed", ".denied")
 
 #: Extra auth-specific key substrings beyond :func:`silvasonic.api.redaction.is_secret_key`.
 _SECRET_KEYS = ("password", "secret", "token", "setup_code", "hash")
 
 #: Exact boolean/integer counter keys allowed through despite matching secret-key rules.
-_SAFE_METADATA_KEYS = frozenset({"tokens_revoked", "sessions_revoked", "password_reset"})
+_SAFE_METADATA_KEYS = frozenset(
+    {"tokens_revoked", "sessions_revoked", "trusted_devices_revoked", "password_reset"}
+)
+
+
+def is_refusal_audit_action(action: str) -> bool:
+    """Return ``True`` if *action* records a refusal or failed auth/setup attempt (M-6)."""
+    return action == AUDIT_ACTION_DENIED or action.endswith(AUDIT_REFUSAL_SUFFIXES)
+
+
+def audit_refusal_clause() -> ColumnElement[bool]:
+    """Single shared SQLAlchemy predicate for refusal rows in ``audit_log`` (M-6).
+
+    Derived from :data:`AUDIT_ACTION_DENIED` and :data:`AUDIT_REFUSAL_SUFFIXES`
+    so the Python classifier and SQLite query predicate share one vocabulary.
+    """
+    return or_(
+        AuditLog.action == AUDIT_ACTION_DENIED,
+        *(AuditLog.action.op("GLOB")(f"*{suffix}") for suffix in AUDIT_REFUSAL_SUFFIXES),
+    )
 
 
 def _is_audit_secret_key(key: str) -> bool:

@@ -31,6 +31,7 @@ from typing import Any
 import structlog
 from silvasonic.api.auth.audit import record_audit
 from silvasonic.api.auth.crypto import (
+    ARGON2ID_HASH_GLOB,
     constant_time_equal,
     hash_password,
     hash_token,
@@ -45,8 +46,9 @@ from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import READ_SNAPSHOT
 from silvasonic.core.ids import uuid7
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session as SyncSession
 
 log = structlog.get_logger()
 
@@ -237,14 +239,32 @@ def _public_unavailable_detail(state: SetupCodeState) -> str:
     )
 
 
+def usable_admin_clause() -> ColumnElement[bool]:
+    """SQLAlchemy predicate for an administrator who can sign in (L-2).
+
+    Shared across setup-status detection, station claiming, and offline
+    administrator recovery so every count agrees with migrations 0004/0005
+    (``password_hash GLOB '$argon2id$*'``) and :func:`verify_password`.
+    """
+    return and_(
+        User.role == "admin",
+        User.active.is_(True),
+        User.password_hash.op("GLOB")(ARGON2ID_HASH_GLOB),
+    )
+
+
 async def active_admin_count(db: AsyncSession) -> int:
-    """Return the number of active administrator accounts (``role='admin' AND active=1``)."""
+    """Return the number of active administrators who can sign in (``$argon2id$`` hash)."""
     count = (
-        await db.execute(
-            select(func.count())
-            .select_from(User)
-            .where(User.role == "admin", User.active.is_(True))
-        )
+        await db.execute(select(func.count()).select_from(User).where(usable_admin_clause()))
+    ).scalar_one()
+    return int(count)
+
+
+def active_admin_count_sync(db: SyncSession) -> int:
+    """Synchronous mirror of :func:`active_admin_count` for station-local recovery CLI."""
+    count = db.execute(
+        select(func.count()).select_from(User).where(usable_admin_clause())
     ).scalar_one()
     return int(count)
 

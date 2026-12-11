@@ -5,6 +5,7 @@ from silvasonic.core.database.models.auth import (
     AuthSession,
     AuthThrottle,
     SpentSetupCode,
+    TrustedDevice,
 )
 from silvasonic.core.database.models.base import Base
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
@@ -37,6 +38,7 @@ __all__ = [
     "Species",
     "SpentSetupCode",
     "Switch",
+    "TrustedDevice",
     "Upload",
     "User",
     "WeatherObservation",

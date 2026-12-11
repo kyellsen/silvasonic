@@ -15,17 +15,18 @@ from pathlib import Path
 
 import pytest
 from silvasonic.api import recover_admin
+from silvasonic.api.auth import audit as auth_audit
 from silvasonic.api.auth.retention import (
-    prune_audit_log,
-    prune_expired_sessions,
-    prune_stale_throttle,
+    prune_auth_age_cutoffs,
+    prune_auth_row_caps,
 )
 from silvasonic.api.auth.tokens import revoke_user_tokens
+from silvasonic.core.database.models.auth import AuditLog
 from silvasonic.core.database.schema import migrate
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.ids import uuid7
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
@@ -115,6 +116,43 @@ class TestAuthQueryPlans:
                 "SELECT spent_at FROM spent_setup_codes WHERE code_hash = 'a'",
                 "sqlite_autoindex_spent_setup_codes_1",
             ),
+            (
+                "SELECT token_hash FROM trusted_devices WHERE user_id = 'u'",
+                "ix_trusted_devices_user_id",
+            ),
+            (
+                "SELECT token_hash FROM trusted_devices WHERE user_id = 'u' "
+                "ORDER BY created_at ASC LIMIT 32",
+                "ix_trusted_devices_user_id",
+            ),
+            (
+                "SELECT token_hash FROM trusted_devices WHERE expires_at <= 100 "
+                "ORDER BY expires_at ASC LIMIT 2000",
+                "ix_trusted_devices_expires_at",
+            ),
+            (
+                "SELECT token_hash FROM trusted_devices ORDER BY created_at ASC LIMIT 2000",
+                "ix_trusted_devices_created_at",
+            ),
+            (
+                "SELECT updated_at, rowid FROM auth_throttle "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT 1 OFFSET 5000",
+                "ix_auth_throttle_updated_at",
+            ),
+            (
+                "SELECT created_at, rowid FROM trusted_devices "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1 OFFSET 5000",
+                "ix_trusted_devices_created_at",
+            ),
+            (
+                "DELETE FROM auth_throttle WHERE scope = 'setup'",
+                "ix_auth_throttle_scope",
+            ),
+            (
+                "SELECT COUNT(*) FROM auth_throttle WHERE scope = 'account' "
+                "AND updated_at > 100 AND updated_at <= 200 AND key_hash != 'a'",
+                "ix_auth_throttle_scope",
+            ),
         ],
     )
     def test_auth_query_uses_expected_index_without_temp_btree(
@@ -196,14 +234,35 @@ class TestAuthQueryPlans:
         assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE in plan:\n{plan}"
 
     async def test_retention_orm_batch_deletes_use_target_indexes(self, auth_db: Path) -> None:
-        """All five ORM batch DELETEs in retention.py seek their index with no TEMP B-TREE."""
+        """All ORM batch DELETEs in retention.py seek their index with no TEMP B-TREE."""
         now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
-        # Seed 1 fresh audit_log row so prune_audit_log(max_rows=0) executes the cap DELETE too.
+        # Seed rows so cap DELETEs execute alongside age-cutoff DELETEs.
+        admin_id = uuid7().hex
         with closing(sqlite3.connect(auth_db)) as con:
+            con.execute(
+                "INSERT INTO users (id, username, password_hash, role, active) "
+                "VALUES (?, 'plan-admin', '$argon2id$v=19$m=65536,t=3,p=4$salt$hash', 'admin', 1)",
+                (admin_id,),
+            )
             con.execute(
                 "INSERT INTO audit_log (id, occurred_at, actor_type, action, outcome) "
                 "VALUES (?, ?, 'system', 'auth.seed', 'success')",
                 (uuid7().hex, to_epoch_us(now)),
+            )
+            con.execute(
+                "INSERT INTO audit_log (id, occurred_at, actor_type, action, outcome) "
+                "VALUES (?, ?, 'system', 'auth.login_failed', 'failed')",
+                (uuid7().hex, to_epoch_us(now)),
+            )
+            con.execute(
+                "INSERT INTO auth_throttle (key_hash, scope, updated_at) VALUES (?, 'account', ?)",
+                ("a" * 64, to_epoch_us(now)),
+            )
+            con.execute(
+                "INSERT INTO trusted_devices "
+                "(token_hash, user_id, failed_attempts, created_at, expires_at) "
+                "VALUES (?, ?, 0, ?, ?)",
+                ("b" * 64, admin_id, to_epoch_us(now), to_epoch_us(now) + 3_600_000_000),
             )
             con.commit()
 
@@ -225,9 +284,16 @@ class TestAuthQueryPlans:
         event.listen(engine.sync_engine, "before_cursor_execute", _record_delete)
         try:
             writers = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-            await prune_expired_sessions(writers, now=now, batch_size=2_000, batch_pause_s=0.0)
-            await prune_stale_throttle(writers, now=now, batch_size=2_000, batch_pause_s=0.0)
-            await prune_audit_log(writers, now=now, max_rows=0, batch_size=2_000, batch_pause_s=0.0)
+            await prune_auth_age_cutoffs(writers, now=now, batch_size=2_000, batch_pause_s=0.0)
+            await prune_auth_row_caps(
+                writers,
+                audit_max_rows=0,
+                audit_refusal_max_rows=0,
+                throttle_max_rows=0,
+                trusted_devices_max_rows=0,
+                batch_size=2_000,
+                batch_pause_s=0.0,
+            )
         finally:
             event.remove(engine.sync_engine, "before_cursor_execute", _record_delete)
             await engine.dispose()
@@ -237,7 +303,11 @@ class TestAuthQueryPlans:
             "ix_sessions_last_used_at",
             "ix_auth_throttle_updated_at",
             "ix_audit_log_occurred_at",
+            "ix_trusted_devices_expires_at",
             "ix_audit_log_occurred_at",
+            "ix_audit_log_occurred_at",
+            "ix_auth_throttle_updated_at",
+            "ix_trusted_devices_created_at",
         ]
         assert len(captured) == len(expected_indexes)
         for (sql, params), expected_index in zip(captured, expected_indexes, strict=True):
@@ -245,3 +315,67 @@ class TestAuthQueryPlans:
             plan = _plan(auth_db, sql, params)
             assert expected_index in plan, f"Expected {expected_index} in plan for {sql}:\n{plan}"
             assert "TEMP B-TREE" not in plan, f"Unexpected TEMP B-TREE for {sql}:\n{plan}"
+
+
+@pytest.mark.unit
+class TestAuditRefusalPredicate:
+    """Python and SQL refusal predicates share one vocabulary (Addendum #5 / L-4)."""
+
+    async def test_python_and_sql_refusal_predicates_share_single_suffix_vocabulary(
+        self, auth_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """is_refusal_audit_action() and audit_refusal_clause() agree and track suffixes."""
+        actions = [
+            "denied",
+            "auth.login_failed",
+            "setup.failed",
+            "auth.denied",
+            "user.created",
+            "auth.login",
+            "denied.extra",
+            "failed",
+            "token.rejected",
+        ]
+        now_us = to_epoch_us(datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC))
+        with closing(sqlite3.connect(auth_db)) as con:
+            con.executemany(
+                "INSERT INTO audit_log (id, occurred_at, actor_type, action, outcome) "
+                "VALUES (?, ?, 'system', ?, 'failed')",
+                ((uuid7().hex, now_us + idx, action) for idx, action in enumerate(actions)),
+            )
+            con.commit()
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{auth_db}")
+        try:
+            maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with maker() as db:
+                sql_default = set(
+                    (
+                        await db.execute(
+                            select(AuditLog.action).where(auth_audit.audit_refusal_clause())
+                        )
+                    ).scalars()
+                )
+            py_default = {a for a in actions if auth_audit.is_refusal_audit_action(a)}
+            assert sql_default == {"denied", "auth.login_failed", "setup.failed", "auth.denied"}
+            assert py_default == sql_default
+
+            # Adding a suffix in AUDIT_REFUSAL_SUFFIXES MUST update both Python and SQL.
+            monkeypatch.setattr(
+                auth_audit,
+                "AUDIT_REFUSAL_SUFFIXES",
+                (*auth_audit.AUDIT_REFUSAL_SUFFIXES, ".rejected"),
+            )
+            async with maker() as db:
+                sql_extended = set(
+                    (
+                        await db.execute(
+                            select(AuditLog.action).where(auth_audit.audit_refusal_clause())
+                        )
+                    ).scalars()
+                )
+            py_extended = {a for a in actions if auth_audit.is_refusal_audit_action(a)}
+            assert "token.rejected" in py_extended
+            assert sql_extended == py_extended
+        finally:
+            await engine.dispose()

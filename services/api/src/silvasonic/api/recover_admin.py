@@ -38,12 +38,22 @@ from pathlib import Path
 
 import structlog
 from silvasonic.api.auth.audit import record_audit_sync
-from silvasonic.api.auth.crypto import hash_password_sync, hash_token, validate_password_policy
+from silvasonic.api.auth.crypto import (
+    hash_password_sync,
+    hash_token,
+    is_valid_utf8,
+    validate_password_policy,
+)
 from silvasonic.api.auth.setup import (
     SetupCodeState,
+    active_admin_count_sync,
     generate_setup_code,
     inspect_setup_code_file,
     normalize_setup_code,
+)
+from silvasonic.api.auth.throttle import (
+    clear_setup_throttle_sync,
+    revoke_user_trusted_devices_sync,
 )
 from silvasonic.api.settings import ApiSettings
 from silvasonic.apikit.problems import ApiError
@@ -52,7 +62,7 @@ from silvasonic.core.database.models.auth import ApiToken, AuthSession, SpentSet
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError, check_version
 from silvasonic.core.database.session import apply_station_pragmas
-from sqlalchemy import create_engine, delete, event, func, select, update
+from sqlalchemy import create_engine, delete, event, select, update
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session as SyncSession
@@ -75,6 +85,10 @@ class RecoveryLockedError(RecoveryError):
     """The station database stayed write-locked beyond the configured timeout."""
 
 
+class RecoveryInputError(RecoveryError):
+    """Malformed CLI or stdin input (e.g. lone UTF-16 surrogates or invalid UTF-8)."""
+
+
 @dataclass(frozen=True)
 class RecoverySetupCodeResult:
     """Outcome of issuing a fresh recovery setup code."""
@@ -95,6 +109,7 @@ class RecoveryPasswordResetResult:
     tokens_revoked: int
     reactivated: bool
     audit_id: str
+    trusted_devices_revoked: int = 0
 
 
 def _is_lock_error(error: sqlite3.Error) -> bool:
@@ -309,13 +324,7 @@ def _check_issue_preconditions(
     replace: bool,
 ) -> tuple[bool, bool]:
     """Verify setup-code invariants and return ``(existed_before, replaced_spent)``."""
-    active_admins = int(
-        db.execute(
-            select(func.count())
-            .select_from(User)
-            .where(User.role == "admin", User.active.is_(True))
-        ).scalar_one()
-    )
+    active_admins = active_admin_count_sync(db)
     if active_admins > 0:
         raise RecoveryError(
             f"Station already has {active_admins} active administrator(s); "
@@ -405,6 +414,7 @@ def recover_issue_setup_code(
                     fresh_code, fresh_code_hash = _generate_unspent_setup_code(db)
                 else:
                     replacing_existing = existed_before and (replace or replaced_spent)
+                    clear_setup_throttle_sync(db)
                     audit_changes: dict[str, object] = {
                         "path": str(setup_code_path),
                         "replaced": replacing_existing,
@@ -498,13 +508,21 @@ def recover_reset_admin_password(
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     now: datetime | None = None,
 ) -> RecoveryPasswordResetResult:
-    """Reset *username*'s password and revoke all of their sessions and personal tokens (S-4)."""
+    """Reset *username*'s password and revoke sessions, personal tokens and trusted devices."""
+    if not is_valid_utf8(username):
+        raise RecoveryInputError(
+            "Administrator username must be valid UTF-8 without lone surrogate characters."
+        )
+    if not is_valid_utf8(new_password):
+        raise RecoveryInputError("Password must be valid UTF-8 without lone surrogate characters.")
     clean_username = username.strip()
     if not clean_username:
         raise RecoveryError("Administrator username must not be empty.")
     try:
         validate_password_policy(new_password, username=clean_username, pointer="/password")
     except ApiError as exc:
+        if exc.errors and exc.errors[0].code == "invalid_format":
+            raise RecoveryInputError(exc.detail or "Invalid password format.") from exc
         raise RecoveryError(exc.detail) from exc
 
     # Hash before acquiring the write lock so SQLite is held only for the fast UPDATE/DELETE.
@@ -552,12 +570,14 @@ def recover_reset_admin_password(
         )
         assert isinstance(tokens_result, CursorResult)
         tokens_revoked = max(0, int(tokens_result.rowcount or 0))
+        trusted_devices_revoked = revoke_user_trusted_devices_sync(db, user.id)
 
         user_uuid = user.id
         changes: dict[str, object] = {
             "username": clean_username,
             "sessions_revoked": sessions_revoked,
             "tokens_revoked": tokens_revoked,
+            "trusted_devices_revoked": trusted_devices_revoked,
         }
         if was_reactivated:
             changes["reactivated"] = True
@@ -582,6 +602,7 @@ def recover_reset_admin_password(
         tokens_revoked=tokens_revoked,
         reactivated=was_reactivated,
         audit_id=audit_id,
+        trusted_devices_revoked=trusted_devices_revoked,
     )
 
 
@@ -717,11 +738,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             suffix = " (account reactivated)" if reset_result.reactivated else ""
             print(
                 f"Reset password for administrator {reset_result.username!r}{suffix}; "
-                f"revoked {reset_result.sessions_revoked} session(s) and "
-                f"{reset_result.tokens_revoked} personal token(s) "
+                f"revoked {reset_result.sessions_revoked} session(s), "
+                f"{reset_result.tokens_revoked} personal token(s) and "
+                f"{reset_result.trusted_devices_revoked} trusted device(s) "
                 f"(audit {reset_result.audit_id})."
             )
             return EXIT_OK
+        except (RecoveryInputError, UnicodeError) as exc:
+            detail = (
+                str(exc)
+                if isinstance(exc, RecoveryInputError)
+                else "Input must be valid UTF-8 without lone surrogate characters."
+            )
+            print(f"Error: {detail}", file=sys.stderr)
+            return EXIT_USAGE
         except RecoveryLockedError as exc:
             print(f"Refused (database locked): {exc}", file=sys.stderr)
             return EXIT_LOCKED
