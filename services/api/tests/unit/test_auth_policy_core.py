@@ -8,6 +8,7 @@ import pytest
 from silvasonic.api import auth
 from silvasonic.api.auth.audit import sanitize_changes
 from silvasonic.api.auth.policy import (
+    VALID_TOKEN_SCOPES,
     Principal,
     authorize_principal,
     min_role,
@@ -122,6 +123,101 @@ class TestRoleAndScopePolicy:
         assert (
             authorize_principal(principal, "admin", method="POST", session_required=True)
             is principal
+        )
+
+    def test_operation_scope_allows_matching_scoped_token_on_post(self) -> None:
+        """A named operation scope stands in place of read/write for scoped tokens (A-9)."""
+        assert frozenset({"read"}) == VALID_TOKEN_SCOPES
+
+        scoped_operator = Principal(
+            kind="token",
+            role="operator",
+            owner_type="user",
+            user_id=uuid.UUID(int=1),
+            username="sensor-owner",
+            token_id=uuid.UUID(int=6),
+            token_name="sensor-ingest",
+            scopes=("env.write",),
+        )
+        assert (
+            authorize_principal(scoped_operator, "operator", method="POST", scope="env.write")
+            is scoped_operator
+        )
+
+        # Missing the named scope -> 403 forbidden.
+        wrong_scope = Principal(
+            kind="token",
+            role="operator",
+            owner_type="user",
+            user_id=uuid.UUID(int=1),
+            username="sensor-owner",
+            token_id=uuid.UUID(int=7),
+            token_name="other-scope",
+            scopes=("other.write",),
+        )
+        with pytest.raises(ApiError) as missing_exc:
+            authorize_principal(wrong_scope, "operator", method="POST", scope="env.write")
+        assert missing_exc.value.status == 403
+        assert missing_exc.value.code == "forbidden"
+
+        # Read-only token is refused on the scoped POST.
+        read_only = Principal(
+            kind="token",
+            role="admin",
+            owner_type="user",
+            user_id=uuid.UUID(int=1),
+            username="admin",
+            token_id=uuid.UUID(int=8),
+            token_name="ro-admin",
+            scopes=("read",),
+        )
+        with pytest.raises(ApiError) as ro_exc:
+            authorize_principal(read_only, "operator", method="POST", scope="env.write")
+        assert ro_exc.value.status == 403
+        assert ro_exc.value.code == "forbidden"
+
+        # Role rank still refuses a holder of the scope whose role is too low.
+        scoped_viewer = Principal(
+            kind="token",
+            role="viewer",
+            owner_type="user",
+            user_id=uuid.UUID(int=1),
+            username="viewer",
+            token_id=uuid.UUID(int=9),
+            token_name="low-role-scoped",
+            scopes=("env.write",),
+        )
+        with pytest.raises(ApiError) as rank_exc:
+            authorize_principal(scoped_viewer, "operator", method="POST", scope="env.write")
+        assert rank_exc.value.status == 403
+        assert rank_exc.value.code == "forbidden"
+
+        # Full-role token (scopes=None) and session pass when role rank allows.
+        full_operator = Principal(
+            kind="token",
+            role="operator",
+            owner_type="user",
+            user_id=uuid.UUID(int=1),
+            username="op",
+            token_id=uuid.UUID(int=10),
+            token_name="full-op",
+            scopes=None,
+        )
+        session_operator = Principal(
+            kind="session",
+            role="operator",
+            owner_type="user",
+            user_id=uuid.UUID(int=1),
+            username="op",
+            session_id=uuid.UUID(int=11),
+        )
+        assert (
+            authorize_principal(full_operator, "operator", method="POST", scope="env.write")
+            is full_operator
+        )
+        assert (
+            authorize_principal(session_operator, "operator", method="POST", scope="env.write")
+            is session_operator
         )
 
 
