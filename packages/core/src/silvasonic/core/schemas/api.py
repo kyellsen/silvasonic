@@ -952,7 +952,7 @@ class ApiToken(BaseModel):
     name: str
     role: Role
     token_prefix: str
-    owner_id: uuid.UUID | None = None
+    owner_id: uuid.UUID | None
     #: ``None`` means full permissions of ``role``; ``["read"]`` restricts to read-only (B1-F12).
     scopes: list[TokenScope] | None = None
     created_at: AwareDatetime
