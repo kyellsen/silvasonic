@@ -8,6 +8,7 @@ behind a trusted proxy).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import secrets
@@ -1078,6 +1079,125 @@ class TestLoginLogoutAndSessionRoutes:
                 assert refreshed is not None
                 assert refreshed.password_hash != weak_hash
                 assert needs_rehash(refreshed.password_hash) is False
+
+    async def test_login_parallel_signins_during_rehash_succeed_while_real_change_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: concurrent logins hitting a weak Argon2 hash both succeed; real change stays 401."""
+        import silvasonic.api.routes.auth as auth_route
+
+        orig_verify = auth_route.verify_password
+        weak_hasher = PasswordHasher(time_cost=1, memory_cost=16_384, parallelism=1, type=Type.ID)
+
+        # Case A: two concurrent logins with right password during Argon2id rehash -> both 200.
+        async with _auth_env(tmp_path / "parallel-rehash") as env:
+            pw = _make_password("par-rehash")
+            weak_hash = weak_hasher.hash(pw)
+            assert needs_rehash(weak_hash) is True
+            user, _ = await _add_user(
+                env.writers,
+                username="par-rehash-u",
+                password=pw,
+                password_hash=weak_hash,
+                role="viewer",
+            )
+
+            seen_weak = 0
+            both_verified = asyncio.Event()
+
+            async def _sync_verify(stored_hash: str, candidate: str) -> bool:
+                nonlocal seen_weak
+                ok = await orig_verify(stored_hash, candidate)
+                if stored_hash == weak_hash:
+                    seen_weak += 1
+                    if seen_weak == 2:
+                        both_verified.set()
+                    await both_verified.wait()
+                return ok
+
+            monkeypatch.setattr(auth_route, "verify_password", _sync_verify)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r1, r2 = await asyncio.gather(
+                    client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "par-rehash-u", "password": pw},
+                        headers=_csrf(),
+                    ),
+                    client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "par-rehash-u", "password": pw},
+                        headers=_csrf(),
+                    ),
+                )
+
+            assert sorted([r1.status_code, r2.status_code]) == [200, 200], (r1.text, r2.text)
+            async with env.writers() as db:
+                refreshed = await db.get(User, user.id)
+                assert refreshed is not None
+                assert refreshed.password_hash != weak_hash
+                assert needs_rehash(refreshed.password_hash) is False
+                sessions_rows = (
+                    (await db.execute(select(AuthSession).where(AuthSession.user_id == user.id)))
+                    .scalars()
+                    .all()
+                )
+                failed_rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == "auth.login_failed")
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                throttle_rows = (await db.execute(select(AuthThrottle))).scalars().all()
+            assert len(sessions_rows) == 2
+            assert failed_rows == []
+            assert throttle_rows == []
+
+        # Case B: weak hash + concurrent REAL password change to a different password -> 401!
+        async with _auth_env(tmp_path / "weak-real-change") as env:
+            pw_old = _make_password("weak-old")
+            weak_hash_b = weak_hasher.hash(pw_old)
+            different_hash = await hash_password(_make_password("weak-new-other"))
+            victim, _ = await _add_user(
+                env.writers,
+                username="weak-change-u",
+                password=pw_old,
+                password_hash=weak_hash_b,
+                role="viewer",
+            )
+
+            swapped = False
+
+            async def _verify_and_change_real_pw(stored_hash: str, candidate: str) -> bool:
+                nonlocal swapped
+                ok = await orig_verify(stored_hash, candidate)
+                if not swapped:
+                    swapped = True
+                    async with write(env.writers) as db:
+                        row = await db.get(User, victim.id)
+                        assert row is not None
+                        row.password_hash = different_hash
+                return ok
+
+            monkeypatch.setattr(auth_route, "verify_password", _verify_and_change_real_pw)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_refused = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "weak-change-u", "password": pw_old},
+                    headers=_csrf(),
+                )
+            assert (r_refused.status_code, r_refused.json()["code"]) == (401, "invalid_credentials")
+            async with env.writers() as db:
+                assert (
+                    await db.execute(select(AuthSession).where(AuthSession.user_id == victim.id))
+                ).scalars().all() == []
 
     async def test_login_trusted_device_9_failures_keep_trust_10th_revokes_success_resets(
         self, tmp_path: Path
