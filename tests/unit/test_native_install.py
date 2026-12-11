@@ -3490,3 +3490,18 @@ class TestR2cReviewFixes:
         assert err is not None
         if case == "fifo":
             assert err == "status_not_regular_file"
+
+    def test_f7_no_python313_single_arg_generator_annotation(self) -> None:
+        """Finding 7 (low): avoid Python 3.13-only 1-arg Generator[T] for 3.11+ compatibility."""
+        import ast
+
+        tree = ast.parse(_INSTALL_SCRIPT.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "Generator"
+            ):
+                assert isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 3, (
+                    f"1-arg Generator[...] at line {node.lineno} breaks typing on Python 3.11/3.12"
+                )
