@@ -408,15 +408,71 @@ class TestWifiWatchdogDecisions:
     )
     def test_non_disconnected_device_states_do_nothing(self, dev_state: str) -> None:
         mod = _load_watchdog()
+        profiles = (mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),)
         facts = mod.NetworkFacts(
             wifi_radio_enabled=True,
             devices=(mod.WifiDevice("wlan0", dev_state),),
-            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+            profiles=profiles,
         )
-        initial = mod.WatchdogState(devices={"wlan0": mod.DeviceState(first_seen_down=100.0)})
+        initial = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=100.0,
+                    failed_attempts=5,
+                    next_attempt_at=2300.0,
+                    last_success_at=50.0,
+                    reconnect_count=2,
+                )
+            }
+        )
         decision = mod.decide(facts, initial, now=500.0)
         assert decision.actions == ()
-        assert decision.state.devices["wlan0"].first_seen_down is None
+        dev_after = decision.state.devices["wlan0"]
+        assert dev_after.first_seen_down is None
+        assert dev_after.failed_attempts == 5
+        assert dev_after.next_attempt_at == 2300.0
+        assert dev_after.last_success_at == 50.0
+        assert dev_after.reconnect_count == 2
+
+        # Next disconnected tick restarts grace only, preserving the backoff window.
+        down_facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=profiles,
+        )
+        d_seen = mod.decide(down_facts, decision.state, now=600.0)
+        assert d_seen.actions == ()
+        assert d_seen.state.devices["wlan0"].first_seen_down == 600.0
+        assert d_seen.state.devices["wlan0"].failed_attempts == 5
+        assert d_seen.state.devices["wlan0"].next_attempt_at == 2300.0
+
+        # After grace has elapsed but before next_attempt_at, backoff still holds.
+        d_wait = mod.decide(down_facts, d_seen.state, now=800.0)
+        assert d_wait.actions == ()
+
+        # Once next_attempt_at is reached, an attempt is scheduled.
+        d_due = mod.decide(down_facts, d_wait.state, now=2300.0)
+        assert len(d_due.actions) == 1
+
+    def test_impossible_future_next_attempt_is_reset_in_state(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        initial = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=100.0,
+                    failed_attempts=2,
+                    next_attempt_at=99999.0,
+                )
+            }
+        )
+        decision = mod.decide(facts, initial, now=500.0)
+        assert len(decision.actions) == 1
+        assert decision.state.devices["wlan0"].next_attempt_at is None
 
     def test_no_infrastructure_autoconnect_profile_does_nothing(self) -> None:
         mod = _load_watchdog()
