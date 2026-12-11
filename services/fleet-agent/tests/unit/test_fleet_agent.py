@@ -1,6 +1,7 @@
 """The service around the loop: it keeps reporting, and its health stays ``ok``."""
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -162,3 +163,40 @@ class TestNotConfigured:
         assert settings is None
         assert reason is not None and "TOKEN" in reason
         assert secret not in reason
+
+    async def test_invalid_credential_file_degrades_in_status_json_before_ready(
+        self, clear_fleet_env: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bad_secret = "wrong_invented_token_secret_12345"
+        cred_dir = tmp_path / "creds"
+        cred_dir.mkdir()
+        (cred_dir / "fleet-token").write_text(f"{bad_secret}\n", encoding="utf-8")
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
+        monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        monkeypatch.setenv("SILVASONIC_REDIS_URL", "")
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime_dir))
+        monkeypatch.setenv("SILVASONIC_RELEASE_VERSION", "0.13.0+1234abcd")
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+
+        service = FleetAgentService()
+        await service._setup()
+        try:
+            status_path = runtime_dir / "fleet-agent" / "status.json"
+            assert status_path.is_file()
+            raw_text = status_path.read_text(encoding="utf-8")
+            assert bad_secret not in raw_text
+            assert "invented_token" not in raw_text
+
+            payload = json.loads(raw_text)
+            assert payload["version"] == "0.13.0+1234abcd"
+            assert payload["health"]["status"] == "ok"
+            fleet_comp = payload["health"]["components"]["fleet"]
+            assert fleet_comp["healthy"] is False
+            assert fleet_comp["required"] is False
+            assert fleet_comp["details"].startswith("not configured: TOKEN")
+        finally:
+            await service._teardown()
