@@ -221,11 +221,12 @@ class TestWifiWatchdogDecisions:
         assert decision.logs == ()
         assert decision.state == mod.WatchdogState()
 
-    def test_connected_after_down_resets_outage_and_keeps_history(self) -> None:
+    @pytest.mark.parametrize("state_str", ["connected", "connected (externally)"])
+    def test_connected_after_down_resets_outage_and_keeps_history(self, state_str: str) -> None:
         mod = _load_watchdog()
         facts = mod.NetworkFacts(
             wifi_radio_enabled=True,
-            devices=(mod.WifiDevice("wlan0", "connected"),),
+            devices=(mod.WifiDevice("wlan0", state_str),),
             profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
         )
         prev = mod.WatchdogState(
@@ -241,6 +242,7 @@ class TestWifiWatchdogDecisions:
         )
         decision = mod.decide(facts, prev, now=900.0)
         assert decision.actions == ()
+        assert decision.logs == ("event=recovered device=wlan0",)
         dev_state = decision.state.devices["wlan0"]
         assert dev_state.first_seen_down is None
         assert dev_state.failed_attempts == 0
@@ -472,6 +474,29 @@ class TestWifiWatchdogDecisions:
         assert saved.devices["wlan0"].failed_attempts == 0
         assert saved.devices["wlan0"].tried_uuids == ()
 
+    def test_all_profiles_already_tried_wraps_and_schedules_attempts(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(
+                mod.WifiProfile(_UUID_1, "802-11-wireless", True, 30, "infrastructure"),
+                mod.WifiProfile(_UUID_2, "802-11-wireless", True, 20, "infrastructure"),
+                mod.WifiProfile(_UUID_3, "802-11-wireless", True, 10, "infrastructure"),
+            ),
+        )
+        prev = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=100.0,
+                    tried_uuids=(_UUID_1, _UUID_2, _UUID_3),
+                )
+            }
+        )
+        decision = mod.decide(facts, prev, now=300.0)
+        assert decision.actions == (mod.ReconnectAction("wlan0", (_UUID_1, _UUID_2, _UUID_3)),)
+        assert decision.state.devices["wlan0"].tried_uuids == ()
+
     @pytest.mark.parametrize(
         "radio_out",
         ["enabled:disabled\n", "disabled:enabled\n", "disabled:disabled\n"],
@@ -621,6 +646,30 @@ class TestWifiWatchdogDecisions:
         assert decision.actions == ()
         assert decision.logs == ()
         assert decision.state == mod.WatchdogState()
+
+        # Losing the last eligible profile (e.g. autoconnect set to no) resets outage & back-off.
+        tracked_down = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=100.0,
+                    failed_attempts=3,
+                    next_attempt_at=900.0,
+                    last_success_at=50.0,
+                    reconnect_count=2,
+                    tried_uuids=(_UUID_1,),
+                )
+            }
+        )
+        decision_cleared = mod.decide(facts, tracked_down, now=500.0)
+        assert decision_cleared.actions == ()
+        assert decision_cleared.logs == ()
+        dev_after = decision_cleared.state.devices["wlan0"]
+        assert dev_after.first_seen_down is None
+        assert dev_after.failed_attempts == 0
+        assert dev_after.next_attempt_at is None
+        assert dev_after.tried_uuids == ()
+        assert dev_after.last_success_at == 50.0
+        assert dev_after.reconnect_count == 2
 
     def test_ap_and_adhoc_profiles_are_never_chosen(self) -> None:
         mod = _load_watchdog()
@@ -1380,6 +1429,60 @@ class TestWifiWatchdogDecisions:
         )
         assert len([cmd for cmd, _ in fake.calls if "up" in cmd]) == 1
 
+    @pytest.mark.parametrize(
+        "fail_stage", ["device_status", "connection_show", "connection_detail"]
+    )
+    def test_grace_clears_when_later_nmcli_query_fails(
+        self, tmp_path: Path, fail_stage: str
+    ) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        mod.save_state(
+            state_file,
+            mod.WatchdogState(
+                devices={
+                    "wlan0": mod.DeviceState(
+                        first_seen_down=100.0,
+                        failed_attempts=2,
+                        next_attempt_at=350.0,
+                    )
+                }
+            ),
+        )
+        base = _FakeNmcli(
+            mod,
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+        )
+
+        def fail_on_stage(cmd: Sequence[str], timeout: float) -> Any:
+            argv = list(cmd)
+            if fail_stage == "device_status" and argv[-2:] == ["device", "status"]:
+                return mod.CommandResult(8, "", "Error: NetworkManager is not running.\n")
+            if fail_stage == "connection_show" and argv[-2:] == ["connection", "show"]:
+                return mod.CommandResult(8, "", "Error: NetworkManager is not running.\n")
+            if fail_stage == "connection_detail" and argv[-4:-1] == ["connection", "show", "uuid"]:
+                return mod.CommandResult(8, "", "Error: NetworkManager is not running.\n")
+            return base(cmd, timeout)
+
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fail_on_stage,
+                clock=lambda: 220.0,
+                wall_clock=lambda: 1700000220.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert logs == ["event=skip reason=networkmanager_not_running"]
+        saved, was_corrupt = mod.load_state(state_file)
+        assert not was_corrupt
+        assert saved.devices["wlan0"].first_seen_down is None
+        assert saved.devices["wlan0"].failed_attempts == 2
+        assert saved.devices["wlan0"].next_attempt_at == 350.0
+
     def test_connection_up_timeout_backs_off_and_exits_zero(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
         state_file = tmp_path / "state.json"
@@ -1928,14 +2031,15 @@ class TestWifiWatchdogDecisions:
         assert [s.uuid for s in summaries] == [_UUID_1]
 
     @pytest.mark.parametrize(
-        ("exc", "expected_reason"),
+        ("up_outcome", "expected_reason"),
         [
             (FileNotFoundError("nmcli"), "nmcli_missing"),
             (PermissionError("nmcli"), "nmcli_unusable"),
+            ((8, "Error: NetworkManager is not running.\n"), "networkmanager_not_running"),
         ],
     )
     def test_nmcli_unavailable_during_connection_up_exits_zero_and_rolls_back_presave(
-        self, tmp_path: Path, exc: Exception, expected_reason: str
+        self, tmp_path: Path, up_outcome: tuple[int, str] | Exception, expected_reason: str
     ) -> None:
         mod = _load_watchdog()
         state_file = tmp_path / "state.json"
@@ -1943,7 +2047,7 @@ class TestWifiWatchdogDecisions:
             mod,
             connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
             details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
-            up_results={_UUID_1: exc},
+            up_results={_UUID_1: up_outcome},
         )
         logs: list[str] = []
         assert (
@@ -1970,6 +2074,7 @@ class TestWifiWatchdogDecisions:
         assert any(f"reason={expected_reason}" in line for line in logs)
         saved = json.loads(state_file.read_text(encoding="utf-8"))
         assert saved["devices"]["wlan0"]["failed_attempts"] == 0
+        assert saved["devices"]["wlan0"]["first_seen_down"] is None
 
 
 # --- R3: systemd unit files & station playbook checks -----------------------
