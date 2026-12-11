@@ -20,7 +20,9 @@ from silvasonic.api.auth.middleware import (
     set_session_cookie,
 )
 from silvasonic.api.auth.setup import (
+    SetupCodeState,
     claim_station,
+    get_setup_status,
     is_setup_required,
     verify_setup_code,
 )
@@ -75,6 +77,21 @@ async def complete_setup(
     user_agent = user_agent_from_request(request)
     request_id = request_id_from_request(request)
     now = current_utc_time(request)
+
+    # Read-only pre-check before touching auth_throttle: keeps anonymous floods
+    # on a claimed station (409) or one without a usable setup code file (503)
+    # completely write-free while throttling still runs before comparing codes.
+    async with sessions() as read_db:
+        setup_status = await get_setup_status(read_db, settings.API_SETUP_CODE_PATH)
+    if not setup_status.setup_required:
+        raise ApiError(409, "setup_completed", "This station has already been set up.")
+    if setup_status.code_state is not SetupCodeState.READY:
+        raise ApiError(
+            503,
+            "setup_code_unavailable",
+            setup_status.detail
+            or f"Station setup code is unavailable ({setup_status.code_state.value}).",
+        )
 
     try:
         lease = await acquire_setup_throttle(
