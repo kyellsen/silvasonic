@@ -324,3 +324,59 @@ class TestStationPathsConsistency:
             if line.strip() and not line.lstrip().startswith("#")
         ]
         assert "config/recorder" in entries
+
+    def test_every_compose_workspace_bind_source_is_listed_in_workspace_dirs(self) -> None:
+        """L1: every ${SILVASONIC_WORKSPACE_PATH}/<rel> bind source in compose.yml is listed."""
+        root = Path(__file__).resolve().parents[2]
+        compose_text = (root / "compose.yml").read_text(encoding="utf-8")
+        mounted = set(re.findall(r"\$\{SILVASONIC_WORKSPACE_PATH\}/([^:\s]+):", compose_text))
+        listed = {
+            line.strip()
+            for line in (root / "scripts" / "workspace_dirs.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        assert mounted <= listed, f"Missing from scripts/workspace_dirs.txt: {mounted - listed}"
+
+    def test_compose_up_creates_every_workspace_bind_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: git pull && just restart works without re-running just setup."""
+        root = Path(__file__).resolve().parents[2]
+        compose_text = (root / "compose.yml").read_text(encoding="utf-8")
+        mounted = sorted(
+            set(re.findall(r"\$\{SILVASONIC_WORKSPACE_PATH\}/([^:\s]+):", compose_text))
+        )
+
+        workspace = tmp_path / "workspace"
+        runtime = tmp_path / "runtime"
+        monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(workspace))
+        monkeypatch.setenv(RUNTIME_VAR, str(runtime))
+        with (
+            patch("compose.shutil.which", return_value="/usr/bin/podman-compose"),
+            patch("compose.load_env_value", return_value=None),
+            patch("compose.run_command") as run,
+        ):
+            compose("up", "-d")
+
+        run.assert_called_once()
+        missing = [rel for rel in mounted if not (workspace / rel).is_dir()]
+        assert missing == [], f"compose() did not create workspace bind sources: {missing}"
+
+    def test_unmakeable_workspace_dir_does_not_stop_compose_down(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: an unwritable workspace path must never block compose down."""
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("", encoding="utf-8")
+        monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(blocker / "workspace"))
+        monkeypatch.setenv(RUNTIME_VAR, str(tmp_path / "runtime"))
+        with (
+            patch("compose.shutil.which", return_value="/usr/bin/podman-compose"),
+            patch("compose.load_env_value", return_value=None),
+            patch("compose.run_command") as run,
+        ):
+            compose("down")
+
+        run.assert_called_once()
