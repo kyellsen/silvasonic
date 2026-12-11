@@ -1077,14 +1077,88 @@
             (silvasonic_network_helper_unit_removed is changed)
             or (silvasonic_network_helper_dropin_removed is changed)
 
+    # --- Start --------------------------------------------------------------
+
+    # The compose file and the Controller ask for :latest.
+    - name: Point latest at the commit's images
+      ansible.builtin.command:
+        argv:
+          - podman
+          - tag
+          - "localhost/{{ silvasonic_project }}_{{ item }}:{{ silvasonic_commit }}"
+          - "localhost/{{ silvasonic_project }}_{{ item }}:latest"
+      loop: "{{ silvasonic_images.keys() | list }}"
+      changed_when: true
+
+    - name: Start the stack
+      ansible.builtin.command:
+        cmd: just start
+        chdir: "{{ silvasonic_dir }}"
+      changed_when: true
+
+    # Nothing else starts the stack after a power cut: rootless Podman starts
+    # no container at boot, whatever its restart policy. With lingering, the
+    # user's service manager runs this unit at boot, without a login and
+    # without waiting for a network, and stops the stack when the station
+    # shuts down. A start that fails is tried again every 30 s, ten times at
+    # most, instead of leaving a station that records nothing. Starting it
+    # here runs `just start` once more, which leaves the containers the task
+    # above started as they are; the unit is then active, so the next
+    # shutdown runs its `just stop`. The play itself keeps stopping and
+    # starting the stack with `just`, which an active oneshot unit with
+    # RemainAfterExit does not notice; enabled, it runs at every boot either
+    # way. The bridge until systemd runs every service (v0.13.0).
+    - name: Create the directory of the user's units
+      ansible.builtin.file:
+        path: "{{ silvasonic_home }}/.config/systemd/user"
+        state: directory
+        mode: "0755"
+
+    - name: Install the unit that starts the stack at boot
+      ansible.builtin.copy:
+        dest: "{{ silvasonic_home }}/.config/systemd/user/silvasonic.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Silvasonic stack
+          Wants=podman.socket
+          After=podman.socket
+          StartLimitIntervalSec=900
+          StartLimitBurst=10
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          Restart=on-failure
+          RestartSec=30
+          WorkingDirectory={{ silvasonic_dir }}
+          ExecStart=/usr/bin/just start
+          ExecStop=/usr/bin/just stop
+          TimeoutStartSec=600
+          TimeoutStopSec=300
+
+          [Install]
+          WantedBy=default.target
+
+    - name: Enable the unit that starts the stack at boot
+      ansible.builtin.systemd_service:
+        name: silvasonic.service
+        scope: user
+        daemon_reload: true
+        enabled: true
+        state: started
+
     # --- Wi-Fi watchdog -----------------------------------------------------
 
-    # Standalone oneshot service + timer that reconnects a continuously
+    # Installed only after the recording stack is back up so watchdog tasks
+    # never lengthen a stop or risk aborting a rollout while Recorders are
+    # down. Standalone oneshot service + timer that reconnects a continuously
     # disconnected Wi-Fi link via nmcli. On by default via
     # silvasonic_wifi_watchdog: true; setting it to false (or downgrading to a
     # ref without deploy/wifi-watchdog/) stops, disables, and removes the
-    # script, service, and timer. Runs with low priority and MemoryMax and has
-    # no dependency in either direction with any Silvasonic unit or container.
+    # script, units, and runtime directory. Runs with low priority and
+    # MemoryMax and has no dependency in either direction with any Silvasonic
+    # unit or container.
     - name: Install and enable the Wi-Fi reconnect watchdog
       when: silvasonic_wifi_watchdog | bool
       tags: [wifi-watchdog, wifi]
@@ -1227,77 +1301,6 @@
           when: >-
             (silvasonic_wifi_watchdog_timer_removed is changed)
             or (silvasonic_wifi_watchdog_service_removed is changed)
-
-    # --- Start --------------------------------------------------------------
-
-    # The compose file and the Controller ask for :latest.
-    - name: Point latest at the commit's images
-      ansible.builtin.command:
-        argv:
-          - podman
-          - tag
-          - "localhost/{{ silvasonic_project }}_{{ item }}:{{ silvasonic_commit }}"
-          - "localhost/{{ silvasonic_project }}_{{ item }}:latest"
-      loop: "{{ silvasonic_images.keys() | list }}"
-      changed_when: true
-
-    - name: Start the stack
-      ansible.builtin.command:
-        cmd: just start
-        chdir: "{{ silvasonic_dir }}"
-      changed_when: true
-
-    # Nothing else starts the stack after a power cut: rootless Podman starts
-    # no container at boot, whatever its restart policy. With lingering, the
-    # user's service manager runs this unit at boot, without a login and
-    # without waiting for a network, and stops the stack when the station
-    # shuts down. A start that fails is tried again every 30 s, ten times at
-    # most, instead of leaving a station that records nothing. Starting it
-    # here runs `just start` once more, which leaves the containers the task
-    # above started as they are; the unit is then active, so the next
-    # shutdown runs its `just stop`. The play itself keeps stopping and
-    # starting the stack with `just`, which an active oneshot unit with
-    # RemainAfterExit does not notice; enabled, it runs at every boot either
-    # way. The bridge until systemd runs every service (v0.13.0).
-    - name: Create the directory of the user's units
-      ansible.builtin.file:
-        path: "{{ silvasonic_home }}/.config/systemd/user"
-        state: directory
-        mode: "0755"
-
-    - name: Install the unit that starts the stack at boot
-      ansible.builtin.copy:
-        dest: "{{ silvasonic_home }}/.config/systemd/user/silvasonic.service"
-        mode: "0644"
-        content: |
-          [Unit]
-          Description=Silvasonic stack
-          Wants=podman.socket
-          After=podman.socket
-          StartLimitIntervalSec=900
-          StartLimitBurst=10
-
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          Restart=on-failure
-          RestartSec=30
-          WorkingDirectory={{ silvasonic_dir }}
-          ExecStart=/usr/bin/just start
-          ExecStop=/usr/bin/just stop
-          TimeoutStartSec=600
-          TimeoutStopSec=300
-
-          [Install]
-          WantedBy=default.target
-
-    - name: Enable the unit that starts the stack at boot
-      ansible.builtin.systemd_service:
-        name: silvasonic.service
-        scope: user
-        daemon_reload: true
-        enabled: true
-        state: started
 
     # --- Measurement --------------------------------------------------------
 
