@@ -512,6 +512,11 @@ impl SampleConsumer {
     pub fn dropped_gap_markers(&self) -> u64 {
         self.metrics.dropped_gap_markers.load(Ordering::Relaxed)
     }
+
+    /// Clone the shared lock-free telemetry handle for supervisor inspection.
+    pub fn metrics(&self) -> Arc<RingMetrics> {
+        Arc::clone(&self.metrics)
+    }
 }
 
 #[cfg(test)]

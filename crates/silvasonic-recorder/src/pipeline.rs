@@ -398,11 +398,6 @@ impl SessionFatal {
         self.exit_notify.1.notify_all();
     }
 
-    fn wake_supervisor(&self) {
-        let _g = self.exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
-        self.exit_notify.1.notify_all();
-    }
-
     fn take(&self) -> Option<WriterError> {
         self.err.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -1010,7 +1005,6 @@ struct StreamWriter {
     delay_injected: bool,
     injected_fault: Option<WriterFaultKind>,
     s24_scratch: Vec<i32>,
-    session_fatal: Arc<SessionFatal>,
     written_frames: Arc<AtomicU64>,
 }
 
@@ -1047,7 +1041,6 @@ impl StreamWriter {
             None
         };
         let mover_run_id = run_id.clone();
-        let writer_fatal = Arc::clone(&session_fatal);
         let on_complete: MoverCallback = Arc::new(move |ev| {
             let ready = match ev {
                 MoverEvent::Promoted {
@@ -1168,7 +1161,6 @@ impl StreamWriter {
             delay_injected: false,
             injected_fault,
             s24_scratch: Vec::new(),
-            session_fatal: writer_fatal,
             written_frames,
         })
     }
@@ -1335,15 +1327,10 @@ impl StreamWriter {
             if let Err(err) = write_res {
                 return Err(WriterError::stream(self.stream_name, err));
             }
-            // R6: watchdog progress is what the writer writes, independent of promotion sync.
-            // Wake the supervisor immediately on the first written frames so WATCHDOG=1 and
-            // off-capture-path background rescue/completion start without waiting for a poll tick.
-            let prev = self
-                .written_frames
+            // Track frames accepted by the writer (independent of mover promotion sync) so
+            // the supervisor detects a writer blocked beyond the ring buffer's capacity.
+            self.written_frames
                 .fetch_add(take_frames as u64, Ordering::Relaxed);
-            if prev == 0 && take_frames > 0 {
-                self.session_fatal.wake_supervisor();
-            }
             offset_frames += take_frames;
 
             if seg.encoder.frames_written() >= seg.target_frames {
@@ -1679,6 +1666,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
         ring_capacity,
         cfg.capture_channels as usize,
     );
+    let ring_metrics = consumer.metrics();
 
     let max_frames = cfg
         .oneshot_segments
@@ -1764,22 +1752,34 @@ pub(crate) fn run_pipeline_session_with_workspace(
         }
     };
 
-    // Supervisor loop (N-8, R6):
-    // - Progress for every watchdog (both systemd WATCHDOG=1 and the internal stall timer)
-    //   is what the writer writes (`written_frames`), NOT what is promoted into `data/`.
-    // - A blocked `fsync` in a mover thread keeps `written_frames` advancing as long as
-    //   writes to `.buffer/` are still accepted, so promotion stalls never trigger a restart.
+    // Supervisor loop (N-8, R6, M3):
+    // - Capture progress (`captured_frames`) drives both systemd `WATCHDOG=1` and the
+    //   `stall_timeout_s` capture stall timer, so a writer stall that `ring_buffer_s` can
+    //   carry never drops samples and never triggers a restart.
+    // - Writer progress (`written_frames`, independent of mover promotion sync) is guarded
+    //   by the ring's capacity: a blocked writer ends the recording with `EXIT_STALL` only
+    //   once the stall exceeds what `ring_buffer_s` can hold (either `write_idle >=
+    //   max(stall_timeout_s, ring_buffer_s)` or the ring starts overflowing while idle for
+    //   at least `stall_timeout_s`).
     // - Invokes `on_capture_started` (D-1 background journal completion) ONLY after frames
-    //   have been captured and written and the first WATCHDOG=1 ping has been sent.
+    //   have been captured and the first `WATCHDOG=1` ping has been sent.
     // - Wakes immediately when either thread exits or `session_stop` is set.
-    let stall_limit = Duration::from_secs_f64(cfg.stall_timeout_s.max(0.05));
+    let capture_stall_limit = Duration::from_secs_f64(cfg.stall_timeout_s.max(0.05));
+    let writer_stall_limit = Duration::from_secs_f64(
+        cfg.stall_timeout_s
+            .max(f64::from(cfg.ring_buffer_s))
+            .max(0.05),
+    );
     let wd_timeout = Duration::from_secs_f64((cfg.stall_timeout_s * 2.0).max(0.2));
     let wd_interval = watchdog_ping_interval_for(wd_timeout);
     let check_step = Duration::from_millis(50);
 
+    let mut last_captured_seen = counters.captured_frames.load(Ordering::Relaxed);
+    let mut last_capture_at = Instant::now();
     let mut last_written_seen = written_frames.load(Ordering::Relaxed);
     let mut last_write_at = Instant::now();
-    let mut last_wd_frames = last_written_seen;
+    let mut ring_dropped_at_last_write = ring_metrics.dropped_samples.load(Ordering::Relaxed);
+    let mut last_wd_frames = last_captured_seen;
     let mut last_wd_ping: Option<Instant> = None;
     let mut stalled_err: Option<String> = None;
 
@@ -1828,17 +1828,23 @@ pub(crate) fn run_pipeline_session_with_workspace(
             run_stop.store(true, Ordering::Release);
         }
 
+        let cur_captured = counters.captured_frames.load(Ordering::Relaxed);
+        if cur_captured != last_captured_seen {
+            last_captured_seen = cur_captured;
+            last_capture_at = Instant::now();
+        }
         let cur_written = written_frames.load(Ordering::Relaxed);
         if cur_written != last_written_seen {
             last_written_seen = cur_written;
             last_write_at = Instant::now();
+            ring_dropped_at_last_write = ring_metrics.dropped_samples.load(Ordering::Relaxed);
         }
 
         // Send the first WATCHDOG=1 ping BEFORE firing `on_capture_started` so off-capture-path
         // background tasks (D-1 last-run journal completion) never begin until audio frames
-        // are actively being written AND the first watchdog ping is sent.
-        if should_ping_capture_watchdog(cur_written, last_wd_frames, last_wd_ping, wd_interval) {
-            last_wd_frames = cur_written;
+        // are actively being captured AND the first watchdog ping is sent.
+        if should_ping_capture_watchdog(cur_captured, last_wd_frames, last_wd_ping, wd_interval) {
+            last_wd_frames = cur_captured;
             last_wd_ping = Some(Instant::now());
             sd_notify("WATCHDOG=1");
             if let Some(ref c) = supervisor_counts {
@@ -1846,7 +1852,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
             }
         }
 
-        if cur_written > 0 && last_wd_ping.is_some() {
+        if cur_captured > 0 && last_wd_ping.is_some() {
             if let Some(cb) = on_capture_started.take() {
                 cb(&run_id);
             }
@@ -1864,16 +1870,34 @@ pub(crate) fn run_pipeline_session_with_workspace(
             break;
         }
 
-        if !run_stop.load(Ordering::Acquire) && last_write_at.elapsed() >= stall_limit {
-            let err = format!(
-                "writer stalled: no audio frames written for {:.1}s",
-                last_write_at.elapsed().as_secs_f64()
-            );
-            logging::error("pipeline.stalled", &[("error", json!(err))]);
-            stalled_err = Some(err);
-            let _ = publish_exit_deadline(true);
-            run_stop.store(true, Ordering::Release);
-            break;
+        if !run_stop.load(Ordering::Acquire) {
+            if last_capture_at.elapsed() >= capture_stall_limit {
+                let err = format!(
+                    "capture stalled: no audio frames received for {:.1}s",
+                    last_capture_at.elapsed().as_secs_f64()
+                );
+                logging::error("pipeline.stalled", &[("error", json!(err))]);
+                stalled_err = Some(err);
+                let _ = publish_exit_deadline(true);
+                run_stop.store(true, Ordering::Release);
+                break;
+            }
+            let write_idle = last_write_at.elapsed();
+            let ring_overflowing_while_idle = write_idle >= capture_stall_limit
+                && ring_metrics.dropped_samples.load(Ordering::Relaxed)
+                    > ring_dropped_at_last_write;
+            if write_idle >= writer_stall_limit || ring_overflowing_while_idle {
+                let err = format!(
+                    "writer stalled: no audio frames written for {:.1}s (ring_buffer_s={})",
+                    write_idle.as_secs_f64(),
+                    cfg.ring_buffer_s,
+                );
+                logging::error("pipeline.stalled", &[("error", json!(err))]);
+                stalled_err = Some(err);
+                let _ = publish_exit_deadline(true);
+                run_stop.store(true, Ordering::Release);
+                break;
+            }
         }
 
         let g = exit_notify.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1909,10 +1933,10 @@ pub(crate) fn run_pipeline_session_with_workspace(
         cfg.exit_deadline_ms,
     );
 
-    // If capture finished before the supervisor loop observed the writer's first frames
-    // (e.g. a fast oneshot session where `cap_done` woke the loop while the writer was still
-    // encoding its first chunk), still fire `on_capture_started` once frames were written.
-    if written_frames.load(Ordering::Relaxed) > 0
+    // If capture finished before the supervisor loop observed the first captured frames
+    // (e.g. a fast oneshot session where `cap_done` woke the loop immediately), still fire
+    // `on_capture_started` once frames were captured.
+    if counters.captured_frames.load(Ordering::Relaxed) > 0
         && !global_stop.is_some_and(|g| g.load(Ordering::Acquire))
     {
         if last_wd_ping.is_none() {
@@ -1980,14 +2004,14 @@ pub(crate) fn run_pipeline_session_with_workspace(
         }
         return PipelineOutcome::WriteFailed(err.message);
     }
+    if let Some(err) = stalled_err {
+        return PipelineOutcome::Stall(err);
+    }
     if !writer_finished {
         return PipelineOutcome::WriteFailed(format!(
             "writer thread did not finish within {}ms stop deadline",
             cfg.exit_deadline_ms
         ));
-    }
-    if let Some(err) = stalled_err {
-        return PipelineOutcome::Stall(err);
     }
     if let Some(Err(err)) = cap_res {
         return match err {
