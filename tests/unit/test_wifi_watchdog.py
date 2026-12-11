@@ -143,7 +143,7 @@ def _assert_allowed_commands(
             "-e",
             "yes",
             "-f",
-            "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY",
+            "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,DEVICE",
             "connection",
             "show",
         ]:
@@ -282,10 +282,10 @@ class TestWifiWatchdogDecisions:
         state_file = tmp_path / "state.json"
         connections = "\n".join(
             [
-                f"LowNet:{_UUID_4}:802-11-wireless:yes:1",
-                f"ThirdNet:{_UUID_3}:802-11-wireless:yes:10",
-                f"SecondNet:{_UUID_2}:802-11-wireless:yes:20",
-                f"TopNet:{_UUID_1}:802-11-wireless:yes:30",
+                f"LowNet:{_UUID_4}:802-11-wireless:yes:1:",
+                f"ThirdNet:{_UUID_3}:802-11-wireless:yes:10:",
+                f"SecondNet:{_UUID_2}:802-11-wireless:yes:20:",
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30:",
             ]
         )
         details = {
@@ -378,7 +378,7 @@ class TestWifiWatchdogDecisions:
             mod,
             radio_out=radio_out,
             device_out="wlan0:wifi:disconnected\n",
-            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10\n",
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
             details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
         )
         logs: list[str] = []
@@ -520,6 +520,103 @@ class TestWifiWatchdogDecisions:
         assert decision_ap_only.actions == ()
         assert decision_ap_only.logs == ()
 
+    def test_two_wifi_devices_do_not_steal_active_profile(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(
+                mod.WifiDevice("wlan0", "connected"),
+                mod.WifiDevice("wlan1", "disconnected"),
+            ),
+            profiles=(
+                mod.WifiProfile(
+                    _UUID_1,
+                    "802-11-wireless",
+                    True,
+                    10,
+                    "infrastructure",
+                    interface_name=None,
+                    active_device="wlan0",
+                ),
+            ),
+        )
+        initial = mod.WatchdogState(devices={"wlan1": mod.DeviceState(first_seen_down=100.0)})
+        decision = mod.decide(facts, initial, now=500.0)
+        assert decision.actions == ()
+
+        # End-to-end check: connection show reports DEVICE=wlan0 on the active profile.
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            device_out="wlan0:wifi:connected\nwlan1:wifi:disconnected\n",
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:wlan0\n",
+            details={
+                _UUID_1: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n"
+            },
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 400.0,
+                wall_clock=lambda: 1700000400.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert not any("up" in cmd for cmd, _ in fake.calls)
+        assert logs == []
+
+    def test_two_disconnected_wifi_devices_use_each_uuid_once_per_tick(self) -> None:
+        mod = _load_watchdog()
+        initial = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(first_seen_down=100.0),
+                "wlan1": mod.DeviceState(first_seen_down=100.0),
+            }
+        )
+
+        # Single shared profile: only one device may activate it in this tick.
+        one_profile = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(
+                mod.WifiDevice("wlan0", "disconnected"),
+                mod.WifiDevice("wlan1", "disconnected"),
+            ),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        decision = mod.decide(one_profile, initial, now=500.0)
+        assert len(decision.actions) == 1
+        assert decision.actions[0].device == "wlan0"
+        assert decision.actions[0].profile_uuids == (_UUID_1,)
+
+        # Two shared profiles: each UUID appears in at most one device's action.
+        two_profiles = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(
+                mod.WifiDevice("wlan0", "disconnected"),
+                mod.WifiDevice("wlan1", "disconnected"),
+            ),
+            profiles=(
+                mod.WifiProfile(_UUID_1, "802-11-wireless", True, 20, "infrastructure"),
+                mod.WifiProfile(_UUID_2, "802-11-wireless", True, 10, "infrastructure"),
+            ),
+        )
+        decision_two = mod.decide(two_profiles, initial, now=500.0)
+        all_uuids = [uuid for action in decision_two.actions for uuid in action.profile_uuids]
+        assert len(all_uuids) == len(set(all_uuids))
+
     def test_backoff_schedule_2_4_8_16_30_30_min_and_never_gives_up(self) -> None:
         mod = _load_watchdog()
         facts = mod.NetworkFacts(
@@ -616,7 +713,7 @@ class TestWifiWatchdogDecisions:
         fake = _FakeNmcli(
             mod,
             device_out="wlan0:wifi:disconnected\n",
-            connections_out=f"Birch:{_UUID_1}:802-11-wireless:yes:10\n",
+            connections_out=f"Birch:{_UUID_1}:802-11-wireless:yes:10:\n",
             details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
         )
         logs: list[str] = []
@@ -675,7 +772,7 @@ class TestWifiWatchdogDecisions:
         state_file = tmp_path / "state.json"
         fake = _FakeNmcli(
             mod,
-            connections_out=f"Lichen-Camp:{_UUID_1}:802-11-wireless:yes:10\n",
+            connections_out=f"Lichen-Camp:{_UUID_1}:802-11-wireless:yes:10:\n",
             details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
             up_results={
                 _UUID_1: subprocess.TimeoutExpired(
@@ -715,9 +812,9 @@ class TestWifiWatchdogDecisions:
         mod = _load_watchdog()
         connections = "\n".join(
             [
-                f"TopNet:{_UUID_1}:802-11-wireless:yes:30",
-                f"MidNet:{_UUID_2}:802-11-wireless:yes:20",
-                f"LowNet:{_UUID_3}:802-11-wireless:yes:10",
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30:",
+                f"MidNet:{_UUID_2}:802-11-wireless:yes:20:",
+                f"LowNet:{_UUID_3}:802-11-wireless:yes:10:",
             ]
         )
         details = {
@@ -788,8 +885,8 @@ class TestWifiWatchdogDecisions:
         state_file = tmp_path / "state.json"
         connections = "\n".join(
             [
-                f"TopNet:{_UUID_1}:802-11-wireless:yes:30",
-                f"MidNet:{_UUID_2}:802-11-wireless:yes:20",
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30:",
+                f"MidNet:{_UUID_2}:802-11-wireless:yes:20:",
             ]
         )
         details = {uuid: "802-11-wireless.mode:infrastructure\n" for uuid in (_UUID_1, _UUID_2)}
@@ -843,9 +940,9 @@ class TestWifiWatchdogDecisions:
 
         connections = "\n".join(
             [
-                f"{_escape_terse(tricky_name_ap)}:{_UUID_AP}:802-11-wireless:yes:99",
-                f"{_escape_terse(tricky_name_2)}:{_UUID_2}:802-11-wireless:yes:15",
-                f"{_escape_terse(tricky_name_1)}:{_UUID_1}:802-11-wireless:yes:25",
+                f"{_escape_terse(tricky_name_ap)}:{_UUID_AP}:802-11-wireless:yes:99:",
+                f"{_escape_terse(tricky_name_2)}:{_UUID_2}:802-11-wireless:yes:15:",
+                f"{_escape_terse(tricky_name_1)}:{_UUID_1}:802-11-wireless:yes:25:",
             ]
         )
         details = {
