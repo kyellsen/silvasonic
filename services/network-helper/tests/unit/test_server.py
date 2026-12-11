@@ -349,9 +349,9 @@ class TestHardenedSocketParent:
         # Ensure parent looks owned by non-root uid 1000 even if tests run as root
         real_lstat = os.lstat
 
-        def fake_lstat(path: os.PathLike[str] | str) -> Any:
-            st = real_lstat(path)
-            if Path(path) == parent:
+        def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) == parent:
                 return SimpleNamespace(st_mode=st.st_mode, st_uid=1000, st_gid=1000)
             return st
 
@@ -430,13 +430,14 @@ class TestHardenedSocketParent:
 
         real_lstat = os.lstat
 
-        def fake_lstat(path: os.PathLike[str] | str) -> Any:
-            st = real_lstat(path)
-            p = Path(path)
-            if p == grandparent:
-                return SimpleNamespace(st_mode=st.st_mode, st_uid=987, st_gid=987)
-            if p == parent:
-                return SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_gid=988)
+        def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None:
+                p = Path(path)
+                if p == grandparent:
+                    return SimpleNamespace(st_mode=st.st_mode, st_uid=987, st_gid=987)
+                if p == parent:
+                    return SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_gid=988)
             return st
 
         chmod_calls: list[Path] = []
