@@ -310,7 +310,7 @@ class TestReadMono:
         assert read.dtype == np.float32
         assert read.shape == samples.shape
         # 16-bit quantisation
-        assert read == pytest.approx(samples, abs=1 / 32768)
+        np.testing.assert_allclose(read, samples, rtol=0, atol=1 / 32768)
 
     def test_stereo_is_averaged(self, synth: Any, tmp_path: Path) -> None:
         left = synth.noise(0.2, seed=1)
@@ -318,7 +318,7 @@ class TestReadMono:
         path = synth.write_wav(tmp_path / "stereo.wav", np.stack([left, right], axis=1))
         read = read_mono(path)
         assert read.shape == left.shape
-        assert read == pytest.approx((left + right) / 2, abs=1 / 32768)
+        np.testing.assert_allclose(read, (left + right) / 2, rtol=0, atol=1 / 32768)
 
     @pytest.mark.parametrize("rate", [48_000, 192_000, 250_000, 256_000, 500_000])
     def test_other_sample_rates_are_refused(self, synth: Any, tmp_path: Path, rate: int) -> None:
