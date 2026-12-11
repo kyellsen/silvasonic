@@ -943,19 +943,31 @@ class TestRevocationBus:
         assert e1_c.matches(token_principal) is True
         assert e1_c.matches(session_principal) is False
 
-    async def test_publish_with_no_identifiers_raises_and_full_queue_drops_oldest(self) -> None:
-        """Empty publish is refused; bounded subscriber queues drop oldest without blocking."""
+    async def test_publish_with_no_identifiers_raises_and_overflow_fails_closed_then_recovers(
+        self,
+    ) -> None:
+        """Empty publish raises; unfiltered overflow emits fail-closed sentinel until drained."""
         bus = RevocationBus(max_queue_size=2)
         with pytest.raises(ValueError):
             bus.publish()
 
-        u1, u2, u3 = uuid.UUID(int=1), uuid.UUID(int=2), uuid.UUID(int=3)
+        u1, u2, u3, u4 = (
+            uuid.UUID(int=1),
+            uuid.UUID(int=2),
+            uuid.UUID(int=3),
+            uuid.UUID(int=4),
+        )
         async with bus.subscribe() as queue:
             bus.publish(user_id=u1)
             bus.publish(user_id=u2)
             bus.publish(user_id=u3)
-            received = [queue.get_nowait(), queue.get_nowait()]
-        assert received == [RevocationEvent(user_id=u2), RevocationEvent(user_id=u3)]
+            # Overflow collapses backlog into one sticky fail-closed sentinel.
+            assert queue.qsize() == 1
+            sentinel = queue.get_nowait()
+            assert sentinel == RevocationEvent(overflow=True)
+            # Once drained, normal event delivery resumes.
+            bus.publish(user_id=u4)
+            assert queue.get_nowait() == RevocationEvent(user_id=u4)
 
     async def test_paused_unfiltered_subscriber_does_not_lose_own_revocation_on_overflow(
         self,
