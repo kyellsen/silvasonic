@@ -3427,3 +3427,60 @@ class TestR2cReviewFixes:
             mp.setattr(accept_mod.os, "lstat", _make_stat(real_lstat, ov))
             with pytest.raises(RuntimeError, match="writable by non-root"):
                 accept_mod._verify_root_only_writable(staged_file, label="accept_recorder.py")
+
+    @pytest.mark.parametrize("case", ["symlink_file", "symlink_dir", "oversized", "fifo"])
+    def test_f2_read_and_validate_status_enforces_service_status_contract_limits(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        """Finding 2: read_and_validate_status rejects symlinks, >64 KiB files, and FIFOs."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f2", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        valid_doc = {
+            "contract_version": 1,
+            "instance_id": "0869-0389-00000001",
+            "service": "recorder",
+            "version": "0.13.0+11111111",
+            "timestamp": time.time(),
+            "interval_s": 10.0,
+            "recorder": {"state": "recording", "start_count": 1},
+        }
+        runtime = tmp_path / "run" / "silvasonic"
+        inst_dir = runtime / "0869-0389-00000001"
+        status_path = inst_dir / "status.json"
+
+        if case == "symlink_file":
+            inst_dir.mkdir(parents=True)
+            outside = tmp_path / "forged.json"
+            outside.write_text(json.dumps(valid_doc), encoding="utf-8")
+            status_path.symlink_to(outside)
+        elif case == "symlink_dir":
+            runtime.mkdir(parents=True)
+            outside_dir = tmp_path / "forged-dir"
+            outside_dir.mkdir()
+            (outside_dir / "status.json").write_text(json.dumps(valid_doc), encoding="utf-8")
+            inst_dir.symlink_to(outside_dir)
+        elif case == "oversized":
+            inst_dir.mkdir(parents=True)
+            payload = dict(valid_doc)
+            payload["pad"] = "a" * (65537 - len(json.dumps(valid_doc)))
+            raw = json.dumps(payload).encode("utf-8")
+            assert len(raw) > 65536
+            status_path.write_bytes(raw)
+        else:
+            inst_dir.mkdir(parents=True)
+            os.mkfifo(status_path)
+
+        doc, age_s, err = accept_mod.read_and_validate_status(
+            status_path, expected_instance_id="0869-0389-00000001"
+        )
+        assert doc is None, f"case={case} unexpectedly accepted doc"
+        assert age_s is None
+        assert err is not None
+        if case == "fifo":
+            assert err == "status_not_regular_file"
