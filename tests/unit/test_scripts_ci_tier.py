@@ -326,6 +326,26 @@ class TestFetchCommitStatuses:
         ):
             ci_tier.fetch_commit_statuses("org/repo", self._SHA, token="tok")
 
+    def test_raises_status_fetch_error_when_pagination_exceeds_max_pages(self) -> None:
+        page_num = 0
+
+        def always_next(*_args: object, **_kwargs: object) -> _FakeHttpResponse:
+            nonlocal page_num
+            page_num += 1
+            body = json.dumps([_status(state="success")]).encode("utf-8")
+            next_url = (
+                f"https://api.github.com/repos/org/repo/commits/{self._SHA}/statuses"
+                f"?per_page=100&page={page_num + 1}"
+            )
+            return _FakeHttpResponse(body, headers={"Link": f'<{next_url}>; rel="next"'})
+
+        with (
+            patch("ci_tier.urllib.request.urlopen", side_effect=always_next),
+            pytest.raises(ci_tier.StatusFetchError, match="pages"),
+        ):
+            ci_tier.fetch_commit_statuses("org/repo", self._SHA, token="tok")
+        assert page_num == ci_tier.MAX_STATUS_PAGES
+
     @pytest.mark.parametrize(
         ("repo", "sha"),
         [
@@ -353,10 +373,11 @@ class TestMainCli:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         output_file = tmp_path / "github_output.txt"
-        fetched: list[tuple[str, str]] = []
+        output_file.write_text("existing=1\n", encoding="utf-8")
+        fetched: list[tuple[str, str, str | None, str]] = []
 
-        def fake_fetcher(repo: str, sha: str, _token: str | None, _api_url: str) -> list[object]:
-            fetched.append((repo, sha))
+        def fake_fetcher(repo: str, sha: str, token: str | None, api_url: str) -> list[object]:
+            fetched.append((repo, sha, token, api_url))
             return [_status(state="success")]
 
         env = {
@@ -371,13 +392,35 @@ class TestMainCli:
         decision = ci_tier.main([], env=env, fetcher=fake_fetcher)
 
         assert decision.tier == "fast"
-        assert fetched == [("org/silvasonic", self._SHA)]
-        assert output_file.read_text(encoding="utf-8") == "tier=fast\n"
+        assert fetched == [("org/silvasonic", self._SHA, "tok", ci_tier.DEFAULT_GITHUB_API_URL)]
+        assert output_file.read_text(encoding="utf-8") == "existing=1\ntier=fast\n"
 
         lines = capsys.readouterr().out.splitlines()
         assert len(lines) == 1
         assert "fast" in lines[0]
         assert decision.reason in lines[0]
+
+    def test_falls_back_to_github_token_when_gh_token_is_unset(self, tmp_path: Path) -> None:
+        output_file = tmp_path / "github_output.txt"
+        tokens: list[str | None] = []
+
+        def fake_fetcher(_repo: str, _sha: str, token: str | None, _api_url: str) -> list[object]:
+            tokens.append(token)
+            return [_status(state="success")]
+
+        env = {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REPOSITORY": "org/silvasonic",
+            "DOCS_ONLY": "false",
+            "HEAD_SHA": self._SHA,
+            "GITHUB_TOKEN": "fallback-tok",
+            "GITHUB_OUTPUT": str(output_file),
+        }
+        decision = ci_tier.main([], env=env, fetcher=fake_fetcher)
+
+        assert decision.tier == "fast"
+        assert tokens == ["fallback-tok"]
 
     def test_api_error_falls_back_to_full_with_reason_line(
         self,

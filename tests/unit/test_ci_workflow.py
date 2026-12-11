@@ -16,7 +16,9 @@ Verifies:
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -71,13 +73,100 @@ def _run_lines(step: dict[str, Any]) -> list[str]:
 class TestCiWorkflowTiers:
     """Structure, triggers, permissions, concurrency, and tier gating of ``ci.yml``."""
 
-    def test_required_job_names_are_unchanged(self) -> None:
+    def test_required_jobs_are_unconditional_and_cannot_continue_on_error(self) -> None:
         jobs = _load_ci()["jobs"]
 
         assert jobs["ci"]["name"] == "Full Pipeline (ci)"
         assert jobs["web"]["name"] == "Station app (web gate)"
         assert jobs["ci"]["needs"] == "changes"
         assert jobs["web"]["needs"] == "changes"
+
+        for job_id in ("changes", "ci", "web"):
+            job = jobs[job_id]
+            assert "if" not in job, f"job {job_id!r} must not be conditionally skipped"
+            assert job.get("continue-on-error") in (None, False), job_id
+            for step in job["steps"]:
+                assert step.get("continue-on-error") in (None, False), (
+                    f"{job_id}.{step.get('name')}"
+                )
+
+    def test_web_job_runs_pnpm_gate_and_clean_diff_check(self) -> None:
+        steps: list[dict[str, Any]] = _load_ci()["jobs"]["web"]["steps"]
+        by_name = {step["name"]: step for step in steps if "name" in step}
+
+        gate_step = by_name["Run the web gate"]
+        diff_step = by_name["Check that the gate changed no tracked file"]
+        assert gate_step.get("if") == "needs.changes.outputs.docs_only != 'true'"
+        assert _run_lines(gate_step) == ["pnpm run gate"]
+        assert diff_step.get("if") == "needs.changes.outputs.docs_only != 'true'"
+        assert _run_lines(diff_step) == ["git diff --exit-code -- ."]
+
+    @pytest.mark.parametrize(
+        ("event_name", "changed_file", "expected_docs_only"),
+        [
+            ("push", "README.md", "false"),
+            ("schedule", "README.md", "false"),
+            ("pull_request", "README.md", "true"),
+            ("pull_request", "scripts/ci_tier.py", "false"),
+            ("pull_request", "docs/api/openapi.yaml", "false"),
+        ],
+    )
+    def test_changes_classify_script_sets_docs_only_accurately(
+        self,
+        tmp_path: Path,
+        event_name: str,
+        changed_file: str,
+        expected_docs_only: str,
+    ) -> None:
+        steps: list[dict[str, Any]] = _load_ci()["jobs"]["changes"]["steps"]
+        detect = next(step for step in steps if step.get("id") == "detect")
+        script = str(detect["run"])
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        def _git(*args: str) -> str:
+            res = subprocess.run(
+                ["git", *args],
+                cwd=repo,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res.stdout.strip()
+
+        _git("init", "-q")
+        _git("config", "user.email", "test@example.com")
+        _git("config", "user.name", "Test")
+        _git("config", "commit.gpgsign", "false")
+        (repo / "base.txt").write_text("base\n", encoding="utf-8")
+        _git("add", "--", "base.txt")
+        _git("commit", "-q", "-m", "chore: base")
+        base_sha = _git("rev-parse", "HEAD")
+
+        target = repo / changed_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("changed\n", encoding="utf-8")
+        _git("add", "--", changed_file)
+        _git("commit", "-q", "-m", "chore: change")
+        head_sha = _git("rev-parse", "HEAD")
+
+        output_file = tmp_path / "github_output.txt"
+        run_env = {
+            **git_env,
+            "EVENT_NAME": event_name,
+            "BASE_SHA": base_sha,
+            "HEAD_SHA": head_sha,
+            "GITHUB_OUTPUT": str(output_file),
+        }
+        subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script], cwd=repo, env=run_env, check=True
+        )
+        assert output_file.read_text(encoding="utf-8").strip() == f"docs_only={expected_docs_only}"
 
     def test_triggers_match_tiered_schedule_and_tag_policy(self) -> None:
         triggers = _triggers(_load_ci())
@@ -108,7 +197,6 @@ class TestCiWorkflowTiers:
         assert workflow["jobs"]["web"].get("permissions") in (None, {"contents": "read"})
 
     def test_every_ci_step_is_gated_on_tier_except_lightweight_allowlist(self) -> None:
-        raw_text = _CI_WORKFLOW.read_text(encoding="utf-8")
         steps: list[dict[str, Any]] = _load_ci()["jobs"]["ci"]["steps"]
 
         tier_indices = [
@@ -167,8 +255,6 @@ class TestCiWorkflowTiers:
         guard = steps[tier_idx + 1]
         assert guard.get("name") == "Verify CI tier output"
         assert "exit 1" in _run_lines(guard)
-
-        assert "write access" in raw_text.lower()
 
     def test_tier_steps_run_exact_commands_and_keep_just_ci_and_just_check_isolated(self) -> None:
         steps: list[dict[str, Any]] = _load_ci()["jobs"]["ci"]["steps"]
