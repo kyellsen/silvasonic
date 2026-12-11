@@ -769,6 +769,319 @@ class TestAuthResolutionCsrfRolesAndAudit:
             await reader.dispose()
             await writer.dispose()
 
+    async def test_read_only_token_allowed_on_get_and_denied_on_unscoped_writes(
+        self, tmp_path: Path
+    ) -> None:
+        """Read-only token passes GET and is refused 403 on unscoped POST/PATCH/DELETE (M-5, R8)."""
+        db_path = tmp_path / "ro_token_writes.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            admin = await _add_user(writers, username="ro-admin", role="admin")
+            async with write(writers) as db:
+                _, ro_token = create_personal_token(
+                    db, admin, name="ro-tok", role="admin", scopes=["read"]
+                )
+                _, rw_token = create_personal_token(
+                    db, admin, name="rw-tok", role="operator", scopes=None
+                )
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+
+            @app.get("/api/v1/_test/unscoped-op")
+            async def unscoped_get(
+                principal: Principal = Depends(require_role("operator")),
+            ) -> dict[str, str]:
+                return {"role": principal.role}
+
+            @app.post("/api/v1/_test/unscoped-op")
+            async def unscoped_post(
+                principal: Principal = Depends(require_role("operator")),
+            ) -> dict[str, str]:
+                return {"role": principal.role}
+
+            @app.patch("/api/v1/_test/unscoped-op")
+            async def unscoped_patch(
+                principal: Principal = Depends(require_role("operator")),
+            ) -> dict[str, str]:
+                return {"role": principal.role}
+
+            @app.delete("/api/v1/_test/unscoped-op")
+            async def unscoped_delete(
+                principal: Principal = Depends(require_role("operator")),
+            ) -> dict[str, str]:
+                return {"role": principal.role}
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                r_get = await client.get(
+                    "/api/v1/_test/unscoped-op",
+                    headers={"Authorization": f"Bearer {ro_token}"},
+                )
+                assert r_get.status_code == 200
+
+                for method in ("POST", "PATCH", "DELETE"):
+                    r_ro = await client.request(
+                        method,
+                        "/api/v1/_test/unscoped-op",
+                        headers={"Authorization": f"Bearer {ro_token}"},
+                    )
+                    assert (r_ro.status_code, r_ro.json()["code"]) == (403, "forbidden"), method
+
+                    r_rw = await client.request(
+                        method,
+                        "/api/v1/_test/unscoped-op",
+                        headers={"Authorization": f"Bearer {rw_token}"},
+                    )
+                    assert r_rw.status_code == 200, method
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_locked_db_skips_touch_and_denied_audit_without_turning_200_or_403_into_503(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under a SQLite write lock, touch/audit failures never turn 200 or 403 into 503 (L-5)."""
+        import silvasonic.api.auth.deps as deps_mod
+
+        monkeypatch.setattr(deps_mod, "OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS", 1)
+
+        db_path = tmp_path / "locked_touch_audit.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            viewer = await _add_user(writers, username="locked-viewer", role="viewer")
+            stale_at = datetime.now(UTC) - (LAST_USED_TOUCH_INTERVAL * 4)
+            async with write(writers) as db:
+                session_row, raw_session = create_session(db, viewer, now=stale_at)
+                session_row.last_used_at = stale_at
+                token_row, raw_token = create_personal_token(
+                    db, viewer, name="locked-tok", role="viewer", now=stale_at
+                )
+                token_row.last_used_at = stale_at
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app)
+
+            locker = sqlite3.connect(db_path, isolation_level=None)
+            locker.execute("BEGIN IMMEDIATE")
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+                ) as client:
+                    r_sess = await client.get(
+                        "/api/v1/_test/viewer",
+                        headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                    )
+                    r_tok = await client.get(
+                        "/api/v1/_test/viewer",
+                        headers={"Authorization": f"Bearer {raw_token}"},
+                    )
+                    r_403 = await client.post(
+                        "/api/v1/_test/operator",
+                        headers={"Authorization": f"Bearer {raw_token}"},
+                    )
+            finally:
+                locker.execute("ROLLBACK")
+                locker.close()
+
+            assert r_sess.status_code == 200
+            assert r_tok.status_code == 200
+            assert (r_403.status_code, r_403.json()["code"]) == (403, "forbidden")
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_read_session_is_closed_before_opportunistic_touch_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read pool connection is released before opportunistic last_used_at writes (L-5)."""
+        import silvasonic.api.auth.deps as deps_mod
+
+        db_path = tmp_path / "read_before_touch.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            user = await _add_user(writers, username="order-u", role="viewer")
+            stale_at = datetime.now(UTC) - (LAST_USED_TOUCH_INTERVAL * 4)
+            async with write(writers) as db:
+                session_row, raw_session = create_session(db, user, now=stale_at)
+                session_row.last_used_at = stale_at
+                token_row, raw_token = create_personal_token(
+                    db, user, name="order-tok", role="viewer", now=stale_at
+                )
+                token_row.last_used_at = stale_at
+
+            checkedout_during_touch: list[tuple[str, int]] = []
+            orig_touch_session = deps_mod.touch_session_last_used
+            orig_touch_token = deps_mod.touch_token_last_used
+            assert isinstance(reader.pool, QueuePool)
+            reader_pool = reader.pool
+
+            async def spy_session(
+                db: AsyncSession, session_id: Any, *, now: datetime | None = None
+            ) -> bool:
+                checkedout_during_touch.append(("session", reader_pool.checkedout()))
+                return await orig_touch_session(db, session_id, now=now)
+
+            async def spy_token(
+                db: AsyncSession, token_id: Any, *, now: datetime | None = None
+            ) -> bool:
+                checkedout_during_touch.append(("token", reader_pool.checkedout()))
+                return await orig_touch_token(db, token_id, now=now)
+
+            monkeypatch.setattr(deps_mod, "touch_session_last_used", spy_session)
+            monkeypatch.setattr(deps_mod, "touch_token_last_used", spy_token)
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                assert (
+                    await client.get(
+                        "/api/v1/_test/viewer",
+                        headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                    )
+                ).status_code == 200
+                assert (
+                    await client.get(
+                        "/api/v1/_test/viewer",
+                        headers={"Authorization": f"Bearer {raw_token}"},
+                    )
+                ).status_code == 200
+
+            assert checkedout_during_touch == [("session", 0), ("token", 0)]
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_denied_audit_records_client_ip_and_request_id(self, tmp_path: Path) -> None:
+        """403 denied audit row records trusted-proxy client_ip and request_id (L-5)."""
+        db_path = tmp_path / "denied_ip.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            viewer = await _add_user(writers, username="ip-viewer", role="viewer")
+            async with write(writers) as db:
+                _, raw_token = create_personal_token(db, viewer, name="ip-tok", role="viewer")
+
+            app_trusted = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path, API_TRUSTED_PROXIES="127.0.0.1"),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app_trusted)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_trusted), base_url="http://station.local"
+            ) as client:
+                r1 = await client.post(
+                    "/api/v1/_test/operator",
+                    headers={
+                        "Authorization": f"Bearer {raw_token}",
+                        "X-Forwarded-For": "203.0.113.42",
+                        "X-Request-Id": "req-trusted-403",
+                    },
+                )
+            assert r1.status_code == 403
+
+            app_direct = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path, API_TRUSTED_PROXIES=""),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app_direct)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_direct), base_url="http://station.local"
+            ) as client:
+                r2 = await client.post(
+                    "/api/v1/_test/operator",
+                    headers={
+                        "Authorization": f"Bearer {raw_token}",
+                        "X-Forwarded-For": "198.51.100.99",
+                        "X-Request-Id": "req-direct-403",
+                    },
+                )
+            assert r2.status_code == 403
+
+            async with writers() as db:
+                rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog)
+                            .where(AuditLog.action == AUDIT_ACTION_DENIED)
+                            .order_by(AuditLog.occurred_at)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            by_req = {row.request_id: row for row in rows}
+            assert by_req["req-trusted-403"].client_ip == "203.0.113.42"
+            assert by_req["req-direct-403"].client_ip == "127.0.0.1"
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_oversized_bearer_and_session_cookie_rejected_with_zero_db_queries(
+        self, tmp_path: Path
+    ) -> None:
+        """Credentials over 512 chars fail 401 before touching SQLite (L-5)."""
+        db_path = tmp_path / "oversized_cred.db"
+        reader, writer, _ = await _init_db(db_path)
+        query_count = 0
+
+        def count_queries(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal query_count
+            query_count += 1
+
+        event.listen(reader.sync_engine, "before_cursor_execute", count_queries)
+        try:
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                r_bearer = await client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Authorization": f"Bearer {'a' * 600}"},
+                )
+                r_cookie = await client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={'b' * 600}"},
+                )
+
+            assert (r_bearer.status_code, r_bearer.json()["code"]) == (401, "unauthenticated")
+            assert (r_cookie.status_code, r_cookie.json()["code"]) == (401, "unauthenticated")
+            assert query_count == 0
+        finally:
+            event.remove(reader.sync_engine, "before_cursor_execute", count_queries)
+            await reader.dispose()
+            await writer.dispose()
+
 
 @pytest.mark.integration
 class TestResilientLifespan:
@@ -1445,5 +1758,141 @@ class TestResilientLifespan:
             finally:
                 con.close()
         finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_lifespan_warms_dummy_hash_and_cancels_background_tasks_on_shutdown(
+        self, tmp_path: Path
+    ) -> None:
+        """Lifespan pre-warms Argon2 dummy hash on startup and cancels both tasks on exit (L-5)."""
+        from silvasonic.api.auth.crypto import _dummy_hash
+
+        db_path = tmp_path / "shutdown_tasks.db"
+        reader, writer, _ = await _init_db(db_path)
+        locked_dir = tmp_path / "unwritable"
+        locked_dir.mkdir(mode=0o500)
+        token_path = locked_dir / "fleet-agent.token"
+        try:
+            _dummy_hash.cache_clear()
+            assert _dummy_hash.cache_info().currsize == 0
+
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(3600.0,),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    assert _dummy_hash.cache_info().currsize == 1
+                    retention_task = app.state.retention_task
+                    retry_task = app.state.fleet_token_retry_task
+                    assert retention_task is not None and not retention_task.done()
+                    assert retry_task is not None and not retry_task.done()
+
+            assert retention_task.cancelled()
+            assert retry_task.cancelled()
+            assert app.state.retention_task is None
+            assert app.state.fleet_token_retry_task is None
+        finally:
+            os.chmod(locked_dir, 0o700)
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_default_clock_check_wired_into_create_app_prevents_age_pruning_when_unsynced(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Omitting clock_synchronized uses adjtimex(2) and skips age pruning unsynced (L-5)."""
+        import silvasonic.api.app as app_mod
+
+        monkeypatch.setattr(app_mod, "_adjtimex", lambda: lambda _buf: -1)
+
+        db_path = tmp_path / "default_clock.db"
+        reader, writer, writers = await _init_db(db_path)
+        now = datetime.now(UTC)
+        try:
+            user = await _add_user(writers, username="unsynced-admin", role="admin")
+            async with write(writers) as db:
+                db.add(
+                    AuthSession(
+                        token_hash=hash_token(secrets.token_hex(16)),
+                        user_id=user.id,
+                        created_at=now - timedelta(days=60),
+                        last_used_at=now - timedelta(days=60),
+                        expires_at=now - timedelta(days=30),
+                    )
+                )
+
+            # Omit clock_synchronized so create_app wires its default clock_is_synchronized.
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path, API_RETENTION_INTERVAL_S=0.01),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    await asyncio.wait_for(app.state.retention_cycle_event.wait(), timeout=5.0)
+
+            async with writers() as db:
+                remaining = (await db.execute(select(AuthSession))).scalars().all()
+            assert len(remaining) == 1
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_default_fleet_token_retry_backoff_caps_at_30_seconds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Default fleet-token retry schedule backs off exponentially and caps at 30.0 s (L-5)."""
+        import silvasonic.api.app as app_mod
+
+        db_path = tmp_path / "default_backoff.db"
+        reader, writer, _ = await _init_db(db_path)
+        locked_dir = tmp_path / "backoff_locked"
+        locked_dir.mkdir(mode=0o500)
+        token_path = locked_dir / "fleet-agent.token"
+
+        recorded_delays: list[float] = []
+        real_sleep = asyncio.sleep
+        hold_retention = asyncio.Event()
+
+        async def fake_sleep(delay: float) -> None:
+            if delay >= 9_000.0:
+                await hold_retention.wait()
+                return
+            recorded_delays.append(delay)
+            if len(recorded_delays) == 8:
+                os.chmod(locked_dir, 0o700)
+            await real_sleep(0)
+
+        monkeypatch.setattr(app_mod.asyncio, "sleep", fake_sleep)
+        try:
+            # Omit fleet_token_retry_delays so create_app uses DEFAULT_FLEET_TOKEN_RETRY_DELAYS.
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=9_999.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    retry_task = app.state.fleet_token_retry_task
+                    assert retry_task is not None
+                    await asyncio.wait_for(retry_task, timeout=5.0)
+
+            assert recorded_delays == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
+            assert token_path.exists()
+        finally:
+            os.chmod(locked_dir, 0o700)
             await reader.dispose()
             await writer.dispose()
