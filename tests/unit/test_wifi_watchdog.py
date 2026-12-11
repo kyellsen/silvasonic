@@ -16,10 +16,13 @@ import configparser
 import importlib.util
 import inspect
 import json
+import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -85,6 +88,32 @@ def _load_watchdog() -> Any:
 def _escape_terse(value: str) -> str:
     """Escape a field value the way ``nmcli -t -e yes`` does."""
     return value.replace("\\", "\\\\").replace(":", "\\:")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _nmcli_path_guard(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Shadow ``nmcli`` on PATH so no unit test can ever spawn the host binary."""
+    guard_dir = tmp_path_factory.mktemp("nmcli_guard")
+    log_file = guard_dir / "invocations.log"
+    fake_nmcli = guard_dir / "nmcli"
+    fake_nmcli.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log_file))}\n"
+        "echo 'FORBIDDEN: unit test invoked real nmcli' >&2\n"
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    fake_nmcli.chmod(0o755)
+    old_path = os.environ.get("PATH")
+    os.environ["PATH"] = f"{guard_dir}{os.pathsep}{old_path}" if old_path else str(guard_dir)
+    try:
+        yield log_file
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
+        invocations = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+        assert invocations == [], f"Unit test invoked real nmcli subprocess: {invocations!r}"
 
 
 class _FakeNmcli:
@@ -2004,18 +2033,26 @@ class TestWifiWatchdogDecisions:
         assert result.stderr == "err\ufffd\n"
 
     def test_main_exits_zero_and_run_tick_defaults_to_monotonic_clock(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         mod = _load_watchdog()
         assert inspect.signature(mod.run_tick).parameters["clock"].default is time.monotonic
 
         monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
-        monkeypatch.setattr(
-            mod,
-            "run_nmcli",
-            lambda _cmd, _timeout: mod.CommandResult(8, "", "NetworkManager is not running."),
-        )
+        calls: list[tuple[list[str], float]] = []
+
+        def fake_run_nmcli(cmd: Sequence[str], timeout: float) -> Any:
+            calls.append((list(cmd), timeout))
+            return mod.CommandResult(8, "", "NetworkManager is not running.")
+
+        monkeypatch.setattr(mod, "run_nmcli", fake_run_nmcli)
         assert mod.main() == 0
+        assert len(calls) == 1
+        assert calls[0][0][-2:] == ["radio", "all"]
+        assert capsys.readouterr().out.strip() == "event=skip reason=networkmanager_not_running"
 
     def test_parsers_reject_option_like_device_names_and_uuids(self) -> None:
         mod = _load_watchdog()
@@ -2075,6 +2112,15 @@ class TestWifiWatchdogDecisions:
         saved = json.loads(state_file.read_text(encoding="utf-8"))
         assert saved["devices"]["wlan0"]["failed_attempts"] == 0
         assert saved["devices"]["wlan0"]["first_seen_down"] is None
+
+    def test_no_unit_test_reaches_real_nmcli_subprocess(self, _nmcli_path_guard: Path) -> None:
+        assert shutil.which("nmcli") == str(_nmcli_path_guard.parent / "nmcli")
+        invocations = (
+            _nmcli_path_guard.read_text(encoding="utf-8").splitlines()
+            if _nmcli_path_guard.exists()
+            else []
+        )
+        assert invocations == []
 
 
 # --- R3: systemd unit files & station playbook checks -----------------------
