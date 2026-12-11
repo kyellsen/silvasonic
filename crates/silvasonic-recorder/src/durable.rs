@@ -3399,35 +3399,13 @@ mod tests {
         assert_eq!(fs::read(&active_part).unwrap(), active_bytes);
         assert_eq!(fs::read(&active_scratch).unwrap(), partial_bytes);
 
-        // Verify rescued audio preserves exact sample values and positions (F6).
+        // Verify rescued audio preserves exact sample values and positions in-process
+        // (F6 + rev1 Finding 2: no child process spawned inside `--lib` tests).
         let hdr = parse_flac_header(&promoted[0]).unwrap();
         assert!(hdr.total_samples > 10_000 && hdr.total_samples < n_frames);
         let probe = crate::verify::verify_flac_strict(&promoted[0]).unwrap();
         assert_eq!(probe.frames, hdr.total_samples);
-        let decode_out = std::process::Command::new("flac")
-            .args([
-                "-d",
-                "-s",
-                "-c",
-                "--force-raw-format",
-                "--endian=little",
-                "--sign=signed",
-                "--",
-            ])
-            .arg(&promoted[0])
-            .output()
-            .expect("flac decode failed");
-        assert!(
-            decode_out.status.success(),
-            "flac -d failed on {}: {}",
-            promoted[0].display(),
-            String::from_utf8_lossy(&decode_out.stderr)
-        );
-        let decoded: Vec<i32> = decode_out
-            .stdout
-            .chunks_exact(2)
-            .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])))
-            .collect();
+        let decoded = crate::verify::decode_flac_mono_i32(&promoted[0]).unwrap();
         assert_eq!(decoded.len(), hdr.total_samples as usize);
         assert_eq!(
             decoded,
