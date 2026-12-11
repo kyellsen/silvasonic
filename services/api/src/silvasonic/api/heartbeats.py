@@ -206,7 +206,9 @@ class FileStatusSource:
                     "api.heartbeat_misplaced", instance=status.instance, claims=beat.instance_id
                 )
                 continue
-            if ages[status.instance] > beat.stale_after_s:
+            # A native Recorder's terminal `stopped` status never expires (ADR-0042, B-5, N-7).
+            is_terminal_stopped = beat.recorder is not None and beat.recorder.state == "stopped"
+            if not is_terminal_stopped and ages[status.instance] > beat.stale_after_s:
                 continue
             by_instance[status.instance] = beat
         return Heartbeats(available=True, by_instance=by_instance)

@@ -2125,6 +2125,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "silvasonic-apikit" },
     { name = "silvasonic-core" },
+    { name = "soundfile" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -2136,6 +2137,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "silvasonic-apikit", editable = "packages/apikit" },
     { name = "silvasonic-core", editable = "packages/core" },
+    { name = "soundfile", specifier = ">=0.13.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]
 

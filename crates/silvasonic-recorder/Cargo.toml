@@ -1,0 +1,25 @@
+[package]
+name = "silvasonic-recorder"
+version = "0.10.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Native ALSA bioacoustic audio recorder with lock-free buffering, libsoxr resampling, and direct libFLAC encoding"
+license-file = "../../LICENCE"
+
+[[bin]]
+name = "silvasonic-recorder"
+path = "src/main.rs"
+
+[dependencies]
+alsa = "0.9"
+libc = "0.2"
+rtrb = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+
+[build-dependencies]
+pkg-config = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

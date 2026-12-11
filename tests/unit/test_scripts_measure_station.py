@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
+from typing import Any
 
+import measure_station
+import numpy as np
 import pytest
+import soundfile as sf
 from measure_station import (
     ContainerSample,
     HostSample,
@@ -399,3 +404,738 @@ class TestContainerSummary:
         assert summary["anon_mib_mean"] == pytest.approx(300.0)
         assert summary["anon_mib_max"] == pytest.approx(400.0)
         assert summary["pss_mib_mean"] is None
+
+
+def _flac_header(seconds: float, *, rate: int = 384_000, channels: int = 1, bps: int = 16) -> bytes:
+    """Build a minimal 42-byte FLAC header carrying a valid STREAMINFO metadata block."""
+    total_samples = round(seconds * rate)
+    packed = (
+        ((rate & 0xFFFFF) << 44)
+        | (((channels - 1) & 0x7) << 41)
+        | (((bps - 1) & 0x1F) << 36)
+        | (total_samples & ((1 << 36) - 1))
+    )
+    streaminfo = (
+        struct.pack(">HH", 4096, 4096)
+        + b"\x00\x00\x00"
+        + b"\x00\x00\x00"
+        + packed.to_bytes(8, "big")
+        + (b"\x00" * 16)
+    )
+    assert len(streaminfo) == 34
+    return b"fLaC" + bytes([0x80, 0x00, 0x00, 34]) + streaminfo
+
+
+def _journal_line(
+    *,
+    stamp: str,
+    started_at: str,
+    duration_s: int = 10,
+    run_id: str = "a1b2c3d4",
+    seq: int = 0,
+    raw_frames: int = 3_840_000,
+    raw_rate: int = 384_000,
+    raw_size: int = 240_000,
+    proc_frames: int | None = 480_000,
+    proc_rate: int = 48_000,
+    proc_size: int = 42_000,
+    frames_lost_before: int = 0,
+    clock_synced: bool = True,
+) -> dict[str, object]:
+    """Build one segment-journal v1.0.0 entry for fabricated tests."""
+    suffix = "" if clock_synced else "_unsynced"
+    stem = f"{stamp}_{duration_s}s_{run_id}_{seq:08d}{suffix}"
+    files: dict[str, object] = {
+        "raw": {
+            "name": f"{stem}.flac",
+            "sample_rate_hz": raw_rate,
+            "channels": 1,
+            "frames": raw_frames,
+            "size_bytes": raw_size,
+            "sha256": "0" * 64,
+        }
+    }
+    if proc_frames is not None:
+        files["processed"] = {
+            "name": f"{stem}.flac",
+            "sample_rate_hz": proc_rate,
+            "channels": 1,
+            "frames": proc_frames,
+            "size_bytes": proc_size,
+            "sha256": "1" * 64,
+        }
+    return {
+        "v": 1,
+        "segment": stem,
+        "run_id": run_id,
+        "sequence": seq,
+        "started_at": started_at,
+        "clock_synced": clock_synced,
+        "frames_lost_before": frames_lost_before,
+        "files": files,
+    }
+
+
+def _write_journaled_files(ws: Path, entries: list[dict[str, object]]) -> None:
+    """Create on-disk segment files matching each journal entry's declared ``size_bytes``."""
+    for entry in entries:
+        files = entry["files"]
+        assert isinstance(files, dict)
+        for stream_name, finfo in files.items():
+            assert isinstance(finfo, dict)
+            target = ws / "data" / stream_name / str(finfo["name"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            size_bytes = int(finfo["size_bytes"])
+            target.write_bytes(b"\x00" * size_bytes)
+
+
+@pytest.mark.unit
+class TestNativeFlacAndJournal:
+    """Native Rust Recorder `.flac` segments and `segment-journal` v1.0.0 support."""
+
+    def test_parse_segment_accepts_flac_and_rejects_partial_files(self) -> None:
+        """Both synced and unsynced `.flac` names parse; `.part.flac` and foreign names do not."""
+        seg = parse_segment("2027-01-15T08-00-00Z_10s_a1b2c3d4_00000007.flac", 321_000)
+        assert seg == Segment(start=RUN_START, duration_s=10, run="a1b2c3d4", seq=7, size=321_000)
+        unsynced = parse_segment("2027-01-15T08-00-10Z_10s_a1b2c3d4_00000008_unsynced.flac", 100)
+        assert unsynced is not None
+        assert parse_segment("a1b2c3d4_00000007.part.flac", 100) is None
+        assert parse_segment("notes.flac", 100) is None
+
+    def test_flac_audio_seconds_reads_streaminfo_and_real_flac(self, tmp_path: Path) -> None:
+        """Pure-stdlib FLAC duration reader handles fabricated headers and real FLAC files."""
+        hdr = tmp_path / "hdr.flac"
+        hdr.write_bytes(_flac_header(7.5, rate=384_000))
+        assert measure_station.flac_audio_seconds(hdr) == pytest.approx(7.5)
+
+        real = tmp_path / "real.flac"
+        sf.write(real, np.zeros(48_000 * 2, dtype=np.int16), 48_000, format="FLAC")
+        assert measure_station.flac_audio_seconds(real) == pytest.approx(2.0)
+
+        zero_samples = tmp_path / "unfinalized.flac"
+        zero_samples.write_bytes(_flac_header(0.0, rate=48_000))
+        assert measure_station.flac_audio_seconds(zero_samples) is None
+
+        bad = tmp_path / "bad.flac"
+        bad.write_bytes(b"not-a-flac" * 10)
+        assert measure_station.flac_audio_seconds(bad) is None
+        assert measure_station.flac_audio_seconds(tmp_path / "missing.flac") is None
+
+    def test_scan_streams_finds_unjournaled_flac_segments(self, tmp_path: Path) -> None:
+        """Even without a journal, `.flac` segments are discovered and their lengths read."""
+        for stream_name, rate in (("raw", 384_000), ("processed", 48_000)):
+            stream = tmp_path / "recorder" / "pine-ridge-mic" / "data" / stream_name
+            stream.mkdir(parents=True)
+            (stream / "2027-01-15T08-00-00Z_10s_a1b2c3d4_00000000.flac").write_bytes(
+                _flac_header(10.0, rate=rate)
+            )
+            (stream / "2027-01-15T08-00-10Z_10s_a1b2c3d4_00000001.flac").write_bytes(
+                _flac_header(6.0, rate=rate)
+            )
+            (stream / "2027-01-15T08-00-20Z_10s_a1b2c3d4_00000002.flac").write_bytes(
+                _flac_header(10.0, rate=rate)
+            )
+
+        reports = scan_streams(tmp_path, since=RUN_START, elapsed_s=30)
+
+        assert list(reports) == ["pine-ridge-mic/processed", "pine-ridge-mic/raw"]
+        for report in reports.values():
+            assert (report.segments, report.short, report.missing) == (3, 1, 0)
+            assert report.lost_s == pytest.approx(4.0)
+
+    def test_scan_streams_reads_journal_for_segments_gaps_and_short_segments(
+        self, tmp_path: Path
+    ) -> None:
+        """Journal gives exact frame lengths and capture-rate gaps for both raw and processed."""
+        ws = tmp_path / "recorder" / "cedar-creek-mic"
+        raw_dir = ws / "data" / "raw"
+        proc_dir = ws / "data" / "processed"
+        journal_dir = ws / "journal"
+        raw_dir.mkdir(parents=True)
+        proc_dir.mkdir(parents=True)
+        journal_dir.mkdir(parents=True)
+
+        # Seq 0: 10.0 s; Seq 1: cut short at 7.0 s by a 0.3 s xrun; Seq 2: starts at +17.3 s
+        # with frames_lost_before = 115_200 (0.3 s at 384 kHz capture rate); Seq 3: 10.0 s.
+        entries = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_frames=3_840_000,
+                proc_frames=480_000,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_frames=2_688_000,  # 7.0 s
+                proc_frames=336_000,  # 7.0 s
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-17Z",
+                started_at="2027-01-15T08:00:17.300000Z",
+                seq=2,
+                raw_frames=3_840_000,
+                proc_frames=480_000,
+                frames_lost_before=115_200,  # 0.3 s at 384 kHz
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-27Z",
+                started_at="2027-01-15T08:00:27.300000Z",
+                seq=3,
+                raw_frames=3_840_000,
+                proc_frames=480_000,
+            ),
+        ]
+        # Write on-disk FLAC files matching the journal's declared size_bytes.
+        for entry in entries:
+            files = entry["files"]
+            assert isinstance(files, dict)
+            assert isinstance(files["raw"], dict) and isinstance(files["processed"], dict)
+            files["raw"]["size_bytes"] = 64
+            files["processed"]["size_bytes"] = 48
+        _write_journaled_files(ws, entries)
+        (journal_dir / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        reports = scan_streams(tmp_path, since=RUN_START, elapsed_s=37.3)
+
+        assert list(reports) == ["cedar-creek-mic/processed", "cedar-creek-mic/raw"]
+        for key, report in reports.items():
+            assert report.segments == 4, key
+            assert report.short == 1, key
+            assert report.missing == 0, key
+            assert report.restarts == 0, key
+            assert report.unreadable == 0, key
+            assert report.lost_s == pytest.approx(0.3), key
+            assert report.max_gap_s == pytest.approx(0.3), key
+
+    def test_journal_boundary_gap_and_clean_split_without_loss(self, tmp_path: Path) -> None:
+        """A gap between full segments counts as lost audio; a zero-loss cut is a fragment."""
+        ws = tmp_path / "recorder" / "birch-hollow-mic"
+        journal_dir = ws / "journal"
+        journal_dir.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_frames=3_840_000,
+                proc_frames=None,
+            ),
+            # 0.4 s gap right between two full 10.0 s segments
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.400000Z",
+                seq=1,
+                raw_frames=1_536_000,  # 4.0 s clean split (e.g. clock step)
+                proc_frames=None,
+                frames_lost_before=153_600,  # 0.4 s at 384 kHz
+            ),
+            # Clean continuation after the 4.0 s cut: 0 frames lost
+            _journal_line(
+                stamp="2027-01-15T08-00-14Z",
+                started_at="2027-01-15T08:00:14.400000Z",
+                seq=2,
+                raw_frames=3_840_000,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+        ]
+        for entry in entries:
+            files = entry["files"]
+            assert isinstance(files, dict) and isinstance(files["raw"], dict)
+            files["raw"]["size_bytes"] = 64
+        _write_journaled_files(ws, entries)
+        (journal_dir / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=24.4)["birch-hollow-mic/raw"]
+        assert report.segments == 3
+        assert report.lost_s == pytest.approx(0.4)
+        assert report.short == 0
+        assert report.fragments == 1
+        assert report.max_gap_s == pytest.approx(0.4)
+
+    def test_journal_ignores_truncated_tail_and_future_major_and_counts_missing_and_restart(
+        self, tmp_path: Path
+    ) -> None:
+        """Incomplete lines and v>1 lines are skipped; skipped sequences and restarts count."""
+        ws = tmp_path / "recorder" / "maple-knoll-mic"
+        journal_dir = ws / "journal"
+        journal_dir.mkdir(parents=True)
+
+        valid_entries = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                run_id="11111111",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            # seq 1 missing
+            _journal_line(
+                stamp="2027-01-15T08-00-20Z",
+                started_at="2027-01-15T08:00:20.000000Z",
+                run_id="11111111",
+                seq=2,
+                raw_frames=1_920_000,  # 5.0 s before restart
+                raw_size=64,
+                proc_frames=None,
+            ),
+            # New run starts 8.0 s after seq 2 started -> 3.0 s restart gap
+            _journal_line(
+                stamp="2027-01-15T08-00-28Z",
+                started_at="2027-01-15T08:00:28.000000Z",
+                run_id="22222222",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+        ]
+        _write_journaled_files(ws, valid_entries)
+        lines = [json.dumps(e) for e in valid_entries] + [json.dumps({"v": 2, "segment": "future"})]
+        # Append a truncated line without trailing newline (simulating a power cut).
+        text = "\n".join(lines) + '\n{"v":1,"segment":"truncated'
+        (journal_dir / "segments-2027-01-15.jsonl").write_text(text, encoding="utf-8")
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=38.0)["maple-knoll-mic/raw"]
+        assert (report.segments, report.missing, report.restarts) == (3, 1, 1)
+        assert report.lost_s == pytest.approx(10.0)
+        assert report.restart_gap_s == pytest.approx(3.0)
+
+    def test_mixed_wav_to_native_flac_cutover_reports_switch_gap(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A workspace with legacy `.wav` history beside new journaled `.flac` counts both."""
+        ws = tmp_path / "recorder" / "alder-grove-mic"
+        raw_dir = ws / "data" / "raw"
+        journal_dir = ws / "journal"
+        raw_dir.mkdir(parents=True)
+        journal_dir.mkdir(parents=True)
+
+        # Legacy WAV run ends with a 10 s segment at 08:00:00Z.
+        (raw_dir / "2027-01-15T08-00-00Z_10s_oldrun01_00000001.wav").write_bytes(
+            _wav(10.0, rate=800)
+        )
+        # Native FLAC run begins 15 s after the WAV segment started -> 5.0 s switch gap.
+        flac_payload = _flac_header(10.0)
+        flac_entry = _journal_line(
+            stamp="2027-01-15T08-00-15Z",
+            started_at="2027-01-15T08:00:15.000000Z",
+            run_id="newrun02",
+            seq=0,
+            raw_size=len(flac_payload),
+            proc_frames=None,
+        )
+        (raw_dir / f"{flac_entry['segment']}.flac").write_bytes(flac_payload)
+        (journal_dir / "segments-2027-01-15.jsonl").write_text(
+            json.dumps(flac_entry) + "\n", encoding="utf-8"
+        )
+
+        code = main(["--workspace", str(tmp_path), "--audio-loss-since", str(RUN_START)])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert (
+            "Stream alder-grove-mic/raw: 0.00 s of audio lost in 0 short and 0 missing segments"
+            " · 5.0 s without audio across 1 restarts · 2 segments" in out
+        )
+
+    @pytest.mark.parametrize(
+        "present_seqs",
+        [
+            pytest.param((0, 3), id="middle-two-deleted"),
+            pytest.param((0, 1), id="tail-two-deleted"),
+            pytest.param((), id="all-four-deleted"),
+        ],
+    )
+    def test_journaled_segments_missing_on_disk_are_counted_as_lost_audio(
+        self, tmp_path: Path, present_seqs: tuple[int, ...]
+    ) -> None:
+        """Directory existence is truth: journaled segments missing from disk count as lost."""
+        ws = tmp_path / "recorder" / "spruce-bend-mic"
+        raw_dir = ws / "data" / "raw"
+        journal_dir = ws / "journal"
+        raw_dir.mkdir(parents=True)
+        journal_dir.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp=f"2027-01-15T08-00-{seq * 10:02d}Z",
+                started_at=f"2027-01-15T08:00:{seq * 10:02d}.000000Z",
+                seq=seq,
+                raw_size=1000,
+                proc_frames=None,
+            )
+            for seq in range(4)
+        ]
+        for seq in present_seqs:
+            stem = entries[seq]["segment"]
+            (raw_dir / f"{stem}.flac").write_bytes(b"x" * 1000)
+        (journal_dir / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=40.0)["spruce-bend-mic/raw"]
+        expected_missing = 4 - len(present_seqs)
+        assert report.segments == len(present_seqs)
+        assert report.missing == expected_missing
+        assert report.lost_s == pytest.approx(expected_missing * 10.0)
+        assert report.bytes_written == len(present_seqs) * 1000
+
+    def test_journaled_segments_empty_or_truncated_on_disk_are_unreadable_and_lost(
+        self, tmp_path: Path
+    ) -> None:
+        """Journaled files that are empty or size-mismatched on disk never count as held audio."""
+        # Case A: four journaled segments, all four files on disk are 0 bytes.
+        ws_empty = tmp_path / "empty" / "recorder" / "hazel-ridge-mic"
+        raw_empty = ws_empty / "data" / "raw"
+        j_empty = ws_empty / "journal"
+        raw_empty.mkdir(parents=True)
+        j_empty.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp=f"2027-01-15T08-00-{seq * 10:02d}Z",
+                started_at=f"2027-01-15T08:00:{seq * 10:02d}.000000Z",
+                seq=seq,
+                raw_size=1000,
+                proc_frames=None,
+            )
+            for seq in range(4)
+        ]
+        for entry in entries:
+            (raw_empty / f"{entry['segment']}.flac").write_bytes(b"")
+        (j_empty / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        rep_empty = scan_streams(tmp_path / "empty", since=RUN_START, elapsed_s=40.0)[
+            "hazel-ridge-mic/raw"
+        ]
+        assert rep_empty.segments == 4
+        assert rep_empty.unreadable == 4
+        assert rep_empty.short == 3
+        assert rep_empty.lost_s == pytest.approx(30.0)
+        assert rep_empty.bytes_written == 0
+
+        # Case B: seq 1 truncated to a 42-byte header (size != journal size_bytes=1000).
+        ws_trunc = tmp_path / "trunc" / "recorder" / "willow-fork-mic"
+        raw_trunc = ws_trunc / "data" / "raw"
+        j_trunc = ws_trunc / "journal"
+        raw_trunc.mkdir(parents=True)
+        j_trunc.mkdir(parents=True)
+
+        hdr42 = _flac_header(10.0)
+        for seq, entry in enumerate(entries):
+            payload = hdr42 if seq == 1 else b"x" * 1000
+            (raw_trunc / f"{entry['segment']}.flac").write_bytes(payload)
+        (j_trunc / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        rep_trunc = scan_streams(tmp_path / "trunc", since=RUN_START, elapsed_s=40.0)[
+            "willow-fork-mic/raw"
+        ]
+        assert rep_trunc.segments == 4
+        assert rep_trunc.unreadable == 1
+        assert rep_trunc.short == 1
+        assert rep_trunc.lost_s == pytest.approx(10.0)
+        assert rep_trunc.bytes_written == 3000 + len(hdr42)
+
+    def test_journal_skips_undecodable_bytes_without_crashing(self, tmp_path: Path) -> None:
+        """Corrupt non-UTF-8 bytes in an unfsynced journal line are skipped, not fatal."""
+        ws = tmp_path / "recorder" / "larch-cove-mic"
+        journal_dir = ws / "journal"
+        journal_dir.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+            ),
+        ]
+        _write_journaled_files(ws, entries)
+        raw_bytes = (
+            (json.dumps(entries[0]) + "\n").encode("utf-8")
+            + b"\xff\xfe\x80not-valid-utf8\n"
+            + (json.dumps(entries[1]) + "\n").encode("utf-8")
+        )
+        (journal_dir / "segments-2027-01-15.jsonl").write_bytes(raw_bytes)
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=20.0)["larch-cove-mic/raw"]
+        assert (report.segments, report.missing, report.unreadable) == (2, 0, 0)
+        assert report.lost_s == pytest.approx(0.0)
+
+    def test_journal_skips_past_day_files_before_since(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Daily journal files older than the UTC day of ``since`` are never opened."""
+        ws = tmp_path / "recorder" / "aspen-mesa-mic"
+        journal_dir = ws / "journal"
+        journal_dir.mkdir(parents=True)
+
+        old_entry = _journal_line(
+            stamp="2027-01-10T08-00-00Z",
+            started_at="2027-01-10T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        cur_entry = _journal_line(
+            stamp="2027-01-15T08-00-00Z",
+            started_at="2027-01-15T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        _write_journaled_files(ws, [old_entry, cur_entry])
+        old_jpath = journal_dir / "segments-2027-01-10.jsonl"
+        cur_jpath = journal_dir / "segments-2027-01-15.jsonl"
+        old_jpath.write_text(json.dumps(old_entry) + "\n", encoding="utf-8")
+        cur_jpath.write_text(json.dumps(cur_entry) + "\n", encoding="utf-8")
+
+        opened_journals: list[str] = []
+        real_open = Path.open
+
+        def _tracking_open(self_path: Path, *args: Any, **kwargs: Any) -> Any:
+            if self_path.suffix == ".jsonl":
+                opened_journals.append(self_path.name)
+            return real_open(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", _tracking_open)
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=10.0)["aspen-mesa-mic/raw"]
+        assert report.segments == 1
+        assert opened_journals == ["segments-2027-01-15.jsonl"]
+
+    def test_journal_unrecorded_hole_with_zero_frames_lost_counts_as_lost_audio(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F2: an unrecorded >2.5 s timeline hole with frames_lost_before=0 counts."""
+        # Case A: 10 s segments at 0, 10, 80, 90 s (60 s hole, frames_lost_before=0).
+        ws_a = tmp_path / "case-a" / "recorder" / "hemlock-gap-mic"
+        (ws_a / "journal").mkdir(parents=True)
+        entries_a = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-01-20Z",
+                started_at="2027-01-15T08:01:20.000000Z",
+                seq=2,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-01-30Z",
+                started_at="2027-01-15T08:01:30.000000Z",
+                seq=3,
+                raw_size=64,
+                proc_frames=None,
+            ),
+        ]
+        _write_journaled_files(ws_a, entries_a)
+        (ws_a / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_a), encoding="utf-8"
+        )
+        rep_a = scan_streams(tmp_path / "case-a", since=RUN_START, elapsed_s=100.0)[
+            "hemlock-gap-mic/raw"
+        ]
+        assert rep_a.lost_s == pytest.approx(60.0)
+        assert rep_a.irregular == 1
+        assert rep_a.max_gap_s == pytest.approx(60.0)
+        assert (rep_a.short, rep_a.fragments) == (0, 0)
+
+        # Case B: same timestamps, seq=1 only 4 s long -> 66 s lost, 1 short, 0 fragments.
+        ws_b = tmp_path / "case-b" / "recorder" / "hemlock-short-mic"
+        (ws_b / "journal").mkdir(parents=True)
+        entries_b = [
+            entries_a[0],
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_frames=4 * 384_000,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            entries_a[2],
+            entries_a[3],
+        ]
+        _write_journaled_files(ws_b, entries_b)
+        (ws_b / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_b), encoding="utf-8"
+        )
+        rep_b = scan_streams(tmp_path / "case-b", since=RUN_START, elapsed_s=100.0)[
+            "hemlock-short-mic/raw"
+        ]
+        assert rep_b.lost_s == pytest.approx(66.0)
+        assert rep_b.irregular == 1
+        assert rep_b.short == 1
+        assert rep_b.fragments == 0
+        assert rep_b.max_gap_s == pytest.approx(66.0)
+
+        # Case C: ordinary 2.0 s clock reanchor (within 2.5 s tolerance) is NOT loss.
+        ws_c = tmp_path / "case-c" / "recorder" / "hemlock-drift-mic"
+        (ws_c / "journal").mkdir(parents=True)
+        entries_c = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-12Z",
+                started_at="2027-01-15T08:00:12.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-22Z",
+                started_at="2027-01-15T08:00:22.000000Z",
+                seq=2,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+        ]
+        _write_journaled_files(ws_c, entries_c)
+        (ws_c / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_c), encoding="utf-8"
+        )
+        rep_c = scan_streams(tmp_path / "case-c", since=RUN_START, elapsed_s=32.0)[
+            "hemlock-drift-mic/raw"
+        ]
+        assert rep_c.lost_s == pytest.approx(0.0)
+        assert rep_c.irregular == 0
+
+    def test_r2_f6_journal_refuses_valid_v2_line_and_unterminated_valid_json(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F6: valid-shape v>1 lines and complete JSON lacking newline are ignored."""
+        # 1. Fully valid journal entry except v=2 must be refused by the version check alone.
+        ws_v2 = tmp_path / "v2" / "recorder" / "cedar-v2-mic"
+        (ws_v2 / "journal").mkdir(parents=True)
+        entry_v2 = _journal_line(
+            stamp="2027-01-15T08-00-00Z",
+            started_at="2027-01-15T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        entry_v2["v"] = 2
+        (ws_v2 / "journal" / "segments-2027-01-15.jsonl").write_text(
+            json.dumps(entry_v2) + "\n", encoding="utf-8"
+        )
+        assert measure_station.read_journal_segments(ws_v2) == {}
+
+        # 2. Complete, syntactically valid v=1 JSON entry missing trailing '\n' must be ignored.
+        ws_nonl = tmp_path / "nonl" / "recorder" / "cedar-nonl-mic"
+        (ws_nonl / "journal").mkdir(parents=True)
+        entry_v1 = _journal_line(
+            stamp="2027-01-15T08-00-00Z",
+            started_at="2027-01-15T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        (ws_nonl / "journal" / "segments-2027-01-15.jsonl").write_text(
+            json.dumps(entry_v1), encoding="utf-8"
+        )
+        assert measure_station.read_journal_segments(ws_nonl) == {}
+
+    def test_r2_f6_journal_large_gap_marks_irregular_and_first_segment_gap_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F6: >1.5 s journaled gap increments irregular; gap on first segment counts."""
+        # 1. Journaled 2.0 s gap (> SEGMENT_TOLERANCE_S=1.5) matching wall clock sets irregular=1.
+        ws_irr = tmp_path / "irr" / "recorder" / "fir-irr-mic"
+        (ws_irr / "journal").mkdir(parents=True)
+        entries_irr = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-12Z",
+                started_at="2027-01-15T08:00:12.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=2 * 384_000,  # 2.0 s at 384 kHz
+            ),
+        ]
+        _write_journaled_files(ws_irr, entries_irr)
+        (ws_irr / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_irr), encoding="utf-8"
+        )
+        rep_irr = scan_streams(tmp_path / "irr", since=RUN_START, elapsed_s=22.0)["fir-irr-mic/raw"]
+        assert rep_irr.lost_s == pytest.approx(2.0)
+        assert rep_irr.max_gap_s == pytest.approx(2.0)
+        assert rep_irr.irregular == 1
+
+        # 2. First segment in the window carrying frames_lost_before=0.5 s counts toward lost_s.
+        ws_first = tmp_path / "first" / "recorder" / "fir-first-mic"
+        (ws_first / "journal").mkdir(parents=True)
+        entries_first = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=5,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=192_000,  # 0.5 s at 384 kHz
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=6,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+        ]
+        _write_journaled_files(ws_first, entries_first)
+        (ws_first / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_first), encoding="utf-8"
+        )
+        rep_first = scan_streams(tmp_path / "first", since=RUN_START, elapsed_s=20.0)[
+            "fir-first-mic/raw"
+        ]
+        assert rep_first.lost_s == pytest.approx(0.5)
+        assert rep_first.max_gap_s == pytest.approx(0.5)

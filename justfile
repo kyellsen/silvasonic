@@ -107,6 +107,10 @@ alias c := check
 check *targets:
     @{{ BOOTSTRAP_PYTHON }} scripts/check.py {{targets}}
 
+# 🦀 Rust static checks (cargo fmt --check + cargo clippy -- -D warnings)
+check-rust:
+    @{{ BOOTSTRAP_PYTHON }} scripts/rust_gate.py static
+
 # 🕵️ Verify (Code Quality + Integration Tests) -> ~35s
 alias v := verify
 verify *targets:
@@ -131,6 +135,11 @@ pr *args:
 deploy-dev *args:
     @{{ BOOTSTRAP_PYTHON }} scripts/deploy_dev.py "$@"
 
+# 📦 Build a local native release tarball for the host architecture into .tmp/releases/
+[positional-arguments]
+release-local *args:
+    @{{ BOOTSTRAP_PYTHON }} scripts/build_release.py --output-dir .tmp/releases "$@"
+
 # ==============================================================================
 # TESTING
 # ==============================================================================
@@ -138,6 +147,10 @@ deploy-dev *args:
 # 🧪 Run the fast unit tests (mocked, no external services; pass --cov for coverage)
 test-unit *args:
     @{{ BOOTSTRAP_PYTHON }} scripts/test.py unit {{args}}
+
+# 🦀 Run the Rust recorder unit and integration tests (cargo test)
+test-rust:
+    @{{ BOOTSTRAP_PYTHON }} scripts/test.py rust
 
 # 🐢 Run the integration tests (testcontainers starts the DB automatically; pass --cov for coverage)
 test-int *args:

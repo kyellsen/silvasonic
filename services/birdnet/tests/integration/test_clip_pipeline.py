@@ -196,4 +196,4 @@ class TestClipPipeline:
         assert species.common_names == {"en": "rubecula"}
         assert det.clip_path is not None
         assert det.clip_path.startswith("clips/")
-        assert det.clip_path.endswith("Erithacusrubecula.wav")
+        assert det.clip_path.endswith("Erithacusrubecula.flac")

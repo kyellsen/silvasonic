@@ -7,12 +7,13 @@ targets (just test-unit, just test-int, …) and the CI pipeline scripts
 
 Usage:
     python3 scripts/test.py unit          # fast mocked tests
+    python3 scripts/test.py rust          # Rust workspace tests (cargo test)
     python3 scripts/test.py integration   # testcontainers DB tests
     python3 scripts/test.py system        # full-stack lifecycle (Podman, no HW)
     python3 scripts/test.py system_hw     # hardware system tests (USB mic)
     python3 scripts/test.py smoke         # container smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
-    python3 scripts/test.py all           # all non-HW tests (unit+int+system+smoke+e2e)
+    python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from common import (
     print_success,
 )
 from memory_cap import run_capped
+from rust_gate import run_rust_tests
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -531,16 +533,31 @@ def run_e2e() -> int:
     return _pytest("E2E", cmd_e2e())
 
 
+def run_rust() -> int:
+    """Run Rust workspace tests (``cargo test``). Returns exit code."""
+    print_header("Running tests: Rust")
+    try:
+        run_rust_tests()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        print_error(f"Rust tests FAILED (exit {code}).")
+        return code
+    print_success("Rust tests passed.")
+    return 0
+
+
 def run_test(*, cov: bool = False) -> int:
-    """Run quick dev tests (unit + integration). Returns exit code."""
-    return _pytest("Test", cmd_test(cov=cov))
+    """Run quick dev tests (unit + integration + Rust)."""
+    py_code = _pytest("Test", cmd_test(cov=cov))
+    rust_code = run_rust()
+    return py_code if py_code != 0 else rust_code
 
 
 def run_all(*, cov: bool = False) -> int:
-    """Run all non-HW tests (unit+int+system+smoke+e2e). Returns exit code."""
-    if cov:
-        return run_cov_all()
-    return _pytest("All", cmd_all())
+    """Run all non-HW tests (unit+int+system+smoke+e2e+Rust)."""
+    py_code = run_cov_all() if cov else _pytest("All", cmd_all())
+    rust_code = run_rust()
+    return py_code if py_code != 0 else rust_code
 
 
 def run_cov_all() -> int:
@@ -552,6 +569,7 @@ def run_cov_all() -> int:
 
 SUITES: dict[str, Callable[[], int]] = {
     "unit": run_unit,
+    "rust": run_rust,
     "integration": run_integration,
     "int": run_integration,
     "system": run_system,

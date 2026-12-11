@@ -168,7 +168,7 @@ class TestSeamWindow:
         assert [(d.started_at, d.ended_at) for d in detections] == [
             (T0 - timedelta(seconds=1.5), T0 + timedelta(seconds=1.5))
         ]
-        assert detections[0].clip_path == "clips/8_-1500_1500_TurdusmerulaEurasianBlackbird.wav"
+        assert detections[0].clip_path == "clips/8_-1500_1500_TurdusmerulaEurasianBlackbird.flac"
 
     async def test_unreadable_lead_in_is_skipped(self, service: BirdNETService) -> None:
         """A lead-in the Janitor already removed costs only the seam window."""

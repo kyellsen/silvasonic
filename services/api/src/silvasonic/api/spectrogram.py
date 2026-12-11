@@ -36,6 +36,7 @@ from pathlib import Path
 
 import anyio
 import numpy as np
+import soundfile as sf
 from anyio import to_thread
 from numpy.typing import NDArray
 from silvasonic.apikit.problems import ApiError
@@ -95,32 +96,12 @@ def etag(recording_id: object, stream: str, width: int, height: int, band: objec
     return f'"spectrogram-{hashlib.sha256(key.encode()).hexdigest()[:24]}"'
 
 
-def _samples(audio: wave.Wave_read, start: int, count: int) -> NDArray[np.float32]:
-    """``count`` samples from ``start`` of the first channel, scaled to ±1; zeros outside."""
-    total = audio.getnframes()
-    out = np.zeros(count, dtype=np.float32)
-    first, last = max(start, 0), min(start + count, total)
-    if first >= last:
-        return out
-    audio.setpos(first)
-    raw = audio.readframes(last - first)
-    width, channels = audio.getsampwidth(), audio.getnchannels()
-    data = np.frombuffer(raw, dtype=np.uint8).reshape(-1, channels, width)[:, 0, :]
-    if width == 1:  # unsigned
-        values = (data[:, 0].astype(np.float32) - 128) / 128
-    elif width == 3:
-        joined = (
-            data[:, 0].astype(np.int32)
-            | (data[:, 1].astype(np.int32) << 8)
-            | (data[:, 2].astype(np.int32) << 16)
-        )
-        values = ((joined << 8) >> 8).astype(np.float32) / float(1 << 23)
-    else:
-        kind = np.dtype(f"<i{width}")
-        values = np.frombuffer(data.tobytes(), dtype=kind).astype(np.float32)
-        values /= float(1 << (8 * width - 1))
-    out[first - start : last - start] = values
-    return out
+def _read_first_channel(audio: sf.SoundFile, count: int) -> NDArray[np.float32]:
+    """Read up to ``count`` sequential frames of channel 0 scaled to ``[-1, 1]``."""
+    data = audio.read(count, dtype="float32", always_2d=True)
+    if data.size == 0:
+        return np.empty(0, dtype=np.float32)
+    return np.ascontiguousarray(data[:, 0], dtype=np.float32)
 
 
 def grey_values(magnitude: NDArray[np.float32], reference: float) -> Image:
@@ -137,17 +118,26 @@ def grey_values(magnitude: NDArray[np.float32], reference: float) -> Image:
 
 
 def render(path: Path, width: int, height: int, min_hz: float, max_hz: float | None) -> Image:
-    """The greyscale image (``height`` by ``width``, top row = ``max_hz``) of a WAV file.
+    """The greyscale image (``height`` by ``width``, top row = ``max_hz``) of a FLAC or WAV file.
+
+    Uses sequential streaming with a small overlap buffer so FLAC files decode
+    in one forward pass without costly backwards seeks.
 
     Raises:
         FileNotFoundError: The file is gone or empty: an empty file, as a
             power cut leaves one, is no audio, as for ``GET .../audio``.
-        wave.Error: It is no PCM WAV file.
+        wave.Error: It is not a readable FLAC or PCM WAV file.
     """
     if path.stat().st_size == 0:
         raise FileNotFoundError(f"empty audio file: {path}")
-    with wave.open(str(path), "rb") as audio:
-        rate, total = audio.getframerate(), audio.getnframes()
+    try:
+        audio_ctx = sf.SoundFile(str(path), mode="r")
+    except sf.LibsndfileError as exc:
+        raise wave.Error(str(exc)) from exc
+    with audio_ctx as audio:
+        rate, total = int(audio.samplerate), int(audio.frames)
+        if rate <= 0:
+            raise wave.Error(f"invalid sample rate: {rate}")
         nyquist = rate / 2
         top = float(max_hz) if max_hz is not None else nyquist
         n_fft = fft_size(rate, height, min_hz, min(top, nyquist))
@@ -174,10 +164,48 @@ def render(path: Path, width: int, height: int, min_hz: float, max_hz: float | N
         image = np.zeros((width, height), dtype=np.uint8)
         filled = np.zeros(width, dtype=bool)
         per_block = max(BLOCK_SAMPLES // n_fft, 1)
+
+        # Stream sequentially: frame 0 starts at sample -(n_fft // 2) (zero-padded).
+        # Maintain `buf` starting at sample index `buf_start` so consecutive
+        # blocks reuse the overlap tail without ever seeking backwards in FLAC.
+        buf = np.zeros(n_fft // 2, dtype=np.float32)
+        buf_start = -(n_fft // 2)
+        file_pos = 0
+
         for k0 in range(0, frame_count, per_block):
             k1 = min(k0 + per_block, frame_count)
+            need_start = k0 * hop - n_fft // 2
             span = (k1 - k0 - 1) * hop + n_fft
-            signal = _samples(audio, k0 * hop - n_fft // 2, span)
+            need_end = need_start + span
+
+            # Discard samples strictly before `need_start`
+            if need_start > buf_start:
+                drop = need_start - buf_start
+                buf = buf[drop:] if drop < len(buf) else np.empty(0, dtype=np.float32)
+                buf_start = need_start
+
+            # Append new sequential samples from the file up to min(need_end, total)
+            buf_end = buf_start + len(buf)
+            want_file_end = min(need_end, total)
+            if want_file_end > file_pos:
+                try:
+                    chunk = _read_first_channel(audio, want_file_end - file_pos)
+                except sf.LibsndfileError as exc:
+                    raise wave.Error(str(exc)) from exc
+                file_pos += len(chunk)
+                if buf_end < need_start:
+                    buf = chunk
+                    buf_start = need_start
+                elif len(chunk) > 0:
+                    buf = np.concatenate((buf, chunk))
+
+            # Right-pad with zeros if the final frame window extends past EOF
+            if len(buf) < span:
+                signal = np.zeros(span, dtype=np.float32)
+                signal[: len(buf)] = buf
+            else:
+                signal = buf[:span]
+
             frames = np.lib.stride_tricks.sliding_window_view(signal, n_fft)[::hop] * window
             magnitude = np.abs(np.fft.rfft(frames, axis=1)[:, :stop])
             del frames

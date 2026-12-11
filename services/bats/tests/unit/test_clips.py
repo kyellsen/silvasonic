@@ -29,7 +29,7 @@ class TestClipFilename:
     def test_format(self) -> None:
         recording_id = uuid.UUID("0193a1b2-0000-7000-8000-000000000001")
         name = clip_filename(recording_id, 3.0, 4.524, "Pipistrellus pipistrellus")
-        assert name == f"{recording_id}_3000_4524_Pipistrelluspipistrellus.wav"
+        assert name == f"{recording_id}_3000_4524_Pipistrelluspipistrellus.flac"
 
     def test_same_detection_same_name(self) -> None:
         """A recording analysed again overwrites its clips."""

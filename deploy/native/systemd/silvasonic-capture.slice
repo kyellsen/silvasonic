@@ -1,0 +1,26 @@
+# Silvasonic audio capture cgroup slice (ADR-0042, Stage 1 transitional).
+#
+# Placement verification (systemd 262):
+#   1. `systemd.slice(5)` states that hyphens in a slice name encode hierarchy
+#      from `-.slice`, so `silvasonic-capture.slice` is placed inside
+#      `silvasonic.slice` (`-.slice` -> `silvasonic.slice` -> `silvasonic-capture.slice`),
+#      not directly under `-.slice`.
+#   2. Verified with `systemd-analyze verify`: setting `Slice=-.slice` inside
+#      `silvasonic-capture.slice` is rejected with
+#      `Failed to assign slice -.slice to unit silvasonic-capture.slice, ignoring: Invalid argument`.
+#   3. Therefore `silvasonic.slice` is shipped beside this file with the same
+#      weights (`CPUWeight=1000`, `IOWeight=1000`) so the capture subtree competes
+#      directly against `user.slice` (rootless Podman containers in Stage 1) and
+#      `system.slice` as a whole under `-.slice`.
+#
+# Stage 2 revisits slice placement and weights once the remaining services move
+# out of `user.slice` into native units under `silvasonic.slice`.
+
+[Unit]
+Description=Silvasonic Audio Capture Slice
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+Before=slices.target
+
+[Slice]
+CPUWeight=1000
+IOWeight=1000
