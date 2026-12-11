@@ -22,6 +22,7 @@ from silvasonic.controller.recorder_config import (
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.schemas.recorder import RecorderConfig
+from structlog.testing import capture_logs
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 VECTORS_PATH = (
@@ -370,19 +371,36 @@ class TestRecorderConfigStore:
         store = RecorderConfigStore(config_dir)
         cfg = build_recorder_config(_make_mic(), _make_profile())
 
-        fsynced_fds: list[int] = []
+        events: list[str] = []
         real_fsync = os.fsync
+        real_replace = os.replace
 
         def spy_fsync(fd: int) -> None:
-            fsynced_fds.append(fd)
+            kind = "dir_fsync" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file_fsync"
+            events.append(kind)
             real_fsync(fd)
 
-        with patch("silvasonic.controller.recorder_config.os.fsync", side_effect=spy_fsync):
+        def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            events.append(f"replace:{Path(dst).name}")
+            real_replace(src, dst)
+
+        with (
+            patch("silvasonic.controller.recorder_config.os.fsync", side_effect=spy_fsync),
+            patch("silvasonic.controller.recorder_config.os.replace", side_effect=spy_replace),
+        ):
             written = store.write_if_changed(cfg)
 
         assert written is True
-        # At least two fsync calls: temporary file + containing directory.
-        assert len(fsynced_fds) >= 2
+        # Exact binding order for both <instance_id>.json and .revisions:
+        # fsync temp file -> atomic os.replace -> fsync containing directory.
+        assert events == [
+            "file_fsync",
+            f"replace:{cfg.instance_id}.json",
+            "dir_fsync",
+            "file_fsync",
+            "replace:.revisions",
+            "dir_fsync",
+        ]
 
         target = config_dir / f"{cfg.instance_id}.json"
         assert target.is_file()
@@ -745,3 +763,22 @@ class TestRecorderConfigStore:
             store.remove(cfg.instance_id)
 
         assert outside.read_text(encoding="utf-8") == "keep-me"
+
+    def test_sync_ignores_unexpected_json_filename(self, tmp_path: Path) -> None:
+        """A foreign .json file failing INSTANCE_ID_PATTERN is logged and never deleted (L4)."""
+        config_dir = tmp_path / "config" / "recorder"
+        config_dir.mkdir(parents=True)
+        unexpected = config_dir / "bad:name!.json"
+        unexpected.write_text('{"note": "operator"}\n', encoding="utf-8")
+
+        store = RecorderConfigStore(config_dir)
+        with capture_logs() as logs:
+            result = store.sync([])
+
+        assert unexpected.is_file()
+        assert result.removed == frozenset()
+        assert any(
+            e["event"] == "recorder_config.ignoring_unexpected_file"
+            and e.get("name") == "bad:name!.json"
+            for e in logs
+        )

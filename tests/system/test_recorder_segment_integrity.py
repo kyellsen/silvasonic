@@ -246,6 +246,9 @@ class TestRecorderBinaryContracts:
     ) -> None:
         """``silvasonic-recorder udev-identify`` matches ``DeviceInfo.stable_device_id``."""
         from silvasonic.controller.device_scanner import DeviceInfo
+        from silvasonic.controller.recorder_config import build_recorder_config
+        from silvasonic.core.database.models.profiles import MicrophoneProfile
+        from silvasonic.core.database.models.system import Microphone
         from silvasonic.test_utils.recorder_binary import (
             create_test_sysfs_usb_card,
             require_recorder_binary,
@@ -262,6 +265,19 @@ class TestRecorderBinaryContracts:
                 / "device_identity_vectors.json"
             ).read_text(encoding="utf-8")
         )["vectors"]
+        profile = MicrophoneProfile(
+            slug="generic_usb",
+            name="Generic USB",
+            config={
+                "audio": {"sample_rate_hz": 48_000, "channels": 1, "sample_format": "S16LE"},
+                "processing": {"gain_db": 0.0},
+                "stream": {
+                    "raw_enabled": True,
+                    "processed_enabled": True,
+                    "segment_duration_s": 10,
+                },
+            },
+        )
 
         for idx, case in enumerate(vectors):
             if not case["expected_accepted"]:
@@ -280,6 +296,28 @@ class TestRecorderBinaryContracts:
                 usb_serial=serial,
                 usb_bus_path=bus_path,
             )
+            mic = Microphone(
+                hardware_id=info.stable_device_id,
+                name="Synthetic",
+                serial_number=serial or info.stable_device_id,
+                model="Synthetic",
+                connection_state="connected",
+                enrollment_state="enrolled",
+                enabled=True,
+                profile_slug="generic_usb",
+                workspace_name=f"mic-{idx}",
+                hardware={
+                    "alsa_card_index": idx,
+                    "alsa_device": info.alsa_device,
+                    "usb_vendor_id": vendor,
+                    "usb_product_id": product,
+                    "usb_serial": serial,
+                    "usb_bus_path": bus_path,
+                },
+            )
+            cfg = build_recorder_config(mic, profile)
+            assert cfg.instance_id == info.stable_device_id
+
             sysfs = tmp_path / f"sysfs-{idx}"
             create_test_sysfs_usb_card(
                 sysfs,
@@ -304,7 +342,7 @@ class TestRecorderBinaryContracts:
                 timeout=10,
             )
             assert proc.returncode == 0, f"{case['name']}: {proc.stderr}"
-            assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={info.stable_device_id}"
+            assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={cfg.instance_id}"
 
     def test_check_config_accepts_every_shipped_profile(self, tmp_path: Path) -> None:
         """``silvasonic-recorder check-config`` accepts every shipped YAML profile."""

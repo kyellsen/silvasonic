@@ -237,6 +237,21 @@ class TestRecorderHealthMonitor:
         assert obs[INSTANCE_B].status == "config_rejected"
         assert obs[INSTANCE_B].reason == "config_rejected"
 
+    def test_symlink_status_file_is_reported_malformed_not_missing(self, tmp_path: Path) -> None:
+        """A symlinked status.json is refused by O_NOFOLLOW and classified malformed (L4)."""
+        outside = tmp_path / "outside.json"
+        outside.write_text(_status_payload(INSTANCE_A), encoding="utf-8")
+        inst_dir = tmp_path / INSTANCE_A
+        inst_dir.mkdir(parents=True)
+        (inst_dir / STATUS_FILE).symlink_to(outside)
+
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+        obs = monitor.check([INSTANCE_A])
+
+        assert obs[INSTANCE_A].healthy is False
+        assert obs[INSTANCE_A].status == "malformed"
+
 
 class _StaticRecorders(MicrophoneStateEvaluator):
     def __init__(
