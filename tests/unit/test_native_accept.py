@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import types
 from pathlib import Path
 from typing import Any
@@ -4305,3 +4306,162 @@ class TestAcceptExitHelper:
         assert "exited with 0 (expected exit code != 0)" in nz_msg
         assert "checks not ok: (none)" in nz_msg
         assert "stderr: <empty>" in nz_msg
+
+    def test_dead_fake_config_faults_report_both_not_ok_checks(self, tmp_path: Path) -> None:
+        """Review-1 M1: when no watcher answers, R1 reports both missed config faults cleanly."""
+        env = _FakeStationEnv(tmp_path)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+
+        res = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+                "--fault",
+                "config-change",
+                "--fault",
+                "config-remove",
+                "--fault-timeout",
+                "0.1",
+            ]
+        )
+        with pytest.raises(AssertionError) as exc_info:
+            assert_accept_exit(res, 0)
+        msg = str(exc_info.value)
+        assert "fault_config_change" in msg
+        assert "fault_config_remove" in msg
+        assert "stderr:" in msg
+
+    def test_fault_tests_have_pytest_timeout_above_worst_case_fault_wait_budget(self) -> None:
+        """Review-1 M1: pytest-timeout must never kill a fault test before R1 can print JSON."""
+        pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        default_timeout = float(pyproject["tool"]["pytest"]["ini_options"]["timeout"])
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
+
+        test_classes: dict[str, type[Any]] = {
+            "TestNativeAcceptRecorder": TestNativeAcceptRecorder,
+            "TestR2cReviewFixes": TestR2cReviewFixes,
+        }
+        under_budget: list[str] = []
+
+        for cls_node in tree.body:
+            if not isinstance(cls_node, ast.ClassDef) or cls_node.name not in test_classes:
+                continue
+            cls_obj = test_classes[cls_node.name]
+            for fn_node in cls_node.body:
+                if not isinstance(fn_node, ast.FunctionDef) or not fn_node.name.startswith("test_"):
+                    continue
+                fn_obj = getattr(cls_obj, fn_node.name)
+                effective_timeout = default_timeout
+                for mark in getattr(fn_obj, "pytestmark", []):
+                    if mark.name == "timeout":
+                        if mark.args:
+                            effective_timeout = float(mark.args[0])
+                        elif "timeout" in mark.kwargs:
+                            effective_timeout = float(mark.kwargs["timeout"])
+
+                seg_dur = 10.0
+                for sub in ast.walk(fn_node):
+                    if (
+                        isinstance(sub, ast.Assign)
+                        and isinstance(sub.value, ast.Constant)
+                        and isinstance(sub.value.value, (int, float))
+                        and any(
+                            isinstance(t, ast.Subscript)
+                            and isinstance(t.slice, ast.Constant)
+                            and t.slice.value == "segment_duration_s"
+                            for t in sub.targets
+                        )
+                    ):
+                        seg_dur = float(sub.value.value)
+
+                worst_case_s = 0.0
+                for sub in ast.walk(fn_node):
+                    if not isinstance(sub, ast.List):
+                        continue
+                    tokens = [
+                        e.value
+                        for e in sub.elts
+                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    ]
+                    if "--fault-timeout" not in tokens:
+                        continue
+                    ft_idx = tokens.index("--fault-timeout")
+                    if ft_idx + 1 >= len(tokens):
+                        continue
+                    ft = float(tokens[ft_idx + 1])
+                    call_wait = 0.0
+                    for idx, tok in enumerate(tokens):
+                        if tok == "--fault" and idx + 1 < len(tokens):
+                            kind = tokens[idx + 1]
+                            if kind in ("config-change", "config-remove"):
+                                call_wait += 2.0 * ft
+                            elif kind == "sigkill":
+                                call_wait += ft + seg_dur + 10.0
+                        elif tok == "--fault-usb-unbind":
+                            call_wait += 2.0 * ft
+                    worst_case_s += call_wait
+
+                if worst_case_s > 0.0 and effective_timeout < worst_case_s + 10.0:
+                    under_budget.append(
+                        f"{cls_node.name}.{fn_node.name}: "
+                        f"pytest timeout={effective_timeout:.1f}s < "
+                        f"worst-case fault waits {worst_case_s:.1f}s + 10s headroom"
+                    )
+
+        assert under_budget == [], "\n".join(under_budget)
+
+    @pytest.mark.parametrize(
+        "case", ["pre_window_gap", "restart_during_window", "soak_inter_round"]
+    )
+    def test_live_window_tests_survive_worker_stall_past_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        """Review-1 L2: live-window and soak worker tests must not race a 2.0 s worker stall."""
+        main_thread = threading.current_thread()
+        stalled = [False]
+
+        def _stall_once_in_worker() -> None:
+            if threading.current_thread() is not main_thread and not stalled[0]:
+                stalled[0] = True
+                time.sleep(2.0)
+
+        suite = TestNativeAcceptRecorder()
+        if case == "pre_window_gap":
+            real_write_seg = _write_segment
+
+            def _slow_write_seg(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                _stall_once_in_worker()
+                return real_write_seg(*args, **kwargs)
+
+            monkeypatch.setattr(sys.modules[__name__], "_write_segment", _slow_write_seg)
+            suite.test_live_window_excludes_pre_window_boundary_frames_lost_before(tmp_path)
+        elif case == "restart_during_window":
+            real_write_status = _FakeStationEnv.write_status
+
+            def _slow_write_status(self_env: _FakeStationEnv, *args: Any, **kwargs: Any) -> None:
+                _stall_once_in_worker()
+                real_write_status(self_env, *args, **kwargs)
+
+            monkeypatch.setattr(_FakeStationEnv, "write_status", _slow_write_status)
+            suite.test_restart_during_window_fails_named_check(tmp_path)
+        else:
+            real_write_status = _FakeStationEnv.write_status
+
+            def _slow_write_status(self_env: _FakeStationEnv, *args: Any, **kwargs: Any) -> None:
+                _stall_once_in_worker()
+                real_write_status(self_env, *args, **kwargs)
+
+            monkeypatch.setattr(_FakeStationEnv, "write_status", _slow_write_status)
+            suite.test_soak_detects_inter_round_restart_and_subtracts_window_from_interval(
+                tmp_path, monkeypatch
+            )
+
+        assert stalled[0] is True, "expected the background worker thread to be stalled"
