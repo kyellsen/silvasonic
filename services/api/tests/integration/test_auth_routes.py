@@ -3456,3 +3456,153 @@ class TestRefusalAuditVocabularyAndInfoUnchanged:
                 remaining = (await db.execute(select(AuditLog))).scalars().all()
             assert sum(1 for r in remaining if r.outcome == "success") == op_count_before
             assert sum(1 for r in remaining if r.outcome in ("failed", "denied")) == 2
+
+
+@pytest.mark.integration
+class TestSetup422AndAuditWarningRateLimit:
+    """Red-first regression tests for a1h review findings L1 and L3."""
+
+    async def test_setup_right_code_with_422_returns_throttle_slot_while_wrong_code_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: POST /setup with the right code and a 422 body leaves auth_throttle empty."""
+        code_path = tmp_path / "setup.code"
+        setup_code = create_setup_code_file(code_path)
+        username = "station-owner"
+        # 16 repeated chars: passes Pydantic min_length=12 and hits policy 422 in claim_station.
+        policy_refused_pw = "z" * 16
+
+        async with (
+            _auth_env(tmp_path / "right-code", setup_code_path=code_path) as env,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client,
+        ):
+            r_422 = await client.post(
+                f"{PREFIX}/setup",
+                json={
+                    "setup_code": setup_code,
+                    "admin": {"username": username, "password": policy_refused_pw},
+                    "station": {"name": "Site"},
+                },
+                headers=_csrf(),
+            )
+            assert (r_422.status_code, r_422.json()["code"]) == (422, "validation_failed")
+
+            async with env.writers() as db:
+                assert (await db.execute(select(AuthThrottle))).scalars().all() == []
+
+            # Repeated 422s with the right code never exhaust the 20/IP setup throttle.
+            for _ in range(SETUP_IP_LIMIT):
+                r_again = await client.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": setup_code,
+                        "admin": {"username": username, "password": policy_refused_pw},
+                        "station": {"name": "Site"},
+                    },
+                    headers=_csrf(),
+                )
+                assert r_again.status_code == 422
+
+            r_ok = await client.post(
+                f"{PREFIX}/setup",
+                json={
+                    "setup_code": setup_code,
+                    "admin": {"username": username, "password": _make_password("strong")},
+                    "station": {"name": "Site"},
+                },
+                headers=_csrf(),
+            )
+            assert r_ok.status_code == 201
+
+        # Wrong setup code with the same body still returns 401 and consumes a throttle slot.
+        code_path_2 = tmp_path / "setup-wrong.code"
+        create_setup_code_file(code_path_2)
+        async with (
+            _auth_env(tmp_path / "wrong-code", setup_code_path=code_path_2) as env2,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env2.app), base_url="http://station.local"
+            ) as client2,
+        ):
+            r_401 = await client2.post(
+                f"{PREFIX}/setup",
+                json={
+                    "setup_code": "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ",
+                    "admin": {"username": username, "password": policy_refused_pw},
+                    "station": {"name": "Site"},
+                },
+                headers=_csrf(),
+            )
+            assert (r_401.status_code, r_401.json()["code"]) == (401, "invalid_credentials")
+            async with env2.writers() as db:
+                rows = (await db.execute(select(AuthThrottle))).scalars().all()
+            assert len(rows) > 0
+
+    async def test_saturated_failed_audit_cap_warns_once_per_window_after_slow_fill(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: 20 failed logins 2.9 s apart then a 60 s flood emit exactly one cap warning."""
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            with structlog.testing.capture_logs() as captured_logs:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    # Slow fill: 20 events 2.9 s apart (t = 0.0 .. 55.1 s) occupy all 20 slots.
+                    for idx in range(20):
+                        resp = await client.post(
+                            f"{PREFIX}/auth/login",
+                            json={
+                                "username": f"slow-fill-{idx:02d}",
+                                "password": _make_password("slow"),
+                            },
+                            headers=_csrf(),
+                        )
+                        assert resp.status_code == 401
+                        if idx < 19:
+                            clock.advance(seconds=2.9)
+
+                    # Flood across a 60 s window (t = 58.0 .. 117.5 s): slots free one by one,
+                    # yet the warning must fire once for the window, not once per freed slot.
+                    clock.advance(seconds=2.9)
+                    for step in range(120):
+                        resp = await client.post(
+                            f"{PREFIX}/auth/login",
+                            json={
+                                "username": f"flood-{step:03d}",
+                                "password": _make_password("flood"),
+                            },
+                            headers=_csrf(),
+                        )
+                        assert resp.status_code == 429
+                        if step < 119:
+                            clock.advance(seconds=0.5)
+
+                    warnings_in_window = [
+                        e
+                        for e in captured_logs
+                        if e.get("event") == "auth.failed_audit_rate_limited"
+                    ]
+                    assert len(warnings_in_window) == 1
+
+                    # Advancing past 60 s from the first warning re-arms the warning for the next
+                    # saturated window.
+                    clock.advance(seconds=1.0)
+                    for step in range(3):
+                        resp = await client.post(
+                            f"{PREFIX}/auth/login",
+                            json={
+                                "username": f"next-win-{step}",
+                                "password": _make_password("next"),
+                            },
+                            headers=_csrf(),
+                        )
+                        assert resp.status_code == 429
+
+                    warnings_after = [
+                        e
+                        for e in captured_logs
+                        if e.get("event") == "auth.failed_audit_rate_limited"
+                    ]
+                    assert len(warnings_after) == 2
