@@ -77,12 +77,13 @@ class TestArm64BuildWorkflow:
 class TestCiWorkflowMainOnly:
     """Silvasonic CI targets main only (single-branch + PR auto-merge model)."""
 
-    def test_triggers_on_main_push_pull_request_and_dispatch(self) -> None:
+    def test_triggers_on_main_tags_pull_request_schedule_and_dispatch(self) -> None:
         triggers = _triggers(_load(_CI_WORKFLOW))
 
-        assert sorted(triggers) == ["pull_request", "push", "workflow_dispatch"]
-        assert triggers["push"] == {"branches": ["main"]}
+        assert sorted(triggers) == ["pull_request", "push", "schedule", "workflow_dispatch"]
+        assert triggers["push"] == {"branches": ["main"], "tags": ["v*"]}
         assert triggers["pull_request"] == {"branches": ["main"]}
+        assert triggers["schedule"] == [{"cron": "30 2 * * *"}]
 
     def test_exposes_the_two_required_status_check_jobs(self) -> None:
         jobs = _load(_CI_WORKFLOW)["jobs"]
