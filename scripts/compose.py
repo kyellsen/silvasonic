@@ -38,6 +38,8 @@ OVERRIDE_FILE = "compose.override.yml"
 RUNTIME_VAR = "SILVASONIC_RUNTIME_PATH"
 DEFAULT_RUNTIME_PATH = Path("/run/silvasonic")
 RUNTIME_SUBDIRS = ("processor", "api", "fleet-agent")
+WORKSPACE_VAR = "SILVASONIC_WORKSPACE_PATH"
+WORKSPACE_DIRS_FILE = Path(__file__).resolve().parent / "workspace_dirs.txt"
 
 
 def fleet_agent_runs() -> bool:
@@ -170,6 +172,38 @@ def prepare_runtime_dir() -> Path:
     return configured
 
 
+def load_workspace_dirs() -> list[str]:
+    """Load relative workspace subdirectory paths from ``workspace_dirs.txt``."""
+    if not WORKSPACE_DIRS_FILE.is_file():
+        return []
+    return [
+        line.strip()
+        for line in WORKSPACE_DIRS_FILE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def prepare_workspace_dirs() -> Path | None:
+    """Create every workspace bind-mount directory listed in ``workspace_dirs.txt``.
+
+    Upgraded checkouts running ``git pull && just restart`` without re-running
+    ``just setup`` may lack newly added bind sources (such as ``config/recorder``),
+    which Podman refuses to mount. Missing configuration or unwritable paths are
+    not fatal here so ``down`` and ``logs`` continue to run.
+    """
+    raw = os.environ.get(WORKSPACE_VAR) or load_env_value(WORKSPACE_VAR)
+    if not raw:
+        return None
+    workspace = Path(raw).expanduser()
+    for rel in load_workspace_dirs():
+        target = workspace / rel
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print_error(f"Workspace directory {target} cannot be made: {exc}")
+    return workspace
+
+
 def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
     """Run a podman-compose command.
 
@@ -216,6 +250,7 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
     # Default to True unless explicitly set to false
     db_viewer_run = (env_db_viewer or env_file_db_viewer or "true").lower() in ("true", "1", "yes")
 
+    prepare_workspace_dirs()
     prepare_runtime_dir()
 
     profiles = []
