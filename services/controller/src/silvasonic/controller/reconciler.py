@@ -125,6 +125,9 @@ class MicrophoneStateEvaluator:
     # two of them claim one workspace.  The reconciler preserves their existing
     # config files on disk so running Recorders keep recording (K-01).
     failed_hardware_ids: frozenset[str] = frozenset()
+    # Subset of `failed_hardware_ids` that are valid microphones waiting for the
+    # scan to claim their workspace_name (distinct from invalid configs in health).
+    awaiting_workspace_ids: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
         """Initialize with empty rate-limiting sets for warnings."""
@@ -152,6 +155,7 @@ class MicrophoneStateEvaluator:
 
         built: list[tuple[Microphone, RecorderConfig]] = []
         failed: set[str] = set()
+        awaiting_workspace: set[str] = set()
         self._held_now = {}
 
         for microphone in microphones:
@@ -180,6 +184,7 @@ class MicrophoneStateEvaluator:
             if not microphone.workspace_name:
                 # A first profile from the API: the next scan claims a name.
                 failed.add(microphone.hardware_id)
+                awaiting_workspace.add(microphone.hardware_id)
                 self._hold(
                     "reconciler.workspace_name_unclaimed",
                     microphone,
@@ -203,6 +208,7 @@ class MicrophoneStateEvaluator:
 
         configs = self._one_config_per_workspace(built, failed)
         self.failed_hardware_ids = frozenset(failed)
+        self.awaiting_workspace_ids = frozenset(awaiting_workspace)
         self._release_holds({m.hardware_id for m, _ in built} - failed)
         log.debug("reconciler.evaluated", eligible_count=len(configs))
         return configs
@@ -610,9 +616,16 @@ class ReconciliationLoop:
             [cfg.instance_id for cfg in desired_recorders],
         )
         if self._health is not None:
+            raw_awaiting = getattr(self._evaluator, "awaiting_workspace_ids", frozenset())
+            awaiting_ws: frozenset[str] = (
+                frozenset(raw_awaiting)
+                if isinstance(raw_awaiting, frozenset | set)
+                else frozenset()
+            )
             rec_healthy, rec_details = RecorderHealthMonitor.summarize(
                 recorder_obs,
-                failed_config_ids=self._evaluator.failed_hardware_ids,
+                failed_config_ids=self._evaluator.failed_hardware_ids - awaiting_ws,
+                awaiting_workspace_ids=awaiting_ws,
                 sync_failed_ids=sync_failed_ids,
                 sync_error=sync_error,
             )
