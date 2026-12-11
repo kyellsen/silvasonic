@@ -80,7 +80,7 @@ from silvasonic.api.auth.throttle import (
 )
 from silvasonic.api.auth.tokens import create_personal_token, revoke_api_token
 from silvasonic.api.writes import write
-from silvasonic.apikit.problems import ApiError, not_found
+from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.database.models.auth import ApiToken, AuthSession, TrustedDevice
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError
@@ -964,6 +964,23 @@ async def create_api_token(
     request_id = request_id_from_request(request)
     now = current_utc_time(request)
 
+    expires_at_utc: datetime | None = None
+    if body.expires_at is not None:
+        if body.expires_at.tzinfo is None or body.expires_at.utcoffset() is None:
+            raise invalid_parameter(
+                "/expires_at",
+                "timezone_required",
+                "Token expiry must include a timezone offset.",
+            )
+        try:
+            expires_at_utc = body.expires_at.astimezone(UTC)
+        except OverflowError as exc:
+            raise invalid_parameter(
+                "/expires_at",
+                "invalid_value",
+                "Token expiry is out of the supported UTC date range.",
+            ) from exc
+
     try:
         async with write(auth_writers) as db:
             session_row = await db.get(AuthSession, principal.session_id)
@@ -979,7 +996,7 @@ async def create_api_token(
                 name=body.name,
                 role=body.role,
                 scopes=body.scopes,
-                expires_at=body.expires_at,
+                expires_at=expires_at_utc,
                 now=now,
             )
             record_audit(
