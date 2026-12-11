@@ -605,7 +605,11 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
         is_short = previous.duration_s - held >= SHORT_SEGMENT_S
         skipped = current.seq - previous.seq - 1
         report.missing += max(skipped, 0)
-        if current.journal_gap_before_s is not None and skipped == 0:
+        if (
+            current.journal_gap_before_s is not None
+            and previous.audio_s is not None
+            and skipped == 0
+        ):
             if stretch is not None:
                 _close_stretch(report, stretch)
                 stretch = None
@@ -667,6 +671,7 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
     ``recorder/*/data/*/*.{flac,wav}`` for unjournaled or legacy segments.
     """
     streams: dict[str, list[Segment]] = {}
+    missing_journaled: dict[str, list[Segment]] = {}
     recorder_root = workspace / "recorder"
     if not recorder_root.is_dir():
         return {}
@@ -678,6 +683,10 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
         for path in ws_dir.glob("data/*/*"):
             if path.suffix.lower() not in (".wav", ".flac"):
                 continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
             stream_name = path.parent.name
             jkey = (stream_name, path.name)
             key = f"{ws_dir.name}/{stream_name}"
@@ -685,11 +694,21 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
                 seen.add(jkey)
                 jseg = journal_map[jkey]
                 if jseg.start >= since:
-                    streams.setdefault(key, []).append(jseg)
-                continue
-            try:
-                stat = path.stat()
-            except OSError:
+                    if stat.st_size == jseg.size:
+                        streams.setdefault(key, []).append(jseg)
+                    else:
+                        # Directory size disagrees with the journal: count as unreadable/empty.
+                        streams.setdefault(key, []).append(
+                            Segment(
+                                start=jseg.start,
+                                duration_s=jseg.duration_s,
+                                run=jseg.run,
+                                seq=jseg.seq,
+                                size=stat.st_size,
+                                audio_s=None,
+                                journal_gap_before_s=jseg.journal_gap_before_s,
+                            )
+                        )
                 continue
             segment = parse_segment(path.name, stat.st_size)
             # A segment belongs to the run if it started after the run did.
@@ -700,8 +719,33 @@ def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, S
             if jkey not in seen and jseg.start >= since:
                 stream_name, _ = jkey
                 key = f"{ws_dir.name}/{stream_name}"
-                streams.setdefault(key, []).append(jseg)
-    return {key: analyse_stream(found, elapsed_s) for key, found in sorted(streams.items())}
+                missing_journaled.setdefault(key, []).append(jseg)
+    reports: dict[str, StreamReport] = {}
+    for key in sorted(set(streams) | set(missing_journaled)):
+        found = streams.get(key, [])
+        report = analyse_stream(found, elapsed_s)
+        absent = missing_journaled.get(key)
+        if absent:
+            ordered = sorted(found, key=lambda s: (s.start, s.seq))
+            covered_ranges = [
+                (prev.run, prev.seq, curr.seq)
+                for prev, curr in itertools.pairwise(ordered)
+                if curr.run == prev.run and curr.seq > prev.seq + 1
+            ]
+            extra_lost = 0.0
+            for mj in absent:
+                if any(run == mj.run and lo < mj.seq < hi for run, lo, hi in covered_ranges):
+                    continue
+                report.missing += 1
+                seg_loss = (mj.audio_s if mj.audio_s is not None else float(mj.duration_s)) + (
+                    mj.journal_gap_before_s or 0.0
+                )
+                extra_lost += seg_loss
+                report.max_gap_s = max(report.max_gap_s, seg_loss)
+            if extra_lost:
+                report.lost_s = round(report.lost_s + extra_lost, 2)
+        reports[key] = report
+    return reports
 
 
 # ---------------------------------------------------------------------------
