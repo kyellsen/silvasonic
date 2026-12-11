@@ -4,10 +4,8 @@
 Talks to NetworkManager strictly via ``nmcli`` to recover from transient
 handshake or band-steering failures where NetworkManager marks a saved
 infrastructure Wi-Fi profile as blocked and autoconnect never retries it.
-
-The decision logic is pure so it can be unit-tested without NetworkManager;
-the thin shell executes ``nmcli`` through one replaceable runner function.
-Standard library only; compatible with Python 3.11 and newer.
+Pure decision logic plus a thin shell with one replaceable ``nmcli`` runner.
+Standard library only; Python 3.11+.
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,11 +37,16 @@ DEFAULT_STATE_FILENAME: str = "state.json"
 
 _WIFI_CONNECTION_TYPES: frozenset[str] = frozenset({"802-11-wireless", "wifi"})
 _ALLOWED_INFRASTRUCTURE_MODES: frozenset[str] = frozenset({"infrastructure", "", "--"})
+_NMCLI_TERSE: tuple[str, ...] = ("nmcli", "-t", "-e", "yes", "-f")
+_NMCLI_UP: tuple[str, ...] = ("nmcli", "--wait", str(NMCLI_UP_WAIT_S), "connection", "up", "uuid")
+_CONN_FIELDS: str = "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,DEVICE"
+_DETAIL_FIELDS: str = "802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid"
 _STATE_READ_ERRORS = (
     OSError,
     UnicodeDecodeError,
     json.JSONDecodeError,
     ValueError,
+    OverflowError,
     RecursionError,
 )
 
@@ -66,17 +69,6 @@ class WifiDevice:
 
 
 @dataclass(frozen=True)
-class ConnectionSummary:
-    """Summary fields parsed from ``nmcli connection show`` without the profile name."""
-
-    uuid: str
-    conn_type: str
-    autoconnect: bool
-    autoconnect_priority: int
-    active_device: str | None = None
-
-
-@dataclass(frozen=True)
 class WifiProfile:
     """Saved NetworkManager profile metadata relevant to reconnect selection."""
 
@@ -84,7 +76,7 @@ class WifiProfile:
     conn_type: str
     autoconnect: bool
     autoconnect_priority: int
-    mode: str | None
+    mode: str | None = None
     interface_name: str | None = None
     active_device: str | None = None
 
@@ -165,8 +157,7 @@ def parse_radio_status(stdout: str) -> bool:
         fields = parse_terse_line(line)
         if len(fields) >= 2:
             return fields[0].strip() == "enabled" and fields[1].strip() == "enabled"
-        if len(fields) == 1:
-            return fields[0].strip() == "enabled"
+        return fields[0].strip() == "enabled"
     return False
 
 
@@ -182,21 +173,18 @@ def parse_wifi_devices(stdout: str) -> tuple[WifiDevice, ...]:
         if not raw_line.strip():
             continue
         fields = parse_terse_line(raw_line)
-        if len(fields) < 3:
-            continue
-        name = fields[0].strip()
-        dev_type = fields[1].strip()
-        state = fields[2].strip()
-        if dev_type == "wifi" and _is_safe_token(name):
-            devices.append(WifiDevice(name=name, state=state))
+        if len(fields) >= 3 and fields[1].strip() == "wifi":
+            name = fields[0].strip()
+            if _is_safe_token(name):
+                devices.append(WifiDevice(name, fields[2].strip()))
     return tuple(devices)
 
 
 def parse_connection_summaries(
     stdout: str,
-) -> tuple[tuple[ConnectionSummary, ...], tuple[str, ...]]:
+) -> tuple[tuple[WifiProfile, ...], tuple[str, ...]]:
     """Parse ``nmcli connection show`` rows and collect profile names for log redaction."""
-    summaries: list[ConnectionSummary] = []
+    summaries: list[WifiProfile] = []
     sensitive_names: list[str] = []
     for raw_line in stdout.splitlines():
         if not raw_line.strip():
@@ -215,14 +203,13 @@ def parse_connection_summaries(
         except ValueError:
             priority = 0
         active_clean = active_raw.strip()
-        active_device = None if active_clean in ("", "--") else active_clean
         summaries.append(
-            ConnectionSummary(
+            WifiProfile(
                 uuid=uuid_clean,
                 conn_type=conn_type.strip(),
                 autoconnect=autoconnect_raw.strip().lower() == "yes",
                 autoconnect_priority=priority,
-                active_device=active_device,
+                active_device=None if active_clean in ("", "--") else active_clean,
             )
         )
     return tuple(summaries), tuple(sensitive_names)
@@ -234,13 +221,10 @@ def parse_profile_details(stdout: str) -> tuple[str | None, str | None, str | No
     interface_name: str | None = None
     ssid: str | None = None
     for raw_line in stdout.splitlines():
-        if not raw_line.strip():
-            continue
         key_raw, sep, value = raw_line.partition(":")
         if not sep:
             continue
-        key = key_raw.strip()
-        stripped = value.strip()
+        key, stripped = key_raw.strip(), value.strip()
         if key == "802-11-wireless.mode":
             mode = "infrastructure" if stripped in _ALLOWED_INFRASTRUCTURE_MODES else stripped
         elif key == "connection.interface-name":
@@ -260,8 +244,9 @@ def _redact_tokens(text: str, tokens: Sequence[str]) -> str:
             if escaped != name:
                 result = result.replace(escaped, "<redacted>")
         else:
-            result = result.replace(f"'{name}'", "'<redacted>'")
-            result = result.replace(f'"{name}"', '"<redacted>"')
+            result = result.replace(f"'{name}'", "'<redacted>'").replace(
+                f'"{name}"', '"<redacted>"'
+            )
     return result
 
 
@@ -273,23 +258,20 @@ def sanitize_stderr(
 ) -> str:
     """Redact known profile names and SSIDs, collapse ``nmcli`` stderr to one line, and cap."""
     raw_names = sorted({name for name in sensitive_names if name}, key=len, reverse=True)
-    redacted_raw = _redact_tokens(stderr, raw_names)
-    collapsed = " ".join(redacted_raw.split())
-    normalized_names = sorted(
+    collapsed = " ".join(_redact_tokens(stderr, raw_names).split())
+    normalized = sorted(
         {" ".join(name.split()) for name in raw_names if name.strip()},
         key=len,
         reverse=True,
     )
-    cleaned = _redact_tokens(collapsed, normalized_names)
-    return cleaned[:max_chars]
+    return _redact_tokens(collapsed, normalized)[:max_chars]
 
 
 def compute_backoff_seconds(failed_attempts: int) -> int:
     """Return exponential back-off (2, 4, 8, 16, capped at 30 min) in seconds."""
     if failed_attempts <= 0:
         return 0
-    exponent = min(failed_attempts - 1, 10)
-    return min(BACKOFF_INITIAL_S * (2**exponent), BACKOFF_MAX_S)
+    return min(BACKOFF_INITIAL_S * (2 ** min(failed_attempts - 1, 10)), BACKOFF_MAX_S)
 
 
 def eligible_profiles_for_device(
@@ -300,38 +282,27 @@ def eligible_profiles_for_device(
 ) -> list[WifiProfile]:
     """Select saved infrastructure autoconnect Wi-Fi profiles ordered by priority."""
     eligible = [
-        profile
-        for profile in profiles
-        if profile.conn_type in _WIFI_CONNECTION_TYPES
-        and profile.autoconnect
-        and profile.mode == "infrastructure"
-        and (profile.interface_name is None or profile.interface_name == device_name)
-        and profile.active_device is None
-        and profile.uuid not in excluded_uuids
+        p
+        for p in profiles
+        if p.conn_type in _WIFI_CONNECTION_TYPES
+        and p.autoconnect
+        and p.mode == "infrastructure"
+        and p.interface_name in (None, device_name)
+        and p.active_device is None
+        and p.uuid not in excluded_uuids
     ]
-    return sorted(eligible, key=lambda profile: (-profile.autoconnect_priority, profile.uuid))
+    return sorted(eligible, key=lambda p: (-p.autoconnect_priority, p.uuid))
 
 
 def _reset_outage(prev: DeviceState) -> DeviceState:
-    """Clear outage, round progress, and back-off while keeping boot reconnect history."""
     return replace(
-        prev,
-        first_seen_down=None,
-        failed_attempts=0,
-        next_attempt_at=None,
-        tried_uuids=(),
+        prev, first_seen_down=None, failed_attempts=0, next_attempt_at=None, tried_uuids=()
     )
 
 
-def _clear_grace_only(prev: DeviceState) -> DeviceState:
-    """Restart the down-grace timer without discarding active back-off or round progress."""
-    return replace(prev, first_seen_down=None)
-
-
 def _clear_all_grace(state: WatchdogState) -> WatchdogState:
-    """Clear ``first_seen_down`` across tracked devices while keeping back-off."""
     return WatchdogState(
-        devices={name: _clear_grace_only(dev) for name, dev in state.devices.items()}
+        devices={k: replace(v, first_seen_down=None) for k, v in state.devices.items()}
     )
 
 
@@ -342,7 +313,6 @@ def _persist_cleared_grace(
     *,
     was_corrupt: bool = False,
 ) -> None:
-    """Clear ``first_seen_down`` on disk after a tick that could not query NetworkManager."""
     if loaded is None:
         try:
             exists = state_path.exists()
@@ -354,11 +324,6 @@ def _persist_cleared_grace(
     cleared = _clear_all_grace(loaded)
     if was_corrupt or cleared != loaded:
         save_state(state_path, cleared, emit)
-
-
-def _is_connected_state(state: str) -> bool:
-    """Return True for NetworkManager ``connected`` device states."""
-    return state == "connected" or state.startswith("connected ")
 
 
 def decide(
@@ -376,13 +341,13 @@ def decide(
     claimed_uuids: set[str] = set()
 
     if not facts.wifi_radio_enabled:
-        for dev_name in list(new_devices):
-            new_devices[dev_name] = _reset_outage(new_devices[dev_name])
-        return Decision(actions=(), state=WatchdogState(devices=new_devices), logs=())
+        return Decision(
+            (), WatchdogState({k: _reset_outage(v) for k, v in new_devices.items()}), ()
+        )
 
-    present_devices = {dev.name for dev in facts.devices}
+    present = {dev.name for dev in facts.devices}
     for dev_name in list(new_devices):
-        if dev_name not in present_devices:
+        if dev_name not in present:
             new_devices[dev_name] = _reset_outage(new_devices[dev_name])
 
     busy_devices = {p.active_device for p in facts.profiles if p.active_device is not None}
@@ -392,7 +357,7 @@ def decide(
         prev = new_devices.get(dev.name, DeviceState())
 
         if dev.state != "disconnected":
-            if _is_connected_state(dev.state):
+            if dev.state == "connected" or dev.state.startswith("connected "):
                 was_down = (
                     prev.first_seen_down is not None
                     or prev.failed_attempts > 0
@@ -403,12 +368,12 @@ def decide(
                 if was_down:
                     logs.append(f"event=recovered device={dev.name}")
             elif tracked:
-                new_devices[dev.name] = _clear_grace_only(prev)
+                new_devices[dev.name] = replace(prev, first_seen_down=None)
             continue
 
         if dev.name in busy_devices:
             if tracked:
-                new_devices[dev.name] = _clear_grace_only(prev)
+                new_devices[dev.name] = replace(prev, first_seen_down=None)
             continue
 
         candidates = eligible_profiles_for_device(facts.profiles, dev.name)
@@ -419,67 +384,46 @@ def decide(
 
         if prev.first_seen_down is not None and prev.first_seen_down > now:
             prev = _reset_outage(prev)
-
         if prev.next_attempt_at is not None and prev.next_attempt_at - now > BACKOFF_MAX_S:
-            prev = DeviceState(
-                first_seen_down=prev.first_seen_down,
-                failed_attempts=prev.failed_attempts,
-                next_attempt_at=None,
-                last_success_at=prev.last_success_at,
-                reconnect_count=prev.reconnect_count,
-            )
+            prev = replace(prev, next_attempt_at=None)
 
         if prev.first_seen_down is None:
-            new_devices[dev.name] = DeviceState(
-                first_seen_down=now,
-                failed_attempts=prev.failed_attempts,
-                next_attempt_at=prev.next_attempt_at,
-                last_success_at=prev.last_success_at,
-                reconnect_count=prev.reconnect_count,
-            )
+            new_devices[dev.name] = replace(prev, first_seen_down=now)
             logs.append(f"event=seen_down device={dev.name} grace_s={int(down_grace_s)}")
             continue
 
-        if now - prev.first_seen_down < down_grace_s:
+        if now - prev.first_seen_down < down_grace_s or (
+            prev.next_attempt_at is not None and now < prev.next_attempt_at
+        ):
             new_devices[dev.name] = prev
             continue
 
-        if prev.next_attempt_at is not None and now < prev.next_attempt_at:
-            new_devices[dev.name] = prev
-            continue
-
-        available = [profile for profile in candidates if profile.uuid not in claimed_uuids]
+        available = [p for p in candidates if p.uuid not in claimed_uuids]
         if not available:
             new_devices[dev.name] = prev
             continue
 
-        top_uuids = tuple(profile.uuid for profile in available[:max_profiles_per_tick])
-        remaining_uuids = tuple(u for u in top_uuids if u not in prev.tried_uuids)
-        if not remaining_uuids:
+        top_uuids = tuple(p.uuid for p in available[:max_profiles_per_tick])
+        remaining = tuple(u for u in top_uuids if u not in prev.tried_uuids)
+        if not remaining:
             prev = replace(prev, tried_uuids=())
-            remaining_uuids = top_uuids
-        claimed_uuids.update(remaining_uuids)
-        actions.append(ReconnectAction(device=dev.name, profile_uuids=remaining_uuids))
+            remaining = top_uuids
+        claimed_uuids.update(remaining)
+        actions.append(ReconnectAction(dev.name, remaining))
         new_devices[dev.name] = prev
 
-    return Decision(
-        actions=tuple(actions),
-        state=WatchdogState(devices=new_devices),
-        logs=tuple(logs),
-    )
+    return Decision(tuple(actions), WatchdogState(new_devices), tuple(logs))
 
 
 def record_partial_progress(
-    state: WatchdogState,
-    device: str,
-    tried_uuids: Sequence[str],
+    state: WatchdogState, device: str, tried_uuids: Sequence[str]
 ) -> WatchdogState:
     """Persist profiles already tried in a budget-truncated round without starting back-off."""
-    new_devices: dict[str, DeviceState] = dict(state.devices)
+    new_devices = dict(state.devices)
     prev = new_devices.get(device, DeviceState())
     merged = tuple(dict.fromkeys((*prev.tried_uuids, *tried_uuids)))
     new_devices[device] = replace(prev, tried_uuids=merged)
-    return WatchdogState(devices=new_devices)
+    return WatchdogState(new_devices)
 
 
 def record_attempt_result(
@@ -491,64 +435,48 @@ def record_attempt_result(
     wall_now: float | None = None,
 ) -> tuple[WatchdogState, tuple[str, ...]]:
     """Apply the outcome of a device's reconnect attempts to state and emit one log line."""
-    new_devices: dict[str, DeviceState] = dict(state.devices)
+    new_devices = dict(state.devices)
     prev = new_devices.get(device, DeviceState())
 
     if succeeded_uuid is not None:
         count = prev.reconnect_count + 1
-        new_devices[device] = DeviceState(
-            first_seen_down=None,
-            failed_attempts=0,
-            next_attempt_at=None,
-            last_success_at=now,
-            reconnect_count=count,
-            tried_uuids=(),
+        new_devices[device] = DeviceState(last_success_at=now, reconnect_count=count)
+        return WatchdogState(new_devices), (
+            f"event=success device={device} uuid={succeeded_uuid} reconnects={count}",
         )
-        log = f"event=success device={device} uuid={succeeded_uuid} reconnects={count}"
-        return WatchdogState(devices=new_devices), (log,)
 
     failed = prev.failed_attempts + 1
     delay = compute_backoff_seconds(failed)
     next_at = now + delay
     new_devices[device] = replace(
-        prev,
-        failed_attempts=failed,
-        next_attempt_at=next_at,
-        tried_uuids=(),
+        prev, failed_attempts=failed, next_attempt_at=next_at, tried_uuids=()
     )
-    if wall_now is not None:
-        until_label = datetime.fromtimestamp(wall_now + delay, tz=UTC).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-    else:
-        until_label = f"{next_at:.0f}"
-    log = (
+    until_label = (
+        datetime.fromtimestamp(wall_now + delay, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if wall_now is not None
+        else f"{next_at:.0f}"
+    )
+    return WatchdogState(new_devices), (
         f"event=backoff device={device} failed_attempts={failed} "
-        f"backoff_s={delay} until={until_label}"
+        f"backoff_s={delay} until={until_label}",
     )
-    return WatchdogState(devices=new_devices), (log,)
 
 
-def _parse_optional_float(value: object) -> tuple[bool, float | None]:
-    """Validate an optional finite float from deserialized JSON."""
+def _opt_float(value: object) -> float | None:
     if value is None:
-        return True, None
+        return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False, None
-    try:
-        parsed = float(value)
-    except OverflowError:
-        return False, None
+        raise ValueError
+    parsed = float(value)
     if not math.isfinite(parsed):
-        return False, None
-    return True, parsed
+        raise ValueError
+    return parsed
 
 
-def _parse_non_negative_int(value: object) -> tuple[bool, int]:
-    """Validate a non-negative integer (rejecting booleans) from deserialized JSON."""
+def _non_neg_int(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return False, 0
-    return True, value
+        raise ValueError
+    return value
 
 
 def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
@@ -561,43 +489,30 @@ def load_state(state_path: Path) -> tuple[WatchdogState, bool]:
         return WatchdogState(), True
     try:
         payload = json.loads(raw_text)
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("devices"), Mapping):
+            return WatchdogState(), True
+        devices: dict[str, DeviceState] = {}
+        for dev_name, entry in payload["devices"].items():
+            if not isinstance(dev_name, str) or not _is_safe_token(dev_name):
+                return WatchdogState(), True
+            if not isinstance(entry, Mapping):
+                return WatchdogState(), True
+            raw_tried = entry.get("tried_uuids", [])
+            if not isinstance(raw_tried, list) or not all(
+                isinstance(item, str) and _is_safe_token(item) for item in raw_tried
+            ):
+                return WatchdogState(), True
+            devices[dev_name] = DeviceState(
+                first_seen_down=_opt_float(entry.get("first_seen_down")),
+                failed_attempts=_non_neg_int(entry.get("failed_attempts", 0)),
+                next_attempt_at=_opt_float(entry.get("next_attempt_at")),
+                last_success_at=_opt_float(entry.get("last_success_at")),
+                reconnect_count=_non_neg_int(entry.get("reconnect_count", 0)),
+                tried_uuids=tuple(raw_tried),
+            )
     except _STATE_READ_ERRORS:
         return WatchdogState(), True
-
-    if not isinstance(payload, Mapping):
-        return WatchdogState(), True
-    raw_devices = payload.get("devices")
-    if not isinstance(raw_devices, Mapping):
-        return WatchdogState(), True
-
-    devices: dict[str, DeviceState] = {}
-    for dev_name, entry in raw_devices.items():
-        if not isinstance(dev_name, str) or not _is_safe_token(dev_name):
-            return WatchdogState(), True
-        if not isinstance(entry, Mapping):
-            return WatchdogState(), True
-
-        ok_down, first_seen_down = _parse_optional_float(entry.get("first_seen_down"))
-        ok_failed, failed_attempts = _parse_non_negative_int(entry.get("failed_attempts", 0))
-        ok_next, next_attempt_at = _parse_optional_float(entry.get("next_attempt_at"))
-        ok_succ, last_success_at = _parse_optional_float(entry.get("last_success_at"))
-        ok_count, reconnect_count = _parse_non_negative_int(entry.get("reconnect_count", 0))
-        raw_tried = entry.get("tried_uuids", [])
-        ok_tried = isinstance(raw_tried, list) and all(
-            isinstance(item, str) and _is_safe_token(item) for item in raw_tried
-        )
-        if not (ok_down and ok_failed and ok_next and ok_succ and ok_count and ok_tried):
-            return WatchdogState(), True
-
-        devices[dev_name] = DeviceState(
-            first_seen_down=first_seen_down,
-            failed_attempts=failed_attempts,
-            next_attempt_at=next_attempt_at,
-            last_success_at=last_success_at,
-            reconnect_count=reconnect_count,
-            tried_uuids=tuple(raw_tried),
-        )
-    return WatchdogState(devices=devices), False
+    return WatchdogState(devices), False
 
 
 def save_state(
@@ -608,17 +523,7 @@ def save_state(
     """Write watchdog state JSON atomically; return False without raising on I/O errors."""
     serialized = {
         "version": STATE_VERSION,
-        "devices": {
-            dev_name: {
-                "first_seen_down": dev_state.first_seen_down,
-                "failed_attempts": dev_state.failed_attempts,
-                "next_attempt_at": dev_state.next_attempt_at,
-                "last_success_at": dev_state.last_success_at,
-                "reconnect_count": dev_state.reconnect_count,
-                "tried_uuids": list(dev_state.tried_uuids),
-            }
-            for dev_name, dev_state in sorted(state.devices.items())
-        },
+        "devices": {k: asdict(v) for k, v in sorted(state.devices.items())},
     }
     tmp_path = state_path.with_name(f".{state_path.name}.tmp.{os.getpid()}")
     try:
@@ -638,9 +543,6 @@ def save_state(
 
 def run_nmcli(cmd: Sequence[str], timeout: float) -> CommandResult:
     """Invoke ``nmcli`` under the C locale with an explicit timeout."""
-    env = dict(os.environ)
-    env["LC_ALL"] = "C"
-    env["LANG"] = "C"
     completed = subprocess.run(
         list(cmd),
         capture_output=True,
@@ -649,42 +551,44 @@ def run_nmcli(cmd: Sequence[str], timeout: float) -> CommandResult:
         errors="replace",
         timeout=timeout,
         check=False,
-        env=env,
+        env={**os.environ, "LC_ALL": "C", "LANG": "C"},
     )
-    return CommandResult(
-        returncode=completed.returncode,
-        stdout=completed.stdout,
-        stderr=completed.stderr,
-    )
+    return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 
 def _is_nm_not_running(result: CommandResult) -> bool:
-    """Detect whether ``nmcli`` failed because NetworkManager is not running."""
-    if result.returncode == 8:
-        return True
     lowered = result.stderr.lower()
-    return "networkmanager is not running" in lowered or "could not create nmclient" in lowered
+    return (
+        result.returncode == 8
+        or "networkmanager is not running" in lowered
+        or "could not create nmclient" in lowered
+    )
 
 
-def _query_nmcli(
+def _call_nmcli(
     nmcli_runner: Callable[[Sequence[str], float], CommandResult],
     cmd: Sequence[str],
     label: str,
     emit: Callable[[str], None],
     *,
+    timeout: float = NMCLI_QUERY_TIMEOUT_S,
     allow_nonzero: bool = False,
+    propagate_timeout: bool = False,
+    sensitive_names: Sequence[str] = (),
 ) -> CommandResult | None:
-    """Run one read-only ``nmcli`` query, emitting one skip line on expected failures."""
+    """Run one ``nmcli`` command, emitting one skip line on fatal/unavailable errors."""
     try:
-        result = nmcli_runner(cmd, NMCLI_QUERY_TIMEOUT_S)
+        result = nmcli_runner(cmd, timeout)
     except FileNotFoundError:
         emit("event=skip reason=nmcli_missing")
         return None
     except OSError as exc:
-        detail = sanitize_stderr(str(exc), ())
+        detail = sanitize_stderr(str(exc), sensitive_names)
         emit(f"event=skip reason=nmcli_unusable cmd={label} detail={detail}")
         return None
     except subprocess.TimeoutExpired:
+        if propagate_timeout:
+            raise
         emit(f"event=skip reason=nmcli_timeout cmd={label}")
         return None
 
@@ -692,14 +596,47 @@ def _query_nmcli(
         emit("event=skip reason=networkmanager_not_running")
         return None
     if result.returncode != 0 and not allow_nonzero:
-        detail = sanitize_stderr(result.stderr, ())
+        detail = sanitize_stderr(result.stderr, sensitive_names)
         emit(f"event=skip reason=nmcli_error cmd={label} rc={result.returncode} stderr={detail}")
         return None
     return result
 
 
+def _collect_profiles(
+    nmcli_runner: Callable[[Sequence[str], float], CommandResult],
+    emit: Callable[[str], None],
+) -> tuple[list[WifiProfile], list[str]] | None:
+    """Read saved connections and infrastructure details; return None if NM cannot be queried."""
+    conn_res = _call_nmcli(
+        nmcli_runner, [*_NMCLI_TERSE, _CONN_FIELDS, "connection", "show"], "connection_show", emit
+    )
+    if conn_res is None:
+        return None
+    summaries, names = parse_connection_summaries(conn_res.stdout)
+    sensitive_names = list(names)
+    profiles: list[WifiProfile] = []
+    for profile in summaries:
+        if (
+            profile.conn_type in _WIFI_CONNECTION_TYPES
+            and profile.autoconnect
+            and profile.active_device is None
+        ):
+            detail_cmd = [*_NMCLI_TERSE, _DETAIL_FIELDS, "connection", "show", "uuid", profile.uuid]
+            detail_res = _call_nmcli(
+                nmcli_runner, detail_cmd, "connection_detail", emit, allow_nonzero=True
+            )
+            if detail_res is None:
+                return None
+            if detail_res.returncode == 0:
+                mode, iface, ssid = parse_profile_details(detail_res.stdout)
+                if ssid:
+                    sensitive_names.append(ssid)
+                profile = replace(profile, mode=mode, interface_name=iface)
+        profiles.append(profile)
+    return profiles, sensitive_names
+
+
 def _emit_stdout(line: str) -> None:
-    """Write one flushed log line to stdout for journald."""
     print(line, flush=True)
 
 
@@ -716,127 +653,38 @@ def run_tick(
 ) -> int:
     """Execute one watchdog tick and return the process exit code."""
     tick_start = clock()
-    radio_res = _query_nmcli(
-        nmcli_runner,
-        ["nmcli", "-t", "-e", "yes", "-f", "WIFI-HW,WIFI", "radio", "all"],
-        "radio",
-        emit,
+    radio_res = _call_nmcli(
+        nmcli_runner, [*_NMCLI_TERSE, "WIFI-HW,WIFI", "radio", "all"], "radio", emit
     )
     if radio_res is None:
         _persist_cleared_grace(state_path, emit)
         return 0
     wifi_radio_enabled = parse_radio_status(radio_res.stdout)
 
-    device_res = _query_nmcli(
-        nmcli_runner,
-        ["nmcli", "-t", "-e", "yes", "-f", "DEVICE,TYPE,STATE", "device", "status"],
-        "device_status",
-        emit,
-    )
+    dev_cmd = [*_NMCLI_TERSE, "DEVICE,TYPE,STATE", "device", "status"]
+    device_res = _call_nmcli(nmcli_runner, dev_cmd, "device_status", emit)
     if device_res is None:
         _persist_cleared_grace(state_path, emit)
         return 0
     devices = parse_wifi_devices(device_res.stdout)
     loaded_state, state_was_corrupt = load_state(state_path)
     if not devices:
-        cleared_devices = {
-            dev_name: _reset_outage(dev_state)
-            for dev_name, dev_state in loaded_state.devices.items()
-        }
-        cleared_state = WatchdogState(devices=cleared_devices)
-        if state_was_corrupt or cleared_state != loaded_state:
-            save_state(state_path, cleared_state, emit)
+        cleared = WatchdogState({k: _reset_outage(v) for k, v in loaded_state.devices.items()})
+        if state_was_corrupt or cleared != loaded_state:
+            save_state(state_path, cleared, emit)
         emit("event=skip reason=no_wifi_device")
         return 0
 
     profiles: list[WifiProfile] = []
     sensitive_names: list[str] = []
     if wifi_radio_enabled and any(dev.state == "disconnected" for dev in devices):
-        conn_res = _query_nmcli(
-            nmcli_runner,
-            [
-                "nmcli",
-                "-t",
-                "-e",
-                "yes",
-                "-f",
-                "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,DEVICE",
-                "connection",
-                "show",
-            ],
-            "connection_show",
-            emit,
-        )
-        if conn_res is None:
+        collected = _collect_profiles(nmcli_runner, emit)
+        if collected is None:
             _persist_cleared_grace(state_path, emit, loaded_state, was_corrupt=state_was_corrupt)
             return 0
-        summaries, names = parse_connection_summaries(conn_res.stdout)
-        sensitive_names.extend(names)
+        profiles, sensitive_names = collected
 
-        for summary in summaries:
-            if (
-                summary.conn_type in _WIFI_CONNECTION_TYPES
-                and summary.autoconnect
-                and summary.active_device is None
-            ):
-                detail_res = _query_nmcli(
-                    nmcli_runner,
-                    [
-                        "nmcli",
-                        "-t",
-                        "-e",
-                        "yes",
-                        "-f",
-                        "802-11-wireless.mode,connection.interface-name,802-11-wireless.ssid",
-                        "connection",
-                        "show",
-                        "uuid",
-                        summary.uuid,
-                    ],
-                    "connection_detail",
-                    emit,
-                    allow_nonzero=True,
-                )
-                if detail_res is None:
-                    _persist_cleared_grace(
-                        state_path, emit, loaded_state, was_corrupt=state_was_corrupt
-                    )
-                    return 0
-                if detail_res.returncode == 0:
-                    mode, iface, ssid = parse_profile_details(detail_res.stdout)
-                    if ssid:
-                        sensitive_names.append(ssid)
-                else:
-                    mode, iface = None, None
-                profiles.append(
-                    WifiProfile(
-                        uuid=summary.uuid,
-                        conn_type=summary.conn_type,
-                        autoconnect=summary.autoconnect,
-                        autoconnect_priority=summary.autoconnect_priority,
-                        mode=mode,
-                        interface_name=iface,
-                        active_device=summary.active_device,
-                    )
-                )
-            else:
-                profiles.append(
-                    WifiProfile(
-                        uuid=summary.uuid,
-                        conn_type=summary.conn_type,
-                        autoconnect=summary.autoconnect,
-                        autoconnect_priority=summary.autoconnect_priority,
-                        mode=None,
-                        interface_name=None,
-                        active_device=summary.active_device,
-                    )
-                )
-
-    facts = NetworkFacts(
-        wifi_radio_enabled=wifi_radio_enabled,
-        devices=devices,
-        profiles=tuple(profiles),
-    )
+    facts = NetworkFacts(wifi_radio_enabled, devices, tuple(profiles))
     decision = decide(
         facts,
         loaded_state,
@@ -865,8 +713,7 @@ def run_tick(
                 cut_by_budget = True
                 break
 
-            # Pre-save pessimistic state before each attempt so an external kill
-            # preserves either round progress or the full-round back-off.
+            # Pre-save pessimistic state so an external kill preserves round progress or back-off.
             if idx == last_idx:
                 pre_state, _ = record_attempt_result(
                     current_state, action.device, None, clock(), wall_now=wall_clock()
@@ -879,28 +726,17 @@ def run_tick(
             state_saved = True
 
             emit(f"event=attempt device={action.device} uuid={uuid}")
-            cmd = [
-                "nmcli",
-                "--wait",
-                str(NMCLI_UP_WAIT_S),
-                "connection",
-                "up",
-                "uuid",
-                uuid,
-                "ifname",
-                action.device,
-            ]
             try:
-                up_res = nmcli_runner(cmd, NMCLI_UP_TIMEOUT_S)
-            except FileNotFoundError:
-                emit("event=skip reason=nmcli_missing")
-                save_state(state_path, _clear_all_grace(current_state), emit)
-                return 0
-            except OSError as exc:
-                detail = sanitize_stderr(str(exc), sensitive_names)
-                emit(f"event=skip reason=nmcli_unusable cmd=connection_up detail={detail}")
-                save_state(state_path, _clear_all_grace(current_state), emit)
-                return 0
+                up_res = _call_nmcli(
+                    nmcli_runner,
+                    [*_NMCLI_UP, uuid, "ifname", action.device],
+                    "connection_up",
+                    emit,
+                    timeout=NMCLI_UP_TIMEOUT_S,
+                    allow_nonzero=True,
+                    propagate_timeout=True,
+                    sensitive_names=sensitive_names,
+                )
             except subprocess.TimeoutExpired:
                 emit(
                     f"event=failure device={action.device} uuid={uuid} "
@@ -909,13 +745,12 @@ def run_tick(
                 tried_this_tick.append(uuid)
                 continue
 
+            if up_res is None:
+                save_state(state_path, _clear_all_grace(current_state), emit)
+                return 0
             if up_res.returncode == 0:
                 succeeded_uuid = uuid
                 break
-            if _is_nm_not_running(up_res):
-                emit("event=skip reason=networkmanager_not_running")
-                save_state(state_path, _clear_all_grace(current_state), emit)
-                return 0
             detail = sanitize_stderr(up_res.stderr, sensitive_names)
             emit(
                 f"event=failure device={action.device} uuid={uuid} "
