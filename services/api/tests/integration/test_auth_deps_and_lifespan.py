@@ -1082,6 +1082,58 @@ class TestAuthResolutionCsrfRolesAndAudit:
             await reader.dispose()
             await writer.dispose()
 
+    async def test_denied_audit_target_id_is_bounded_for_long_request_paths(
+        self, tmp_path: Path
+    ) -> None:
+        """Refusal audit target_id is capped so a long path cannot bloat SQLite (L-1)."""
+        db_path = tmp_path / "bounded_target.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            viewer = await _add_user(writers, username="long-viewer", role="viewer")
+            async with write(writers) as db:
+                _, raw_token = create_personal_token(db, viewer, name="long-tok", role="viewer")
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+
+            @app.post("/api/v1/_test/long/{tail:path}")
+            async def long_path_route(
+                tail: str,
+                principal: Principal = Depends(require_role("operator")),
+            ) -> dict[str, str]:
+                return {"role": principal.role, "tail": tail}
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                resp = await client.post(
+                    f"/api/v1/_test/long/{'x' * 4096}",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                )
+
+            assert (resp.status_code, resp.json()["code"]) == (403, "forbidden")
+            async with writers() as db:
+                rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 1
+            assert rows[0].target_id is not None
+            assert len(rows[0].target_id) <= 256
+            assert rows[0].target_id.startswith("POST /api/v1/_test/long/")
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
 
 @pytest.mark.integration
 class TestResilientLifespan:
