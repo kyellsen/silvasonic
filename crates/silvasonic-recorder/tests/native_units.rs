@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
@@ -69,6 +69,92 @@ fn is_allowed_layout_path(token: &str) -> bool {
         "/run/dbus/system_bus_socket",
     ];
     ALLOWED_PREFIXES.iter().any(|prefix| p.starts_with(prefix))
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+/// Populate `usr/lib/systemd/system/` in a temporary `--root=` tree with minimal
+/// stand-in vendor units for every non-synthesized unit referenced by the three
+/// shipped Silvasonic units (default, explicit, and implicit dependencies).
+///
+/// systemd >= 262 embeds built-in fallback fragments for `sysinit.target`,
+/// `basic.target`, and `shutdown.target`, so an empty `--root=` passes there,
+/// whereas systemd 255 (Ubuntu 24.04 CI) and systemd 257 (Debian 13 stations)
+/// fail `Requires=sysinit.target` unless those vendor units exist on disk.
+///
+/// Synthesized units (`-.slice`, `system.slice`, `-.mount`) are created
+/// internally by systemd and have no unit files on disk.
+fn write_systemd_standin_units(root: &Path) {
+    let vendor_dir = root.join("usr/lib/systemd/system");
+    let usr_bin_dir = root.join("usr/bin");
+    for dir in [&vendor_dir, &usr_bin_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let stub_true = usr_bin_dir.join("true");
+    fs::write(&stub_true, "#!/bin/sh\nexit 0\n").unwrap();
+    set_mode(&stub_true, 0o755);
+
+    const TARGET_STANDINS: &[&str] = &[
+        // Default dependencies of service units (systemd.service(5)):
+        // Requires= + After= sysinit.target, After= basic.target,
+        // Conflicts= + Before= shutdown.target (also default on slice units, systemd.slice(5)).
+        "sysinit.target",
+        "basic.target",
+        "shutdown.target",
+        // Explicit dependencies of the shipped units:
+        // Before=slices.target (silvasonic.slice, silvasonic-capture.slice)
+        "slices.target",
+        // After=local-fs.target sound.target (silvasonic-recorder@.service)
+        "local-fs.target",
+        "sound.target",
+    ];
+    for name in TARGET_STANDINS {
+        let dst = vendor_dir.join(name);
+        fs::write(
+            &dst,
+            format!("[Unit]\nDescription=Stand-in {name}\nDefaultDependencies=no\n"),
+        )
+        .unwrap();
+        set_mode(&dst, 0o644);
+    }
+
+    // Implicit execution dependencies of silvasonic-recorder@.service (systemd.exec(5)):
+    // - PrivateTmp=yes -> After=systemd-tmpfiles-setup.service
+    // - StandardOutput=journal / StandardError=journal -> After=systemd-journald.socket
+    //   (paired with systemd-journald.service per systemd.socket(5)).
+    const IMPLICIT_STANDINS: &[(&str, &str)] = &[
+        (
+            "systemd-tmpfiles-setup.service",
+            "[Unit]\nDescription=Stand-in systemd-tmpfiles-setup.service\nDefaultDependencies=no\n\n\
+             [Service]\nType=oneshot\nExecStart=/usr/bin/true\nStandardOutput=null\nStandardError=null\n",
+        ),
+        (
+            "systemd-journald.socket",
+            "[Unit]\nDescription=Stand-in systemd-journald.socket\nDefaultDependencies=no\n\n\
+             [Socket]\nListenDatagram=/run/systemd/journal/socket\n",
+        ),
+        (
+            "systemd-journald.service",
+            "[Unit]\nDescription=Stand-in systemd-journald.service\nDefaultDependencies=no\n\n\
+             [Service]\nExecStart=/usr/bin/true\nStandardOutput=null\nStandardError=null\n",
+        ),
+    ];
+    for (name, body) in IMPLICIT_STANDINS {
+        let dst = vendor_dir.join(name);
+        fs::write(&dst, body).unwrap();
+        set_mode(&dst, 0o644);
+    }
 }
 
 #[test]
@@ -388,13 +474,11 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
 
         let stub_bin = bin_dir.join("silvasonic-recorder");
         fs::write(&stub_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        set_mode(&stub_bin, 0o755);
         // Intentionally do NOT create etc/silvasonic/station.env so `systemd-analyze verify`
         // proves standalone validity with the unit's ADR-0042 defaults (Finding 9).
+
+        write_systemd_standin_units(root.path());
 
         for name in [
             "silvasonic.slice",
@@ -403,11 +487,7 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
         ] {
             let dst = unit_dir.join(name);
             fs::copy(systemd_dir.join(name), &dst).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap();
-            }
+            set_mode(&dst, 0o644);
         }
 
         let out = Command::new("systemd-analyze")
