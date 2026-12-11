@@ -475,6 +475,19 @@ def _journal_line(
     }
 
 
+def _write_journaled_files(ws: Path, entries: list[dict[str, object]]) -> None:
+    """Create on-disk segment files matching each journal entry's declared ``size_bytes``."""
+    for entry in entries:
+        files = entry["files"]
+        assert isinstance(files, dict)
+        for stream_name, finfo in files.items():
+            assert isinstance(finfo, dict)
+            target = ws / "data" / stream_name / str(finfo["name"])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            size_bytes = int(finfo["size_bytes"])
+            target.write_bytes(b"\x00" * size_bytes)
+
+
 @pytest.mark.unit
 class TestNativeFlacAndJournal:
     """Native Rust Recorder `.flac` segments and `segment-journal` v1.0.0 support."""
@@ -574,11 +587,14 @@ class TestNativeFlacAndJournal:
                 proc_frames=480_000,
             ),
         ]
-        # Write placeholder FLAC files on disk matching the journal (no double-counting).
+        # Write on-disk FLAC files matching the journal's declared size_bytes.
         for entry in entries:
-            stem = entry["segment"]
-            (raw_dir / f"{stem}.flac").write_bytes(b"fLaC-placeholder")
-            (proc_dir / f"{stem}.flac").write_bytes(b"fLaC-placeholder")
+            files = entry["files"]
+            assert isinstance(files, dict)
+            assert isinstance(files["raw"], dict) and isinstance(files["processed"], dict)
+            files["raw"]["size_bytes"] = 64
+            files["processed"]["size_bytes"] = 48
+        _write_journaled_files(ws, entries)
         (journal_dir / "segments-2027-01-15.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
         )
@@ -628,6 +644,11 @@ class TestNativeFlacAndJournal:
                 frames_lost_before=0,
             ),
         ]
+        for entry in entries:
+            files = entry["files"]
+            assert isinstance(files, dict) and isinstance(files["raw"], dict)
+            files["raw"]["size_bytes"] = 64
+        _write_journaled_files(ws, entries)
         (journal_dir / "segments-2027-01-15.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
         )
@@ -647,39 +668,37 @@ class TestNativeFlacAndJournal:
         journal_dir = ws / "journal"
         journal_dir.mkdir(parents=True)
 
-        lines = [
-            json.dumps(
-                _journal_line(
-                    stamp="2027-01-15T08-00-00Z",
-                    started_at="2027-01-15T08:00:00.000000Z",
-                    run_id="11111111",
-                    seq=0,
-                    proc_frames=None,
-                )
+        valid_entries = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                run_id="11111111",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
             ),
             # seq 1 missing
-            json.dumps(
-                _journal_line(
-                    stamp="2027-01-15T08-00-20Z",
-                    started_at="2027-01-15T08:00:20.000000Z",
-                    run_id="11111111",
-                    seq=2,
-                    raw_frames=1_920_000,  # 5.0 s before restart
-                    proc_frames=None,
-                )
+            _journal_line(
+                stamp="2027-01-15T08-00-20Z",
+                started_at="2027-01-15T08:00:20.000000Z",
+                run_id="11111111",
+                seq=2,
+                raw_frames=1_920_000,  # 5.0 s before restart
+                raw_size=64,
+                proc_frames=None,
             ),
             # New run starts 8.0 s after seq 2 started -> 3.0 s restart gap
-            json.dumps(
-                _journal_line(
-                    stamp="2027-01-15T08-00-28Z",
-                    started_at="2027-01-15T08:00:28.000000Z",
-                    run_id="22222222",
-                    seq=0,
-                    proc_frames=None,
-                )
+            _journal_line(
+                stamp="2027-01-15T08-00-28Z",
+                started_at="2027-01-15T08:00:28.000000Z",
+                run_id="22222222",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
             ),
-            json.dumps({"v": 2, "segment": "future"}),
         ]
+        _write_journaled_files(ws, valid_entries)
+        lines = [json.dumps(e) for e in valid_entries] + [json.dumps({"v": 2, "segment": "future"})]
         # Append a truncated line without trailing newline (simulating a power cut).
         text = "\n".join(lines) + '\n{"v":1,"segment":"truncated'
         (journal_dir / "segments-2027-01-15.jsonl").write_text(text, encoding="utf-8")
@@ -704,14 +723,16 @@ class TestNativeFlacAndJournal:
             _wav(10.0, rate=800)
         )
         # Native FLAC run begins 15 s after the WAV segment started -> 5.0 s switch gap.
+        flac_payload = _flac_header(10.0)
         flac_entry = _journal_line(
             stamp="2027-01-15T08-00-15Z",
             started_at="2027-01-15T08:00:15.000000Z",
             run_id="newrun02",
             seq=0,
+            raw_size=len(flac_payload),
             proc_frames=None,
         )
-        (raw_dir / f"{flac_entry['segment']}.flac").write_bytes(_flac_header(10.0))
+        (raw_dir / f"{flac_entry['segment']}.flac").write_bytes(flac_payload)
         (journal_dir / "segments-2027-01-15.jsonl").write_text(
             json.dumps(flac_entry) + "\n", encoding="utf-8"
         )
