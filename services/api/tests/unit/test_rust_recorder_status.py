@@ -215,8 +215,9 @@ class TestStoppedStatusNeverGoesStale:
         later = await source.read()
 
         assert stopped_beat.instance_id in later.by_instance
-        assert later.by_instance[stopped_beat.instance_id].recorder is not None
-        assert later.by_instance[stopped_beat.instance_id].recorder.state == "stopped"
+        stopped_recorder = later.by_instance[stopped_beat.instance_id].recorder
+        assert stopped_recorder is not None
+        assert stopped_recorder.state == "stopped"
         assert other_rec.instance_id not in later.by_instance
 
     async def test_stopped_status_already_old_at_api_start_is_still_read(
