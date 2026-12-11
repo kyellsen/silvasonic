@@ -104,6 +104,6 @@
 
 ## 9. References
 
-*   [ADR-0011](../adr/0011-audio-recording-strategy.md) — Dual-Stream FFmpeg Pipeline with optional Live Monitoring (§5)
+*   [ADR-0011](../adr/0011-audio-recording-strategy.md) — Dual-Stream Audio Recording Pipeline with optional Live Monitoring (§5)
 *   [Glossary: Icecast, Live Stream, Mount Point, Opus](../glossary.md)
 *   [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md) — milestone (v1.1.0)

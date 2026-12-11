@@ -18,13 +18,13 @@ from unittest.mock import patch
 
 import pytest
 from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
 from silvasonic.controller.seeder import ConfigSeeder
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.system import Module
+from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.test_utils.built_images import require_image
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -43,7 +43,7 @@ pytestmark = [
 class MockMicrophoneStateEvaluator(MicrophoneStateEvaluator):
     """Mock Hardware evaluator to isolate testing to the SystemWorkerEvaluator."""
 
-    async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: AsyncSession) -> list[RecorderConfig]:
         return []
 
 

@@ -717,14 +717,3 @@ def make_processor_env() -> dict[str, str]:
         "SILVASONIC_RECORDINGS_DIR": "/data/recorder",
         "SILVASONIC_ENCRYPTION_KEY": "zVwzBZb-B2UaAqyP3jDihh01e_-80u2rD5pYtQYkUaQ=",
     }
-
-
-def make_recorder_env() -> dict[str, str]:
-    """Build the standard Recorder (mock source) environment dict."""
-    return {
-        "SILVASONIC_RECORDER_DEVICE": "hw:99,0",
-        "SILVASONIC_RECORDER_MOCK_SOURCE": "true",
-        "SILVASONIC_REDIS_URL": "redis://redis:6379/0",
-        "SILVASONIC_RECORDER_WORKSPACE": "/app/workspace",
-        "SILVASONIC_RECORDER_PROFILE_SLUG": "test_profile",
-    }

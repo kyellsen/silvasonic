@@ -52,10 +52,10 @@ class TestComposeGivesTheSplit:
         assert environment["SILVASONIC_RUNTIME_PATH"] == "/run/silvasonic"
         assert environment["SILVASONIC_RUNTIME_HOST_PATH"] == "${SILVASONIC_RUNTIME_PATH}"
 
-    def test_the_station_host_directory_is_the_users_runtime_dir(
+    def test_the_station_host_directory_matches_native_recorder_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The playbook sets no runtime path: compose.py's default under XDG_RUNTIME_DIR."""
+        """With SILVASONIC_RUNTIME_PATH unset, compose.py defaults to /run/silvasonic."""
         play = yaml.safe_load((ROOT / "deploy/prototype/station.yml").read_text(encoding="utf-8"))[
             0
         ]
@@ -66,7 +66,7 @@ class TestComposeGivesTheSplit:
         monkeypatch.delenv(RUNTIME_VAR, raising=False)
         monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
         monkeypatch.setattr("compose.load_env_value", lambda _name: None)
-        assert str(runtime_path()) == STATION_HOST
+        assert str(runtime_path()) == "/run/silvasonic"
 
 
 @pytest.mark.unit

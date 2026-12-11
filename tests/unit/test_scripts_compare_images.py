@@ -1,7 +1,7 @@
 """Unit tests for scripts/compare_images.py: what two images hold, and what differs.
 
 The script proves that a Containerfile change leaves the image a station runs
-as it was (the Recorder's test stage, 2026-12-06). These tests run its lister
+as it was. These tests run its lister
 on a directory of their own, and hold its parsing and its verdict without
 Podman.
 """
@@ -24,9 +24,9 @@ def _line(kind: str, name: str, value: str) -> str:
 
 
 _LISTING = [
-    _line("dpkg", "ffmpeg", "7:7.1.2-1"),
-    _line("venv", "silvasonic-recorder", "0.9.0"),
-    _line("file", "/usr/bin/ffmpeg", "-rwxr-xr-x 0:0 1111"),
+    _line("dpkg", "libsndfile1", "1.2.2-2"),
+    _line("venv", "silvasonic-processor", "0.9.0"),
+    _line("file", "/usr/lib/libsndfile.so.1", "-rwxr-xr-x 0:0 1111"),
     _line("file", "/app/a file.txt", "-rw-r--r-- 0:0 2222"),
     _line("link", "/usr/bin/python3", "lrwxrwxrwx 0:0 -> python3.14"),
     "Some noise the shell printed",
@@ -86,7 +86,7 @@ class TestLister:
 class TestParse:
     def test_keys_each_entry_by_kind_and_name(self) -> None:
         entries = compare_images.parse(_LISTING)
-        assert entries[("dpkg", "ffmpeg")] == "7:7.1.2-1"
+        assert entries[("dpkg", "libsndfile1")] == "1.2.2-2"
         assert entries[("file", "/app/a file.txt")] == "-rw-r--r-- 0:0 2222"
         assert entries[("link", "/usr/bin/python3")] == "lrwxrwxrwx 0:0 -> python3.14"
 
@@ -94,10 +94,13 @@ class TestParse:
         assert len(compare_images.parse(_LISTING)) == 5
 
     def test_the_configuration_without_the_build_label(self) -> None:
-        config = {"Cmd": ["silvasonic.recorder"], "Labels": {"org.silvasonic.build": "x", "a": "b"}}
+        config = {
+            "Cmd": ["silvasonic.processor"],
+            "Labels": {"org.silvasonic.build": "x", "a": "b"},
+        }
         entries = compare_images.config_entries(config)
         assert entries[("config", "Labels")] == '{"a": "b"}'
-        assert entries[("config", "Cmd")] == '["silvasonic.recorder"]'
+        assert entries[("config", "Cmd")] == '["silvasonic.processor"]'
 
     def test_an_empty_listing_is_refused(self) -> None:
         """Two empty listings would compare as identical (stdin not attached, 2026-12-06)."""
@@ -134,13 +137,13 @@ class TestVerdict:
         assert self._run(_LISTING, after, "/app/a file.txt") == 0
 
     def test_another_file_fails(self, capsys: pytest.CaptureFixture[str]) -> None:
-        changed = _line("file", "/usr/bin/ffmpeg", "-rwxr-xr-x 0:0 9999")
+        changed = _line("file", "/usr/lib/libsndfile.so.1", "-rwxr-xr-x 0:0 9999")
         after = [changed if "1111" in line else line for line in _LISTING]
         assert self._run(_LISTING, after, "/app/a file.txt") == 1
-        assert "DIFFERS: file /usr/bin/ffmpeg" in capsys.readouterr().out
+        assert "DIFFERS: file /usr/lib/libsndfile.so.1" in capsys.readouterr().out
 
     def test_a_changed_configuration_fails(self) -> None:
-        before = [*_LISTING, _line("config", "Cmd", '["silvasonic.recorder"]')]
+        before = [*_LISTING, _line("config", "Cmd", '["silvasonic.processor"]')]
         after = [*_LISTING, _line("config", "Cmd", '["pytest"]')]
         assert self._run(before, after, "Cmd") == 1
 

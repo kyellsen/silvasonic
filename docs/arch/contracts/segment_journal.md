@@ -33,7 +33,7 @@
 
 ## 3. Segment Name Grammar & Vectors (B-7)
 
-Taken directly from the existing Python Recorder (`services/recorder/src/silvasonic/recorder/ffmpeg_pipeline.py`, `durable.py`, `workspace.py`) and Processor Indexer (`services/processor/src/silvasonic/processor/indexer.py`), extended for `.flac` alongside `.wav` (B-1):
+Taken directly from [ADR-0011](../../adr/0011-audio-recording-strategy.md) and the Processor Indexer (`services/processor/src/silvasonic/processor/indexer.py`), extended for `.flac` alongside `.wav` (B-1, [ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md)):
 
 ```abnf
 segment-stem     = utc-timestamp "_" duration-s "s_" run-id "_" sequence [ "_unsynced" ]

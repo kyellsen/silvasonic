@@ -1,13 +1,14 @@
-"""System tests: status files in a real runtime directory (ADR-0041 §5, stage 1a).
+"""System tests: status files in a real runtime directory (ADR-0041, ADR-0042, ADR-0051).
 
-A real Recorder container gets its runtime subdirectory as the Controller
-mounts it.  Its heartbeat appears as ``status.json`` there, the Station API's
-own reader takes it as the Recorder's status, and deleting the whole runtime
-directory under the running container never stops it: the watchdog still
-judges it by Redis.  A mount Podman refuses starts the Recorder without it.
-The Controller's own reconcile starts a worker module with its runtime
-mount, labelled with the directory it comes from, and the API's reader
-reports the worker from its file.
+Covers both halves of status-file reporting:
+1. Native Rust Recorder (no Podman required): writes ``<runtime>/<id>/status.json``
+   with a typed ``recorder`` block; both the Station API's ``FileStatusSource``
+   and the Controller's ``RecorderHealthMonitor`` read it; deleting the entire
+   runtime directory under the running binary never interrupts recording or
+   removes its config file.
+2. Containerized Tier 2 workers (Podman required): optional runtime mount
+   fallback when a host mount source is refused, and ``SystemWorkerEvaluator``
+   + ``ContainerManager`` mounting and labelling a worker's runtime directory.
 """
 
 from __future__ import annotations
@@ -15,13 +16,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import json
 import shutil
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
 import pytest
 from silvasonic.api.heartbeats import FileStatusSource
@@ -36,84 +36,29 @@ from silvasonic.controller.container_spec import (
 )
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.seeder import ConfigSeeder
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH, STATUS_FILE
+from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.status import HeartbeatPayload
 from silvasonic.test_utils.built_images import require_image
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ._system_helpers import REDIS_IMAGE, count_audio_segments, wait_for_segments
 from .conftest import (
     PODMAN_SOCKET,
-    RECORDER_IMAGE,
     SOCKET_AVAILABLE,
     TEST_RUN_ID,
-    require_recorder_image,
     seed_test_defaults,
 )
 
 pytestmark = [
     pytest.mark.system,
     pytest.mark.asyncio,
-    pytest.mark.skipif(
-        not SOCKET_AVAILABLE,
-        reason=f"Podman socket not found at {PODMAN_SOCKET}",
-    ),
 ]
-
-STALE_TIMEOUT_S = 6.0
-
-
-def _recorder_spec(
-    name: str, instance: str, network: str, redis_url: str, mount: MountSpec
-) -> Tier2ServiceSpec:
-    """A mock-source Recorder with its runtime mount, as ``build_recorder_spec()`` makes it."""
-    spec = Tier2ServiceSpec(
-        image=RECORDER_IMAGE,
-        name=name,
-        network=network,
-        environment={
-            "SILVASONIC_RECORDER_DEVICE": "hw:0,0",
-            "SILVASONIC_RECORDER_MOCK_SOURCE": "true",
-            "SILVASONIC_REDIS_URL": redis_url,
-            "SILVASONIC_INSTANCE_ID": instance,
-            "SILVASONIC_HEARTBEAT_INTERVAL_S": "1",
-            RUNTIME_PATH_VARIABLE: str(CONTAINER_RUNTIME_PATH),
-        },
-        labels={
-            "io.silvasonic.tier": "2",
-            "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-            "io.silvasonic.service": "recorder",
-            "io.silvasonic.device_id": instance,
-        },
-        mounts=[mount],
-        devices=[],
-        privileged=False,
-        restart_policy=RestartPolicy(name="no", max_retry_count=0),
-        memory_limit="128m",
-        cpu_limit=1.0,
-        oom_score_adj=-999,
-    )
-    spec.labels["io.silvasonic.config_hash"] = spec.config_hash
-    return spec
-
-
-def _reconciler(
-    mgr: ContainerManager, spec: Tier2ServiceSpec, redis_url: str
-) -> ReconciliationLoop:
-    """A reconciler that desires ``spec`` alone, with a short stale timeout."""
-    reconciler = ReconciliationLoop(
-        mgr, interval=1.0, redis_url=redis_url, stale_timeout_s=STALE_TIMEOUT_S
-    )
-    hardware = Mock()
-    hardware.evaluate = AsyncMock(return_value=[spec])
-    hardware.failed_hardware_ids = frozenset()
-    reconciler._evaluator = hardware
-    workers = Mock()
-    workers.evaluate = AsyncMock(return_value=[])
-    reconciler._sys_evaluator = workers
-    return reconciler
 
 
 def _labels(info: dict[str, object]) -> dict[str, str]:
@@ -123,125 +68,112 @@ def _labels(info: dict[str, object]) -> dict[str, str]:
     return labels
 
 
-async def _redis_timestamp(redis_url: str, instance: str) -> float | None:
-    """The timestamp of ``instance``'s heartbeat in Redis, if any."""
-    from silvasonic.core.redis import get_redis_connection
-
-    redis = await get_redis_connection(redis_url)
-    assert redis is not None
-    try:
-        raw = await redis.get(f"silvasonic:status:{instance}")
-    finally:
-        await redis.aclose()
-    return None if raw is None else float(json.loads(raw)["timestamp"])
-
-
 @pytest.mark.timeout(120)
-class TestStatusFiles:
-    """A real Recorder writes its status file; losing the directory never stops it."""
+class TestNativeRecorderStatusFiles:
+    """Native Rust Recorder writes typed status.json; losing runtime dir never stops capture."""
 
-    @patch("silvasonic.controller.reconciler.get_session")
-    async def test_file_appears_is_read_and_its_loss_stops_nothing(
+    async def test_file_appears_is_read_by_api_and_controller_and_loss_stops_nothing(
         self,
-        mock_get_session: Mock,
         tmp_path: Path,
-        system_network: str,
-        system_redis: tuple[str, int, str],
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
-        """Status file appears, the API's reader reports it, a deleted directory stops nothing.
-
-        1. Start a Recorder with its runtime subdirectory mounted.
-        2. Its ``status.json`` appears and validates as a heartbeat.
-        3. ``FileStatusSource``, the Station API's reader, reports it.
-        4. Delete the whole runtime directory under the running container.
-        5. Reconcile for longer than the stale timeout: the same container
-           keeps running, its Redis heartbeat keeps advancing, and the
-           reader reports the directory unavailable instead of failing.
-        """
-        require_recorder_image()
-        mock_get_session.return_value.__aenter__ = AsyncMock(return_value=Mock())
-        mock_get_session.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        instance = f"status-{TEST_RUN_ID}"
-        name = f"silvasonic-recorder-status-{TEST_RUN_ID}"
+        """Status file is read by API and Controller; deleting runtime dir stops no capture."""
+        instance = f"0869-0389-STAT{TEST_RUN_ID.upper()}"
         runtime = tmp_path / "runtime"
-        runtime.mkdir()
-        mount = MountSpec(
-            source=str(runtime / instance),
-            target=str(CONTAINER_RUNTIME_PATH / instance),
-            controller_source=str(runtime / instance),
-            optional=True,
+        data_root = tmp_path / "data"
+
+        recorder = native_recorder(
+            instance_id=instance,
+            workspace_name=f"status-ws-{TEST_RUN_ID}",
+            data_root=data_root,
+            runtime_root=runtime,
+            serial=f"STAT{TEST_RUN_ID.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=1,
+            output_format="flac",
+            fast_mock=False,
         )
-        redis_host_url = f"redis://{system_redis[0]}:{system_redis[1]}/0"
-        spec = _recorder_spec(
-            name, instance, system_network, f"redis://{system_redis[2]}:6379/0", mount
+
+        beat = recorder.wait_for_state("recording", timeout=15.0)
+        assert beat.service == "recorder"
+        assert beat.instance_id == instance
+        assert beat.recorder is not None
+        assert beat.recorder.state == "recording"
+
+        # 1. File validates directly as HeartbeatPayload with typed recorder block.
+        status_file = runtime / instance / STATUS_FILE
+        assert status_file.is_file()
+        parsed = HeartbeatPayload.model_validate_json(status_file.read_bytes())
+        assert (parsed.service, parsed.instance_id) == ("recorder", instance)
+        assert parsed.recorder is not None
+
+        # 2. Station API's FileStatusSource reports the native Recorder.
+        reader = FileStatusSource(runtime)
+        heartbeats = await reader.read()
+        assert heartbeats.available
+        assert [b.instance_id for b in heartbeats.of_service("recorder")] == [instance]
+
+        # 3. Controller's RecorderHealthMonitor observes it as healthy.
+        monitor = RecorderHealthMonitor(runtime)
+        obs = monitor.check([instance])[instance]
+        assert obs.healthy is True
+        assert obs.status == "recording"
+
+        # Wait for baseline promoted segment before deleting runtime dir.
+        wait_for_segments(recorder.raw_dir, min_count=1, timeout=15.0, poll_interval=0.2)
+        before_segments = count_audio_segments(recorder.raw_dir)
+
+        # 4. Delete the entire runtime directory under the running native Recorder.
+        shutil.rmtree(runtime)
+
+        # 5. API reader and Controller health monitor report the outage cleanly without
+        #    raising, while the native Recorder keeps running and promoting segments!
+        assert not (await reader.read()).available
+        obs_missing = monitor.check([instance])[instance]
+        assert obs_missing.healthy is False
+        assert obs_missing.status == "missing"
+        assert recorder.config_path.is_file(), "Config file must stay untouched"
+
+        wait_for_segments(
+            recorder.raw_dir, min_count=before_segments + 1, timeout=15.0, poll_interval=0.2
         )
+        assert recorder.is_running, "Losing runtime directory must never stop the native Recorder"
+        assert recorder.stop(timeout=15.0) == 0
 
-        client = SilvasonicPodmanClient(socket_path=PODMAN_SOCKET, max_retries=2, retry_delay=0.5)
-        client.connect()
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-            reconciler = _reconciler(mgr, spec, redis_host_url)
 
-            await reconciler._reconcile_once()
-            started = mgr.get(name)
-            assert started is not None, "the reconciler did not start the Recorder"
-            assert RUNTIME_MOUNT_LABEL not in _labels(started)
+class _NoMicrophones(MicrophoneStateEvaluator):
+    """No Recorder configs: this Podman test exercises worker mounts alone."""
 
-            status_file = runtime / instance / STATUS_FILE
-            deadline = time.monotonic() + 30
-            while not status_file.is_file() and time.monotonic() < deadline:
-                await asyncio.sleep(0.5)
-            assert status_file.is_file(), "the Recorder wrote no status file"
-            beat = HeartbeatPayload.model_validate_json(status_file.read_bytes())
-            assert (beat.service, beat.instance_id) == ("recorder", instance)
+    async def evaluate(self, session: AsyncSession) -> list[RecorderConfig]:
+        return []
 
-            reader = FileStatusSource(runtime)
-            heartbeats = await reader.read()
-            assert heartbeats.available
-            assert [b.instance_id for b in heartbeats.of_service("recorder")] == [instance]
 
-            shutil.rmtree(runtime)
-            before = await _redis_timestamp(redis_host_url, instance)
-            assert before is not None, "the Recorder never published to Redis"
+@pytest.mark.skipif(
+    not SOCKET_AVAILABLE,
+    reason=f"Podman socket not found at {PODMAN_SOCKET}",
+)
+@pytest.mark.timeout(120)
+class TestControllerStartsAWorkerWithItsRuntimeMount:
+    """The Controller's own reconcile mounts, labels and lets the API see a worker.
 
-            for _ in range(8):
-                await asyncio.sleep(1.0)
-                await reconciler._reconcile_once()
-                kept = mgr.get(name)
-                assert kept is not None and kept["id"] == started["id"], (
-                    "losing the runtime directory replaced the Recorder"
-                )
-                assert kept["status"] == "running", kept
+    The pattern of ``test_singleton_worker_lifecycle.py``: the real
+    ``SystemWorkerEvaluator`` builds the worker's spec from the module table,
+    ``ContainerManager`` makes its subdirectory and starts it on real Podman.
+    The Controller runs on the host here, so its view of the runtime
+    directory and the host's are one; the split of a Controller in its
+    container is held by ``tests/unit/test_runtime_host_path_split.py``.
+    """
 
-            after = await _redis_timestamp(redis_host_url, instance)
-            assert after is not None and after > before, (
-                "the Recorder stopped publishing its heartbeat once the file could not be written"
-            )
-            assert not (await reader.read()).available
-        finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(name).remove(force=True)
-            client.close()
-
-    async def test_refused_mount_starts_the_recorder_without_it(
+    async def test_refused_mount_starts_the_worker_without_it(
         self,
         tmp_path: Path,
         system_network: str,
-        system_redis: tuple[str, int, str],
     ) -> None:
-        """A mount source Podman cannot find: the Recorder starts without it, labelled.
-
-        The Controller makes its side of the directory; the host side, where
-        Podman looks, is missing, as after the runtime directory was made
-        anew while the Controller ran.
-        """
-        require_recorder_image()
-
+        """A mount source Podman cannot find: the worker starts without it, labelled."""
         instance = f"refused-{TEST_RUN_ID}"
-        name = f"silvasonic-recorder-refused-{TEST_RUN_ID}"
-        # The runtime directory as the Controller sees it; its own
-        # subdirectory is made by the Controller, never the runtime directory.
+        name = f"silvasonic-birdnet-refused-{TEST_RUN_ID}"
         controller_side = tmp_path / "controller-view" / instance
         controller_side.parent.mkdir()
         mount = MountSpec(
@@ -250,16 +182,36 @@ class TestStatusFiles:
             controller_source=str(controller_side),
             optional=True,
         )
-        spec = _recorder_spec(
-            name, instance, system_network, f"redis://{system_redis[2]}:6379/0", mount
+        spec = Tier2ServiceSpec(
+            image=REDIS_IMAGE,
+            name=name,
+            network=system_network,
+            environment={
+                "SILVASONIC_INSTANCE_ID": instance,
+                RUNTIME_PATH_VARIABLE: str(CONTAINER_RUNTIME_PATH),
+            },
+            labels={
+                "io.silvasonic.tier": "2",
+                "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
+                "io.silvasonic.service": "birdnet",
+                "io.silvasonic.device_id": instance,
+            },
+            mounts=[mount],
+            devices=[],
+            privileged=False,
+            restart_policy=RestartPolicy(name="no", max_retry_count=0),
+            memory_limit="128m",
+            cpu_limit=0.5,
+            oom_score_adj=500,
         )
+        spec.labels["io.silvasonic.config_hash"] = spec.config_hash
 
         client = SilvasonicPodmanClient(socket_path=PODMAN_SOCKET, max_retries=2, retry_delay=0.5)
         client.connect()
         try:
             mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
             started = mgr.start(spec)
-            assert started is not None, "a refused runtime mount kept the Recorder from starting"
+            assert started is not None, "a refused runtime mount kept the worker from starting"
             assert controller_side.is_dir()
             assert _labels(started).get(RUNTIME_MOUNT_LABEL) == "absent"
 
@@ -273,26 +225,6 @@ class TestStatusFiles:
                 client.containers.get(name).remove(force=True)
             client.close()
 
-
-class _NoMicrophones(MicrophoneStateEvaluator):
-    """No Recorder: a Controller-started one needs a real card (system_hw)."""
-
-    async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
-        return []
-
-
-@pytest.mark.timeout(120)
-class TestControllerStartsAWorkerWithItsRuntimeMount:
-    """The Controller's own reconcile mounts, labels and lets the API see a worker.
-
-    The pattern of ``test_singleton_worker_lifecycle.py``: the real
-    ``SystemWorkerEvaluator`` builds the worker's spec from the module table,
-    ``ContainerManager`` makes its subdirectory and starts it on real Podman.
-    The Controller runs on the host here, so its view of the runtime
-    directory and the host's are one; the split of a Controller in its
-    container is held by ``tests/unit/test_runtime_host_path_split.py``.
-    """
-
     async def test_worker_writes_its_file_into_the_labelled_directory(
         self,
         tmp_path: Path,
@@ -304,8 +236,6 @@ class TestControllerStartsAWorkerWithItsRuntimeMount:
         """Mount present, label is the host path, the file is written, the reader reports it."""
         worker = next(w for w in SYSTEM_WORKERS if w.name == "birdnet")
         require_image(worker.image)
-        # Its own name: the singleton lifecycle test runs birdnet-<run id> in
-        # the same process, on the same database and the same Podman.
         instance = f"birdnet-runtime-{TEST_RUN_ID}"
         container_name = f"silvasonic-{instance}"
         monkeypatch.setattr(

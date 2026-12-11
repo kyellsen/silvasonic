@@ -1,6 +1,6 @@
 # Port Allocation
 
-> **Status:** Normative (Mandatory) · **Implemented:** Partial (since v0.1.0) — Database (5432), Controller (9100), Recorder health (9500) are AS-IS; all others TO-BE
+> **Status:** Normative (Mandatory) · **Implemented:** Partial (since v0.1.0) — Redis (6379), Controller (9100), Processor (9200), API (8000), Fleet-Agent (9300), Gateway HTTP (80/8080) are AS-IS; Database is SQLite (no port) and the native Recorder opens no TCP port (network-isolated)
 > **Scope:** System-wide port scheme
 
 All Silvasonic services use a consistent port scheme. `.env` chooses the host ports; the internal ports are fixed in `compose.yml`.
@@ -14,7 +14,7 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 | **API** (Station API)  | 8000          | 8000            | `SILVASONIC_API_PORT`           | 🚧 Partial (v0.10.0) |
 | **Processor**          | 9200          | 9200            | `SILVASONIC_PROCESSOR_PORT`     | ✅ Implemented  |
 | **Fleet-Agent** (Health) | 9300        | —               | — (internal only)               | ✅ Implemented (ADR-0047) |
-| **Recorder** (Health)  | 9500          | —               | — (internal only)               | ✅ Scaffold         |
+| **Recorder** (Native)  | —             | —               | — (no TCP port; status file at `/run/silvasonic/<id>/status.json`) | ✅ Implemented (ADR-0042, ADR-0051) |
 | **BirdNET** (Health)   | 9500          | —               | — (internal only)               | 📋 Planned     |
 | **Bats** (Health)      | 9500          | —               | — (internal only)               | 🚧 Partial (v0.15.0) |
 | **Weather** (Health)   | 9500          | —               | — (internal only)               | 📋 Planned     |
@@ -41,11 +41,11 @@ All Silvasonic services use a consistent port scheme. `.env` chooses the host po
 ## Health Port Convention
 
 - Services **with an API** (Controller, API): Health is a route on the API port (`/healthy` on `9100`, `8000`)
-- Services **without an API** (Recorder, BirdNET, Bats, Weather): Use `silvasonic.core.health` on default port `9500`
+- Containerized Tier 2 workers **without an API** (BirdNET, Bats, Weather): Use `silvasonic.core.health` on default port `9500`
 - Compose health checks run **inside** the container — no host port needed
-- Multiple recorder instances can all use `9500` internally (container isolation)
+- The native Rust Recorder runs with network isolation (`PrivateNetwork=yes`), opens no TCP port, and reports health via `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json`
 
 ## Production vs. Development
 
 - **Production**: Only Caddy exposes ports (80 today, 443 with TLS in v0.12.0 — requires `net.ipv4.ip_unprivileged_port_start=80` in `/etc/sysctl.conf` or override via `.env`). All other services communicate via the internal `silvasonic-net` Podman network.
-- **Development**: Gateway uses 8080 (rootless-safe; 8443 with TLS in v0.12.0). Controller (9100), Database (5432), Redis (6379) exposed on localhost for debugging. Recorder has no host port.
+- **Development**: Gateway uses 8080 (rootless-safe; 8443 with TLS in v0.12.0). Controller (9100), Processor (9200), API (8000), Redis (6379) exposed on localhost for debugging. The native Recorder has no TCP port.

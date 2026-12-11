@@ -12,7 +12,6 @@ no start after it.
 
 Skip conditions:
 - Podman socket not available
-- Recorder image not built
 """
 
 from __future__ import annotations
@@ -28,13 +27,11 @@ from silvasonic.controller.container_spec import RestartPolicy, Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from structlog.testing import capture_logs
 
-from ._system_helpers import PODMAN_CLI_TIMEOUT_S
+from ._system_helpers import PODMAN_CLI_TIMEOUT_S, REDIS_IMAGE
 from .conftest import (
     PODMAN_SOCKET,
-    RECORDER_IMAGE,
     SOCKET_AVAILABLE,
     TEST_RUN_ID,
-    require_recorder_image,
 )
 
 pytestmark = [
@@ -46,7 +43,7 @@ pytestmark = [
 ]
 
 OWNER = f"controller-test-created-{TEST_RUN_ID}"
-RECORDER_NAME = f"silvasonic-recorder-created-{TEST_RUN_ID}"
+WORKER_NAME = f"silvasonic-birdnet-created-{TEST_RUN_ID}"
 #: Podman's states of a container that was created and never started.
 NEVER_STARTED = ("created", "configured")
 #: Stands in for ``container_manager.IN_PROGRESS_S`` where the test has to
@@ -55,22 +52,20 @@ NEVER_STARTED = ("created", "configured")
 IN_PROGRESS_TEST_S = 3.0
 
 
-def _recorder_spec(network: str, generation: int) -> Tier2ServiceSpec:
-    """A Recorder on its mock source; another ``generation`` is another config hash."""
+def _worker_spec(network: str, generation: int) -> Tier2ServiceSpec:
+    """A lightweight stand-in worker; another ``generation`` is another config hash."""
     spec = Tier2ServiceSpec(
-        image=RECORDER_IMAGE,
-        name=RECORDER_NAME,
+        image=REDIS_IMAGE,
+        name=WORKER_NAME,
         network=network,
         environment={
-            "SILVASONIC_RECORDER_DEVICE": "hw:0,0",
-            "SILVASONIC_RECORDER_MOCK_SOURCE": "true",
             "SILVASONIC_INSTANCE_ID": f"created-{TEST_RUN_ID}",
             "SILVASONIC_TEST_GENERATION": str(generation),
         },
         labels={
             "io.silvasonic.tier": "2",
             "io.silvasonic.owner": OWNER,
-            "io.silvasonic.service": "recorder",
+            "io.silvasonic.service": "birdnet",
             "io.silvasonic.device_id": f"created-{TEST_RUN_ID}",
         },
         mounts=[],
@@ -78,8 +73,8 @@ def _recorder_spec(network: str, generation: int) -> Tier2ServiceSpec:
         privileged=False,
         restart_policy=RestartPolicy(name="no", max_retry_count=0),
         memory_limit="128m",
-        cpu_limit=1.0,
-        oom_score_adj=-999,
+        cpu_limit=0.5,
+        oom_score_adj=500,
     )
     spec.labels["io.silvasonic.config_hash"] = spec.config_hash
     return spec
@@ -140,12 +135,11 @@ class TestCreatedContainer:
         self, system_network: str, podman: SilvasonicPodmanClient
     ) -> None:
         """Started as it is: the same container, not a new one in its place."""
-        require_recorder_image()
-        spec = _recorder_spec(system_network, generation=1)
+        spec = _worker_spec(system_network, generation=1)
         mgr = ContainerManager(podman, owner_profile=OWNER)
 
         created_id = _leave_created(podman, spec)
-        left = mgr.get(RECORDER_NAME)
+        left = mgr.get(WORKER_NAME)
         assert left is not None
         assert left["status"] in NEVER_STARTED
         # The premise: the listing does not know it, so the sync calls start
@@ -158,8 +152,8 @@ class TestCreatedContainer:
         assert "container_manager.start.starting_created" in _events(logs)
         assert "container_manager.start.replacing_exited" not in _events(logs)
         started = [e for e in logs if e["event"] == "container_manager.started"]
-        assert [(e["name"], e.get("created")) for e in started] == [(RECORDER_NAME, True)]
-        running = mgr.get(RECORDER_NAME)
+        assert [(e["name"], e.get("created")) for e in started] == [(WORKER_NAME, True)]
+        running = mgr.get(WORKER_NAME)
         assert running is not None
         assert running["status"] == "running"
         assert running["id"] == created_id, "the created container was replaced, not started"
@@ -188,12 +182,11 @@ class TestCreatedContainer:
         the one production constant patched here: there is no parameter for
         it.
         """
-        require_recorder_image()
         monkeypatch.setattr(
             "silvasonic.controller.container_manager.IN_PROGRESS_S", IN_PROGRESS_TEST_S
         )
-        wanted = _recorder_spec(system_network, generation=2)
-        outdated = _recorder_spec(system_network, generation=1)
+        wanted = _worker_spec(system_network, generation=2)
+        outdated = _worker_spec(system_network, generation=1)
         assert wanted.config_hash != outdated.config_hash
         mgr = ContainerManager(podman, owner_profile=OWNER)
 
@@ -202,9 +195,9 @@ class TestCreatedContainer:
         # Young: not touched
         with capture_logs() as logs:
             deferred = mgr.sync_state([wanted], mgr.list_managed())
-        assert deferred == {RECORDER_NAME}
+        assert deferred == {WORKER_NAME}
         assert "container_manager.start.in_progress" in _events(logs)
-        left = mgr.get(RECORDER_NAME)
+        left = mgr.get(WORKER_NAME)
         assert left is not None
         assert (left["id"], left["status"] in NEVER_STARTED) == (outdated_id, True)
 
@@ -215,10 +208,10 @@ class TestCreatedContainer:
         assert deferred == set()
         replaced = [e for e in logs if e["event"] == "container_manager.start.replacing_exited"]
         assert [(e["name"], e["status"] in NEVER_STARTED) for e in replaced] == [
-            (RECORDER_NAME, True)
+            (WORKER_NAME, True)
         ]
         assert "container_manager.start.starting_created" not in _events(logs)
-        running = mgr.get(RECORDER_NAME)
+        running = mgr.get(WORKER_NAME)
         assert running is not None
         assert running["status"] == "running"
         assert running["id"] != outdated_id

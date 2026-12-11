@@ -12,15 +12,13 @@ from __future__ import annotations
 import os
 import secrets
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Protocol, cast
+from typing import Protocol
 
 import pytest
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     MountSpec,
     Tier2ServiceSpec,
-    build_recorder_spec,
     build_worker_spec,
 )
 from silvasonic.controller.worker_registry import BackgroundWorker
@@ -38,10 +36,10 @@ class _Guard(Protocol):
 
 def _spec(*mounts: MountSpec) -> Tier2ServiceSpec:
     return Tier2ServiceSpec(
-        image="localhost/silvasonic_recorder:latest",
+        image="localhost/silvasonic_birdnet:latest",
         name="silvasonic-guard-probe",
         network="silvasonic-net",
-        labels={"io.silvasonic.service": "recorder"},
+        labels={"io.silvasonic.service": "birdnet"},
         mounts=list(mounts),
         memory_limit="64m",
         cpu_limit=0.5,
@@ -70,25 +68,8 @@ class TestOwnWorkspace:
 
     def test_the_workspace_is_under_tmp_path(self, tmp_path: Path) -> None:
         assert Path(os.environ["SILVASONIC_WORKSPACE_PATH"]).is_relative_to(tmp_path)
-        assert "SILVASONIC_RECORDER_WORKSPACE_LOCAL" not in os.environ
+        assert Path(os.environ["SILVASONIC_RECORDER_CONFIG_DIR"]).is_relative_to(tmp_path)
         assert "SILVASONIC_WORKER_WORKSPACE_LOCAL" not in os.environ
-
-    def test_a_recorder_spec_mounts_only_tmp_path(self, tmp_path: Path) -> None:
-        microphone = SimpleNamespace(
-            hardware_id="usb-guard-probe",
-            hardware={"usb_serial": "GUARD-0001", "alsa_device": "hw:1,0"},
-            workspace_name=None,
-        )
-        profile = SimpleNamespace(
-            slug="guard_probe",
-            config={"audio": {"sample_rate_hz": 48000, "channels": 1, "sample_format": "S16LE"}},
-        )
-        spec = build_recorder_spec(cast(Any, microphone), cast(Any, profile))
-
-        (workspace,) = _workspace_mounts(spec)
-        assert workspace.target == "/app/workspace"
-        for path in _paths(workspace):
-            assert path.is_relative_to(tmp_path), path
 
     def test_a_worker_spec_mounts_only_tmp_path(
         self, tmp_path: Path, station_db: Path, tmp_path_factory: pytest.TempPathFactory

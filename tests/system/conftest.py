@@ -29,11 +29,15 @@ from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.core.database.models.system import Module
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
-from silvasonic.test_utils.built_images import check_built_images, require_image
+from silvasonic.test_utils.built_images import check_built_images
+from silvasonic.test_utils.recorder_binary import (
+    NativeRecorderProcess,
+    start_mock_recorder,
+)
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S
+from ._system_helpers import PODMAN_CLI_TIMEOUT_S, PODMAN_REMOVE_TIMEOUT_S, REDIS_IMAGE
 
 log = structlog.get_logger()
 
@@ -73,9 +77,6 @@ _PODMAN_INFO = _podman_info()
 # Only an absent Podman skips its tests.  A silent one is an error of the run:
 # its tests are not skipped, and ``_podman_answered`` fails each of them.
 SOCKET_AVAILABLE = _PODMAN_INFO != "absent"
-# SILVASONIC_RECORDER_IMAGE points the tests at another build of the Recorder,
-# such as one on a new base image, without replacing the shared ``latest``.
-RECORDER_IMAGE = os.environ.get("SILVASONIC_RECORDER_IMAGE", "localhost/silvasonic_recorder:latest")
 
 
 # Unique per pytest-session — appended to container names and labels so that
@@ -115,9 +116,27 @@ def require_podman_socket() -> None:
         pytest.skip(f"Podman socket not found at {PODMAN_SOCKET}")
 
 
-def require_recorder_image() -> None:
-    """Skip the test if the Recorder image is not built, or inside ``just ci`` not by this run."""
-    require_image(RECORDER_IMAGE)
+@pytest.fixture()
+def native_recorder(tmp_path: Path) -> Iterator[Callable[..., NativeRecorderProcess]]:
+    """Factory fixture starting the native ``silvasonic-recorder`` binary with auto-teardown.
+
+    Every process launched through this fixture is stopped cleanly on teardown,
+    even when a test fails mid-run.
+    """
+    started: list[NativeRecorderProcess] = []
+
+    def _start(**kwargs: Any) -> NativeRecorderProcess:
+        base_dir = kwargs.pop("base_dir", tmp_path / f"native-recorder-{len(started)}")
+        proc = start_mock_recorder(base_dir, **kwargs)
+        started.append(proc)
+        return proc
+
+    try:
+        yield _start
+    finally:
+        for proc in reversed(started):
+            with contextlib.suppress(Exception):
+                proc.stop(timeout=15.0)
 
 
 @pytest.fixture(scope="session")
@@ -218,18 +237,20 @@ def hw_redis() -> Generator[tuple[str, int, str]]:
             )
 
 
-def make_test_spec(name: str, device_id: str, workspace: Path, *, network: str) -> Tier2ServiceSpec:
-    """Create a minimal Recorder spec for system testing.
+def make_worker_test_spec(
+    name: str,
+    instance_id: str,
+    workspace: Path,
+    *,
+    network: str,
+    service: str = "birdnet",
+    image: str = REDIS_IMAGE,
+) -> Tier2ServiceSpec:
+    """Create a lightweight Tier 2 worker container spec for Podman lifecycle tests.
 
-    Shared helper used by ``test_controller_lifecycle.py`` and
-    ``test_crash_recovery.py`` to avoid duplicating spec construction.
-
-    Args:
-        name: Container name.
-        device_id: Device ID label value.
-        workspace: Host directory to bind-mount as workspace.
-        network: Podman network to attach the container to.
-            Each test must supply its own isolated network.
+    Uses ``redis:8-alpine`` as a fast, self-contained stand-in container so
+    ``ContainerManager`` system tests exercise real Podman start/stop/adopt/
+    drift/recovery without loading ML models or depending on a Recorder image.
 
     The ``io.silvasonic.owner`` label is set to
     ``controller-test-<TEST_RUN_ID>`` so that test containers are invisible
@@ -242,20 +263,18 @@ def make_test_spec(name: str, device_id: str, workspace: Path, *, network: str) 
     )
 
     spec = Tier2ServiceSpec(
-        image=RECORDER_IMAGE,
+        image=image,
         name=name,
         network=network,
         environment={
-            "SILVASONIC_RECORDER_DEVICE": "hw:99,0",
-            "SILVASONIC_RECORDER_PROFILE_SLUG": "test_profile",
+            "SILVASONIC_INSTANCE_ID": instance_id,
             "SILVASONIC_REDIS_URL": "redis://silvasonic-redis:6379/0",
         },
         labels={
             "io.silvasonic.tier": "2",
             "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-            "io.silvasonic.service": "recorder",
-            "io.silvasonic.device_id": device_id,
-            "io.silvasonic.profile": "test_profile",
+            "io.silvasonic.service": service,
+            "io.silvasonic.device_id": instance_id,
         },
         mounts=[
             MountSpec(
@@ -270,7 +289,7 @@ def make_test_spec(name: str, device_id: str, workspace: Path, *, network: str) 
         restart_policy=RestartPolicy(name="no", max_retry_count=0),
         memory_limit="128m",
         cpu_limit=0.5,
-        oom_score_adj=-999,
+        oom_score_adj=500,
     )
 
     # Inject config drift hash for reconciliation system tests

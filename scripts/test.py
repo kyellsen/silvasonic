@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, MutableMapping
@@ -403,17 +404,27 @@ def _preflight_hw() -> None:
     icon = ok if socket_ok else fail
     print(f"  {icon}  Podman socket ...... {socket_detail}")
 
-    # 3. Recorder image
-    image = os.environ.get("SILVASONIC_RECORDER_IMAGE", "localhost/silvasonic_recorder:latest")
-    image_ok = (
-        subprocess.run(
-            ["podman", "image", "exists", image],
-            capture_output=True,
-        ).returncode
-        == 0
-    )
-    icon = ok if image_ok else fail
-    print(f"  {icon}  Recorder image ..... {image}")
+    # 3. Native Recorder binary (ADR-0042 / ADR-0051)
+    recorder_bin: Path | None = None
+    env_bin = os.environ.get("SILVASONIC_RECORDER_BIN")
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            recorder_bin = candidate
+    if recorder_bin is None:
+        for rel in ("target/release/silvasonic-recorder", "target/debug/silvasonic-recorder"):
+            candidate = PROJECT_ROOT / rel
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                recorder_bin = candidate
+                break
+    if recorder_bin is None:
+        on_path = shutil.which("silvasonic-recorder")
+        if on_path:
+            recorder_bin = Path(on_path)
+    binary_ok = recorder_bin is not None
+    binary_detail = str(recorder_bin) if recorder_bin is not None else "NOT FOUND"
+    icon = ok if binary_ok else fail
+    print(f"  {icon}  Recorder binary .... {binary_detail}")
 
     # 4. Check for conflicting background services
     conflict_ok = True
@@ -427,8 +438,6 @@ def _preflight_hw() -> None:
                 "ps",
                 "--filter",
                 "name=silvasonic-controller",
-                "--filter",
-                "name=silvasonic-recorder",
                 "--format",
                 "json",
             ],
@@ -472,7 +481,7 @@ def _preflight_hw() -> None:
 
     print(f"  {thin}")
 
-    if usb_found and socket_ok and image_ok and conflict_ok:
+    if usb_found and socket_ok and binary_ok and conflict_ok:
         print(
             f"  {Colors.OKGREEN}{Colors.BOLD}"
             f"✅ All prerequisites met — running full test suite."
@@ -489,8 +498,8 @@ def _preflight_hw() -> None:
             hints.append(
                 "  → Start Podman: systemctl --user start podman.socket",
             )
-        if not image_ok:
-            hints.append("  → Build images: just build")
+        if not binary_ok:
+            hints.append("  → Build native Recorder: cargo build -p silvasonic-recorder")
         if not conflict_ok:
             hints.append(
                 "  → Stop background services: just stop\n"

@@ -2,7 +2,7 @@
 
 This module tests the Database State-Machine boundary:
 DB (Pending) -> poller -> UploadWorker -> audit_logger -> DB (uploaded_at set).
-We mock the network/I-O boundaries (ffmpeg, rclone) to isolate the database
+We mock the network/I-O boundaries (FLAC encoding, rclone) to isolate the database
 transitions and ensure the pipeline correctly logs to the uploads table.
 """
 

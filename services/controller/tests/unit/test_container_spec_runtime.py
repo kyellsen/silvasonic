@@ -19,7 +19,6 @@ from silvasonic.controller.container_spec import (
     RUNTIME_SOURCE_LABEL,
     MountSpec,
     Tier2ServiceSpec,
-    build_recorder_spec,
     build_worker_spec,
     runtime_status_mount,
 )
@@ -34,21 +33,6 @@ _HARDWARE_ID = "0869-0389-00000000034F"
 # ``config_hash`` of a spec with one required mount, as dev computed it
 # before ``MountSpec.optional`` (0365318a).
 PRE_FLAG_HASH = "2f621b73f449"
-
-
-def _microphone() -> MagicMock:
-    microphone = MagicMock()
-    microphone.hardware_id = _HARDWARE_ID
-    microphone.hardware = {"alsa_device": "hw:2,0", "usb_serial": "00000000034F"}
-    microphone.workspace_name = None
-    return microphone
-
-
-def _profile() -> MagicMock:
-    profile = MagicMock()
-    profile.slug = "ultramic_384_evo"
-    profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
-    return profile
 
 
 def _worker() -> BackgroundWorker:
@@ -106,20 +90,7 @@ class TestRuntimeStatusMount:
 
 @pytest.mark.unit
 class TestSpecsCarryTheRuntimeDirectory:
-    """The Recorder and worker specs, with and without the runtime directory."""
-
-    def test_recorder_gets_its_subdirectory(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The Recorder writes its status under its hardware id, the watchdog's key."""
-        for key, value in _BASE_ENV.items():
-            monkeypatch.setenv(key, value)
-        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", "/run/silvasonic")
-        monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", "/run/user/1000/silvasonic")
-        spec = build_recorder_spec(_microphone(), _profile())
-
-        assert spec.environment["SILVASONIC_RUNTIME_PATH"] == "/run/silvasonic"
-        assert spec.environment["SILVASONIC_INSTANCE_ID"] == _HARDWARE_ID
-        targets = {m.target: m for m in spec.mounts}
-        assert targets[f"/run/silvasonic/{_HARDWARE_ID}"].optional is True
+    """Worker specs, with and without the runtime directory."""
 
     def test_worker_gets_its_subdirectory(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A worker writes under its name."""
@@ -138,20 +109,17 @@ class TestSpecsCarryTheRuntimeDirectory:
         for key, value in _BASE_ENV.items():
             monkeypatch.setenv(key, value)
         _without_runtime(monkeypatch)
-        spec = build_recorder_spec(_microphone(), _profile())
+        spec = build_worker_spec(_worker())
 
         assert "SILVASONIC_RUNTIME_PATH" not in spec.environment
         assert all(not m.target.startswith("/run/silvasonic") for m in spec.mounts)
 
-    @pytest.mark.parametrize("build", ["recorder", "worker"])
-    def test_runtime_host_path_is_not_in_the_hash(
-        self, build: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_runtime_host_path_is_not_in_the_hash(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A fallback runtime directory, or the return from one, recreates nothing.
 
         ``scripts/compose.py`` may choose another runtime directory on any
         start; a running container keeps its old mount and at most loses
-        its status file's visibility, never its recording.
+        its status file's visibility.
         """
         for key, value in _BASE_ENV.items():
             monkeypatch.setenv(key, value)
@@ -163,11 +131,7 @@ class TestSpecsCarryTheRuntimeDirectory:
         ):
             monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", host)
             monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", local)
-            spec = (
-                build_recorder_spec(_microphone(), _profile())
-                if build == "recorder"
-                else build_worker_spec(_worker())
-            )
+            spec = build_worker_spec(_worker())
             assert any(m.optional for m in spec.mounts)
             hashes.add(spec.config_hash)
         assert len(hashes) == 1
@@ -215,7 +179,7 @@ def _manager() -> tuple[ContainerManager, MagicMock]:
     client.containers.get.side_effect = NotFound("not found")
     container = MagicMock()
     container.id = "abc"
-    container.name = "silvasonic-recorder-x"
+    container.name = "silvasonic-birdnet"
     container.status = "running"
     container.labels = {}
     client.create_and_start.return_value = container
@@ -224,13 +188,13 @@ def _manager() -> tuple[ContainerManager, MagicMock]:
 
 def _spec_with(mounts: list[MountSpec]) -> Tier2ServiceSpec:
     spec = Tier2ServiceSpec(
-        image="localhost/silvasonic_recorder:latest",
-        name="silvasonic-recorder-x",
+        image="localhost/silvasonic_birdnet:latest",
+        name="silvasonic-birdnet",
         network="silvasonic-net",
         environment={"SILVASONIC_RUNTIME_PATH": "/run/silvasonic"},
         memory_limit="512m",
         cpu_limit=1.0,
-        oom_score_adj=-999,
+        oom_score_adj=500,
         mounts=mounts,
     )
     spec.labels["io.silvasonic.config_hash"] = spec.config_hash

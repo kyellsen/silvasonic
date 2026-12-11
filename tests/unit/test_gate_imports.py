@@ -8,10 +8,10 @@ contracts of the architecture review (2026-12-06, section 7, G1):
 
 *   a service imports no other service;
 *   ``core`` imports no service, and ``core.schemas`` not ``core.database``;
-*   the Recorder reaches neither the database (``core.database``,
-    ``sqlalchemy``, ``aiosqlite``, ``sqlite3``) nor the Station API's
-    schemas, and the Fleet Agent not ``core.database``, through any chain
-    of imports a module runs when it is loaded;
+*   the Fleet Agent and the Network Helper do not reach ``core.database``
+    (``core.database``, ``sqlalchemy``, ``aiosqlite``, ``sqlite3``) through
+    any chain of imports a module runs when it is loaded (the Recorder is a
+    native Rust binary with no database access at all, ADR-0051);
 *   the fleet server imports neither the station's models, its settings
     schemas nor ``core.redis``;
 *   ``silvasonic.analysis`` is imported by the analyzers only (planned,
@@ -19,9 +19,9 @@ contracts of the architecture review (2026-12-06, section 7, G1):
     imports neither a service nor a station model.
 
 A direct import counts wherever it stands, inside a function or under
-``TYPE_CHECKING`` too.  The chains of the Recorder and the Fleet Agent
-follow only the imports that run at load time: a lazy import is a decision
-the code takes at the call, not a dependency of the process.
+``TYPE_CHECKING`` too.  The transitive chains follow only the imports that
+run at load time: a lazy import is a decision the code takes at the call,
+not a dependency of the process.
 
 A known violation is listed in :data:`EXCEPTIONS`, edge by edge, with the
 reason and when it falls.  A new edge is an edit to that list, visible in
@@ -60,11 +60,10 @@ SERVICES = frozenset(
         "fleet_agent",
         "network_helper",
         "processor",
-        "recorder",
     }
 )
 
-#: The database as a module set: what the Recorder and the Fleet Agent must not reach.
+#: The database as a module set: what DB-free services must not reach.
 DATABASE = ("silvasonic.core.database", "sqlalchemy", "aiosqlite", "sqlite3")
 
 #: Edges that break a rule today, ``(importing module, imported module)``,
@@ -98,7 +97,7 @@ def _under(name: str, prefixes: Iterable[str]) -> bool:
 
 
 def _package(module: str) -> str:
-    """``recorder`` for ``silvasonic.recorder.watchdog``."""
+    """``processor`` for ``silvasonic.processor.indexer``."""
     return module.split(".")[1] if module.count(".") >= 1 else module
 
 
@@ -120,12 +119,6 @@ RULES = (
         "core.schemas imports not core.database",
         ("silvasonic.core.schemas",),
         ("silvasonic.core.database",),
-    ),
-    Rule(
-        "the Recorder reaches neither the database nor the Station API's schemas",
-        ("silvasonic.recorder",),
-        (*DATABASE, "silvasonic.core.schemas.api"),
-        transitive=True,
     ),
     Rule(
         "the Fleet Agent reaches not core.database",
