@@ -1,0 +1,1260 @@
+"""Unit tests for the standalone Wi-Fi reconnect watchdog and its deployment.
+
+Covers:
+- R2: Pure decision logic, nmcli terse escaping/parsing, grace period, priority
+  selection (max 3 per tick), exponential back-off (2, 4, 8, 16, 30, 30 min),
+  success reset, corrupt state recovery, expected skip conditions (exit 0 + one
+  line), strict nmcli command-line allowlist, and redaction of profile names.
+- R3: Systemd service/timer unit parsing and resource/isolation directives, plus
+  station playbook install/removal branch simulation.
+"""
+
+from __future__ import annotations
+
+import ast
+import configparser
+import importlib.util
+import json
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import jinja2
+import pytest
+import yaml
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_WATCHDOG_DIR = _REPO_ROOT / "deploy" / "wifi-watchdog"
+_SCRIPT_PATH = _WATCHDOG_DIR / "silvasonic-wifi-watchdog.py"
+_SERVICE_PATH = _WATCHDOG_DIR / "silvasonic-wifi-watchdog.service"
+_TIMER_PATH = _WATCHDOG_DIR / "silvasonic-wifi-watchdog.timer"
+_PLAYBOOK_PATH = _REPO_ROOT / "deploy" / "prototype" / "station.yml"
+
+_HOST_SCRIPT_PATH = "/usr/local/sbin/silvasonic-wifi-watchdog.py"
+_HOST_SERVICE_PATH = "/etc/systemd/system/silvasonic-wifi-watchdog.service"
+_HOST_TIMER_PATH = "/etc/systemd/system/silvasonic-wifi-watchdog.timer"
+
+_UUID_1 = "11111111-1111-4111-8111-111111111111"
+_UUID_2 = "22222222-2222-4222-8222-222222222222"
+_UUID_3 = "33333333-3333-4333-8333-333333333333"
+_UUID_4 = "44444444-4444-4444-8444-444444444444"
+_UUID_AP = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+_UUID_ADHOC = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+_UUID_ETH = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+_INVENTED_NAMES = (
+    "Cedar:Field\\5G",
+    "Moss\\Trailing\\",
+    "Birch:Ridge",
+    "Lichen-Camp",
+    "Station-AP:Setup",
+    "Meadow-Adhoc",
+)
+
+
+def _load_watchdog() -> Any:
+    """Load the standalone watchdog script directly by file path."""
+    assert _SCRIPT_PATH.is_file(), f"Watchdog script missing: {_SCRIPT_PATH}"
+    spec = importlib.util.spec_from_file_location("silvasonic_wifi_watchdog", _SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _escape_terse(value: str) -> str:
+    """Escape a field value the way ``nmcli -t -e yes`` does."""
+    return value.replace("\\", "\\\\").replace(":", "\\:")
+
+
+class _FakeNmcli:
+    """Deterministic in-memory ``nmcli`` stub recording every invocation."""
+
+    def __init__(
+        self,
+        mod: Any,
+        *,
+        radio_out: str = "enabled:enabled\n",
+        device_out: str = "wlan0:wifi:disconnected\n",
+        connections_out: str = "",
+        details: Mapping[str, str] | None = None,
+        up_results: Mapping[str, tuple[int, str] | Exception] | None = None,
+    ) -> None:
+        self._mod = mod
+        self.radio_out = radio_out
+        self.device_out = device_out
+        self.connections_out = connections_out
+        self.details = dict(details or {})
+        self.up_results = dict(up_results or {})
+        self.calls: list[tuple[list[str], float]] = []
+
+    def __call__(self, cmd: Sequence[str], timeout: float) -> Any:
+        argv = list(cmd)
+        self.calls.append((argv, timeout))
+        if argv[-2:] == ["radio", "all"]:
+            return self._mod.CommandResult(0, self.radio_out, "")
+        if argv[-2:] == ["device", "status"]:
+            return self._mod.CommandResult(0, self.device_out, "")
+        if argv[-2:] == ["connection", "show"]:
+            return self._mod.CommandResult(0, self.connections_out, "")
+        if len(argv) >= 4 and argv[-4:-1] == ["connection", "show", "uuid"]:
+            uuid = argv[-1]
+            if uuid in self.details:
+                return self._mod.CommandResult(0, self.details[uuid], "")
+            return self._mod.CommandResult(10, "", "Error: unknown connection")
+        if "up" in argv and "uuid" in argv:
+            uuid = argv[argv.index("uuid") + 1]
+            outcome = self.up_results.get(uuid, (4, "Error: Connection activation failed"))
+            if isinstance(outcome, Exception):
+                raise outcome
+            rc, stderr = outcome
+            return self._mod.CommandResult(rc, "", stderr)
+        raise AssertionError(f"Unexpected nmcli invocation: {argv!r}")
+
+
+def _assert_allowed_commands(
+    calls: Sequence[tuple[list[str], float]],
+    *,
+    allowed_uuids: set[str],
+    allowed_devices: set[str],
+    forbidden_substrings: Sequence[str] = (),
+) -> None:
+    """Verify every recorded nmcli command uses only fixed args, known UUIDs and devices."""
+    forbidden_flags = {"--ask", "-a", "--show-secrets", "-s", "modify", "add", "delete", "edit"}
+    for argv, timeout in calls:
+        assert timeout > 0
+        assert argv[0] == "nmcli"
+        assert not (forbidden_flags & set(argv)), f"Forbidden token in {argv!r}"
+        joined = " ".join(argv)
+        for forbidden in forbidden_substrings:
+            assert forbidden not in joined, f"Leaked {forbidden!r} in command {argv!r}"
+
+        if argv == ["nmcli", "-t", "-e", "yes", "-f", "WIFI-HW,WIFI", "radio", "all"]:
+            continue
+        if argv == ["nmcli", "-t", "-e", "yes", "-f", "DEVICE,TYPE,STATE", "device", "status"]:
+            continue
+        if argv == [
+            "nmcli",
+            "-t",
+            "-e",
+            "yes",
+            "-f",
+            "NAME,UUID,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY",
+            "connection",
+            "show",
+        ]:
+            continue
+        if (
+            len(argv) == 10
+            and argv[:9]
+            == [
+                "nmcli",
+                "-t",
+                "-e",
+                "yes",
+                "-f",
+                "802-11-wireless.mode,connection.interface-name",
+                "connection",
+                "show",
+                "uuid",
+            ]
+            and argv[9] in allowed_uuids
+        ):
+            continue
+        if (
+            len(argv) == 9
+            and argv[:5] == ["nmcli", "--wait", "45", "connection", "up"]
+            and argv[5] == "uuid"
+            and argv[6] in allowed_uuids
+            and argv[7] == "ifname"
+            and argv[8] in allowed_devices
+        ):
+            continue
+        raise AssertionError(f"Disallowed nmcli command shape: {argv!r}")
+
+
+@pytest.mark.unit
+class TestWifiWatchdogDecisions:
+    def test_script_parses_as_python_311_and_uses_stdlib_only(self) -> None:
+        assert _SCRIPT_PATH.is_file()
+        source = _SCRIPT_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(_SCRIPT_PATH), feature_version=(3, 11))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                imported.add(node.module.split(".")[0])
+        non_stdlib = imported - sys.stdlib_module_names
+        assert not non_stdlib, f"Non-stdlib imports found: {sorted(non_stdlib)}"
+
+    @pytest.mark.parametrize("state_str", ["connected", "connected (externally)"])
+    def test_connected_does_nothing(self, state_str: str) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", state_str),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        decision = mod.decide(facts, mod.WatchdogState(), now=1000.0)
+        assert decision.actions == ()
+        assert decision.logs == ()
+        assert decision.state == mod.WatchdogState()
+
+    def test_connected_after_down_resets_outage_and_keeps_history(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "connected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        prev = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=400.0,
+                    failed_attempts=2,
+                    next_attempt_at=800.0,
+                    last_success_at=100.0,
+                    reconnect_count=3,
+                )
+            }
+        )
+        decision = mod.decide(facts, prev, now=900.0)
+        assert decision.actions == ()
+        dev_state = decision.state.devices["wlan0"]
+        assert dev_state.first_seen_down is None
+        assert dev_state.failed_attempts == 0
+        assert dev_state.next_attempt_at is None
+        assert dev_state.last_success_at == 100.0
+        assert dev_state.reconnect_count == 3
+
+    def test_first_tick_down_records_time_without_attempt(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        decision = mod.decide(facts, mod.WatchdogState(), now=500.0)
+        assert decision.actions == ()
+        assert decision.state.devices["wlan0"].first_seen_down == 500.0
+        assert decision.state.devices["wlan0"].failed_attempts == 0
+        assert decision.state.devices["wlan0"].next_attempt_at is None
+        assert len(decision.logs) == 1
+        assert "seen_down" in decision.logs[0]
+
+    def test_down_less_than_grace_does_nothing(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        initial = mod.WatchdogState(devices={"wlan0": mod.DeviceState(first_seen_down=500.0)})
+        decision = mod.decide(facts, initial, now=679.0)
+        assert decision.actions == ()
+        assert decision.logs == ()
+        assert decision.state == initial
+
+    def test_down_for_grace_attempts_highest_priority_first(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(
+                mod.WifiProfile(_UUID_1, "802-11-wireless", True, 5, "infrastructure"),
+                mod.WifiProfile(_UUID_2, "802-11-wireless", True, 50, "infrastructure"),
+                mod.WifiProfile(_UUID_3, "802-11-wireless", True, 20, "infrastructure"),
+            ),
+        )
+        initial = mod.WatchdogState(devices={"wlan0": mod.DeviceState(first_seen_down=500.0)})
+        decision = mod.decide(facts, initial, now=680.0)
+        assert len(decision.actions) == 1
+        assert decision.actions[0].device == "wlan0"
+        assert decision.actions[0].profile_uuids == (_UUID_2, _UUID_3, _UUID_1)
+
+    def test_first_fails_tries_second_and_caps_at_three_profiles(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        connections = "\n".join(
+            [
+                f"LowNet:{_UUID_4}:802-11-wireless:yes:1",
+                f"ThirdNet:{_UUID_3}:802-11-wireless:yes:10",
+                f"SecondNet:{_UUID_2}:802-11-wireless:yes:20",
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30",
+            ]
+        )
+        details = {
+            uuid: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n"
+            for uuid in (_UUID_1, _UUID_2, _UUID_3, _UUID_4)
+        }
+
+        fake_succeed_second = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                _UUID_1: (4, "Error: Connection activation failed: no secrets"),
+                _UUID_2: (0, ""),
+            },
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake_succeed_second,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake_succeed_second,
+                clock=lambda: 280.0,
+                wall_clock=lambda: 1700000280.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        up_calls = [cmd for cmd, _ in fake_succeed_second.calls if "up" in cmd]
+        assert up_calls == [
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_1, "ifname", "wlan0"],
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_2, "ifname", "wlan0"],
+        ]
+
+        state_file_all_fail = tmp_path / "state_all_fail.json"
+        fake_all_fail = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                uuid: (4, "Error: Connection activation failed")
+                for uuid in (_UUID_1, _UUID_2, _UUID_3, _UUID_4)
+            },
+        )
+        logs_fail: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file_all_fail,
+                nmcli_runner=fake_all_fail,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs_fail.append,
+            )
+            == 0
+        )
+        assert (
+            mod.run_tick(
+                state_file_all_fail,
+                nmcli_runner=fake_all_fail,
+                clock=lambda: 280.0,
+                wall_clock=lambda: 1700000280.0,
+                emit=logs_fail.append,
+            )
+            == 0
+        )
+        up_calls_fail = [cmd for cmd, _ in fake_all_fail.calls if "up" in cmd]
+        assert up_calls_fail == [
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_1, "ifname", "wlan0"],
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_2, "ifname", "wlan0"],
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_3, "ifname", "wlan0"],
+        ]
+
+    @pytest.mark.parametrize(
+        "radio_out",
+        ["enabled:disabled\n", "disabled:enabled\n", "disabled:disabled\n"],
+    )
+    def test_radio_off_does_nothing(self, tmp_path: Path, radio_out: str) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            radio_out=radio_out,
+            device_out="wlan0:wifi:disconnected\n",
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 500.0,
+                wall_clock=lambda: 1700000500.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert logs == []
+        assert not any("up" in cmd for cmd, _ in fake.calls)
+
+    @pytest.mark.parametrize(
+        "dev_state",
+        [
+            "unavailable",
+            "unmanaged",
+            "connecting",
+            "connecting (prepare)",
+            "connecting (getting IP configuration)",
+            "deactivating",
+        ],
+    )
+    def test_non_disconnected_device_states_do_nothing(self, dev_state: str) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", dev_state),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        initial = mod.WatchdogState(devices={"wlan0": mod.DeviceState(first_seen_down=100.0)})
+        decision = mod.decide(facts, initial, now=500.0)
+        assert decision.actions == ()
+        assert decision.state.devices["wlan0"].first_seen_down is None
+
+    def test_no_infrastructure_autoconnect_profile_does_nothing(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(
+                mod.WifiProfile(_UUID_1, "802-11-wireless", False, 100, "infrastructure"),
+                mod.WifiProfile(_UUID_ETH, "802-3-ethernet", True, 100, None),
+                mod.WifiProfile(_UUID_2, "802-11-wireless", True, 100, "infrastructure", "wlan1"),
+            ),
+        )
+        decision = mod.decide(facts, mod.WatchdogState(), now=500.0)
+        assert decision.actions == ()
+        assert decision.logs == ()
+        assert decision.state == mod.WatchdogState()
+
+    def test_ap_and_adhoc_profiles_are_never_chosen(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(
+                mod.WifiProfile(_UUID_AP, "802-11-wireless", True, 999, "ap"),
+                mod.WifiProfile(_UUID_ADHOC, "802-11-wireless", True, 500, "adhoc"),
+                mod.WifiProfile(_UUID_3, "802-11-wireless", True, 400, "mesh"),
+                mod.WifiProfile(_UUID_4, "802-11-wireless", True, 300, None),
+                mod.WifiProfile(_UUID_1, "802-11-wireless", True, 1, "infrastructure"),
+            ),
+        )
+        initial = mod.WatchdogState(devices={"wlan0": mod.DeviceState(first_seen_down=100.0)})
+        decision = mod.decide(facts, initial, now=300.0)
+        assert len(decision.actions) == 1
+        assert decision.actions[0].profile_uuids == (_UUID_1,)
+
+        ap_only = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(
+                mod.WifiProfile(_UUID_AP, "802-11-wireless", True, 999, "ap"),
+                mod.WifiProfile(_UUID_ADHOC, "802-11-wireless", True, 500, "adhoc"),
+            ),
+        )
+        decision_ap_only = mod.decide(ap_only, mod.WatchdogState(), now=500.0)
+        assert decision_ap_only.actions == ()
+        assert decision_ap_only.logs == ()
+
+    def test_backoff_schedule_2_4_8_16_30_30_min_and_never_gives_up(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        now = 1000.0
+        state = mod.WatchdogState()
+        d0 = mod.decide(facts, state, now=now)
+        assert d0.actions == ()
+        state = d0.state
+
+        now += 180.0
+        expected_backoffs = [120, 240, 480, 960, 1800, 1800]
+        for attempt_idx, expected_delay in enumerate(expected_backoffs, start=1):
+            d_attempt = mod.decide(facts, state, now=now)
+            assert len(d_attempt.actions) == 1, f"Expected attempt #{attempt_idx} at t={now}"
+            state, outcome_logs = mod.record_attempt_result(
+                d_attempt.state,
+                "wlan0",
+                succeeded_uuid=None,
+                now=now,
+                wall_now=1700000000.0 + now,
+            )
+            dev_state = state.devices["wlan0"]
+            assert dev_state.failed_attempts == attempt_idx
+            assert dev_state.next_attempt_at == now + expected_delay
+            assert any(f"backoff_s={expected_delay}" in line for line in outcome_logs)
+
+            d_early = mod.decide(facts, state, now=now + expected_delay - 1.0)
+            assert d_early.actions == ()
+            assert d_early.logs == ()
+
+            now += expected_delay
+
+        d_seventh = mod.decide(facts, state, now=now)
+        assert len(d_seventh.actions) == 1
+
+    def test_success_resets_outage_and_backoff_state(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        backed_off = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=100.0,
+                    failed_attempts=4,
+                    next_attempt_at=1500.0,
+                    last_success_at=50.0,
+                    reconnect_count=2,
+                )
+            }
+        )
+        new_state, logs = mod.record_attempt_result(
+            backed_off, "wlan0", succeeded_uuid=_UUID_1, now=1600.0
+        )
+        dev_state = new_state.devices["wlan0"]
+        assert dev_state.first_seen_down is None
+        assert dev_state.failed_attempts == 0
+        assert dev_state.next_attempt_at is None
+        assert dev_state.last_success_at == 1600.0
+        assert dev_state.reconnect_count == 3
+        assert len(logs) == 1
+        assert "event=success" in logs[0]
+        assert _UUID_1 in logs[0]
+
+        d_next = mod.decide(facts, new_state, now=2000.0)
+        assert d_next.actions == ()
+        assert d_next.state.devices["wlan0"].first_seen_down == 2000.0
+        assert d_next.state.devices["wlan0"].reconnect_count == 3
+
+    @pytest.mark.parametrize(
+        "corrupt_payload",
+        [
+            "{not valid json",
+            "[]",
+            json.dumps({"version": 1, "devices": "not-a-dict"}),
+            json.dumps({"version": 1, "devices": {"wlan0": "bad"}}),
+            json.dumps({"version": 1, "devices": {"wlan0": {"failed_attempts": True}}}),
+            json.dumps({"version": 1, "devices": {"wlan0": {"failed_attempts": -3}}}),
+            json.dumps({"version": 1, "devices": {"wlan0": {"first_seen_down": "yesterday"}}}),
+            '{"version": 1, "devices": {"wlan0": {"first_seen_down": NaN}}}',
+        ],
+    )
+    def test_corrupt_state_file_starts_fresh(self, tmp_path: Path, corrupt_payload: str) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        state_file.write_text(corrupt_payload, encoding="utf-8")
+
+        fake = _FakeNmcli(
+            mod,
+            device_out="wlan0:wifi:disconnected\n",
+            connections_out=f"Birch:{_UUID_1}:802-11-wireless:yes:10\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+        )
+        logs: list[str] = []
+        rc = mod.run_tick(
+            state_file,
+            nmcli_runner=fake,
+            clock=lambda: 900.0,
+            wall_clock=lambda: 1700000900.0,
+            emit=logs.append,
+        )
+        assert rc == 0
+        assert not any("up" in cmd for cmd, _ in fake.calls)
+        repaired = json.loads(state_file.read_text(encoding="utf-8"))
+        assert repaired["devices"]["wlan0"]["first_seen_down"] == 900.0
+        assert repaired["devices"]["wlan0"]["failed_attempts"] == 0
+
+    def test_expected_conditions_exit_zero_with_one_line(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+
+        def missing_nmcli(_cmd: Sequence[str], _timeout: float) -> Any:
+            raise FileNotFoundError("nmcli")
+
+        logs_missing: list[str] = []
+        assert mod.run_tick(state_file, nmcli_runner=missing_nmcli, emit=logs_missing.append) == 0
+        assert len(logs_missing) == 1
+        assert "nmcli_missing" in logs_missing[0]
+
+        def timeout_nmcli(cmd: Sequence[str], timeout: float) -> Any:
+            raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout)
+
+        logs_timeout: list[str] = []
+        assert mod.run_tick(state_file, nmcli_runner=timeout_nmcli, emit=logs_timeout.append) == 0
+        assert len(logs_timeout) == 1
+        assert "nmcli_timeout" in logs_timeout[0]
+
+        def nm_stopped(_cmd: Sequence[str], _timeout: float) -> Any:
+            return mod.CommandResult(8, "", "Error: NetworkManager is not running.\n")
+
+        logs_stopped: list[str] = []
+        assert mod.run_tick(state_file, nmcli_runner=nm_stopped, emit=logs_stopped.append) == 0
+        assert len(logs_stopped) == 1
+        assert "networkmanager_not_running" in logs_stopped[0]
+
+        fake_no_wifi = _FakeNmcli(
+            mod,
+            device_out="eth0:ethernet:connected\np2p-dev-wlan0:wifi-p2p:disconnected\n",
+        )
+        logs_no_wifi: list[str] = []
+        assert mod.run_tick(state_file, nmcli_runner=fake_no_wifi, emit=logs_no_wifi.append) == 0
+        assert len(logs_no_wifi) == 1
+        assert "no_wifi_device" in logs_no_wifi[0]
+
+    def test_connection_up_timeout_backs_off_and_exits_zero(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            connections_out=f"Lichen-Camp:{_UUID_1}:802-11-wireless:yes:10\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+            up_results={
+                _UUID_1: subprocess.TimeoutExpired(
+                    cmd=["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_1],
+                    timeout=55.0,
+                )
+            },
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 280.0,
+                wall_clock=lambda: 1700000280.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved["devices"]["wlan0"]["failed_attempts"] == 1
+        assert saved["devices"]["wlan0"]["next_attempt_at"] == 400.0
+        assert any("event=failure" in line and "timeout" in line for line in logs)
+        assert any("event=backoff" in line for line in logs)
+
+    def test_terse_escaping_and_log_and_command_redaction(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        tricky_name_1 = "Cedar:Field\\5G"
+        tricky_name_2 = "Moss\\Trailing\\"
+        tricky_name_ap = "Station-AP:Setup"
+
+        parsed_line = mod.parse_terse_line(
+            f"{_escape_terse(tricky_name_2)}:{_UUID_2}:802-11-wireless:yes:15"
+        )
+        assert parsed_line == [tricky_name_2, _UUID_2, "802-11-wireless", "yes", "15"]
+
+        connections = "\n".join(
+            [
+                f"{_escape_terse(tricky_name_ap)}:{_UUID_AP}:802-11-wireless:yes:99",
+                f"{_escape_terse(tricky_name_2)}:{_UUID_2}:802-11-wireless:yes:15",
+                f"{_escape_terse(tricky_name_1)}:{_UUID_1}:802-11-wireless:yes:25",
+            ]
+        )
+        details = {
+            _UUID_AP: "802-11-wireless.mode:ap\nconnection.interface-name:--\n",
+            _UUID_1: "802-11-wireless.mode:infrastructure\nconnection.interface-name:wlan0\n",
+            _UUID_2: "802-11-wireless.mode:infrastructure\nconnection.interface-name:\n",
+        }
+        long_stderr = (
+            f"Error: Connection '{tricky_name_1}' failed on line 1\n"
+            + ("x" * 300)
+            + f" mentioning {tricky_name_2}"
+        )
+        fake = _FakeNmcli(
+            mod,
+            device_out="eth0:ethernet:connected\nwlan0:wifi:disconnected\n",
+            connections_out=connections,
+            details=details,
+            up_results={
+                _UUID_1: (4, long_stderr),
+                _UUID_2: (4, f"Error: '{tricky_name_2}' secrets missing"),
+            },
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 10.0,
+                wall_clock=lambda: 1700000010.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 200.0,
+                wall_clock=lambda: 1700000200.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+
+        _assert_allowed_commands(
+            fake.calls,
+            allowed_uuids={_UUID_1, _UUID_2, _UUID_AP},
+            allowed_devices={"wlan0"},
+            forbidden_substrings=_INVENTED_NAMES,
+        )
+        up_cmds = [cmd for cmd, _ in fake.calls if "up" in cmd]
+        assert up_cmds == [
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_1, "ifname", "wlan0"],
+            ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_2, "ifname", "wlan0"],
+        ]
+
+        assert logs, "Expected log lines for seen_down, attempts, failures, and backoff"
+        for line in logs:
+            assert "\n" not in line and "\r" not in line
+            for name in _INVENTED_NAMES:
+                assert name not in line, f"Profile name {name!r} leaked into log line: {line!r}"
+            if "event=failure" in line:
+                assert "rc=4" in line
+                stderr_part = line.split("stderr=", 1)[1]
+                assert len(stderr_part) <= 200
+
+        state_text = state_file.read_text(encoding="utf-8")
+        for name in _INVENTED_NAMES:
+            assert name not in state_text
+
+    def test_profile_detail_parsing_handles_blank_as_infrastructure_and_rejects_missing(
+        self,
+    ) -> None:
+        mod = _load_watchdog()
+        assert mod.parse_profile_details(
+            "802-11-wireless.mode:infrastructure\nconnection.interface-name:wlan0\n"
+        ) == ("infrastructure", "wlan0")
+        assert mod.parse_profile_details(
+            "802-11-wireless.mode:\nconnection.interface-name:--\n"
+        ) == ("infrastructure", None)
+        assert mod.parse_profile_details(
+            "802-11-wireless.mode:--\nconnection.interface-name:\n"
+        ) == ("infrastructure", None)
+        assert mod.parse_profile_details(
+            "802-11-wireless.mode:ap\nconnection.interface-name:wlan0\n"
+        ) == ("ap", "wlan0")
+        assert mod.parse_profile_details("connection.interface-name:wlan0\n") == (None, "wlan0")
+
+    def test_runtime_directory_and_grace_resolution(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        mod = _load_watchdog()
+        monkeypatch.delenv("SILVASONIC_WIFI_WATCHDOG_STATE_FILE", raising=False)
+        monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+        assert mod.resolve_state_path() == tmp_path / "state.json"
+
+        custom_state = tmp_path / "custom.json"
+        monkeypatch.setenv("SILVASONIC_WIFI_WATCHDOG_STATE_FILE", str(custom_state))
+        assert mod.resolve_state_path() == custom_state
+
+        monkeypatch.delenv("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", raising=False)
+        assert mod.resolve_down_grace_s() == 180.0
+        monkeypatch.setenv("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", "60")
+        assert mod.resolve_down_grace_s() == 60.0
+        monkeypatch.setenv("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", "invalid")
+        assert mod.resolve_down_grace_s() == 180.0
+
+
+# --- R3: systemd unit files & station playbook checks -----------------------
+
+
+class _CasePreservingConfigParser(configparser.ConfigParser):
+    """``ConfigParser`` that keeps systemd directive names case-sensitive."""
+
+    def optionxform(self, optionstr: str) -> str:
+        return optionstr
+
+
+def _parse_unit(path: Path) -> _CasePreservingConfigParser:
+    assert path.is_file(), f"Missing systemd unit file: {path}"
+    parser = _CasePreservingConfigParser(interpolation=None)
+    parser.read_string(path.read_text(encoding="utf-8"), source=str(path))
+    return parser
+
+
+def _assert_names_no_silvasonic_unit(parser: _CasePreservingConfigParser) -> None:
+    forbidden_dep_keys = {"Requires", "PartOf", "BindsTo", "Requisite", "Conflicts"}
+    if parser.has_section("Unit"):
+        for key in forbidden_dep_keys:
+            assert not parser.has_option("Unit", key), f"Forbidden unit dependency key: {key}"
+    for section in parser.sections():
+        for key, value in parser.items(section):
+            if key in {"Description", "ExecStart", "RuntimeDirectory"}:
+                continue
+            lowered = value.lower()
+            assert "silvasonic" not in lowered, (
+                f"Unit file references a Silvasonic unit in [{section}] {key}={value!r}"
+            )
+
+
+@dataclass(frozen=True)
+class _EffectiveTask:
+    task: dict[str, Any]
+    when_clauses: tuple[Any, ...]
+    tags: frozenset[str]
+    top_level_index: int
+
+
+def _load_station_play() -> dict[str, Any]:
+    plays = yaml.safe_load(_PLAYBOOK_PATH.read_text(encoding="utf-8"))
+    assert isinstance(plays, list) and len(plays) == 1
+    play = plays[0]
+    assert isinstance(play, dict)
+    return play
+
+
+def _normalize_when(raw: Any) -> tuple[Any, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, list):
+        return tuple(raw)
+    return (raw,)
+
+
+def _normalize_tags(raw: Any) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        return frozenset({raw})
+    return frozenset(str(tag) for tag in raw)
+
+
+def _flatten_tasks(
+    entries: list[dict[str, Any]],
+    *,
+    inherited_when: tuple[Any, ...] = (),
+    inherited_tags: frozenset[str] = frozenset(),
+    top_level_index: int | None = None,
+) -> list[_EffectiveTask]:
+    flattened: list[_EffectiveTask] = []
+    for idx, entry in enumerate(entries):
+        effective_index = idx if top_level_index is None else top_level_index
+        combined_when = inherited_when + _normalize_when(entry.get("when"))
+        combined_tags = inherited_tags | _normalize_tags(entry.get("tags"))
+        if "block" in entry:
+            for section in ("block", "rescue", "always"):
+                nested = entry.get(section)
+                if isinstance(nested, list):
+                    flattened.extend(
+                        _flatten_tasks(
+                            nested,
+                            inherited_when=combined_when,
+                            inherited_tags=combined_tags,
+                            top_level_index=effective_index,
+                        )
+                    )
+        else:
+            flattened.append(
+                _EffectiveTask(
+                    task=entry,
+                    when_clauses=combined_when,
+                    tags=combined_tags,
+                    top_level_index=effective_index,
+                )
+            )
+    return flattened
+
+
+def _station_effective_tasks(play: dict[str, Any] | None = None) -> list[_EffectiveTask]:
+    loaded_play = _load_station_play() if play is None else play
+    tasks = loaded_play["tasks"]
+    assert isinstance(tasks, list)
+    return _flatten_tasks(tasks)
+
+
+def _watchdog_tasks(tasks: list[_EffectiveTask]) -> list[_EffectiveTask]:
+    return [item for item in tasks if "wifi-watchdog" in item.tags]
+
+
+def _mentions_watchdog(task: dict[str, Any]) -> bool:
+    serialized = yaml.safe_dump(task)
+    return "wifi-watchdog" in serialized or "wifi_watchdog" in serialized
+
+
+def _ansible_bool(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "yes", "on", "1", "y", "t"}:
+            return True
+        if normalized in {"false", "no", "off", "0", "n", "f", ""}:
+            return False
+        raise ValueError(f"Unrecognized boolean string: {value!r}")
+    if isinstance(value, int):
+        return value != 0
+    return bool(value)
+
+
+def _ansible_result_flag(flag: str) -> Any:
+    def _test(value: Any) -> bool:
+        return isinstance(value, Mapping) and bool(value.get(flag, False))
+
+    return _test
+
+
+def _evaluate_when(clauses: tuple[Any, ...], context: Mapping[str, Any]) -> bool:
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env.filters["bool"] = _ansible_bool
+    env.tests["changed"] = _ansible_result_flag("changed")
+    env.tests["skipped"] = _ansible_result_flag("skipped")
+    env.tests["failed"] = _ansible_result_flag("failed")
+    for clause in clauses:
+        if isinstance(clause, bool):
+            if not clause:
+                return False
+            continue
+        expr = env.compile_expression(str(clause))
+        if not bool(expr(**context)):
+            return False
+    return True
+
+
+def _is_install_action(task: dict[str, Any]) -> bool:
+    if "ansible.builtin.copy" in task:
+        dest = str(task["ansible.builtin.copy"].get("dest", ""))
+        return dest in {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+    if "ansible.builtin.systemd_service" in task:
+        params = task["ansible.builtin.systemd_service"]
+        return params.get("state") in {"started", "restarted"} or params.get("enabled") is True
+    return False
+
+
+def _is_removal_action(task: dict[str, Any]) -> bool:
+    if "ansible.builtin.systemd_service" in task:
+        params = task["ansible.builtin.systemd_service"]
+        if params.get("state") == "stopped" or params.get("enabled") is False:
+            return True
+        if params.get("daemon_reload") is True and "state" not in params:
+            return True
+    if "ansible.builtin.file" in task:
+        params = task["ansible.builtin.file"]
+        path = str(params.get("path", ""))
+        return params.get("state") == "absent" and path in {
+            _HOST_SCRIPT_PATH,
+            _HOST_SERVICE_PATH,
+            _HOST_TIMER_PATH,
+        }
+    return False
+
+
+def _simulate_watchdog_tasks(
+    play: dict[str, Any],
+    *,
+    extra_vars: Mapping[str, Any] | None = None,
+    repo_files_exist: bool = True,
+    host_script_exists: bool = False,
+    host_service_exists: bool = False,
+    host_timer_exists: bool = False,
+    timer_unit_changed: bool = False,
+    timer_started_changed: bool = False,
+) -> list[_EffectiveTask]:
+    play_vars = play.get("vars", {})
+    assert isinstance(play_vars, Mapping)
+    context: dict[str, Any] = dict(play_vars)
+    if extra_vars:
+        context.update(extra_vars)
+
+    ran: list[_EffectiveTask] = []
+    for effective in _watchdog_tasks(_station_effective_tasks(play)):
+        task = effective.task
+        register = task.get("register")
+        if not _evaluate_when(effective.when_clauses, context):
+            if isinstance(register, str):
+                context[register] = {"skipped": True, "changed": False}
+            continue
+
+        ran.append(effective)
+        if not isinstance(register, str):
+            continue
+
+        if "ansible.builtin.stat" in task:
+            path = str(task["ansible.builtin.stat"].get("path", ""))
+            if "deploy/wifi-watchdog/" in path:
+                exists = repo_files_exist
+            elif path == _HOST_SCRIPT_PATH:
+                exists = host_script_exists
+            elif path == _HOST_SERVICE_PATH:
+                exists = host_service_exists
+            elif path == _HOST_TIMER_PATH:
+                exists = host_timer_exists
+            else:
+                exists = False
+            context[register] = {"changed": False, "stat": {"exists": exists}}
+        elif "ansible.builtin.copy" in task:
+            dest = str(task["ansible.builtin.copy"].get("dest", ""))
+            changed = timer_unit_changed if dest == _HOST_TIMER_PATH else False
+            context[register] = {"changed": changed}
+        elif "ansible.builtin.file" in task:
+            params = task["ansible.builtin.file"]
+            path = str(params.get("path", ""))
+            if params.get("state") == "absent":
+                exists_map = {
+                    _HOST_SCRIPT_PATH: host_script_exists,
+                    _HOST_SERVICE_PATH: host_service_exists,
+                    _HOST_TIMER_PATH: host_timer_exists,
+                }
+                changed = exists_map.get(path, False)
+            else:
+                changed = False
+            context[register] = {"changed": changed}
+        elif "ansible.builtin.systemd_service" in task:
+            state = task["ansible.builtin.systemd_service"].get("state")
+            context[register] = {"changed": timer_started_changed if state == "started" else False}
+        else:
+            context[register] = {"changed": False}
+    return ran
+
+
+@pytest.mark.unit
+class TestWifiWatchdogSystemdUnits:
+    def test_service_unit_directives_and_isolation(self) -> None:
+        unit = _parse_unit(_SERVICE_PATH)
+        _assert_names_no_silvasonic_unit(unit)
+
+        assert unit.has_section("Unit")
+        assert unit.has_section("Service")
+        assert not unit.has_section("Install")
+        assert "NetworkManager.service" in unit.get("Unit", "After").split()
+
+        expected_service = {
+            "Type": "oneshot",
+            "User": "root",
+            "TimeoutStartSec": "120",
+            "MemoryMax": "64M",
+            "CPUQuota": "20%",
+            "Nice": "10",
+            "OOMScoreAdjust": "500",
+            "NoNewPrivileges": "yes",
+            "ProtectSystem": "strict",
+            "ProtectHome": "yes",
+            "PrivateTmp": "yes",
+            "RuntimeDirectory": "silvasonic-wifi-watchdog",
+            "RuntimeDirectoryPreserve": "yes",
+        }
+        for key, value in expected_service.items():
+            assert unit.get("Service", key) == value
+
+        exec_start = unit.get("Service", "ExecStart")
+        assert exec_start == f"/usr/bin/python3 {_HOST_SCRIPT_PATH}"
+
+    def test_timer_unit_schedule_and_isolation(self) -> None:
+        unit = _parse_unit(_TIMER_PATH)
+        _assert_names_no_silvasonic_unit(unit)
+
+        assert unit.has_section("Unit")
+        assert unit.has_section("Timer")
+        assert unit.has_section("Install")
+        assert unit.get("Timer", "OnBootSec") == "3min"
+        assert unit.get("Timer", "OnUnitActiveSec") == "2min"
+        assert unit.get("Timer", "AccuracySec") == "30s"
+        assert unit.get("Install", "WantedBy") == "timers.target"
+
+
+@pytest.mark.unit
+class TestWifiWatchdogPlaybook:
+    def test_default_variable_is_true_and_all_tasks_tagged(self) -> None:
+        play = _load_station_play()
+        assert play["vars"]["silvasonic_wifi_watchdog"] is True
+
+        all_tasks = _station_effective_tasks(play)
+        tagged = _watchdog_tasks(all_tasks)
+        assert tagged, "Expected wifi-watchdog tasks in deploy/prototype/station.yml"
+        assert [t for t in all_tasks if _mentions_watchdog(t.task)] == tagged
+        for item in tagged:
+            assert {"wifi-watchdog", "wifi"}.issubset(item.tags)
+
+    def test_default_true_installs_script_units_and_enables_timer(self) -> None:
+        play = _load_station_play()
+        ran = _simulate_watchdog_tasks(
+            play,
+            repo_files_exist=True,
+            timer_unit_changed=False,
+            timer_started_changed=True,
+        )
+        tasks = [item.task for item in ran]
+        assert not [t for t in tasks if _is_removal_action(t)]
+
+        copies = {
+            t["ansible.builtin.copy"]["dest"]: t for t in tasks if "ansible.builtin.copy" in t
+        }
+        assert set(copies) == {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+        assert copies[_HOST_SCRIPT_PATH]["ansible.builtin.copy"]["mode"] == "0755"
+        assert copies[_HOST_SERVICE_PATH]["ansible.builtin.copy"]["mode"] == "0644"
+        assert copies[_HOST_TIMER_PATH]["ansible.builtin.copy"]["mode"] == "0644"
+        for copy_task in copies.values():
+            assert copy_task.get("become") is True
+            assert copy_task["ansible.builtin.copy"].get("remote_src") is True
+
+        start_tasks = [
+            t
+            for t in tasks
+            if "ansible.builtin.systemd_service" in t
+            and t["ansible.builtin.systemd_service"].get("name") == "silvasonic-wifi-watchdog.timer"
+            and t["ansible.builtin.systemd_service"].get("state") == "started"
+        ]
+        assert len(start_tasks) == 1
+        assert start_tasks[0].get("become") is True
+        assert start_tasks[0]["ansible.builtin.systemd_service"].get("enabled") is True
+        assert start_tasks[0]["ansible.builtin.systemd_service"].get("daemon_reload") is True
+        assert not any(
+            "ansible.builtin.systemd_service" in t
+            and t["ansible.builtin.systemd_service"].get("state") == "restarted"
+            for t in tasks
+        )
+
+    def test_timer_change_restarts_timer_while_unchanged_run_is_idempotent(self) -> None:
+        play = _load_station_play()
+        ran_changed = _simulate_watchdog_tasks(
+            play,
+            repo_files_exist=True,
+            timer_unit_changed=True,
+            timer_started_changed=False,
+        )
+        assert any(
+            "ansible.builtin.systemd_service" in item.task
+            and item.task["ansible.builtin.systemd_service"].get("state") == "restarted"
+            for item in ran_changed
+        )
+
+        ran_unchanged = _simulate_watchdog_tasks(
+            play,
+            repo_files_exist=True,
+            timer_unit_changed=False,
+            timer_started_changed=False,
+        )
+        assert not any(
+            "ansible.builtin.systemd_service" in item.task
+            and item.task["ansible.builtin.systemd_service"].get("state") == "restarted"
+            for item in ran_unchanged
+        )
+
+    @pytest.mark.parametrize("disabled_val", [False, "false"])
+    def test_false_stops_disables_and_removes_installed_watchdog(
+        self, disabled_val: bool | str
+    ) -> None:
+        play = _load_station_play()
+        ran = _simulate_watchdog_tasks(
+            play,
+            extra_vars={"silvasonic_wifi_watchdog": disabled_val},
+            repo_files_exist=True,
+            host_script_exists=True,
+            host_service_exists=True,
+            host_timer_exists=True,
+        )
+        tasks = [item.task for item in ran]
+        assert not [t for t in tasks if _is_install_action(t)]
+
+        stop_timer = [
+            t
+            for t in tasks
+            if "ansible.builtin.systemd_service" in t
+            and t["ansible.builtin.systemd_service"].get("name") == "silvasonic-wifi-watchdog.timer"
+            and t["ansible.builtin.systemd_service"].get("state") == "stopped"
+            and t["ansible.builtin.systemd_service"].get("enabled") is False
+        ]
+        assert len(stop_timer) == 1
+        assert stop_timer[0].get("become") is True
+
+        stop_service = [
+            t
+            for t in tasks
+            if "ansible.builtin.systemd_service" in t
+            and t["ansible.builtin.systemd_service"].get("name")
+            == "silvasonic-wifi-watchdog.service"
+            and t["ansible.builtin.systemd_service"].get("state") == "stopped"
+        ]
+        assert len(stop_service) == 1
+        assert stop_service[0].get("become") is True
+
+        removed = {
+            t["ansible.builtin.file"]["path"]
+            for t in tasks
+            if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("state") == "absent"
+        }
+        assert removed == {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+
+        reloads = [
+            t
+            for t in tasks
+            if "ansible.builtin.systemd_service" in t
+            and t["ansible.builtin.systemd_service"].get("daemon_reload") is True
+            and "state" not in t["ansible.builtin.systemd_service"]
+        ]
+        assert len(reloads) == 1
+        assert reloads[0].get("become") is True
+
+    def test_false_on_clean_station_is_noop_and_downgrade_cleans_up(self) -> None:
+        play = _load_station_play()
+        ran_clean = _simulate_watchdog_tasks(
+            play,
+            extra_vars={"silvasonic_wifi_watchdog": False},
+            repo_files_exist=True,
+            host_script_exists=False,
+            host_service_exists=False,
+            host_timer_exists=False,
+        )
+        assert ran_clean
+        assert all("ansible.builtin.stat" in item.task for item in ran_clean)
+        assert all(not item.task.get("become") for item in ran_clean)
+
+        ran_downgrade = _simulate_watchdog_tasks(
+            play,
+            extra_vars={"silvasonic_wifi_watchdog": True},
+            repo_files_exist=False,
+            host_script_exists=True,
+            host_service_exists=True,
+            host_timer_exists=True,
+        )
+        tasks = [item.task for item in ran_downgrade]
+        assert not [t for t in tasks if _is_install_action(t)]
+        removed = {
+            t["ansible.builtin.file"]["path"]
+            for t in tasks
+            if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("state") == "absent"
+        }
+        assert removed == {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+
+    def test_false_removes_orphaned_script_without_touching_missing_units(self) -> None:
+        play = _load_station_play()
+        ran = _simulate_watchdog_tasks(
+            play,
+            extra_vars={"silvasonic_wifi_watchdog": False},
+            repo_files_exist=True,
+            host_script_exists=True,
+            host_service_exists=False,
+            host_timer_exists=False,
+        )
+        tasks = [item.task for item in ran]
+        assert not any("ansible.builtin.systemd_service" in t for t in tasks)
+        removed = [
+            t["ansible.builtin.file"]["path"]
+            for t in tasks
+            if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("state") == "absent"
+        ]
+        assert removed == [_HOST_SCRIPT_PATH]
