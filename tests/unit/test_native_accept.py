@@ -3658,3 +3658,183 @@ class TestR2cReviewFixes:
         stab = _check_map(out)["stability_and_memory"]
         assert stab["ok"] is False, stab
         assert any(prop_name in issue for issue in stab["issues"]), stab
+
+    def test_rc1_f5_root_verify_timeout_is_caught_and_preserves_other_checks(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Review F5a: verify as root has no 15 s cap and catches TimeoutExpired cleanly."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f5a", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env = _FakeStationEnv(tmp_path / "timeout-root", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+
+        # Provide a fake runuser so PATH resolution succeeds for both SQLite and verify.
+        fake_runuser = env.bin_dir / "runuser"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "sep = sys.argv.index('--')\n"
+            "proc = subprocess.run(sys.argv[sep + 1:], check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+
+        real_run = subprocess.run
+
+        def _timeout_on_verify(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "verify" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 15.0))
+            return real_run(cmd, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod, "_verify_root_only_writable", lambda *_a, **_kw: None)
+            mp.setattr(accept_mod.subprocess, "run", _timeout_on_verify)
+            mp.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            code = accept_mod.main(
+                [
+                    "--root",
+                    str(env.root),
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                ]
+            )
+        out = json.loads(capsys.readouterr().out)
+        assert code == 1, out
+        checks = _check_map(out)
+        assert set(checks) == {
+            "status_and_release",
+            "segments_and_journal",
+            "recorder_verify",
+            "stability_and_memory",
+            "indexed_in_sqlite",
+        }, out
+        assert checks["status_and_release"]["ok"] is True, out
+        assert checks["recorder_verify"]["ok"] is False, out
+        assert any("timed out" in issue.lower() for issue in checks["recorder_verify"]["issues"]), (
+            checks["recorder_verify"]
+        )
+        # verify must not inherit SQLite's 15 s timeout cap.
+        verify_timeout = getattr(accept_mod, "VERIFY_TIMEOUT_S", 15.0)
+        assert verify_timeout is None or verify_timeout > 15.0
+
+    def test_rc1_f5_root_verify_stages_readable_config_for_0700_staged_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review F5b: root verify stages a readable copy when --config sits in a 0700 dir."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f5b", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env = _FakeStationEnv(tmp_path / "staged-cfg", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        seg_path = env.workspace / "data" / "raw" / entry["files"]["raw"]["name"]
+
+        staged_dir = tmp_path / "root-only-0700"
+        staged_dir.mkdir(mode=0o700)
+        staged_dir.chmod(0o700)
+        staged_cfg = staged_dir / env.config_file.name
+        staged_cfg.write_text(env.config_file.read_text(encoding="utf-8"), encoding="utf-8")
+        staged_cfg.chmod(0o644)
+
+        targets = accept_mod._load_targets(env.data_root, [staged_cfg])
+
+        observed_cfg_path: list[Path] = []
+        observed_cfg_text: list[str] = []
+        chown_calls: list[tuple[Path, int, int]] = []
+        chmod_calls: list[tuple[Path, int]] = []
+        real_chmod = os.chmod
+
+        def _fake_chown(path: Any, uid: int, gid: int) -> None:
+            chown_calls.append((Path(path), uid, gid))
+
+        def _spy_chmod(path: Any, mode: int) -> None:
+            chmod_calls.append((Path(path), mode))
+            real_chmod(path, mode)
+
+        fake_runuser = env.bin_dir / "runuser"
+        capture_log = tmp_path / "verify-cfg-capture.json"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "sep = args.index('--')\n"
+            "inner = args[sep + 1:]\n"
+            "cfg_idx = inner.index('--config') + 1\n"
+            "cfg_p = Path(inner[cfg_idx])\n"
+            f"Path({str(capture_log)!r}).write_text(json.dumps({{\n"
+            "    'config_path': str(cfg_p),\n"
+            "    'config_text': cfg_p.read_text(encoding='utf-8'),\n"
+            "}), encoding='utf-8')\n"
+            "proc = subprocess.run(inner, check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+
+        expected_gid = pwd.getpwuid(env.data_root.stat().st_uid).pw_gid
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod.os, "chown", _fake_chown)
+            mp.setattr(accept_mod.os, "chmod", _spy_chmod)
+            mp.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            res = accept_mod._check_recorder_verify(
+                env.release_dir, targets, {targets[0].instance_id: [seg_path]}
+            )
+
+        assert res["ok"] is True, res
+        captured = json.loads(capture_log.read_text(encoding="utf-8"))
+        observed_cfg_path.append(Path(captured["config_path"]))
+        observed_cfg_text.append(captured["config_text"])
+
+        passed_cfg = observed_cfg_path[0]
+        assert passed_cfg != staged_cfg, "verify must not be given the unreadable 0700 path"
+        assert staged_dir not in passed_cfg.parents
+        assert json.loads(observed_cfg_text[0]) == json.loads(
+            staged_cfg.read_text(encoding="utf-8")
+        )
+        assert not passed_cfg.exists(), "temporary staged verify config must be cleaned up"
+        assert not passed_cfg.parent.exists(), "temporary staged verify dir must be cleaned up"
+        assert any(
+            p == passed_cfg and uid == 0 and gid == expected_gid for p, uid, gid in chown_calls
+        )
+        assert any(
+            p == passed_cfg.parent and uid == 0 and gid == expected_gid
+            for p, uid, gid in chown_calls
+        )
+        assert any(p == passed_cfg and (m & 0o777) == 0o440 for p, m in chmod_calls)
+        assert any(p == passed_cfg.parent and (m & 0o777) == 0o710 for p, m in chmod_calls)
+
+    def test_rc1_f5_stage_hints_match_readme_release_dir(self) -> None:
+        """Review F5c: _STAGE_HINT in install.py and accept_recorder.py matches README."""
+        for name, script_path in (
+            ("silvasonic_accept_hint", _ACCEPT_SCRIPT),
+            ("silvasonic_install_hint", _ACCEPT_SCRIPT.parent / "install.py"),
+        ):
+            spec = importlib.util.spec_from_file_location(name, script_path)
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod
+            spec.loader.exec_module(mod)
+            assert "/root/silvasonic-release" in mod._STAGE_HINT, script_path
+            assert "/root/silvasonic-stage1" not in mod._STAGE_HINT, script_path
