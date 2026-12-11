@@ -5,9 +5,10 @@ routes change nothing unless ``SILVASONIC_API_WRITES_ENABLED`` is on; every
 domain write route then sits behind the Gateway's single per-installation
 login.  Off, a domain write route answers ``403 writes_disabled``, and
 ``GET /info`` says ``writes_enabled: false``, so a client shows no switch that
-would not work.  Setup and auth routes (``POST /setup``, ``/auth/*``),
-background auth retention and optional ``fleet-agent`` token issuance use
-``app.state.auth_writers`` unconditionally and do not depend on this switch.
+would not work.  Setup, auth and user-governance routes (``POST /setup``,
+``/auth/*``, ``/users``), background auth retention and optional ``fleet-agent``
+token issuance use ``app.state.auth_writers`` unconditionally and do not depend
+on this switch.
 
 Only write routes open the writable engine; every read stays on the
 read-only one.  A write is one short transaction, ``BEGIN IMMEDIATE`` with
@@ -44,11 +45,11 @@ OPPORTUNISTIC_BUSY_TIMEOUT_MS = 50
 
 
 def writes_disabled() -> ApiError:
-    """This station accepts no changes (403, ``writes_disabled``)."""
+    """This station accepts no domain changes (403, ``writes_disabled``)."""
     return ApiError(
         403,
         "writes_disabled",
-        "This station accepts no changes until sign-in exists: "
+        "This station accepts no domain changes until sign-in is enforced on domain routes: "
         "SILVASONIC_API_WRITES_ENABLED is off.",
     )
 
