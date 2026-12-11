@@ -190,6 +190,25 @@ class TestRecoverAdminIssueSetupCode:
         )
         assert claimed.user.role == "admin"
 
+    async def test_issue_setup_code_ignores_invalid_unrelated_trusted_proxies_env(
+        self,
+        db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A typo in SILVASONIC_API_TRUSTED_PROXIES must not crash recover_admin (L-4)."""
+        db_path, _, _ = db_pair
+        code_path = tmp_path / "recovery-bad-proxy.code"
+        monkeypatch.setenv("SILVASONIC_API_SETUP_CODE_PATH", str(code_path))
+        monkeypatch.setenv("SILVASONIC_API_TRUSTED_PROXIES", "bad")
+
+        rc = recover_admin.main(["--database", str(db_path), "issue-setup-code"])
+        assert rc == recover_admin.EXIT_OK
+        out = capsys.readouterr().out
+        assert code_path.is_file()
+        assert code_path.read_text(encoding="utf-8").strip() in out
+
     async def test_refuses_to_issue_setup_code_when_active_admin_exists(
         self,
         db_pair: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
