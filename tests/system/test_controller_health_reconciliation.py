@@ -113,6 +113,7 @@ class TestControllerHealthReconciliation:
             mock_hw_evaluator = Mock()
             mock_hw_evaluator.evaluate = AsyncMock(return_value=[])
             mock_hw_evaluator.failed_hardware_ids = frozenset()
+            mock_hw_evaluator.awaiting_workspace_ids = frozenset()
             reconciler._evaluator = mock_hw_evaluator
 
             mock_sys_evaluator = Mock()

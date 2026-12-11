@@ -349,18 +349,32 @@ class RecorderHealthMonitor:
         observations: Mapping[str, RecorderHealthObservation],
         *,
         failed_config_ids: Iterable[str] = (),
+        awaiting_workspace_ids: Iterable[str] = (),
         sync_failed_ids: Iterable[str] = (),
         sync_error: str | None = None,
     ) -> tuple[bool, str]:
         """Format observations and config/sync faults for the ``recorders`` component."""
-        failed_cfg = sorted(set(failed_config_ids))
+        awaiting_ws = sorted(set(awaiting_workspace_ids))
+        failed_cfg = sorted(set(failed_config_ids) - set(awaiting_ws))
         failed_sync = sorted(set(sync_failed_ids))
-        if not observations and not failed_cfg and not failed_sync and sync_error is None:
+        if (
+            not observations
+            and not awaiting_ws
+            and not failed_cfg
+            and not failed_sync
+            and sync_error is None
+        ):
             return True, "no desired recorders"
 
         recording = sum(1 for obs in observations.values() if obs.status == "recording")
         unhealthy = [obs for _, obs in sorted(observations.items()) if not obs.healthy]
-        if not unhealthy and not failed_cfg and not failed_sync and sync_error is None:
+        if (
+            not unhealthy
+            and not awaiting_ws
+            and not failed_cfg
+            and not failed_sync
+            and sync_error is None
+        ):
             return True, f"{recording} recording"
 
         parts: list[str] = []
@@ -368,6 +382,8 @@ class RecorderHealthMonitor:
             parts.append(f"{recording} recording")
         if sync_error is not None:
             parts.append(f"config sync failed: {sync_error}")
+        for inst_id in awaiting_ws:
+            parts.append(f"{inst_id}: awaiting_workspace_name")
         for inst_id in failed_cfg:
             parts.append(f"{inst_id}: config_invalid")
         for inst_id in failed_sync:
