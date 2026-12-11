@@ -196,8 +196,8 @@ _VALIDATION_HASH = "$2a$14$T0vFTVr0QOSNT4/fbg.h0.GFYp9mdKI8iyDF7IdBndoovRnhW.mVa
 CADDYFILES: dict[str, dict[str, str]] = {
     # The gateway reads its login from the environment (_validate_caddyfile).
     "services/gateway/Caddyfile": {},
-    # The fleet's template has a marked line for the hash.
-    "deploy/fleet/Caddyfile": {"<bcrypt hash from caddy hash-password>": _VALIDATION_HASH},
+    # The fleet's template proxies public station paths only; no placeholders.
+    "deploy/fleet/Caddyfile": {},
 }
 
 

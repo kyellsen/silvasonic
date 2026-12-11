@@ -60,8 +60,10 @@ services:
     mem_limit: 256m
     cpus: 0.5
 
-  # Profile "proxy": HTTPS and the login for people, on a machine with a
-  # public name. Needs inbound 80 and 443 and, rootless, the host setting
+  # Profile "proxy": HTTPS for stations and outside health probes on a machine
+  # with a public name (proxies only to the public listener on 127.0.0.1:8000;
+  # the admin listener on 127.0.0.1:8001 stays off the public name). Needs
+  # inbound 80 and 443 and, rootless, the host setting
   # net.ipv4.ip_unprivileged_port_start=80.
   proxy:
     container_name: silvasonic-fleet-proxy
