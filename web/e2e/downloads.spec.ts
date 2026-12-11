@@ -6,7 +6,10 @@ import { expect, type Page, test } from "@playwright/test";
 import { onPhone, playBack, recorded, type Schemas } from "./api.ts";
 
 const DUAL_STREAM = recorded.recordings.today.items.find(
-  (item) => item.raw.available && item.processed?.available,
+  (item) =>
+    item.raw.available &&
+    item.processed?.available &&
+    recorded.detections.today.items.some((detection) => detection.recording_id === item.id),
 ) as Schemas["Recording"];
 const RAW_ONLY = recorded.recordings.today.items.find(
   (item) => item.raw.available && item.processed === null,
@@ -93,7 +96,7 @@ test("recording page downloads each available stream with a non-id filename and 
         });
         return;
       }
-      await route.fulfill({ status: 200, contentType: "audio/flac" });
+      await route.fulfill({ status: 200, contentType: "audio/wav" });
       return;
     }
     if (stream === "raw") {
@@ -135,7 +138,7 @@ test("recording page downloads each available stream with a non-id filename and 
   const savedProcessed = await processedDownload;
   expect(new URL(savedProcessed.url()).pathname).toBe(`/api/v1/recordings/${DUAL_STREAM.id}/audio`);
   expect(new URL(savedProcessed.url()).searchParams.get("stream")).toBe("processed");
-  expect(savedProcessed.suggestedFilename()).toMatch(/_processed\.flac$/);
+  expect(savedProcessed.suggestedFilename()).toMatch(/_processed\.wav$/);
   expect(savedProcessed.suggestedFilename()).not.toContain(DUAL_STREAM.id);
   expect(headStreams).toEqual(["raw", "processed"]);
 });
