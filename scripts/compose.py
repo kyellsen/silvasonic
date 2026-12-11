@@ -49,6 +49,18 @@ def fleet_agent_runs() -> bool:
     return bool(os.environ.get("SILVASONIC_FLEET_URL") or load_env_value("SILVASONIC_FLEET_URL"))
 
 
+def _configured_runtime_path() -> Path | None:
+    """Return an explicitly configured runtime directory, or ``None`` if unset."""
+    configured = os.environ.get(RUNTIME_VAR) or load_env_value(RUNTIME_VAR)
+    return Path(configured).expanduser() if configured else None
+
+
+def _xdg_runtime_path() -> Path:
+    """Per-user tmpfs runtime directory for development hosts without ``/run/silvasonic``."""
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(base) / "silvasonic"
+
+
 def runtime_path() -> Path:
     """The station's runtime directory on this host.
 
@@ -56,10 +68,7 @@ def runtime_path() -> Path:
     ``/run/silvasonic`` to match the native Recorder systemd unit
     (``deploy/native/tmpfiles/silvasonic.conf``, ADR-0041, ADR-0042).
     """
-    configured = os.environ.get(RUNTIME_VAR) or load_env_value(RUNTIME_VAR)
-    if configured:
-        return Path(configured).expanduser()
-    return DEFAULT_RUNTIME_PATH
+    return _configured_runtime_path() or DEFAULT_RUNTIME_PATH
 
 
 def _fallback_runtime_paths(configured: Path | None = None) -> list[Path]:
@@ -73,8 +82,7 @@ def _fallback_runtime_paths(configured: Path | None = None) -> list[Path]:
     """
     candidates: list[Path] = []
     if configured == DEFAULT_RUNTIME_PATH:
-        base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-        candidates.append(Path(base) / "silvasonic")
+        candidates.append(_xdg_runtime_path())
     candidates.extend(
         [
             Path(tempfile.gettempdir()) / f"silvasonic-runtime-{os.getuid()}",
@@ -87,16 +95,23 @@ def _fallback_runtime_paths(configured: Path | None = None) -> list[Path]:
 def _make_runtime_dir(path: Path) -> None:
     """Make ``path`` and the Tier 1 subdirectories; refuse a path not this user's own.
 
-    A directory that exists already, as one in the shared temporary
-    directory may, is closed to other users, and none of its subdirectories
-    may be a link: Podman's bind mount would follow it.
+    For ``/run/silvasonic`` (created as ``0755`` by
+    ``deploy/native/tmpfiles/silvasonic.conf``), group/other read+traverse bits
+    are preserved and only group/world write bits are stripped. Any other path
+    (including shared-temp fallbacks) is closed to ``0700``. None of the
+    subdirectories may be a symlink: Podman's bind mount would follow it.
 
     Raises:
         OSError: a directory cannot be made, or is a link or another user's.
     """
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    is_shared_default = path == DEFAULT_RUNTIME_PATH
+    path.mkdir(mode=0o755 if is_shared_default else 0o700, parents=True, exist_ok=True)
     _require_own_directory(path)
-    path.chmod(0o700)
+    if is_shared_default:
+        if stat.S_IMODE(path.lstat().st_mode) & 0o022:
+            path.chmod(0o755)
+    else:
+        path.chmod(0o700)
     for name in RUNTIME_SUBDIRS:
         (path / name).mkdir(exist_ok=True)
         _require_own_directory(path / name)
@@ -113,28 +128,44 @@ def prepare_runtime_dir() -> Path:
     """Create the runtime directory and its Tier 1 subdirectories; export its path.
 
     compose.yml mounts the path from the environment, and Podman refuses a
-    mount whose source is missing. So a runtime directory that cannot be
-    made must not keep the stack from starting: the status files go to a
-    fallback directory instead (``_fallback_runtime_paths``), and that is
-    reported. Only if no candidate can be made is the configured path
-    exported anyway, so that a command that mounts nothing (``down``,
-    ``logs``) runs; a start then fails on the Tier 1 mounts as without the
-    fallback.
+    mount whose source is missing. When ``SILVASONIC_RUNTIME_PATH`` is unset
+    and ``/run/silvasonic`` cannot be created (e.g. on a developer machine
+    without system ``tmpfiles.d``), fall back quietly to
+    ``$XDG_RUNTIME_DIR/silvasonic`` so status files remain in tmpfs without
+    spamming every command. Any failure of an explicitly configured path, or
+    any fallback past the per-user tmpfs, is reported to stderr. Only if no
+    candidate can be made is the configured path exported anyway, so that a
+    command that mounts nothing (``down``, ``logs``) still runs.
     """
-    configured = runtime_path()
+    explicit = _configured_runtime_path()
+    configured = explicit or DEFAULT_RUNTIME_PATH
+    quiet_xdg = _xdg_runtime_path() if explicit is None else None
+    deferred_error: str | None = None
+
     for path in [configured, *_fallback_runtime_paths(configured)]:
         try:
             _make_runtime_dir(path)
         except OSError as exc:
-            print_error(f"Runtime directory {path} cannot be made: {exc}")
+            msg = f"Runtime directory {path} cannot be made: {exc}"
+            if quiet_xdg is not None and path == configured:
+                deferred_error = msg
+            else:
+                if deferred_error is not None:
+                    print_error(deferred_error)
+                    deferred_error = None
+                print_error(msg)
             continue
-        if path != configured:
+        if path != configured and path != quiet_xdg:
+            if deferred_error is not None:
+                print_error(deferred_error)
             print_error(
                 f"Status files go to {path} instead of {configured}; "
                 "every service starts, the status files of ADR-0041 lie elsewhere"
             )
         os.environ[RUNTIME_VAR] = str(path)
         return path
+    if deferred_error is not None:
+        print_error(deferred_error)
     os.environ[RUNTIME_VAR] = str(configured)
     return configured
 
