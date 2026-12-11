@@ -38,7 +38,7 @@ DEFAULT_STATE_FILENAME: str = "state.json"
 
 _WIFI_CONNECTION_TYPES: frozenset[str] = frozenset({"802-11-wireless", "wifi"})
 _ALLOWED_INFRASTRUCTURE_MODES: frozenset[str] = frozenset({"infrastructure", "", "--"})
-_STATE_READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError)
+_STATE_READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError)
 
 
 @dataclass(frozen=True)
@@ -478,7 +478,10 @@ def _parse_optional_float(value: object) -> tuple[bool, float | None]:
         return True, None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False, None
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return False, None
     if not math.isfinite(parsed):
         return False, None
     return True, parsed
@@ -594,6 +597,10 @@ def _query_nmcli(
         result = nmcli_runner(cmd, NMCLI_QUERY_TIMEOUT_S)
     except FileNotFoundError:
         emit("event=skip reason=nmcli_missing")
+        return None
+    except OSError as exc:
+        detail = sanitize_stderr(str(exc), ())
+        emit(f"event=skip reason=nmcli_unusable cmd={label} detail={detail}")
         return None
     except subprocess.TimeoutExpired:
         emit(f"event=skip reason=nmcli_timeout cmd={label}")
@@ -794,6 +801,11 @@ def run_tick(
                 up_res = nmcli_runner(cmd, NMCLI_UP_TIMEOUT_S)
             except FileNotFoundError:
                 emit("event=skip reason=nmcli_missing")
+                save_state(state_path, current_state)
+                return 0
+            except OSError as exc:
+                detail = sanitize_stderr(str(exc), sensitive_names)
+                emit(f"event=skip reason=nmcli_unusable cmd=connection_up detail={detail}")
                 save_state(state_path, current_state)
                 return 0
             except subprocess.TimeoutExpired:
