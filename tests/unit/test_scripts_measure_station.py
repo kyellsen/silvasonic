@@ -1040,3 +1040,102 @@ class TestNativeFlacAndJournal:
         ]
         assert rep_c.lost_s == pytest.approx(0.0)
         assert rep_c.irregular == 0
+
+    def test_r2_f6_journal_refuses_valid_v2_line_and_unterminated_valid_json(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F6: valid-shape v>1 lines and complete JSON lacking newline are ignored."""
+        # 1. Fully valid journal entry except v=2 must be refused by the version check alone.
+        ws_v2 = tmp_path / "v2" / "recorder" / "cedar-v2-mic"
+        (ws_v2 / "journal").mkdir(parents=True)
+        entry_v2 = _journal_line(
+            stamp="2027-01-15T08-00-00Z",
+            started_at="2027-01-15T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        entry_v2["v"] = 2
+        (ws_v2 / "journal" / "segments-2027-01-15.jsonl").write_text(
+            json.dumps(entry_v2) + "\n", encoding="utf-8"
+        )
+        assert measure_station.read_journal_segments(ws_v2) == {}
+
+        # 2. Complete, syntactically valid v=1 JSON entry missing trailing '\n' must be ignored.
+        ws_nonl = tmp_path / "nonl" / "recorder" / "cedar-nonl-mic"
+        (ws_nonl / "journal").mkdir(parents=True)
+        entry_v1 = _journal_line(
+            stamp="2027-01-15T08-00-00Z",
+            started_at="2027-01-15T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        (ws_nonl / "journal" / "segments-2027-01-15.jsonl").write_text(
+            json.dumps(entry_v1), encoding="utf-8"
+        )
+        assert measure_station.read_journal_segments(ws_nonl) == {}
+
+    def test_r2_f6_journal_large_gap_marks_irregular_and_first_segment_gap_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F6: >1.5 s journaled gap increments irregular; gap on first segment counts."""
+        # 1. Journaled 2.0 s gap (> SEGMENT_TOLERANCE_S=1.5) matching wall clock sets irregular=1.
+        ws_irr = tmp_path / "irr" / "recorder" / "fir-irr-mic"
+        (ws_irr / "journal").mkdir(parents=True)
+        entries_irr = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-12Z",
+                started_at="2027-01-15T08:00:12.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=2 * 384_000,  # 2.0 s at 384 kHz
+            ),
+        ]
+        _write_journaled_files(ws_irr, entries_irr)
+        (ws_irr / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_irr), encoding="utf-8"
+        )
+        rep_irr = scan_streams(tmp_path / "irr", since=RUN_START, elapsed_s=22.0)["fir-irr-mic/raw"]
+        assert rep_irr.lost_s == pytest.approx(2.0)
+        assert rep_irr.max_gap_s == pytest.approx(2.0)
+        assert rep_irr.irregular == 1
+
+        # 2. First segment in the window carrying frames_lost_before=0.5 s counts toward lost_s.
+        ws_first = tmp_path / "first" / "recorder" / "fir-first-mic"
+        (ws_first / "journal").mkdir(parents=True)
+        entries_first = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=5,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=192_000,  # 0.5 s at 384 kHz
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=6,
+                raw_size=64,
+                proc_frames=None,
+                frames_lost_before=0,
+            ),
+        ]
+        _write_journaled_files(ws_first, entries_first)
+        (ws_first / "journal" / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries_first), encoding="utf-8"
+        )
+        rep_first = scan_streams(tmp_path / "first", since=RUN_START, elapsed_s=20.0)[
+            "fir-first-mic/raw"
+        ]
+        assert rep_first.lost_s == pytest.approx(0.5)
+        assert rep_first.max_gap_s == pytest.approx(0.5)

@@ -3506,3 +3506,96 @@ class TestR2cReviewFixes:
                 assert isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 3, (
                     f"1-arg Generator[...] at line {node.lineno} breaks typing on Python 3.11/3.12"
                 )
+
+    def test_r2_f6_root_verify_refuses_user_owned_symlink_dir_and_resolved_ancestor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 F6: _verify_root_only_writable refuses user symlink dirs and resolved dirs."""
+        spec = importlib.util.spec_from_file_location("silvasonic_install_r2f6", _INSTALL_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        inst_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = inst_mod
+        spec.loader.exec_module(inst_mod)
+
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        def _fake_stat_pair(
+            stat_ov: dict[str, tuple[int, int]],
+            lstat_ov: dict[str, tuple[int, int]],
+        ) -> tuple[Any, Any]:
+            def _make(fn: Any, ov: dict[str, tuple[int, int]], *, is_lstat: bool) -> Any:
+                def _inner(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                    res = fn(path, *args, **kwargs)
+                    if not isinstance(path, int):
+                        key = os.path.normpath(os.fspath(path))
+                        if key in ov:
+                            uid, mode = ov[key]
+                            lst = list(res)
+                            lst[stat.ST_UID] = uid
+                            if is_lstat and (mode & stat.S_IFMT(mode)):
+                                lst[stat.ST_MODE] = mode
+                            else:
+                                lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                            return os.stat_result(lst)
+                    return res
+
+                return _inner
+
+            return _make(real_stat, stat_ov, is_lstat=False), _make(
+                real_lstat, lstat_ov, is_lstat=True
+            )
+
+        def _all_root(p: Path, file_mode: int = 0o644) -> dict[str, tuple[int, int]]:
+            ov: dict[str, tuple[int, int]] = {}
+            for base in (p.absolute(), p.resolve()):
+                ov[os.path.normpath(str(base))] = (0, file_mode)
+                for anc in base.parents:
+                    ov[os.path.normpath(str(anc))] = (0, 0o755)
+            return ov
+
+        # 1. Symlinked ancestor directory owned by uid=1000 while target dir is root 0700.
+        real_dir = tmp_path / "real-stage"
+        real_dir.mkdir()
+        target_a = real_dir / "release.tar.zst"
+        target_a.write_bytes(b"x")
+        link_dir = tmp_path / "link-stage"
+        link_dir.symlink_to(real_dir)
+        via_link_dir = link_dir / "release.tar.zst"
+
+        stat_ov1 = _all_root(via_link_dir)
+        lstat_ov1 = dict(stat_ov1)
+        lstat_ov1[os.path.normpath(str(link_dir.absolute()))] = (1000, stat.S_IFLNK | 0o777)
+        f_stat1, f_lstat1 = _fake_stat_pair(stat_ov1, lstat_ov1)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            mp.setattr(inst_mod.os, "stat", f_stat1)
+            mp.setattr(inst_mod.os, "lstat", f_lstat1)
+            with pytest.raises(RuntimeError, match="non-root symlink directory"):
+                inst_mod._verify_root_only_writable(via_link_dir, label="tarball")
+
+        # 2. Root-owned symlink inside root-owned lexical dirs pointing into a user-owned
+        #    resolved directory -> refused by the resolved half of _ancestor_dirs.
+        root_dir = tmp_path / "lexical-root"
+        user_dir = tmp_path / "resolved-user"
+        root_dir.mkdir()
+        user_dir.mkdir()
+        real_tb = user_dir / "release.tar.zst"
+        real_tb.write_bytes(b"x")
+        sym_tb = root_dir / "release.tar.zst"
+        sym_tb.symlink_to(real_tb)
+
+        stat_ov2 = _all_root(sym_tb)
+        # Only the resolved parent (user_dir) is non-root writable; every lexical ancestor is root.
+        stat_ov2[os.path.normpath(str(user_dir.resolve()))] = (1000, 0o777)
+        stat_ov2[os.path.normpath(str(user_dir.absolute()))] = (1000, 0o777)
+        lstat_ov2 = dict(stat_ov2)
+        f_stat2, f_lstat2 = _fake_stat_pair(stat_ov2, lstat_ov2)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst_mod.os, "geteuid", lambda: 0)
+            mp.setattr(inst_mod.os, "stat", f_stat2)
+            mp.setattr(inst_mod.os, "lstat", f_lstat2)
+            with pytest.raises(RuntimeError, match="writable by non-root"):
+                inst_mod._verify_root_only_writable(sym_tb, label="tarball")
