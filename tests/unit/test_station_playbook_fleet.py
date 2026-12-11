@@ -95,13 +95,56 @@ def _find_fleet_env_read_task(tasks: list[dict[str, Any]]) -> tuple[int, dict[st
 class TestStationPlaybookFleetSelection:
     """Fleet-agent image selection reads the target station's .env safely."""
 
-    def test_playbook_is_valid_yaml_and_never_handles_fleet_token(self) -> None:
-        raw = _PLAYBOOK.read_text(encoding="utf-8")
+    def test_playbook_is_valid_yaml_and_never_writes_fleet_token(self) -> None:
         play = _load_play()
 
         assert play["hosts"] == "station"
         assert isinstance(play["tasks"], list) and play["tasks"]
-        assert "SILVASONIC_FLEET_TOKEN" not in raw
+        assert "SILVASONIC_FLEET_TOKEN" not in str(play.get("vars", {}))
+        for task in _iter_leaf_tasks(play["tasks"]):
+            if "ansible.builtin.assert" in task:
+                continue
+            assert "SILVASONIC_FLEET_TOKEN" not in str(task)
+
+    def test_play_refuses_fleet_keys_in_silvasonic_env_before_images_and_env_write(self) -> None:
+        """Finding 4: fleet keys in silvasonic_env must fail early, never mismatch image/profile."""
+        play = _load_play()
+        tasks = play["tasks"]
+        assert_idx, assert_task = _find_task_by_name(
+            tasks, "Refuse fleet settings in silvasonic_env play variable"
+        )
+        list_idx, _ = _find_task_by_name(tasks, "List the images the ref needs")
+        write_idx, _ = _find_task_by_name(tasks, "Point the station at its own paths")
+        assert assert_idx < list_idx < write_idx
+
+        that = assert_task["ansible.builtin.assert"]["that"]
+        assert isinstance(that, list) and that
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+
+        def _all_hold(silvasonic_env: dict[str, Any]) -> bool:
+            return all(
+                bool(
+                    yaml.safe_load(
+                        env.from_string(f"{{{{ {expr} }}}}").render(silvasonic_env=silvasonic_env)
+                    )
+                )
+                for expr in that
+            )
+
+        assert _all_hold(play["vars"]["silvasonic_env"]) is True
+        assert (
+            _all_hold(
+                {
+                    **play["vars"]["silvasonic_env"],
+                    "SILVASONIC_FLEET_URL": "https://fleet.silvasonic.de",
+                }
+            )
+            is False
+        )
+        assert (
+            _all_hold({**play["vars"]["silvasonic_env"], "SILVASONIC_FLEET_TOKEN": "sft_EXAMPLE"})
+            is False
+        )
 
     def test_fleet_profile_comes_from_target_env_fact_not_play_var(self) -> None:
         tasks = _load_play()["tasks"]
