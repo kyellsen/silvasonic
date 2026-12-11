@@ -110,10 +110,10 @@ The host network helper daemon (`silvasonic-network-helper.service`, [ADR-0048](
 
 *   **What it does:** On each timer tick, it queries NetworkManager through `nmcli` and runs `nmcli --wait 45 connection up uuid <uuid> ifname <dev>` for saved `infrastructure` Wi-Fi profiles in descending `autoconnect-priority` order (at most three profiles per tick). It never passes passwords, edits profiles, restarts NetworkManager, toggles the radio, activates access-point or ad-hoc profiles, or touches wired or VPN connections.
 *   **When it acts:** The timer fires 3 minutes after boot and every 2 minutes thereafter (`AccuracySec=30s`). For each managed Wi-Fi device, the watchdog acts only when the Wi-Fi radio is enabled, at least one saved `infrastructure` profile has `autoconnect` set to `yes`, and the device has been continuously `disconnected` for at least 3 minutes (180 s; the first tick down only records the time). After a tick in which every attempt fails, it backs off for 2, 4, 8, 16, and then 30 minutes without giving up; a successful reconnect resets the outage and back-off state. Its state file lives in tmpfs (`/run/silvasonic-wifi-watchdog/state.json`), so a reboot starts fresh.
-*   **How to switch it off:** A station whose Wi-Fi was disconnected by hand comes back once the 3-minute grace window expires unless one of these is set:
-    *   turn the Wi-Fi radio off (`nmcli radio wifi off` or `-e silvasonic_wifi=false`),
+*   **How to switch it off:** A station whose Wi-Fi was disconnected by hand comes back after about 4 to 7 minutes (the first timer tick records the disconnect, and the first tick once the 3-minute grace window has elapsed reconnects) unless one of these is set:
+    *   turn the Wi-Fi radio off (`nmcli radio wifi off`, or `silvasonic_wifi: false` in `inventory.yml`),
     *   disable autoconnect for that network (`sudo nmcli connection modify uuid <uuid> connection.autoconnect no`), or
-    *   stop, disable, and remove the watchdog altogether with `-e silvasonic_wifi_watchdog=false`.
+    *   stop, disable, and remove the watchdog altogether by setting `silvasonic_wifi_watchdog: false` in `inventory.yml` (passing `-e silvasonic_wifi_watchdog=false` on the command line removes it for that run only; the next run without it installs the watchdog again).
 *   **Log:** `journalctl -u silvasonic-wifi-watchdog`. It writes one line per state-changing decision (seen down, attempt, success, failure with exit code and truncated stderr, back-off until) using profile UUIDs only — never network names or passwords.
 *   **Limit:** The watchdog limits outages after a transient handshake or band-steering failure to minutes; it does **not** prevent a Wi-Fi drop from occurring.
 
