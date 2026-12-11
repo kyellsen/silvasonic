@@ -27,6 +27,7 @@ import http.client
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -321,10 +322,8 @@ def _default_fetcher(repo: str, sha: str, token: str | None, api_url: str) -> ob
     return fetch_commit_statuses(repo, sha, token=token, api_url=api_url)
 
 
-def _write_github_output(path: str | None, tier: Tier) -> None:
-    """Append ``tier=<tier>`` to ``$GITHUB_OUTPUT`` when configured."""
-    if not path:
-        return
+def _write_github_output(path: str, tier: Tier) -> None:
+    """Append ``tier=<tier>`` to ``$GITHUB_OUTPUT``."""
     with Path(path).open("a", encoding="utf-8") as handle:
         handle.write(f"tier={tier}\n")
 
@@ -379,7 +378,12 @@ def main(
     else:
         decision = decide_tier(args.event, args.ref, docs_only, [])
 
-    _write_github_output(args.github_output or None, decision.tier)
+    output_path = str(args.github_output).strip()
+    if not output_path:
+        print("Error: GITHUB_OUTPUT is not set (pass --github-output PATH).", file=sys.stderr)
+        sys.exit(1)
+
+    _write_github_output(output_path, decision.tier)
     one_line_reason = " ".join(decision.reason.split())
     print(f"CI tier: {decision.tier} — {one_line_reason}")
     return decision
