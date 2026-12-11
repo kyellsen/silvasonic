@@ -115,6 +115,7 @@ class ReconnectAction:
 
     device: str
     profile_uuids: tuple[str, ...]
+    has_more: bool = False
 
 
 @dataclass(frozen=True)
@@ -403,13 +404,14 @@ def decide(
             new_devices[dev.name] = prev
             continue
 
-        top_uuids = tuple(p.uuid for p in available[:max_profiles_per_tick])
-        remaining = tuple(u for u in top_uuids if u not in prev.tried_uuids)
-        if not remaining:
+        all_uuids = tuple(p.uuid for p in available)
+        untried = tuple(u for u in all_uuids if u not in prev.tried_uuids)
+        if not untried:
             prev = replace(prev, tried_uuids=())
-            remaining = top_uuids
-        claimed_uuids.update(remaining)
-        actions.append(ReconnectAction(dev.name, remaining))
+            untried = all_uuids
+        chosen = untried[:max_profiles_per_tick]
+        claimed_uuids.update(chosen)
+        actions.append(ReconnectAction(dev.name, chosen, has_more=len(untried) > len(chosen)))
         new_devices[dev.name] = prev
 
     return Decision(tuple(actions), WatchdogState(new_devices), tuple(logs))
@@ -433,6 +435,7 @@ def record_attempt_result(
     now: float,
     *,
     wall_now: float | None = None,
+    keep_tried: Sequence[str] = (),
 ) -> tuple[WatchdogState, tuple[str, ...]]:
     """Apply the outcome of a device's reconnect attempts to state and emit one log line."""
     new_devices = dict(state.devices)
@@ -448,8 +451,9 @@ def record_attempt_result(
     failed = prev.failed_attempts + 1
     delay = compute_backoff_seconds(failed)
     next_at = now + delay
+    next_tried = tuple(dict.fromkeys((*prev.tried_uuids, *keep_tried))) if keep_tried else ()
     new_devices[device] = replace(
-        prev, failed_attempts=failed, next_attempt_at=next_at, tried_uuids=()
+        prev, failed_attempts=failed, next_attempt_at=next_at, tried_uuids=next_tried
     )
     until_label = (
         datetime.fromtimestamp(wall_now + delay, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -716,7 +720,12 @@ def run_tick(
             # Pre-save pessimistic state so an external kill preserves round progress or back-off.
             if idx == last_idx:
                 pre_state, _ = record_attempt_result(
-                    current_state, action.device, None, clock(), wall_now=wall_clock()
+                    current_state,
+                    action.device,
+                    None,
+                    clock(),
+                    wall_now=wall_clock(),
+                    keep_tried=[*tried_this_tick, uuid] if action.has_more else (),
                 )
             else:
                 pre_state = record_partial_progress(
@@ -760,7 +769,12 @@ def run_tick(
 
         if succeeded_uuid is not None or not cut_by_budget:
             current_state, outcome_logs = record_attempt_result(
-                current_state, action.device, succeeded_uuid, clock(), wall_now=wall_clock()
+                current_state,
+                action.device,
+                succeeded_uuid,
+                clock(),
+                wall_now=wall_clock(),
+                keep_tried=tried_this_tick if action.has_more else (),
             )
             for line in outcome_logs:
                 emit(line)
