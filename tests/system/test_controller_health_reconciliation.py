@@ -157,7 +157,13 @@ class TestControllerHealthReconciliation:
             await reconciler._reconcile_once()
             assert mgr.get(container_name) is None, "Reconciler did not remove deadlocked worker"
 
-            # Next cycle after brief short-run backoff starts a fresh replacement container
+            # First cycle after removal observes the short run and starts the 0.1 s hold
+            await reconciler._reconcile_once()
+            assert mgr.get(container_name) is None, (
+                "Reconciler started replacement before short-run backoff hold elapsed"
+            )
+
+            # Once the short-run hold expires, the next cycle starts a fresh replacement
             await asyncio.sleep(0.2)
             await reconciler._reconcile_once()
             new_running = mgr.get(container_name)
