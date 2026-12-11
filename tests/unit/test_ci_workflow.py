@@ -131,7 +131,14 @@ class TestCiWorkflowTiers:
         }
 
         non_full_gates = {
-            "Setup just (docs and fast tiers)": "steps.tier.outputs.tier != 'full'",
+            "Verify CI tier output": (
+                "steps.tier.outputs.tier != 'docs' "
+                "&& steps.tier.outputs.tier != 'fast' "
+                "&& steps.tier.outputs.tier != 'full'"
+            ),
+            "Setup just (docs and fast tiers)": (
+                "steps.tier.outputs.tier == 'docs' || steps.tier.outputs.tier == 'fast'"
+            ),
             "Run Docs-Only Checks": "steps.tier.outputs.tier == 'docs'",
             "Run Fast Checks": "steps.tier.outputs.tier == 'fast'",
         }
@@ -150,11 +157,16 @@ class TestCiWorkflowTiers:
 
             assert idx > tier_idx, f"{name} must not run before Select CI tier"
             expected_if = non_full_gates.get(name, "steps.tier.outputs.tier == 'full'")
-            assert step.get("if") == expected_if, f"{name} has wrong tier gate: {step.get('if')!r}"
+            actual_if = " ".join(str(step.get("if", "")).split())
+            assert actual_if == expected_if, f"{name} has wrong tier gate: {step.get('if')!r}"
 
         step_names = {step.get("name") for step in steps}
         for heavy_name in _HEAVY_STEPS:
             assert heavy_name in step_names, f"missing expected heavy step: {heavy_name}"
+
+        guard = steps[tier_idx + 1]
+        assert guard.get("name") == "Verify CI tier output"
+        assert "exit 1" in _run_lines(guard)
 
         assert "write access" in raw_text.lower()
 

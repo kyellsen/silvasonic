@@ -519,3 +519,23 @@ class TestMainCli:
         lines = capsys.readouterr().out.splitlines()
         assert len(lines) == 1
         assert expected_tier in lines[0]
+
+    @pytest.mark.parametrize("github_output", [None, "", "   "])
+    def test_missing_github_output_exits_non_zero(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        github_output: str | None,
+    ) -> None:
+        env: dict[str, str] = {
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/main",
+            "DOCS_ONLY": "false",
+        }
+        if github_output is not None:
+            env["GITHUB_OUTPUT"] = github_output
+
+        with pytest.raises(SystemExit) as ended:
+            ci_tier.main([], env=env)
+
+        assert ended.value.code == 1
+        assert "GITHUB_OUTPUT" in capsys.readouterr().err
