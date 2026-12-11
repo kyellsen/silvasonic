@@ -355,7 +355,11 @@ def _origin_matches_request(origin: str, request: Request) -> bool:
     raw = origin.strip()
     if not raw or raw.lower() == "null":
         return False
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+        origin_port = parsed.port
+    except ValueError:
+        return False
     origin_scheme = parsed.scheme.lower()
     if origin_scheme not in {"http", "https"}:
         return False
@@ -370,10 +374,6 @@ def _origin_matches_request(origin: str, request: Request) -> bool:
     expected_scheme = "https" if is_https_request(request) else "http"
     if origin_scheme != expected_scheme:
         return False
-    try:
-        origin_port = parsed.port
-    except ValueError:
-        return False
     origin_host = _normalize_hostname(parsed.hostname)
     if origin_host is None:
         return False
@@ -381,7 +381,11 @@ def _origin_matches_request(origin: str, request: Request) -> bool:
     effective_host = effective_host_from_request(request)
     if not effective_host or not effective_host.strip():
         return False
-    host_parsed = urlsplit(f"{expected_scheme}://{effective_host.strip()}")
+    try:
+        host_parsed = urlsplit(f"{expected_scheme}://{effective_host.strip()}")
+        host_port = host_parsed.port
+    except ValueError:
+        return False
     if (
         host_parsed.username is not None
         or host_parsed.password is not None
@@ -389,10 +393,6 @@ def _origin_matches_request(origin: str, request: Request) -> bool:
         or host_parsed.query
         or host_parsed.fragment
     ):
-        return False
-    try:
-        host_port = host_parsed.port
-    except ValueError:
         return False
     host_name = _normalize_hostname(host_parsed.hostname)
     if host_name is None:
