@@ -3621,3 +3621,40 @@ class TestR2cReviewFixes:
         assert any(
             args[:3] == ["-u", expected_user, "--"] and "verify" in args for args in logged
         ), logged
+
+    @pytest.mark.parametrize(
+        ("prop_name", "raw_value"),
+        [
+            ("MemoryCurrent", "[not set]"),
+            ("MemoryCurrent", ""),
+            ("MemoryHigh", "infinity"),
+            ("MemoryHigh", ""),
+        ],
+    )
+    def test_f5_stability_and_memory_fails_when_memory_props_unavailable(
+        self, tmp_path: Path, prop_name: str, raw_value: str
+    ) -> None:
+        """Finding 5: Check 4 fails when MemoryCurrent or MemoryHigh is unset/infinity."""
+        env = _FakeStationEnv(tmp_path, processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        env.sys_state[env.unit][prop_name] = raw_value
+        env._save_sys_state()
+
+        code, out = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert code == 1, out
+        stab = _check_map(out)["stability_and_memory"]
+        assert stab["ok"] is False, stab
+        assert any(prop_name in issue for issue in stab["issues"]), stab
