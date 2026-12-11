@@ -273,7 +273,7 @@ def _build_test_tarball(
     (native / "systemd").mkdir(parents=True, exist_ok=True)
     (native / "udev").mkdir(parents=True, exist_ok=True)
     (native / "tmpfiles").mkdir(parents=True, exist_ok=True)
-    for s in ("install.py", "accept_recorder.py", "handover.py"):
+    for s in ("install.py", "accept_recorder.py"):
         p = native / s
         p.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         p.chmod(0o755)

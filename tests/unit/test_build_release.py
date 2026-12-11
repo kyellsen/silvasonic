@@ -87,7 +87,7 @@ def _make_fake_repo(tmp_path: Path, *, with_units: bool = True) -> tuple[Path, P
 
     native = repo / "deploy" / "native"
     native.mkdir(parents=True)
-    for script in ("install.py", "accept_recorder.py", "handover.py"):
+    for script in ("install.py", "accept_recorder.py"):
         p = native / script
         p.write_text(f"#!/usr/bin/env python3\n# {script}\n", encoding="utf-8")
         p.chmod(0o755)
@@ -227,7 +227,6 @@ class TestBuildReleasePackaging:
                     "bin/silvasonic-recorder",
                     "deploy/native/install.py",
                     "deploy/native/accept_recorder.py",
-                    "deploy/native/handover.py",
                 }:
                     assert member.mode == 0o755
                 else:

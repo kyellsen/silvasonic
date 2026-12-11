@@ -73,7 +73,6 @@ STAGE1_CONTRACTS: tuple[str, ...] = (
 REQUIRED_NATIVE_FILES: tuple[str, ...] = (
     "deploy/native/install.py",
     "deploy/native/accept_recorder.py",
-    "deploy/native/handover.py",
     "deploy/native/systemd/silvasonic-recorder@.service",
     "deploy/native/systemd/silvasonic-capture.slice",
     "deploy/native/udev/90-silvasonic-recorder.rules",
@@ -714,7 +713,6 @@ def main(argv: list[str] | None = None) -> int:
             (
                 "deploy/native/install.py",
                 "deploy/native/accept_recorder.py",
-                "deploy/native/handover.py",
             )
             if args.allow_missing_r2a_units
             else REQUIRED_NATIVE_FILES

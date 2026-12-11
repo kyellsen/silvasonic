@@ -1,6 +1,6 @@
 # Native Station Deployment (`deploy/native/`)
 
-> **Status:** `partial` — **AS-IS:** Recorder systemd unit, slices, udev rule, tmpfiles entry, release packaging (`scripts/build_release.py`), artefact fetcher (`scripts/fetch_release.py`), installer (`install.py`), acceptance check (`accept_recorder.py`), and Stage 1 hand-over (`handover.py`) are implemented and verified in unit tests against fabricated `--root` trees and fakes. **TO-BE:** execution of the CI release job on GitHub Actions and physical station rollout (not yet run on a device).
+> **Status:** `partial` — **AS-IS:** Recorder systemd unit, slices, udev rule, tmpfiles entry, release packaging (`scripts/build_release.py`), artefact fetcher (`scripts/fetch_release.py`), installer (`install.py`), and acceptance check (`accept_recorder.py`) are implemented and verified in unit tests against fabricated `--root` trees and fakes. **TO-BE:** execution of the CI release job on GitHub Actions and physical station rollout (not yet run on a device).
 > **Authority:** [ADR-0042](../../docs/adr/0042-native-units-rust-first.md)
 
 ## Units, udev Rules, and tmpfiles (AS-IS)
@@ -34,7 +34,7 @@ During Stage 1 soak, one microphone is switched off in the app while the native 
 
 ---
 
-## Release Package, Installer, Acceptance Check, and Stage 1 Hand-Over (AS-IS / TO-BE)
+## Release Package, Installer, and Acceptance Check (AS-IS / TO-BE)
 
 ### Release Artefact and Local Bench Build (AS-IS)
 
@@ -43,7 +43,7 @@ CI builds the native Recorder release tarball in `.github/workflows/ci.yml` (`re
 * **Tarball name:** `silvasonic-<version>+<sha>-linux-<arch>.tar.zst` where `<version>` is the workspace version from `pyproject.toml` and `<sha>` is the first 8 lowercase hex characters of the tested Git commit.
 * **Contents (unpacks to `/opt/silvasonic/releases/<version>+<sha>/`):**
   * `bin/silvasonic-recorder` (release build, `--locked`, stripped, compiled with `SILVASONIC_RELEASE_VERSION=<version>+<sha>`, verified against Debian 13 `DT_NEEDED` and symbol version bounds via `readelf`/`ldd`)
-  * `deploy/native/**` (systemd units, slice, udev rule, tmpfiles entry, installer, acceptance check, hand-over script)
+  * `deploy/native/**` (systemd units, slice, udev rule, tmpfiles entry, installer, acceptance check)
   * `manifest.json` conforming to [`contracts/release-manifest/schema.json`](../../contracts/release-manifest/schema.json) (no `min_schema_version` in Stage 1)
 
 Build a local bench tarball for the host architecture (for example `amd64` on an `x86_64` workstation) without CI:
@@ -98,13 +98,9 @@ Root-only USB unbind fault testing uses `--fault-usb-unbind <usb-dev>`, which re
 
 ---
 
-### Stage 1 Hand-Over (`deploy/native/handover.py`) (TO-BE on device — transitional, retired in Stage 2)
+### Example `recorder-config` File (Invented Values)
 
-> **Important:** Stage 1 hand-over has **not** run on a physical station yet. It does not modify the Controller, `compose.yml`, or the Python container Recorder. The switched microphone shows as off in the web app while the native Recorder writes `.flac` segments and journals into the existing workspace; Indexer, analysis, and upload continue reading the workspace directory.
-
-#### Example Hand-Written `recorder-config` File (Invented Values)
-
-Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matching the microphone's profile and [`contracts/recorder-config/schema.json`](../../contracts/recorder-config/schema.json):
+Configuration files under `<data-root>/config/recorder/<instance-id>.json` follow [`contracts/recorder-config/schema.json`](../../contracts/recorder-config/schema.json):
 
 ```json
 {
@@ -141,94 +137,19 @@ Write a configuration file (for example `/tmp/0869-0389-00000000CAFE.json`) matc
 }
 ```
 
-#### Operator Commands (Workstation and Station)
+### Root-Only Staging Before Running `install.py` (TO-BE on device)
 
-1. **Fetch the verified `arm64` release tarball on the workstation:**
+Before invoking `install.py` as `root`, copy the script and verified release tarball into a `0700` root-owned directory (when running as `root`, `install.py` refuses a script or tarball that is writable by anyone other than `root`, including any ancestor directory):
 
-   ```bash
-   python3 scripts/fetch_release.py <commit> --arch arm64
-   ```
+```bash
+sudo install -d -m 0700 /root/silvasonic-release
+sudo install -m 0644 /tmp/install.py /root/silvasonic-release/install.py
+sudo install -m 0644 /tmp/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
+  /root/silvasonic-release/silvasonic-<version>+<sha>-linux-arm64.tar.zst
+```
 
-2. **Copy the tarball, scripts, and hand-written config file to the station, then stage them in a root-owned directory:**
+After installation, run the acceptance check as the station user:
 
-   ```bash
-   scp .tmp/releases/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
-       deploy/native/install.py \
-       deploy/native/handover.py \
-       /tmp/<instance-id>.json \
-       <station-user>@<station-host>:/tmp/
-   ```
-
-   On the station, move the scripts and configuration into a `0700` root-owned directory before running anything as `root` (running as `root`, each tool refuses to execute if its file, `--install-script`, `--config`, or holding directory is writable by anyone other than `root`; Step 8 runs the installed release's world-readable, root-owned `/opt/silvasonic/releases/<version>+<sha>/deploy/native/accept_recorder.py` as `<station-user>`):
-
-   ```bash
-   sudo install -d -m 0700 /root/silvasonic-stage1
-   sudo install -m 0644 /tmp/install.py /root/silvasonic-stage1/install.py
-   sudo install -m 0644 /tmp/handover.py /root/silvasonic-stage1/handover.py
-   sudo install -m 0644 /tmp/<instance-id>.json /root/silvasonic-stage1/<instance-id>.json
-   sudo install -m 0644 /tmp/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
-     /root/silvasonic-stage1/silvasonic-<version>+<sha>-linux-arm64.tar.zst
-   ```
-
-3. **On the station, check preconditions (changes nothing):**
-
-   ```bash
-   sudo python3 -I /root/silvasonic-stage1/handover.py \
-     --api-url http://127.0.0.1:8000 \
-     --data-root /home/<station-user>/silvasonic-data \
-     check --microphone <instance-id> --config /root/silvasonic-stage1/<instance-id>.json
-   ```
-
-   If `check` exits `6` (`api_auth_required: true`), every decidable check (`flac_support`, `free_space`, `station_env`) passed and only `microphones_recording` is undecided behind Station API authentication; in that case switch `<instance-id>` off manually in the web app and pass `--microphone-is-off` to `forward` below. If any decidable check (`flac_support`, `free_space`) fails even when the Station API requires authentication, `check` (and `forward`) exits `3` (while still reporting `api_auth_required: true` and every check result) so you resolve those preconditions before switching the live microphone off. Read-only fallback queries against `silvasonic.db` always execute as the database file's owner via `runuser` (never as `root`).
-
-4. **Switch one microphone forward to the native Recorder:**
-
-   ```bash
-   sudo python3 -I /root/silvasonic-stage1/handover.py \
-     --api-url http://127.0.0.1:8000 \
-     --data-root /home/<station-user>/silvasonic-data \
-     forward /root/silvasonic-stage1/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
-     --microphone <instance-id> \
-     --config /root/silvasonic-stage1/<instance-id>.json
-   ```
-
-   *(If Station API requires authentication, add `--microphone-is-off` after switching the microphone off in the web app.)*
-
-   If no `recordings` row appears for a segment recorded natively during this hand-over within `--abort-after` seconds (default `600 s`) of the first native segment, `forward` automatically executes `back` and exits `4`.
-
-5. **Run an extended soak check as the station user (optional):**
-
-   ```bash
-   python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
-   ```
-
-6. **Switch the microphone back to the container Recorder:**
-
-   ```bash
-   sudo python3 -I /root/silvasonic-stage1/handover.py \
-     --api-url http://127.0.0.1:8000 \
-     --data-root /home/<station-user>/silvasonic-data \
-     back --microphone <instance-id>
-   ```
-
-   *(If Station API requires authentication, `back` moves the config aside, stops the native unit, and instructs you to re-enable the microphone in the web app; afterwards run:)*
-
-   ```bash
-   sudo python3 -I /root/silvasonic-stage1/handover.py \
-     --api-url http://127.0.0.1:8000 \
-     --data-root /home/<station-user>/silvasonic-data \
-     back --microphone <instance-id> --wait-recording
-   ```
-
-#### What the Operator Verifies on the Device (TO-BE)
-
-Verify every item below during the first Stage 1 soak on a physical station:
-
-- [ ] **ARM64 binary `--version` as the station user:** `runuser -u <station-user> -- /opt/silvasonic/current/bin/silvasonic-recorder --version` exits `0`, prints `<version>+<sha>`, and names the loaded system libraries (`libasound`, `libFLAC`, `libsoxr`).
-- [ ] **`.flac` precondition against the running containers:** `handover.py check` probes the running `silvasonic-processor`, `silvasonic-api`, and active analysis worker containers directly (not the checkout) and reports `flac_support.ok: true`.
-- [ ] **Microphone shown as off in the web app:** during the soak, the switched microphone displays as disabled/off in the Station web app while native capture runs.
-- [ ] **Container Recorder gone and capture device free before config placement:** `podman ps` shows no container Recorder for `<instance-id>` and `/proc/asound/card*/pcm*c/sub*/status` reports `closed` before `<data-root>/config/recorder/<instance-id>.json` is written.
-- [ ] **First ten minutes of native capture, journal, and indexing:** `.flac` segments exist in `data/raw/` (and `data/processed/` when enabled), matching lines exist in `journal/segments-YYYY-MM-DD.jsonl` with verified sizes and SHA-256 digests, and corresponding `recordings` rows exist in `silvasonic.db`.
-- [ ] **Switch gap in both directions:** record `switch_gap_s` printed at the end of `forward` and `back` (measured from the last segment before and first segment after each switch).
-- [ ] **Second microphone unaffected:** when a second microphone is attached, its container Recorder continues recording without interruption throughout `forward`, soak, and `back`.
-- [ ] **Clean return after `back`:** the container Recorder resumes recording for `<instance-id>`, the native config file is set aside under `<instance-id>.json.disabled-<timestamp>` (not deleted), and every natively recorded `.flac` segment and journal file remains intact on disk.
+```bash
+python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
+```
