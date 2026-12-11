@@ -2,7 +2,7 @@
 
 > **Target:** v0.10.0 — One versioned HTTP API as the only way any client reads or changes a station, with authentication and roles
 >
-> **Status:** 🔨 In Progress — the `api` service serves 57 of the contract's 95 operations, 17 writes among them behind `SILVASONIC_API_WRITES_ENABLED`; the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) was accepted on 2026-12-09 and Phase 3 is open; of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-10 after `PATCH /detections/{detection_id}` was built; the counts include it, `PATCH /settings/{section}`, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations
+> **Status:** 🔨 In Progress — the `api` service serves 57 of the contract's 95 operations, 17 writes among them (ten domain writes behind `SILVASONIC_API_WRITES_ENABLED`, plus `POST /setup` and six `/auth/*` writes active unconditionally via `app.state.auth_writers`); the eight network operations (ADR-0048) answer `503` until the network helper exists; service control is done; authentication (ADR-0034) was accepted on 2026-12-09 and Phase 3 is in progress (`POST /setup` and `/auth/*` served, `/users`, `/audit-log` and route enforcement pending); of ADR-0041 the status stage is decided for this milestone, the logs for v0.13.0. Checked on 2026-12-11 after `POST /setup` and the nine `/auth/*` operations were built; the counts include them, `PATCH /detections/{detection_id}`, `PATCH /settings/{section}`, `PATCH /microphones/{microphone_id}`, `PATCH /station` and the network operations
 >
 > **References:** [ADR-0032](../../adr/0032-api-first-station-contract.md), [ADR-0034](../../adr/0034-authentication-and-authorization.md), [ADR-0017](../../adr/0017-service-state-management.md), [ADR-0019](../../adr/0019-unified-service-infrastructure.md), [ADR-0022](../../adr/0022-live-log-streaming.md), [Station API contract](../../api/index.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -42,7 +42,7 @@ The API is also the new reader of service status and logs. ADR-0041 takes status
 
 - [x] Scaffold the service following the [Service Blueprint](../service_blueprint.md) (630b1820)
 - [ ] The OpenAPI document is the source of truth; contract tests check the service against it *(the document is kept by hand and comes first, ADR-0032 as amended on 2026-12-06. Contract tests cover the service: `test_contract_coverage.py` pins which operations it serves and their query parameters, `tests/integration/test_contract.py` validates responses against the document, `test_contract_settings_bounds.py` holds the settings schemas to the core models, and `test_contract_vocabulary.py` refuses stray keys, and `packages/core/tests/unit/test_api_contract_models.py` holds the station and fleet models to the documents field by field, today's differences listed as exceptions. Missing: closed schemas in the response check, and a gate step that refuses a change breaking compatibility with `main`)*
-- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(46 of 94 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus five writes, `PATCH /modules/{module_id}`, `PATCH /station` (name, location, time zone), `PATCH /microphones/{microphone_id}` (name, switch, enrolment, a profile that changes only before the first recording), `PATCH /settings/{section}` and `PATCH /detections/{detection_id}` (review), and the eight network operations of ADR-0048, five of them writes. Still missing: 27 core operations (setup, auth, users, the audit log, events, and the writes on profiles, recordings and the sync target) and 21 planned ones; `services/api/tests/unit/test_contract_coverage.py` lists them)*
+- [ ] Endpoints for the stories in [API Stories](../../user_stories/api.md) *(57 of 95 operations: the station's data reads (station, modules, microphones, recordings, detections, species, statistics, storage, sync), media, spectrograms, live status, logs with their stream, the detections export and the settings reads, plus five domain writes, `PATCH /modules/{module_id}`, `PATCH /station` (name, location, time zone), `PATCH /microphones/{microphone_id}` (name, switch, enrolment, a profile that changes only before the first recording), `PATCH /settings/{section}` and `PATCH /detections/{detection_id}` (review), the eight network operations of ADR-0048, five of them writes, and ten setup/auth operations (`POST /setup` and nine under `/auth/*`, seven of them writes). Still missing: 17 core operations (users, the audit log, events, and the writes on profiles, recordings and the sync target) and 21 planned ones; `services/api/tests/unit/test_contract_coverage.py` lists them)*
 - [x] Gateway routes `/api/` to the service (2440ea8c)
 
 ---
@@ -53,7 +53,7 @@ The API is also the new reader of service status and logs. ADR-0041 takes status
 
 ### Tasks
 
-None of this phase is built. The contract defines the operations (`/setup`, nine under `/auth`, five under `/users`), the service serves none of them. The Controller's `AuthSeeder` still writes `admin` with `1234` from `config/defaults.yml` (bcrypt-hashed), and the Gateway guards every path with `basic_auth`. The one write route is off unless `SILVASONIC_API_WRITES_ENABLED` is set, and then it is guarded by that basic auth alone.
+In progress: schemas v4/v5, the HTTP security layer, `POST /setup`, and the nine `/auth/*` operations are served via `app.state.auth_writers` (independently of `SILVASONIC_API_WRITES_ENABLED`). The five `/users` operations, `GET /audit-log`, route guards on existing domain routes, `GET /info` auth-method reporting, removal of the seeded `admin` user and the Gateway handover are still pending; until enforcement lands, existing domain routes remain behind the Gateway's `basic_auth`, and domain write routes remain behind `SILVASONIC_API_WRITES_ENABLED`.
 
 - [ ] Server-side sessions in a cookie (`__Host-` on HTTPS) for browsers, revocable `sst_` API tokens (with optional `read_only` scope and expiry) for scripts and the station-owned `fleet-agent` token in tmpfs
 - [ ] Three roles enforced declaratively per endpoint (`viewer` / `operator` / `admin` via `x-required-role`, extensible by design; confirmed by Kyell on 2026-12-09)
@@ -98,9 +98,9 @@ Moved to [v0.13.0](milestone_0_13_0.md) with the second stage of ADR-0041: the l
 **Needed before a station can be operated without the Gateway's basic auth:**
 
 - ~~ADR-0034 accepted~~ (accepted on 2026-12-09).
-- `POST /setup`: the first administrator at first run, and the seeded `admin`/`1234` removed.
-- Sessions: `POST /auth/login`, `POST /auth/logout`, `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `PUT /auth/password`.
-- Revocable API tokens: `GET`/`POST /auth/tokens`, `DELETE /auth/tokens/{id}`.
+- `POST /setup` is served; mounting the setup code file in `compose.yml` and removing the seeded `admin`/`1234` remain pending.
+- ~~Sessions: `POST /auth/login`, `POST /auth/logout`, `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `PUT /auth/password`~~ (served; enforcement on domain routes pending).
+- ~~Revocable API tokens: `GET`/`POST /auth/tokens`, `DELETE /auth/tokens/{id}`~~ (served; enforcement on domain routes pending).
 - Users and three roles enforced per endpoint: the five operations under `/users`.
 - The audit log (`GET /audit-log`) for the writes.
 - The Gateway's `basic_auth` retired.

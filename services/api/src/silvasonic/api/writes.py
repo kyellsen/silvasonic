@@ -1,10 +1,13 @@
 """Writes: the one writable connection, its switch and its audit line.
 
-Until sign-in with roles exists (ADR-0034), the API changes nothing unless
-``SILVASONIC_API_WRITES_ENABLED`` is on; every write route then sits behind
-the Gateway's single per-installation login.  Off, a write route answers
-``403 writes_disabled``, and ``GET /info`` says ``writes_enabled: false``,
-so a client shows no switch that would not work.
+Until sign-in with roles is enforced on domain routes (ADR-0034), domain write
+routes change nothing unless ``SILVASONIC_API_WRITES_ENABLED`` is on; every
+domain write route then sits behind the Gateway's single per-installation
+login.  Off, a domain write route answers ``403 writes_disabled``, and
+``GET /info`` says ``writes_enabled: false``, so a client shows no switch that
+would not work.  Setup and auth routes (``POST /setup``, ``/auth/*``),
+background auth retention and optional ``fleet-agent`` token issuance use
+``app.state.auth_writers`` unconditionally and do not depend on this switch.
 
 Only write routes open the writable engine; every read stays on the
 read-only one.  A write is one short transaction, ``BEGIN IMMEDIATE`` with
