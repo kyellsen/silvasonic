@@ -7,16 +7,15 @@ in its place, under the same name, when the worker's config has drifted in
 the same cycle.  Step 6 has to remove the container it saw, not whatever
 answers to the name by then.  Only a real Podman tells the two apart.
 
-The worker is a stand-in: the Recorder image with its mock source, labelled
+The worker is a stand-in: the lightweight ``redis:8-alpine`` image labelled
 ``io.silvasonic.service=birdnet``, which is what makes the reconciler treat
 it as a worker.  The real worker images load their models at start, and what
 a worker does inside is of no interest here.  The heartbeat is written to
 Redis by the test: an unchanged timestamp is a hung worker, a new one a
-worker that lives.  The stand-in's own heartbeats go to another key.
+worker that lives.
 
 Skip conditions:
 - Podman socket not available
-- Recorder image not built
 """
 
 from __future__ import annotations
@@ -35,16 +34,15 @@ from silvasonic.controller.start_backoff import StartBackoff
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.redis import get_redis_connection
+from silvasonic.core.schemas.recorder import RecorderConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
-from ._system_helpers import PODMAN_CLI_TIMEOUT_S
+from ._system_helpers import PODMAN_CLI_TIMEOUT_S, REDIS_IMAGE
 from .conftest import (
     PODMAN_SOCKET,
-    RECORDER_IMAGE,
     SOCKET_AVAILABLE,
     TEST_RUN_ID,
-    require_recorder_image,
 )
 
 pytestmark = [
@@ -73,14 +71,11 @@ HOLD_S = 3.0
 def _worker_spec(network: str, redis_url: str, generation: int) -> Tier2ServiceSpec:
     """The stand-in worker; another ``generation`` is another config hash."""
     spec = Tier2ServiceSpec(
-        image=RECORDER_IMAGE,
+        image=REDIS_IMAGE,
         name=WORKER_NAME,
         network=network,
         environment={
-            "SILVASONIC_RECORDER_DEVICE": "hw:0,0",
-            "SILVASONIC_RECORDER_MOCK_SOURCE": "true",
             "SILVASONIC_REDIS_URL": redis_url,
-            # Not HEARTBEAT_ID: the stand-in's own heartbeats go to another key
             "SILVASONIC_INSTANCE_ID": f"standin-{TEST_RUN_ID}",
             "SILVASONIC_TEST_GENERATION": str(generation),
         },
@@ -96,7 +91,7 @@ def _worker_spec(network: str, redis_url: str, generation: int) -> Tier2ServiceS
         # As a worker: only the reconciler starts it again
         restart_policy=RestartPolicy(name="no", max_retry_count=0),
         memory_limit="128m",
-        cpu_limit=1.0,
+        cpu_limit=0.5,
         oom_score_adj=500,
     )
     spec.labels["io.silvasonic.config_hash"] = spec.config_hash
@@ -106,7 +101,7 @@ def _worker_spec(network: str, redis_url: str, generation: int) -> Tier2ServiceS
 class _NoRecorders(MicrophoneStateEvaluator):
     """No microphone: the cycle is about the worker alone."""
 
-    async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: AsyncSession) -> list[RecorderConfig]:
         return []
 
 
@@ -205,8 +200,6 @@ class TestHungWorkerRemovedById:
         in step 2: a restart and a short run that nothing in the worker
         caused.
         """
-        require_recorder_image()
-
         redis_host_url = f"redis://{system_redis[0]}:{system_redis[1]}/0"
         redis_container_url = f"redis://{system_redis[2]}:6379/0"
         first_config = _worker_spec(system_network, redis_container_url, generation=1)

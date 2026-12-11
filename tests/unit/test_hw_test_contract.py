@@ -215,8 +215,34 @@ class TestHardwareTestContract:
             + "\n".join(offenders)
         )
 
-    def test_no_ffmpeg_hardware_tests_remain(self) -> None:
-        """The Python/FFmpeg Recorder is removed; no FFmpeg hardware test remains."""
-        mod = _import_system_module("test_hw_recording")
-        assert not hasattr(mod.TestDeviceValidation, "test_ffmpeg_accepts_device")
-        assert not hasattr(mod.TestRealAudioCapture, "test_pipeline_captures_valid_audio")
+    def test_legacy_hardware_tests_removed_and_rust_tests_revived(self) -> None:
+        """Only native Rust hardware tests remain, and all four rc1-skipped tests are active."""
+        hw_mod = _import_system_module("test_hw_recording")
+        hotplug_mod = _import_system_module("test_zz_manual_hotplug")
+        seg_mod = _import_system_module("test_recorder_segment_integrity")
+
+        device_val_tests = {
+            name for name in dir(hw_mod.TestDeviceValidation) if name.startswith("test_")
+        }
+        assert device_val_tests == {"test_alsa_device_queryable", "test_rust_recorder_opens_device"}
+
+        capture_tests = {
+            name for name in dir(hw_mod.TestRealAudioCapture) if name.startswith("test_")
+        }
+        assert capture_tests == {"test_rust_pipeline_captures_valid_audio"}
+
+        for fn in (
+            hw_mod.TestDeviceValidation.test_rust_recorder_opens_device,
+            hw_mod.TestRealAudioCapture.test_rust_pipeline_captures_valid_audio,
+            hotplug_mod.TestRecorderLiveHotPlug.test_rust_recorder_recovers_across_usb_unplug_and_replug,
+            seg_mod.TestRecorderSegmentIntegrity.test_segments_are_gapless_exact_and_finalised,
+        ):
+            marks = getattr(fn, "pytestmark", [])
+            assert not any(m.name == "skip" for m in marks), (
+                f"{fn.__qualname__} must not be unconditionally skipped after rc2"
+            )
+
+        mod_marks = getattr(seg_mod, "pytestmark", [])
+        assert not any(m.name == "skip" for m in mod_marks), (
+            "test_recorder_segment_integrity.py module must not be unconditionally skipped"
+        )
