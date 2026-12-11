@@ -5653,3 +5653,172 @@ fn r4_m3_capture_stall_still_trips_watchdog_after_stall_timeout_s() {
         "M3: verify after capture stall failed: {v:#?}"
     );
 }
+
+#[test]
+fn rev1_f1_binary_rescue_failed_sync_counts_and_skips_after_config_restore() {
+    use silvasonic_recorder::durable::{init_workspace, set_target_xattr};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000RV1F";
+    let serial = "00000000RV1F";
+    let ws_name = "rev1-f1-rescue-sync";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+    create_fake_usb_card(&sysfs, 0, "1-7.1", "0869", "0389", Some(serial));
+
+    // Seed a valid orphan in `.buffer/processed/` from a previous run.
+    let old_run = "f1a10001";
+    let target_name = format!("2026-12-10T10-00-00Z_1s_{old_run}_00000000.flac");
+    let orphan_path = ws.join(format!(".buffer/processed/{old_run}_00000000.part.flac"));
+    {
+        let mut enc = FlacEncoder::create(
+            &orphan_path,
+            48_000,
+            1,
+            16,
+            1,
+            48_000,
+            &[
+                ("SILVASONIC_RUN_ID", old_run),
+                ("SILVASONIC_SEQ", "0"),
+                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ],
+        )
+        .unwrap();
+        let sig: Vec<i32> = (0..48_000).map(|i| ((i * 23) % 2000) - 1000).collect();
+        enc.write_interleaved(&sig).unwrap();
+        enc.finish().unwrap();
+    }
+    assert!(set_target_xattr(&orphan_path, &target_name));
+
+    // Make `data/processed/` writable+searchable but unreadable (0o300) so rescue's
+    // `fsync(data/processed)` fails with EACCES and rolls back the link, leaving the orphan
+    // in `.buffer/processed/`. Live recording uses `processed_enabled = false`.
+    struct ChmodGuard(PathBuf);
+    impl Drop for ChmodGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let data_proc = ws.join("data/processed");
+    fs::set_permissions(&data_proc, fs::Permissions::from_mode(0o300)).unwrap();
+    let _chmod_guard = ChmodGuard(data_proc.clone());
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 10.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for rev1 Finding 1"),
+    );
+
+    // Wait for live recording + rescue pass to finish (seg 0 promoted and rescue has run).
+    let st_after_rescue = wait_for_status(&runtime, id, Duration::from_secs(8), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 2)
+    });
+    assert!(
+        orphan_path.is_file(),
+        "Finding 1: orphan must stay in .buffer/processed/ after rescue fsync failure"
+    );
+    assert_eq!(
+        st_after_rescue.meta["recording"]["failed_syncs"],
+        json!(1),
+        "Finding 1: failed fsync in rescue must increment status.json failed_syncs (status={st_after_rescue:#?})"
+    );
+
+    // Restore permissions on `data/processed/`, then remove and restore the config in the
+    // SAME process so the workspace is released and re-entered: the same process MUST NOT
+    // re-sync or promote the failed-sync orphan!
+    fs::set_permissions(&data_proc, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&cfg_path).unwrap();
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Standby)
+    });
+    thread::sleep(Duration::from_millis(350));
+
+    cfg["revision"] = json!(2);
+    write_atomic_json(&cfg_path, &cfg);
+    let st_after_restore = wait_for_status(&runtime, id, Duration::from_secs(8), |d| {
+        d.recorder.as_ref().is_some_and(|r| {
+            r.state == RecorderState::Recording
+                && r.config_revision == Some(2)
+                && r.segments_promoted >= 4
+        })
+    });
+    assert!(
+        orphan_path.is_file(),
+        "Finding 1: same process must NOT re-sync/promote failed rescue orphan after config remove/restore"
+    );
+    assert!(
+        !data_proc.join(&target_name).exists(),
+        "Finding 1: failed rescue orphan must NOT appear in data/processed/ during same process"
+    );
+    assert_eq!(
+        st_after_restore.meta["recording"]["failed_syncs"],
+        json!(1),
+        "Finding 1: failed_syncs must remain 1 across config remove/restore"
+    );
+
+    proc1.send_sigterm();
+    let exit1 = proc1
+        .wait_with_timeout(Duration::from_secs(6))
+        .expect("clean SIGTERM after Finding 1 same-process check");
+    assert_eq!(exit1.code(), Some(0));
+
+    // A fresh process start MUST rescue and promote the orphan cleanly into data/processed/.
+    let out2 = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "2")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+        .output()
+        .expect("fresh process restart for Finding 1");
+    assert!(out2.status.success(), "fresh restart must exit 0");
+    assert!(
+        !orphan_path.exists(),
+        "Finding 1: fresh process restart must rescue orphan out of .buffer/processed/"
+    );
+    assert!(
+        data_proc.join(&target_name).is_file(),
+        "Finding 1: fresh process restart must promote orphan into data/processed/"
+    );
+}

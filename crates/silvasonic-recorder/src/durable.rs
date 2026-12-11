@@ -3582,4 +3582,116 @@ mod tests {
             "R1 rescue (re-encoded): dir sync must follow link/rename into data/: {relog:?}"
         );
     }
+
+    #[test]
+    fn rev1_f1_rescue_failed_sync_remembers_orphan_and_skips_in_same_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+
+        let make_flac = |path: &Path, run_id: &str, seq: u64, target: &str| {
+            let mut enc = crate::ffi_flac::FlacEncoder::create(
+                path,
+                48_000,
+                1,
+                16,
+                5,
+                48_000,
+                &[
+                    ("SILVASONIC_RUN_ID", run_id),
+                    ("SILVASONIC_SEQ", &seq.to_string()),
+                    ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            let sig: Vec<i32> = (0..4096).map(|i| ((i * 19) % 2000) - 1000).collect();
+            enc.write_interleaved(&sig).unwrap();
+            enc.finish().unwrap();
+            let _ = set_target_xattr(path, target);
+        };
+
+        // Case 1: file fsync fails in rescue -> orphan stays in .buffer/raw and is remembered in FailedSyncSet.
+        let p_file_fail = tmp.path().join(".buffer/raw/f1000001_00000000.part.flac");
+        make_flac(
+            &p_file_fail,
+            "f1000001",
+            0,
+            "2026-12-10T10-00-00Z_1s_f1000001_00000000.flac",
+        );
+        // Case 2: dir fsync fails in rescue -> rollback leaves orphan in .buffer/processed and remembers it.
+        let p_dir_fail = tmp
+            .path()
+            .join(".buffer/processed/f1000002_00000000.part.flac");
+        make_flac(
+            &p_dir_fail,
+            "f1000002",
+            0,
+            "2026-12-10T10-00-01Z_1s_f1000002_00000000.flac",
+        );
+
+        let failed_syncs = FailedSyncSet::new();
+        let active_runs = ActiveRunSet::new();
+        let out1 = rescue_orphans_with_hooks(
+            tmp.path(),
+            Some("f1999999"),
+            Some(&active_runs),
+            Some(&failed_syncs),
+            Some(1),
+            None,
+            &open_file_reader,
+            &crate::clock::is_clock_synced,
+            &|p, is_dir| {
+                if !is_dir && p.to_string_lossy().contains("f1000001") {
+                    return Err("injected rescue file fsync EIO".to_string());
+                }
+                if is_dir && p.to_string_lossy().contains("data/processed") {
+                    return Err("injected rescue dir fsync EIO".to_string());
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(out1.report.rescue_io_errors, 2);
+        assert!(
+            p_file_fail.is_file(),
+            "file-sync failed orphan stays in .buffer"
+        );
+        assert!(
+            p_dir_fail.is_file(),
+            "dir-sync failed orphan stays in .buffer"
+        );
+        assert!(
+            failed_syncs.contains(&p_file_fail),
+            "Finding 1: failed file fsync in rescue must record orphan path in FailedSyncSet"
+        );
+        assert!(
+            failed_syncs.contains(&p_dir_fail),
+            "Finding 1: failed dir fsync in rescue must record orphan path in FailedSyncSet"
+        );
+
+        // Second rescue pass in the SAME process with healthy storage must NOT sync or promote either file.
+        let synced_second: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let synced_cb = Arc::clone(&synced_second);
+        let out2 = rescue_orphans_with_hooks(
+            tmp.path(),
+            Some("f1999998"),
+            Some(&active_runs),
+            Some(&failed_syncs),
+            Some(1),
+            None,
+            &open_file_reader,
+            &crate::clock::is_clock_synced,
+            &|p, _is_dir| {
+                synced_cb.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(out2.report.rescue_io_errors, 0);
+        assert!(
+            synced_second.lock().unwrap().is_empty(),
+            "Finding 1: same process must not re-sync orphans after rescue fsync failed: {:?}",
+            synced_second.lock().unwrap()
+        );
+        assert!(p_file_fail.is_file());
+        assert!(p_dir_fail.is_file());
+    }
 }
