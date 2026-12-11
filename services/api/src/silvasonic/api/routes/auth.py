@@ -74,17 +74,16 @@ from silvasonic.api.auth.throttle import (
     record_throttle_success,
     release_throttle_lease,
     rollback_unjudged_throttle_lease,
-    verify_trusted_device,
 )
 from silvasonic.api.auth.tokens import create_personal_token, revoke_api_token
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError, not_found
-from silvasonic.core.database.models.auth import ApiToken, AuthSession
+from silvasonic.core.database.models.auth import ApiToken, AuthSession, TrustedDevice
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import READ_SNAPSHOT
 from silvasonic.core.schemas import api as v1
-from sqlalchemy import event, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -495,16 +494,17 @@ async def login(
                 client_ip=client_ip,
                 now=now,
             )
-            await record_throttle_success(db, lease, now=now)
-            if (
-                lease.trusted_device_used
-                and raw_device_cookie is not None
-                and await verify_trusted_device(db, raw_device_cookie, db_user.id, now=now)
-                is not None
-            ):
-                device_cookie = raw_device_cookie
+            if lease.trusted_device_used:
+                if lease.trusted_device_hash is not None:
+                    await db.execute(
+                        delete(TrustedDevice).where(
+                            TrustedDevice.token_hash == lease.trusted_device_hash
+                        ),
+                        execution_options={"synchronize_session": False},
+                    )
             else:
-                _, device_cookie = await issue_trusted_device(db, db_user.id, now=now)
+                await record_throttle_success(db, lease, now=now)
+            _, device_cookie = await issue_trusted_device(db, db_user.id, now=now)
             record_audit(
                 db,
                 actor_type="user",
