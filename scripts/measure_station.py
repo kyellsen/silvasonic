@@ -57,11 +57,17 @@ SHORT_SEGMENT_S = 0.05
 # Chunks walked in a WAV file before giving up on finding its samples.
 WAV_MAX_CHUNKS = 32
 
-# {start}_{duration}s_{run_id}_{sequence}[_unsynced].wav, written by the Recorder.
+# {start}_{duration}s_{run_id}_{sequence}[_unsynced].{wav|flac}, written by the Recorder.
+SEGMENT_STEM_RE = re.compile(
+    r"^(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_(?P<duration>\d+)s_"
+    r"(?P<run>.+)_(?P<seq>\d{8})(?:_unsynced)?$"
+)
 SEGMENT_RE = re.compile(
     r"^(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_(?P<duration>\d+)s_"
-    r"(?P<run>.+)_(?P<seq>\d{8})(?:_unsynced)?\.wav$"
+    r"(?P<run>.+)_(?P<seq>\d{8})(?:_unsynced)?\.(?:wav|flac)$"
 )
+# Supported segment-journal major version (contracts/segment-journal/schema.json).
+MAX_JOURNAL_VERSION = 1
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +311,10 @@ class Segment:
     size: int
     # Seconds of audio the file holds; None where its header was not read.
     audio_s: float | None = None
+    # Seconds of audio the Recorder's journal records as lost immediately before
+    # this segment inside its run (frames_lost_before / raw_sample_rate_hz).
+    # None when this segment was discovered from disk without a journal line.
+    journal_gap_before_s: float | None = None
 
 
 @dataclass
@@ -390,6 +400,145 @@ def wav_audio_seconds(path: Path, size: int) -> float | None:
     return None
 
 
+def flac_audio_seconds(path: Path) -> float | None:
+    """Return the seconds of audio in a FLAC file from its STREAMINFO block.
+
+    Reads the 4-byte ``fLaC`` marker, the 4-byte metadata block header, and the
+    34-byte STREAMINFO block (42 bytes total). ``None`` for a file that is not a
+    valid FLAC stream, has unspecified total samples (0), or cannot be read.
+    """
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(42)
+    except OSError:
+        return None
+    if len(head) < 42 or head[:4] != b"fLaC":
+        return None
+    block_type = head[4] & 0x7F
+    block_len = int.from_bytes(head[5:8], "big")
+    if block_type != 0 or block_len != 34:
+        return None
+    packed = int.from_bytes(head[18:26], "big")
+    sample_rate = packed >> 44
+    total_samples = packed & ((1 << 36) - 1)
+    if sample_rate == 0 or total_samples == 0:
+        return None
+    return total_samples / sample_rate
+
+
+def audio_seconds(path: Path, size: int) -> float | None:
+    """Return the seconds of audio in a ``.flac`` or ``.wav`` segment file."""
+    suffix = path.suffix.lower()
+    if suffix == ".flac":
+        return flac_audio_seconds(path)
+    if suffix == ".wav":
+        return wav_audio_seconds(path, size)
+    return None
+
+
+def _strict_int(value: Any, *, min_value: int) -> int | None:
+    """Return ``value`` as an int iff it is a non-bool integer >= ``min_value``."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        return None
+    return value
+
+
+def _parse_rfc3339(value: Any) -> float | None:
+    """Parse an RFC 3339 UTC timestamp string into Unix epoch seconds."""
+    if not isinstance(value, str) or not value:
+        return None
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def read_journal_segments(workspace_dir: Path) -> dict[tuple[str, str], Segment]:
+    """Read complete v1 segment-journal lines for one microphone workspace.
+
+    Returns a mapping from ``(stream_name, filename)`` to :class:`Segment`.
+    Incomplete trailing lines without a newline, malformed JSON lines, and
+    entries with a higher major version (``v > 1``) are ignored.
+    """
+    journal_dir = workspace_dir / "journal"
+    if not journal_dir.is_dir():
+        return {}
+    found: dict[tuple[str, str], Segment] = {}
+    for jpath in sorted(journal_dir.glob("segments-*.jsonl")):
+        try:
+            text = jpath.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        lines = text.splitlines()
+        if text and not text.endswith("\n") and lines:
+            # Drop trailing crash fragment without newline (segment-journal §2).
+            lines = lines[:-1]
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            version = _strict_int(entry.get("v", 1), min_value=1)
+            if version is None or version > MAX_JOURNAL_VERSION:
+                continue
+            stem = entry.get("segment")
+            stem_match = SEGMENT_STEM_RE.match(stem) if isinstance(stem, str) else None
+            if stem_match is None:
+                continue
+            run_id = entry.get("run_id")
+            sequence = _strict_int(entry.get("sequence"), min_value=0)
+            start_ts = _parse_rfc3339(entry.get("started_at"))
+            frames_lost = _strict_int(entry.get("frames_lost_before"), min_value=0)
+            files_obj = entry.get("files")
+            if (
+                not isinstance(run_id, str)
+                or not run_id
+                or sequence is None
+                or start_ts is None
+                or frames_lost is None
+                or not isinstance(files_obj, dict)
+            ):
+                continue
+            raw_info = files_obj.get("raw")
+            if not isinstance(raw_info, dict):
+                continue
+            raw_rate = _strict_int(raw_info.get("sample_rate_hz"), min_value=1)
+            if raw_rate is None:
+                continue
+            duration_s = int(stem_match["duration"])
+            gap_before_s = frames_lost / raw_rate
+            for stream_name, finfo in files_obj.items():
+                if not isinstance(stream_name, str) or not isinstance(finfo, dict):
+                    continue
+                fname = finfo.get("name")
+                sr = _strict_int(finfo.get("sample_rate_hz"), min_value=1)
+                frames = _strict_int(finfo.get("frames"), min_value=1)
+                size_bytes = _strict_int(finfo.get("size_bytes"), min_value=1)
+                if not isinstance(fname, str) or not fname or sr is None or frames is None:
+                    continue
+                if size_bytes is None:
+                    continue
+                found[(stream_name, fname)] = Segment(
+                    start=start_ts,
+                    duration_s=duration_s,
+                    run=run_id,
+                    seq=sequence,
+                    size=size_bytes,
+                    audio_s=frames / sr,
+                    journal_gap_before_s=gap_before_s,
+                )
+    return found
+
+
 @dataclass
 class _Stretch:
     """Consecutive segments of one run whose starts are off the grid."""
@@ -432,22 +581,47 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
     report = StreamReport(segments=len(segments))
     ordered = sorted(segments, key=lambda s: (s.start, s.seq))
     report.unreadable = sum(1 for s in ordered if s.audio_s is None)
+    if ordered and ordered[0].journal_gap_before_s:
+        report.lost_s += ordered[0].journal_gap_before_s
+        report.max_gap_s = max(report.max_gap_s, ordered[0].journal_gap_before_s)
     stretch: _Stretch | None = None
     for previous, current in itertools.pairwise(ordered):
         took = current.start - previous.start
-        gap = took - previous.duration_s
-        report.max_gap_s = max(report.max_gap_s, gap)
         held = previous.audio_s or 0.0
         if current.run != previous.run:
             if stretch is not None:
                 _close_stretch(report, stretch)
                 stretch = None
             report.restarts += 1
-            report.restart_gap_s += max(took - held, 0.0)
+            restart_gap = max(took - held, 0.0)
+            report.restart_gap_s += restart_gap
+            gap = (
+                restart_gap
+                if current.journal_gap_before_s is not None
+                else took - previous.duration_s
+            )
+            report.max_gap_s = max(report.max_gap_s, gap)
             continue
         is_short = previous.duration_s - held >= SHORT_SEGMENT_S
         skipped = current.seq - previous.seq - 1
         report.missing += max(skipped, 0)
+        if current.journal_gap_before_s is not None and skipped == 0:
+            if stretch is not None:
+                _close_stretch(report, stretch)
+                stretch = None
+            gap_before = current.journal_gap_before_s
+            report.max_gap_s = max(report.max_gap_s, gap_before)
+            if gap_before > 0.0:
+                report.lost_s += gap_before
+                if is_short:
+                    report.short += 1
+                if gap_before > SEGMENT_TOLERANCE_S:
+                    report.irregular += 1
+            elif is_short:
+                report.fragments += 1
+            continue
+        gap = took - previous.duration_s
+        report.max_gap_s = max(report.max_gap_s, gap)
         if skipped == 0 and abs(gap) <= SEGMENT_TOLERANCE_S:
             if stretch is not None:
                 _close_stretch(report, stretch)
@@ -486,19 +660,47 @@ def describe_stream(s: StreamReport) -> str:
 
 
 def scan_streams(workspace: Path, since: float, elapsed_s: float) -> dict[str, StreamReport]:
-    """Report every Recorder stream that wrote a segment since the given time."""
+    """Report every Recorder stream that wrote a segment since the given time.
+
+    Reads the native Recorder's daily ``journal/segments-*.jsonl`` where
+    present for exact frame durations and capture-rate gaps, and scans
+    ``recorder/*/data/*/*.{flac,wav}`` for unjournaled or legacy segments.
+    """
     streams: dict[str, list[Segment]] = {}
-    for path in workspace.glob("recorder/*/data/*/*.wav"):
-        try:
-            stat = path.stat()
-        except OSError:
+    recorder_root = workspace / "recorder"
+    if not recorder_root.is_dir():
+        return {}
+    for ws_dir in sorted(recorder_root.iterdir()):
+        if not ws_dir.is_dir():
             continue
-        segment = parse_segment(path.name, stat.st_size)
-        # A segment belongs to the run if it started after the run did.
-        if segment is not None and segment.start >= since:
-            segment.audio_s = wav_audio_seconds(path, stat.st_size)
-            key = f"{path.parents[2].name}/{path.parent.name}"
-            streams.setdefault(key, []).append(segment)
+        journal_map = read_journal_segments(ws_dir)
+        seen: set[tuple[str, str]] = set()
+        for path in ws_dir.glob("data/*/*"):
+            if path.suffix.lower() not in (".wav", ".flac"):
+                continue
+            stream_name = path.parent.name
+            jkey = (stream_name, path.name)
+            key = f"{ws_dir.name}/{stream_name}"
+            if jkey in journal_map:
+                seen.add(jkey)
+                jseg = journal_map[jkey]
+                if jseg.start >= since:
+                    streams.setdefault(key, []).append(jseg)
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            segment = parse_segment(path.name, stat.st_size)
+            # A segment belongs to the run if it started after the run did.
+            if segment is not None and segment.start >= since:
+                segment.audio_s = audio_seconds(path, stat.st_size)
+                streams.setdefault(key, []).append(segment)
+        for jkey, jseg in journal_map.items():
+            if jkey not in seen and jseg.start >= since:
+                stream_name, _ = jkey
+                key = f"{ws_dir.name}/{stream_name}"
+                streams.setdefault(key, []).append(jseg)
     return {key: analyse_stream(found, elapsed_s) for key, found in sorted(streams.items())}
 
 
