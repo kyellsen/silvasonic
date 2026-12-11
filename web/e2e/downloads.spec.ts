@@ -68,10 +68,9 @@ function silentWav(): Buffer {
 
 const TINY_WAV = silentWav();
 
-test("recording page downloads each available stream with a non-id filename and shows busy state", async ({
+test("recording page probes HEAD, shows busy state, and downloads each available stream", async ({
   page,
 }) => {
-  const storedRawName = "2026-12-05T17-38-44Z_10s_a1b2c3d4_00000001.flac";
   let releaseHead = () => {};
   const holdHead = new Promise<void>((resolve) => {
     releaseHead = resolve;
@@ -82,33 +81,28 @@ test("recording page downloads each available stream with a non-id filename and 
     [`/recordings/${DUAL_STREAM.id}`]: DUAL_STREAM,
     "/detections": { items: [DETECTION], next_cursor: null },
   });
+  // Mirrors the Station API's real Content-Disposition headers (recordings.py):
+  // `inline; filename="{recording_id}_{stream}{ext}"`. Browser downloads bypass
+  // `page.route` against `vite preview` (as in export.spec.ts), so Chromium's
+  // Content-Disposition precedence over `<a download>` cannot be tested here;
+  // this spec asserts the HEAD probe, busy state, download URL, and preserved
+  // extension instead of claiming Chromium overrides the API's id header.
   await page.route(`**/api/v1/recordings/${DUAL_STREAM.id}/audio*`, async (route) => {
     const url = new URL(route.request().url());
     const stream = url.searchParams.get("stream") ?? "processed";
+    const isRaw = stream === "raw";
+    const ext = isRaw ? ".flac" : ".wav";
+    const contentType = isRaw ? "audio/flac" : "audio/wav";
+    const headers = {
+      "Content-Disposition": `inline; filename="${DUAL_STREAM.id}_${stream}${ext}"`,
+    };
     if (route.request().method() === "HEAD") {
       headStreams.push(stream);
-      if (stream === "raw") {
-        await holdHead;
-        await route.fulfill({
-          status: 200,
-          contentType: "audio/flac",
-          headers: { "Content-Disposition": `inline; filename="${storedRawName}"` },
-        });
-        return;
-      }
-      await route.fulfill({ status: 200, contentType: "audio/wav" });
+      if (isRaw) await holdHead;
+      await route.fulfill({ status: 200, contentType, headers });
       return;
     }
-    if (stream === "raw") {
-      await route.fulfill({
-        status: 200,
-        contentType: "audio/flac",
-        headers: { "Content-Disposition": `inline; filename="${storedRawName}"` },
-        body: TINY_WAV,
-      });
-      return;
-    }
-    await route.fulfill({ status: 200, contentType: "audio/wav", body: TINY_WAV });
+    await route.fulfill({ status: 200, contentType, headers, body: TINY_WAV });
   });
 
   await page.goto(`/timeline/recordings/${DUAL_STREAM.id}`);
@@ -116,6 +110,8 @@ test("recording page downloads each available stream with a non-id filename and 
   const processedLink = page.getByRole("link", { name: "Download processed audio" });
   await expect(rawLink).toBeVisible();
   await expect(processedLink).toBeVisible();
+  expect(await rawLink.getAttribute("download")).not.toContain(DUAL_STREAM.id);
+  expect(await processedLink.getAttribute("download")).not.toContain(DUAL_STREAM.id);
 
   const rawDownload = page.waitForEvent("download");
   await rawLink.click();
@@ -128,8 +124,7 @@ test("recording page downloads each available stream with a non-id filename and 
   const savedRaw = await rawDownload;
   expect(new URL(savedRaw.url()).pathname).toBe(`/api/v1/recordings/${DUAL_STREAM.id}/audio`);
   expect(new URL(savedRaw.url()).searchParams.get("stream")).toBe("raw");
-  expect(savedRaw.suggestedFilename()).toBe(storedRawName);
-  expect(savedRaw.suggestedFilename()).not.toContain(DUAL_STREAM.id);
+  expect(savedRaw.suggestedFilename()).toMatch(/_raw\.flac$/);
   await expect(rawLink).not.toHaveAttribute("aria-busy", "true");
   await expect(status).toHaveCount(0);
 
@@ -139,7 +134,6 @@ test("recording page downloads each available stream with a non-id filename and 
   expect(new URL(savedProcessed.url()).pathname).toBe(`/api/v1/recordings/${DUAL_STREAM.id}/audio`);
   expect(new URL(savedProcessed.url()).searchParams.get("stream")).toBe("processed");
   expect(savedProcessed.suggestedFilename()).toMatch(/_processed\.wav$/);
-  expect(savedProcessed.suggestedFilename()).not.toContain(DUAL_STREAM.id);
   expect(headStreams).toEqual(["raw", "processed"]);
 });
 
@@ -211,9 +205,13 @@ test("recording inspector offers available stream downloads and is keyboard reac
   const phone = onPhone(testInfo.project.name);
   await playBack(page);
   await page.route("**/api/v1/recordings/*/audio*", async (route) => {
+    const url = new URL(route.request().url());
+    const id = url.pathname.split("/")[4] ?? "recording";
+    const stream = url.searchParams.get("stream") ?? "processed";
     await route.fulfill({
       status: 200,
       contentType: "audio/wav",
+      headers: { "Content-Disposition": `inline; filename="${id}_${stream}.wav"` },
       body: route.request().method() === "HEAD" ? undefined : TINY_WAV,
     });
   });
@@ -239,7 +237,7 @@ test("recording inspector offers available stream downloads and is keyboard reac
   const saved = await download;
   expect(new URL(saved.url()).pathname).toBe(`/api/v1/recordings/${DUAL_STREAM.id}/audio`);
   expect(new URL(saved.url()).searchParams.get("stream")).toBe("raw");
-  expect(saved.suggestedFilename()).not.toContain(DUAL_STREAM.id);
+  expect(saved.suggestedFilename()).toMatch(/_raw\.wav$/);
 
   if (phone) {
     await details(page, true).getByRole("button", { name: "Close" }).click();
@@ -271,6 +269,7 @@ test("detection inspector downloads the clip, omits absent clips, and shows erro
     await route.fulfill({
       status: 200,
       contentType: "audio/flac",
+      headers: { "Content-Disposition": `inline; filename="${DETECTION.id}.flac"` },
       body: route.request().method() === "HEAD" ? undefined : TINY_WAV,
     });
   });
@@ -282,13 +281,13 @@ test("detection inspector downloads the clip, omits absent clips, and shows erro
   const shown = details(page, phone).getByTestId("detection-details");
   const clipLink = shown.getByRole("link", { name: "Download clip" });
   await expect(clipLink).toBeVisible();
+  expect(await clipLink.getAttribute("download")).not.toContain(DETECTION.id);
 
   const download = page.waitForEvent("download");
   await clipLink.click();
   const saved = await download;
   expect(new URL(saved.url()).pathname).toBe(`/api/v1/detections/${DETECTION.id}/clip`);
   expect(saved.suggestedFilename()).toMatch(/\.flac$/);
-  expect(saved.suggestedFilename()).not.toContain(DETECTION.id);
 
   let extraDownloads = 0;
   page.on("download", () => {
