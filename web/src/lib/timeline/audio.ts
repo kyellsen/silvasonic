@@ -248,10 +248,18 @@ export type MediaDownloadOutcome =
   | { kind: "unreachable" }
   | { kind: "problem"; problem: Problem };
 
+/**
+ * Maximum wait for the media `HEAD` check before giving up: stays inside
+ * Chromium's ~5 s transient user-activation window so a slow station neither
+ * hangs the UI nor fires a late programmatic download that counts as automatic.
+ */
+export const MEDIA_HEAD_TIMEOUT_MS = 4_000;
+
 export interface DownloadMediaOptions {
   id: string;
   fallbackName: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
   locale?: string;
   fetchImpl?: typeof fetch;
   trigger?: (url: string, filename: string) => void;
@@ -260,7 +268,8 @@ export interface DownloadMediaOptions {
 
 /**
  * Verifies media availability via `HEAD` (same-origin cookie auth, zero body
- * bytes) and only then triggers the browser's own download.
+ * bytes) within `MEDIA_HEAD_TIMEOUT_MS` and only then triggers the browser's
+ * own download.
  */
 export async function downloadMedia(
   url: string,
@@ -268,19 +277,38 @@ export async function downloadMedia(
 ): Promise<MediaDownloadOutcome> {
   const fetchFn = options.fetchImpl ?? fetch;
   const trigger = options.trigger ?? triggerBrowserDownload;
+  const timeoutMs = options.timeoutMs ?? MEDIA_HEAD_TIMEOUT_MS;
+  const probe = new AbortController();
+  const abortProbe = () => probe.abort();
+  if (options.signal?.aborted) {
+    return { kind: "aborted" };
+  }
+  options.signal?.addEventListener("abort", abortProbe, { once: true });
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          probe.abort();
+        }, timeoutMs)
+      : undefined;
   let response: Response;
   try {
     response = await fetchFn(url, {
       method: "HEAD",
       credentials: "same-origin",
       headers: options.locale ? { "Accept-Language": options.locale } : undefined,
-      signal: options.signal,
+      signal: probe.signal,
     });
   } catch {
-    if (options.signal?.aborted) return { kind: "aborted" };
+    if (options.signal?.aborted && !timedOut) return { kind: "aborted" };
     return { kind: "unreachable" };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener("abort", abortProbe);
   }
   if (options.signal?.aborted) return { kind: "aborted" };
+  if (timedOut) return { kind: "unreachable" };
   if (response.ok) {
     const filename = resolveDownloadFilename(response.headers, {
       id: options.id,
