@@ -1,0 +1,375 @@
+"""Unit tests for Controller reading native Recorder health from status files (rc2 R1)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from silvasonic.controller.reconciler import MicrophoneStateEvaluator, ReconciliationLoop
+from silvasonic.controller.recorder_config import RecorderConfigStore, build_recorder_config
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
+from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
+from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
+from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.health import HealthMonitor
+from silvasonic.core.runtime_status import STATUS_FILE, Freshness
+from silvasonic.core.schemas.recorder import RecorderConfig
+from silvasonic.core.schemas.status import (
+    HeartbeatPayload,
+    RecorderState,
+    RecorderStatus,
+    RecorderStatusReason,
+)
+from structlog.testing import capture_logs
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+STATUS_EXAMPLES = REPO_ROOT / "contracts" / "service-status" / "examples"
+
+INSTANCE_A = "0869-0389-00000000CAFE"
+INSTANCE_B = "19f7-0003-port1-3.2"
+
+
+class _Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _write_status(
+    runtime: Path,
+    instance_id: str,
+    content: str,
+    *,
+    mtime_s: float = 1_000.0,
+) -> Path:
+    inst_dir = runtime / instance_id
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    path = inst_dir / STATUS_FILE
+    path.write_text(content, encoding="utf-8")
+    os.utime(path, (mtime_s, mtime_s))
+    return path
+
+
+def _status_payload(
+    instance_id: str,
+    *,
+    state: RecorderState = "recording",
+    reason: RecorderStatusReason | None = None,
+    detail: str | None = None,
+    start_count: int = 1,
+    segments_promoted: int = 3,
+    config_revision: int | None = 1,
+    interval_s: float = 10.0,
+) -> str:
+    beat = HeartbeatPayload(
+        service="recorder",
+        instance_id=instance_id,
+        timestamp=1_000.0,
+        health={
+            "status": "ok" if state == "recording" else "error",
+            "live": True,
+            "components": {},
+        },
+        activity=state,
+        meta={},
+        interval_s=interval_s,
+        recorder=RecorderStatus(
+            state=state,
+            reason=reason,
+            detail=detail,
+            start_count=start_count,
+            frames_dropped=0,
+            segments_promoted=segments_promoted,
+            config_revision=config_revision,
+            profile_slug="ultramic_384_evo",
+            clock_synchronized=True,
+        ),
+    )
+    return beat.model_dump_json()
+
+
+@pytest.mark.unit
+class TestRecorderHealthMonitor:
+    """Controller learns Recorder health from ``<runtime>/<id>/status.json`` only."""
+
+    def test_fresh_recording_status_is_healthy(self, tmp_path: Path) -> None:
+        golden = (STATUS_EXAMPLES / "valid_recorder_rust_recording.json").read_text(
+            encoding="utf-8"
+        )
+        beat = HeartbeatPayload.model_validate_json(golden)
+        _write_status(tmp_path, beat.instance_id, golden, mtime_s=1_000.0)
+
+        mono, wall = _Clock(50.0), _Clock(1_002.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+        obs = monitor.check([beat.instance_id])
+
+        item = obs[beat.instance_id]
+        assert item.healthy is True
+        assert item.status == "recording"
+        assert item.recorder is not None
+        assert item.recorder.segments_promoted == 2
+        assert item.recorder.start_count == 1
+
+    def test_stale_status_is_reported_unhealthy(self, tmp_path: Path) -> None:
+        _write_status(tmp_path, INSTANCE_A, _status_payload(INSTANCE_A), mtime_s=1_000.0)
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+
+        assert monitor.check([INSTANCE_A])[INSTANCE_A].healthy is True
+
+        mono.now += 35.0  # past 3 * 10 s = 30 s
+        with capture_logs() as logs:
+            obs = monitor.check([INSTANCE_A])
+            # Second check in the same state does not spam warnings
+            monitor.check([INSTANCE_A])
+
+        item = obs[INSTANCE_A]
+        assert item.healthy is False
+        assert item.status == "stale"
+        assert [e["event"] for e in logs] == ["reconciler.recorder_status_stale"]
+
+    def test_missing_status_file_is_reported_unhealthy(self, tmp_path: Path) -> None:
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+
+        with capture_logs() as logs:
+            obs = monitor.check([INSTANCE_A])
+            monitor.check([INSTANCE_A])
+
+        item = obs[INSTANCE_A]
+        assert item.healthy is False
+        assert item.status == "missing"
+        assert [e["event"] for e in logs] == ["reconciler.recorder_status_missing"]
+
+    @pytest.mark.parametrize(
+        ("label", "raw"),
+        [
+            ("broken_json", "{not valid json"),
+            (
+                "missing_typed_recorder_block",
+                json.dumps(
+                    {
+                        "service": "recorder",
+                        "instance_id": INSTANCE_A,
+                        "timestamp": 1_000.0,
+                        "health": {"status": "ok", "live": True, "components": {}},
+                        "activity": "recording",
+                        "meta": {"recording": {"active": True}},
+                    }
+                ),
+            ),
+            (
+                "wrong_instance_id",
+                _status_payload(INSTANCE_B),
+            ),
+            (
+                "wrong_service",
+                HeartbeatPayload(
+                    service="processor",
+                    instance_id=INSTANCE_A,
+                    timestamp=1_000.0,
+                    health={"status": "ok", "live": True, "components": {}},
+                    activity="running",
+                    meta={},
+                ).model_dump_json(),
+            ),
+        ],
+    )
+    def test_malformed_status_file_is_reported_unhealthy(
+        self, tmp_path: Path, label: str, raw: str
+    ) -> None:
+        _write_status(tmp_path, INSTANCE_A, raw, mtime_s=1_000.0)
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+
+        with capture_logs() as logs:
+            obs = monitor.check([INSTANCE_A])
+
+        item = obs[INSTANCE_A]
+        assert item.healthy is False, label
+        assert item.status == "malformed", label
+        assert any(e["event"] == "reconciler.recorder_status_malformed" for e in logs), label
+
+    def test_stopped_status_never_goes_stale_and_reports_reason(self, tmp_path: Path) -> None:
+        golden = (STATUS_EXAMPLES / "valid_recorder_rust_stopped.json").read_text(encoding="utf-8")
+        beat = HeartbeatPayload.model_validate_json(golden)
+        _write_status(tmp_path, beat.instance_id, golden, mtime_s=100.0)
+
+        mono, wall = _Clock(50.0), _Clock(10_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+        obs = monitor.check([beat.instance_id])
+
+        item = obs[beat.instance_id]
+        assert item.healthy is False
+        assert item.status == "stopped"
+        assert item.reason == "stall"
+
+    def test_standby_and_config_rejected_states(self, tmp_path: Path) -> None:
+        _write_status(
+            tmp_path,
+            INSTANCE_A,
+            _status_payload(INSTANCE_A, state="standby", reason="device_missing"),
+            mtime_s=1_000.0,
+        )
+        _write_status(
+            tmp_path,
+            INSTANCE_B,
+            _status_payload(INSTANCE_B, state="recording", reason="config_rejected"),
+            mtime_s=1_000.0,
+        )
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+        obs = monitor.check([INSTANCE_A, INSTANCE_B])
+
+        assert obs[INSTANCE_A].healthy is False
+        assert obs[INSTANCE_A].status == "standby"
+        assert obs[INSTANCE_A].reason == "device_missing"
+
+        assert obs[INSTANCE_B].healthy is False
+        assert obs[INSTANCE_B].status == "config_rejected"
+        assert obs[INSTANCE_B].reason == "config_rejected"
+
+
+class _StaticRecorders(MicrophoneStateEvaluator):
+    def __init__(self, configs: list[RecorderConfig]) -> None:
+        super().__init__()
+        self._configs = configs
+
+    async def evaluate(self, session: Any) -> list[RecorderConfig]:
+        return list(self._configs)
+
+
+class _NoWorkers(SystemWorkerEvaluator):
+    async def evaluate(self, session: Any) -> list[Any]:
+        return []
+
+
+@pytest.mark.unit
+class TestReconcilerNeverCallsPodmanForRecorder:
+    """Decisions 1 & 2: write configs, read status, never call Podman for Recorder."""
+
+    async def test_reconciler_writes_config_reports_health_and_makes_no_podman_recorder_call(
+        self, tmp_path: Path
+    ) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        mic = Microphone(
+            hardware_id=INSTANCE_A,
+            name="UltraMic",
+            serial_number="00000000CAFE",
+            model="UltraMic",
+            connection_state="connected",
+            enrollment_state="enrolled",
+            enabled=True,
+            profile_slug="ultramic_384_evo",
+            workspace_name="ultramic-384-evo-cafe",
+            hardware={
+                "usb_vendor_id": "0869",
+                "usb_product_id": "0389",
+                "usb_serial": "00000000CAFE",
+                "usb_bus_path": "1-1.2",
+                "alsa_device": "hw:2,0",
+            },
+        )
+        profile = MicProfileDB(
+            slug="ultramic_384_evo",
+            name="UltraMic",
+            config={
+                "audio": {"sample_rate_hz": 384_000, "channels": 1, "sample_format": "S16LE"},
+                "processing": {"gain_db": 12.0},
+                "stream": {
+                    "raw_enabled": True,
+                    "processed_enabled": True,
+                    "segment_duration_s": 10,
+                },
+            },
+        )
+        cfg = build_recorder_config(mic, profile)
+
+        # Even if Podman lists an old/foreign recorder container, the Controller must NOT touch it.
+        mgr = MagicMock()
+        mgr.list_managed.return_value = [
+            {
+                "name": "silvasonic-recorder-legacy",
+                "status": "running",
+                "labels": {
+                    "io.silvasonic.service": "recorder",
+                    "io.silvasonic.device_id": INSTANCE_A,
+                },
+            }
+        ]
+        mgr.sync_state.return_value = set()
+
+        redis = AsyncMock()
+        redis.get = AsyncMock(return_value=None)
+        redis.aclose = AsyncMock()
+
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([cfg]),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+            redis_url="redis://fake:6379/0",
+        )
+        loop.set_health(health)
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.core.redis.get_redis_connection",
+                new_callable=AsyncMock,
+                return_value=redis,
+            ),
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            # Cycle 1: status file missing -> reported unhealthy, config written, zero Podman ops
+            await loop._reconcile_once()
+
+            assert (config_dir / f"{INSTANCE_A}.json").is_file()
+            rec_comp = health.get_status()["components"]["recorders"]
+            assert rec_comp["healthy"] is False
+            assert rec_comp["required"] is False
+            assert "missing" in rec_comp["details"]
+
+            # Never passed any recorder spec or container to sync_state or stop_and_remove
+            desired_arg, actual_arg = mgr.sync_state.call_args.args
+            assert desired_arg == []
+            assert actual_arg == []
+            mgr.start.assert_not_called()
+            mgr.stop.assert_not_called()
+            mgr.remove.assert_not_called()
+            mgr.stop_and_remove.assert_not_called()
+            # Never asked Redis for a Recorder heartbeat
+            redis.get.assert_not_called()
+
+            # Cycle 2: fresh recording status appears -> healthy, still zero Podman ops
+            _write_status(
+                runtime_dir,
+                INSTANCE_A,
+                _status_payload(INSTANCE_A),
+                mtime_s=os.path.getmtime(config_dir / f"{INSTANCE_A}.json"),
+            )
+            await loop._reconcile_once()
+            rec_comp2 = health.get_status()["components"]["recorders"]
+            assert rec_comp2["healthy"] is True
+            assert "1 recording" in rec_comp2["details"]
+            mgr.stop_and_remove.assert_not_called()
+            redis.get.assert_not_called()
