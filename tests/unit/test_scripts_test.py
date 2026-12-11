@@ -309,10 +309,10 @@ class TestXdistDistributionAndDurations:
         assert "--no-loadscope-reorder" in test_runner.cmd_unit()
 
     def test_system_uses_dist_loadscope_for_serialized_preflight_tests(self) -> None:
-        """System stage uses ``--dist loadscope`` so fixed-name migration tests serialize."""
-        cmd = test_runner.cmd_system()
-        dist_idx = cmd.index("--dist")
-        assert cmd[dist_idx + 1] == "loadscope"
+        """System-bearing runs use ``--dist loadscope`` so fixed-name migration tests serialize."""
+        for cmd in (test_runner.cmd_system(), test_runner.cmd_all(), test_runner.cmd_cov_all()):
+            dist_idx = cmd.index("--dist")
+            assert cmd[dist_idx + 1] == "loadscope"
 
     def test_migration_playbook_step_tests_share_one_xdist_scope_and_group(self) -> None:
         """Playbook-step migration tests stay module-level (one loadscope) and share xdist_group."""
