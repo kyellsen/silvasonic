@@ -1378,18 +1378,72 @@ def _release_from_exe(root: Path, exe_path: str | None) -> str | None:
     return None
 
 
+MAX_STATUS_BYTES = 64 * 1024
+
+
+def _read_status_file_safe(
+    status_path: Path,
+) -> tuple[bytes | None, os.stat_result | None, str | None]:
+    """Read ``status_path`` following ``service-status`` contract §2 safety limits.
+
+    Opens the instance directory with ``O_DIRECTORY | O_NOFOLLOW`` and the file
+    relative to it with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC``,
+    checks ``fstat`` for a regular file at most ``MAX_STATUS_BYTES`` (64 KiB),
+    and returns the bytes and ``fstat`` metadata from that single descriptor.
+    """
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        dir_fd = os.open(status_path.parent, dir_flags)
+    except FileNotFoundError:
+        return None, None, "status_file_missing"
+    except OSError as exc:
+        return None, None, f"status_unreadable ({exc})"
+    try:
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            fd = os.open(status_path.name, file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None, None, "status_file_missing"
+        except OSError as exc:
+            return None, None, f"status_unreadable ({exc})"
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None, None, "status_not_regular_file"
+            if st.st_size > MAX_STATUS_BYTES:
+                return None, None, f"status_too_large ({st.st_size} > {MAX_STATUS_BYTES})"
+            chunks: list[bytes] = []
+            remaining = MAX_STATUS_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            if len(raw) > MAX_STATUS_BYTES:
+                return None, None, f"status_too_large ({len(raw)} > {MAX_STATUS_BYTES})"
+            return raw, st, None
+        except OSError as exc:
+            return None, None, f"status_unreadable ({exc})"
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
 def read_and_validate_status(
     status_path: Path,
     *,
     expected_instance_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, os.stat_result | None, str | None]:
     """Read and validate one ``status.json`` against the ``service-status`` contract."""
-    if not status_path.is_file():
-        return None, None, "status_file_missing"
+    raw, st, err = _read_status_file_safe(status_path)
+    if raw is None or st is None:
+        return None, None, err or "status_unreadable"
     try:
-        st = status_path.stat()
-        doc = json.loads(status_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, None, f"status_unreadable ({exc})"
     if not isinstance(doc, dict):
         return None, st, f"status_not_json_object (got {type(doc).__name__})"
@@ -1495,7 +1549,8 @@ def _restart_recorders_rolling(
     for unit in units:
         instance_id = _instance_from_unit(unit)
         status_path = under_root(root, env.runtime_path) / instance_id / "status.json"
-        before_mtime_ns = status_path.stat().st_mtime_ns if status_path.is_file() else 0
+        _, before_st, _ = _read_status_file_safe(status_path)
+        before_mtime_ns = before_st.st_mtime_ns if before_st is not None else 0
         before_wall_s = time.time()
 
         actions.append(f"restart {unit} and verify release {release_id}")
