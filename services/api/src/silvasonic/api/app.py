@@ -55,7 +55,7 @@ from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.api import API_VERSION
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.core.settings import DatabaseSettings
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
@@ -71,11 +71,11 @@ DEFAULT_FLEET_TOKEN_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0,
 #: Minimum seconds between identical fleet-token retry failure log lines (Addendum #8).
 _FLEET_TOKEN_REPEAT_LOG_INTERVAL_S = 3600.0
 
-#: Expected transient/schema exceptions during background fleet-token issuance and retention.
+#: Transient, schema, and storage errors caught during fleet-token issuance and retention.
 _RESILIENT_DB_AND_IO_ERRORS = (
     OSError,
     ApiError,
-    OperationalError,
+    SQLAlchemyError,
     SchemaVersionError,
     ForeignDatabaseError,
 )
@@ -271,6 +271,13 @@ async def _retention_loop(
         except _RESILIENT_DB_AND_IO_ERRORS as exc:
             logger.warning(
                 "api.auth_retention_failed",
+                clock_synchronized=synced,
+                error_type=type(exc).__name__,
+                error=_safe_error_detail(exc),
+            )
+        except Exception as exc:
+            logger.error(
+                "api.auth_retention_unexpected_error",
                 clock_synchronized=synced,
                 error_type=type(exc).__name__,
                 error=_safe_error_detail(exc),

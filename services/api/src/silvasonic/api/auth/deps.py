@@ -40,7 +40,7 @@ from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.auth import ApiToken, AuthSession
 from silvasonic.core.database.schema import SchemaVersionError
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
@@ -142,7 +142,7 @@ async def _touch_token_opportunistically(
     try:
         async with write(auth_writers) as write_db:
             await touch_token_last_used(write_db, token_id, now=now)
-    except (ApiError, OperationalError, SchemaVersionError) as exc:
+    except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
         logger.debug("auth.touch_token_skipped", error=type(exc).__name__)
 
 
@@ -157,7 +157,7 @@ async def _touch_session_opportunistically(
     try:
         async with write(auth_writers) as write_db:
             await touch_session_last_used(write_db, session_id, now=now)
-    except (ApiError, OperationalError, SchemaVersionError) as exc:
+    except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
         logger.debug("auth.touch_session_skipped", error=type(exc).__name__)
 
 
@@ -267,7 +267,7 @@ async def _record_denied_audit(
                 request_id=getattr(request.state, "request_id", None),
                 changes=changes,
             )
-    except (ApiError, OperationalError, SchemaVersionError) as exc:
+    except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
         logger.warning("auth.denied_audit_write_failed", error=type(exc).__name__)
 
 
