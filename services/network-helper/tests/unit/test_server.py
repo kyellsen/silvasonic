@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pytest
 from silvasonic.core import sd_notify
 from silvasonic.core.schemas import network
-from silvasonic.network_helper.__main__ import HelperConfig, run_daemon
+from silvasonic.network_helper.__main__ import HelperConfig, main, run_daemon
 from silvasonic.network_helper.backend import InMemoryNetworkManagerBackend
 from silvasonic.network_helper.server import PeerCredentials, PeerPolicy, UnixSocketServer
 from silvasonic.network_helper.service import NetworkHelperService
@@ -266,6 +266,20 @@ class TestAllowedUsersConfig:
 
         cfg = HelperConfig.from_env()
         assert cfg.allowed_uids is None
+
+    def test_comma_only_allowed_uids_and_gids_stay_empty_frozenset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L7a: comma-only UID/GID allowlists remain fail-closed frozenset(), not None."""
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS", " , ")
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS", " , ")
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", raising=False)
+
+        cfg = HelperConfig.from_env()
+        assert cfg.allowed_uids == frozenset()
+        assert cfg.allowed_gids == frozenset()
+        policy = PeerPolicy(allowed_uids=cfg.allowed_uids, allowed_gids=cfg.allowed_gids)
+        assert not policy.is_allowed(PeerCredentials(pid=1, uid=os.getuid(), gid=os.getgid()))
 
     def test_unknown_username_fails_cleanly_at_startup_without_binding_socket(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -528,6 +542,126 @@ class TestHardenedSocketParent:
             assert sock_path.read_text(encoding="utf-8") == "not a socket"
         finally:
             shutil.rmtree(directory, ignore_errors=True)
+
+    @pytest.mark.parametrize("bad_mode", [0o777, 0o770])
+    async def test_root_refuses_group_or_world_writable_root_owned_parent(
+        self, monkeypatch: pytest.MonkeyPatch, bad_mode: int
+    ) -> None:
+        """L8: root refuses group/world-writable parent directories even when owned by root."""
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, _ = _short_socket_path()
+        parent = directory / "network-helper"
+        parent.mkdir(mode=0o750)
+        nested_sock = parent / "network-helper.sock"
+
+        real_lstat = os.lstat
+
+        def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) == parent:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | bad_mode, st_uid=0, st_gid=0)
+            return st
+
+        chmod_calls: list[Path] = []
+        real_chmod = os.chmod
+
+        def spy_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+            chmod_calls.append(Path(path))
+            real_chmod(path, mode)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        monkeypatch.setattr(os, "chmod", spy_chmod)
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+        )
+        try:
+            with pytest.raises(SocketParentError, match="writable"):
+                await server.start()
+            assert not nested_sock.exists()
+            assert parent not in chmod_calls
+        finally:
+            await server.stop()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_run_daemon_logs_error_reason_on_socket_setup_failure(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """L4: socket_setup_failed log event includes the failure reason."""
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, sock_path = _short_socket_path()
+        sock_path.write_text("not a socket", encoding="utf-8")
+        cfg = HelperConfig(socket_path=sock_path, state_path=tmp_path / "state.json")
+        monkeypatch.setattr(
+            "silvasonic.network_helper.__main__.configure_logging", lambda **_: None
+        )
+        try:
+            with capture_logs() as logs, pytest.raises(SocketParentError):
+                await run_daemon(cfg, backend=InMemoryNetworkManagerBackend())
+            failed = [
+                entry for entry in logs if entry.get("event") == "network_helper.socket_setup_failed"
+            ]
+            assert len(failed) == 1
+            assert "error" in failed[0]
+            assert "non-socket" in str(failed[0]["error"])
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_run_daemon_logs_unknown_socket_group_with_reason(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """L4: unknown socket group logs group and error cleanly without binding."""
+        from silvasonic.network_helper.server import UnknownSocketGroupError
+
+        directory, sock_path = _short_socket_path()
+        missing_group = "silvasonic_no_such_group_404"
+        cfg = HelperConfig(
+            socket_path=sock_path,
+            socket_group=missing_group,
+            state_path=tmp_path / "state.json",
+        )
+        monkeypatch.setattr(
+            "silvasonic.network_helper.__main__.configure_logging", lambda **_: None
+        )
+        try:
+            with capture_logs() as logs, pytest.raises(UnknownSocketGroupError):
+                await run_daemon(cfg, backend=InMemoryNetworkManagerBackend())
+            failed = [
+                entry for entry in logs if entry.get("event") == "network_helper.socket_setup_failed"
+            ]
+            assert len(failed) == 1
+            assert failed[0].get("group") == missing_group
+            assert missing_group in str(failed[0].get("error", ""))
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def test_main_exits_1_on_unknown_socket_group_and_propagates_unrelated_keyerror(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: main() exits 1 on UnknownSocketGroupError but never swallows unrelated KeyError."""
+        from silvasonic.network_helper.server import UnknownSocketGroupError
+
+        async def raise_unknown_group() -> None:
+            raise UnknownSocketGroupError("silvasonic_no_such_group_404")
+
+        monkeypatch.setattr("silvasonic.network_helper.__main__.run_daemon", raise_unknown_group)
+        with pytest.raises(SystemExit) as exited:
+            main()
+        assert exited.value.code == 1
+
+        async def raise_unrelated_keyerror() -> None:
+            raise KeyError("unrelated_internal_bug")
+
+        monkeypatch.setattr(
+            "silvasonic.network_helper.__main__.run_daemon", raise_unrelated_keyerror
+        )
+        with pytest.raises(KeyError, match="unrelated_internal_bug"):
+            main()
 
 
 @pytest.mark.unit
