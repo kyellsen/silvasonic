@@ -46,6 +46,18 @@ _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 #: An analyzer's name is the directory of its workspace; nothing else is followed.
 _ANALYZER_NAME = re.compile(r"^[a-z0-9_]+$")
 
+#: Audio types the station stores (ADR-0051), by file extension.
+AUDIO_TYPES: Mapping[str, str] = {
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+}
+
+
+def audio_media_type(path: Path) -> str:
+    """Return the HTTP media type for a recording or clip (``audio/flac`` or ``audio/wav``)."""
+    return AUDIO_TYPES.get(path.suffix.lower(), "audio/wav")
+
+
 #: Picture types the station stores (``wiki_enricher``), by file extension.
 IMAGE_TYPES: Mapping[str, str] = {
     ".jpg": "image/jpeg",

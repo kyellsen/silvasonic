@@ -23,13 +23,13 @@ from silvasonic.test_utils.built_images import image_of, require_image
 from ._system_helpers import (
     DB_PATH_IN_CONTAINER,
     PODMAN_CLI_TIMEOUT_S,
-    count_wav_files,
+    count_audio_segments,
     db_query,
     make_recorder_env,
     podman_logs,
     podman_run,
     podman_stop_rm,
-    wait_for_wavs,
+    wait_for_segments,
     wait_until,
 )
 from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE, require_recorder_image
@@ -274,8 +274,8 @@ class TestFleetReporting:
             assert beat["health"]["status"] == "ok", beat["health"]
             assert _healthy(agent, 9300, "/healthy")
 
-            before = count_wav_files(recordings)
-            wait_for_wavs(recordings, min_count=before + 2, timeout=60)
+            before = count_audio_segments(recordings)
+            wait_for_segments(recordings, min_count=before + 2, timeout=60)
 
             assert _healthy(agent, 9300, "/healthy")
             assert _written_files(agent) == []

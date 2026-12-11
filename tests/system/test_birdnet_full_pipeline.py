@@ -29,7 +29,7 @@ from ._system_helpers import (
     seed_storage_settings,
     wait_for_db_rows,
     wait_for_detection,
-    wait_for_wavs,
+    wait_for_segments,
 )
 
 
@@ -138,9 +138,9 @@ class TestBirdNETFullPipeline:
                 network=system_network,
             )
 
-            # 2. Wait for Recorder to drop a few WAV segments
+            # 2. Wait for Recorder to drop audio segments (FLAC default per ADR-0051)
             # The Processor will automatically pick this up. Waiting for 4 chunks = 20 seconds.
-            wait_for_wavs(recorder_workspace / "data" / "processed", min_count=4, timeout=80)
+            wait_for_segments(recorder_workspace / "data" / "processed", min_count=4, timeout=80)
 
             # Stop the Recorder so we don't spam the DB with endless loops for a simple test
             podman_stop_rm(recorder_name)

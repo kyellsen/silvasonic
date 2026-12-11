@@ -1,0 +1,68 @@
+{
+  "activity": "recording",
+  "contract_version": 1,
+  "health": {
+    "components": {
+      "recorder": {
+        "details": "recording",
+        "healthy": true,
+        "required": true
+      }
+    },
+    "live": true,
+    "status": "ok"
+  },
+  "instance_id": "0869-0389-00000000CAFE",
+  "interval_s": 10.0,
+  "meta": {
+    "recording": {
+      "active": true,
+      "awaiting_promotion": 0,
+      "channels": 1,
+      "clock_synchronized": true,
+      "device": "hw:2,0",
+      "dropped_gap_markers": 0,
+      "engine": "rust",
+      "failed_syncs": 0,
+      "format": "flac",
+      "last_promoted_age_s": 2.0,
+      "oldest_awaiting_promotion_s": null,
+      "overruns": 0,
+      "processed_enabled": true,
+      "raw_enabled": true,
+      "rescued_damaged_segments": 0,
+      "rescued_replaced_frames": 0,
+      "rescued_replaced_s": 0.0,
+      "ring_fill_pct": 4.2,
+      "ring_overruns": 0,
+      "sample_format": "S16LE",
+      "sample_rate_hz": 384000,
+      "segment_duration_s": 10,
+      "segments_promoted": 2,
+      "short_segments": {},
+      "total_promoted": 2
+    },
+    "resources": {
+      "cpu_percent": 3.4,
+      "memory_mb": 28.5,
+      "num_threads": 4
+    },
+    "uptime_s": 120.5
+  },
+  "recorder": {
+    "clock_synchronized": true,
+    "config_revision": 3,
+    "detail": null,
+    "frames_dropped": 0,
+    "last_segment_at": "2027-01-01T06:29:50Z",
+    "level_dbfs": -24.5,
+    "profile_slug": "ultramic_384_evo",
+    "reason": null,
+    "segments_promoted": 2,
+    "start_count": 1,
+    "state": "recording"
+  },
+  "service": "recorder",
+  "timestamp": 1798785000.125,
+  "version": "0.13.0+01234567"
+}

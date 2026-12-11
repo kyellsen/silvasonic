@@ -1,0 +1,19 @@
+# Silvasonic top-level cgroup slice (ADR-0042, Stage 1 transitional).
+#
+# Per systemd.slice(5), slice names encode the cgroup v2 tree via hyphens (`-`),
+# so `silvasonic-capture.slice` is a child of `silvasonic.slice`, which sits
+# directly under `-.slice` as a sibling of `user.slice` and `system.slice`.
+# During the Stage 1 soak, other Silvasonic services still run as rootless
+# containers inside `user.slice` (default weight 100), so `silvasonic.slice`
+# carries CPUWeight=1000 and IOWeight=1000 to give capture 10:1 scheduling and
+# block-I/O precedence against `user.slice` and `system.slice` as a whole.
+# Stage 2 revisits slice weights once all station services leave `user.slice`.
+
+[Unit]
+Description=Silvasonic Station Root Slice
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+Before=slices.target
+
+[Slice]
+CPUWeight=1000
+IOWeight=1000

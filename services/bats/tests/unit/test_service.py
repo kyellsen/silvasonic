@@ -854,7 +854,7 @@ class TestHandle:
         # ... and its name carries that span, not the pass's
         assert detection.clip_path == (
             f"clips/{recording.id}_{round(details.clip_start_s * 1000)}"
-            f"_{round(details.clip_end_s * 1000)}_Pipistrelluspipistrellus.wav"
+            f"_{round(details.clip_end_s * 1000)}_Pipistrelluspipistrellus.flac"
         )
 
     async def test_a_long_pass_gets_the_clip_of_one_window(
