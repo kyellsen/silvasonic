@@ -203,7 +203,8 @@ class TestSetupCodeGenerationAndFile:
         monkeypatch.setenv("SILVASONIC_API_SETUP_CODE_PATH", str(target))
         monkeypatch.setenv("SILVASONIC_API_TRUSTED_PROXIES", "bad")
 
-        assert setup_code_cli.main([]) == setup_code_cli.EXIT_OK
+        with structlog.testing.capture_logs():
+            assert setup_code_cli.main([]) == setup_code_cli.EXIT_OK
         out = capsys.readouterr().out.strip()
         assert target.is_file()
         assert out == target.read_text(encoding="utf-8").strip()

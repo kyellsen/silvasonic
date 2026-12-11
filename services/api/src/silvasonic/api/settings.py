@@ -1,6 +1,7 @@
 """Infrastructure settings of the API service, from ``SILVASONIC_*`` variables."""
 
 import ipaddress
+import os
 from pathlib import Path
 
 from pydantic import Field, field_validator
@@ -39,6 +40,14 @@ def parse_trusted_proxies(value: str) -> tuple[TrustedProxyNetwork, ...]:
                 "or CIDR network."
             ) from None
     return tuple(networks)
+
+
+def setup_code_path_from_env() -> Path | None:
+    """Read ``SILVASONIC_API_SETUP_CODE_PATH`` without validating unrelated HTTP settings."""
+    raw = os.environ.get("SILVASONIC_API_SETUP_CODE_PATH")
+    if raw is None or not raw.strip():
+        return None
+    return Path(raw)
 
 
 class ApiSettings(BaseSettings):
