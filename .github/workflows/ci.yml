@@ -162,9 +162,17 @@ jobs:
       - name: Install system tools
         if: steps.tier.outputs.tier == 'full'
         run: |
-          # rclone (processor integration tests)
+          # rclone (processor integration tests), native audio headers and flac CLI
+          # (Build Recorder and system tests; matches the rust job's package list)
           sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone
+          sudo apt-get install -y -qq \
+            rclone build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
+          # Rust toolchain for Build Recorder (same setup as the rust job)
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
           # podman-compose ≥1.5.0 (apt ships 1.0.6 which lacks --profile and --quiet)
           pip install podman-compose
           # just (command runner), pinned to the developer machines' version.
@@ -187,32 +195,6 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> $GITHUB_ENV
 
-          # Delegate the io controller to the user session as well (systemd
-          # delegates cpu, memory and pids only): the write stall of
-          # silvasonic.test_utils.write_stall sets a container's io.max, and
-          # fails without it. Written before lingering starts the user
-          # manager, so that it starts with io. A user manager that already
-          # runs is restarted to take it up, but never one this job runs
-          # inside: that restart would end the job. Then the write stall's
-          # test fails instead, naming the missing delegation.
-          # On GitHub's hosted runners the job runs outside the user session,
-          # in /system.slice/hosted-compute-agent.service, and the session
-          # then holds "cpuset cpu io memory pids" (run 47677801380,
-          # 2026-12-06, where test_write_stall_container passed). The log
-          # does not say whether a running user manager was restarted.
-          sudo mkdir -p /etc/systemd/system/user@.service.d
-          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' \
-            | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
-          sudo systemctl daemon-reload
-          echo "This step runs in cgroup: $(cat /proc/self/cgroup)"
-          if systemctl is-active --quiet "user@$(id -u).service"; then
-            if grep -q "/user@$(id -u)\.service/" /proc/self/cgroup; then
-              echo "::warning::The job runs inside user@$(id -u).service; not restarted, io stays undelegated"
-            else
-              sudo systemctl restart "user@$(id -u).service"
-            fi
-          fi
-
           # Enable lingering so user services survive without active login
           loginctl enable-linger "$(whoami)" || true
 
@@ -224,9 +206,6 @@ jobs:
 
           # Verify Podman is reachable
           podman info --format '{{.Host.RemoteSocket.Path}}'
-
-          # The controllers the user session holds: io must be among them.
-          cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
 
       - name: Create CI Environment
         if: steps.tier.outputs.tier == 'full'
