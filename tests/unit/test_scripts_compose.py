@@ -118,6 +118,80 @@ class TestRuntimeDirectory:
         assert path == xdg / "silvasonic"
         assert captured.err == ""
 
+    def test_existing_foreign_owned_default_runtime_dir_reports_to_stderr(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L2: an existing default runtime dir owned by another user is never quietly bypassed."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+
+        fake_run = tmp_path / "run-silvasonic"
+        fake_run.mkdir(mode=0o755)
+        monkeypatch.setattr(compose_mod, "DEFAULT_RUNTIME_PATH", fake_run)
+
+        real_lstat = Path.lstat
+        foreign_uid = os.getuid() + 1
+
+        def fake_lstat(self: Path) -> os.stat_result:
+            st = real_lstat(self)
+            if self == fake_run:
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        foreign_uid,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        monkeypatch.setattr(Path, "lstat", fake_lstat)
+        with patch("compose.load_env_value", return_value=None):
+            path = prepare_runtime_dir()
+
+        captured = capsys.readouterr()
+        assert path == xdg / "silvasonic"
+        assert str(fake_run) in captured.err
+        assert "not a directory of this user" in captured.err
+        assert str(xdg / "silvasonic") in captured.err
+
+    def test_existing_symlink_default_runtime_dir_reports_to_stderr(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L2: an existing symlink at the default runtime path reports to stderr on fallback."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+
+        target = tmp_path / "real-target"
+        target.mkdir()
+        fake_run = tmp_path / "run-silvasonic"
+        fake_run.symlink_to(target)
+        monkeypatch.setattr(compose_mod, "DEFAULT_RUNTIME_PATH", fake_run)
+
+        with patch("compose.load_env_value", return_value=None):
+            path = prepare_runtime_dir()
+
+        captured = capsys.readouterr()
+        assert path == xdg / "silvasonic"
+        assert str(fake_run) in captured.err
+        assert str(xdg / "silvasonic") in captured.err
+
     def test_system_default_runtime_dir_preserves_0755_mode(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
