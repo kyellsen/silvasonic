@@ -1,0 +1,73 @@
+{
+  "activity": "stopped",
+  "contract_version": 1,
+  "health": {
+    "components": {
+      "recorder": {
+        "details": "stopped: stall",
+        "healthy": false,
+        "required": true
+      }
+    },
+    "live": false,
+    "status": "error"
+  },
+  "instance_id": "0869-0389-00000000CAFE",
+  "interval_s": 10.0,
+  "meta": {
+    "recording": {
+      "active": false,
+      "awaiting_promotion": 0,
+      "channels": 1,
+      "clock_synchronized": false,
+      "device": "hw:2,0",
+      "dropped_gap_markers": 0,
+      "engine": "rust",
+      "failed_syncs": 0,
+      "format": "flac",
+      "last_promoted_age_s": 10.0,
+      "oldest_awaiting_promotion_s": null,
+      "overruns": 1,
+      "processed_enabled": true,
+      "raw_enabled": true,
+      "rescued_damaged_segments": 0,
+      "rescued_replaced_frames": 0,
+      "rescued_replaced_s": 0.0,
+      "ring_fill_pct": 0.0,
+      "ring_overruns": 0,
+      "sample_format": "S16LE",
+      "sample_rate_hz": 384000,
+      "segment_duration_s": 10,
+      "segments_promoted": 2,
+      "short_segments": {
+        "raw": {
+          "count": 1,
+          "missing_s": 0.25
+        }
+      },
+      "total_promoted": 2
+    },
+    "resources": {
+      "cpu_percent": 0.0,
+      "memory_mb": 26.2,
+      "num_threads": 2
+    },
+    "uptime_s": 300.0
+  },
+  "recorder": {
+    "clock_synchronized": false,
+    "config_revision": 3,
+    "detail": "no audio frames received for 10.0s",
+    "frames_dropped": 96000,
+    "last_segment_at": "2027-01-01T06:31:50Z",
+    "level_dbfs": null,
+    "profile_slug": "ultramic_384_evo",
+    "reason": "stall",
+    "segments_promoted": 2,
+    "start_count": 3,
+    "state": "stopped"
+  },
+  "service": "recorder",
+  "timestamp": 1798785120.0,
+  "version": "0.13.0+01234567"
+}

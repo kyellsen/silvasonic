@@ -1,0 +1,68 @@
+{
+  "activity": "standby",
+  "contract_version": 1,
+  "health": {
+    "components": {
+      "recorder": {
+        "details": "standby: device_missing",
+        "healthy": false,
+        "required": true
+      }
+    },
+    "live": true,
+    "status": "error"
+  },
+  "instance_id": "0869-0389-00000000CAFE",
+  "interval_s": 10.0,
+  "meta": {
+    "recording": {
+      "active": false,
+      "awaiting_promotion": 0,
+      "channels": 1,
+      "clock_synchronized": true,
+      "device": "hw:2,0",
+      "dropped_gap_markers": 0,
+      "engine": "rust",
+      "failed_syncs": 0,
+      "format": "flac",
+      "last_promoted_age_s": null,
+      "oldest_awaiting_promotion_s": null,
+      "overruns": 0,
+      "processed_enabled": true,
+      "raw_enabled": true,
+      "rescued_damaged_segments": 0,
+      "rescued_replaced_frames": 0,
+      "rescued_replaced_s": 0.0,
+      "ring_fill_pct": 0.0,
+      "ring_overruns": 0,
+      "sample_format": "S16LE",
+      "sample_rate_hz": 384000,
+      "segment_duration_s": 10,
+      "segments_promoted": 0,
+      "short_segments": {},
+      "total_promoted": 0
+    },
+    "resources": {
+      "cpu_percent": 0.1,
+      "memory_mb": 8.4,
+      "num_threads": 2
+    },
+    "uptime_s": 15.0
+  },
+  "recorder": {
+    "clock_synchronized": true,
+    "config_revision": 3,
+    "detail": "USB serial device 0869:0389 serial '00000000CAFE' not found",
+    "frames_dropped": 0,
+    "last_segment_at": null,
+    "level_dbfs": null,
+    "profile_slug": "ultramic_384_evo",
+    "reason": "device_missing",
+    "segments_promoted": 0,
+    "start_count": 2,
+    "state": "standby"
+  },
+  "service": "recorder",
+  "timestamp": 1798785010.0,
+  "version": "0.13.0+01234567"
+}

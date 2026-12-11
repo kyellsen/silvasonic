@@ -85,6 +85,32 @@ class RcloneClient:
         dt_config = self._decrypt_config(self.settings.remote_config)
         validate_rclone_config(str(self.settings.remote_type), dt_config)
         self.decrypted_config = dt_config
+        self._cached_conf: Path | None = None
+        self._managed: bool = False
+
+    async def __aenter__(self) -> RcloneClient:
+        """Enter batch context: cache generated ``rclone.conf`` until exit."""
+        self._managed = True
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        """Leave batch context and delete the cached temporary ``rclone.conf``."""
+        self.close()
+
+    def close(self) -> None:
+        """Remove any cached temporary ``rclone.conf``."""
+        if self._cached_conf is not None:
+            self._cached_conf.unlink(missing_ok=True)
+            self._cached_conf = None
+        self._managed = False
+
+    async def _ensure_rclone_conf(self) -> tuple[Path, bool]:
+        """Return ``(config_path, owned_by_call)``; caches inside ``async with``."""
+        if self._managed:
+            if self._cached_conf is None or not self._cached_conf.exists():
+                self._cached_conf = await self._generate_rclone_conf()
+            return self._cached_conf, False
+        return await self._generate_rclone_conf(), True
 
     def _decrypt_config(self, config: dict[str, Any]) -> dict[str, Any]:
         """Decrypt any enc: prefixed values in the remote config."""
@@ -143,7 +169,7 @@ class RcloneClient:
             RcloneResult with the transfer outcome.
         """
         start_time = time.monotonic()
-        config_file = await self._generate_rclone_conf()
+        config_file, unlink_after = await self._ensure_rclone_conf()
 
         try:
             # We copy a single file: `rclone copyto local myremote:remote_path`
@@ -211,4 +237,5 @@ class RcloneClient:
             )
 
         finally:
-            config_file.unlink(missing_ok=True)
+            if unlink_after:
+                config_file.unlink(missing_ok=True)
