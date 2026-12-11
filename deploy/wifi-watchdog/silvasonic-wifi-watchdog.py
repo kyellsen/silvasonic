@@ -27,7 +27,8 @@ DOWN_GRACE_S: float = 180.0
 MAX_PROFILES_PER_TICK: int = 3
 NMCLI_UP_WAIT_S: int = 45
 NMCLI_QUERY_TIMEOUT_S: float = 15.0
-NMCLI_UP_TIMEOUT_S: float = 55.0
+NMCLI_UP_TIMEOUT_S: float = 50.0
+TICK_BUDGET_S: float = 100.0
 BACKOFF_INITIAL_S: int = 120
 BACKOFF_MAX_S: int = 1800
 STDERR_MAX_CHARS: int = 200
@@ -570,8 +571,10 @@ def run_tick(
     emit: Callable[[str], None] = _emit_stdout,
     down_grace_s: float = DOWN_GRACE_S,
     max_profiles_per_tick: int = MAX_PROFILES_PER_TICK,
+    tick_budget_s: float = TICK_BUDGET_S,
 ) -> int:
     """Execute one watchdog tick and return the process exit code."""
+    tick_start = clock()
     radio_res = _query_nmcli(
         nmcli_runner,
         ["nmcli", "-t", "-e", "yes", "-f", "WIFI-HW,WIFI", "radio", "all"],
@@ -684,9 +687,37 @@ def run_tick(
         emit(line)
 
     current_state = decision.state
+    state_saved = False
     for action in decision.actions:
+        remaining = tick_budget_s - (clock() - tick_start)
+        if remaining < NMCLI_UP_TIMEOUT_S:
+            emit(
+                f"event=budget_exceeded device={action.device} remaining_s={max(0, int(remaining))}"
+            )
+            break
+
+        # Persist pessimistic failure state before the first attempt so an
+        # external kill (e.g. systemd TimeoutStartSec) never loses the backoff.
+        pre_state, _ = record_attempt_result(
+            current_state,
+            action.device,
+            None,
+            clock(),
+            wall_now=wall_clock(),
+        )
+        save_state(state_path, pre_state)
+        state_saved = True
+
         succeeded_uuid: str | None = None
-        for uuid in action.profile_uuids:
+        for idx, uuid in enumerate(action.profile_uuids):
+            if idx > 0:
+                remaining = tick_budget_s - (clock() - tick_start)
+                if remaining < NMCLI_UP_TIMEOUT_S:
+                    emit(
+                        f"event=budget_exceeded device={action.device} "
+                        f"remaining_s={max(0, int(remaining))}"
+                    )
+                    break
             emit(f"event=attempt device={action.device} uuid={uuid}")
             cmd = [
                 "nmcli",
@@ -703,8 +734,7 @@ def run_tick(
                 up_res = nmcli_runner(cmd, NMCLI_UP_TIMEOUT_S)
             except FileNotFoundError:
                 emit("event=skip reason=nmcli_missing")
-                if state_was_corrupt or current_state != loaded_state:
-                    save_state(state_path, current_state)
+                save_state(state_path, current_state)
                 return 0
             except subprocess.TimeoutExpired:
                 emit(
@@ -718,8 +748,7 @@ def run_tick(
                 break
             if _is_nm_not_running(up_res):
                 emit("event=skip reason=networkmanager_not_running")
-                if state_was_corrupt or current_state != loaded_state:
-                    save_state(state_path, current_state)
+                save_state(state_path, current_state)
                 return 0
             detail = sanitize_stderr(up_res.stderr, sensitive_names)
             emit(
@@ -736,8 +765,9 @@ def run_tick(
         )
         for line in outcome_logs:
             emit(line)
+        save_state(state_path, current_state)
 
-    if state_was_corrupt or current_state != loaded_state:
+    if not state_saved and (state_was_corrupt or current_state != loaded_state):
         save_state(state_path, current_state)
     return 0
 
