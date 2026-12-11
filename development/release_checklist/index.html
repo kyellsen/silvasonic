@@ -4035,6 +4035,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="4. Station Run &amp; Final Tag (Stage 3)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#native-recorder-release-artefact-stage-1-adr-0042" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Native Recorder Release Artefact (Stage 1, ADR-0042)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4693,6 +4710,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="4. Station Run &amp; Final Tag (Stage 3)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#native-recorder-release-artefact-stage-1-adr-0042" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Native Recorder Release Artefact (Stage 1, ADR-0042)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4933,6 +4967,8 @@ station run or tagging the final release.</p>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>vX.Y.Z
 </code></pre></div>
 <p>A pushed tag is never moved or deleted.</p>
+<h3 id="native-recorder-release-artefact-stage-1-adr-0042">Native Recorder Release Artefact (Stage 1, ADR-0042)<a class="headerlink" href="#native-recorder-release-artefact-stage-1-adr-0042" title="Permanent link">&para;</a></h3>
+<p>Every green CI run (<code>Full Pipeline (ci)</code>, <code>Station app (web gate)</code>, and <code>Rust recorder</code>) builds and uploads the commit-pinned native release tarballs <code>silvasonic-&lt;version&gt;+&lt;sha&gt;-linux-arm64.tar.zst</code> and <code>silvasonic-&lt;version&gt;+&lt;sha&gt;-linux-amd64.tar.zst</code> (workflow artefacts <code>silvasonic-release-&lt;commit&gt;-arm64</code> and <code>silvasonic-release-&lt;commit&gt;-amd64</code>). Fetch and verify a green <code>main</code> push commit's artefact with <code>python3 scripts/fetch_release.py &lt;commit&gt; --arch arm64</code> into <code>.tmp/releases/</code> before station rollout (see <a href="https://github.com/kyellsen/silvasonic/blob/main/deploy/native/README.md"><code>deploy/native/README.md</code></a>).</p>
 <hr />
 <h2 id="5-post-release">5. Post-Release<a class="headerlink" href="#5-post-release" title="Permanent link">&para;</a></h2>
 <ul>
