@@ -6,6 +6,7 @@ import {
   detectionClipFilename,
   downloadableStreams,
   downloadMedia,
+  MEDIA_HEAD_TIMEOUT_MS,
   parseContentDispositionFilename,
   recordingDownloadFilename,
   resolveDownloadFilename,
@@ -311,5 +312,41 @@ describe("downloadMedia", () => {
     });
     expect(aborted).toEqual({ kind: "aborted" });
     expect(trigger).not.toHaveBeenCalled();
+  });
+
+  it("aborts a stalled HEAD within the user-activation window and skips triggering a late download", async () => {
+    expect(MEDIA_HEAD_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(MEDIA_HEAD_TIMEOUT_MS).toBeLessThan(5_000);
+
+    vi.useFakeTimers();
+    try {
+      let headSignal: AbortSignal | undefined;
+      const fetchImpl = vi.fn<typeof fetch>(
+        (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            headSignal = init?.signal ?? undefined;
+            headSignal?.addEventListener("abort", () => {
+              reject(new DOMException("Timed out", "AbortError"));
+            });
+          }),
+      );
+      const trigger = vi.fn();
+
+      const pending = downloadMedia("/api/v1/recordings/r1/audio?stream=raw", {
+        id: "r1",
+        fallbackName: "2026-12-05T17-38-44Z_raw.wav",
+        fetchImpl,
+        trigger,
+      });
+
+      await vi.advanceTimersByTimeAsync(MEDIA_HEAD_TIMEOUT_MS);
+      const outcome = await pending;
+
+      expect(headSignal?.aborted).toBe(true);
+      expect(outcome).toEqual({ kind: "unreachable" });
+      expect(trigger).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
