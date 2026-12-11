@@ -451,6 +451,42 @@
       register: silvasonic_compose
       changed_when: false
 
+    # The Fleet-Agent runs when the station's own .env sets a non-empty
+    # SILVASONIC_FLEET_URL, matching scripts/compose.py::fleet_agent_runs()
+    # (scripts/common.py::load_env_value()). Parse .env on the target so its
+    # secrets never leave the station or enter Ansible variables or logs.
+    - name: Check whether the station's .env sets SILVASONIC_FLEET_URL
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import pathlib, sys
+            path = pathlib.Path(sys.argv[1])
+            value = None
+            if path.is_file():
+                for raw in path.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, _, v = line.partition("=")
+                    if k.strip() == "SILVASONIC_FLEET_URL":
+                        v = v.strip()
+                        if len(v) >= 2 and v[0] in ('"', "'") and v[-1] == v[0]:
+                            v = v[1:-1]
+                        value = v
+                        break
+            print("true" if value else "false")
+          - "{{ silvasonic_dir }}/.env"
+      register: silvasonic_fleet_env_check
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Record whether this station enables the fleet profile
+      ansible.builtin.set_fact:
+        silvasonic_fleet_enabled: "{{ (silvasonic_fleet_env_check.stdout | trim) == 'true' }}"
+
     # Every service with a build section that this station starts: one without
     # a profile, or one whose profile the station uses. The Controller starts
     # the `managed` services (Recorder, analysis workers); the Fleet-Agent
@@ -462,7 +498,7 @@
     - name: List the images the ref needs
       vars:
         silvasonic_profiles: >-
-          {{ ['managed'] + (['fleet'] if 'SILVASONIC_FLEET_URL' in silvasonic_env else []) }}
+          {{ ['managed'] + (['fleet'] if (silvasonic_fleet_enabled | bool) else []) }}
       ansible.builtin.set_fact:
         silvasonic_images: >-
           {%- set wanted = {} -%}
