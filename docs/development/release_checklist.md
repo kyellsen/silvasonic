@@ -14,7 +14,7 @@ Changes move through four stages, from local iteration to fleet-wide promotion w
 | --- | --- | --- | --- |
 | **Stage 0** | Local workstation (feature worktree) | Local development (`just check`, `just v`, `just ci`) | Developer self-checks |
 | **Stage 1** | Desk test Pi | Direct rollout from laptop (`just deploy-dev <service>` or `deploy/prototype/station.yml`) | No GitHub / release gate; 0 s recording gap for single-service deploys |
-| **Stage 2** | Own continuous-operation Pis | Green `main` commit tagged `vX.Y.Z-rc.1` (future: `beta` channel) | PR + green CI (`Full Pipeline (ci)` + `Station app (web gate)`), then station run (§4) |
+| **Stage 2** | Own continuous-operation Pis | Green `main` commit tagged `vX.Y.Z-rc.1` (future: `beta` channel) | PR + green **full** CI on the candidate tag (`Full Pipeline (ci)` + `Station app (web gate)`), then station run (§4) |
 | **Stage 3** | All users / fleet | Final tag `vX.Y.Z` on the same commit (future: `stable` channel promotion without rebuild) | Passing Stage 2 station run (§4) |
 
 ---
@@ -133,7 +133,7 @@ Wait until the PR is merged into `main` and the post-merge checks on `origin/mai
 git fetch origin main
 ```
 
-### Candidate Tag (Stage 2)
+### Candidate Tag (Stage 2) (AS-IS)
 
 Tag the green release commit on `origin/main`:
 
@@ -143,6 +143,14 @@ git push origin vX.Y.Z-rc.1
 ```
 
 > **Important:** Always use **annotated tags** (`-a`), never lightweight tags. Annotated tags include author, date, and message.
+
+Pushing a `v*` tag triggers the `full` tier of `Full Pipeline (ci)` on GitHub
+Actions unconditionally (never downgraded by `local-ci` and never cancelled by
+a push). **The full pipeline's proof for a release is that green GitHub Actions
+run on the candidate tag — a local attestation (`just attest` / `local-ci`)
+does not replace it.** Wait for the candidate tag's full `Full Pipeline (ci)`
+and `Station app (web gate)` runs on GitHub to pass before starting the Stage 2
+station run or tagging the final release.
 
 ---
 

@@ -83,10 +83,12 @@ just v               # Manual local verification:
 just ci              # Full CI pipeline (> 4m):
                      #   Lock → Audit → Lint → Type → Web → Unit → Int
                      #   → Containerfile → Build → Recorder Image → System → Smoke → E2E
+just attest          # Run `just ci` on a clean tree and post the `local-ci` commit status
+just attest --dry-run  # Same full run, prints the `gh api` call without posting
 ```
 
 > [!NOTE]
-> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check --static`, and — only when files under `web/` are staged — Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check`, ~25 s, Podman-free, on branch pushes; skips tag-only pushes `refs/tags/...`). GitHub Actions enforces the full integration, system, smoke, and E2E suites on every PR before auto-merge. `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full test suites.
+> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check --static`, and — only when files under `web/` are staged — Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (`just check`, ~25 s, Podman-free, on branch pushes; skips tag-only pushes `refs/tags/...`). On GitHub Actions, `Full Pipeline (ci)` runs in three tiers (`docs`, `fast`, or `full`; see *GitHub Actions CI Tiers* below) while `just check` (`just c`), `just verify` (`just v`), and `just ci` keep their full local suites.
 
 ### When to Run What
 
@@ -96,7 +98,8 @@ just ci              # Full CI pipeline (> 4m):
 | Before every push / PR | `just c`           | Lint, types, unit tests (no containers; pre-push) |
 | Local DB/Redis check   | `just v`           | Code Quality + Integration Tests (Podman)       |
 | Thorough test run      | `just test-all`    | All test suites except hardware                 |
-| Verify Full CI         | `just ci`          | Full 12-stage pipeline incl. build              |
+| Verify Full CI         | `just ci`          | Full pipeline incl. build                       |
+| Attest PR head locally | `just attest`      | Clean-tree `just ci` + `local-ci` commit status |
 | Before release         | `just ci`          | All automated gates (see Release Checklist)     |
 | Release test audit     | `just test-cov-all`| Combined coverage map for Changed-Path Audit    |
 | With USB mic connected | `just test-hw-all` | Real hardware detection + spawning              |
@@ -355,6 +358,61 @@ container's live address, and from the gateway container both the container's
 `/etc/hosts` entry (`getent hosts api`) and one direct query against the
 network's name service using whichever DNS tool the image carries (or a note
 when none is present).
+
+### GitHub Actions CI Tiers (AS-IS)
+
+In `.github/workflows/ci.yml`, the required job `Full Pipeline (ci)` keeps its
+name for branch ruleset compatibility and runs in one of three tiers chosen by
+`scripts/ci_tier.py` before any heavy runner setup runs. The required job
+`Station app (web gate)` is unchanged (it runs on every non-docs-only run).
+
+- **`docs`** — docs-only pull request: `just check --static` and strict MkDocs
+  build (`mkdocs build --strict`).
+- **`fast`** — static stages and unit suite (`just check`): no Podman setup, no
+  container image pulls, no Playwright browser image, and no container builds.
+- **`full`** — full pipeline (`just ci`), with every stage in the same order as
+  locally.
+
+| Event | Tier |
+| --- | --- |
+| `schedule` (nightly at 02:30 UTC on `main`), `workflow_dispatch`, push of a tag `v*` | `full`, always |
+| `pull_request`, docs-only | `docs` |
+| `pull_request`, head commit carries a newest `local-ci` commit status of `success` | `fast` |
+| `pull_request`, otherwise | `full` |
+| `push` to `main` | `fast` (the nightly `schedule` run is the full one) |
+
+#### Local Attestation (`just attest`)
+
+A maintainer who has run the full pipeline locally can attest the head commit
+with `just attest` (`scripts/attest.py`):
+
+1. Refuses any working tree with uncommitted or untracked-unignored changes.
+2. Records `HEAD` and resolves `owner/repo` from the `origin` remote.
+3. Runs the full pipeline (`scripts/ci.py`, identically to `just ci`).
+4. Only when the pipeline exits `0` and `HEAD` is still the same commit, posts
+   the commit status `local-ci` = `success` for that SHA via `gh api`
+   (`repos/{owner}/{repo}/statuses/{sha}`) with description
+   `full pipeline green locally in <mm:ss>` (free of host name, user name, or
+   local paths). On failure, nothing is posted and the pipeline's exit code is
+   preserved.
+
+`just attest --dry-run` runs the full pipeline with the same guards and prints
+the `gh api` command without posting.
+
+#### Trust Model & Neutral Proof
+
+- **Why a commit status is trustworthy for fork PRs:** GitHub commit statuses
+  can only be created by an account with write access to this repository. The
+  workflow reads statuses for `github.event.pull_request.head.sha` with the
+  job's own token (`statuses: read`, nothing wider) and never trusts anything
+  pull-request code or contributors control (no files in the tree, no labels,
+  no PR title or body). The newest `local-ci` status by timestamp decides, so a
+  later `failure` or `error` withdraws an earlier `success`; any malformed
+  payload or API error falls back to `full`.
+- **Neutral test bench on GitHub:** Local attestation only speeds up pull
+  requests from maintainers. The nightly `schedule` run on `main` (02:30 UTC)
+  and every release tag (`v*`) always execute the `full` tier on GitHub's
+  runners and are never cancelled by pushes.
 
 ---
 
