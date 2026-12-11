@@ -63,3 +63,8 @@ web/e2e/
 .gemini/
 .agent/
 tmp/
+.tmp/
+
+# Rust build artifacts (Cargo.toml, Cargo.lock, crates/ stay in build context)
+target/
+

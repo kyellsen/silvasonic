@@ -34,6 +34,7 @@ from redis import Redis
 from ._system_helpers import (
     PROCESSOR_IMAGE,
     db_query,
+    list_audio_segments,
     make_processor_env,
     make_recorder_env,
     podman_logs,
@@ -42,7 +43,7 @@ from ._system_helpers import (
     require_processor_image,
     wait_for_db_rows,
     wait_for_log_pattern,
-    wait_for_wavs,
+    wait_for_segments,
     wait_until,
 )
 from .conftest import (
@@ -115,7 +116,7 @@ class TestProcessorLifecycle:
 
             # Wait for Recorder to produce at least 1 promoted segment
             data_dir = device_workspace / "data" / "processed"
-            wav_files = wait_for_wavs(data_dir, min_count=1, timeout=30)
+            seg_files = wait_for_segments(data_dir, min_count=1, timeout=30)
 
             # Start Processor — recordings_root contains device subdirectories
             podman_run(
@@ -151,7 +152,7 @@ class TestProcessorLifecycle:
 
             print(
                 f"\n  ✅ Pipeline verified: {count} recording(s) indexed from "
-                f"{len(wav_files)} WAV file(s)"
+                f"{len(seg_files)} audio segment(s)"
             )
         finally:
             podman_stop_rm(processor_name)
@@ -402,7 +403,7 @@ class TestProcessorLifecycle:
 
             # Wait for Recorder to produce WAV files
             data_dir = device_workspace / "data" / "processed"
-            wait_for_wavs(data_dir, min_count=1, timeout=30)
+            wait_for_segments(data_dir, min_count=1, timeout=30)
 
             # Start Processor (first run)
             podman_run(
@@ -511,8 +512,8 @@ class TestProcessorLifecycle:
 
             # Wait for both to produce segments
             wait_until(
-                "WAVs from both recorders",
-                lambda: list(workspace_a.rglob("*.wav")) and list(workspace_b.rglob("*.wav")),
+                "audio segments from both recorders",
+                lambda: list_audio_segments(workspace_a) and list_audio_segments(workspace_b),
                 timeout=30,
             )
 
@@ -544,7 +545,7 @@ class TestProcessorLifecycle:
                 print(f"\n--- PROCESSOR LOGS ---\n{podman_logs(processor_name)}")
                 print(f"\n--- RECORDER A LOGS ---\n{podman_logs(recorder_a)}")
                 print(f"\n--- RECORDER B LOGS ---\n{podman_logs(recorder_b)}")
-                print(f"\n--- WORKSPACE ---\n{list(workspace_root.rglob('*.wav'))}")
+                print(f"\n--- WORKSPACE ---\n{list_audio_segments(workspace_root)}")
 
             assert count >= 2, f"Expected recordings from both recorders, got {count}"
             assert len(hardware_ids) == 2, f"Expected 2 distinct microphones, got {hardware_ids}"

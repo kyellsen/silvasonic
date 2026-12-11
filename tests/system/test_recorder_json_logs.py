@@ -35,6 +35,7 @@ from silvasonic.core.schemas import api as v1
 
 from ._system_helpers import (
     PODMAN_CLI_TIMEOUT_S,
+    list_audio_segments,
     make_recorder_env,
     podman_logs,
     podman_run,
@@ -173,7 +174,7 @@ class TestRecorderJsonLogs:
             now = datetime.datetime.now(datetime.UTC)
             lines = [line for data in messages if (line := parse_payload(data, now)) is not None]
             return (
-                len(list(raw_dir.glob("*.wav"))) >= SEGMENTS_BEFORE_STOP
+                len(list_audio_segments(raw_dir)) >= SEGMENTS_BEFORE_STOP
                 and len(_structured(lines)) >= 3
             )
 
@@ -218,8 +219,8 @@ class TestRecorderJsonLogs:
 
         # The recording, unchanged by the log format.
         assert exit_code == 0, f"Recorder did not shut down cleanly ({exit_code}):\n{logs}"
-        assert len(list(raw_dir.glob("*.wav"))) >= SEGMENTS_BEFORE_STOP, logs
-        assert len(list(processed_dir.glob("*.wav"))) >= SEGMENTS_BEFORE_STOP, logs
+        assert len(list_audio_segments(raw_dir)) >= SEGMENTS_BEFORE_STOP, logs
+        assert len(list_audio_segments(processed_dir)) >= SEGMENTS_BEFORE_STOP, logs
         for stream in ("raw", "processed"):
             left = list((workspace / ".buffer" / stream).glob("*"))
             assert left == [], f".buffer/{stream} not emptied at the stop: {left}"

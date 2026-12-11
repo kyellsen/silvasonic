@@ -301,6 +301,8 @@ class HwMicConfig:
     pid: str
     alsa_contains: str
     sample_rate_hz: int
+    channels: int
+    capture_channels: int
     profile_data: dict[str, Any]
 
 
@@ -335,6 +337,8 @@ def load_hw_mic_config(profile_slug: str) -> HwMicConfig:
         pid=match["usb_product_id"],
         alsa_contains=match.get("alsa_name_contains", ""),
         sample_rate_hz=validated.audio.sample_rate_hz,
+        channels=validated.audio.channels,
+        capture_channels=validated.audio.capture_channels or validated.audio.channels,
         profile_data=raw,
     )
 
