@@ -36,11 +36,7 @@ export class MediaDownloader {
     this.error = null;
   }
 
-  async start(
-    key: string,
-    url: string,
-    options: { id: string; fallbackName: string },
-  ): Promise<void> {
+  async start(key: string, url: string): Promise<void> {
     if (this.busyKey !== null) return;
     this.#controller?.abort();
     const controller = new AbortController();
@@ -49,8 +45,6 @@ export class MediaDownloader {
     this.error = null;
     try {
       const outcome = await this.#runner(url, {
-        id: options.id,
-        fallbackName: options.fallbackName,
         locale: i18n.locale,
         signal: controller.signal,
         onUnauthenticated: () => auth.handleUnauthenticated(false),

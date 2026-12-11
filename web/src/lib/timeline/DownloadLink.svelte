@@ -12,8 +12,6 @@ let {
   downloader,
   key,
   url,
-  id,
-  fallbackName,
   label,
   size = "default",
   class: className,
@@ -22,8 +20,6 @@ let {
   downloader: MediaDownloader;
   key: string;
   url: string;
-  id: string;
-  fallbackName: string;
   label: string;
   size?: ButtonSize;
   class?: string;
@@ -38,13 +34,13 @@ function onclick(event: MouseEvent): void {
     return;
   }
   event.preventDefault();
-  void downloader.start(key, url, { id, fallbackName });
+  void downloader.start(key, url);
 }
 </script>
 
 <a
   href={url}
-  download={fallbackName}
+  download=""
   data-slot="button"
   data-testid={testid}
   aria-busy={busy || undefined}

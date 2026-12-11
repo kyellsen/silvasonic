@@ -34,12 +34,7 @@ import { player } from "#lib/shell/player.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
-import {
-  audioGone,
-  audioOf,
-  downloadableStreams,
-  recordingDownloadFilename,
-} from "#lib/timeline/audio.ts";
+import { audioGone, audioOf, downloadableStreams } from "#lib/timeline/audio.ts";
 import DownloadLink from "#lib/timeline/DownloadLink.svelte";
 import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 import { WAVEFORM_MAX_BYTES, waveformPlan } from "#lib/waveform/plan.ts";
@@ -151,8 +146,6 @@ function pick(detection: Schemas["Detection"]): void {
                     {downloader}
                     key={stream.kind}
                     url={stream.url}
-                    id={data.id}
-                    fallbackName={recordingDownloadFilename(data, stream.kind, microphoneName)}
                     label={stream.kind === "raw"
                       ? m.recording_download_raw()
                       : m.recording_download_processed()}
