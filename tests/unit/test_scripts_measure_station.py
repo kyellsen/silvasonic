@@ -723,3 +723,105 @@ class TestNativeFlacAndJournal:
             "Stream alder-grove-mic/raw: 0.00 s of audio lost in 0 short and 0 missing segments"
             " · 5.0 s without audio across 1 restarts · 2 segments" in out
         )
+
+    @pytest.mark.parametrize(
+        "present_seqs",
+        [
+            pytest.param((0, 3), id="middle-two-deleted"),
+            pytest.param((0, 1), id="tail-two-deleted"),
+            pytest.param((), id="all-four-deleted"),
+        ],
+    )
+    def test_journaled_segments_missing_on_disk_are_counted_as_lost_audio(
+        self, tmp_path: Path, present_seqs: tuple[int, ...]
+    ) -> None:
+        """Directory existence is truth: journaled segments missing from disk count as lost."""
+        ws = tmp_path / "recorder" / "spruce-bend-mic"
+        raw_dir = ws / "data" / "raw"
+        journal_dir = ws / "journal"
+        raw_dir.mkdir(parents=True)
+        journal_dir.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp=f"2027-01-15T08-00-{seq * 10:02d}Z",
+                started_at=f"2027-01-15T08:00:{seq * 10:02d}.000000Z",
+                seq=seq,
+                raw_size=1000,
+                proc_frames=None,
+            )
+            for seq in range(4)
+        ]
+        for seq in present_seqs:
+            stem = entries[seq]["segment"]
+            (raw_dir / f"{stem}.flac").write_bytes(b"x" * 1000)
+        (journal_dir / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=40.0)["spruce-bend-mic/raw"]
+        expected_missing = 4 - len(present_seqs)
+        assert report.segments == len(present_seqs)
+        assert report.missing == expected_missing
+        assert report.lost_s == pytest.approx(expected_missing * 10.0)
+        assert report.bytes_written == len(present_seqs) * 1000
+
+    def test_journaled_segments_empty_or_truncated_on_disk_are_unreadable_and_lost(
+        self, tmp_path: Path
+    ) -> None:
+        """Journaled files that are empty or size-mismatched on disk never count as held audio."""
+        # Case A: four journaled segments, all four files on disk are 0 bytes.
+        ws_empty = tmp_path / "empty" / "recorder" / "hazel-ridge-mic"
+        raw_empty = ws_empty / "data" / "raw"
+        j_empty = ws_empty / "journal"
+        raw_empty.mkdir(parents=True)
+        j_empty.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp=f"2027-01-15T08-00-{seq * 10:02d}Z",
+                started_at=f"2027-01-15T08:00:{seq * 10:02d}.000000Z",
+                seq=seq,
+                raw_size=1000,
+                proc_frames=None,
+            )
+            for seq in range(4)
+        ]
+        for entry in entries:
+            (raw_empty / f"{entry['segment']}.flac").write_bytes(b"")
+        (j_empty / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        rep_empty = scan_streams(tmp_path / "empty", since=RUN_START, elapsed_s=40.0)[
+            "hazel-ridge-mic/raw"
+        ]
+        assert rep_empty.segments == 4
+        assert rep_empty.unreadable == 4
+        assert rep_empty.short == 3
+        assert rep_empty.lost_s == pytest.approx(30.0)
+        assert rep_empty.bytes_written == 0
+
+        # Case B: seq 1 truncated to a 42-byte header (size != journal size_bytes=1000).
+        ws_trunc = tmp_path / "trunc" / "recorder" / "willow-fork-mic"
+        raw_trunc = ws_trunc / "data" / "raw"
+        j_trunc = ws_trunc / "journal"
+        raw_trunc.mkdir(parents=True)
+        j_trunc.mkdir(parents=True)
+
+        hdr42 = _flac_header(10.0)
+        for seq, entry in enumerate(entries):
+            payload = hdr42 if seq == 1 else b"x" * 1000
+            (raw_trunc / f"{entry['segment']}.flac").write_bytes(payload)
+        (j_trunc / "segments-2027-01-15.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        rep_trunc = scan_streams(tmp_path / "trunc", since=RUN_START, elapsed_s=40.0)[
+            "willow-fork-mic/raw"
+        ]
+        assert rep_trunc.segments == 4
+        assert rep_trunc.unreadable == 1
+        assert rep_trunc.short == 1
+        assert rep_trunc.lost_s == pytest.approx(10.0)
+        assert rep_trunc.bytes_written == 3000 + len(hdr42)
