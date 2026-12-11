@@ -409,8 +409,9 @@ run):
   `just attest`, then open the PR (`just pr`). Running `just attest` before
   pushing runs the whole pipeline locally and then fails when `gh api` posts to
   an unknown commit; running `just pr` first starts an unattested `full` run.
-- **On an already open PR:** push the commit, run `just attest`, and re-run
-  `Full Pipeline (ci)` on GitHub if an unattested run already started.
+- **On an already open PR:** push the commit, run `just attest`, and if an
+  unattested `Full Pipeline (ci)` run is already in progress on GitHub, cancel
+  it first and then re-run the workflow.
 
 #### Trust Model & Neutral Proof
 
@@ -425,10 +426,12 @@ run):
   every `pull_request` run, `.github/workflows/ci.yml`, `scripts/ci_tier.py`,
   and the tests themselves are checked out from the pull request's merge
   commit, so code review must still inspect edits to `.github/` and `scripts/`.
-- **Neutral test bench on GitHub:** Local attestation only speeds up pull
-  requests from maintainers. The nightly `schedule` run on `main` (02:30 UTC)
-  and every release tag (`v*`) always execute the `full` tier on GitHub's
-  runners and are never cancelled by pushes.
+- **Neutral test bench on GitHub:** Local attestation covers the PR's head
+  commit (while the `fast` tier tests the merge commit), so an integration,
+  system, or E2E clash with a newer `main` is caught by the nightly run. Local
+  attestation only speeds up pull requests from maintainers: the nightly
+  `schedule` run on `main` (02:30 UTC) and every release tag (`v*`) always
+  execute the `full` tier on GitHub's runners and are never cancelled by pushes.
 
 ---
 
