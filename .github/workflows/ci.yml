@@ -108,10 +108,12 @@ jobs:
 
       - name: Select CI tier
         id: tier
-        # Safe for fork pull requests: a commit status can only be created by an
-        # account with write access to this repository. The workflow never trusts
-        # anything pull-request code or contributors can write (no tree file, no
-        # label, no PR text).
+        # Safe for fork pull requests: the attestation itself cannot be forged
+        # by a pull request, because only an account with write access to this
+        # repository can create a commit status (no attestation file, label, or
+        # PR text is read). The workflow, scripts/ci_tier.py, and the tests
+        # come from the PR merge commit as in every pull_request run, so review
+        # must still inspect changes to .github/ and scripts/.
         env:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
