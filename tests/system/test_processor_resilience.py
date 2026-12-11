@@ -269,7 +269,7 @@ class TestProcessorResilience:
             wait_for_db_rows(
                 db_container,
                 "SELECT COUNT(*) FROM recordings",
-                min_count=1,
+                min_count=2,
                 timeout=20,
             )
 
@@ -280,10 +280,20 @@ class TestProcessorResilience:
                 "CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER) "
                 "WHERE id = (SELECT id FROM recordings LIMIT 1)",
             )
+            # Cloud sync protects un-uploaded recordings only when the module is
+            # on AND a target remote_type is configured (janitor.py); without a
+            # target the Janitor intentionally activates Cloud-Sync-Fallback.
             db_query(
                 db_container,
                 "INSERT INTO modules (id, enabled) VALUES ('cloud_sync', true) "
                 "ON CONFLICT (id) DO UPDATE SET enabled = true",
+            )
+            db_query(
+                db_container,
+                "INSERT INTO settings (section, value) "
+                "VALUES ('sync', json_object('remote_type', 'sftp')) "
+                "ON CONFLICT (section) "
+                "DO UPDATE SET value = json_set(value, '$.remote_type', 'sftp')",
             )
 
             seed_storage_settings(
@@ -300,6 +310,10 @@ class TestProcessorResilience:
             time.sleep(2)
 
             baseline_segs = count_audio_segments(recordings_root)
+            assert baseline_segs >= 4, (
+                f"Need at least 2 recordings (4 files) to verify un-uploaded preservation, "
+                f"got {baseline_segs}"
+            )
 
             podman_run(
                 processor_name,
@@ -316,8 +330,9 @@ class TestProcessorResilience:
             )
 
             after_segs = count_audio_segments(recordings_root)
+            logs = podman_logs(processor_name)
             if after_segs != baseline_segs - 2:
-                print(f"\n--- PROCESSOR LOGS ---\n{podman_logs(processor_name)}")
+                print(f"\n--- PROCESSOR LOGS ---\n{logs}")
                 rows_str = db_query(db_container, "SELECT id, uploaded_at FROM recordings")
                 print(f"\n--- DB RECORDINGS ---\n{rows_str}")
 
@@ -325,6 +340,18 @@ class TestProcessorResilience:
                 f"Janitor should only delete the exact 1 uploaded recording (raw+processed)! "
                 f"baseline={baseline_segs} → after={after_segs}"
             )
+            assert "janitor.cloud_sync_fallback_active" not in logs, (
+                f"Janitor unexpectedly fell back to upload_disabled.\nLogs:\n{logs}"
+            )
+            unuploaded_deleted = int(
+                db_query(
+                    db_container,
+                    "SELECT COUNT(*) FROM recordings "
+                    "WHERE uploaded_at IS NULL AND deleted_at IS NOT NULL",
+                )
+                or "0"
+            )
+            assert unuploaded_deleted == 0, "Janitor deleted an un-uploaded recording"
 
             print(f"\n  ✅ Janitor respected uploaded_at: {baseline_segs} → {after_segs}")
         finally:
