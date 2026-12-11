@@ -206,6 +206,71 @@ class TestGateAndRecipeWiring:
         assert '("Rust Static", check_rust_static)' in source
         assert '("Rust Tests", run_rust_tests)' in source
 
+    def test_ci_builds_recorder_binary_before_system_tests_even_on_github_actions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GitHub's ``ci`` job delegates ``Rust Tests`` but still needs the binary."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.delenv(rust_gate.RUST_GATE_VAR, raising=False)
+
+        captured: list[tuple[str, Any]] = []
+
+        def fake_pipeline(all_stages: list[tuple[str, Any]], **_kwargs: Any) -> bool:
+            captured.extend(all_stages)
+            return True
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+        ):
+            ci.main()
+
+        names = [name for name, _ in captured]
+        assert "System Tests" in names
+        before_system = captured[: names.index("System Tests")]
+
+        invoked_cmds: list[list[str]] = []
+
+        def fake_run_capped(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            invoked_cmds.append(list(cmd))
+            return _done(0)
+
+        with (
+            patch.object(rust_gate, "find_tool", side_effect=_which()),
+            patch.object(rust_gate, "run_capped", side_effect=fake_run_capped),
+        ):
+            for name, fn in before_system:
+                if "Rust" in name or "Recorder" in name:
+                    fn()
+
+        assert any(
+            len(cmd) >= 4
+            and Path(cmd[0]).name == "cargo"
+            and cmd[1] == "build"
+            and "--bin" in cmd
+            and "silvasonic-recorder" in cmd
+            for cmd in invoked_cmds
+        ), (
+            "No stage before System Tests built silvasonic-recorder under GITHUB_ACTIONS=true: "
+            f"{invoked_cmds}"
+        )
+
+    def test_build_recorder_fails_when_cargo_missing(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Building the Recorder binary must fail loud if cargo is absent."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        with (
+            patch.object(rust_gate, "find_tool", side_effect=_which("cargo")),
+            patch.object(rust_gate, "run_capped") as run,
+            pytest.raises(SystemExit) as exited,
+        ):
+            rust_gate.build_recorder_binary()
+        assert exited.value.code == 1
+        assert "cargo not found" in capsys.readouterr().out
+        run.assert_not_called()
+
     def test_test_runner_and_justfile_expose_rust_recipes(self) -> None:
         assert "rust" in test_script.SUITES
         justfile_text = _JUSTFILE.read_text(encoding="utf-8")
