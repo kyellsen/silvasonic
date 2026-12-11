@@ -243,6 +243,7 @@ class TestOptInCoverage:
             patch.object(test_runner, "ensure_initialized"),
             patch.object(test_runner, "configure_podman_env"),
             patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+            patch.object(test_runner, "run_rust", return_value=0),
             pytest.raises(SystemExit) as ended,
         ):
             test_runner.main()

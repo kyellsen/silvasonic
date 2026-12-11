@@ -85,14 +85,24 @@ def cmd_rust_test(cargo: str = "cargo") -> list[str]:
 
 
 def _skip_note(label: str) -> StageNote | None:
-    """Return a StageNote if ``SILVASONIC_RUST_GATE=skip`` is set, else None."""
-    if os.environ.get(RUST_GATE_VAR, "").strip().lower() != "skip":
-        return None
-    if os.environ.get("GITHUB_ACTIONS"):
-        print(f"  ↪️  {RUST_GATE_VAR}=skip: {label} runs in the rust job.")
+    """Return a StageNote if Rust checks are delegated or skipped, else None.
+
+    Locally ``SILVASONIC_RUST_GATE=skip`` skips with a warning. On GitHub
+    Actions the dedicated ``rust`` job runs ``cargo fmt``, ``clippy``, and
+    ``cargo test`` natively on x86_64 and arm64, so unset or ``skip`` inside
+    another job (such as ``ci``) delegates to that job without editing it.
+    """
+    mode = os.environ.get(RUST_GATE_VAR, "").strip().lower()
+    if mode == "skip":
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"  ↪️  {RUST_GATE_VAR}=skip: {label} runs in the rust job.")
+            return StageNote("runs in the rust job", elsewhere=True)
+        print(f"  ⚠️  {RUST_GATE_VAR}=skip: {label} did not run.")
+        return StageNote(f"skipped by {RUST_GATE_VAR}=skip")
+    if os.environ.get("GITHUB_ACTIONS") and not mode:
+        print(f"  ↪️  GITHUB_ACTIONS: {label} runs in the rust job.")
         return StageNote("runs in the rust job", elsewhere=True)
-    print(f"  ⚠️  {RUST_GATE_VAR}=skip: {label} did not run.")
-    return StageNote(f"skipped by {RUST_GATE_VAR}=skip")
+    return None
 
 
 def check_rust_static() -> StageNote | None:

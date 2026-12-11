@@ -241,18 +241,22 @@ class TestCiWorkflowRustMatrix:
         checkout = next(step for step in steps if "uses" in step and "checkout" in step["uses"])
         assert checkout["with"]["persist-credentials"] is False
 
-    def test_ci_job_installs_rust_audio_headers_and_skips_rust_on_docs_only(self) -> None:
+    def test_ci_job_defers_rust_gate_on_github_actions_without_editing_ci_job(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On GitHub Actions, ``rust_gate`` defers to the ``rust`` job without editing ``ci``."""
         workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
-        ci_steps = workflow["jobs"]["ci"]["steps"]
+        assert "rust" in workflow["jobs"]
+        assert "release" in workflow["jobs"]
 
-        docs_step = next(step for step in ci_steps if step.get("name") == "Run Docs-Only Checks")
-        assert docs_step["env"][rust_gate.RUST_GATE_VAR] == "skip"
-
-        install_step = next(step for step in ci_steps if step.get("name") == "Install system tools")
-        assert "libasound2-dev" in install_step["run"]
-        assert "libflac-dev" in install_step["run"]
-        assert "libsoxr-dev" in install_step["run"]
-        assert "flac" in install_step["run"]
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.delenv(rust_gate.RUST_GATE_VAR, raising=False)
+        with patch.object(rust_gate, "run_capped") as run:
+            static_note = rust_gate.check_rust_static()
+            test_note = rust_gate.run_rust_tests()
+        assert static_note == StageNote("runs in the rust job", elsewhere=True)
+        assert test_note == StageNote("runs in the rust job", elsewhere=True)
+        run.assert_not_called()
 
     def test_keep_file_protects_cargo_target_directory(self) -> None:
         """``just clear`` runs inside ``just ci`` after Rust Tests; ``target/`` must stay kept."""
