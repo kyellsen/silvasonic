@@ -58,7 +58,7 @@ The API is also the new reader of service status and logs. ADR-0041 takes status
 **TO-BE (Stage 2 native stack):** How the per-station setup code is created and read, the `fleet-agent`'s station-owned token file, enforcing `require_role` on existing domain routes and updating `GET /info`, and retiring the Gateway's own login (`basic_auth`) wait for the native systemd stack of Stage 2 ([ADR-0042](../../adr/0042-native-units-rust-first.md)).
 
 - [x] Server-side sessions in a cookie (`__Host-Http-silvasonic_session` on HTTPS, `silvasonic_session` on plain HTTP per ADR-0034 §5.3) for browsers and revocable `sst_` API tokens (with optional `["read"]` scope and expiry) for scripts; **TO-BE (Stage 2):** station-owned `fleet-agent` token file wired into the native units
-- [x] Hardening aligned with Arbosphere FT-03: sliding-window login throttling with server-verified `trusted_devices` (`silvasonic_device` cookie), `session_required` on user/role/password/token writes, dummy Argon2id check against account enumeration, `Cache-Control: no-store`, static crypto guard test, `/users` CRUD with last-admin and reviewer-deletion guards, and `GET /audit-log`
+- [ ] Hardening aligned with Arbosphere FT-03 — **AS-IS:** sliding-window login throttling with server-verified `trusted_devices` (`silvasonic_device` cookie), `session_required` on user/role/password/token writes, dummy Argon2id check against account enumeration, `Cache-Control: no-store`, static crypto guard test, `/users` CRUD with last-admin and reviewer-deletion guards, and `GET /audit-log`; **TO-BE:** written review against OWASP ASVS 4.0 L1 V2/V3 (ADR-0034; required before Phase 3 closes)
 - [x] Controller's `AuthSeeder` and default seeded user removed (`6ad2bba6`), and `POST /setup` served; **TO-BE (Stage 2):** native installer/unit provisions and reads the per-station setup code
 - [ ] Enforce the three roles (`viewer` / `operator` / `admin` via `x-required-role`, extensible by design; confirmed on 2026-12-09) on existing domain routes and report sign-in state in `GET /info` (Stage 2)
 - [ ] Retire the Gateway's `basic_auth` once sign-in enforcement is active on the native stack (Stage 2, after a soak)
@@ -101,7 +101,7 @@ Moved to [v0.13.0](milestone_0_13_0.md) with the second stage of ADR-0041: the l
 
 - ~~ADR-0034 accepted~~ (accepted on 2026-12-09).
 - ~~First-boot setup (`POST /setup`), retirement of `AuthSeeder` (`6ad2bba6`), sessions (`/auth/*`), revocable API tokens (`/auth/tokens`), user management (`/users`) and the audit log (`GET /audit-log`)~~ (**AS-IS:** all 16 routes and their rules are served on `main`).
-- **TO-BE (Stage 2 native stack):** per-station setup code provisioning and reading, the `fleet-agent` token file wired into the native units, route enforcement (`require_role`) on existing domain routes and `GET /info` auth-method reporting, and retiring the Gateway's `basic_auth` (after a soak).
+- **TO-BE (Stage 2 native stack & Phase 3 sign-off):** per-station setup code provisioning and reading, the `fleet-agent` token file wired into the native units, route enforcement (`require_role`) on existing domain routes and `GET /info` auth-method reporting, the written OWASP ASVS 4.0 L1 V2/V3 review (ADR-0034), and retiring the Gateway's `basic_auth` (after a soak).
 
 **The rest:**
 
