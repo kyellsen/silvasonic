@@ -494,10 +494,17 @@ class AuthHttpMiddleware:
         await problem_response(Request(scope), problem)(scope, receive, send)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Enforce body caps on ``/api/v1`` and ``no-store`` on ``/setup`` and ``/auth/*``."""
+        """Apply trusted-proxy scheme, ``/api/v1`` body caps, and auth ``no-store`` headers."""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+
+        request = Request(scope)
+        if is_trusted_proxy(request):
+            effective_scheme = "https" if is_https_request(request) else "http"
+            if scope.get("scheme") != effective_scheme:
+                scope = dict(scope)
+                scope["scheme"] = effective_scheme
 
         path = str(scope.get("path", ""))
         under_api = _is_api_path(path)
