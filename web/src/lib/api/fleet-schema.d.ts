@@ -848,7 +848,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`, `user_has_reviews`) */
+        /** @description The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`) */
         Conflict: {
             headers: {
                 [name: string]: unknown;

@@ -28,12 +28,10 @@ Implements the nine sign-in, session, password and API token operations:
 
 from __future__ import annotations
 
-import contextlib
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -79,17 +77,17 @@ from silvasonic.api.auth.throttle import (
     rollback_unjudged_throttle_lease,
 )
 from silvasonic.api.auth.tokens import create_personal_token, revoke_api_token
-from silvasonic.api.writes import write
+from silvasonic.api.writes import opportunistic_write, write
 from silvasonic.apikit.problems import ApiError, invalid_parameter, not_found
 from silvasonic.core.database.models.auth import ApiToken, AuthSession, TrustedDevice
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import SchemaVersionError
-from silvasonic.core.database.session import BUSY_TIMEOUT_MS, READ_SNAPSHOT
+from silvasonic.core.database.session import READ_SNAPSHOT
 from silvasonic.core.schemas import api as v1
 from sqlalchemy import delete, event, select
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
 logger = structlog.get_logger()
@@ -136,7 +134,7 @@ class FailedAuthAuditLimiter:
     Bounds persisted failed-auth audit rows (``auth.login_failed``,
     ``auth.setup_failed``, ``auth.password_change_failed``) globally to
     :data:`FAILED_AUTH_AUDIT_GLOBAL_LIMIT` (20/min) on an injectable monotonic
-    clock, emitting at most one warning per saturated burst.
+    clock, emitting at most one warning per window while saturated.
     """
 
     def __init__(
@@ -151,7 +149,7 @@ class FailedAuthAuditLimiter:
         self._window_s = window_s
         self._monotonic = monotonic
         self._timestamps: deque[float] = deque()
-        self._warned = False
+        self._last_warned_at: float | None = None
 
     def allow(self, *, now: float | None = None) -> tuple[bool, bool]:
         """Return ``(allowed, should_warn)`` for one failed-auth audit event."""
@@ -161,10 +159,9 @@ class FailedAuthAuditLimiter:
             self._timestamps.popleft()
         if len(self._timestamps) < self._global_limit:
             self._timestamps.append(ts)
-            self._warned = False
             return True, False
-        if not self._warned:
-            self._warned = True
+        if self._last_warned_at is None or (ts - self._last_warned_at) >= self._window_s:
+            self._last_warned_at = ts
             return False, True
         return False, False
 
@@ -256,45 +253,6 @@ async def record_failed_auth_audit(
     return True
 
 
-@asynccontextmanager
-async def _opportunistic_auth_write(
-    auth_writers: async_sessionmaker[AsyncSession],
-    *,
-    busy_timeout_ms: int = OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS,
-) -> AsyncGenerator[AsyncSession]:
-    """Run one best-effort route-level 403 audit write with a short SQLite ``busy_timeout``."""
-    bind = auth_writers.kw.get("bind")
-    if not isinstance(bind, AsyncEngine):
-        async with write(auth_writers) as session:
-            yield session
-        return
-    try:
-        async with bind.connect() as conn:
-            raw = await conn.get_raw_connection()
-            dbapi = raw.driver_connection
-            if dbapi is not None:
-                cursor = await dbapi.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
-                await cursor.close()
-            try:
-                async with auth_writers(bind=conn) as session, session.begin():
-                    yield session
-            finally:
-                if dbapi is not None:
-                    with contextlib.suppress(Exception):
-                        restore_cursor = await dbapi.execute(
-                            f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}"
-                        )
-                        await restore_cursor.close()
-    except OperationalError as error:
-        if "locked" not in str(error.orig) and "busy" not in str(error.orig):
-            raise
-        raise ApiError(
-            503,
-            "database_busy",
-            "The station database stayed locked; try again.",
-        ) from error
-
-
 async def _record_route_denied_audit(
     request: Request,
     principal: Principal,
@@ -326,7 +284,9 @@ async def _record_route_denied_audit(
         else raw_target
     )
     try:
-        async with _opportunistic_auth_write(auth_writers) as db:
+        async with opportunistic_write(
+            auth_writers, busy_timeout_ms=OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS
+        ) as db:
             record_audit(
                 db,
                 actor_type=principal.actor_type,
