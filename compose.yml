@@ -22,15 +22,15 @@
 name: silvasonic
 
 # The runtime directory (ADR-0041 §5): status files in memory, at
-# SILVASONIC_RUNTIME_PATH on the host ($XDG_RUNTIME_DIR/silvasonic unless .env
-# says otherwise). scripts/compose.py creates it and each Tier 1 service's
-# subdirectory before podman-compose runs, and exports the variable; it falls
-# back to another directory rather than let a mount stop a start, unless no
-# candidate can be made at all. In a
-# container the directory is /run/silvasonic, and `environment:` says so over
-# the host path `env_file:` would pass. A service mounts its own subdirectory
-# read-write; the Controller mounts the whole directory read-write (it makes
-# the Tier 2 subdirectories), the API reads it whole.
+# SILVASONIC_RUNTIME_PATH on the host (/run/silvasonic unless .env says
+# otherwise, matching the native Recorder unit). scripts/compose.py creates it
+# and each Tier 1 service's subdirectory before podman-compose runs, and
+# exports the variable; it falls back to $XDG_RUNTIME_DIR/silvasonic, /tmp or
+# .tmp/ rather than let a mount stop a start, unless no candidate can be made
+# at all. In a container the directory is /run/silvasonic, and `environment:`
+# says so over the host path `env_file:` would pass. A service mounts its own
+# subdirectory read-write; the Controller mounts the whole directory read-write
+# (it makes the Tier 2 subdirectories), the API reads it whole.
 
 # Every image `just ci` builds carries that run's build ID, and its system and
 # smoke stages check it (silvasonic.test_utils.built_images). Empty otherwise.
@@ -87,6 +87,8 @@ services:
       labels: *build-labels
     restart: "no"
     env_file: .env
+    environment:
+      SILVASONIC_DB_PATH: /data/database/silvasonic.db
     command: [ "silvasonic.core.database.migrate" ]
     volumes:
       # The directory: the step writes its backup beside the database.
@@ -119,6 +121,8 @@ services:
       SILVASONIC_NETWORK: silvasonic-net
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_CONTROLLER_PORT: "9100"  # Container port; .env picks the host port
+      SILVASONIC_DB_PATH: /data/database/silvasonic.db
+      SILVASONIC_RECORDER_CONFIG_DIR: /data/config/recorder
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
       # Where Podman finds it, for the Tier 2 containers' mounts
       SILVASONIC_RUNTIME_HOST_PATH: ${SILVASONIC_RUNTIME_PATH}
@@ -141,7 +145,7 @@ services:
         condition: service_healthy
     networks:
       - silvasonic-net
-    # Hardware access (same privilege level as recorder for consistency)
+    # Hardware access for USB audio device scanning (/proc/asound, /sys)
     privileged: true
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:9100/healthy" ]
@@ -170,6 +174,9 @@ services:
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_PROCESSOR_PORT: "9200"  # Container port; .env picks the host port
+      SILVASONIC_DB_PATH: /data/database/silvasonic.db
+      SILVASONIC_RECORDINGS_DIR: /data/recorder
+      SILVASONIC_PROCESSOR_DIR: /data/processor
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_PROCESSOR_PORT:-9200}:9200"
@@ -295,6 +302,9 @@ services:
     environment:
       SILVASONIC_REDIS_URL: redis://redis:6379/0
       SILVASONIC_API_PORT: "8000"  # Container port; .env picks the host port
+      SILVASONIC_DB_PATH: /data/database/silvasonic.db
+      SILVASONIC_API_RECORDINGS_PATH: /data/recorder
+      SILVASONIC_API_STORAGE_PATH: /data/recorder
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_API_PORT:-8000}:8000"
@@ -391,6 +401,7 @@ services:
     env_file: .env
     environment:
       SILVASONIC_API_ROOT_PATH: /db-viewer
+      SILVASONIC_DB_PATH: /data/database/silvasonic.db
     # Resource Limits & QoS (ADR-0020 §2.1): development tool until retired
     # (R11), off on a station; not measured, sized like the retired web-mock,
     # a FastAPI tool of the same kind (95 MiB private on the Pi 5, 2026-12-05).

@@ -36,6 +36,7 @@ OVERRIDE_FILE = "compose.override.yml"
 # and a tmpfs is empty after every boot. The Controller mounts the whole
 # directory and makes its own and the Tier 2 subdirectories itself.
 RUNTIME_VAR = "SILVASONIC_RUNTIME_PATH"
+DEFAULT_RUNTIME_PATH = Path("/run/silvasonic")
 RUNTIME_SUBDIRS = ("processor", "api", "fleet-agent")
 
 
@@ -52,27 +53,35 @@ def runtime_path() -> Path:
     """The station's runtime directory on this host.
 
     ``SILVASONIC_RUNTIME_PATH`` from the environment or ``.env``, otherwise
-    ``silvasonic`` in the user's runtime directory, which rootless Podman
-    needs anyway (``$XDG_RUNTIME_DIR``, ``/run/user/<uid>`` without it).
+    ``/run/silvasonic`` to match the native Recorder systemd unit
+    (``deploy/native/tmpfiles/silvasonic.conf``, ADR-0041, ADR-0042).
     """
     configured = os.environ.get(RUNTIME_VAR) or load_env_value(RUNTIME_VAR)
     if configured:
         return Path(configured).expanduser()
-    base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return Path(base) / "silvasonic"
+    return DEFAULT_RUNTIME_PATH
 
 
-def _fallback_runtime_paths() -> list[Path]:
+def _fallback_runtime_paths(configured: Path | None = None) -> list[Path]:
     """Where the runtime directory goes when the configured one cannot be made.
 
-    First the temporary directory (a tmpfs on Debian and Fedora), under a
-    name of this user; then the checkout's own ``.tmp/``, which exists
-    wherever compose runs. Both lose the directory's guarantee of memory.
+    When using the station default (``/run/silvasonic``) on a host where
+    ``tmpfiles.d`` has not created it (e.g. a developer laptop), try
+    ``$XDG_RUNTIME_DIR/silvasonic`` first so status files stay in tmpfs.
+    Then try the temporary directory under a name of this user, and finally
+    the checkout's own ``.tmp/``.
     """
-    return [
-        Path(tempfile.gettempdir()) / f"silvasonic-runtime-{os.getuid()}",
-        PROJECT_ROOT / ".tmp" / "runtime",
-    ]
+    candidates: list[Path] = []
+    if configured == DEFAULT_RUNTIME_PATH:
+        base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        candidates.append(Path(base) / "silvasonic")
+    candidates.extend(
+        [
+            Path(tempfile.gettempdir()) / f"silvasonic-runtime-{os.getuid()}",
+            PROJECT_ROOT / ".tmp" / "runtime",
+        ]
+    )
+    return candidates
 
 
 def _make_runtime_dir(path: Path) -> None:
@@ -113,7 +122,7 @@ def prepare_runtime_dir() -> Path:
     fallback.
     """
     configured = runtime_path()
-    for path in [configured, *_fallback_runtime_paths()]:
+    for path in [configured, *_fallback_runtime_paths(configured)]:
         try:
             _make_runtime_dir(path)
         except OSError as exc:
