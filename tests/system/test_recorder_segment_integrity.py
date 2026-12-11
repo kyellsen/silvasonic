@@ -42,6 +42,12 @@ from .conftest import PODMAN_SOCKET, RECORDER_IMAGE, SOCKET_AVAILABLE, require_r
 
 pytestmark = [
     pytest.mark.system,
+    pytest.mark.skip(
+        reason=(
+            "blocked on rc2: expects the Rust Recorder binary instead of the "
+            "Python/FFmpeg Recorder container"
+        )
+    ),
     pytest.mark.skipif(
         not SOCKET_AVAILABLE,
         reason=f"Podman socket not found at {PODMAN_SOCKET}",
