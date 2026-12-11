@@ -3484,3 +3484,137 @@ class TestR2cReviewFixes:
         assert err is not None
         if case == "fifo":
             assert err == "status_not_regular_file"
+
+    def test_f4_root_without_config_refuses_symlinks_traversal_and_verify_as_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Finding 4: root no-config refuses symlinks, bad names, and delegates verify."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_f4", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        def _make_stat(orig: Any, overrides: dict[str, tuple[int, int]]) -> Any:
+            def _inner(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                res = orig(p, *args, **kwargs)
+                if not isinstance(p, int):
+                    key = os.path.normpath(os.fspath(p))
+                    if key in overrides:
+                        uid, mode = overrides[key]
+                        lst = list(res)
+                        lst[stat.ST_UID] = uid
+                        lst[stat.ST_MODE] = (res.st_mode & ~0o7777) | mode
+                        return os.stat_result(lst)
+                return res
+
+            return _inner
+
+        script_ov: dict[str, tuple[int, int]] = {}
+        assert accept_mod.__file__ is not None
+        for candidate in (
+            Path(accept_mod.__file__).absolute(),
+            Path(accept_mod.__file__).resolve(),
+        ):
+            script_ov[os.path.normpath(str(candidate))] = (0, 0o644)
+            for anc in candidate.parents:
+                script_ov[os.path.normpath(str(anc))] = (0, 0o755)
+
+        # (a1) Root mode without --config refuses a symlinked .json in config/recorder/.
+        env_sym = _FakeStationEnv(tmp_path / "sym-file", processed_enabled=False)
+        outside = tmp_path / "outside-secret.json"
+        outside.write_text(env_sym.config_file.read_text(encoding="utf-8"), encoding="utf-8")
+        env_sym.config_file.unlink()
+        env_sym.config_file.symlink_to(outside)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod.os, "stat", _make_stat(real_stat, script_ov))
+            mp.setattr(accept_mod.os, "lstat", _make_stat(real_lstat, script_ov))
+            code_a1 = accept_mod.main(["--root", str(env_sym.root), "--window", "0"])
+        out_a1 = json.loads(capsys.readouterr().out)
+        assert code_a1 == 1, out_a1
+        assert "symlink" in out_a1["error"].lower(), out_a1
+
+        # (a2) Root mode without --config refuses a symlinked config/recorder directory.
+        env_symdir = _FakeStationEnv(tmp_path / "sym-dir", processed_enabled=False)
+        real_cfg_dir = tmp_path / "real-cfg-dir"
+        real_cfg_dir.mkdir()
+        (real_cfg_dir / env_symdir.config_file.name).write_text(
+            env_symdir.config_file.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        env_symdir.config_file.unlink()
+        (env_symdir.data_root / "config" / "recorder").rmdir()
+        (env_symdir.data_root / "config" / "recorder").symlink_to(real_cfg_dir)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod.os, "stat", _make_stat(real_stat, script_ov))
+            mp.setattr(accept_mod.os, "lstat", _make_stat(real_lstat, script_ov))
+            code_a2 = accept_mod.main(["--root", str(env_symdir.root), "--window", "0"])
+        out_a2 = json.loads(capsys.readouterr().out)
+        assert code_a2 == 1, out_a2
+        assert "symlink" in out_a2["error"].lower(), out_a2
+
+        # (b) _load_targets rejects traversal / separators in workspace_name and instance_id.
+        for field, bad_val in (
+            ("workspace_name", "../../escaped"),
+            ("workspace_name", "nested/ws"),
+            ("workspace_name", r"nested\ws"),
+            ("instance_id", "../escape"),
+            ("instance_id", "a/b"),
+        ):
+            env_bad = _FakeStationEnv(
+                tmp_path / f"bad-{field}-{bad_val.replace('/', '_').replace(chr(92), '_')}",
+                processed_enabled=False,
+            )
+            doc = json.loads(env_bad.config_file.read_text(encoding="utf-8"))
+            doc[field] = bad_val
+            env_bad.config_file.write_text(json.dumps(doc), encoding="utf-8")
+            with pytest.raises(ValueError, match=field):
+                accept_mod._load_targets(env_bad.data_root, None)
+
+        # (c) Under geteuid()==0, _check_recorder_verify delegates via runuser -u <owner>.
+        env_v = _FakeStationEnv(tmp_path / "verify-root", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env_v.workspace, start=t0, seq=0, processed_enabled=False)
+        seg_path = env_v.workspace / "data" / "raw" / entry["files"]["raw"]["name"]
+        targets = accept_mod._load_targets(env_v.data_root, None)
+
+        runuser_log = tmp_path / "verify-runuser.log"
+        fake_runuser = env_v.bin_dir / "runuser"
+        fake_runuser.write_text(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            f"with Path({str(runuser_log)!r}).open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "sep = args.index('--')\n"
+            "proc = subprocess.run(args[sep + 1:], check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        fake_runuser.chmod(0o755)
+        expected_user = pwd.getpwuid(env_v.data_root.stat().st_uid).pw_name
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setenv("PATH", f"{env_v.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+            res = accept_mod._check_recorder_verify(
+                env_v.release_dir, targets, {targets[0].instance_id: [seg_path]}
+            )
+        assert res["ok"] is True, res
+        assert runuser_log.is_file(), "expected runuser to be invoked for recorder verify as root"
+        logged = [json.loads(line) for line in runuser_log.read_text(encoding="utf-8").splitlines()]
+        assert any(
+            args[:3] == ["-u", expected_user, "--"] and "verify" in args for args in logged
+        ), logged
