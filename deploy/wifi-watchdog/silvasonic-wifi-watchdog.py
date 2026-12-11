@@ -321,6 +321,29 @@ def _clear_grace_only(prev: DeviceState) -> DeviceState:
     return replace(prev, first_seen_down=None)
 
 
+def _clear_all_grace(state: WatchdogState) -> WatchdogState:
+    """Clear ``first_seen_down`` across tracked devices while keeping back-off."""
+    return WatchdogState(
+        devices={name: _clear_grace_only(dev) for name, dev in state.devices.items()}
+    )
+
+
+def _persist_cleared_grace(
+    state_path: Path,
+    loaded: WatchdogState | None = None,
+    *,
+    was_corrupt: bool = False,
+) -> None:
+    """Clear ``first_seen_down`` on disk after a tick that could not query NetworkManager."""
+    if loaded is None:
+        if not state_path.exists():
+            return
+        loaded, was_corrupt = load_state(state_path)
+    cleared = _clear_all_grace(loaded)
+    if was_corrupt or cleared != loaded:
+        save_state(state_path, cleared)
+
+
 def _is_connected_state(state: str) -> bool:
     """Return True for NetworkManager ``connected`` device states."""
     return state == "connected" or state.startswith("connected ")
@@ -669,6 +692,7 @@ def run_tick(
         emit,
     )
     if radio_res is None:
+        _persist_cleared_grace(state_path)
         return 0
     wifi_radio_enabled = parse_radio_status(radio_res.stdout)
 
@@ -679,6 +703,7 @@ def run_tick(
         emit,
     )
     if device_res is None:
+        _persist_cleared_grace(state_path)
         return 0
     devices = parse_wifi_devices(device_res.stdout)
     loaded_state, state_was_corrupt = load_state(state_path)
@@ -712,6 +737,7 @@ def run_tick(
             emit,
         )
         if conn_res is None:
+            _persist_cleared_grace(state_path, loaded_state, was_corrupt=state_was_corrupt)
             return 0
         summaries, names = parse_connection_summaries(conn_res.stdout)
         sensitive_names.extend(names)
@@ -741,6 +767,7 @@ def run_tick(
                     allow_nonzero=True,
                 )
                 if detail_res is None:
+                    _persist_cleared_grace(state_path, loaded_state, was_corrupt=state_was_corrupt)
                     return 0
                 if detail_res.returncode == 0:
                     mode, iface, ssid = parse_profile_details(detail_res.stdout)
@@ -834,12 +861,12 @@ def run_tick(
                 up_res = nmcli_runner(cmd, NMCLI_UP_TIMEOUT_S)
             except FileNotFoundError:
                 emit("event=skip reason=nmcli_missing")
-                save_state(state_path, current_state)
+                save_state(state_path, _clear_all_grace(current_state))
                 return 0
             except OSError as exc:
                 detail = sanitize_stderr(str(exc), sensitive_names)
                 emit(f"event=skip reason=nmcli_unusable cmd=connection_up detail={detail}")
-                save_state(state_path, current_state)
+                save_state(state_path, _clear_all_grace(current_state))
                 return 0
             except subprocess.TimeoutExpired:
                 emit(
@@ -854,7 +881,7 @@ def run_tick(
                 break
             if _is_nm_not_running(up_res):
                 emit("event=skip reason=networkmanager_not_running")
-                save_state(state_path, current_state)
+                save_state(state_path, _clear_all_grace(current_state))
                 return 0
             detail = sanitize_stderr(up_res.stderr, sensitive_names)
             emit(
