@@ -1645,6 +1645,179 @@ class TestPasswordAndTokenRoutes:
                     )
                 ).status_code == 200
 
+    async def test_password_change_publishes_revocations_and_returns_204_when_lease_release_busy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: once password change commits, a 503 lease release still publishes and returns 204."""
+        import silvasonic.api.routes.auth as auth_route
+        from silvasonic.apikit.problems import ApiError
+
+        async def _busy_release(*_args: Any, **_kwargs: Any) -> None:
+            raise ApiError(
+                503,
+                "database_busy",
+                "The station database stayed locked; try again.",
+                headers={"Retry-After": "5"},
+            )
+
+        monkeypatch.setattr(auth_route, "release_throttle_lease", _busy_release)
+        clock = _FakeClock()
+
+        async with _auth_env(tmp_path, clock=clock) as env:
+            alice, old_pw = await _add_user(
+                env.writers, username="alice", role="operator", now=clock.utc()
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_s1, s1_tok, _ = await _login_client(client, username="alice", password=old_pw)
+                s1_id = uuid.UUID(r_s1.json()["id"])
+                client.cookies.clear()
+
+                r_s2, _, _ = await _login_client(client, username="alice", password=old_pw)
+                s2_id = uuid.UUID(r_s2.json()["id"])
+                client.cookies.clear()
+
+                r_tok = await client.post(
+                    f"{PREFIX}/auth/tokens",
+                    json={"name": "m1-tok", "role": "operator"},
+                    headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s1_tok}"),
+                )
+                assert r_tok.status_code == 201
+                t1_id = uuid.UUID(r_tok.json()["id"])
+
+                p_s1 = Principal(
+                    kind="session",
+                    role="operator",
+                    owner_type="user",
+                    user_id=alice.id,
+                    username=alice.username,
+                    session_id=s1_id,
+                )
+                p_s2 = Principal(
+                    kind="session",
+                    role="operator",
+                    owner_type="user",
+                    user_id=alice.id,
+                    username=alice.username,
+                    session_id=s2_id,
+                )
+                p_t1 = Principal(
+                    kind="token",
+                    role="operator",
+                    owner_type="user",
+                    user_id=alice.id,
+                    username=alice.username,
+                    token_id=t1_id,
+                    token_name="m1-tok",
+                )
+
+                new_pw = _make_password("m1-changed")
+                bus = env.app.state.revocation_bus
+                with structlog.testing.capture_logs() as captured_logs:
+                    async with (
+                        bus.subscribe(p_s1) as q_s1,
+                        bus.subscribe(p_s2) as q_s2,
+                        bus.subscribe(p_t1) as q_t1,
+                    ):
+                        r_chg = await client.put(
+                            f"{PREFIX}/auth/password",
+                            json={"current_password": old_pw, "new_password": new_pw},
+                            headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s1_tok}"),
+                        )
+                        assert r_chg.status_code == 204
+                        assert r_chg.content == b""
+                        assert q_s1.empty()
+                        assert q_s2.get_nowait().session_id == s2_id
+                        assert q_t1.get_nowait().token_id == t1_id
+
+                assert any(
+                    entry.get("event") == "auth.password_change_lease_release_failed"
+                    for entry in captured_logs
+                )
+
+    async def test_password_change_notifies_session_swapped_during_argon2_hash(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: a session swap (S2 ends, S3 starts) during Argon2 still notifies S3 on the bus."""
+        import silvasonic.api.auth.credentials as creds_mod
+
+        orig_hash = creds_mod.hash_password
+        clock = _FakeClock()
+
+        async with _auth_env(tmp_path, clock=clock) as env:
+            alice, old_pw = await _add_user(
+                env.writers, username="alice", role="operator", now=clock.utc()
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_s1, s1_tok, _ = await _login_client(client, username="alice", password=old_pw)
+                s1_id = uuid.UUID(r_s1.json()["id"])
+                client.cookies.clear()
+
+                r_s2, _, _ = await _login_client(client, username="alice", password=old_pw)
+                s2_id = uuid.UUID(r_s2.json()["id"])
+                client.cookies.clear()
+
+                s3_holder: list[uuid.UUID] = []
+                q_s3_holder: list[Any] = []
+                bus = env.app.state.revocation_bus
+
+                async def _hash_with_session_swap(password: str) -> str:
+                    digest = await orig_hash(password)
+                    async with write(env.writers) as db:
+                        old_sess = await db.get(AuthSession, s2_id)
+                        assert old_sess is not None
+                        await db.delete(old_sess)
+                        s3_row, _ = create_session(db, alice, now=clock.utc())
+                        s3_id = s3_row.id
+                    s3_holder.append(s3_id)
+                    p_s3 = Principal(
+                        kind="session",
+                        role="operator",
+                        owner_type="user",
+                        user_id=alice.id,
+                        username=alice.username,
+                        session_id=s3_id,
+                    )
+                    sub_ctx = bus.subscribe(p_s3)
+                    q_s3 = await sub_ctx.__aenter__()
+                    q_s3_holder.append((sub_ctx, q_s3))
+                    return digest
+
+                monkeypatch.setattr(creds_mod, "hash_password", _hash_with_session_swap)
+
+                p_s1 = Principal(
+                    kind="session",
+                    role="operator",
+                    owner_type="user",
+                    user_id=alice.id,
+                    username=alice.username,
+                    session_id=s1_id,
+                )
+                try:
+                    async with bus.subscribe(p_s1) as q_s1:
+                        r_chg = await client.put(
+                            f"{PREFIX}/auth/password",
+                            json={
+                                "current_password": old_pw,
+                                "new_password": _make_password("l2-swap"),
+                            },
+                            headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s1_tok}"),
+                        )
+                        assert r_chg.status_code == 204
+                        assert len(s3_holder) == 1
+                        s3_id = s3_holder[0]
+                        _, q_s3 = q_s3_holder[0]
+                        assert q_s1.empty()
+                        assert not q_s3.empty(), "Swapped session S3 never received revocation"
+                        event = q_s3.get_nowait()
+                        assert event.session_id == s3_id
+                finally:
+                    for sub_ctx, _ in q_s3_holder:
+                        await sub_ctx.__aexit__(None, None, None)
+
     async def test_password_change_wrong_current_password_counts_in_account_bucket_l8(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
