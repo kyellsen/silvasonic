@@ -82,8 +82,16 @@ class StatusSource(Protocol):
         ...
 
 
-def parse_heartbeats(raw: Sequence[str | bytes | None]) -> dict[str, HeartbeatPayload]:
-    """Parse stored heartbeat documents; skip what is gone or does not validate."""
+#: Service name of the native Recorder (read from status files only, never Redis).
+_RECORDER_SERVICE = "recorder"
+
+
+def parse_heartbeats(
+    raw: Sequence[str | bytes | None],
+    *,
+    ignore_services: frozenset[str] = frozenset(),
+) -> dict[str, HeartbeatPayload]:
+    """Parse stored heartbeat documents; skip what is gone, ignored, or invalid."""
     result: dict[str, HeartbeatPayload] = {}
     for document in raw:
         if document is None:  # expired between listing and reading
@@ -92,6 +100,8 @@ def parse_heartbeats(raw: Sequence[str | bytes | None]) -> dict[str, HeartbeatPa
             beat = HeartbeatPayload.model_validate_json(document)
         except ValidationError as exc:
             logger.debug("api.heartbeat_unreadable", error=str(exc))
+            continue
+        if beat.service in ignore_services:
             continue
         result[beat.instance_id] = beat
     return result
@@ -142,7 +152,10 @@ class RedisStatusSource:
         if not self._was_available:
             logger.info("api.status_source_available", source="redis")
         self._was_available = True
-        return Heartbeats(available=True, by_instance=parse_heartbeats(values))
+        return Heartbeats(
+            available=True,
+            by_instance=parse_heartbeats(values, ignore_services=frozenset({_RECORDER_SERVICE})),
+        )
 
     async def close(self) -> None:
         """Close the connection pool, if one was opened."""
@@ -205,6 +218,9 @@ class FileStatusSource:
                 logger.debug(
                     "api.heartbeat_misplaced", instance=status.instance, claims=beat.instance_id
                 )
+                continue
+            if beat.service == _RECORDER_SERVICE and beat.recorder is None:
+                logger.debug("api.recorder_heartbeat_untyped", instance=status.instance)
                 continue
             # A native Recorder's terminal `stopped` status never expires (ADR-0042, B-5, N-7).
             is_terminal_stopped = beat.recorder is not None and beat.recorder.state == "stopped"

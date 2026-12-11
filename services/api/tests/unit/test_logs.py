@@ -218,10 +218,10 @@ class TestLogLine:
 
     def test_console_renderer_line(self) -> None:
         """A raw line of the console renderer gives its level; the prefix goes."""
-        raw = "10:01:58 [error    ] recorder.ffmpeg_failed         code=1"
+        raw = "10:01:58 [error    ] birdnet.inference_failed       code=1"
         line = line_of(payload(raw, level="raw"))
         assert line.level == "error"
-        assert line.message == "recorder.ffmpeg_failed         code=1"
+        assert line.message == "birdnet.inference_failed       code=1"
         assert line.fields["raw"] is True
 
     def test_raw_line_without_a_level(self) -> None:
