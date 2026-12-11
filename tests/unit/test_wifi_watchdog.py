@@ -923,6 +923,92 @@ class TestWifiWatchdogDecisions:
         assert len(logs_perm) == 1
         assert "nmcli_unusable" in logs_perm[0]
 
+    def test_grace_restarts_after_networkmanager_outage_while_preserving_backoff(
+        self, tmp_path: Path
+    ) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        mod.save_state(
+            state_file,
+            mod.WatchdogState(
+                devices={
+                    "wlan0": mod.DeviceState(
+                        failed_attempts=2,
+                        next_attempt_at=350.0,
+                        last_success_at=50.0,
+                        reconnect_count=1,
+                    )
+                }
+            ),
+        )
+        fake = _FakeNmcli(
+            mod,
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+            up_results={_UUID_1: (0, "")},
+        )
+
+        def nm_stopped(_cmd: Sequence[str], _timeout: float) -> Any:
+            return mod.CommandResult(8, "", "Error: NetworkManager is not running.\n")
+
+        logs: list[str] = []
+        # Tick 1: down observed, grace starts at t=100.
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        # Ticks 2 & 3: NetworkManager is away (exit 8).
+        for now in (220.0, 340.0):
+            assert (
+                mod.run_tick(
+                    state_file,
+                    nmcli_runner=nm_stopped,
+                    clock=lambda t=now: t,
+                    wall_clock=lambda t=now: 1700000000.0 + t,
+                    emit=logs.append,
+                )
+                == 0
+            )
+        # Tick 4: NM returns at t=400 (> 100+180 and > next_attempt_at=350).
+        # Grace must restart instead of attempting immediately; back-off stays intact.
+        logs.clear()
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 400.0,
+                wall_clock=lambda: 1700000400.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert [cmd for cmd, _ in fake.calls if "up" in cmd] == []
+        saved, was_corrupt = mod.load_state(state_file)
+        assert not was_corrupt
+        assert saved.devices["wlan0"].first_seen_down == 400.0
+        assert saved.devices["wlan0"].failed_attempts == 2
+        assert saved.devices["wlan0"].next_attempt_at == 350.0
+        assert any("event=seen_down" in line for line in logs)
+
+        # Tick 5: after full 180 s grace since NM came back, reconnect runs.
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 580.0,
+                wall_clock=lambda: 1700000580.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert len([cmd for cmd, _ in fake.calls if "up" in cmd]) == 1
+
     def test_connection_up_timeout_backs_off_and_exits_zero(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
         state_file = tmp_path / "state.json"
