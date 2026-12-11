@@ -22,8 +22,11 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 def _clean_git_env() -> dict[str, str]:
-    """Environment without inherited ``GIT_*`` hook variables."""
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """Environment isolated from inherited ``GIT_*`` hook vars and host gitconfig."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -333,6 +336,15 @@ class TestAttestGuardsAndFlow:
             cwd=tmp_path,
             check=False,
         )
+
+    def test_main_propagates_non_zero_exit_code(self) -> None:
+        with (
+            patch.object(attest, "run_attest", return_value=4) as run_attest_mock,
+            pytest.raises(SystemExit) as ended,
+        ):
+            attest.main(["--dry-run"])
+        assert ended.value.code == 4
+        run_attest_mock.assert_called_once_with(dry_run=True, remote="origin")
 
 
 @pytest.mark.unit
