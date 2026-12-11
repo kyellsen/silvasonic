@@ -1,12 +1,13 @@
 """Live log lines of the Tier 2 containers, as the Controller forwards them.
 
-**What exists (ADR-0022).**  The Controller follows the output of every
-container it manages — the Recorders and the analysis workers (BirdNET, bats),
-Tier 2 only — and publishes each line as JSON (``LogPayload``) on the Redis
-Pub/Sub channel ``silvasonic:logs``.  Pub/Sub keeps nothing: a line reaches
-whoever is subscribed at that moment.  The Tier 1 services (Controller,
-Processor, API, Gateway, Redis) are not forwarded, and nothing here reads
-them another way.
+**What exists (ADR-0022, ADR-0051).**  The Controller follows the output of
+every Tier 2 analysis worker container it manages (BirdNET, bats) and publishes
+each line as JSON (``LogPayload``) on the Redis Pub/Sub channel
+``silvasonic:logs``.  Native Recorder units log directly to ``systemd-journald``
+(``journalctl -u 'silvasonic-recorder@*'``) and are no longer forwarded to
+this stream; the Tier 1 services (Controller, Processor, API, Gateway, Redis)
+are not forwarded either.  Pub/Sub keeps nothing: a line reaches whoever is
+subscribed at that moment.
 
 **What the API makes of it.**  One :class:`LogHub` per process holds one
 subscription, from start to shutdown, whether anyone watches or not:

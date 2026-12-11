@@ -17,7 +17,6 @@ Skip conditions:
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import subprocess
@@ -32,6 +31,16 @@ import structlog
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.profile_matcher import ProfileMatcher
+from silvasonic.core.schemas.recorder import (
+    AlsaDeviceSelector,
+    DeviceSelector,
+    UsbPortSelector,
+    UsbSerialSelector,
+)
+from silvasonic.test_utils.recorder_binary import (
+    make_test_recorder_config,
+    write_recorder_config,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._hw_helpers import (
@@ -503,25 +512,17 @@ class TestDualMicHotPlug:
 class TestRecorderLiveHotPlug:
     """Interactive live hot-plug test of the native Rust ``silvasonic-recorder`` binary.
 
-    Verifies ADR-0051 §4 criterion 2 on a real USB microphone (e.g. RØDE NT-USB
-    with ``SILVASONIC_HW_PRIMARY_PROFILE=rode_nt_usb`` on the workstation):
+    Verifies ADR-0051 §4 criterion 2 on a real USB microphone:
     1. Native Rust Recorder captures valid lossless ``.flac`` segments live.
     2. Physical UNPLUG triggers ``ENODEV`` capture failure without deadlocking
-       the ALSA capture thread (non-blocking ``pcm.wait``) and enters watchdog
-       retry backoff.
-    3. Physical RE-PLUG lets the watchdog recover automatically (when the
-       kernel re-assigns the same ALSA card index) and produce fresh valid
-       ``.flac`` segments — or, if ALSA renumbers the card, cleanly verifies
-       the new device identity for Controller reconciliation.
+       the ALSA capture thread (non-blocking ``pcm.wait``) and transitions to
+       ``standby`` (``device_missing``) while staying alive.
+    3. Physical RE-PLUG lets the Recorder re-resolve the USB selector via sysfs
+       automatically (even if ALSA renumbers the card!) and produce fresh valid
+       ``.flac`` segments.
     4. ``SIGTERM`` drains cleanly with exit code 0 and an empty ``.buffer/``.
     """
 
-    @pytest.mark.skip(
-        reason=(
-            "blocked on rc2: invokes silvasonic-recorder without subcommand "
-            "(retired pre-R2a CLI) and awaits rc2 native hardware harness"
-        )
-    )
     def test_rust_recorder_recovers_across_usb_unplug_and_replug(self, tmp_path: Path) -> None:
         """Run native Rust Recorder across physical UNPLUG + RE-PLUG and clean SIGTERM."""
         assert PRIMARY_MIC is not None
@@ -529,41 +530,63 @@ class TestRecorderLiveHotPlug:
 
         found_before = _assert_detected(PRIMARY_MIC)
         device_before = found_before[0]
-        workspace = tmp_path / "recorder_hotplug"
-        workspace.mkdir(parents=True, exist_ok=True)
+        data_root = tmp_path / "data"
+        runtime_root = tmp_path / "runtime"
+        instance_id = device_before.stable_device_id
+        workspace_name = "recorder-hotplug"
+        workspace = data_root / "recorder" / workspace_name
         raw_dir = workspace / "data" / "raw"
 
-        cfg_json = json.dumps(
-            {
-                "audio": {
-                    "sample_rate_hz": PRIMARY_MIC.sample_rate_hz,
-                    "channels": PRIMARY_MIC.channels,
-                    "capture_channels": PRIMARY_MIC.capture_channels,
-                    "sample_format": "S16LE",
-                },
-                "processing": {"gain_db": 0.0},
-                "stream": {
-                    "raw_enabled": True,
-                    "processed_enabled": False,
-                    "segment_duration_s": 2,
-                },
-            }
+        selector: DeviceSelector
+        if (
+            device_before.usb_vendor_id
+            and device_before.usb_product_id
+            and device_before.usb_serial
+        ):
+            selector = UsbSerialSelector(
+                kind="usb_serial",
+                usb_vendor_id=device_before.usb_vendor_id.lower(),
+                usb_product_id=device_before.usb_product_id.lower(),
+                usb_serial=device_before.usb_serial,
+            )
+        elif (
+            device_before.usb_vendor_id
+            and device_before.usb_product_id
+            and device_before.usb_bus_path
+        ):
+            selector = UsbPortSelector(
+                kind="usb_port",
+                usb_vendor_id=device_before.usb_vendor_id.lower(),
+                usb_product_id=device_before.usb_product_id.lower(),
+                usb_bus_path=device_before.usb_bus_path,
+            )
+        else:
+            selector = AlsaDeviceSelector(kind="alsa", alsa_device=device_before.alsa_device)
+
+        cfg = make_test_recorder_config(
+            instance_id=instance_id,
+            workspace_name=workspace_name,
+            profile_slug=PRIMARY_MIC.slug,
+            device=selector,
+            sample_rate_hz=PRIMARY_MIC.sample_rate_hz,
+            channels=PRIMARY_MIC.capture_channels,
+            gain_db=0.0,
+            processed_enabled=False,
+            segment_duration_s=2,
+            output_format="flac",
         )
+        cfg_path = write_recorder_config(data_root, cfg)
+
         env = {
             **os.environ,
+            "SILVASONIC_DATA_ROOT": str(data_root),
+            "SILVASONIC_RUNTIME_PATH": str(runtime_root),
             "SILVASONIC_DEVELOPMENT_MODE": "false",
-            "SILVASONIC_RECORDER_DEVICE": device_before.alsa_device,
-            "SILVASONIC_RECORDER_WORKSPACE": str(workspace),
-            "SILVASONIC_RECORDER_PORT": "0",
-            "SILVASONIC_REDIS_URL": "",
-            # Generous retry budget + fast backoff so user has plenty of time to replug
-            "SILVASONIC_RECORDER_WATCHDOG_MAX_RESTARTS": "20",
-            "SILVASONIC_RECORDER_WATCHDOG_BASE_BACKOFF_S": "0.5",
-            "SILVASONIC_RECORDER_CONFIG_JSON": cfg_json,
+            "SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS": "200",
         }
 
         proc = subprocess.Popen(
-            [str(recorder_bin)],
+            [str(recorder_bin), "run", "--instance", instance_id, "--config", str(cfg_path)],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -583,55 +606,45 @@ class TestRecorderLiveHotPlug:
             info = sf.info(str(pre_flacs[0]))
             assert info.format == "FLAC"
             assert info.samplerate == PRIMARY_MIC.sample_rate_hz
-            assert info.channels == PRIMARY_MIC.channels
+            assert info.channels == PRIMARY_MIC.capture_channels
             log.info(
                 "test.recorder_hotplug_pre_segment",
                 file=pre_flacs[0].name,
                 device=device_before.alsa_device,
             )
 
-            # 2. Prompt physical UNPLUG — Recorder must detect ENODEV & keep retrying
+            # 2. Prompt physical UNPLUG — Recorder transitions to standby (device_missing)
             _do_unplug(PRIMARY_MIC)
             assert proc.poll() is None, "Recorder exited prematurely right after unplug"
 
-            # 3. Prompt physical RE-PLUG — wait for recovery
+            # 3. Prompt physical RE-PLUG — wait for automatic recovery via USB selector
             device_after = _do_replug(PRIMARY_MIC)
             assert device_after.stable_device_id == device_before.stable_device_id
 
-            if device_after.alsa_device == device_before.alsa_device:
-                pre_names = {p.name for p in raw_dir.glob("*.flac")}
-                rec_deadline = time.monotonic() + 25.0
-                new_flacs: list[Path] = []
-                while time.monotonic() < rec_deadline:
-                    current = sorted(raw_dir.glob("*.flac"))
-                    new_flacs = [p for p in current if p.name not in pre_names]
-                    if new_flacs:
-                        break
-                    assert proc.poll() is None, "Recorder died instead of recovering after replug"
-                    time.sleep(0.25)
-                assert new_flacs, (
-                    f"Recorder did not resume recording after replug on {device_after.alsa_device}"
-                )
-                log.info(
-                    "test.recorder_hotplug_recovered",
-                    new_segments=[p.name for p in new_flacs],
-                )
-            else:
-                log.info(
-                    "test.recorder_hotplug_card_renumbered",
-                    before=device_before.alsa_device,
-                    after=device_after.alsa_device,
-                )
+            pre_names = {p.name for p in raw_dir.glob("*.flac")}
+            rec_deadline = time.monotonic() + 25.0
+            new_flacs: list[Path] = []
+            while time.monotonic() < rec_deadline:
+                current = sorted(raw_dir.glob("*.flac"))
+                new_flacs = [p for p in current if p.name not in pre_names]
+                if new_flacs:
+                    break
+                assert proc.poll() is None, "Recorder died instead of recovering after replug"
+                time.sleep(0.25)
+            assert new_flacs, (
+                f"Recorder did not resume recording after replug on {device_after.alsa_device}"
+            )
+            log.info(
+                "test.recorder_hotplug_recovered",
+                new_segments=[p.name for p in new_flacs],
+            )
 
             # 4. Graceful SIGTERM drain
             proc.send_signal(signal.SIGTERM)
-            stdout, stderr = proc.communicate(timeout=15)
+            stdout, stderr = proc.communicate(timeout=20)
             assert proc.returncode == 0, (
                 f"Recorder did not exit 0 on SIGTERM ({proc.returncode}):\n"
                 f"stdout={stdout}\nstderr={stderr}"
-            )
-            assert '"watchdog.pipeline_failed"' in stdout, (
-                f"Expected watchdog.pipeline_failed on unplug, stdout:\n{stdout}"
             )
             assert '"recording.final_summary"' in stdout
 

@@ -28,8 +28,10 @@ from compose import compose, fleet_agent_runs
 # the Station app built inside (ADR-0036).
 SERVICES = ["controller", "database-migrate", "processor", "api", "gateway"]
 
-# Managed-profile services (require --profile managed to be visible)
-MANAGED_SERVICES = ["recorder", "birdnet", "bats"]
+# Managed-profile services (require --profile managed to be visible).
+# The Recorder runs as a native systemd template unit (ADR-0042 / ADR-0051),
+# not a container image.
+MANAGED_SERVICES = ["birdnet", "bats"]
 
 # The build ID that `just ci` gives each run (scripts/ci.py): compose.yml
 # writes it into every image as BUILD_LABEL, and the system and smoke stages

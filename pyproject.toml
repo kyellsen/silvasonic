@@ -10,7 +10,6 @@ dependencies = [
     "silvasonic-analysis",
     "silvasonic-controller",
     "silvasonic-processor",
-    "silvasonic-recorder",
     "silvasonic-db-viewer",
     "silvasonic-birdnet",
     "silvasonic-bats",
@@ -27,6 +26,7 @@ exclude = [
     "services/database",
     "packages/tests",
     "services/gateway",
+    "services/recorder",
 
     "services/web-interface",
     "services/icecast",
@@ -41,7 +41,6 @@ silvasonic-apikit = { workspace = true }
 silvasonic-analysis = { workspace = true }
 silvasonic-controller = { workspace = true }
 silvasonic-processor = { workspace = true }
-silvasonic-recorder = { workspace = true }
 silvasonic-db-viewer = { workspace = true }
 silvasonic-birdnet = { workspace = true }
 silvasonic-bats = { workspace = true }

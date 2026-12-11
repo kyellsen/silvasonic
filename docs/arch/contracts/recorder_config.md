@@ -1,23 +1,21 @@
 # Contract: `recorder-config`
 
-> **Status:** Normative (**TO-BE**, Stage 1) · **Version:** `1.0.0`
+> **Status:** Normative (**AS-IS**, enforced since 2026-12-11) · **Version:** `1.0.0`
 > **Source Model:** `silvasonic.core.schemas.recorder.RecorderConfig`
 > **JSON Schema:** [`contracts/recorder-config/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/schema.json)
 > **Identity Vectors:** [`contracts/recorder-config/examples/device_identity_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/recorder-config/examples/device_identity_vectors.json)
-> **Authority:** [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-3, D-8, B-1 to B-4, B-3a, B-6, B-6a)
+> **Authority:** [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-3, D-8, B-1 to B-4, B-3a, B-6, B-6a), [ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md)
 
 ## 1. Purpose
 
-**AS-IS:** The Controller injects Recorder settings into each Podman container through environment variables (`SILVASONIC_RECORDER_DEVICE`, `SILVASONIC_RECORDER_PROFILE_SLUG`, `SILVASONIC_INSTANCE_ID`, `SILVASONIC_RECORDER_CONFIG_JSON`) and a bind-mounted workspace directory.
+**AS-IS:** `recorder-config` is the Controller's sole lever over the native Rust Recorder (`RecorderConfigStore`, `services/controller/src/silvasonic/controller/recorder_config.py`). It is a standalone contract model (`silvasonic.core.schemas.recorder.RecorderConfig`; the former container env-var injection and legacy `RecorderRuntimeConfig` sections were removed on 2026-12-11 under [ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md)). A field appears here only if the native Rust Recorder reads it and behaves differently by it, or echoes it in `RecorderStatus` for correlation (`revision`, `profile_slug`).
 
-**TO-BE:** `recorder-config` is a standalone model of its own (it no longer reuses the legacy `RecorderRuntimeConfig` sections; B-4). A field appears here only if the native Rust Recorder reads it and behaves differently by it, or echoes it in `RecorderStatus` for correlation (`revision`, `profile_slug`). Legacy fields (`audio.match`, `stream.live_stream_enabled`, `processing.chunk_frames`, `processing.highpass_filter_hz`, `log_startup_s`, `log_summary_interval_s`, every `watchdog_*` field, and the 60 s segment-duration ceiling) are removed.
-
-## 2. File Location, Identity & Lifecycle (TO-BE)
+## 2. File Location, Identity & Lifecycle (AS-IS)
 
 *   **Path:** `<data_root>/config/recorder/<instance_id>.json` (default `/var/lib/silvasonic/config/recorder/<instance_id>.json`), mode `0644`, owner `silvasonic:silvasonic`.
-*   **Atomic write & single Controller lever (B-6):** To enable or reconfigure a microphone, the Controller writes to a sibling temporary file, fsyncs, and renames onto `<instance_id>.json`, bumping `revision` on every material change. To disable a microphone, the Controller removes `<instance_id>.json`. The Controller never talks to systemd and no root `reconcile` service exists.
+*   **Atomic write & single Controller lever (B-6):** To enable or reconfigure a microphone, the Controller writes to a sibling temporary file, fsyncs, sets mode `0644`, renames onto `<instance_id>.json`, and fsyncs the directory, bumping `revision` on every material change (persisted across removals and restarts in `.revisions`). To disable a microphone, the Controller removes `<instance_id>.json`. The Controller never talks to systemd or Podman for Recorders, and no root `reconcile` service exists.
 *   **Self-waiting Recorder (B-3, B-3a, B-6, B-6a):** `udev` starts `silvasonic-recorder@<instance_id>.service` for every plugged USB capture device whose identity matches `INSTANCE_ID_PATTERN` (with no `ConditionPathExists=` and no `BindsTo=` on a device unit). The Recorder watches `<data_root>/config/recorder/<instance_id>.json` and its ALSA device by itself:
-    *   File absent: stays in `standby` (`reason: "no_config"`) and **never opens or probes the capture device** (during Stage 1 a microphone may still belong to a container Recorder, B-6a).
+    *   File absent: stays in `standby` (`reason: "no_config"`) and **never opens or probes the capture device** (B-6a).
     *   File invalid, unreadable, higher major `contract_version`, or `instance_id != %i` at start: stays in `standby` (`reason: "config_rejected"` with `detail`), does **not** exit.
     *   File invalid, unreadable, higher major `contract_version`, or `instance_id != %i` while recording: **keeps recording with the active configuration** and reports `state: "recording", reason: "config_rejected"` with `detail` (B-3).
     *   File valid and changed while recording: taken over **in the running process** — finalises the open segment and re-initialises on the same path as a device that went and returned (B-3a). The Recorder **never exits for a configuration change** (with `Restart=always` and growing delay, exiting would cost up to the restart delay cap after earlier restarts); every exit is a failure or the answer to a signal.

@@ -90,11 +90,11 @@ class TestLogForwarderRedis:
         # Mock Podman: one container producing one JSON log line
         containers = [
             {
-                "name": "silvasonic-recorder-test-001",
+                "name": "silvasonic-birdnet-test-001",
                 "status": "running",
                 "labels": {
-                    "io.silvasonic.service": "recorder",
-                    "io.silvasonic.device_id": "test-device-001",
+                    "io.silvasonic.service": "birdnet",
+                    "io.silvasonic.device_id": "birdnet-001",
                 },
             },
         ]
@@ -136,9 +136,9 @@ class TestLogForwarderRedis:
             await cast(Any, subscriber).aclose()
 
         assert received is not None, "No log message received on Redis channel"
-        assert received["service"] == "recorder"
-        assert received["instance_id"] == "test-device-001"
-        assert received["container_name"] == "silvasonic-recorder-test-001"
+        assert received["service"] == "birdnet"
+        assert received["instance_id"] == "birdnet-001"
+        assert received["container_name"] == "silvasonic-birdnet-test-001"
         assert received["message"] == "Recording started"
         assert received["level"] == "info"
 
@@ -148,11 +148,11 @@ class TestLogForwarderRedis:
 
         containers = [
             {
-                "name": "silvasonic-recorder-raw-001",
+                "name": "silvasonic-birdnet-raw-001",
                 "status": "running",
                 "labels": {
-                    "io.silvasonic.service": "recorder",
-                    "io.silvasonic.device_id": "raw-device",
+                    "io.silvasonic.service": "birdnet",
+                    "io.silvasonic.device_id": "raw-worker",
                 },
             },
         ]
@@ -201,11 +201,11 @@ class TestLogForwarderRedis:
 
         containers: list[dict[str, Any]] = [
             {
-                "name": "silvasonic-recorder-vanish-001",
+                "name": "silvasonic-birdnet-vanish-001",
                 "status": "running",
                 "labels": {
-                    "io.silvasonic.service": "recorder",
-                    "io.silvasonic.device_id": "vanish-device",
+                    "io.silvasonic.service": "birdnet",
+                    "io.silvasonic.device_id": "vanish-worker",
                 },
             },
         ]
@@ -283,14 +283,14 @@ class TestLogForwarderRedis:
         """
         url = build_redis_url(redis_container)
 
-        # 3 managed containers with distinct labels
+        # 3 managed worker containers with distinct labels
         containers: list[dict[str, Any]] = [
             {
-                "name": f"silvasonic-recorder-multi-{i:03d}",
+                "name": f"silvasonic-birdnet-multi-{i:03d}",
                 "status": "running",
                 "labels": {
-                    "io.silvasonic.service": "recorder",
-                    "io.silvasonic.device_id": f"multi-device-{i:03d}",
+                    "io.silvasonic.service": "birdnet",
+                    "io.silvasonic.device_id": f"multi-worker-{i:03d}",
                 },
             }
             for i in range(3)
@@ -331,11 +331,11 @@ class TestLogForwarderRedis:
             )
 
             for i in range(3):
-                cname = f"silvasonic-recorder-multi-{i:03d}"
+                cname = f"silvasonic-birdnet-multi-{i:03d}"
                 assert cname in received, f"Missing message from {cname}"
                 payload = received[cname]
-                assert payload["service"] == "recorder"
-                assert payload["instance_id"] == f"multi-device-{i:03d}"
+                assert payload["service"] == "birdnet"
+                assert payload["instance_id"] == f"multi-worker-{i:03d}"
                 assert payload["level"] == "info"
                 assert f"Hello from {cname}" in payload["message"]
 

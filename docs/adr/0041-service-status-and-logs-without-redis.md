@@ -29,7 +29,7 @@ The wake-up has become redundant on its own: the Controller reconciles every sec
 
 **Reasoning:**
 
-*   **One directory, in memory.** `SILVASONIC_RUNTIME_PATH` points at a tmpfs directory of the station user (`$XDG_RUNTIME_DIR/silvasonic`). Nothing in it is written to the storage medium, and nothing in it survives a reboot; both are what status and live logs need.
+*   **One directory, in memory.** `SILVASONIC_RUNTIME_PATH` points at a tmpfs directory (`/run/silvasonic` on stations since [ADR-0042](0042-native-units-rust-first.md) / [ADR-0051](0051-rust-recorder-and-flac-first-storage.md), matching `deploy/native/tmpfiles/silvasonic.conf`; `$XDG_RUNTIME_DIR/silvasonic` originally in stage 1 and as the quiet fallback on developer hosts). Nothing in it is written to the storage medium, and nothing in it survives a reboot; both are what status and live logs need.
 *   **One subdirectory per service instance:**
 
     ```

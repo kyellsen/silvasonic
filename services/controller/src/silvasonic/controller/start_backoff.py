@@ -32,12 +32,11 @@ unknown (Podman stalled, the inspect failed, a start still in progress), is
 not a start: the reconciler reports it with :meth:`StartBackoff.defer`, and
 the next cycle lets the container through again without a short run.
 
-**Only a worker is ever held** (``HELD_SERVICES``, the registry's workers).
-A Recorder's start is cheap and any delay costs recording (Data Capture
-Integrity).  A spec whose ``io.silvasonic.service`` label is missing or names
-no worker is never held, so a new or renamed kind of Recorder cannot be held
-by mistake; its short runs are only counted, so that they are logged and
-show in the health component.
+**Only registered workers are held** (``HELD_SERVICES``, the registry's
+workers; native Recorders are never managed by Podman).  A spec whose
+``io.silvasonic.service`` label is missing or names no registered worker is
+never held by mistake; its short runs are only counted, so that they are
+logged and show in the health component.
 
 The class does no I/O; the reconciler logs what it returns.
 """

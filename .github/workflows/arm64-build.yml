@@ -117,7 +117,6 @@ jobs:
             api
             gateway
             fleet-agent
-            recorder
             birdnet
             bats
           )

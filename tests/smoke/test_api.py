@@ -1,9 +1,9 @@
 """Smoke tests: the Station API image on a real database, Redis and workspaces.
 
 What only the image can get wrong: the contract it carries (``planned``
-operations), ``numpy`` for spectrograms, read-only workspace mounts, the
-heartbeats read from a real Redis, and what the gateway does to a stream and
-to a download.
+operations), ``libsndfile``/``soundfile`` and ``numpy`` for FLAC/WAV
+spectrograms, read-only workspace mounts, the heartbeats read from a real
+Redis, and what the gateway does to a stream and to a download.
 """
 
 import csv
@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
+import soundfile as sf
 from silvasonic.api.export import CSV_COLUMNS
 from silvasonic.core.database.models import Microphone, Recording
 from silvasonic.core.ids import uuid7
@@ -30,16 +32,23 @@ def _url(container: DockerContainer, path: str) -> str:
     return f"http://{host}:{container.get_exposed_port(8000)}{path}"
 
 
-def _stored_recording(database_dir: Path, workspace: Path) -> Recording:
+def _stored_recording(
+    database_dir: Path,
+    workspace: Path,
+    *,
+    hardware_id: str = "smoke-api-0001",
+    serial_number: str = "SMOKE0001",
+    suffix: str = ".wav",
+) -> Recording:
     """A recording of a switched-off microphone, its raw file in the workspace.
 
-    Switched off, so the Controller starts no Recorder for it.
+    Switched off, so the Controller writes no Recorder config for it.
     """
     mic = Microphone(
         id=uuid7(),
-        hardware_id="smoke-api-0001",
+        hardware_id=hardware_id,
         name="Smoke",
-        serial_number="SMOKE0001",
+        serial_number=serial_number,
         model="UltraMic 384K EVO",
         connection_state="disconnected",
         enrollment_state="enrolled",
@@ -49,14 +58,23 @@ def _stored_recording(database_dir: Path, workspace: Path) -> Recording:
         hardware={},
     )
     rid = uuid7()
-    raw_path = f"{mic.hardware_id}/data/raw/{rid}.wav"
+    raw_path = f"{mic.hardware_id}/data/raw/{rid}{suffix}"
     file = workspace / "recorder" / raw_path
-    file.parent.mkdir(parents=True)
-    with wave.open(str(file), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(384_000)
-        out.writeframes(b"\x00\x10" * 384_000)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".flac":
+        sf.write(
+            file,
+            np.full(384_000, 0x1000, dtype=np.int16),
+            384_000,
+            format="FLAC",
+            subtype="PCM_16",
+        )
+    else:
+        with wave.open(str(file), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(384_000)
+            out.writeframes(b"\x00\x10" * 384_000)
     rec = Recording(
         id=rid,
         started_at=datetime.now(UTC),
@@ -118,6 +136,35 @@ class TestApi:
             _url(api_container, f"/api/v1/recordings/{rec.id}/audio?stream=raw"), timeout=10
         )
         assert response.status_code == 200, response.text
+        assert response.content == stored
+
+        response = httpx.get(
+            _url(api_container, f"/api/v1/recordings/{rec.id}/spectrogram?width=300&height=100"),
+            timeout=30,
+        )
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "image/png"
+        png = response.content
+        assert (int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")) == (300, 100)
+
+    def test_flac_audio_and_spectrogram(
+        self, api_container: DockerContainer, database_dir: Path, api_workspace: Path
+    ) -> None:
+        """FLAC audio from the read-only workspace and spectrogram via libsndfile."""
+        rec = _stored_recording(
+            database_dir,
+            api_workspace,
+            hardware_id="smoke-api-0002",
+            serial_number="SMOKE0002",
+            suffix=".flac",
+        )
+        stored = (api_workspace / "recorder" / rec.raw_path).read_bytes()
+
+        response = httpx.get(
+            _url(api_container, f"/api/v1/recordings/{rec.id}/audio?stream=raw"), timeout=10
+        )
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"] == "audio/flac"
         assert response.content == stored
 
         response = httpx.get(

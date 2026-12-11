@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import birdnet_model_probe
+import measure_birdnet_models
 import pytest
 from birdnet_model_probe import window_starts
 from measure_birdnet_models import (
@@ -18,7 +20,9 @@ from measure_birdnet_models import (
     evaluate,
     limit_for,
     part2_active,
+    pick,
     probe_command,
+    recorder_cgroups,
 )
 from silvasonic.controller import birdnet_model
 from silvasonic.core.schemas.birdnet_models import BY_QUALITY, memory_of
@@ -172,3 +176,87 @@ def test_part2_reads_the_kernel_line(monkeypatch: pytest.MonkeyPatch) -> None:
     assert part2_active()
     monkeypatch.setattr(script, "read", lambda _path: "console=tty1 quiet\n")
     assert not part2_active()
+
+
+@pytest.mark.unit
+class TestNativeRecorderAndFlacSupport:
+    """Ops probe scripts read FLAC (and legacy WAV) segments and watch native Recorder units."""
+
+    def test_pick_selects_flac_and_wav_segments(self, tmp_path: Path) -> None:
+        proc_dir = tmp_path / "workspace" / "recorder" / "mic-a" / "data" / "processed"
+        proc_dir.mkdir(parents=True)
+        flac = proc_dir / "2026-12-10T10-00-00Z_10s_aabbccdd_00000000.flac"
+        wav = proc_dir / "2026-12-10T10-00-10Z_10s_aabbccdd_00000001.wav"
+        note = proc_dir / "README.txt"
+        flac.write_bytes(b"fLaC")
+        wav.write_bytes(b"RIFF")
+        note.write_text("ignore", encoding="utf-8")
+
+        dest = tmp_path / "picked"
+        since = measure_birdnet_models.parse_moment("2026-12-10T09:59:00Z")
+        until = measure_birdnet_models.parse_moment("2026-12-10T10:05:00Z")
+        rc = pick(tmp_path / "workspace", since, until, hours=1.0, dest=dest)
+
+        assert rc == 0
+        assert {p.name for p in dest.iterdir()} == {flac.name, wav.name}
+
+    def test_pick_succeeds_on_flac_only_station(self, tmp_path: Path) -> None:
+        proc_dir = tmp_path / "workspace" / "recorder" / "mic-a" / "data" / "processed"
+        proc_dir.mkdir(parents=True)
+        flac = proc_dir / "2026-12-10T10-00-00Z_10s_aabbccdd_00000000.flac"
+        flac.write_bytes(b"fLaC")
+
+        dest = tmp_path / "picked"
+        since = measure_birdnet_models.parse_moment("2026-12-10T09:59:00Z")
+        until = measure_birdnet_models.parse_moment("2026-12-10T10:05:00Z")
+        rc = pick(tmp_path / "workspace", since, until, hours=1.0, dest=dest)
+
+        assert rc == 0
+        assert [p.name for p in dest.iterdir()] == [flac.name]
+
+    def test_recorder_cgroups_reads_native_systemd_units(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        unit_rel = "system.slice/silvasonic-recorder@0869-0389-CAFE.service"
+        cg_dir = tmp_path / unit_rel
+        cg_dir.mkdir(parents=True)
+
+        systemctl_out = (
+            "Id=silvasonic-recorder@0869-0389-CAFE.service\n"
+            "ActiveState=active\n"
+            "MainPID=4242\n"
+            f"ControlGroup=/{unit_rel}\n"
+            "\n"
+            "Id=silvasonic-recorder@0869-0389-DEAD.service\n"
+            "ActiveState=inactive\n"
+            "MainPID=0\n"
+            "ControlGroup=\n"
+        )
+        commands: list[list[str]] = []
+
+        def fake_run(cmd: list[str]) -> str:
+            commands.append(cmd)
+            return systemctl_out if cmd and cmd[0] == "systemctl" else ""
+
+        monkeypatch.setattr(measure_birdnet_models, "run", fake_run)
+        monkeypatch.setattr(measure_birdnet_models, "CGROUP_ROOT", tmp_path, raising=False)
+
+        found = recorder_cgroups()
+
+        assert commands and commands[0][0] == "systemctl"
+        assert all(cmd[0] != "podman" for cmd in commands)
+        assert found == {"silvasonic-recorder@0869-0389-CAFE.service": cg_dir}
+
+    def test_probe_discovers_both_flac_and_wav_files(self, tmp_path: Path) -> None:
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        flac = tmp_path / "a.flac"
+        wav = sub / "b.wav"
+        other = tmp_path / "c.json"
+        flac.write_bytes(b"fLaC")
+        wav.write_bytes(b"RIFF")
+        other.write_text("{}", encoding="utf-8")
+
+        finder = getattr(birdnet_model_probe, "find_audio_files", None)
+        assert finder is not None, "birdnet_model_probe.find_audio_files must exist"
+        assert finder(tmp_path) == [flac, wav]

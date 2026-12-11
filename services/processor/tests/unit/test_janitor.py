@@ -642,7 +642,7 @@ class TestFallbackTouchesOnlyFinishedSegments:
     """The filesystem fallback deletes finished segments under the workspace only."""
 
     async def test_buffer_is_never_touched(self, tmp_path: Path) -> None:
-        """The segment FFmpeg writes lies in .buffer/, never a candidate, even if oldest."""
+        """The segment the Recorder writes lies in .buffer/, never a candidate, even if oldest."""
         writing = tmp_path / "mic" / ".buffer" / "raw" / "run_00000007.wav"
         writing.parent.mkdir(parents=True)
         writing.write_bytes(b"\x00" * 10)

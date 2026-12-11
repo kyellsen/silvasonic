@@ -1,41 +1,27 @@
-"""System test: a card list that cannot be read stops no Recorder.
+"""System test: a card list that cannot be read stops no native Recorder.
 
-The other system tests run ``ReconciliationLoop`` without a ``DeviceScanner``,
-so step 1 of a cycle (rescan the hardware) never runs in them.  This one runs
-the whole cycle against a real Podman: a real ``DeviceScanner`` on a card list
-file, the real ``ProfileMatcher`` and ``MicrophoneStateEvaluator`` on a
-database of its own, and a Recorder the Controller starts itself.
-
-Two things are faked, because the machine that runs this has no USB
-microphone: what sysfs says about the card (``_get_usb_info_for_card``), and
-the Recorder's source (the mock source, no ``/dev/snd``).
-
-Skip conditions:
-- Podman socket not available
-- Recorder image not built
+Runs the Controller's full ``ReconciliationLoop`` (real ``DeviceScanner`` on a
+cards file, real ``ProfileMatcher``, real ``MicrophoneStateEvaluator``, real
+``RecorderConfigStore``, and real ``RecorderHealthMonitor``) against its own
+SQLite database alongside a real native ``silvasonic-recorder`` process with a
+synthetic sysfs root and mock source. No Podman daemon is required.
 """
 
 from __future__ import annotations
 
-import contextlib
-import subprocess
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
-from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import (
-    RestartPolicy,
-    Tier2ServiceSpec,
-    build_recorder_spec,
-)
 from silvasonic.controller.device_scanner import DeviceScanner, UsbInfo
-from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import ReconciliationLoop
+from silvasonic.controller.recorder_config import RecorderConfigStore
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
-from silvasonic.core.database.models.profiles import MicrophoneProfile
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import (
     create_station_engine,
@@ -43,33 +29,24 @@ from silvasonic.core.database.session import (
     reset_engine,
 )
 from silvasonic.core.health import HealthMonitor
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
-from ._system_helpers import PODMAN_CLI_TIMEOUT_S, wait_until
+from ._system_helpers import wait_until
 from .conftest import (
-    PODMAN_SOCKET,
-    RECORDER_IMAGE,
-    SOCKET_AVAILABLE,
     TEST_RUN_ID,
     HwMicConfig,
     require_primary_mic,
-    require_recorder_image,
     seed_primary_profile,
     seed_test_defaults,
 )
 
 pytestmark = [
     pytest.mark.system,
-    pytest.mark.skipif(
-        not SOCKET_AVAILABLE,
-        reason=f"Podman socket not found at {PODMAN_SOCKET}",
-    ),
 ]
 
-OWNER = f"controller-test-{TEST_RUN_ID}"
-RECORDER_NAME = f"silvasonic-recorder-scan-test-{TEST_RUN_ID}"
 CARD_INDEX = 7
 #: Short, so that the test can wait it out: a microphone missing from a
 #: readable card list for this long is marked disconnected.
@@ -87,50 +64,26 @@ def _cards_with(mic: HwMicConfig) -> str:
 NO_CARDS = "--- no soundcards ---\n"
 
 
-def _mock_source_spec(microphone: Microphone, profile: MicrophoneProfile) -> Tier2ServiceSpec:
-    """The Recorder spec the Controller builds, made runnable without a microphone."""
-    spec = build_recorder_spec(microphone, profile)
-    runnable = spec.model_copy(
-        update={
-            "image": RECORDER_IMAGE,
-            "name": RECORDER_NAME,
-            "environment": {**spec.environment, "SILVASONIC_RECORDER_MOCK_SOURCE": "true"},
-            "labels": {**spec.labels, "io.silvasonic.owner": OWNER},
-            "devices": [],
-            "group_add": [],
-            "privileged": False,
-            # A killed Recorder stays down until the Controller starts it
-            "restart_policy": RestartPolicy(name="no", max_retry_count=0),
-            "memory_limit": "128m",
-            "cpu_limit": 1.0,
-        }
-    )
-    runnable.labels["io.silvasonic.config_hash"] = runnable.config_hash
-    return runnable
+def _fake_worker_manager() -> Mock:
+    """Stand-in ``ContainerManager`` proving Controller makes zero Podman calls for Recorders."""
+    mgr = Mock()
+    mgr.list_managed.return_value = []
+    mgr.sync_state.return_value = set()
+    return mgr
 
 
 @pytest.fixture
-async def station(
-    tmp_path: Path, system_network: str, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    """A database of this test's own behind ``get_session``, and the Controller's environment.
+async def station(tmp_path: Path) -> AsyncIterator[tuple[Path, async_sessionmaker[AsyncSession]]]:
+    """A database and data root of this test's own behind ``get_session``."""
+    data_root = tmp_path / "data"
+    (data_root / "database").mkdir(parents=True)
 
-    Not the shared ``station_db``: the reconciler marks every connected
-    microphone it does not see, and starts a Recorder for every enrolled one.
-    """
-    workspace = tmp_path / "workspace"
-    (workspace / "database").mkdir(parents=True)
-    monkeypatch.setenv("SILVASONIC_NETWORK", system_network)
-    monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(workspace))
-    monkeypatch.delenv("SILVASONIC_RECORDER_WORKSPACE_LOCAL", raising=False)
-
-    engine = create_station_engine(workspace / "database" / "silvasonic.db")
+    engine = create_station_engine(data_root / "database" / "silvasonic.db")
     override_engine(engine)
     try:
-        yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        yield data_root, async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     finally:
         reset_engine()
-        # While the loop still runs: aiosqlite's threads report to it
         await engine.dispose()
 
 
@@ -151,133 +104,147 @@ def _events(logs: Sequence[Mapping[str, object]]) -> list[object]:
 class TestScanErrorRecovery:
     """Step 1 of a reconcile cycle against a card list that turns unreadable."""
 
-    async def test_unreadable_card_list_keeps_and_restarts_the_recorder(
+    async def test_unreadable_card_list_preserves_config_and_keeps_native_recorder_recording(
         self,
         tmp_path: Path,
-        station: async_sessionmaker[AsyncSession],
+        station: tuple[Path, async_sessionmaker[AsyncSession]],
+        native_recorder: Callable[..., NativeRecorderProcess],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Readable, unreadable, readable again, then empty.
 
-        1. The card list names a microphone: it is enrolled and its Recorder
-           starts.
-        2. The card list is gone: the Recorder keeps running, untouched, and
-           the microphone stays connected, also past the grace period.
-        3. Killed from outside while the card list is still gone, the
-           Recorder is started again.
-        4. The card list is back: ``device_scan_recovered``, the Recorder is
-           adopted as it is.
-        5. The card list is readable and empty: now the microphone is marked
-           disconnected and its Recorder stopped.  That is the difference
-           between "nothing plugged in" and "cannot tell".
+        1. The card list names a microphone: Controller enrolls it and writes
+           ``<data_root>/config/recorder/<id>.json``; the native Recorder
+           transitions from ``standby/no_config`` to ``recording``.
+        2. The card list disappears: the config file stays untouched past the
+           grace period, the microphone stays connected, and the native
+           Recorder keeps recording without interruption.
+        3. The card list returns: ``reconciler.device_scan_recovered``, config
+           file stays at ``revision=1``, and the Recorder stays in the same run.
+        4. The card list is readable and empty: after the grace period the
+           microphone is marked disconnected, the Controller removes the config
+           file, and the native Recorder transitions cleanly to ``standby``.
         """
-        require_recorder_image()
         mic = require_primary_mic()
+        data_root, factory = station
+        runtime_root = tmp_path / "runtime"
+        sysfs_root = tmp_path / "sysfs"
 
-        # sysfs has no such card on this machine: say what it would say
+        serial = f"SCAN{TEST_RUN_ID.upper()}"
+        instance_id = f"{mic.vid}-{mic.pid}-{serial}"
         usb = UsbInfo(
             vendor_id=mic.vid,
             product_id=mic.pid,
-            serial=f"scan-{TEST_RUN_ID}",
+            serial=serial,
             bus_path="1-3",
         )
         monkeypatch.setattr(
-            "silvasonic.controller.device_scanner._get_usb_info_for_card", lambda _index: usb
-        )
-        monkeypatch.setattr(
-            "silvasonic.controller.reconciler.build_recorder_spec", _mock_source_spec
+            "silvasonic.controller.device_scanner._get_usb_info_for_card",
+            lambda _index: usb,
         )
 
-        async with station() as session:
+        async with factory() as session:
             await ConfigSeeder(defaults_path=seed_test_defaults(tmp_path)).seed(session)
             await ProfileBootstrapper(profiles_dir=seed_primary_profile(tmp_path)).seed(session)
             await session.commit()
 
         cards = tmp_path / "cards"
-        cards.write_text(_cards_with(mic))
+        cards.write_text(_cards_with(mic), encoding="utf-8")
 
-        client = SilvasonicPodmanClient(socket_path=PODMAN_SOCKET, max_retries=2, retry_delay=0.5)
-        client.connect()
-        try:
-            mgr = ContainerManager(client, owner_profile=OWNER)
-            health = HealthMonitor()
-            loop = ReconciliationLoop(
-                mgr,
-                device_scanner=DeviceScanner(cards_path=cards),
-                profile_matcher=ProfileMatcher(),
-                interval=1.0,
-                grace_period_s=GRACE_PERIOD_S,
-            )
-            loop.set_health(health)
+        config_store = RecorderConfigStore(data_root / "config" / "recorder")
+        health_monitor = RecorderHealthMonitor(runtime_root)
+        mgr = _fake_worker_manager()
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            recorder_config_store=config_store,
+            recorder_health=health_monitor,
+            device_scanner=DeviceScanner(cards_path=cards),
+            profile_matcher=ProfileMatcher(),
+            interval=1.0,
+            grace_period_s=GRACE_PERIOD_S,
+        )
+        loop.set_health(health)
 
-            def scan_health() -> dict[str, object]:
-                component: dict[str, object] = health.get_status()["components"]["device_scan"]
-                return component
+        # Start native Recorder in standby (no config file yet, as udev+systemd starts it).
+        recorder = native_recorder(
+            instance_id=instance_id,
+            workspace_name="pending",
+            data_root=data_root,
+            runtime_root=runtime_root,
+            sysfs_root=sysfs_root,
+            card_index=CARD_INDEX,
+            vendor_id=mic.vid,
+            product_id=mic.pid,
+            serial=serial,
+            bus_path="1-3",
+            write_config=False,
+            fast_mock=True,
+        )
+        recorder.wait_for_state("standby", reason="no_config", timeout=15.0)
 
-            def recorder_id() -> object:
-                info = mgr.get(RECORDER_NAME)
-                assert info is not None, "the Recorder is gone"
-                assert info.get("status") == "running", f"the Recorder is {info.get('status')}"
-                return info["id"]
+        def scan_health() -> dict[str, Any]:
+            component: dict[str, Any] = health.get_status()["components"]["device_scan"]
+            return component
 
-            # 1. Readable: scan, match, enroll, start
-            await loop._reconcile_once()
-            connected = [("connected", "enrolled", f"{mic.vid}-{mic.pid}-scan-{TEST_RUN_ID}")]
-            assert await _microphones(station) == connected
-            first_id = recorder_id()
-            assert scan_health()["healthy"] is True
+        # 1. Readable: scan, match, enroll, write config file -> native Recorder starts recording.
+        await loop._reconcile_once()
+        connected = [("connected", "enrolled", instance_id)]
+        assert await _microphones(factory) == connected
+        cfg_path = data_root / "config" / "recorder" / f"{instance_id}.json"
+        assert cfg_path.is_file(), "Controller did not write Recorder config file"
+        cfg_before = cfg_path.read_text(encoding="utf-8")
+        assert scan_health()["healthy"] is True
 
-            # 2. Unreadable: nothing is stopped, nothing is marked, also past the grace period
-            cards.unlink()
-            with capture_logs() as logs:
-                await loop._reconcile_once()
-                time.sleep(GRACE_PERIOD_S + 0.5)
-                await loop._reconcile_once()
-            assert recorder_id() == first_id, "the Recorder was replaced while the scan failed"
-            assert await _microphones(station) == connected
-            assert "container_manager.stopping_orphaned" not in _events(logs)
-            assert _events(logs).count("reconciler.device_scan_failed") == 1
-            assert scan_health()["healthy"] is False
-            assert "no Recorder stopped" in str(scan_health()["details"])
+        rec_beat = recorder.wait_for_state("recording", timeout=15.0)
+        assert rec_beat.recorder is not None
+        first_start_count = rec_beat.recorder.start_count
 
-            # 3. Killed from outside: started again although the scan still fails
-            killed = subprocess.run(
-                ["podman", "kill", RECORDER_NAME],
-                capture_output=True,
-                text=True,
-                timeout=PODMAN_CLI_TIMEOUT_S,
-            )
-            assert killed.returncode == 0, killed.stderr
-            wait_until(
-                "the killed Recorder to end",
-                lambda: (mgr.get(RECORDER_NAME) or {}).get("status") != "running",
-                timeout=PODMAN_CLI_TIMEOUT_S,
-                poll_interval=0.2,
-            )
-            await loop._reconcile_once()
-            second_id = recorder_id()
-            assert second_id != first_id, "the killed Recorder was not started again"
-            assert await _microphones(station) == connected
+        # Controller never touched Podman for the Recorder.
+        mgr.start.assert_not_called()
+        mgr.stop.assert_not_called()
 
-            # 4. Readable again: said once, and the running Recorder is kept
-            cards.write_text(_cards_with(mic))
-            with capture_logs() as logs:
-                await loop._reconcile_once()
-            assert _events(logs).count("reconciler.device_scan_recovered") == 1
-            assert recorder_id() == second_id
-            assert await _microphones(station) == connected
-            assert scan_health() == {"healthy": True, "details": "ok", "required": False}
-
-            # 5. Readable and empty: this, and only this, takes the microphone away
-            cards.write_text(NO_CARDS)
+        # 2. Unreadable: config file stays untouched past grace period; Recorder keeps recording.
+        cards.unlink()
+        with capture_logs() as logs:
             await loop._reconcile_once()
             time.sleep(GRACE_PERIOD_S + 0.5)
-            with capture_logs() as logs:
-                await loop._reconcile_once()
-            assert "reconciler.device_disconnected" in _events(logs)
-            assert [state for state, _, _ in await _microphones(station)] == ["disconnected"]
-            assert mgr.get(RECORDER_NAME) is None, "the Recorder of an unplugged microphone runs"
-        finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(RECORDER_NAME).remove(force=True)
-            client.close()
+            await loop._reconcile_once()
+        assert cfg_path.is_file(), "Controller removed config file during scan failure"
+        assert cfg_path.read_text(encoding="utf-8") == cfg_before
+        assert await _microphones(factory) == connected
+        assert _events(logs).count("reconciler.device_scan_failed") == 1
+        assert scan_health()["healthy"] is False
+        assert "no Recorder stopped" in str(scan_health()["details"])
+        assert recorder.is_running
+        still_recording = recorder.read_status()
+        assert still_recording is not None and still_recording.recorder is not None
+        assert still_recording.recorder.state == "recording"
+        assert still_recording.recorder.start_count == first_start_count
+
+        # 3. Readable again: recovery logged once, config unchanged, same recording run kept.
+        cards.write_text(_cards_with(mic), encoding="utf-8")
+        with capture_logs() as logs:
+            await loop._reconcile_once()
+        assert _events(logs).count("reconciler.device_scan_recovered") == 1
+        assert cfg_path.read_text(encoding="utf-8") == cfg_before
+        assert await _microphones(factory) == connected
+        assert scan_health() == {"healthy": True, "details": "ok", "required": False}
+        assert recorder.is_running
+
+        # 4. Readable and empty: after grace period, microphone disconnected & config removed.
+        cards.write_text(NO_CARDS, encoding="utf-8")
+        await loop._reconcile_once()
+        time.sleep(GRACE_PERIOD_S + 0.5)
+        with capture_logs() as logs:
+            await loop._reconcile_once()
+        assert "reconciler.device_disconnected" in _events(logs)
+        assert [state for state, _, _ in await _microphones(factory)] == ["disconnected"]
+        assert not cfg_path.exists(), "Controller left config file behind for unplugged microphone"
+
+        # Native Recorder observes config removal and returns to standby cleanly.
+        standby_beat = recorder.wait_for_state("standby", reason="no_config", timeout=15.0)
+        assert standby_beat.recorder is not None
+        assert standby_beat.recorder.state == "standby"
+        wait_until("Recorder still alive in standby", lambda: recorder.is_running, timeout=2.0)
+        assert recorder.stop(timeout=15.0) == 0

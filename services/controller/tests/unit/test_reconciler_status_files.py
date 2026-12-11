@@ -1,24 +1,18 @@
-"""A status file never stops a running Recorder (ADR-0041 §5, stage 1a).
+"""A broken status file is reported in health, never removes config or calls Podman (ADR-0041, rc2).
 
-Stage 1a writes every heartbeat to ``<runtime>/<instance>/status.json`` as
-well as to Redis; the watchdog still judges a Recorder by its Redis
-heartbeat.  Whatever happens to the file or its directory — missing, never
-changing, unreadable, garbage, the whole directory gone — a Recorder whose
-Redis heartbeat is fresh keeps recording, also long past the 45 s grace in
-which a missing heartbeat would stop it.
-
-Stage 1b moves the watchdog onto the files; it rewrites this test for the
-rule it decides then, and may not drop it.
+With the native Rust Recorder cut-over (ADR-0042, ADR-0051), the Controller
+learns Recorder health strictly from ``<runtime>/<instance>/status.json`` (never
+Redis) and NEVER starts, stops, restarts, or removes a Recorder process, unit,
+container, or config file in response to a missing, stale, malformed, or
+unreadable status file or runtime directory.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -27,40 +21,71 @@ from silvasonic.controller.reconciler import (
     MicrophoneStateEvaluator,
     ReconciliationLoop,
 )
+from silvasonic.controller.recorder_config import RecorderConfigStore
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
-from silvasonic.core.runtime_status import STATUS_FILE
+from silvasonic.core.health import HealthMonitor
+from silvasonic.core.runtime_status import STATUS_FILE, Freshness
+from silvasonic.core.schemas.recorder import (
+    AlsaDeviceSelector,
+    RecorderAudioConfig,
+    RecorderConfig,
+)
+from silvasonic.core.schemas.status import HeartbeatPayload, RecorderStatus
 
 DEVICE_ID = "0869-0389-00000000034F"
-NAME = "silvasonic-recorder-ultramic-034f"
-GRACE_S = 45.0
 
 
-class _NoSpecs(MicrophoneStateEvaluator, SystemWorkerEvaluator):
-    def __init__(self) -> None:
-        pass
+class _StaticRecorders(MicrophoneStateEvaluator):
+    def __init__(self, configs: list[RecorderConfig]) -> None:
+        super().__init__()
+        self._configs = configs
 
+    async def evaluate(self, session: Any) -> list[RecorderConfig]:
+        return list(self._configs)
+
+
+class _NoWorkers(SystemWorkerEvaluator):
     async def evaluate(self, session: Any) -> list[Any]:
         return []
 
 
 def _stale_file(runtime: Path) -> None:
-    """A status file that has not changed for an hour."""
+    """A valid typed status file that has not changed for an hour."""
     (runtime / DEVICE_ID).mkdir()
     path = runtime / DEVICE_ID / STATUS_FILE
-    path.write_text(json.dumps({"timestamp": time.time() - 3600, "health": {"status": "ok"}}))
-    old = time.time() - 3600
+    old = time.time() - 3600.0
+    beat = HeartbeatPayload(
+        service="recorder",
+        instance_id=DEVICE_ID,
+        timestamp=old,
+        health={"status": "ok", "live": True, "components": {}},
+        activity="recording",
+        meta={},
+        interval_s=10.0,
+        recorder=RecorderStatus(
+            state="recording",
+            start_count=1,
+            frames_dropped=0,
+            segments_promoted=1,
+            config_revision=1,
+            profile_slug="ultramic_384_evo",
+            clock_synchronized=True,
+        ),
+    )
+    path.write_text(beat.model_dump_json(), encoding="utf-8")
     os.utime(path, (old, old))
 
 
 def _garbage_file(runtime: Path) -> None:
     (runtime / DEVICE_ID).mkdir()
-    (runtime / DEVICE_ID / STATUS_FILE).write_text("{not json")
+    (runtime / DEVICE_ID / STATUS_FILE).write_text("{not json", encoding="utf-8")
 
 
 def _unreadable_file(runtime: Path) -> None:
     (runtime / DEVICE_ID).mkdir()
     path = runtime / DEVICE_ID / STATUS_FILE
-    path.write_text("{}")
+    path.write_text("{}", encoding="utf-8")
     path.chmod(0o000)
 
 
@@ -78,7 +103,7 @@ def _runtime_gone(runtime: Path) -> None:
 
 def _runtime_is_a_file(runtime: Path) -> None:
     runtime.rmdir()
-    runtime.write_text("")
+    runtime.write_text("", encoding="utf-8")
 
 
 def _runtime_unreadable(runtime: Path) -> None:
@@ -97,68 +122,56 @@ BROKEN_STATES: dict[str, Callable[[Path], None]] = {
 }
 
 
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 1_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
 @pytest.mark.unit
-class TestStatusFileNeverStopsARecorder:
-    """Fresh Redis heartbeat, broken status file: the Recorder is never stopped."""
+class TestBrokenStatusFileReportsHealthAndNeverDisruptsRecorder:
+    """Any broken status file or runtime dir is reported unhealthy without disrupting recording."""
 
     @pytest.mark.parametrize("state", list(BROKEN_STATES), ids=list(BROKEN_STATES))
-    async def test_recorder_keeps_running(
-        self, state: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_recorder_config_kept_and_zero_podman_or_redis_calls(
+        self, state: str, tmp_path: Path
     ) -> None:
-        """Three cycles over 100 s, twice the grace: no stop, the Recorder stays in the list."""
+        """Three cycles over 100 s: health reports unhealthy, config stays, zero Podman/Redis."""
         runtime = tmp_path / "runtime"
         runtime.mkdir()
         BROKEN_STATES[state](runtime)
-        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime))
-        monkeypatch.setenv("SILVASONIC_RUNTIME_HOST_PATH", str(runtime))
+        config_dir = tmp_path / "config" / "recorder"
 
-        container = {
-            "name": NAME,
-            "status": "running",
-            "labels": {
-                "io.silvasonic.service": "recorder",
-                "io.silvasonic.device_id": DEVICE_ID,
-            },
-        }
-        mgr = MagicMock()
-        mgr.list_managed.return_value = [container]
-        loop = ReconciliationLoop(
-            mgr,
-            hardware_evaluator=_NoSpecs(),
-            sys_evaluator=_NoSpecs(),
-            interval=1.0,
-            redis_url="redis://fake:6379/0",
-            stale_timeout_s=GRACE_S,
+        cfg = RecorderConfig(
+            contract_version=1,
+            revision=1,
+            instance_id=DEVICE_ID,
+            profile_slug="ultramic_384_evo",
+            workspace_name="ultramic-384-evo-034f",
+            device=AlsaDeviceSelector(kind="alsa", alsa_device="hw:2,0"),
+            audio=RecorderAudioConfig(sample_rate_hz=384_000, channels=1, sample_format="S16LE"),
+            output_format="flac",
         )
 
-        clock = _Clock()
-        beat = {"n": 0}
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
 
-        async def fresh_heartbeat(key: str) -> bytes | None:
-            # A new timestamp on every read: the Recorder publishes every interval.
-            if key != f"silvasonic:status:{DEVICE_ID}":
-                return None
-            beat["n"] += 1
-            return json.dumps(
-                {"timestamp": 1_000.0 + beat["n"], "health": {"status": "ok"}}
-            ).encode()
+        mono_now = 1_000.0
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([cfg]),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            recorder_health=RecorderHealthMonitor(
+                runtime, freshness=Freshness(monotonic=lambda: mono_now)
+            ),
+            interval=1.0,
+            redis_url="redis://fake:6379/0",
+        )
+        loop.set_health(health)
 
         redis = AsyncMock()
-        redis.get = fresh_heartbeat
+        redis.get = AsyncMock(return_value=None)
+        redis.aclose = AsyncMock()
+
         try:
             with (
-                patch(
-                    "silvasonic.controller.reconciler.time",
-                    SimpleNamespace(monotonic=clock, time=time.time),
-                ),
                 patch("silvasonic.controller.reconciler.get_session") as session,
                 patch(
                     "silvasonic.core.redis.get_redis_connection",
@@ -175,15 +188,19 @@ class TestStatusFileNeverStopsARecorder:
                 session.return_value.__aexit__ = AsyncMock()
                 for _ in range(3):
                     await loop._reconcile_once()
-                    _desired, actual = mgr.sync_state.call_args.args
-                    assert [c["name"] for c in actual] == [NAME]
-                    clock.now += 50.0
+                    assert (config_dir / f"{DEVICE_ID}.json").is_file()
+                    rec_comp = health.get_status()["components"]["recorders"]
+                    assert rec_comp["healthy"] is False, state
+                    assert rec_comp["required"] is False, state
+                    mono_now += 50.0
         finally:
             if runtime.is_dir():
                 runtime.chmod(0o700)
                 for path in runtime.rglob("*"):
                     path.chmod(0o700)
 
+        mgr.start.assert_not_called()
+        mgr.stop.assert_not_called()
+        mgr.remove.assert_not_called()
         mgr.stop_and_remove.assert_not_called()
-        assert beat["n"] == 3  # the watchdog did judge the Recorder, by Redis
-        assert loop._unhealthy_since == {}
+        redis.get.assert_not_called()
