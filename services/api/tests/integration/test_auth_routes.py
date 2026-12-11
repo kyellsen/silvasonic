@@ -621,6 +621,57 @@ class TestSetupRoute:
                         )
                     assert setup_throttles == []
 
+    async def test_setup_returns_201_with_session_cookie_when_post_claim_device_write_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: once claim_station commits, a busy post-claim write still returns 201 + session."""
+        import silvasonic.api.routes.setup as setup_route
+        from silvasonic.apikit.problems import ApiError
+
+        async def _busy_device(*_args: Any, **_kwargs: Any) -> Any:
+            raise ApiError(
+                503,
+                "database_busy",
+                "The station database stayed locked; try again.",
+                headers={"Retry-After": "5"},
+            )
+
+        monkeypatch.setattr(setup_route, "issue_trusted_device", _busy_device)
+        code_path = tmp_path / "setup.code"
+        real_code = create_setup_code_file(code_path)
+
+        async with _auth_env(tmp_path, setup_code_path=code_path) as env:
+            with structlog.testing.capture_logs() as captured_logs:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    resp = await client.post(
+                        f"{PREFIX}/setup",
+                        json={
+                            "setup_code": real_code,
+                            "admin": {"username": "owner", "password": _make_password("l1")},
+                            "station": {"name": "Resilient Station"},
+                        },
+                        headers=_csrf(),
+                    )
+                    assert resp.status_code == 201, resp.text
+                    cookies = _parse_set_cookies(resp)
+                    assert HTTP_SESSION_COOKIE_NAME in cookies
+                    assert DEVICE_COOKIE_NAME not in cookies
+
+                    sess_tok = cookies[HTTP_SESSION_COOKIE_NAME]["value"]
+                    r_me = await client.get(
+                        f"{PREFIX}/auth/session",
+                        headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={sess_tok}"},
+                    )
+                    assert r_me.status_code == 200
+                    assert r_me.json()["id"] == resp.json()["id"]
+
+            assert any(
+                entry.get("event") == "auth.setup_post_claim_write_failed"
+                for entry in captured_logs
+            )
+
 
 @pytest.mark.integration
 class TestLoginLogoutAndSessionRoutes:
