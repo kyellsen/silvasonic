@@ -5949,3 +5949,269 @@ fn rev1_f6_failed_journal_append_during_sigterm_drain_emits_error_log() {
         );
     }
 }
+
+#[test]
+fn rev1_f3_reload_while_rescue_blocked_protects_new_run_files_and_journal() {
+    use silvasonic_recorder::contracts::{parse_segment_journal_entry, OutputFormatKind};
+    use silvasonic_recorder::durable::{init_workspace, set_target_xattr};
+    use silvasonic_recorder::ffi_flac::FlacEncoder;
+    use silvasonic_recorder::journal::list_journal_files;
+    use silvasonic_recorder::verify::verify_paths;
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000RV13";
+    let serial = "00000000RV13";
+    let ws_name = "rev1-f3-active-runs";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+    create_fake_usb_card(&sysfs, 0, "1-7.3", "0869", "0389", Some(serial));
+
+    let write_atomic_text = |path: &Path, text: &str| {
+        let tmp_p = path.with_extension("tmp");
+        fs::write(&tmp_p, text).unwrap();
+        fs::rename(&tmp_p, path).unwrap();
+    };
+
+    // Seed a valid orphan from an older run in `.buffer/raw/` and hold ONLY its fsync
+    // while run A starts `silva-rescue` (which captures `active_run_id = run_A`).
+    let old_run = "f3a10001";
+    let old_target = format!("2026-12-10T10-00-00Z_1s_{old_run}_00000000.flac");
+    let old_part = ws.join(format!(".buffer/raw/{old_run}_00000000.part.flac"));
+    {
+        let mut enc = FlacEncoder::create(
+            &old_part,
+            48_000,
+            1,
+            16,
+            1,
+            48_000,
+            &[
+                ("SILVASONIC_RUN_ID", old_run),
+                ("SILVASONIC_SEQ", "0"),
+                ("SILVASONIC_STARTED_AT", "2026-12-10T10:00:00.000000Z"),
+                ("SILVASONIC_CLOCK_SYNCED", "true"),
+            ],
+        )
+        .unwrap();
+        let sig: Vec<i32> = (0..48_000).map(|i| ((i * 29) % 2000) - 1000).collect();
+        enc.write_interleaved(&sig).unwrap();
+        enc.finish().unwrap();
+    }
+    assert!(set_target_xattr(&old_part, &old_target));
+    write_atomic_text(&block_file, &format!("match:{old_run}"));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 10.0);
+    cfg["stream"]["processed_enabled"] = json!(true);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for rev1 Finding 3"),
+    );
+
+    let read_all_journal_entries = |ws_dir: &Path| {
+        let mut out = Vec::new();
+        for jf in list_journal_files(ws_dir).unwrap_or_default() {
+            if let Ok(text) = fs::read_to_string(&jf) {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    out.push(
+                        parse_segment_journal_entry(line)
+                            .unwrap_or_else(|e| panic!("invalid journal line {line:?}: {e}")),
+                    );
+                }
+            }
+        }
+        out
+    };
+
+    // Phase 1: Wait until run A has promoted >= 1 segment and `silva-rescue` is blocked in
+    // `fsync` on `old_run` in `.buffer/raw/`.
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        entered_file.exists()
+            && d.recorder
+                .as_ref()
+                .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+    let entries_run_a = read_all_journal_entries(&ws);
+    let run_a = entries_run_a
+        .iter()
+        .find(|e| e.run_id != old_run)
+        .expect("run A must have at least one journal line")
+        .run_id
+        .clone();
+
+    // Phase 2: Reload in-process to run B while `silva-rescue` (launched with
+    // `active_run_id = run_A`) is still blocked in `.buffer/raw/`.
+    cfg["revision"] = json!(2);
+    cfg["processing"]["gain_db"] = json!(6.0);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut run_b: Option<String> = None;
+    let deadline_b = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline_b {
+        let entries = read_all_journal_entries(&ws);
+        if let Some(e) = entries
+            .iter()
+            .find(|e| e.run_id != old_run && e.run_id != run_a)
+        {
+            run_b = Some(e.run_id.clone());
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let run_b = run_b.expect("Finding 3: run B must start and journal seg 0 after reload");
+
+    // Phase 3: Keep `old_run` blocked AND hold `run_B`'s `/processed/` mover until `run_B`
+    // has promoted a `raw`-only segment into `data/raw/` while its `processed` peer sits
+    // blocked in `.buffer/processed/` (alongside `run_B`'s live open `.part.flac`).
+    write_atomic_text(&block_file, &format!("match:{old_run},/processed/"));
+    let count_run_files = |dir: &Path, rid: &str| -> usize {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(&format!("_{rid}_"))
+            })
+            .count()
+    };
+    let deadline_gap = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline_gap {
+        let raw_b = count_run_files(&ws.join("data/raw"), &run_b);
+        let proc_b = count_run_files(&ws.join("data/processed"), &run_b);
+        if raw_b > proc_b {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        count_run_files(&ws.join("data/raw"), &run_b)
+            > count_run_files(&ws.join("data/processed"), &run_b),
+        "Finding 3 setup: run B must have a raw-only segment in data/raw/ while processed is held"
+    );
+
+    // Phase 4: Release ONLY `old_run` (keep `match:/processed/` held). `silva-rescue` now:
+    //  1. promotes `old_run` from `.buffer/raw/` into `data/raw/`,
+    //  2. scans `.buffer/processed/` where `run_B`'s live & queued files sit (MUST skip via
+    //     `durable.rs` `active_runs` because `active_run_id` is still `run_A`),
+    //  3. runs journal completion while `run_B`'s seg 0 is at the journal tail and `run_B`
+    //     has a `raw`-only segment in `data/raw/` (MUST skip `run_B` via `journal.rs`
+    //     `active_runs` because `exclude_run_id` is still `run_A`),
+    //  4. journals `old_run`.
+    write_atomic_text(&block_file, "match:/processed/");
+    let deadline_rescue = Instant::now() + Duration::from_secs(6);
+    let mut old_run_journaled = false;
+    while Instant::now() < deadline_rescue {
+        let entries = read_all_journal_entries(&ws);
+        if entries.iter().any(|e| e.run_id == old_run) {
+            old_run_journaled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        old_run_journaled,
+        "Finding 3: `silva-rescue` must skip run B's active `.buffer/processed/` files via `active_runs` and finish journaling `old_run` while `/processed/` is held"
+    );
+
+    let entries_while_held = read_all_journal_entries(&ws);
+    for e in entries_while_held.iter().filter(|e| e.run_id == run_b) {
+        assert!(
+            e.files.processed.is_some(),
+            "Finding 3: journal completion must skip active run B via `active_runs` (got premature processed:null line {e:?})"
+        );
+    }
+
+    // Phase 5: Unblock `/processed/`, let run B promote cleanly, stop via SIGTERM, verify all.
+    fs::remove_file(&block_file).unwrap();
+    let deadline_drain = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline_drain {
+        let raw_b = count_run_files(&ws.join("data/raw"), &run_b);
+        let proc_b = count_run_files(&ws.join("data/processed"), &run_b);
+        if raw_b >= 2 && proc_b == raw_b {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    proc1.send_sigterm();
+    let exit1 = proc1
+        .wait_with_timeout(Duration::from_secs(6))
+        .expect("Finding 3: clean SIGTERM exit");
+    assert_eq!(exit1.code(), Some(0));
+
+    for sub in [".buffer/raw", ".buffer/processed"] {
+        let leftovers: Vec<String> = fs::read_dir(ws.join(sub))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "Finding 3: {sub} must be empty (no stolen/collided live files): {leftovers:?}"
+        );
+    }
+    let rec_dir = ws.join("data/recovered");
+    if rec_dir.exists() {
+        assert!(
+            fs::read_dir(&rec_dir).unwrap().next().is_none(),
+            "Finding 3: data/recovered/ must be empty"
+        );
+    }
+
+    let final_entries = read_all_journal_entries(&ws);
+    let mut seen_keys = BTreeSet::new();
+    for e in &final_entries {
+        assert!(
+            seen_keys.insert((e.run_id.clone(), e.sequence)),
+            "Finding 3: duplicate journal line for ({}, {})",
+            e.run_id,
+            e.sequence
+        );
+        if e.run_id == run_b {
+            assert!(
+                e.files.processed.is_some(),
+                "Finding 3: every run B journal line must carry processed file: {e:?}"
+            );
+        }
+    }
+    assert!(
+        final_entries.iter().any(|e| e.run_id == old_run),
+        "Finding 3: old_run must be journaled"
+    );
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+        "Finding 3: verify must pass with zero unjournaled files: {v:#?}"
+    );
+}

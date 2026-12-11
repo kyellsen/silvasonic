@@ -1620,17 +1620,26 @@ fn maybe_test_block_sync(path: &Path, directory: bool) {
         return;
     };
     let block_path = PathBuf::from(block_os);
-    if !block_path.exists() {
-        return;
-    }
-    // Optional path-substring filter (`match:<substr>`) lets tests hold only one stream's
-    // mover (e.g. `match:/processed/`) deterministically without timing races.
-    if let Ok(content) = fs::read_to_string(&block_path) {
-        if let Some(needle) = content.trim().strip_prefix("match:") {
-            if !needle.is_empty() && !path.to_string_lossy().contains(needle) {
-                return;
+    // Optional comma-separated path-substring filter (`match:<s1>[,<s2>...]`) lets tests hold
+    // specific files or streams (e.g. `match:/processed/` or `match:f3a10001,/processed/`)
+    // and selectively release one while keeping another held.
+    let should_block = || -> bool {
+        if !block_path.exists() {
+            return false;
+        }
+        if let Ok(content) = fs::read_to_string(&block_path) {
+            if let Some(spec) = content.trim().strip_prefix("match:") {
+                let path_str = path.to_string_lossy();
+                let needles: Vec<&str> = spec.split(',').filter(|s| !s.is_empty()).collect();
+                if !needles.is_empty() && !needles.iter().any(|n| path_str.contains(n)) {
+                    return false;
+                }
             }
         }
+        true
+    };
+    if !should_block() {
+        return;
     }
     if let Some(entered_os) = std::env::var_os("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE") {
         let name = path
@@ -1639,7 +1648,7 @@ fn maybe_test_block_sync(path: &Path, directory: bool) {
             .unwrap_or_default();
         let _ = fs::write(PathBuf::from(entered_os), name);
     }
-    while block_path.exists() {
+    while should_block() {
         thread::sleep(Duration::from_millis(20));
     }
 }
