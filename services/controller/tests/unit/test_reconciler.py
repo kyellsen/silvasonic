@@ -150,6 +150,23 @@ class TestMicrophoneStateEvaluator:
 
         assert len(specs) == 0
 
+    async def test_evaluate_missing_profile_preserves_existing_config_via_failed_hardware_ids(
+        self,
+    ) -> None:
+        """A missing profile row keeps hardware_id in failed_hardware_ids (K-01, L4)."""
+        device = MagicMock()
+        device.hardware_id = "mic-02"
+        device.profile_slug = "nonexistent"
+        device.hardware = {}
+
+        session = FakeSession(microphones=[device], profile=None)
+
+        evaluator = MicrophoneStateEvaluator()
+        specs = await evaluator.evaluate(session)  # ty: ignore[invalid-argument-type]
+
+        assert specs == []
+        assert evaluator.failed_hardware_ids == {"mic-02"}
+
     async def test_evaluate_missing_profile_rate_limited(self) -> None:
         """Second call for same device+slug logs debug instead of warning."""
         device = MagicMock()
