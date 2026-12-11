@@ -1,0 +1,20 @@
+[Unit]
+Description=Silvasonic Wi-Fi Reconnect Watchdog
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/local/sbin/silvasonic-wifi-watchdog.py
+TimeoutStartSec=120
+MemoryMax=64M
+CPUQuota=20%
+Nice=10
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RuntimeDirectory=silvasonic-wifi-watchdog
+RuntimeDirectoryPreserve=yes

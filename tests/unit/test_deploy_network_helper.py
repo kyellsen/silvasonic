@@ -11,31 +11,33 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import jinja2
 import pytest
 import yaml
 from silvasonic.core.schemas import network
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+from tests.unit._station_playbook import (
+    REPO_ROOT as _REPO_ROOT,
+)
+from tests.unit._station_playbook import (
+    EffectiveTask as _EffectiveTask,
+)
+from tests.unit._station_playbook import (
+    evaluate_when as _evaluate_when,
+)
+from tests.unit._station_playbook import (
+    load_station_play as _load_station_play,
+)
+from tests.unit._station_playbook import (
+    station_effective_tasks as _station_effective_tasks,
+)
+
 _UNIT_PATH = _REPO_ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
-_PLAYBOOK_PATH = _REPO_ROOT / "deploy" / "prototype" / "station.yml"
 
 _HOST_UNIT_PATH = "/etc/systemd/system/silvasonic-network-helper.service"
 _HOST_DROPIN_DIR = "/etc/systemd/system/silvasonic-network-helper.service.d"
-
-
-@dataclass(frozen=True)
-class _EffectiveTask:
-    """A leaf Ansible task with enclosing block ``when`` clauses and ``tags`` applied."""
-
-    task: dict[str, Any]
-    when_clauses: tuple[Any, ...]
-    tags: frozenset[str]
-    top_level_index: int
 
 
 def _parse_systemd_unit(path: Path) -> dict[str, dict[str, list[str]]]:
@@ -64,73 +66,6 @@ def _unit_env(unit: dict[str, dict[str, list[str]]]) -> dict[str, str]:
     return env
 
 
-def _load_station_play() -> dict[str, Any]:
-    plays = yaml.safe_load(_PLAYBOOK_PATH.read_text(encoding="utf-8"))
-    assert isinstance(plays, list) and len(plays) == 1
-    play = plays[0]
-    assert isinstance(play, dict)
-    return play
-
-
-def _normalize_when(raw: Any) -> tuple[Any, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, list):
-        return tuple(raw)
-    return (raw,)
-
-
-def _normalize_tags(raw: Any) -> frozenset[str]:
-    if raw is None:
-        return frozenset()
-    if isinstance(raw, str):
-        return frozenset({raw})
-    return frozenset(str(tag) for tag in raw)
-
-
-def _flatten_tasks(
-    entries: list[dict[str, Any]],
-    *,
-    inherited_when: tuple[Any, ...] = (),
-    inherited_tags: frozenset[str] = frozenset(),
-    top_level_index: int | None = None,
-) -> list[_EffectiveTask]:
-    flattened: list[_EffectiveTask] = []
-    for idx, entry in enumerate(entries):
-        effective_index = idx if top_level_index is None else top_level_index
-        combined_when = inherited_when + _normalize_when(entry.get("when"))
-        combined_tags = inherited_tags | _normalize_tags(entry.get("tags"))
-        if "block" in entry:
-            for section in ("block", "rescue", "always"):
-                nested = entry.get(section)
-                if isinstance(nested, list):
-                    flattened.extend(
-                        _flatten_tasks(
-                            nested,
-                            inherited_when=combined_when,
-                            inherited_tags=combined_tags,
-                            top_level_index=effective_index,
-                        )
-                    )
-        else:
-            flattened.append(
-                _EffectiveTask(
-                    task=entry,
-                    when_clauses=combined_when,
-                    tags=combined_tags,
-                    top_level_index=effective_index,
-                )
-            )
-    return flattened
-
-
-def _station_effective_tasks(play: dict[str, Any] | None = None) -> list[_EffectiveTask]:
-    loaded_play = _load_station_play() if play is None else play
-    tasks = loaded_play["tasks"]
-    assert isinstance(tasks, list)
-    return _flatten_tasks(tasks)
-
-
 def _network_helper_tasks(tasks: list[_EffectiveTask]) -> list[_EffectiveTask]:
     return [item for item in tasks if "network-helper" in item.tags]
 
@@ -138,52 +73,6 @@ def _network_helper_tasks(tasks: list[_EffectiveTask]) -> list[_EffectiveTask]:
 def _mentions_network_helper(task: dict[str, Any]) -> bool:
     serialized = yaml.safe_dump(task)
     return "network-helper" in serialized or "network_helper" in serialized
-
-
-def _ansible_bool(value: Any) -> bool:
-    """Match Ansible's ``| bool`` filter (``ansible.plugins.filter.core.to_bool``)."""
-    if value is None or isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in {"true", "yes", "on", "1", "y", "t"}:
-            return True
-        if normalized in {"false", "no", "off", "0", "n", "f", ""}:
-            return False
-        raise ValueError(f"Unrecognized boolean string: {value!r}")
-    if isinstance(value, int):
-        return value != 0
-    return bool(value)
-
-
-def _ansible_result_flag(flag: str) -> Any:
-    def _test(value: Any) -> bool:
-        return isinstance(value, Mapping) and bool(value.get(flag, False))
-
-    return _test
-
-
-def _jinja_env() -> jinja2.Environment:
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    env.filters["bool"] = _ansible_bool
-    env.tests["changed"] = _ansible_result_flag("changed")
-    env.tests["skipped"] = _ansible_result_flag("skipped")
-    env.tests["failed"] = _ansible_result_flag("failed")
-    return env
-
-
-def _evaluate_when(clauses: tuple[Any, ...], context: Mapping[str, Any]) -> bool:
-    """Execute Ansible ``when:`` clauses in order with short-circuit semantics."""
-    env = _jinja_env()
-    for clause in clauses:
-        if isinstance(clause, bool):
-            if not clause:
-                return False
-            continue
-        expr = env.compile_expression(str(clause))
-        if not bool(expr(**context)):
-            return False
-    return True
 
 
 def _is_read_only_stat(task: dict[str, Any]) -> bool:
