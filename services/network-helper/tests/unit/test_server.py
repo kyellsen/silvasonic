@@ -604,7 +604,9 @@ class TestHardenedSocketParent:
             with capture_logs() as logs, pytest.raises(SocketParentError):
                 await run_daemon(cfg, backend=InMemoryNetworkManagerBackend())
             failed = [
-                entry for entry in logs if entry.get("event") == "network_helper.socket_setup_failed"
+                entry
+                for entry in logs
+                if entry.get("event") == "network_helper.socket_setup_failed"
             ]
             assert len(failed) == 1
             assert "error" in failed[0]
@@ -632,7 +634,9 @@ class TestHardenedSocketParent:
             with capture_logs() as logs, pytest.raises(UnknownSocketGroupError):
                 await run_daemon(cfg, backend=InMemoryNetworkManagerBackend())
             failed = [
-                entry for entry in logs if entry.get("event") == "network_helper.socket_setup_failed"
+                entry
+                for entry in logs
+                if entry.get("event") == "network_helper.socket_setup_failed"
             ]
             assert len(failed) == 1
             assert failed[0].get("group") == missing_group

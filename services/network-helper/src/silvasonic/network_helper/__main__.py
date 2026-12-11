@@ -17,7 +17,12 @@ from silvasonic.core.logging import configure_logging
 from silvasonic.core.schemas import network
 from silvasonic.network_helper.backend import DEFAULT_TRIAL_TIMEOUT_S, NetworkManagerBackend
 from silvasonic.network_helper.dbus_backend import DBusNetworkManagerBackend
-from silvasonic.network_helper.server import PeerPolicy, SocketParentError, UnixSocketServer
+from silvasonic.network_helper.server import (
+    PeerPolicy,
+    SocketSetupError,
+    UnixSocketServer,
+    UnknownSocketGroupError,
+)
 from silvasonic.network_helper.service import NetworkHelperService
 
 log = structlog.get_logger()
@@ -47,10 +52,7 @@ class UnknownAllowedUserError(HelperConfigError):
 def _parse_id_set(raw: str | None) -> frozenset[int] | None:
     if raw is None or not raw.strip():
         return None
-    parts = [part.strip() for part in raw.split(",") if part.strip()]
-    if not parts:
-        return None
-    return frozenset(int(part) for part in parts)
+    return frozenset(int(part.strip()) for part in raw.split(",") if part.strip())
 
 
 def _parse_user_names(raw: str | None) -> tuple[str, ...]:
@@ -166,10 +168,24 @@ async def run_daemon(
 
     try:
         await server.start()
-    except SocketParentError, KeyError, OSError:
+    except UnknownSocketGroupError as exc:
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
-        log.error("network_helper.socket_setup_failed", socket=str(cfg.socket_path))
+        log.error(
+            "network_helper.socket_setup_failed",
+            socket=str(cfg.socket_path),
+            group=exc.group,
+            error=str(exc),
+        )
+        raise
+    except (SocketSetupError, OSError) as exc:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        log.error(
+            "network_helper.socket_setup_failed",
+            socket=str(cfg.socket_path),
+            error=str(exc),
+        )
         raise
     except BaseException:
         for sig in installed_signals:
@@ -192,7 +208,7 @@ def main() -> None:
     """CLI entry point for ``python -m silvasonic.network_helper``."""
     try:
         asyncio.run(run_daemon())
-    except HelperStartupError, SocketParentError, KeyError:
+    except HelperStartupError, SocketSetupError:
         sys.exit(1)
 
 
