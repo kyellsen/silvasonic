@@ -723,12 +723,12 @@ class TestUsersPatchRoute:
 
                 res_1, res_2 = await asyncio.gather(
                     client.patch(
-                        f"{PREFIX}/users/{admin_b.id}",
+                        f"{PREFIX}/users/{admin_a.id}",
                         json={"role": "operator"},
                         headers=patch_a,
                     ),
                     client.patch(
-                        f"{PREFIX}/users/{admin_a.id}",
+                        f"{PREFIX}/users/{admin_b.id}",
                         json={"active": False},
                         headers=patch_b,
                     ),
@@ -1085,7 +1085,8 @@ class TestUsersDeleteRoute:
                 reviewed_at=env.clock.utc(),
                 reviewed_by=reviewer.id,
             )
-            await station.add(mic, sp, rec)
+            await station.add(mic, sp)
+            await station.add(rec)
             await station.detect(det)
 
             rev_principal = Principal(
@@ -1267,8 +1268,8 @@ class TestUsersDeleteRoute:
                 _, _, write_b = await _session_headers(env.writers, admin_b, now=env.clock.utc())
 
                 r1, r2 = await asyncio.gather(
-                    client.delete(f"{PREFIX}/users/{admin_b.id}", headers=write_a),
-                    client.delete(f"{PREFIX}/users/{admin_a.id}", headers=write_b),
+                    client.delete(f"{PREFIX}/users/{admin_a.id}", headers=write_a),
+                    client.delete(f"{PREFIX}/users/{admin_b.id}", headers=write_b),
                 )
                 assert sorted([r1.status_code, r2.status_code]) == [204, 409]
                 conflict_resp = r1 if r1.status_code == 409 else r2

@@ -123,6 +123,7 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     # api.auth.setup creates the first administrator on claim;
     # api.auth.credentials updates password_hash on password change/reset;
     # api.routes.auth updates last_login_at (and password_hash on Argon2id rehash) on sign-in;
+    # api.routes.users creates, updates and deletes accounts via /users*;
     # api.recover_admin resets an administrator's password offline.
     "users": frozenset(
         {
@@ -130,6 +131,7 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
             "api.auth.setup",
             "api.recover_admin",
             "api.routes.auth",
+            "api.routes.users",
         }
     ),
 }
