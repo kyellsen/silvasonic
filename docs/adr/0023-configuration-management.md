@@ -53,9 +53,7 @@ recording:
   auto_enrollment: true   # Auto-enroll devices with exact profile match (runtime-changeable)
   max_microphones: 5
 
-auth:
-  default_username: "admin"
-  default_password: "silvasonic"  # MUST be changed in production!
+# Authentication is governed by ADR-0034; config/defaults.yml holds no auth section.
 
 # Service settings are added here when each service is implemented:
 # storage:                             # v0.5.0
@@ -99,7 +97,7 @@ CREATE TABLE users (
 
 **Seeding:** A default admin account is seeded from the `auth` section of `config/defaults.yml` by the Controller on startup. The password is hashed with bcrypt before insertion. Production deployments must change the default password via the Web-Interface settings page.
 
-> **Amended 2026-12-10 ([ADR-0034](0034-authentication-and-authorization.md)):** Default bcrypt admin seeding (`AuthSeeder` and the `auth` section of `config/defaults.yml`) was retired. Fresh stations start with an empty `users` table; the first administrator is created during first-boot setup (`POST /setup`) with an Argon2id password hash and the station's unique setup code.
+> **Amended 2026-12-10 ([ADR-0034](0034-authentication-and-authorization.md)) — AS-IS / TO-BE:** **AS-IS:** Default bcrypt admin seeding (`AuthSeeder` and the `auth` section of `config/defaults.yml`) was retired; fresh stations start with an empty `users` table, and the Station API serves `POST /setup`, `/auth/*`, `/users` and `GET /audit-log` (Argon2id hashes) while existing domain routes do not enforce sign-in yet. **TO-BE (Stage 2):** The Stage 2 native stack provisions the station's unique setup code so fresh stations create their first administrator via `POST /setup`.
 
 ### 2.5. Pydantic Validation — `schemas/settings.py`
 

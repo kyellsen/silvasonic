@@ -37,6 +37,12 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("GET", "/auth/tokens"),
         ("POST", "/auth/tokens"),
         ("DELETE", "/auth/tokens/{token_id}"),
+        ("GET", "/users"),
+        ("POST", "/users"),
+        ("GET", "/users/{user_id}"),
+        ("PATCH", "/users/{user_id}"),
+        ("DELETE", "/users/{user_id}"),
+        ("GET", "/audit-log"),
         ("GET", "/station"),
         ("GET", "/station/status"),
         ("PATCH", "/station"),
@@ -88,14 +94,8 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
 #: ``x-maturity: core`` operations the service does not implement yet.
 CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
     {
-        ("GET", "/users"),
-        ("POST", "/users"),
-        ("GET", "/users/{user_id}"),
-        ("PATCH", "/users/{user_id}"),
-        ("DELETE", "/users/{user_id}"),
         ("GET", "/events"),
         ("GET", "/events/stream"),
-        ("GET", "/audit-log"),
         ("POST", "/microphone-profiles"),
         ("GET", "/microphone-profiles/{profile_slug}"),
         ("PUT", "/microphone-profiles/{profile_slug}"),
@@ -224,6 +224,13 @@ FIGURE_PLACES: dict[str, str] = {
         r"^> \*\*Status:\*\*.*?(\w+) of the contract's (\w+) operations, (\w+) writes"
     ),
 }
+#: Places that repeat served and total operations without the writes count.
+SERVED_TOTAL_PLACES: dict[str, str] = {
+    "services/api/README.md": r"^\*\*AS-IS:\*\* Serves (\w+) of the (\w+) operations",
+    "docs/development/milestones/milestone_0_10_0.md": (
+        r"^- \[ \] Endpoints for the stories.*?\((\w+) of (\w+) operations:"
+    ),
+}
 _NUMBER_WORDS = {
     "zero": 0,
     "one": 1,
@@ -270,4 +277,17 @@ class TestTheDocumentsRepeatTheFigures:
         wanted = (len(IMPLEMENTED), len(_contract_operations()), writes)
         assert tuple(_number(word) for word in found.groups()) == wanted, (
             f"{place} says {found.group(0)!r}; served, total and writes are {wanted}"
+        )
+
+    @pytest.mark.parametrize("place", sorted(SERVED_TOTAL_PLACES))
+    def test_served_and_total(self, place: str) -> None:
+        """Served operations and the contract's total in prose summaries."""
+        import re
+
+        text = (REPO / place).read_text(encoding="utf-8")
+        found = re.search(SERVED_TOTAL_PLACES[place], text, re.MULTILINE)
+        assert found is not None, f"{place}: the sentence with the served figure is gone"
+        wanted = (len(IMPLEMENTED), len(_contract_operations()))
+        assert tuple(_number(word) for word in found.groups()) == wanted, (
+            f"{place} says {found.group(0)!r}; served and total are {wanted}"
         )
