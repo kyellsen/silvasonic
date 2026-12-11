@@ -397,6 +397,7 @@ sys.exit(0)
             "heartbeat_interval_s": 10.0,
         }
         self.config_file.write_text(json.dumps(self.config_data, indent=2), encoding="utf-8")
+        self.config_file.chmod(0o644)
 
         self.workspace = self.data_root / "recorder" / workspace_name
         (self.workspace / "data" / "raw").mkdir(parents=True)
@@ -3565,15 +3566,17 @@ class TestR2cReviewFixes:
         assert "symlink" in out_a2["error"].lower(), out_a2
 
         # (b) _load_targets rejects traversal / separators in workspace_name and instance_id.
-        for field, bad_val in (
-            ("workspace_name", "../../escaped"),
-            ("workspace_name", "nested/ws"),
-            ("workspace_name", r"nested\ws"),
-            ("instance_id", "../escape"),
-            ("instance_id", "a/b"),
+        for idx, (field, bad_val) in enumerate(
+            (
+                ("workspace_name", "../../escaped"),
+                ("workspace_name", "nested/ws"),
+                ("workspace_name", r"nested\ws"),
+                ("instance_id", "../escape"),
+                ("instance_id", "a/b"),
+            )
         ):
             env_bad = _FakeStationEnv(
-                tmp_path / f"bad-{field}-{bad_val.replace('/', '_').replace(chr(92), '_')}",
+                tmp_path / f"bad-{idx}-{field}",
                 processed_enabled=False,
             )
             doc = json.loads(env_bad.config_file.read_text(encoding="utf-8"))
