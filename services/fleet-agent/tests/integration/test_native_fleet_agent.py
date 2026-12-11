@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,7 +56,7 @@ def _free_tcp_port() -> int:
 
 
 @contextmanager
-def _unrelated_tcp_listener() -> Iterator[int]:
+def _unrelated_tcp_listener() -> Generator[int]:
     """Open a TCP LISTEN socket in a separate process, emulating a sibling xdist worker."""
     code = (
         "import socket, sys\n"
