@@ -324,6 +324,16 @@ class TestWifiWatchdogDecisions:
         assert decision.actions[0].device == "wlan0"
         assert decision.actions[0].profile_uuids == (_UUID_2, _UUID_3, _UUID_1)
 
+        # Equal priorities tie-break deterministically by ascending UUID.
+        tied = mod.eligible_profiles_for_device(
+            (
+                mod.WifiProfile(_UUID_2, "802-11-wireless", True, 10, "infrastructure"),
+                mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),
+            ),
+            "wlan0",
+        )
+        assert [p.uuid for p in tied] == [_UUID_1, _UUID_2]
+
     def test_first_fails_tries_second_and_caps_at_three_profiles(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
         state_file = tmp_path / "state.json"
@@ -375,6 +385,7 @@ class TestWifiWatchdogDecisions:
             ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_1, "ifname", "wlan0"],
             ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_2, "ifname", "wlan0"],
         ]
+        assert all(t <= 30.0 for cmd, t in fake_succeed_second.calls if "up" not in cmd)
 
         state_file_all_fail = tmp_path / "state_all_fail.json"
         fake_all_fail = _FakeNmcli(
@@ -670,6 +681,7 @@ class TestWifiWatchdogDecisions:
         )
         assert logs == []
         assert not any("up" in cmd for cmd, _ in fake.calls)
+        assert not any("connection" in cmd for cmd, _ in fake.calls)
 
     @pytest.mark.parametrize(
         "dev_state",
@@ -784,7 +796,7 @@ class TestWifiWatchdogDecisions:
             devices=(mod.WifiDevice("wlan0", "disconnected"),),
             profiles=(
                 mod.WifiProfile(_UUID_1, "802-11-wireless", False, 100, "infrastructure"),
-                mod.WifiProfile(_UUID_ETH, "802-3-ethernet", True, 100, None),
+                mod.WifiProfile(_UUID_ETH, "802-3-ethernet", True, 100, "infrastructure"),
                 mod.WifiProfile(_UUID_2, "802-11-wireless", True, 100, "infrastructure", "wlan1"),
             ),
         )
@@ -1208,6 +1220,16 @@ class TestWifiWatchdogDecisions:
         assert repaired["devices"]["wlan0"]["first_seen_down"] == 900.0
         assert repaired["devices"]["wlan0"]["failed_attempts"] == 0
 
+        # A corrupt state file is also rewritten when the link is connected (no state delta).
+        connected_state = tmp_path / "corrupt_connected.json"
+        connected_state.write_text("{corrupt", encoding="utf-8")
+        fake_connected = _FakeNmcli(mod, device_out="wlan0:wifi:connected\n")
+        assert mod.run_tick(connected_state, nmcli_runner=fake_connected, emit=lambda _: None) == 0
+        assert json.loads(connected_state.read_text(encoding="utf-8")) == {
+            "devices": {},
+            "version": 1,
+        }
+
     def test_unwritable_state_file_exits_zero_without_traceback(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
         blocker = tmp_path / "not_a_dir"
@@ -1253,13 +1275,22 @@ class TestWifiWatchdogDecisions:
         assert len(logs_timeout) == 1
         assert "nmcli_timeout" in logs_timeout[0]
 
-        def nm_stopped(_cmd: Sequence[str], _timeout: float) -> Any:
-            return mod.CommandResult(8, "", "Error: NetworkManager is not running.\n")
-
-        logs_stopped: list[str] = []
-        assert mod.run_tick(state_file, nmcli_runner=nm_stopped, emit=logs_stopped.append) == 0
-        assert len(logs_stopped) == 1
-        assert "networkmanager_not_running" in logs_stopped[0]
+        for nm_res in (
+            mod.CommandResult(8, "", ""),
+            mod.CommandResult(1, "", "Error: NetworkManager is not running.\n"),
+            mod.CommandResult(1, "", "Error: Could not create NMClient object.\n"),
+        ):
+            logs_stopped: list[str] = []
+            assert (
+                mod.run_tick(
+                    state_file,
+                    nmcli_runner=lambda _c, _t, r=nm_res: r,
+                    emit=logs_stopped.append,
+                )
+                == 0
+            )
+            assert len(logs_stopped) == 1
+            assert "networkmanager_not_running" in logs_stopped[0]
 
         fake_no_wifi = _FakeNmcli(
             mod,
@@ -1286,12 +1317,14 @@ class TestWifiWatchdogDecisions:
         def nmcli_nonzero(_cmd: Sequence[str], _timeout: float) -> Any:
             nonlocal query_calls
             query_calls += 1
-            return mod.CommandResult(1, "", "Error: D-Bus failure\n")
+            return mod.CommandResult(1, "", "Error: D-Bus failure\n" + ("z" * 300))
 
         logs_err: list[str] = []
         assert mod.run_tick(state_file, nmcli_runner=nmcli_nonzero, emit=logs_err.append) == 0
         assert query_calls == 1
         assert len(logs_err) == 1
+        assert "\n" not in logs_err[0]
+        assert len(logs_err[0]) <= 260
         assert "reason=nmcli_error" in logs_err[0]
         assert "cmd=radio" in logs_err[0]
         assert "rc=1" in logs_err[0]
@@ -1749,6 +1782,7 @@ class TestWifiWatchdogDecisions:
                 if tick_idx < len(expected_counts) - 1:
                     assert saved["devices"]["wlan0"]["failed_attempts"] == 0
                     assert saved["devices"]["wlan0"]["next_attempt_at"] is None
+                    assert any("event=budget_exceeded" in line for line in logs)
                 else:
                     assert saved["devices"]["wlan0"]["failed_attempts"] == 1
                     assert saved["devices"]["wlan0"]["next_attempt_at"] == now[0] + 120.0
@@ -1983,6 +2017,16 @@ class TestWifiWatchdogDecisions:
         assert "Camp North" not in sanitized
         assert "<redacted>" in sanitized
 
+        # Single-char names redact quoted forms only; overlapping names match longest-first.
+        assert (
+            mod.sanitize_stderr("Error: Activation failed for 'a'", ["a"])
+            == "Error: Activation failed for '<redacted>'"
+        )
+        assert (
+            mod.sanitize_stderr("Error: 'Camp North' failed", ["Camp", "Camp North"])
+            == "Error: '<redacted>' failed"
+        )
+
         # Profile name differs from 802-11-wireless.ssid (multiline output is not escaped);
         # both must be redacted from stderr even with colons, backslashes, and double spaces.
         profile_alias = "StationAlias"
@@ -2180,9 +2224,10 @@ class TestWifiWatchdogDecisions:
 
         summaries, _names = mod.parse_connection_summaries(
             f"BadNet:--bad-uuid:802-11-wireless:yes:10:\n"
-            f"GoodNet:{_UUID_1}:802-11-wireless:yes:10:\n"
+            f"GoodNet:{_UUID_1}:802-11-wireless:yes:not-an-int:\n"
         )
         assert [s.uuid for s in summaries] == [_UUID_1]
+        assert summaries[0].autoconnect_priority == 0
 
     @pytest.mark.parametrize(
         ("up_outcome", "expected_reason"),
@@ -2258,7 +2303,7 @@ def _parse_unit(path: Path) -> _CasePreservingConfigParser:
 
 
 def _assert_names_no_silvasonic_unit(parser: _CasePreservingConfigParser) -> None:
-    forbidden_dep_keys = {"Requires", "PartOf", "BindsTo", "Requisite", "Conflicts"}
+    forbidden_dep_keys = {"Requires", "PartOf", "BindsTo", "Requisite", "Conflicts", "Wants"}
     if parser.has_section("Unit"):
         for key in forbidden_dep_keys:
             assert not parser.has_option("Unit", key), f"Forbidden unit dependency key: {key}"
