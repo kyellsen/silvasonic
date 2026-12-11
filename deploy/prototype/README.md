@@ -34,7 +34,7 @@ Instead the control machine builds them for `linux/arm64` under emulation and se
 
 The transfer is built around the Recorders, which keep writing while it runs. On 2026-12-05 one `podman load` of all nine images wrote about 9 GB to the measurement device's SD card in three and a half minutes, and the two Recorders lost 16 s and 45 s of audio ([hardware](https://github.com/kyellsen/silvasonic/blob/main/docs/hardware.md#runs-from-an-sd-card)). Now each image is loaded by itself, the copies `podman load` keeps of its input lie in RAM (`/dev/shm/silvasonic-load`; twice the largest image plus 512 MB must be available, about 2 GB for the images of 2026-12), the load is the first process the kernel would kill if memory ran out, and the next image waits until the kernel has written the dirty pages back; the play shows how long each wait took. The load also runs at idle I/O priority, which has little effect on the layers themselves, because they are buffered writes. The unpacking itself is not throttled. Whether that is enough is not measured: the play's last task counts it on every run.
 
-Every image is tagged with its commit, and `latest` is pointed at it on the station. A second run of the same ref finds the images there and neither builds nor transfers anything. When a new commit only changes a subset of services (for example the Station app in `gateway` or the Station API in `api`), the play compares each built image's content-addressed Podman image ID (`.Id`) against the digests already stored on the station before running `transfer_image.sh`. Unchanged large images (`processor`, `recorder`, `birdnet`, `bats`, and any other unmodified service) are retagged directly on the station without saving, streaming over SSH, loading to disk, or waiting for dirty pages to settle. When no running Recorder container has a changed image digest and `silvasonic_fresh_database` is false, the play also preserves running Tier 2 containers with `scripts/stop.py --keep-tier2` (ADR-0013 §2.4) so the Recorders keep recording across a Tier 1 update.
+Every image is tagged with its commit, and `latest` is pointed at it on the station. A second run of the same ref finds the images there and neither builds nor transfers anything. When a new commit only changes a subset of services (for example the Station app in `gateway` or the Station API in `api`), the play compares each built image's content-addressed Podman image ID (`.Id`) against the digests already stored on the station before running `transfer_image.sh`. Unchanged large images (`processor`, `birdnet`, `bats`, and any other unmodified service) are retagged directly on the station without saving, streaming over SSH, loading to disk, or waiting for dirty pages to settle. When `silvasonic_fresh_database` is false, the play preserves running Tier 2 containers with `scripts/stop.py --keep-tier2` (ADR-0013 §2.4). The native Rust Recorder runs outside Podman as a systemd unit (deployed via `deploy/native/install.py`; `station.yml` switches stations over in `rc3`).
 
 ## Fast Single-Service Deploy (Stage 1: Desk Test Pi)
 
@@ -45,7 +45,7 @@ just deploy-dev gateway
 just deploy-dev api
 ```
 
-`just deploy-dev <service>` (`scripts/deploy_dev.py`) reads the target Pi from `deploy/prototype/inventory.yml` (or `--host user@host` / `SILVASONIC_DEV_PI_HOST`), builds **only** that service for `linux/arm64` from your current working tree using the shared `/var/tmp/silvasonic-pi4` Podman cache (`services/gateway/Containerfile` builds the Svelte app natively via `$BUILDPLATFORM` without QEMU), transfers **only** that image via `transfer_image.sh` (with content-digest skip and tmpfs RAM load), updates `:latest` for that service alone, and recreates **only** that container via `compose up -d --no-deps --force-recreate --no-build <service>`. Running Recorder containers are never stopped and are verified before and after the recreate.
+`just deploy-dev <service>` (`scripts/deploy_dev.py`) reads the target Pi from `deploy/prototype/inventory.yml` (or `--host user@host` / `SILVASONIC_DEV_PI_HOST`), builds **only** that service for `linux/arm64` from your current working tree using the shared `/var/tmp/silvasonic-pi4` Podman cache (`services/gateway/Containerfile` builds the Svelte app natively via `$BUILDPLATFORM` without QEMU), transfers **only** that image via `transfer_image.sh` (with content-digest skip and tmpfs RAM load), updates `:latest` for that service alone, and recreates **only** that container via `compose up -d --no-deps --force-recreate --no-build <service>`. Native Recorders run outside Podman and are never stopped by a Tier 1 container recreate.
 
 Safety guards (Data Capture Integrity):
 
@@ -140,19 +140,18 @@ Measure each ref twice: recording only, and recording with BirdNET analysing.
 
 ## Check the Status Files
 
-Before a ref with the status files of ADR-0041 §5 (first stage) is rolled out further, it is proven on the station; the gate cannot, since a Recorder the Controller starts needs a real microphone. The first start of such a ref recreates every Recorder once (its `config_hash` gains the runtime mount); wait a minute after `just start` before checking. On the station, from the checkout, with every microphone plugged in:
+On a station running the native Recorder (`silvasonic-recorder@<id>.service`) and Compose stack, both sides default to `SILVASONIC_RUNTIME_PATH=/run/silvasonic` (`deploy/native/tmpfiles/silvasonic.conf` and `scripts/compose.py`; on a dev machine without `/run/silvasonic`, `scripts/compose.py` falls back to `$XDG_RUNTIME_DIR/silvasonic`). With every microphone plugged in:
 
 ```bash
-cd ~/silvasonic && H=$(podman inspect silvasonic-controller --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^SILVASONIC_RUNTIME_HOST_PATH=//p') && echo "runtime directory: $H" && podman ps --filter label=io.silvasonic.service=recorder --format '{{.Names}}|{{index .Labels "io.silvasonic.device_id"}}|{{index .Labels "io.silvasonic.runtime_source"}}|{{index .Labels "io.silvasonic.runtime_mount"}}' | while IFS='|' read -r name device source absent; do f="$H/$device/status.json"; age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) )); echo "$name source=$source mount_absent=${absent:-no} file_age_s=$age"; done && curl -s "http://127.0.0.1:${SILVASONIC_API_PORT:-8000}/api/v1/station/status" | python3 -c 'import json, sys; [print(c["id"], c["state"], c.get("message")) for c in json.load(sys.stdin)["components"] if c["kind"] == "capture"]'
+cd ~/silvasonic && H=$(podman inspect silvasonic-controller --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^SILVASONIC_RUNTIME_HOST_PATH=//p') && echo "runtime directory: $H" && ls -l "$H"/*/status.json && curl -s "http://127.0.0.1:${SILVASONIC_API_PORT:-8000}/api/v1/station/status" | python3 -c 'import json, sys; [print(c["id"], c["state"], c.get("message")) for c in json.load(sys.stdin)["components"] if c["kind"] == "capture"]'
 ```
 
 It passes when, for every Recorder:
 
-*   `source` is the runtime directory printed first (`$XDG_RUNTIME_DIR/silvasonic`, `/run/user/<uid>/silvasonic`, unless `.env` sets `SILVASONIC_RUNTIME_PATH`), and `mount_absent` is `no`;
-*   `file_age_s` is below 30 (its heartbeat writes every 10 s);
+*   `<runtime>/<instance_id>/status.json` exists under the printed runtime directory (`/run/silvasonic` on a station) and its age is below 30 s (written every 10 s);
 *   its `capture:` line is not `failed` or `unknown`, and its message is not `no_heartbeat`.
 
-The API reads status from the files alone once `SILVASONIC_RUNTIME_PATH` is set, as `compose.yml` sets it, so a passing `capture:` line comes from the file. If a check fails, change nothing on the station and report the output with `podman logs silvasonic-controller 2>&1 | grep -E 'optional_mount_skipped|start_without_optional_mounts|refused_start'`: a Recorder without its runtime mount still records, and only its status is missing.
+The Controller and the API read Recorder status strictly from `<runtime>/<instance_id>/status.json` (never Redis). For full native Recorder acceptance checks on a station, see `deploy/native/accept_recorder.py` in [`deploy/native/README.md`](../native/README.md).
 
 ## What It Leaves Out
 
