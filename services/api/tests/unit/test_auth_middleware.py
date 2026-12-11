@@ -956,3 +956,65 @@ class TestRevocationBus:
             bus.publish(user_id=u3)
             received = [queue.get_nowait(), queue.get_nowait()]
         assert received == [RevocationEvent(user_id=u2), RevocationEvent(user_id=u3)]
+
+    async def test_paused_unfiltered_subscriber_does_not_lose_own_revocation_on_overflow(
+        self,
+    ) -> None:
+        """A paused unfiltered subscriber fails closed instead of losing its revocation (L-3)."""
+        bus = RevocationBus(max_queue_size=4)
+        victim_id = uuid.UUID(int=101)
+        victim = Principal(
+            kind="session",
+            role="viewer",
+            owner_type="user",
+            user_id=victim_id,
+            username="victim",
+            session_id=uuid.UUID(int=102),
+        )
+        async with bus.subscribe() as queue:
+            bus.publish(user_id=victim_id)
+            for idx in range(20):
+                bus.publish(user_id=uuid.UUID(int=1_000 + idx))
+
+            drained: list[RevocationEvent] = []
+            while not queue.empty():
+                drained.append(queue.get_nowait())
+
+        assert any(event.matches(victim) for event in drained)
+
+    async def test_per_principal_subscription_retains_own_revocation_past_other_traffic(
+        self,
+    ) -> None:
+        """Per-principal subscription ignores unrelated revocations and keeps its own (L-3)."""
+        bus = RevocationBus(max_queue_size=2)
+        target_user = uuid.UUID(int=201)
+        target_session = uuid.UUID(int=202)
+        target = Principal(
+            kind="session",
+            role="viewer",
+            owner_type="user",
+            user_id=target_user,
+            username="target",
+            session_id=target_session,
+        )
+        bystander = Principal(
+            kind="session",
+            role="viewer",
+            owner_type="user",
+            user_id=uuid.UUID(int=301),
+            username="bystander",
+            session_id=uuid.UUID(int=302),
+        )
+
+        async with (
+            bus.subscribe(principal=target) as target_q,
+            bus.subscribe(principal=bystander) as bystander_q,
+        ):
+            bus.publish(session_id=target_session)
+            for idx in range(20):
+                bus.publish(user_id=uuid.UUID(int=2_000 + idx))
+
+            assert bystander_q.empty()
+            event = target_q.get_nowait()
+            assert event == RevocationEvent(session_id=target_session)
+            assert event.matches(target) is True
