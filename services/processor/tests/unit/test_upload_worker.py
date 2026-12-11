@@ -347,7 +347,7 @@ async def test_process_batch_handles_encoding_oserror_gracefully(
 ) -> None:
     """_process_batch handles OSError from FLAC encoding without crashing.
 
-    Regression: FileNotFoundError (ffmpeg missing) propagated past
+    Regression: FileNotFoundError (missing source file or encoder failure) propagated past
     ``except FlacEncodingError`` and crashed the entire worker with a
     60-second retry loop. OSError must be caught per-item so the batch
     continues with the next file.
@@ -358,8 +358,8 @@ async def test_process_batch_handles_encoding_oserror_gracefully(
     pending = _pending(1, dummy_wav)
     mock_find.return_value = [pending]
 
-    # Simulate ffmpeg binary not found
-    mock_encode.side_effect = FileNotFoundError(2, "No such file or directory", "ffmpeg")
+    # Simulate missing file / OSError during FLAC encoding
+    mock_encode.side_effect = FileNotFoundError(2, "No such file or directory", str(dummy_wav))
 
     conf = {
         "access_key_id": "d",

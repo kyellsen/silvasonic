@@ -685,12 +685,11 @@ async def filesystem_fallback(
     (``FALLBACK_DB_UNAVAILABLE``) or has no deletable recording left while
     the disk stays full (``FALLBACK_NO_DELETABLE_ROWS``).
 
-    Only ``{recordings_dir}/{workspace}/data/{stream}/*.wav`` is touched: a
-    finished segment.  The segment FFmpeg is writing lies in
-    ``{workspace}/.buffer/{stream}/`` until the Recorder's promoter moves it
-    to ``data/`` complete (``silvasonic.recorder.ffmpeg_pipeline``), so it is
-    never a candidate.  A directory that resolves outside ``recordings_dir``
-    (a symlink) and a file that is a symlink are skipped.
+    Only ``{recordings_dir}/{workspace}/data/{stream}/*.{flac,wav}`` is touched: a
+    finished segment.  The segment the Recorder is currently writing lies in
+    ``{workspace}/.buffer/{stream}/`` until the Recorder promotes it atomically
+    to ``data/``, so it is never a candidate.  A directory that resolves outside
+    ``recordings_dir`` (a symlink) and a file that is a symlink are skipped.
 
     The walk keeps the ``2 * batch_size * FALLBACK_MAX_BATCHES`` oldest
     files.  Without ``stop_below_percent`` one batch is deleted.  With it,
