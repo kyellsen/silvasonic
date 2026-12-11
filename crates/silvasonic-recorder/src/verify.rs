@@ -225,6 +225,102 @@ pub fn verify_flac_strict(path: &Path) -> Result<AudioProbe, String> {
     })
 }
 
+/// Decode a mono FLAC file in-process using `libFLAC` with MD5 checking enabled (no child
+/// process spawned in `--lib` unit tests, avoiding fork/exec FD inheritance races with
+/// concurrent `flock` tests).
+#[cfg(test)]
+pub(crate) fn decode_flac_mono_i32(path: &Path) -> Result<Vec<i32>, String> {
+    struct FlacSampleAccum {
+        samples: Vec<i32>,
+        error_count: u64,
+    }
+
+    extern "C" fn write_cb(
+        _decoder: *const FlacDecoderOpaque,
+        frame: *const FlacFrameHeaderPrefix,
+        buffer: *const *const i32,
+        client_data: *mut c_void,
+    ) -> c_int {
+        unsafe {
+            let acc = &mut *(client_data as *mut FlacSampleAccum);
+            let n = (*frame).blocksize as usize;
+            let ch0 = *buffer;
+            if !ch0.is_null() && n > 0 {
+                acc.samples
+                    .extend_from_slice(std::slice::from_raw_parts(ch0, n));
+            }
+        }
+        FLAC_DECODER_WRITE_STATUS_CONTINUE
+    }
+
+    extern "C" fn error_cb(
+        _decoder: *const FlacDecoderOpaque,
+        _status: c_int,
+        client_data: *mut c_void,
+    ) {
+        unsafe {
+            let acc = &mut *(client_data as *mut FlacSampleAccum);
+            acc.error_count = acc.error_count.saturating_add(1);
+        }
+    }
+
+    let hdr = parse_flac_header(path)
+        .ok_or_else(|| "missing or invalid FLAC STREAMINFO block".to_string())?;
+    if hdr.channels != 1 {
+        return Err(format!("expected mono FLAC, got {} channels", hdr.channels));
+    }
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| "path contains interior NUL byte".to_string())?;
+    let mut acc = FlacSampleAccum {
+        samples: Vec::with_capacity(hdr.total_samples as usize),
+        error_count: 0,
+    };
+
+    let (proc_ok, finish_ok) = unsafe {
+        let dec = FLAC__stream_decoder_new();
+        if dec.is_null() {
+            return Err("FLAC__stream_decoder_new returned NULL".to_string());
+        }
+        let _ = FLAC__stream_decoder_set_md5_checking(dec, 1);
+        let init_status = FLAC__stream_decoder_init_file(
+            dec,
+            c_path.as_ptr(),
+            write_cb,
+            None,
+            error_cb,
+            (&mut acc as *mut FlacSampleAccum) as *mut c_void,
+        );
+        if init_status != FLAC_DECODER_INIT_STATUS_OK {
+            FLAC__stream_decoder_delete(dec);
+            return Err(format!(
+                "libFLAC failed to initialize decoder (status={init_status})"
+            ));
+        }
+        let p = FLAC__stream_decoder_process_until_end_of_stream(dec) != 0;
+        let f = FLAC__stream_decoder_finish(dec) != 0;
+        FLAC__stream_decoder_delete(dec);
+        (p, f)
+    };
+
+    if acc.error_count > 0 {
+        return Err(format!(
+            "libFLAC reported {} decode error(s)",
+            acc.error_count
+        ));
+    }
+    if !proc_ok || !finish_ok {
+        return Err("libFLAC decode/MD5 verification failed".to_string());
+    }
+    if acc.samples.len() as u64 != hdr.total_samples {
+        return Err(format!(
+            "decoded {} samples, expected {}",
+            acc.samples.len(),
+            hdr.total_samples
+        ));
+    }
+    Ok(acc.samples)
+}
+
 /// Strictly verify a PCM RIFF/WAVE file's header fields against its actual size on disk.
 pub fn probe_wav_strict(path: &Path) -> Result<AudioProbe, String> {
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
