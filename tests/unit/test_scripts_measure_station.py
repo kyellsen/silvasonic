@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
+from typing import Any
 
 import measure_station
 import numpy as np
@@ -846,3 +847,79 @@ class TestNativeFlacAndJournal:
         assert rep_trunc.short == 1
         assert rep_trunc.lost_s == pytest.approx(10.0)
         assert rep_trunc.bytes_written == 3000 + len(hdr42)
+
+    def test_journal_skips_undecodable_bytes_without_crashing(self, tmp_path: Path) -> None:
+        """Corrupt non-UTF-8 bytes in an unfsynced journal line are skipped, not fatal."""
+        ws = tmp_path / "recorder" / "larch-cove-mic"
+        journal_dir = ws / "journal"
+        journal_dir.mkdir(parents=True)
+
+        entries = [
+            _journal_line(
+                stamp="2027-01-15T08-00-00Z",
+                started_at="2027-01-15T08:00:00.000000Z",
+                seq=0,
+                raw_size=64,
+                proc_frames=None,
+            ),
+            _journal_line(
+                stamp="2027-01-15T08-00-10Z",
+                started_at="2027-01-15T08:00:10.000000Z",
+                seq=1,
+                raw_size=64,
+                proc_frames=None,
+            ),
+        ]
+        _write_journaled_files(ws, entries)
+        raw_bytes = (
+            (json.dumps(entries[0]) + "\n").encode("utf-8")
+            + b"\xff\xfe\x80not-valid-utf8\n"
+            + (json.dumps(entries[1]) + "\n").encode("utf-8")
+        )
+        (journal_dir / "segments-2027-01-15.jsonl").write_bytes(raw_bytes)
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=20.0)["larch-cove-mic/raw"]
+        assert (report.segments, report.missing, report.unreadable) == (2, 0, 0)
+        assert report.lost_s == pytest.approx(0.0)
+
+    def test_journal_skips_past_day_files_before_since(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Daily journal files older than the UTC day of ``since`` are never opened."""
+        ws = tmp_path / "recorder" / "aspen-mesa-mic"
+        journal_dir = ws / "journal"
+        journal_dir.mkdir(parents=True)
+
+        old_entry = _journal_line(
+            stamp="2027-01-10T08-00-00Z",
+            started_at="2027-01-10T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        cur_entry = _journal_line(
+            stamp="2027-01-15T08-00-00Z",
+            started_at="2027-01-15T08:00:00.000000Z",
+            seq=0,
+            raw_size=64,
+            proc_frames=None,
+        )
+        _write_journaled_files(ws, [old_entry, cur_entry])
+        old_jpath = journal_dir / "segments-2027-01-10.jsonl"
+        cur_jpath = journal_dir / "segments-2027-01-15.jsonl"
+        old_jpath.write_text(json.dumps(old_entry) + "\n", encoding="utf-8")
+        cur_jpath.write_text(json.dumps(cur_entry) + "\n", encoding="utf-8")
+
+        opened_journals: list[str] = []
+        real_open = Path.open
+
+        def _tracking_open(self_path: Path, *args: Any, **kwargs: Any) -> Any:
+            if self_path.suffix == ".jsonl":
+                opened_journals.append(self_path.name)
+            return real_open(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", _tracking_open)
+
+        report = scan_streams(tmp_path, since=RUN_START, elapsed_s=10.0)["aspen-mesa-mic/raw"]
+        assert report.segments == 1
+        assert opened_journals == ["segments-2027-01-15.jsonl"]
