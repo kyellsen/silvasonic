@@ -158,6 +158,9 @@ class MicrophoneStateEvaluator:
             # Fetch the linked profile
             profile = await session.get(MicProfileDB, microphone.profile_slug)
             if profile is None:
+                # K-01: preserve any existing valid config file on disk when the
+                # profile row is missing, and surface the fault in recorders health.
+                failed.add(microphone.hardware_id)
                 cache_key = f"{microphone.hardware_id}:{microphone.profile_slug}"
                 if cache_key not in self._warned_profiles:
                     log.warning(
@@ -357,6 +360,8 @@ class ReconciliationLoop:
         # Unhealthy workers found by ``_filter_healthy``, removed after the
         # sync: (name, the container id seen, or the name if none was listed)
         self._worker_removals: list[tuple[str, str]] = []
+        # Legacy Recorder containers last seen in Podman (logged on change only)
+        self._legacy_recorder_containers: frozenset[str] = frozenset()
 
     def set_stats(self, stats: ControllerStats) -> None:
         """Wire a ControllerStats instance for cycle tracking."""
@@ -627,6 +632,16 @@ class ReconciliationLoop:
         if self._listing_failures:
             log.info("reconciler.listing_recovered", failures=self._listing_failures)
             self._listing_failures = 0
+        legacy_recorders = frozenset(str(c.get("name", "")) for c in listed if _is_recorder(c))
+        if legacy_recorders != self._legacy_recorder_containers:
+            if legacy_recorders:
+                log.warning(
+                    "reconciler.legacy_recorder_containers_ignored",
+                    containers=sorted(legacy_recorders),
+                )
+            else:
+                log.info("reconciler.legacy_recorder_containers_gone")
+            self._legacy_recorder_containers = legacy_recorders
         actual = [c for c in listed if not _is_recorder(c)]
 
         # Step 3.5: Worker Health Evaluation via Redis (Issue 006)

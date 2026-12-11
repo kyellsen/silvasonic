@@ -149,7 +149,7 @@ class HungPodman:
 @pytest.fixture
 def socket_dir() -> Iterator[Path]:
     # A short path: a Unix socket path may have at most 107 bytes
-    path = Path(tempfile.mkdtemp(prefix="hung-", dir="/tmp"))
+    path = Path(tempfile.mkdtemp(prefix="hung-", dir="/var/tmp"))
     try:
         yield path
     finally:
