@@ -132,6 +132,13 @@ Per-service CPU/RAM/disk I/O charts (ECharts). Human-readable audit trail. Logs 
 
 Updates require REC = IDLE.
 
+### 4.10 Downloads and Exports (AS-IS)
+
+- **Recording audio (`GET /recordings/{recording_id}/audio`):** Offered on the recording page (`/timeline/recordings/<id>`) and in the recording inspector panel, with one download control per stored stream the API reports as available (`raw`, `processed`). Unavailable streams (never recorded, missing on disk, or deleted by retention) show no download control. Each activation probes availability with `HEAD` before triggering the browser's own download, so `404`, `410`, `5xx`, or network failures are shown inline without starting a broken or empty download and without buffering audio in browser memory.
+- **Detection clips (`GET /detections/{detection_id}/clip`):** Offered in the detection inspector panel whenever the API provides `clip_url`, using the same `HEAD` check and inline error handling; omitted when no clip is available.
+- **Detection exports (`GET /detections/export`, CSV and NDJSON):** Offered through the shared export menu on *Discover* (`/discover`, matching the active time range and Discover filters), on each species page (`/discover/species/<id>`, preset to that species and the active time range), and on each recording page (`/timeline/recordings/<id>`, preset to that recording). Each export sends the same filter query as that page's detections list, apart from paging and sort order.
+- **Access:** Follows the station shell's read access (`viewer` role when sign-in is active, or open while sign-in is inactive, regardless of `writes_enabled`) — any viewer who may listen may download audio and export detections.
+
 ---
 
 ## 5. Migration Path: Web-Mock → Web-Interface
