@@ -593,6 +593,52 @@ class TestWifiWatchdogDecisions:
         assert not any("up" in cmd for cmd, _ in fake.calls)
         assert logs == []
 
+    def test_device_named_in_connection_show_is_skipped_as_busy(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        # Tick 1: wlan0 is disconnected and both profiles are inactive -> seen_down recorded.
+        fake = _FakeNmcli(
+            mod,
+            device_out="wlan0:wifi:disconnected\n",
+            connections_out=(
+                f"Primary:{_UUID_1}:802-11-wireless:yes:20:\n"
+                f"Backup:{_UUID_2}:802-11-wireless:yes:10:\n"
+            ),
+            details={
+                _UUID_1: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n",
+                _UUID_2: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n",
+            },
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+
+        # Tick 2: between device status and connection show, NM begins activating Primary on wlan0.
+        fake.connections_out = (
+            f"Primary:{_UUID_1}:802-11-wireless:yes:20:wlan0\n"
+            f"Backup:{_UUID_2}:802-11-wireless:yes:10:\n"
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 300.0,
+                wall_clock=lambda: 1700000300.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        assert not any("up" in cmd for cmd, _ in fake.calls)
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved["devices"]["wlan0"]["first_seen_down"] is None
+
     def test_two_disconnected_wifi_devices_use_each_uuid_once_per_tick(self) -> None:
         mod = _load_watchdog()
         initial = mod.WatchdogState(
