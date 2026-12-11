@@ -13,7 +13,7 @@ If we hardcode singleton workers into the existing hardware evaluation loop, we 
 
 ## Decision
 We will decouple Tier 2 orchestration into separate **State Evaluators**:
-1. **`MicrophoneStateEvaluator`**: Dedicated exclusively to mapping microphones to Recorder containers.
+1. **`MicrophoneStateEvaluator`**: Dedicated exclusively to mapping microphones to desired Recorder configurations (originally Recorder containers; since 2026-12-11 atomic native `RecorderConfig` files under [ADR-0042](0042-native-units-rust-first.md) and [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)).
 2. **`SystemWorkerEvaluator`**: A new, generic evaluator that manages singleton system workers.
 
 ### Separation of Concerns: Orchestration vs. Configuration

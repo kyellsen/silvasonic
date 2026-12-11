@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import collections
 import os
 import re
 from pathlib import Path
 from unittest.mock import patch
 
+import compose as compose_mod
 import pytest
+import yaml
 from compose import (
     RUNTIME_SUBDIRS,
     RUNTIME_VAR,
@@ -16,6 +19,7 @@ from compose import (
     prepare_runtime_dir,
     runtime_path,
 )
+from silvasonic.core import paths as core_paths
 
 
 @pytest.mark.unit
@@ -52,12 +56,87 @@ class TestRuntimeDirectory:
         monkeypatch.setenv(RUNTIME_VAR, str(tmp_path / "rt"))
         assert runtime_path() == tmp_path / "rt"
 
-    def test_default_is_in_the_user_runtime_dir(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Unset, the directory is silvasonic in $XDG_RUNTIME_DIR."""
+    def test_default_matches_native_recorder_runtime_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unset, the directory is /run/silvasonic to match the native Recorder unit."""
         monkeypatch.delenv(RUNTIME_VAR, raising=False)
         monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/4242")
         with patch("compose.load_env_value", return_value=None):
-            assert runtime_path() == Path("/run/user/4242/silvasonic")
+            assert runtime_path() == Path("/run/silvasonic")
+
+    def test_default_runtime_path_falls_back_to_xdg_runtime_dir_when_unmakeable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unset on a dev machine without /run/silvasonic, fall back to $XDG_RUNTIME_DIR."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+        real_make = compose_mod._make_runtime_dir
+
+        def refuse_system_run(path: Path) -> None:
+            if path == Path("/run/silvasonic"):
+                raise PermissionError("Permission denied: '/run/silvasonic'")
+            real_make(path)
+
+        with (
+            patch("compose.load_env_value", return_value=None),
+            patch("compose._make_runtime_dir", side_effect=refuse_system_run) as mock_make,
+        ):
+            path = prepare_runtime_dir()
+
+        assert mock_make.call_args_list[0].args == (Path("/run/silvasonic"),)
+        assert path == xdg / "silvasonic"
+        assert sorted(p.name for p in path.iterdir()) == sorted(RUNTIME_SUBDIRS)
+
+    def test_default_fallback_to_xdg_runtime_dir_is_quiet(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L6: dev fallback from unset default /run/silvasonic to XDG tmpfs prints no errors."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+        real_make = compose_mod._make_runtime_dir
+
+        def refuse_system_run(path: Path) -> None:
+            if path == Path("/run/silvasonic"):
+                raise PermissionError("Permission denied: '/run/silvasonic'")
+            real_make(path)
+
+        with (
+            patch("compose.load_env_value", return_value=None),
+            patch("compose._make_runtime_dir", side_effect=refuse_system_run),
+        ):
+            path = prepare_runtime_dir()
+
+        captured = capsys.readouterr()
+        assert path == xdg / "silvasonic"
+        assert captured.err == ""
+
+    def test_system_default_runtime_dir_preserves_0755_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L6: /run/silvasonic keeps tmpfiles 0755 and strips only group/world write bits."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        fake_run = tmp_path / "run-silvasonic"
+        fake_run.mkdir(mode=0o755)
+        fake_run.chmod(0o755)
+
+        monkeypatch.setattr(compose_mod, "DEFAULT_RUNTIME_PATH", fake_run)
+        with patch("compose.load_env_value", return_value=None):
+            assert prepare_runtime_dir() == fake_run
+        assert fake_run.stat().st_mode & 0o777 == 0o755
+
+        # Group/world write bits on the default runtime dir are still clamped to 0755.
+        fake_run.chmod(0o777)
+        with patch("compose.load_env_value", return_value=None):
+            assert prepare_runtime_dir() == fake_run
+        assert fake_run.stat().st_mode & 0o777 == 0o755
 
     def test_env_file_value_is_used(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A path set in .env counts when the environment has none."""
@@ -169,3 +248,135 @@ class TestRuntimeDirectory:
         text = (Path(__file__).resolve().parents[2] / "compose.yml").read_text(encoding="utf-8")
         mounted = set(re.findall(r"\$\{SILVASONIC_RUNTIME_PATH\}/([A-Za-z0-9._-]+):", text))
         assert mounted == set(RUNTIME_SUBDIRS)
+
+
+@pytest.mark.unit
+class TestStationPathsConsistency:
+    """compose.yml and .env.example stay consistent with the native Recorder's paths (rc2 D3)."""
+
+    def test_compose_pins_container_data_paths_against_env_data_root(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every env_file container pins /data/... so SILVASONIC_DATA_ROOT cannot move them."""
+        root = Path(__file__).resolve().parents[2]
+        services = yaml.safe_load((root / "compose.yml").read_text(encoding="utf-8"))["services"]
+
+        controller = services["controller"]
+        assert (
+            "${SILVASONIC_WORKSPACE_PATH}/config/recorder:/data/config/recorder:z"
+            in controller["volumes"]
+        )
+        ctrl_env = controller["environment"]
+        assert ctrl_env["SILVASONIC_DB_PATH"] == "/data/database/silvasonic.db"
+        assert ctrl_env["SILVASONIC_RECORDER_CONFIG_DIR"] == "/data/config/recorder"
+
+        for svc_name in ("database-migrate", "controller", "processor", "api", "db-viewer"):
+            svc_env = services[svc_name].get("environment") or {}
+            assert svc_env.get("SILVASONIC_DB_PATH") == "/data/database/silvasonic.db", svc_name
+
+        proc_env = services["processor"]["environment"]
+        assert proc_env["SILVASONIC_RECORDINGS_DIR"] == "/data/recorder"
+        assert proc_env["SILVASONIC_PROCESSOR_DIR"] == "/data/processor"
+
+        api_env = services["api"]["environment"]
+        assert api_env["SILVASONIC_API_RECORDINGS_PATH"] == "/data/recorder"
+        assert api_env["SILVASONIC_API_STORAGE_PATH"] == "/data/recorder"
+
+        # Simulate podman-compose: env_file sets SILVASONIC_DATA_ROOT, environment: overrides it.
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", "/var/lib/silvasonic")
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(ctrl_env["SILVASONIC_DB_PATH"]))
+        monkeypatch.setenv(
+            "SILVASONIC_RECORDER_CONFIG_DIR", str(ctrl_env["SILVASONIC_RECORDER_CONFIG_DIR"])
+        )
+        assert core_paths.database_path() == Path("/data/database/silvasonic.db")
+        assert core_paths.recorder_config_dir() == Path("/data/config/recorder")
+
+    def test_env_example_has_unique_variables_and_consistent_station_paths(self) -> None:
+        """Each variable in .env.example appears once and matches the native Recorder's defaults."""
+        root = Path(__file__).resolve().parents[2]
+        text = (root / ".env.example").read_text(encoding="utf-8")
+        assignments: list[tuple[str, str]] = []
+        for line in text.splitlines():
+            match = re.match(r"^#?\s*([A-Z][A-Z0-9_]*)=(.*)$", line)
+            if match:
+                assignments.append((match.group(1), match.group(2).strip()))
+
+        counts = collections.Counter(name for name, _ in assignments)
+        duplicates = {name: count for name, count in counts.items() if count > 1}
+        assert duplicates == {}, f"Duplicate variable definitions in .env.example: {duplicates}"
+
+        values = dict(assignments)
+        assert values.get("SILVASONIC_RUNTIME_PATH") == "/run/silvasonic"
+        # Native units read /etc/silvasonic/station.env, never .env; offering
+        # SILVASONIC_DATA_ROOT= in .env would mislead operators and leak into containers.
+        assert "SILVASONIC_DATA_ROOT" not in values
+        assert "/etc/silvasonic/station.env" in text
+        assert "SILVASONIC_WORKSPACE_PATH" in text and "SILVASONIC_DATA_ROOT" in text
+
+    def test_workspace_dirs_includes_recorder_config_dir(self) -> None:
+        """workspace_dirs.txt creates config/recorder before Podman bind-mounts it."""
+        root = Path(__file__).resolve().parents[2]
+        entries = [
+            line.strip()
+            for line in (root / "scripts" / "workspace_dirs.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        assert "config/recorder" in entries
+
+    def test_every_compose_workspace_bind_source_is_listed_in_workspace_dirs(self) -> None:
+        """L1: every ${SILVASONIC_WORKSPACE_PATH}/<rel> bind source in compose.yml is listed."""
+        root = Path(__file__).resolve().parents[2]
+        compose_text = (root / "compose.yml").read_text(encoding="utf-8")
+        mounted = set(re.findall(r"\$\{SILVASONIC_WORKSPACE_PATH\}/([^:\s]+):", compose_text))
+        listed = {
+            line.strip()
+            for line in (root / "scripts" / "workspace_dirs.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        assert mounted <= listed, f"Missing from scripts/workspace_dirs.txt: {mounted - listed}"
+
+    def test_compose_up_creates_every_workspace_bind_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: git pull && just restart works without re-running just setup."""
+        root = Path(__file__).resolve().parents[2]
+        compose_text = (root / "compose.yml").read_text(encoding="utf-8")
+        mounted = sorted(
+            set(re.findall(r"\$\{SILVASONIC_WORKSPACE_PATH\}/([^:\s]+):", compose_text))
+        )
+
+        workspace = tmp_path / "workspace"
+        runtime = tmp_path / "runtime"
+        monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(workspace))
+        monkeypatch.setenv(RUNTIME_VAR, str(runtime))
+        with (
+            patch("compose.shutil.which", return_value="/usr/bin/podman-compose"),
+            patch("compose.load_env_value", return_value=None),
+            patch("compose.run_command") as run,
+        ):
+            compose("up", "-d")
+
+        run.assert_called_once()
+        missing = [rel for rel in mounted if not (workspace / rel).is_dir()]
+        assert missing == [], f"compose() did not create workspace bind sources: {missing}"
+
+    def test_unmakeable_workspace_dir_does_not_stop_compose_down(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: an unwritable workspace path must never block compose down."""
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("", encoding="utf-8")
+        monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(blocker / "workspace"))
+        monkeypatch.setenv(RUNTIME_VAR, str(tmp_path / "runtime"))
+        with (
+            patch("compose.shutil.which", return_value="/usr/bin/podman-compose"),
+            patch("compose.load_env_value", return_value=None),
+            patch("compose.run_command") as run,
+        ):
+            compose("down")
+
+        run.assert_called_once()

@@ -2,7 +2,9 @@
 
 > **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) • **Date:** 2026-02-23
 >
-> Under [ADR-0042](0042-native-units-rust-first.md) (completing [ADR-0041](0041-service-status-and-logs-without-redis.md) stage 2), live station logs move from Podman and Redis Pub/Sub to `systemd-journald` read by the Station API and filtered to `silvasonic-*.service` units.
+> **AS-IS (2026-12-11, Stage 1 cut-over):** Native Recorder units (`silvasonic-recorder@*.service`, [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)) log structured JSON directly to `systemd-journald` (`journalctl -u 'silvasonic-recorder@*'`) and are no longer forwarded over Redis `silvasonic:logs` or shown in the Station API log view. Redis `silvasonic:logs` currently carries only the containerized analysis workers (`birdnet`, `bats`).
+>
+> **TO-BE (Stage 2):** Under [ADR-0042](0042-native-units-rust-first.md) (completing [ADR-0041](0041-service-status-and-logs-without-redis.md) stage 2), all station live logs move from Podman and Redis Pub/Sub to `systemd-journald` read by the Station API and filtered to `silvasonic-*.service` units.
 
 ## 1. Context & Problem
 

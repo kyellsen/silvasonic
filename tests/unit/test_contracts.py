@@ -72,7 +72,6 @@ from silvasonic.core.schemas.status import (
     RecorderStatusReason,
 )
 from silvasonic.processor.indexer import is_clock_synced, parse_timestamp
-from silvasonic.recorder.durable import _TARGET_NAME as RECORDER_TARGET_NAME_RE
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS_DIR = ROOT / "contracts"
@@ -669,7 +668,7 @@ class TestServiceStatusRuntimeAlignment:
         assert list(status_validator.iter_errors(dev_payload)) == []
         assert HeartbeatPayload.model_validate(dev_payload).version == "0.13.0-dev"
 
-    def test_legacy_python_recorder_heartbeat_still_maps_in_station_api(self) -> None:
+    def test_legacy_python_recorder_heartbeat_without_typed_block_is_not_recording(self) -> None:
         legacy_beat = HeartbeatPayload(
             service="recorder",
             instance_id="0869-0389-00000000CAFE",
@@ -687,12 +686,12 @@ class TestServiceStatusRuntimeAlignment:
             },
         )
         activity = activity_from_beat(legacy_beat, last_segment_at=None)
-        assert activity.state == "recording"
-        assert activity.segment_count == 42
-        assert activity.restart_count == 1
-        assert activity.restart_limit == 5
+        assert activity.state == "failed"
+        assert activity.segment_count is None
+        assert activity.restart_count is None
+        assert activity.failure_reason == "no_heartbeat"
         beats = Heartbeats(available=True, by_instance={legacy_beat.instance_id: legacy_beat})
-        assert clock_synced(beats) is True
+        assert clock_synced(beats) is None
 
     def test_valid_controller_example_matches_station_api_status(self) -> None:
         raw = _load_json(
@@ -837,11 +836,10 @@ class TestContractVectors:
             assert built_segment == segment, case["name"]
             assert f"{built_segment}.{case['extension']}" == filename, case["name"]
 
-            # Verify .wav vectors directly against the live Indexer and Recorder durable regex.
-            if case["extension"] == "wav":
+            # Verify .flac and .wav vectors directly against the live Indexer parser.
+            if case["extension"] in {"flac", "wav"}:
                 assert parse_timestamp(filename) == dt, case["name"]
                 assert is_clock_synced(filename) is case["clock_synced"], case["name"]
-                assert RECORDER_TARGET_NAME_RE.fullmatch(filename) is not None, case["name"]
 
         for case in vectors_doc["invalid"]:
             assert seg_re.fullmatch(case["segment"]) is None, case["name"]

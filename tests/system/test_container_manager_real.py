@@ -14,6 +14,7 @@ from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import MountSpec, RestartPolicy, Tier2ServiceSpec
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 
+from ._system_helpers import REDIS_IMAGE
 from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 
 pytestmark = [
@@ -44,7 +45,7 @@ def test_real_container_manager_mount_options(tmp_path: Path) -> None:
 
     # Define minimal spec with both mount types
     spec = Tier2ServiceSpec(
-        image="localhost/silvasonic_recorder:latest",
+        image=REDIS_IMAGE,
         name="silvasonic-system-test-mounts",
         network="podman",  # Standard rootless podman network
         memory_limit="64m",

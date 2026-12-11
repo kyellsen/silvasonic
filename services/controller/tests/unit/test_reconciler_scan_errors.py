@@ -1,12 +1,11 @@
-"""A read error of the hardware scan never stops a Recorder (reconciler.py, device_scanner.py).
+"""A read error of the hardware scan never removes a Recorder config file (reconciler.py).
 
 A card list that cannot be read is unknown, not empty: nothing is written to
-the database, so the Recorders of the last good scan stay desired.  A missing
-one is started, a hung one recreated, and none is stopped, not even one
-without a desired spec; the workers are reconciled as always.  A card whose
-identity cannot be read may be any connected microphone: while one is
-unknown, no microphone is marked disconnected and no new one is created, and
-the cycle goes on for everything else.  Each state is logged when it changes
+the database, so the desired Recorders of the last good scan stay desired,
+orphan config-file removal is paused (``remove_orphans=False``), and workers
+are reconciled as always.  A card whose identity cannot be read may be any
+connected microphone: while one is unknown, no microphone is marked
+disconnected and no new one is created.  Each state is logged when it changes
 (damped when it flips) and shown in the optional ``device_scan`` health
 component.
 """
@@ -16,6 +15,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,15 +28,22 @@ from silvasonic.controller.reconciler import (
     MicrophoneStateEvaluator,
     ReconciliationLoop,
 )
+from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.core.health import HealthMonitor
+from silvasonic.core.schemas.recorder import (
+    AlsaDeviceSelector,
+    RecorderAudioConfig,
+    RecorderConfig,
+)
 from structlog.testing import capture_logs
 
 MIC_ID = "0869-0389-00000000034F"
+OTHER_ID = "16d0-0b40-ABC"
 UNREADABLE = DeviceScanError("/proc/asound/cards: permission denied")
 
 
-def _spec(name: str, service: str, device_id: str, oom: int) -> Tier2ServiceSpec:
+def _worker_spec(name: str, service: str, device_id: str) -> Tier2ServiceSpec:
     return Tier2ServiceSpec(
         image=f"localhost/silvasonic_{service}:latest",
         name=name,
@@ -48,14 +55,26 @@ def _spec(name: str, service: str, device_id: str, oom: int) -> Tier2ServiceSpec
         },
         memory_limit="512m",
         cpu_limit=1.0,
-        oom_score_adj=oom,
+        oom_score_adj=500,
     )
 
 
-RECORDER = _spec("silvasonic-recorder-mic", "recorder", MIC_ID, -999)
-#: A Recorder of a microphone the last good scan did not see
-OTHER = _spec("silvasonic-recorder-other", "recorder", "16d0-0b40-ABC", -999)
-WORKER = _spec("silvasonic-birdnet", "birdnet", "birdnet", 500)
+def _recorder_cfg(instance_id: str, workspace_name: str) -> RecorderConfig:
+    return RecorderConfig(
+        contract_version=1,
+        revision=1,
+        instance_id=instance_id,
+        profile_slug="ultramic_384_evo",
+        workspace_name=workspace_name,
+        device=AlsaDeviceSelector(kind="alsa", alsa_device="hw:2,0"),
+        audio=RecorderAudioConfig(sample_rate_hz=384_000, channels=1, sample_format="S16LE"),
+        output_format="flac",
+    )
+
+
+RECORDER_CFG = _recorder_cfg(MIC_ID, "ultramic-384-evo-034f")
+OTHER_CFG = _recorder_cfg(OTHER_ID, "other-abc")
+WORKER = _worker_spec("silvasonic-birdnet", "birdnet", "birdnet")
 
 DEVICE = DeviceInfo(
     alsa_card_index=2,
@@ -74,23 +93,22 @@ def _running(spec: Tier2ServiceSpec) -> dict[str, object]:
 
 
 class _Evaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
-    def __init__(self, specs: list[Tier2ServiceSpec]) -> None:
-        self.specs = specs
+    def __init__(self, items: list[Any]) -> None:
+        self.items = items
         self.failed_hardware_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
-        return list(self.specs)
+    async def evaluate(self, session: Any) -> list[Any]:
+        return list(self.items)
 
 
 class _Podman:
-    """The containers Podman lists as running; start and stop change them."""
+    """The worker containers Podman lists as running; start and stop change them."""
 
     def __init__(self, mgr: ContainerManager, running: list[Tier2ServiceSpec]) -> None:
         self.running = {spec.name: _running(spec) for spec in running}
         self.started: list[str] = []
         self.stopped: list[str] = []
         podman: Any = mgr._podman
-        # Both listings: the strict one comes with the Podman timeout wagon
         for listing in (podman.list_containers_or_raise, podman.list_managed_containers):
             listing.side_effect = lambda *_a, **_k: list(self.running.values())
 
@@ -138,7 +156,7 @@ def _database(microphone: MagicMock) -> Generator[AsyncMock]:
 def _world(
     loop: ReconciliationLoop, running: list[Tier2ServiceSpec]
 ) -> Generator[tuple[_Podman, MagicMock]]:
-    """Podman with ``running``, the database, and ``sync_state`` watched."""
+    """Podman with ``running`` workers, the database, and ``sync_state`` watched."""
     mgr = loop._manager
     podman = _Podman(mgr, running)
     microphone = MagicMock(hardware_id=MIC_ID, connection_state="connected")
@@ -154,7 +172,7 @@ def _world(
 
 @contextmanager
 def _heartbeats(loop: ReconciliationLoop, heartbeats: dict[str, str]) -> Generator[None]:
-    """Redis with ``heartbeats`` (device id → payload) for the heartbeat check."""
+    """Redis with ``heartbeats`` (worker id -> payload) for the worker heartbeat check."""
     redis = AsyncMock()
     redis.get = AsyncMock(
         side_effect=lambda key: heartbeats.get(key.removeprefix("silvasonic:status:"))
@@ -165,14 +183,15 @@ def _heartbeats(loop: ReconciliationLoop, heartbeats: dict[str, str]) -> Generat
 
 
 def _hung() -> str:
-    """A heartbeat that never changes: its Recorder stopped publishing."""
+    """A worker heartbeat that never changes: the worker stopped publishing."""
     return json.dumps({"timestamp": 1.0, "health": {"status": "ok"}})
 
 
 def _loop(
     scans: list[ScanResult | DeviceScanError] | Callable[[], ScanResult],
+    config_dir: Path,
     *,
-    recorders: list[Tier2ServiceSpec] | None = None,
+    recorders: list[RecorderConfig] | None = None,
     workers: list[Tier2ServiceSpec] | None = None,
 ) -> ReconciliationLoop:
     """A loop whose scanner returns or raises ``scans`` in turn."""
@@ -183,8 +202,9 @@ def _loop(
     return ReconciliationLoop(
         ContainerManager(podman),
         device_scanner=scanner,
-        hardware_evaluator=_Evaluator([RECORDER] if recorders is None else recorders),
+        hardware_evaluator=_Evaluator([RECORDER_CFG] if recorders is None else recorders),
         sys_evaluator=_Evaluator(workers or []),
+        recorder_config_dir=config_dir,
         interval=1.0,
         grace_period_s=0.0,
     )
@@ -193,23 +213,24 @@ def _loop(
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestUnreadableCardList:
-    async def test_the_recorder_stays_desired_and_the_worker_starts(self) -> None:
-        """The scan fails every cycle: nothing is stopped, the worker starts."""
-        loop = _loop([UNREADABLE] * 3, workers=[WORKER])
+    async def test_the_recorder_config_stays_and_the_worker_starts(self, tmp_path: Path) -> None:
+        """The scan fails every cycle: Recorder config stays written, worker starts."""
+        config_dir = tmp_path / "config" / "recorder"
+        loop = _loop([UNREADABLE] * 3, config_dir, workers=[WORKER])
         loop._missing_microphones[MIC_ID] = 0.0  # missing long past the grace period
         health = HealthMonitor()
         loop.set_health(health)
 
-        with _world(loop, [RECORDER]) as (podman, sync), capture_logs() as logs:
+        with _world(loop, []) as (podman, sync), capture_logs() as logs:
             for _ in range(3):
                 await loop._run_cycle_once()
 
+        assert (config_dir / f"{MIC_ID}.json").is_file()
         assert podman.started == [WORKER.name]
         assert podman.stopped == []
         for call in sync.call_args_list:
-            desired, actual = call.args
-            assert [spec.name for spec in desired] == [RECORDER.name, WORKER.name]
-            assert RECORDER.name in [c["name"] for c in actual]
+            desired, _actual = call.args
+            assert [spec.name for spec in desired] == [WORKER.name]
         assert loop._failed_cycles == 0
         events = [e["event"] for e in logs]
         assert events.count("reconciler.device_scan_failed") == 1, "logged once, not per cycle"
@@ -218,62 +239,54 @@ class TestUnreadableCardList:
         assert "no Recorder stopped" in component["details"]
         assert component["required"] is False
 
-    async def test_a_hung_recorder_is_recreated(self) -> None:
-        """The heartbeat check runs on: a stale Recorder is stopped and started again."""
+    async def test_a_hung_worker_is_still_removed_during_scan_failure(self, tmp_path: Path) -> None:
+        """Worker heartbeat monitoring continues even while hardware scans fail."""
         clock = _Clock()
-        loop = _loop([UNREADABLE] * 2)
+        config_dir = tmp_path / "config" / "recorder"
+        loop = _loop([UNREADABLE] * 3, config_dir, workers=[WORKER])
 
         with (
             patch("silvasonic.controller.reconciler.time", new=clock),
-            _heartbeats(loop, {MIC_ID: _hung()}),
-            _world(loop, [RECORDER]) as (podman, _sync),
+            _heartbeats(loop, {"birdnet": _hung()}),
+            _world(loop, [WORKER]) as (podman, _sync),
         ):
             await loop._run_cycle_once()
             clock.now += loop._stale_timeout_s + 1
             await loop._run_cycle_once()
+            assert podman.stopped == [WORKER.name]
+            # Removed after sync; next cycle starts it again
+            await loop._run_cycle_once()
+            assert podman.started == [WORKER.name]
 
-        assert podman.stopped == [RECORDER.name]
-        assert podman.started == [RECORDER.name]
-        assert RECORDER.name in podman.running
+    async def test_orphan_recorder_config_is_not_removed_while_scan_fails(
+        self, tmp_path: Path
+    ) -> None:
+        """Without a card list no orphan config file is deleted; once readable, it is."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        store.write_if_changed(RECORDER_CFG)
+        store.write_if_changed(OTHER_CFG)
 
-    @pytest.mark.parametrize(
-        "why",
-        [
-            # Podman's on-failure gave up: the container is exited, not listed as running
-            pytest.param("exited after its retries", id="exited"),
-            pytest.param("removed", id="removed"),
-        ],
-    )
-    async def test_a_recorder_that_is_gone_is_started(self, why: str) -> None:
-        loop = _loop([UNREADABLE])
+        loop = _loop([UNREADABLE, UNREADABLE, ScanResult(devices=[DEVICE])], config_dir)
 
         with _world(loop, []) as (podman, _sync):
             await loop._run_cycle_once()
+            await loop._run_cycle_once()
+            assert (config_dir / f"{MIC_ID}.json").is_file()
+            assert (config_dir / f"{OTHER_ID}.json").is_file()
 
-        assert podman.started == [RECORDER.name], why
+            # Once the card list is readable again, the orphan config file is removed.
+            await loop._run_cycle_once()
+
+        assert (config_dir / f"{MIC_ID}.json").is_file()
+        assert not (config_dir / f"{OTHER_ID}.json").exists()
         assert podman.stopped == []
-
-    async def test_a_running_recorder_without_a_desired_spec_is_not_stopped(self) -> None:
-        """Without a card list nothing says its microphone is gone; once readable, it is."""
-        loop = _loop([UNREADABLE, UNREADABLE, ScanResult(devices=[DEVICE])])
-
-        with _world(loop, [RECORDER, OTHER]) as (podman, sync):
-            await loop._run_cycle_once()
-            await loop._run_cycle_once()
-            assert podman.stopped == []
-            for call in sync.call_args_list:
-                _desired, actual = call.args
-                assert OTHER.name not in [c["name"] for c in actual], "hidden from the sync"
-
-            await loop._run_cycle_once()
-
-        assert podman.stopped == [OTHER.name], "an orphan once the card list is readable"
         assert podman.started == []
 
-    async def test_a_scan_that_fails_now_and_then_does_not_reset_the_heartbeat_clock(
-        self,
+    async def test_a_scan_that_fails_now_and_then_does_not_reset_the_worker_heartbeat_clock(
+        self, tmp_path: Path
     ) -> None:
-        """The scan fails once every 30 s; a hung Recorder is still stale after 45 s."""
+        """The scan fails once every 30 s; a hung worker is still stale after 45 s."""
         clock = _Clock()
         start = clock.now
 
@@ -282,32 +295,34 @@ class TestUnreadableCardList:
                 raise UNREADABLE
             return ScanResult(devices=[DEVICE])
 
-        loop = _loop(scan)
+        config_dir = tmp_path / "config" / "recorder"
+        loop = _loop(scan, config_dir, workers=[WORKER])
         removed_at: list[float] = []
 
         with (
             patch("silvasonic.controller.reconciler.time", new=clock),
-            _heartbeats(loop, {MIC_ID: _hung()}),
-            _world(loop, [RECORDER]) as (podman, _sync),
+            _heartbeats(loop, {"birdnet": _hung()}),
+            _world(loop, [WORKER]) as (podman, _sync),
         ):
             for elapsed in range(0, 51, 5):
                 clock.now = start + elapsed
                 await loop._run_cycle_once()
                 if elapsed == 30:
-                    assert loop._heartbeat_seen[RECORDER.name][1] == start, "clock kept"
+                    assert loop._heartbeat_seen[WORKER.name][1] == start, "clock kept"
                 if podman.stopped and not removed_at:
                     removed_at.append(elapsed)
 
         assert removed_at == [50], "the first cycle more than 45 s after the last change"
-        assert podman.started == [RECORDER.name]
 
-    async def test_readable_again_is_logged_once_and_clears_the_health(self) -> None:
+    async def test_readable_again_is_logged_once_and_clears_the_health(
+        self, tmp_path: Path
+    ) -> None:
         good = ScanResult(devices=[DEVICE])
-        loop = _loop([UNREADABLE, UNREADABLE, good, good])
+        loop = _loop([UNREADABLE, UNREADABLE, good, good], tmp_path / "config" / "recorder")
         health = HealthMonitor()
         loop.set_health(health)
 
-        with _world(loop, [RECORDER]), capture_logs() as logs:
+        with _world(loop, []), capture_logs() as logs:
             for _ in range(4):
                 await loop._run_cycle_once()
 
@@ -320,14 +335,19 @@ class TestUnreadableCardList:
             "required": False,
         }
 
-    async def test_a_scan_that_flips_every_cycle_logs_at_powers_of_two(self) -> None:
+    async def test_a_scan_that_flips_every_cycle_logs_at_powers_of_two(
+        self, tmp_path: Path
+    ) -> None:
         """Changes 1, 2, 4, 8 are logged; after a quiet period the next one is again."""
         clock = _Clock()
-        loop = _loop([UNREADABLE, ScanResult(devices=[DEVICE])] * 5)
+        loop = _loop(
+            [UNREADABLE, ScanResult(devices=[DEVICE])] * 5,
+            tmp_path / "config" / "recorder",
+        )
 
         with (
             patch("silvasonic.controller.reconciler.time", new=clock),
-            _world(loop, [RECORDER]),
+            _world(loop, []),
             capture_logs() as logs,
         ):
             for _ in range(8):
@@ -353,23 +373,25 @@ class TestUnreadableCardList:
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestUnknownCards:
-    async def test_an_unknown_card_marks_no_microphone_disconnected(self) -> None:
-        """The cycle goes on; the running Recorder stays desired and is not touched."""
+    async def test_an_unknown_card_marks_no_microphone_disconnected(self, tmp_path: Path) -> None:
+        """The cycle goes on; the Recorder config stays written and nothing is stopped."""
         unknown = ScanResult(
             devices=[], unknown_cards=[2], errors={2: "card2: USB device went away"}
         )
-        loop = _loop([unknown] * 3)
+        config_dir = tmp_path / "config" / "recorder"
+        loop = _loop([unknown] * 3, config_dir)
         health = HealthMonitor()
         loop.set_health(health)
 
         with (
-            _world(loop, [RECORDER]) as (podman, sync),
+            _world(loop, []) as (podman, sync),
             patch("silvasonic.controller.reconciler.upsert_microphone") as upsert,
             capture_logs() as logs,
         ):
             for _ in range(3):
                 await loop._run_cycle_once()
 
+        assert (config_dir / f"{MIC_ID}.json").is_file()
         assert MIC_ID not in loop._missing_microphones, "no grace period runs on"
         upsert.assert_not_called()
         assert podman.started == []

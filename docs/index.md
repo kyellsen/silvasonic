@@ -65,7 +65,7 @@
 - [ADR-0021: Frontend Design System — Tailwind CSS + DaisyUI + ECharts + Wavesurfer.js](adr/0021-frontend-design-system.md)
 - [ADR-0022: Live Log Streaming — Podman Logs via Redis SSE](adr/0022-live-log-streaming.md) *(amended by ADR-0042)*
 - [ADR-0023: Configuration Management — YAML Seed, DB Settings, Users Table](adr/0023-configuration-management.md)
-- [ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path](adr/0024-ffmpeg-audio-engine.md) *(superseded by ADR-0042 for stations)*
+- [ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path](adr/0024-ffmpeg-audio-engine.md) *(superseded by ADR-0051 and ADR-0042)*
 - [ADR-0025: Recordings Table — Standard PostgreSQL Table (No Hypertable)](adr/0025-recordings-standard-table.md) *(retired — obsolete, superseded by ADR-0037)*
 - [ADR-0026: Database Engine Selection for Edge Analytics](adr/0026-timescaledb-edge-analytics.md) *(retired — obsolete, superseded by ADR-0037)*
 - [ADR-0027: BirdNET Inference Engine](adr/0027-birdnet-inference-engine.md)
@@ -92,6 +92,7 @@
 - [ADR-0048: Network Setup of a Station — Wi-Fi](adr/0048-network-setup-wifi.md)
 - [ADR-0049: Reference Hardware, Storage Media and Platforms](adr/0049-reference-hardware-media-and-platforms.md)
 - [ADR-0050: Fleet Platform Identity, Tenancy and Remote Access (Stage 2)](adr/0050-fleet-platform-identity-and-tenancy.md) *(proposed)*
+- [ADR-0051: Native Rust Recorder Binary and FLAC-First Local Storage](adr/0051-rust-recorder-and-flac-first-storage.md) *(accepted)*
 - [ADR-0053: Environmental Data — One Model for Sensors, Weather Stations and Weather Models](adr/0053-environmental-data-model-and-sources.md) *(proposed)*
 
 ## Development

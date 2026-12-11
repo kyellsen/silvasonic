@@ -33,7 +33,7 @@ class TestMicrophones:
         mic = microphone(profile_slug="ultramic_384_evo")
         await station.add(mic)
         await station.add(recording(mic, T0), recording(mic, T0 + timedelta(seconds=10)))
-        status.beats.append(recorder_heartbeat(mic, watchdog_restarts=1))
+        status.beats.append(recorder_heartbeat(mic, start_count=2))
 
         response = await client.get("/api/v1/microphones")
         assert response.status_code == 200
@@ -46,7 +46,6 @@ class TestMicrophones:
             "last_segment_at": "2026-11-09T06:00:10Z",
             "segment_count": 42,
             "restart_count": 1,
-            "restart_limit": 5,
             "failure_reason": None,
         }
         assert item["hardware"]["alsa_name"] == "UltraMic384K"
@@ -54,17 +53,13 @@ class TestMicrophones:
     async def test_recording_state_from_the_heartbeats(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:
-        """Without a Recorder it failed; with a gave-up watchdog too; unknown without status."""
+        """Without a Recorder it failed; with a stopped stall too; unknown without status."""
         await station.add(profile())
         silent = microphone(profile_slug="ultramic_384_evo")
         broken = microphone(profile_slug="ultramic_384_evo")
         bare = microphone()
         await station.add(silent, broken, bare)
-        status.beats.append(
-            recorder_heartbeat(
-                broken, active=False, watchdog_giving_up=True, watchdog_last_failure="stall"
-            )
-        )
+        status.beats.append(recorder_heartbeat(broken, state="stopped", reason="stall"))
 
         response = await client.get("/api/v1/microphones")
         states = {

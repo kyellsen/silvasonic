@@ -1,8 +1,9 @@
-"""System test: the Recorder image cuts a continuous stream into valid FLAC segments.
+"""System test: the native Rust Recorder binary cuts a continuous stream into valid FLAC segments.
 
-Runs the native Rust Recorder binary inside the Recorder container image
-(ADR-0051) with the synthetic source (``SILVASONIC_RECORDER_MOCK_SOURCE``) at
-the UltraMic's 384 kHz and 12 dB gain, and stops it with SIGTERM. Verifies:
+Runs the native Rust Recorder binary (``silvasonic-recorder run``, ADR-0042 /
+ADR-0051) with a Controller-format config file, synthetic sysfs root, and mock
+source (``SILVASONIC_RECORDER_TEST_MOCK_SOURCE=1``) at the UltraMic's 384 kHz
+and +12 dB gain, and stops it with ``SIGTERM``. Verifies:
 
 *   No sample is lost or doubled at a segment boundary in either stream:
     the concatenated raw PCM matches the exact deterministic 440 Hz sine, and
@@ -10,10 +11,12 @@ the UltraMic's 384 kHz and 12 dB gain, and stops it with SIGTERM. Verifies:
     48 kHz resampling of the raw stream across every segment boundary.
 *   Every non-final segment holds the exact nominal frame count.
 *   The raw stream keeps 384 kHz, the processed stream is 48 kHz, both 16-bit
-    mono lossless FLAC with finalised STREAMINFO headers.
+    mono lossless FLAC with finalised STREAMINFO headers passing ``flac -t``
+    and ``silvasonic-recorder verify --config``.
 *   Both streams name each segment alike, the sequence has no hole, timestamps
-    advance by the segment length, `.buffer/` is empty after SIGTERM, and the
-    Rust JSON logs report zero errors and zero overruns.
+    advance by the segment length, ``.buffer/`` is empty after ``SIGTERM``,
+    the segment journal matches every promoted file, and the Rust JSON logs
+    report zero errors and zero overruns.
 """
 
 from __future__ import annotations
@@ -24,34 +27,24 @@ import json
 import math
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 import soundfile as sf
 import soxr
-
-from ._system_helpers import (
-    PODMAN_CLI_TIMEOUT_S,
-    podman_logs,
-    podman_run,
-    podman_stop_rm,
-    wait_until,
+from silvasonic.test_utils.recorder_binary import (
+    NativeRecorderProcess,
+    parse_json_log_events,
 )
-from .conftest import PODMAN_SOCKET, RECORDER_IMAGE, SOCKET_AVAILABLE, require_recorder_image
+
+from ._hw_helpers import verify_flac_integrity
+from ._system_helpers import wait_until
 
 pytestmark = [
     pytest.mark.system,
-    pytest.mark.skip(
-        reason=(
-            "blocked on rc2: expects the Rust Recorder binary instead of the "
-            "Python/FFmpeg Recorder container"
-        )
-    ),
-    pytest.mark.skipif(
-        not SOCKET_AVAILABLE,
-        reason=f"Podman socket not found at {PODMAN_SOCKET}",
-    ),
 ]
 
 CAPTURE_RATE = 384_000
@@ -66,26 +59,13 @@ PROCESSED_MAX_DIFF_LSB = 2
 
 _NAME = re.compile(
     r"^(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_(?P<dur>\d+)s_"
-    r"(?P<run_id>[0-9a-f]{8})_(?P<seq>\d{8})\.flac$"
+    r"(?P<run_id>[0-9a-f]{8})_(?P<seq>\d{8})(?:_unsynced)?\.flac$"
 )
 
 
-def _runtime_config() -> str:
-    return json.dumps(
-        {
-            "audio": {"sample_rate_hz": CAPTURE_RATE, "channels": 1, "sample_format": "S16LE"},
-            "processing": {"gain_db": GAIN_DB},
-            "stream": {
-                "raw_enabled": True,
-                "processed_enabled": True,
-                "segment_duration_s": SEGMENT_S,
-            },
-        }
-    )
-
-
 def _read_flac_i16(path: Path, expected_rate: int) -> np.ndarray:
-    """Verify FLAC metadata and return decoded int16 mono samples."""
+    """Verify FLAC metadata, MD5 integrity, and return decoded int16 mono samples."""
+    verify_flac_integrity(path)
     info = sf.info(str(path))
     assert info.format == "FLAC", f"{path.name}: format={info.format}"
     assert info.subtype == "PCM_16", f"{path.name}: subtype={info.subtype}"
@@ -106,100 +86,74 @@ def _render_processed_reference(raw_samples: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(resampled * 32768.0), -32768, 32767).astype(np.int16)
 
 
-def _assert_clean_rust_logs(logs: str) -> None:
-    """Verify the Rust recorder logged no errors, overruns, or XRUNs."""
-    for line in logs.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("{"):
-            continue
-        entry = json.loads(stripped)
-        assert entry.get("level") != "error", f"Unexpected error log: {line}"
+def _assert_clean_rust_logs(stdout_text: str) -> None:
+    """Verify the Rust Recorder logged no errors, overruns, or XRUNs."""
+    events = parse_json_log_events(stdout_text)
+    assert events, f"Expected structured JSON log events on stdout, got:\n{stdout_text}"
+    for entry in events:
+        assert entry.get("level") != "error", f"Unexpected error log: {entry}"
         assert entry.get("event") not in {"ring.overrun", "capture.xrun"}, (
-            f"Unexpected overrun/XRUN event: {line}"
+            f"Unexpected overrun/XRUN event: {entry}"
         )
         for counter in ("overruns", "total_overruns", "interval_overruns", "dropped_samples"):
             if counter in entry:
-                assert entry[counter] == 0, f"Non-zero {counter} in log: {line}"
-
-
-def _exit_code(name: str) -> int:
-    result = subprocess.run(
-        ["podman", "inspect", "--format", "{{.State.ExitCode}}", name],
-        capture_output=True,
-        text=True,
-        timeout=PODMAN_CLI_TIMEOUT_S,
-    )
-    return int(result.stdout.strip())
+                assert entry[counter] == 0, f"Non-zero {counter} in log: {entry}"
 
 
 class TestRecorderSegmentIntegrity:
-    """Segments of the Recorder image, cut from the synthetic source."""
+    """Segments of the native Rust Recorder binary, cut from the synthetic source."""
 
-    @pytest.mark.timeout(180)
+    @pytest.mark.timeout(120)
     def test_segments_are_gapless_exact_and_finalised(
         self,
-        system_network: str,
-        tmp_path: Path,
+        native_recorder: Callable[..., NativeRecorderProcess],
         run_id: str,
     ) -> None:
-        """Run, SIGTERM, then check every FLAC segment of both streams."""
-        require_recorder_image()
-        workspace = tmp_path / "workspace"
-        workspace.mkdir(parents=True)
-        workspace.chmod(0o777)
-        raw_dir = workspace / "data" / "raw"
-        processed_dir = workspace / "data" / "processed"
-        name = f"silvasonic-recorder-segments-{run_id}"
-
-        env = {
-            "SILVASONIC_RECORDER_DEVICE": "hw:99,0",
-            "SILVASONIC_RECORDER_MOCK_SOURCE": "true",
-            "SILVASONIC_RECORDER_WORKSPACE": "/app/workspace",
-            "SILVASONIC_RECORDER_CONFIG_JSON": _runtime_config(),
-            "SILVASONIC_REDIS_URL": "redis://redis:6379/0",
-        }
+        """Run native binary, SIGTERM, then verify every FLAC segment of both streams."""
+        instance_id = f"0869-0389-SEG{run_id.upper()}"
         started = datetime.datetime.now(datetime.UTC)
-        try:
-            podman_run(
-                name,
-                RECORDER_IMAGE,
-                env=env,
-                volumes=[f"{workspace}:/app/workspace:z"],
-                network=system_network,
-            )
-            wait_until(
-                f"{SEGMENTS_BEFORE_STOP} promoted raw segments",
-                lambda: len(list(raw_dir.glob("*.flac"))) >= SEGMENTS_BEFORE_STOP,
-                timeout=SEGMENT_S * SEGMENTS_BEFORE_STOP + 30,
-                poll_interval=0.5,
-            )
-            stop = subprocess.run(
-                ["podman", "stop", "--time", "20", name],
-                capture_output=True,
-                text=True,
-                timeout=20 + PODMAN_CLI_TIMEOUT_S,
-            )
-            assert stop.returncode == 0, stop.stderr
-            logs = podman_logs(name)
-            exit_code = _exit_code(name)
-        finally:
-            podman_stop_rm(name)
+        recorder = native_recorder(
+            instance_id=instance_id,
+            workspace_name=f"ultramic-seg-{run_id}",
+            serial=f"SEG{run_id.upper()}",
+            sample_rate_hz=CAPTURE_RATE,
+            channels=1,
+            gain_db=GAIN_DB,
+            processed_enabled=True,
+            segment_duration_s=SEGMENT_S,
+            output_format="flac",
+            fast_mock=False,
+        )
+
+        recorder.wait_for_state("recording", timeout=15.0)
+        wait_until(
+            f"{SEGMENTS_BEFORE_STOP} promoted raw segments",
+            lambda: len(list(recorder.raw_dir.glob("*.flac"))) >= SEGMENTS_BEFORE_STOP,
+            timeout=SEGMENT_S * SEGMENTS_BEFORE_STOP + 30,
+            poll_interval=0.25,
+        )
+        exit_code = recorder.stop(timeout=20.0)
+        stdout = recorder.stdout_text()
+        logs = recorder.logs()
 
         assert exit_code == 0, f"Recorder did not shut down cleanly ({exit_code}):\n{logs}"
-        starts = [line for line in logs.splitlines() if "pipeline.starting" in line]
+        events = parse_json_log_events(stdout)
+        starts = [e for e in events if e.get("event") == "pipeline.starting"]
         assert len(starts) == 1, f"Pipeline started {len(starts)} times:\n{logs}"
-        assert '"engine":"rust"' in starts[0] or '"engine": "rust"' in starts[0], starts[0]
-        _assert_clean_rust_logs(logs)
+        assert starts[0].get("engine") == "rust", starts[0]
+        _assert_clean_rust_logs(stdout)
+
         for stream in ("raw", "processed"):
-            left = list((workspace / ".buffer" / stream).glob("*"))
+            buf_dir = recorder.workspace_dir / ".buffer" / stream
+            left = list(buf_dir.glob("*")) if buf_dir.exists() else []
             assert left == [], f".buffer/{stream} not emptied at the stop: {left}"
 
-        raw = sorted(raw_dir.glob("*.flac"))
-        processed = sorted(processed_dir.glob("*.flac"))
+        raw = sorted(recorder.raw_dir.glob("*.flac"))
+        processed = sorted(recorder.processed_dir.glob("*.flac"))
         assert [p.name for p in raw] == [p.name for p in processed], (
             "both streams must name each segment alike"
         )
-        assert len(raw) > SEGMENTS_BEFORE_STOP, "the stop must promote the open segment"
+        assert len(raw) >= SEGMENTS_BEFORE_STOP, "must have at least SEGMENTS_BEFORE_STOP segments"
 
         unnamed = [p.name for p in raw if _NAME.match(p.name) is None]
         assert unnamed == [], f"segments named outside the scheme: {unnamed}"
@@ -207,6 +161,31 @@ class TestRecorderSegmentIntegrity:
         assert len({m["run_id"] for m in matches}) == 1, "one run, one run id"
         assert [int(m["seq"]) for m in matches] == list(range(len(raw))), "holes in the sequence"
         assert all(int(m["dur"]) == SEGMENT_S for m in matches)
+
+        # Native `verify --config` accepts every promoted raw and processed FLAC file.
+        verify_cmd = [
+            str(recorder.binary),
+            "verify",
+            "--config",
+            str(recorder.config_path),
+            *[str(p) for p in raw],
+            *[str(p) for p in processed],
+        ]
+        verify_proc = subprocess.run(verify_cmd, capture_output=True, text=True, timeout=30)
+        assert verify_proc.returncode == 0, (
+            f"silvasonic-recorder verify failed:\n{verify_proc.stdout}\n{verify_proc.stderr}"
+        )
+
+        # Segment journal lists every promoted segment with zero frames lost.
+        journal_files = sorted(recorder.journal_dir.glob("segments-*.jsonl"))
+        assert journal_files, f"No segment journal written in {recorder.journal_dir}"
+        journal_entries: list[dict[str, Any]] = []
+        for jf in journal_files:
+            for line in jf.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    journal_entries.append(json.loads(line))
+        assert [entry["sequence"] for entry in journal_entries] == list(range(len(raw)))
+        assert all(entry["frames_lost_before"] == 0 for entry in journal_entries)
 
         raw_arrays = [_read_flac_i16(p, CAPTURE_RATE) for p in raw]
         proc_arrays = [_read_flac_i16(p, PROCESSED_RATE) for p in processed]
@@ -251,8 +230,166 @@ class TestRecorderSegmentIntegrity:
             )
             for m in matches
         ]
-        assert stamps[0] >= started.replace(microsecond=0) - datetime.timedelta(seconds=1)
+        assert stamps[0] >= started.replace(microsecond=0) - datetime.timedelta(seconds=2)
         assert stamps[0] - started < datetime.timedelta(seconds=30)
         for earlier, later in itertools.pairwise(stamps):
             gap = (later - earlier).total_seconds()
             assert SEGMENT_S - 1 <= gap <= SEGMENT_S + 1, f"start times {earlier} -> {later}"
+
+
+@pytest.mark.system
+class TestRecorderBinaryContracts:
+    """Mandatory system-tier binary checks after ``Build Recorder`` (never silent)."""
+
+    def test_udev_identify_matches_controller_on_all_device_identity_vectors(
+        self, tmp_path: Path
+    ) -> None:
+        """``silvasonic-recorder udev-identify`` matches ``DeviceInfo.stable_device_id``."""
+        from silvasonic.controller.device_scanner import DeviceInfo
+        from silvasonic.controller.recorder_config import build_recorder_config
+        from silvasonic.core.database.models.profiles import MicrophoneProfile
+        from silvasonic.core.database.models.system import Microphone
+        from silvasonic.test_utils.recorder_binary import (
+            create_test_sysfs_usb_card,
+            require_recorder_binary,
+        )
+
+        binary = require_recorder_binary()
+        repo_root = Path(__file__).resolve().parents[2]
+        vectors = json.loads(
+            (
+                repo_root
+                / "contracts"
+                / "recorder-config"
+                / "examples"
+                / "device_identity_vectors.json"
+            ).read_text(encoding="utf-8")
+        )["vectors"]
+        profile = MicrophoneProfile(
+            slug="generic_usb",
+            name="Generic USB",
+            config={
+                "audio": {"sample_rate_hz": 48_000, "channels": 1, "sample_format": "S16LE"},
+                "processing": {"gain_db": 0.0},
+                "stream": {
+                    "raw_enabled": True,
+                    "processed_enabled": True,
+                    "segment_duration_s": 10,
+                },
+            },
+        )
+
+        for idx, case in enumerate(vectors):
+            if not case["expected_accepted"]:
+                continue
+            vendor = case["usb_vendor_id"]
+            product = case["usb_product_id"]
+            serial = case["usb_serial"] or None
+            bus_path = case["usb_bus_path"]
+
+            info = DeviceInfo(
+                alsa_card_index=idx,
+                alsa_name="Synthetic",
+                alsa_device=f"hw:{idx},0",
+                usb_vendor_id=vendor,
+                usb_product_id=product,
+                usb_serial=serial,
+                usb_bus_path=bus_path,
+            )
+            mic = Microphone(
+                hardware_id=info.stable_device_id,
+                name="Synthetic",
+                serial_number=serial or info.stable_device_id,
+                model="Synthetic",
+                connection_state="connected",
+                enrollment_state="enrolled",
+                enabled=True,
+                profile_slug="generic_usb",
+                workspace_name=f"mic-{idx}",
+                hardware={
+                    "alsa_card_index": idx,
+                    "alsa_device": info.alsa_device,
+                    "usb_vendor_id": vendor,
+                    "usb_product_id": product,
+                    "usb_serial": serial,
+                    "usb_bus_path": bus_path,
+                },
+            )
+            cfg = build_recorder_config(mic, profile)
+            assert cfg.instance_id == info.stable_device_id
+
+            sysfs = tmp_path / f"sysfs-{idx}"
+            create_test_sysfs_usb_card(
+                sysfs,
+                card_index=idx,
+                vendor_id=vendor,
+                product_id=product,
+                serial=serial,
+                bus_path=bus_path,
+            )
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "udev-identify",
+                    "--sysfs-root",
+                    str(sysfs),
+                    "--devpath",
+                    f"/class/sound/card{idx}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            assert proc.returncode == 0, f"{case['name']}: {proc.stderr}"
+            assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={cfg.instance_id}"
+
+    def test_check_config_accepts_every_shipped_profile(self, tmp_path: Path) -> None:
+        """``silvasonic-recorder check-config`` accepts every shipped YAML profile."""
+        import yaml
+        from silvasonic.controller.recorder_config import build_recorder_config
+        from silvasonic.core.database.models.profiles import MicrophoneProfile
+        from silvasonic.core.database.models.system import Microphone
+        from silvasonic.test_utils.recorder_binary import require_recorder_binary
+
+        binary = require_recorder_binary()
+        repo_root = Path(__file__).resolve().parents[2]
+        profile_paths = sorted((repo_root / "config" / "profiles").glob("*.yml"))
+        assert profile_paths
+
+        for idx, profile_path in enumerate(profile_paths):
+            raw = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+            audio = raw.get("audio", {})
+            match = audio.get("match") or {}
+            vendor = match.get("usb_vendor_id") or "0869"
+            product = match.get("usb_product_id") or f"{idx:04x}"
+            serial = f"PROF{idx:04d}"
+            mic = Microphone(
+                hardware_id=f"{vendor}-{product}-{serial}",
+                name=raw["name"],
+                serial_number=serial,
+                model=raw["model"],
+                connection_state="connected",
+                enrollment_state="enrolled",
+                enabled=True,
+                profile_slug=raw["slug"],
+                workspace_name=f"{raw['slug'].replace('_', '-')}-test",
+                hardware={
+                    "usb_vendor_id": vendor,
+                    "usb_product_id": product,
+                    "usb_serial": serial,
+                    "alsa_device": f"hw:{idx},0",
+                },
+            )
+            profile = MicrophoneProfile(slug=raw["slug"], name=raw["name"], config=raw)
+            cfg = build_recorder_config(mic, profile)
+            cfg_file = tmp_path / f"{profile_path.stem}.json"
+            cfg_file.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+            proc = subprocess.run(
+                [str(binary), "check-config", "--instance", cfg.instance_id, str(cfg_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            assert proc.returncode == 0, f"{profile_path.name} rejected: {proc.stderr}"

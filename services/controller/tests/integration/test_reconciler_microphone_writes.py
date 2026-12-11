@@ -1,22 +1,13 @@
-"""Integration test: a client's change to one microphone moves only its Recorder.
+"""Integration test: a client's change to one microphone moves only its Recorder config.
 
 ``PATCH /microphones/{microphone_id}`` (the Station API) writes four columns
 of one ``microphones`` row: ``name``, ``enabled``, ``enrollment_state`` and
 ``profile_slug``.  The Controller reads them in its reconcile loop
-(``MicrophoneStateEvaluator``) and brings the containers in line
-(``ContainerManager.sync_state``).  This test writes those columns as the API
-does, on a real station database, runs both steps and shows that each change
-starts or stops the Recorder of that microphone and leaves every other
-Recorder running with its configuration unchanged.  Podman is a mock.
-
-The scan runs only as its repository step (``upsert_microphone`` for each
-plugged device), which stores the workspace name a first profile needs.
-What it does not cover: the microphones' serials end in distinct suffixes,
-and the cheap microphone gets a profile no other one uses.  So it shows
-that distinct workspace names stay distinct; it does not show that a
-profile assigned before the scan has claimed the microphone's
-``workspace_name`` can never take another microphone's container name.
-That is a Controller guard of its own, with its own test.
+(``MicrophoneStateEvaluator``) and syncs ``<data_root>/config/recorder/<id>.json``
+(``RecorderConfigStore``).  This test writes those columns as the API does, on
+a real station database, runs both steps and shows that each change writes or
+removes only that microphone's config file and leaves every other microphone's
+config file untouched on disk.
 """
 
 from __future__ import annotations
@@ -24,17 +15,16 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
-from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
+from silvasonic.controller.recorder_config import ConfigSyncResult, RecorderConfigStore
 from silvasonic.controller.seeder import ProfileBootstrapper
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.schemas.recorder import RecorderConfig
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -78,23 +68,24 @@ DEVICES = (
     ("cheap", "WRITE-C", 62, None),
 )
 
+_ID_TO_SHORT = {
+    "cafe-f00d-WRITE-A": "a",
+    "cafe-f00d-WRITE-B": "b",
+    "cafe-f00d-WRITE-C": "cheap",
+}
+
 
 class Station:
     """Three microphones: two recording, one plugged in without a profile."""
 
-    def __init__(self, engine: AsyncEngine) -> None:
-        """Hold the engine and the Controller's two steps."""
+    def __init__(self, engine: AsyncEngine, config_dir: Path) -> None:
+        """Hold the engine, evaluator, and atomic recorder config store."""
         self.engine = engine
         self.sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         self.evaluator = MicrophoneStateEvaluator()
-        self.manager = ContainerManager(MagicMock())
-        self.start, self.stop = MagicMock(), MagicMock()
-        # Podman is a mock: the manager's start and stop are recorded instead.
-        setattr(self.manager, "start", self.start)  # noqa: B010
-        setattr(self.manager, "stop_and_remove", self.stop)  # noqa: B010
+        self.store = RecorderConfigStore(config_dir)
         self.ids: dict[str, Any] = {}
-        #: What runs: the containers of the last cycle, as Podman lists them.
-        self.running: list[dict[str, object]] = []
+        self.last_sync = ConfigSyncResult(frozenset(), frozenset(), frozenset())
 
     async def seed(self, tmp_path: Path) -> None:
         """Two profiles; microphones ``a`` and ``b`` enrolled, ``cheap`` pending."""
@@ -131,36 +122,32 @@ class Station:
                 await session.flush()
             await session.commit()
 
-    async def cycle(self) -> dict[str, Tier2ServiceSpec]:
-        """One reconcile cycle; the specs by microphone, and what runs afterwards."""
-        self.start.reset_mock()
-        self.stop.reset_mock()
+    async def cycle(self) -> dict[str, RecorderConfig]:
+        """One reconcile cycle; returns on-disk configs keyed by short name."""
         async with self.sessions() as session:
-            specs = await self.evaluator.evaluate(session)
-        self.manager.sync_state(specs, self.running)
-        self.running = [{"name": spec.name, "labels": dict(spec.labels)} for spec in specs]
-        return {self._name(spec): spec for spec in specs}
+            configs = await self.evaluator.evaluate(session)
+        self.last_sync = self.store.sync(configs, preserve_ids=self.evaluator.failed_hardware_ids)
+        return {
+            _ID_TO_SHORT[cfg.instance_id]: RecorderConfig.model_validate_json(
+                self.store.config_path(cfg.instance_id).read_text(encoding="utf-8")
+            )
+            for cfg in configs
+        }
 
-    def _name(self, spec: Tier2ServiceSpec) -> str:
-        device = spec.labels["io.silvasonic.device_id"]
-        return {"cafe-f00d-WRITE-A": "a", "cafe-f00d-WRITE-B": "b", "cafe-f00d-WRITE-C": "cheap"}[
-            device
-        ]
+    def written(self) -> list[str]:
+        """Short names of microphones whose config file was written in the last cycle."""
+        return sorted(_ID_TO_SHORT[i] for i in self.last_sync.written)
 
-    def started(self) -> list[str]:
-        """The microphones whose Recorder the last cycle started."""
-        return [self._name(call.args[0]) for call in self.start.call_args_list]
-
-    def stopped(self) -> list[str]:
-        """The containers the last cycle stopped."""
-        return [call.args[0] for call in self.stop.call_args_list]
+    def removed(self) -> list[str]:
+        """Short names of microphones whose config file was removed in the last cycle."""
+        return sorted(_ID_TO_SHORT[i] for i in self.last_sync.removed)
 
 
 @pytest.fixture
 async def station(tmp_path: Path, station_db: Path) -> AsyncIterator[Station]:
-    """The seeded station after its first cycle: ``a`` and ``b`` record."""
+    """The seeded station after its first cycle: ``a`` and ``b`` have config files."""
     engine = create_station_engine(station_db)
-    built = Station(engine)
+    built = Station(engine, tmp_path / "config" / "recorder")
     await built.seed(tmp_path)
     first = await built.cycle()
     assert sorted(first) == ["a", "b"]
@@ -168,54 +155,56 @@ async def station(tmp_path: Path, station_db: Path) -> AsyncIterator[Station]:
     await engine.dispose()
 
 
-def _hashes(specs: dict[str, Tier2ServiceSpec], *names: str) -> dict[str, str]:
-    return {name: specs[name].config_hash for name in names}
+def _revisions(configs: dict[str, RecorderConfig], *names: str) -> dict[str, int]:
+    return {name: configs[name].revision for name in names}
 
 
 class TestOneMicrophoneAtATime:
-    """Each change the API can write moves the Recorder of its microphone only."""
+    """Each change the API can write moves the config file of its microphone only."""
 
     async def test_enrolling_the_cheap_microphone_starts_only_its_recorder(
         self, station: Station
     ) -> None:
-        """A first profile and ``enrolled``: one start after the next scan, no stop."""
+        """A first profile and ``enrolled``: one write after the next scan, no removal."""
         before = await station.cycle()
         await station.write("cheap", profile_slug="write_test_b", enrollment_state="enrolled")
         await station.scan()
         after = await station.cycle()
-        assert station.started() == ["cheap"]
-        assert station.stopped() == []
-        assert _hashes(after, "a", "b") == _hashes(before, "a", "b")
+        assert station.written() == ["cheap"]
+        assert station.removed() == []
+        assert _revisions(after, "a", "b") == _revisions(before, "a", "b")
 
     async def test_switching_off_stops_only_its_recorder(self, station: Station) -> None:
-        """``enabled: false`` stops that Recorder at once; the others keep running."""
+        """``enabled: false`` removes that config file at once; others stay untouched."""
         before = await station.cycle()
-        stopped_name = before["a"].name
         await station.write("a", enabled=False)
         after = await station.cycle()
-        assert station.stopped() == [stopped_name]
-        assert station.started() == []
-        assert _hashes(after, "b") == _hashes(before, "b")
+        assert station.removed() == ["a"]
+        assert station.written() == []
+        assert _revisions(after, "b") == _revisions(before, "b")
 
         await station.write("a", enabled=True)
         again = await station.cycle()
-        assert station.started() == ["a"]
-        assert station.stopped() == []
-        assert again["a"].config_hash == before["a"].config_hash
+        assert station.written() == ["a"]
+        assert station.removed() == []
+        assert again["a"].revision == before["a"].revision + 1
+        assert again["a"].model_dump(exclude={"revision"}) == before["a"].model_dump(
+            exclude={"revision"}
+        )
 
     async def test_ignoring_stops_only_its_recorder(self, station: Station) -> None:
-        """``enrollment_state: ignored`` is a stop of that Recorder alone."""
+        """``enrollment_state: ignored`` removes that microphone's config file alone."""
         before = await station.cycle()
         await station.write("b", enrollment_state="ignored")
         after = await station.cycle()
-        assert station.stopped() == [before["b"].name]
-        assert station.started() == []
-        assert _hashes(after, "a") == _hashes(before, "a")
+        assert station.removed() == ["b"]
+        assert station.written() == []
+        assert _revisions(after, "a") == _revisions(before, "a")
 
     async def test_renaming_touches_no_recorder(self, station: Station) -> None:
-        """The name is not part of any Recorder's configuration."""
+        """The display name is not part of any Recorder's configuration."""
         before = await station.cycle()
         await station.write("a", name="Teich")
         after = await station.cycle()
-        assert (station.started(), station.stopped()) == ([], [])
-        assert _hashes(after, "a", "b") == _hashes(before, "a", "b")
+        assert (station.written(), station.removed()) == ([], [])
+        assert _revisions(after, "a", "b") == _revisions(before, "a", "b")

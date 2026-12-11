@@ -2,19 +2,21 @@
 
 Tests the deterministic full internal pipeline without hardware triggers:
 - Starts DB and Redis.
-- Start Recorder container in mock mode (using a specific Fixture).
+- Starts native Rust Recorder binary in mock mode (looping a bird-song fixture).
 - Starts Processor container.
 - Starts BirdNET container.
 - Mounts recordings_root and birdnet_workspace appropriately.
-- Waits for BirdNET detections and clip generation.
+- Waits for BirdNET detections and FLAC clip generation.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 
 from ._system_helpers import (
     BIRDNET_IMAGE,
@@ -31,9 +33,14 @@ from ._system_helpers import (
     wait_for_detection,
     wait_for_segments,
 )
+from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 
 
 @pytest.mark.system
+@pytest.mark.skipif(
+    not SOCKET_AVAILABLE,
+    reason=f"Podman socket not found at {PODMAN_SOCKET}",
+)
 @pytest.mark.timeout(180)
 class TestBirdNETFullPipeline:
     def test_mock_recorder_to_processor_to_birdnet_creates_detection_clip(
@@ -42,34 +49,25 @@ class TestBirdNETFullPipeline:
         system_redis: tuple[str, int, str],
         system_network: str,
         tmp_path: Path,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
         """Full data pipeline verification using a mock audio file."""
-        from .conftest import RECORDER_IMAGE  # Use globally available fixture constant
-
         require_processor_image()
         require_birdnet_image()
 
         db_name, run_id = system_db
         _, _, redis_name = system_redis
 
-        # The specific fixture to loop in the recorder
         fixture_path = Path.cwd() / "tests" / "fixtures" / "audio"
         fixture_wav = "XC521936 - European Robin - Erithacus rubecula.wav"
-        assert (fixture_path / fixture_wav).exists(), f"Fixture missing: {fixture_wav}"
+        fixture_file = fixture_path / fixture_wav
+        assert fixture_file.exists(), f"Fixture missing: {fixture_wav}"
 
-        # -----------------------------------------------------
-        # Seed configurations
-        # -----------------------------------------------------
         seed_storage_settings(db_name)
 
-        # Seed BirdNET config into the settings table
         birdnet_cfg = {
             "processing_order": "newest_first",
             "overlap_s": 0.0,
-            # Low enough that the mock source's robin is detected in every
-            # segment (it scores up to 0.87), high enough to skip the rest:
-            # at 0.0 every one of BirdNET's ~6,500 classes is a detection with
-            # its own clip, about 13,000 clips (6 GB) per 10 s segment.
             "min_confidence": 0.1,
         }
         cfg_json = json.dumps(birdnet_cfg)
@@ -81,93 +79,54 @@ class TestBirdNETFullPipeline:
         )
 
         test_device = "mic-aaa"
-
-        # -----------------------------------------------------
-        # Prepare Workspaces
-        # -----------------------------------------------------
-        # recordings_root is bound to /data/recorder
-        recordings_root = tmp_path / "recordings"
-        recorder_workspace = recordings_root / test_device
-        recorder_workspace.mkdir(parents=True, exist_ok=True)
-        # Create .buffer to avoid PermissionErrror in recorder container
-        (recorder_workspace / ".buffer" / "processed").mkdir(parents=True, exist_ok=True)
-        (recorder_workspace / "data" / "processed").mkdir(parents=True, exist_ok=True)
-
-        # We need a dummy object so globbing paths works
-        (recorder_workspace / ".keep").touch()
+        data_root = tmp_path / "data"
+        recordings_root = data_root / "recorder"
 
         birdnet_workspace = tmp_path / "birdnet_workspace"
         birdnet_workspace.mkdir(parents=True, exist_ok=True)
         (birdnet_workspace / "clips").mkdir(parents=True, exist_ok=True)
 
-        # -----------------------------------------------------
-        # Container Setup
-        # -----------------------------------------------------
-        recorder_name = f"silvasonic-recorder-{run_id}"
         processor_name = f"silvasonic-processor-{run_id}"
         birdnet_name = f"silvasonic-birdnet-{run_id}"
 
+        recorder = native_recorder(
+            instance_id=f"0869-0389-BNT{run_id.upper()}",
+            workspace_name=test_device,
+            data_root=data_root,
+            serial=f"BNT{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            gain_db=0.0,
+            processed_enabled=True,
+            segment_duration_s=5,
+            output_format="flac",
+            mock_file=fixture_file,
+            fast_mock=True,
+            oneshot_segments=4,
+        )
+
         try:
-            # 1. Start Recorder (Mock Mode with specific file)
-            # The test-fixtures mount allows the mock file to be read by the container.
-            # SILVASONIC_RECORDER_MOCK_FILE points to the container-side path.
-            podman_run(
-                recorder_name,
-                RECORDER_IMAGE,
-                env={
-                    "SILVASONIC_INSTANCE_ID": test_device,
-                    "SILVASONIC_RECORDER_DEVICE": "hw:99,0",
-                    "SILVASONIC_RECORDER_MOCK_SOURCE": "true",
-                    "SILVASONIC_RECORDER_MOCK_FILE": f"/app/test-fixtures/{fixture_wav}",
-                    "SILVASONIC_REDIS_URL": f"redis://{redis_name}:6379/0",
-                    "SILVASONIC_RECORDER_WORKSPACE": "/app/workspace",
-                    "SILVASONIC_RECORDER_PROFILE_SLUG": "test_profile",
-                    # Ensure it actually builds a JSON config for processed segments
-                    "SILVASONIC_RECORDER_CONFIG_JSON": (
-                        '{"stream": {"segment_duration_s": 5, '
-                        '"raw_enabled": false, "processed_enabled": true}, '
-                        '"processing": {"gain_db": 0.0}, '
-                        '"audio": {"sample_rate_hz": 48000, "channels": 1, '
-                        '"sample_format": "S16LE"}}'
-                    ),
-                },
-                volumes=[
-                    f"{recorder_workspace.resolve()}:/app/workspace:z",
-                    f"{fixture_path.resolve()}:/app/test-fixtures:z,ro",
-                ],
-                network=system_network,
-            )
+            # 1. Wait for native Recorder to promote 4 FLAC segments
+            wait_for_segments(recorder.processed_dir, min_count=4, timeout=80)
+            recorder.stop(timeout=15.0)
 
-            # 2. Wait for Recorder to drop audio segments (FLAC default per ADR-0051)
-            # The Processor will automatically pick this up. Waiting for 4 chunks = 20 seconds.
-            wait_for_segments(recorder_workspace / "data" / "processed", min_count=4, timeout=80)
-
-            # Stop the Recorder so we don't spam the DB with endless loops for a simple test
-            podman_stop_rm(recorder_name)
-
-            # 3. Start Processor
-            proc_env = make_processor_env()
+            # 2. Start Processor
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
-                env=proc_env,
-                volumes=[
-                    f"{recordings_root.resolve()}:/data/recorder:z",
-                ],
+                env=make_processor_env(),
+                volumes=[f"{recordings_root.resolve()}:/data/recorder:z"],
                 network=system_network,
             )
-
-            # Wait for Processor to Index the WAVs
             wait_for_db_rows(db_name, "SELECT COUNT(*) FROM recordings", min_count=4, timeout=60)
 
-            # 4. Start BirdNET
+            # 3. Start BirdNET
             podman_run(
                 birdnet_name,
                 BIRDNET_IMAGE,
                 env={
                     "SILVASONIC_DB_PATH": DB_PATH_IN_CONTAINER,
                     "SILVASONIC_REDIS_URL": f"redis://{redis_name}:6379/0",
-                    # Point to full recordings tree and private workspace
                     "SILVASONIC_RECORDINGS_DIR": "/data/recorder",
                     "SILVASONIC_WORKSPACE_DIR": "/data/birdnet",
                 },
@@ -178,22 +137,14 @@ class TestBirdNETFullPipeline:
                 network=system_network,
             )
 
-            # -----------------------------------------------------
-            # Assertions
-            # -----------------------------------------------------
-            # 5. Wait for BirdNET detection!
-            # Since confidence is 0.0, we just wait for ANY detection to prove the pipeline works
+            # 4. Wait for BirdNET detection & verify physical clip
             detection = wait_for_detection(db_name, prefix_taxon="", timeout=90)
-
             assert detection["clip_path"].startswith("clips/")
-
-            # 6. Verify physical Clip existence
             clip_file = birdnet_workspace / detection["clip_path"]
             assert clip_file.exists(), f"Physical clip missing at {clip_file}"
             assert clip_file.stat().st_size > 1000, "Clip is unusually small/empty"
 
         except BaseException as exc:
-            # Dump database rows to see what BirdNET actually found
             print("\n--- BIRDNET DETECTIONS ---")
             print(
                 db_query(
@@ -203,8 +154,7 @@ class TestBirdNETFullPipeline:
                 )
             )
             raise exc
-
         finally:
-            podman_stop_rm(recorder_name)
+            recorder.stop(timeout=15.0)
             podman_stop_rm(processor_name)
             podman_stop_rm(birdnet_name)

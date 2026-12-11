@@ -84,6 +84,11 @@ def cmd_rust_test(cargo: str = "cargo") -> list[str]:
     return [cargo, "test", "--workspace"]
 
 
+def cmd_rust_build_recorder(cargo: str = "cargo") -> list[str]:
+    """Build the ``cargo build`` command for the native Recorder binary."""
+    return [cargo, "build", "--bin", "silvasonic-recorder", "--locked"]
+
+
 def _skip_note(label: str) -> StageNote | None:
     """Return a StageNote if Rust checks are delegated or skipped, else None.
 
@@ -156,6 +161,30 @@ def run_rust_tests() -> StageNote | None:
     return None
 
 
+def build_recorder_binary() -> StageNote | None:
+    """Build ``target/debug/silvasonic-recorder`` for System and Smoke tests.
+
+    Never delegates to the GitHub ``rust`` job: the ``ci`` job runs System and
+    Smoke tests directly against ``target/debug/silvasonic-recorder`` even when
+    ``Rust Static`` and ``Rust Tests`` run in the parallel ``rust`` job.
+    """
+    cargo = find_tool("cargo")
+    if cargo is None:
+        print(
+            "  ❌ cargo not found: native silvasonic-recorder binary cannot be built "
+            "for System and Smoke tests. Put cargo on PATH."
+        )
+        sys.exit(1)
+
+    env = rust_env()
+    cmd = cmd_rust_build_recorder(cargo)
+    print_step(f"Build Recorder: {' '.join(cmd)}")
+    result = run_capped(cmd, stage="Build Recorder", cwd=PROJECT_ROOT, env=env)
+    if result.returncode != 0:
+        sys.exit(result.returncode)
+    return None
+
+
 def main() -> None:
     """CLI entry point for ``just check-rust`` and ``just test-rust``."""
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
@@ -167,13 +196,17 @@ def main() -> None:
         print_header("Rust Workspace Tests")
         run_rust_tests()
         print_success("Rust tests passed.")
+    elif mode == "build":
+        print_header("Build Native Recorder Binary")
+        build_recorder_binary()
+        print_success("Native Recorder binary built.")
     elif mode == "all":
         print_header("Rust Static Checks + Tests")
         check_rust_static()
         run_rust_tests()
         print_success("Rust static checks and tests passed.")
     else:
-        print_error("Usage: python3 scripts/rust_gate.py <static|test|all>")
+        print_error("Usage: python3 scripts/rust_gate.py <static|test|build|all>")
         sys.exit(2)
 
 

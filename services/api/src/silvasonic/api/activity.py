@@ -1,29 +1,28 @@
-"""Whether a microphone records, from the database and its Recorder's heartbeat.
+"""Whether a microphone records, from the database and its native Recorder's status file.
 
 The database knows what is wanted: a microphone that is switched off, not
 enrolled or disconnected is ``stopped`` (the contract's definition), whatever
-a lingering heartbeat says — the Controller stops its Recorder within one
-reconciliation, while the heartbeat expires only after three intervals.
+a lingering status file says — the Controller removes its config file within
+one reconciliation.
 
-For every other microphone the Recorder's heartbeat (instance id = the
-microphone's ``hardware_id``, ``meta.recording``) tells what happens:
+For every other microphone the native Recorder's typed ``recorder`` block in
+``<runtime>/<hardware_id>/status.json`` (ADR-0042, ADR-0051) tells what
+happens:
 
-*   ``recording`` — the capture pipeline is active.
-*   ``starting`` — the Recorder runs but its pipeline is not active yet, or
-    its watchdog is restarting it.
-*   ``failed`` — the watchdog gave up, the Recorder reports itself unhealthy,
-    no Recorder reports (``no_heartbeat``), or the microphone has no profile,
-    without which the Controller starts no Recorder (``no_profile``).
-*   ``unknown`` — the heartbeats cannot be read.
+*   ``recording`` — the native capture pipeline is active.
+*   ``starting`` — the Recorder is in ``standby`` with ``reason="no_config"``.
+*   ``failed`` — the Recorder is ``stopped`` or in operator-actionable
+    ``standby`` (``device_missing``, ``device_busy``, ``config_rejected``),
+    no typed Recorder status file reports (``no_heartbeat``), or the
+    microphone has no profile (``no_profile``).
+*   ``unknown`` — the status files cannot be read.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
 
-from silvasonic.api.heartbeats import Heartbeats, as_int, as_text, first_problem, healthy
+from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
@@ -52,16 +51,12 @@ def expected_to_record(microphone: Microphone) -> bool:
     )
 
 
-def recorder_meta(beat: HeartbeatPayload) -> Mapping[str, Any]:
-    """The Recorder's ``meta.recording`` block, or an empty mapping."""
-    recording = beat.meta.get("recording")
-    return recording if isinstance(recording, Mapping) else {}
-
-
 def recorder_beat(heartbeats: Heartbeats, microphone: Microphone) -> HeartbeatPayload | None:
-    """The heartbeat of the microphone's Recorder, if one reports."""
+    """The typed native Recorder status of ``microphone``, if one reports."""
     beat = heartbeats.get(microphone.hardware_id)
-    return beat if beat is not None and beat.service == RECORDER_SERVICE else None
+    if beat is None or beat.service != RECORDER_SERVICE or beat.recorder is None:
+        return None
+    return beat
 
 
 def _activity_from_native_recorder(
@@ -95,29 +90,14 @@ def _activity_from_native_recorder(
 def activity_from_beat(
     beat: HeartbeatPayload, last_segment_at: datetime | None
 ) -> v1.RecordingActivity:
-    """The recording state a Recorder's heartbeat reports."""
-    if beat.recorder is not None:
-        return _activity_from_native_recorder(beat, last_segment_at)
-    meta = recorder_meta(beat)
-    failure: str | None = None
-    if meta.get("watchdog_giving_up") is True:
-        state: v1.ActivityState = "failed"
-        failure = as_text(meta.get("watchdog_last_failure")) or "watchdog_gave_up"
-    elif meta.get("active") is True:
-        state = "recording"
-    elif not healthy(beat):
-        state = "failed"
-        failure = first_problem(beat) or "unhealthy"
-    else:
-        state = "starting"
-    return v1.RecordingActivity(
-        state=state,
-        last_segment_at=last_segment_at,
-        segment_count=as_int(meta.get("segments_promoted")),
-        restart_count=as_int(meta.get("watchdog_restarts")),
-        restart_limit=as_int(meta.get("watchdog_max_restarts")),
-        failure_reason=failure,
-    )
+    """The recording state a native Recorder's status payload reports."""
+    if beat.recorder is None:
+        return v1.RecordingActivity(
+            state="failed",
+            last_segment_at=last_segment_at,
+            failure_reason=NO_HEARTBEAT,
+        )
+    return _activity_from_native_recorder(beat, last_segment_at)
 
 
 def activity_of(
@@ -137,14 +117,11 @@ def activity_of(
     )
 
 
-def _clock_synced_of_beat(beat: HeartbeatPayload) -> object:
-    """Read clock sync from a live Recorder beat, ignoring terminal ``stopped`` beats."""
-    if beat.recorder is not None:
-        if beat.recorder.state == "stopped":
-            return None
-        if beat.recorder.clock_synchronized is not None:
-            return beat.recorder.clock_synchronized
-    return recorder_meta(beat).get("clock_synchronized")
+def _clock_synced_of_beat(beat: HeartbeatPayload) -> bool | None:
+    """Read clock sync from a live native Recorder beat, ignoring terminal ``stopped`` beats."""
+    if beat.recorder is None or beat.recorder.state == "stopped":
+        return None
+    return beat.recorder.clock_synchronized
 
 
 def clock_synced(heartbeats: Heartbeats) -> bool | None:

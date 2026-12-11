@@ -43,7 +43,7 @@ def _spec(name: str, service: str) -> Tier2ServiceSpec:
 
 
 WORKER = _spec("silvasonic-bats", "bats")
-RECORDER = _spec("silvasonic-recorder-mic", "recorder")
+UNHELD_SERVICE = _spec("silvasonic-auxiliary", "auxiliary")
 
 
 def _running(spec: Tier2ServiceSpec) -> dict[str, object]:
@@ -59,7 +59,7 @@ class _Evaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         self.specs = specs
         self.failed_hardware_ids = frozenset()
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         return list(self.specs)
 
 
@@ -74,12 +74,8 @@ def _no_database() -> Generator[None]:
 def _loop(specs: list[Tier2ServiceSpec], mgr: Any, **kwargs: Any) -> ReconciliationLoop:
     return ReconciliationLoop(
         mgr,
-        hardware_evaluator=_Evaluator(
-            [s for s in specs if s.labels["io.silvasonic.service"] == "recorder"]
-        ),
-        sys_evaluator=_Evaluator(
-            [s for s in specs if s.labels["io.silvasonic.service"] != "recorder"]
-        ),
+        hardware_evaluator=_Evaluator([]),
+        sys_evaluator=_Evaluator(specs),
         interval=1.0,
         **kwargs,
     )
@@ -138,23 +134,23 @@ class TestReconcilerBackoff:
         assert start.call_count == 1
         stop.assert_not_called()
 
-    async def test_a_recorder_is_never_held(self) -> None:
-        """A Recorder that ends at once starts again every cycle; its short runs are logged."""
+    async def test_a_non_worker_service_is_never_held(self) -> None:
+        """A service outside HELD_SERVICES starts every cycle; its short runs are logged."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr)
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr)
 
         with _no_database(), capture_logs() as logs:
             for _ in range(9):
                 await loop._reconcile_once()
-                assert RECORDER.name in _desired(mgr)
+                assert UNHELD_SERVICE.name in _desired(mgr)
 
         short = [e["short_runs"] for e in logs if e["event"] == "reconciler.short_run"]
         assert short == [1, 2, 4, 8]
         assert not [
             e
             for e in logs
-            if e["event"] == "reconciler.start_held" and e["container"] == RECORDER.name
+            if e["event"] == "reconciler.start_held" and e["container"] == UNHELD_SERVICE.name
         ]
 
     async def test_a_lapsed_watchdog_soon_after_the_start_is_a_short_run(self) -> None:
@@ -270,17 +266,17 @@ class _BrokenBackoff(StartBackoff):
 @pytest.mark.asyncio
 class TestBackoffFailsOpen:
     async def test_a_backoff_that_raises_starts_everything(self) -> None:
-        """Recorder and worker reach ``sync_state`` as without the backoff."""
+        """All desired specs reach ``sync_state`` as without the backoff."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr, start_backoff=_BrokenBackoff())
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr, start_backoff=_BrokenBackoff())
         health = HealthMonitor()
         loop.set_health(health)
 
         with _no_database(), capture_logs() as logs:
             await loop._reconcile_once()
 
-        assert _desired(mgr) == [RECORDER.name, WORKER.name]
+        assert _desired(mgr) == [UNHELD_SERVICE.name, WORKER.name]
         failed = [e for e in logs if e["event"] == "reconciler.start_backoff_failed"]
         assert len(failed) == 1
         assert failed[0]["log_level"] == "error"
@@ -292,7 +288,7 @@ class TestBackoffFailsOpen:
         """The logging and the health report of the step are covered too."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr)
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr)
         loop.set_health(HealthMonitor())
 
         with (
@@ -300,15 +296,15 @@ class TestBackoffFailsOpen:
             patch.object(loop, "_report_backoff", side_effect=ValueError("bad field")),
         ):
             await loop._reconcile_once()
-            assert _desired(mgr) == [RECORDER.name, WORKER.name]
+            assert _desired(mgr) == [UNHELD_SERVICE.name, WORKER.name]
             await loop._reconcile_once()  # the worker is gone at once: held, but raises
-            assert _desired(mgr) == [RECORDER.name, WORKER.name]
+            assert _desired(mgr) == [UNHELD_SERVICE.name, WORKER.name]
 
     async def test_a_backoff_that_keeps_raising_fails_no_cycle(self) -> None:
         """Not ``reconciler.cycle_failed``, and logged at 1, 2, 4 … faults in a row."""
         mgr = MagicMock()
         mgr.list_managed.return_value = []
-        loop = _loop([RECORDER, WORKER], mgr, start_backoff=_BrokenBackoff())
+        loop = _loop([UNHELD_SERVICE, WORKER], mgr, start_backoff=_BrokenBackoff())
         health = HealthMonitor()
         loop.set_health(health)
 
