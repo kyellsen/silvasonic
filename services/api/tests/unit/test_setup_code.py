@@ -192,6 +192,23 @@ class TestSetupCodeGenerationAndFile:
         )
         assert "symlink" in capsys.readouterr().err.lower()
 
+    def test_cli_ignores_invalid_unrelated_trusted_proxies_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A typo in SILVASONIC_API_TRUSTED_PROXIES must not break setup_code CLI (L-4)."""
+        target = tmp_path / "setup-bad-proxy.code"
+        monkeypatch.setenv("SILVASONIC_API_SETUP_CODE_PATH", str(target))
+        monkeypatch.setenv("SILVASONIC_API_TRUSTED_PROXIES", "bad")
+
+        with structlog.testing.capture_logs():
+            assert setup_code_cli.main([]) == setup_code_cli.EXIT_OK
+        out = capsys.readouterr().out.strip()
+        assert target.is_file()
+        assert out == target.read_text(encoding="utf-8").strip()
+
 
 @pytest.mark.unit
 class TestSecretFileFdCleanup:

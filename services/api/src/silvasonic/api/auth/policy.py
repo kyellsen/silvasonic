@@ -91,13 +91,19 @@ def authorize_principal(
     required_role: str,
     *,
     method: str = "GET",
+    scope: str | None = None,
     session_required: bool = False,
 ) -> Principal:
-    """Authorize *principal* against role, interactive-session and token scope rules (B1-F12).
+    """Authorize *principal* against role, interactive-session and token scope rules (B1-F12, A-9).
 
     Part 2 route guards call this function directly so session-only checks,
-    read-only token scope restrictions, and role ceilings are enforced in one
-    place for both HTTP routes and unit/integration tests.
+    operation/read-only token scope restrictions, and role ceilings are enforced
+    in one place for both HTTP routes and unit/integration tests.
+
+    When *scope* is provided, a token whose ``scopes`` is a list must hold
+    *scope* (replacing the default read/write method check for that operation),
+    while full-role tokens (``scopes is None``) and interactive sessions pass
+    the scope check.  Role rank is always enforced.
     """
     if session_required and principal.kind != "session":
         raise ApiError(
@@ -107,20 +113,28 @@ def authorize_principal(
         )
 
     if principal.kind == "token" and principal.scopes is not None:
-        verb = method.upper()
-        if verb in SAFE_METHODS:
-            if "read" not in principal.scopes:
+        if scope is not None:
+            if scope not in principal.scopes:
                 raise ApiError(
                     403,
                     "forbidden",
-                    "This API token lacks the required read scope.",
+                    f"This API token lacks the required {scope!r} scope.",
                 )
-        elif "write" not in principal.scopes:
-            raise ApiError(
-                403,
-                "forbidden",
-                "This API token is restricted to read-only operations.",
-            )
+        else:
+            verb = method.upper()
+            if verb in SAFE_METHODS:
+                if "read" not in principal.scopes:
+                    raise ApiError(
+                        403,
+                        "forbidden",
+                        "This API token lacks the required read scope.",
+                    )
+            elif "write" not in principal.scopes:
+                raise ApiError(
+                    403,
+                    "forbidden",
+                    "This API token is restricted to read-only operations.",
+                )
 
     if not role_allows(principal.role, required_role):
         raise ApiError(

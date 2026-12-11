@@ -5,6 +5,7 @@ import sys
 from collections.abc import Callable
 
 import uvicorn
+from pydantic import ValidationError
 from silvasonic.api.app import create_app
 from silvasonic.api.settings import ApiSettings
 
@@ -43,17 +44,37 @@ class StationServer(uvicorn.Server):
         await super().shutdown(sockets)
 
 
+def _format_settings_error(exc: ValidationError) -> str:
+    """Format a startup configuration error naming the SILVASONIC_* setting without a traceback."""
+    parts: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        env_name = f"SILVASONIC_{loc}" if loc and not loc.startswith("SILVASONIC_") else loc
+        msg = str(err.get("msg", "invalid value"))
+        if env_name and env_name not in msg:
+            parts.append(f"{env_name}: {msg}")
+        else:
+            parts.append(msg)
+    return "; ".join(parts) or str(exc)
+
+
 def main() -> None:
     """Serve the API on ``SILVASONIC_API_PORT`` until SIGTERM."""
-    settings = ApiSettings()
+    try:
+        settings = ApiSettings()
+    except ValidationError as exc:
+        print(f"Invalid API configuration: {_format_settings_error(exc)}", file=sys.stderr)
+        sys.exit(STARTUP_FAILURE)
     app = create_app(settings)
     config = uvicorn.Config(
         app,
         host="0.0.0.0",  # inside the container; compose binds the host side
         port=settings.API_PORT,
         log_level="info",
-        proxy_headers=True,
-        forwarded_allow_ips="*",
+        # Trusted-proxy resolution lives in silvasonic.api.auth.middleware
+        # (SILVASONIC_API_TRUSTED_PROXIES), so Uvicorn preserves the direct TCP
+        # peer and transport scheme instead of rewriting them unconditionally.
+        proxy_headers=False,
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
     server = StationServer(config, before_shutdown=app.state.log_hub.end_streams)
