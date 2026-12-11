@@ -7,13 +7,16 @@ Verifies:
 - Concurrency cancels only superseded pull-request runs and keeps nightly and
   tag runs safe from pushes.
 - Least-privilege permissions (``statuses: read`` on ``ci`` only).
-- ``scripts/ci_tier.py`` runs before every heavy step, with heavy steps and
-  ``just ci`` strictly gated on ``full``, ``just check`` strictly on ``fast``,
-  and ``just check --static`` strictly on ``docs``.
+- Every step of ``ci`` is gated on ``steps.tier.outputs.tier`` except an
+  explicit allow-list of lightweight setup steps; ``scripts/ci_tier.py`` runs
+  exact and alone before any heavy step; ``just ci`` runs only under ``full``,
+  ``just check`` only under ``fast``, and ``just check --static`` only under
+  ``docs``.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,8 @@ import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CI_WORKFLOW = _ROOT / ".github" / "workflows" / "ci.yml"
+
+_UNGATED_CI_ALLOWLIST = frozenset({"Checkout repository", "Select CI tier", "Setup uv"})
 
 _HEAVY_STEPS = (
     "Install system tools",
@@ -35,6 +40,11 @@ _HEAVY_STEPS = (
     "Pull the e2e browser image",
     "Run Full Pipeline",
 )
+
+_JUST_CI_RE = re.compile(r"\bjust\s+ci\b")
+_JUST_CHECK_FAST_RE = re.compile(r"\bjust\s+check\b(?!\s+--static\b)")
+_JUST_CHECK_STATIC_RE = re.compile(r"\bjust\s+check\s+--static\b")
+_HEAVY_CMD_RE = re.compile(r"\b(podman|pull_images\.py|just\s+setup|just\s+build)\b")
 
 
 def _load_ci() -> dict[Any, Any]:
@@ -80,12 +90,11 @@ class TestCiWorkflowTiers:
 
     def test_concurrency_cancels_only_pull_requests_and_protects_nightly_and_tags(self) -> None:
         concurrency = _load_ci()["concurrency"]
-        group = str(concurrency["group"])
-        cancel = str(concurrency["cancel-in-progress"])
 
-        assert "github.ref" in group
-        assert "schedule" in group
-        assert cancel == "${{ github.event_name == 'pull_request' }}"
+        assert concurrency["group"] == (
+            "ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}"
+        )
+        assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
     def test_permissions_grant_statuses_read_only_to_ci_job(self) -> None:
         workflow = _load_ci()
@@ -98,7 +107,7 @@ class TestCiWorkflowTiers:
         assert workflow["jobs"]["changes"]["permissions"] == {"contents": "read"}
         assert workflow["jobs"]["web"].get("permissions") in (None, {"contents": "read"})
 
-    def test_ci_tier_script_runs_before_every_heavy_step_with_fork_safe_comment(self) -> None:
+    def test_every_ci_step_is_gated_on_tier_except_lightweight_allowlist(self) -> None:
         raw_text = _CI_WORKFLOW.read_text(encoding="utf-8")
         steps: list[dict[str, Any]] = _load_ci()["jobs"]["ci"]["steps"]
 
@@ -111,33 +120,87 @@ class TestCiWorkflowTiers:
         tier_idx = tier_indices[0]
         tier_step = steps[tier_idx]
 
+        assert tier_step["name"] == "Select CI tier"
         assert tier_step["id"] == "tier"
         assert "if" not in tier_step
-        assert tier_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-        assert tier_step["env"]["DOCS_ONLY"] == "${{ needs.changes.outputs.docs_only }}"
-        assert tier_step["env"]["GH_TOKEN"] == "${{ github.token }}"
+        assert _run_lines(tier_step) == ["python3 scripts/ci_tier.py"]
+        assert tier_step["env"] == {
+            "DOCS_ONLY": "${{ needs.changes.outputs.docs_only }}",
+            "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+            "GH_TOKEN": "${{ github.token }}",
+        }
 
-        by_name = {step["name"]: (idx, step) for idx, step in enumerate(steps) if "name" in step}
+        non_full_gates = {
+            "Setup just (docs and fast tiers)": "steps.tier.outputs.tier != 'full'",
+            "Run Docs-Only Checks": "steps.tier.outputs.tier == 'docs'",
+            "Run Fast Checks": "steps.tier.outputs.tier == 'fast'",
+        }
+
+        for idx, step in enumerate(steps):
+            name = step.get("name", f"<unnamed step {idx}>")
+            if name in _UNGATED_CI_ALLOWLIST:
+                assert "if" not in step, f"{name} unexpectedly gated"
+                if name == "Checkout repository":
+                    assert str(step.get("uses", "")).startswith("actions/checkout@")
+                    assert "run" not in step
+                elif name == "Setup uv":
+                    assert str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+                    assert "run" not in step
+                continue
+
+            assert idx > tier_idx, f"{name} must not run before Select CI tier"
+            expected_if = non_full_gates.get(name, "steps.tier.outputs.tier == 'full'")
+            assert step.get("if") == expected_if, f"{name} has wrong tier gate: {step.get('if')!r}"
+
+        step_names = {step.get("name") for step in steps}
         for heavy_name in _HEAVY_STEPS:
-            assert heavy_name in by_name, f"missing expected heavy step: {heavy_name}"
-            heavy_idx, heavy_step = by_name[heavy_name]
-            assert tier_idx < heavy_idx, f"{heavy_name} must run after scripts/ci_tier.py"
-            assert heavy_step.get("if") == "steps.tier.outputs.tier == 'full'"
+            assert heavy_name in step_names, f"missing expected heavy step: {heavy_name}"
 
         assert "write access" in raw_text.lower()
 
-    def test_just_ci_runs_only_under_full_and_just_check_only_under_fast(self) -> None:
+    def test_tier_steps_run_exact_commands_and_keep_just_ci_and_just_check_isolated(self) -> None:
         steps: list[dict[str, Any]] = _load_ci()["jobs"]["ci"]["steps"]
+        by_name = {step["name"]: step for step in steps if "name" in step}
 
-        ci_steps = [step for step in steps if "just ci" in _run_lines(step)]
-        fast_check_steps = [step for step in steps if "just check" in _run_lines(step)]
-        docs_check_steps = [step for step in steps if "just check --static" in _run_lines(step)]
+        assert _run_lines(by_name["Run Docs-Only Checks"]) == [
+            "uv sync --locked",
+            "just install-hooks",
+            "just check --static",
+            "NO_MKDOCS_2_WARNING=1 uv run mkdocs build --strict -d /tmp/silvasonic-mkdocs-ci",
+        ]
+        assert _run_lines(by_name["Run Fast Checks"]) == [
+            "uv sync --locked",
+            "just install-hooks",
+            "just check",
+        ]
+        assert _run_lines(by_name["Run Full Pipeline"]) == ["just ci"]
 
-        assert len(ci_steps) == 1
+        ci_steps = [
+            step for step in steps if any(_JUST_CI_RE.search(line) for line in _run_lines(step))
+        ]
+        fast_check_steps = [
+            step
+            for step in steps
+            if any(_JUST_CHECK_FAST_RE.search(line) for line in _run_lines(step))
+        ]
+        docs_check_steps = [
+            step
+            for step in steps
+            if any(_JUST_CHECK_STATIC_RE.search(line) for line in _run_lines(step))
+        ]
+        heavy_cmd_steps = [
+            step for step in steps if any(_HEAVY_CMD_RE.search(line) for line in _run_lines(step))
+        ]
+
+        assert [s["name"] for s in ci_steps] == ["Run Full Pipeline"]
         assert ci_steps[0].get("if") == "steps.tier.outputs.tier == 'full'"
 
-        assert len(fast_check_steps) == 1
+        assert [s["name"] for s in fast_check_steps] == ["Run Fast Checks"]
         assert fast_check_steps[0].get("if") == "steps.tier.outputs.tier == 'fast'"
 
-        assert len(docs_check_steps) == 1
+        assert [s["name"] for s in docs_check_steps] == ["Run Docs-Only Checks"]
         assert docs_check_steps[0].get("if") == "steps.tier.outputs.tier == 'docs'"
+
+        assert heavy_cmd_steps
+        for step in heavy_cmd_steps:
+            assert step.get("if") == "steps.tier.outputs.tier == 'full'", step.get("name")
