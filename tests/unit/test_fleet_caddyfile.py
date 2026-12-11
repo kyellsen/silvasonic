@@ -64,6 +64,36 @@ def _site_block_lines(active: list[str]) -> tuple[str, list[str]]:
     return site_blocks[0]
 
 
+def _extract_handle_blocks(site_lines: list[str]) -> dict[str, list[str]]:
+    """Extract top-level ``handle`` blocks inside the public site block."""
+    handles: dict[str, list[str]] = {}
+    current_header: str | None = None
+    body: list[str] = []
+    depth = 0
+    for line in site_lines:
+        opens = line.count("{")
+        closes = line.count("}")
+        if depth == 0:
+            if line.startswith("handle") and line.endswith("{"):
+                header = line.removesuffix("{").strip()
+                assert header not in handles, f"Duplicate handle block {header!r}"
+                current_header = header
+                body = []
+                depth = opens - closes
+            else:
+                depth += opens - closes
+        else:
+            depth += opens - closes
+            if depth == 0:
+                if current_header is not None:
+                    handles[current_header] = body
+                    current_header = None
+            elif current_header is not None:
+                body.append(line)
+    assert depth == 0, "Unbalanced braces inside public site block"
+    return handles
+
+
 def _public_route_paths() -> set[str]:
     """Every path mounted on the public listener, read from OpenAPI (FastAPI 0.165)."""
     app = FastAPI()
@@ -103,6 +133,7 @@ class TestFleetCaddyfile:
     def test_public_site_block_proxies_only_public_listener_paths_and_returns_404_elsewhere(
         self,
     ) -> None:
+        public_port = FleetServerSettings().PORT
         active = _strip_comments(_CADDYFILE.read_text(encoding="utf-8"))
         _, site_lines = _site_block_lines(active)
 
@@ -111,8 +142,18 @@ class TestFleetCaddyfile:
         allowed_paths = set(matchers[0].removeprefix("@station path ").split())
         assert allowed_paths == _public_route_paths()
 
-        assert "max_size 256KiB" in site_lines
-        assert "respond 404" in site_lines
+        handles = _extract_handle_blocks(site_lines)
+        assert set(handles) == {"handle @station", "handle"}
+
+        station_block = handles["handle @station"]
+        assert "max_size 256KiB" in station_block
+        assert f"reverse_proxy 127.0.0.1:{public_port}" in station_block
+        assert all(not line.startswith("respond ") for line in station_block)
+
+        fallback_block = handles["handle"]
+        assert fallback_block == ["respond 404"]
+        assert all("reverse_proxy" not in line for line in fallback_block)
+        assert all("basic_auth" not in line for line in fallback_block)
 
         global_text = "\n".join(active)
         for directive in ("read_header ", "read_body ", "idle "):
