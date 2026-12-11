@@ -628,3 +628,61 @@ class TestReconcilerNeverCallsPodmanForRecorder:
 
         mgr.sync_state.assert_called_once_with([worker_spec], [running_worker])
         mgr.stop_and_remove.assert_not_called()
+
+    async def test_legacy_recorder_container_logs_warning_once_on_change(
+        self, tmp_path: Path
+    ) -> None:
+        """Ignoring a legacy Recorder container logs a warning once on change (L3)."""
+        config_dir = tmp_path / "config" / "recorder"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        legacy_recorder = {
+            "name": "silvasonic-recorder-legacy",
+            "status": "running",
+            "labels": {
+                "io.silvasonic.service": "recorder",
+                "io.silvasonic.device_id": INSTANCE_A,
+            },
+        }
+        mgr = MagicMock()
+        mgr.list_managed.return_value = [legacy_recorder]
+        mgr.sync_state.return_value = set()
+
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([]),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+            redis_url=None,
+        )
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+            capture_logs() as logs,
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+            await loop._reconcile_once()
+
+            mgr.list_managed.return_value = []
+            await loop._reconcile_once()
+
+        warn_events = [
+            e for e in logs if e["event"] == "reconciler.legacy_recorder_containers_ignored"
+        ]
+        assert len(warn_events) == 1
+        assert warn_events[0]["containers"] == ["silvasonic-recorder-legacy"]
+        gone_events = [
+            e for e in logs if e["event"] == "reconciler.legacy_recorder_containers_gone"
+        ]
+        assert len(gone_events) == 1
