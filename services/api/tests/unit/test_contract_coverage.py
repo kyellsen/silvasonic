@@ -27,6 +27,16 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
     {
         ("GET", "/info"),
         ("GET", "/health"),
+        ("POST", "/setup"),
+        ("POST", "/auth/login"),
+        ("POST", "/auth/logout"),
+        ("GET", "/auth/session"),
+        ("GET", "/auth/sessions"),
+        ("DELETE", "/auth/sessions/{session_id}"),
+        ("PUT", "/auth/password"),
+        ("GET", "/auth/tokens"),
+        ("POST", "/auth/tokens"),
+        ("DELETE", "/auth/tokens/{token_id}"),
         ("GET", "/station"),
         ("GET", "/station/status"),
         ("PATCH", "/station"),
@@ -78,16 +88,6 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
 #: ``x-maturity: core`` operations the service does not implement yet.
 CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
     {
-        ("POST", "/setup"),
-        ("POST", "/auth/login"),
-        ("POST", "/auth/logout"),
-        ("GET", "/auth/session"),
-        ("GET", "/auth/sessions"),
-        ("DELETE", "/auth/sessions/{session_id}"),
-        ("PUT", "/auth/password"),
-        ("GET", "/auth/tokens"),
-        ("POST", "/auth/tokens"),
-        ("DELETE", "/auth/tokens/{token_id}"),
         ("GET", "/users"),
         ("POST", "/users"),
         ("GET", "/users/{user_id}"),

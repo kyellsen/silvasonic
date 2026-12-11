@@ -12,6 +12,7 @@ that it is UTF-8.
 """
 
 import re
+import secrets
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,14 @@ import httpx
 import pytest
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
+from silvasonic.api.app import create_app
+from silvasonic.api.auth.middleware import CSRF_HEADER, HTTP_SESSION_COOKIE_NAME
+from silvasonic.api.auth.setup import create_setup_code_file
+from silvasonic.api.auth.tokens import issue_fleet_agent_token
+from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.models import SettingsSection
+from silvasonic.core.database.session import create_station_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._factories import (
     T0,
@@ -97,12 +105,6 @@ def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
     operation = contract["paths"][_match_path(contract, path)][response.request.method.lower()]
     responses = operation["responses"]
     declared = _resolve(contract, responses.get(str(response.status_code), responses["default"]))
-    media_type = response.headers["content-type"].split(";")[0]
-    key = _declared_media_type(declared["content"], media_type)
-    assert key is not None, (
-        f"{response.request.url}: {response.status_code} as {media_type}, "
-        f"contract has {list(declared['content'])}"
-    )
     assert response.headers.get("x-request-id")
     for header, spec in declared.get("headers", {}).items():
         if header == "Content-Range" and response.status_code != 206:
@@ -111,6 +113,15 @@ def assert_conforms(contract: dict[str, Any], response: httpx.Response) -> None:
         const = _resolve(contract, spec).get("schema", {}).get("const")
         if const is not None:
             assert response.headers[header] == const, f"{response.request.url}: {header}"
+    if "content" not in declared:
+        assert response.content == b"", f"{response.request.url}: unexpected body on empty response"
+        return
+    media_type = response.headers["content-type"].split(";")[0]
+    key = _declared_media_type(declared["content"], media_type)
+    assert key is not None, (
+        f"{response.request.url}: {response.status_code} as {media_type}, "
+        f"contract has {list(declared['content'])}"
+    )
 
     schema = declared["content"][key]["schema"]
     if schema.get("format") == "binary":
@@ -376,3 +387,166 @@ class TestContract:
             response = await client.request(method, PREFIX + path)
             assert response.status_code in (404, 405), (method, path)
             assert response.json()["code"] != "module_unavailable", (method, path)
+
+    async def test_setup_and_auth_operations_conform(
+        self, tmp_path: Path, contract: dict[str, Any]
+    ) -> None:
+        """All 10 setup and auth operations conform to docs/api/openapi.yaml."""
+        db_path = tmp_path / "auth-contract.db"
+        writer = create_station_engine(db_path)
+        async with writer.connect() as conn:
+            await conn.exec_driver_sql("SELECT 1")
+        reader = create_station_engine(db_path, read_only=True)
+        writers = async_sessionmaker(writer, class_=AsyncSession, expire_on_commit=False)
+        code_path = tmp_path / "setup.code"
+        setup_code = create_setup_code_file(code_path)
+        pw1 = f"contract-a-{secrets.token_hex(12)}"
+        pw2 = f"contract-b-{secrets.token_hex(12)}"
+        csrf = {CSRF_HEADER: "1"}
+        try:
+            await issue_fleet_agent_token(writers, tmp_path / "fleet.token")
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path, API_SETUP_CODE_PATH=code_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as http:
+                # 1. POST /setup (401 + 201 + 409)
+                r_bad_setup = await http.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ",
+                        "admin": {"username": "owner", "password": pw1},
+                        "station": {"name": "Contract Station"},
+                    },
+                    headers=csrf,
+                )
+                assert r_bad_setup.status_code == 401
+                assert_conforms(contract, r_bad_setup)
+
+                r_setup = await http.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": setup_code,
+                        "admin": {"username": "owner", "password": pw1},
+                        "station": {"name": "Contract Station"},
+                    },
+                    headers=csrf,
+                )
+                assert r_setup.status_code == 201
+                assert_conforms(contract, r_setup)
+                s1_id = r_setup.json()["id"]
+
+                r_dup_setup = await http.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": setup_code,
+                        "admin": {"username": "owner", "password": pw1},
+                        "station": {"name": "Contract Station"},
+                    },
+                    headers=csrf,
+                )
+                assert r_dup_setup.status_code == 409
+                assert_conforms(contract, r_dup_setup)
+
+                # 2. POST /auth/login (401 + 200)
+                http.cookies.clear()
+                r_bad_login = await http.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "owner", "password": f"bad-{secrets.token_hex(8)}"},
+                    headers=csrf,
+                )
+                assert r_bad_login.status_code == 401
+                assert_conforms(contract, r_bad_login)
+
+                r_login = await http.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "owner", "password": pw1},
+                    headers=csrf,
+                )
+                assert r_login.status_code == 200
+                assert_conforms(contract, r_login)
+                session_cookie = r_login.cookies[HTTP_SESSION_COOKIE_NAME]
+                auth_cookie = {"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={session_cookie}"}
+                auth_csrf = {**csrf, **auth_cookie}
+
+                # 3. GET /auth/session (401 + 200)
+                http.cookies.clear()
+                r_unauth = await http.get(f"{PREFIX}/auth/session")
+                assert r_unauth.status_code == 401
+                assert_conforms(contract, r_unauth)
+
+                r_session = await http.get(f"{PREFIX}/auth/session", headers=auth_cookie)
+                assert r_session.status_code == 200
+                assert_conforms(contract, r_session)
+
+                # 4. GET /auth/sessions (200)
+                r_sessions = await http.get(f"{PREFIX}/auth/sessions", headers=auth_cookie)
+                assert r_sessions.status_code == 200
+                assert_conforms(contract, r_sessions)
+
+                # 5. POST /auth/tokens, GET /auth/tokens (me & all), DELETE /auth/tokens/{id}
+                r_tok = await http.post(
+                    f"{PREFIX}/auth/tokens",
+                    json={"name": "contract-cli", "role": "admin", "scopes": ["read"]},
+                    headers=auth_csrf,
+                )
+                assert r_tok.status_code == 201
+                assert_conforms(contract, r_tok)
+                tok_id = r_tok.json()["id"]
+
+                for params in ({}, {"owner": "all"}):
+                    r_toks = await http.get(
+                        f"{PREFIX}/auth/tokens", params=params, headers=auth_cookie
+                    )
+                    assert r_toks.status_code == 200
+                    assert_conforms(contract, r_toks)
+
+                r_del_tok = await http.delete(f"{PREFIX}/auth/tokens/{tok_id}", headers=auth_csrf)
+                assert r_del_tok.status_code == 204
+                assert_conforms(contract, r_del_tok)
+
+                r_del_tok_404 = await http.delete(
+                    f"{PREFIX}/auth/tokens/{UNKNOWN}", headers=auth_csrf
+                )
+                assert r_del_tok_404.status_code == 404
+                assert_conforms(contract, r_del_tok_404)
+
+                # 6. DELETE /auth/sessions/{id} (204 + 404)
+                r_del_s1 = await http.delete(f"{PREFIX}/auth/sessions/{s1_id}", headers=auth_csrf)
+                assert r_del_s1.status_code == 204
+                assert_conforms(contract, r_del_s1)
+
+                r_del_s_404 = await http.delete(
+                    f"{PREFIX}/auth/sessions/{UNKNOWN}", headers=auth_csrf
+                )
+                assert r_del_s_404.status_code == 404
+                assert_conforms(contract, r_del_s_404)
+
+                # 7. PUT /auth/password (401 + 204)
+                r_pw_401 = await http.put(
+                    f"{PREFIX}/auth/password",
+                    json={"current_password": f"bad-{secrets.token_hex(8)}", "new_password": pw2},
+                    headers=auth_csrf,
+                )
+                assert r_pw_401.status_code == 401
+                assert_conforms(contract, r_pw_401)
+
+                r_pw = await http.put(
+                    f"{PREFIX}/auth/password",
+                    json={"current_password": pw1, "new_password": pw2},
+                    headers=auth_csrf,
+                )
+                assert r_pw.status_code == 204
+                assert_conforms(contract, r_pw)
+
+                # 8. POST /auth/logout (204)
+                r_logout = await http.post(f"{PREFIX}/auth/logout", headers=auth_csrf)
+                assert r_logout.status_code == 204
+                assert_conforms(contract, r_logout)
+        finally:
+            await reader.dispose()
+            await writer.dispose()
