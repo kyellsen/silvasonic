@@ -5822,3 +5822,130 @@ fn rev1_f1_binary_rescue_failed_sync_counts_and_skips_after_config_restore() {
         "Finding 1: fresh process restart must promote orphan into data/processed/"
     );
 }
+
+#[test]
+fn rev1_f6_failed_journal_append_during_sigterm_drain_emits_error_log() {
+    use silvasonic_recorder::durable::init_workspace;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    let block_file = tmp.path().join("sync.block");
+    let entered_file = tmp.path().join("sync.entered");
+    let stdout_log = tmp.path().join("stdout.jsonl");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000RV16";
+    let serial = "00000000RV16";
+    let ws_name = "rev1-f6-journal-log";
+    let ws = data_root.join("recorder").join(ws_name);
+    init_workspace(&ws).unwrap();
+    create_fake_usb_card(&sysfs, 0, "1-7.6", "0869", "0389", Some(serial));
+
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 10.0);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    // Block seg 0's mover fsync so promotion + journal append happen during the SIGTERM drain.
+    fs::write(&block_file, "hold").unwrap();
+
+    let stdout_file = fs::File::create(&stdout_log).unwrap();
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_SYNC_BLOCK_FILE", &block_file)
+            .env("SILVASONIC_RECORDER_TEST_SYNC_ENTERED_FILE", &entered_file)
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for rev1 Finding 6"),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        entered_file.exists()
+            && d.meta["recording"]["awaiting_promotion"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+    });
+
+    // Make `journal/` read-only so journal appends during the SIGTERM drain fail with EACCES.
+    struct ChmodGuard(PathBuf);
+    impl Drop for ChmodGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let journal_dir = ws.join("journal");
+    fs::create_dir_all(&journal_dir).unwrap();
+    fs::set_permissions(&journal_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let _chmod_guard = ChmodGuard(journal_dir.clone());
+
+    proc1.send_sigterm();
+    // Wait until the pipeline session has entered `drain_all_workspaces_until` on SIGTERM
+    // while `silva-mover-raw` is still held on `block_file`, then release the mover so
+    // the failing journal append executes inside the SIGTERM exit drain.
+    thread::sleep(Duration::from_millis(300));
+    let _ = fs::remove_file(&block_file);
+
+    let exit1 = proc1
+        .wait_with_timeout(Duration::from_secs(6))
+        .expect("Finding 6: clean SIGTERM exit");
+    assert_eq!(exit1.code(), Some(0));
+
+    let promoted: Vec<String> = fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !promoted.is_empty(),
+        "Finding 6: at least seg 0 must promote during SIGTERM drain"
+    );
+
+    let logs = fs::read_to_string(&stdout_log).unwrap();
+    let error_events: Vec<serde_json::Value> = logs
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["level"] == "error")
+        .collect();
+    let failed_events: Vec<&serde_json::Value> = error_events
+        .iter()
+        .filter(|v| v["event"] == "journal.append_failed")
+        .collect();
+    assert!(
+        !error_events.is_empty(),
+        "Finding 6: failing journal append during SIGTERM drain was completely silent (promoted={promoted:?}, logs={logs})"
+    );
+    assert_eq!(
+        failed_events.len(),
+        promoted.len(),
+        "Finding 6: each failing journal append during SIGTERM drain must log `journal.append_failed` once (promoted={promoted:?}, failed_events={failed_events:#?}, logs={logs})"
+    );
+    for seg_file in &promoted {
+        let stem = seg_file.strip_suffix(".flac").unwrap();
+        assert_eq!(
+            failed_events
+                .iter()
+                .filter(|v| v["segment"].as_str() == Some(stem))
+                .count(),
+            1,
+            "Finding 6: expected exactly one `journal.append_failed` log for {stem}, got {failed_events:#?}"
+        );
+    }
+}
