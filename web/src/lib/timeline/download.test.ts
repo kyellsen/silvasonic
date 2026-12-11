@@ -23,22 +23,16 @@ describe("MediaDownloader", () => {
     const { runner, calls } = controlledRunner();
     const downloader = new MediaDownloader(runner);
 
-    const pending = downloader.start("raw", "/api/v1/recordings/r1/audio?stream=raw", {
-      id: "r1",
-      fallbackName: "2026-12-05T17-38-44Z_raw.wav",
-    });
+    const pending = downloader.start("raw", "/api/v1/recordings/r1/audio?stream=raw");
     expect(downloader.busy).toBe(true);
     expect(downloader.isBusy("raw")).toBe(true);
     expect(downloader.isBusy("processed")).toBe(false);
 
     // Concurrent activation on another stream does not start a second request.
-    await downloader.start("processed", "/api/v1/recordings/r1/audio?stream=processed", {
-      id: "r1",
-      fallbackName: "2026-12-05T17-38-44Z_processed.wav",
-    });
+    await downloader.start("processed", "/api/v1/recordings/r1/audio?stream=processed");
     expect(runner).toHaveBeenCalledTimes(1);
 
-    calls[0]?.resolve({ kind: "ok", filename: "2026-12-05T17-38-44Z_raw.wav" });
+    calls[0]?.resolve({ kind: "ok" });
     await pending;
     expect(downloader.busy).toBe(false);
     expect(downloader.error).toBeNull();
@@ -48,10 +42,7 @@ describe("MediaDownloader", () => {
     const { runner, calls } = controlledRunner();
     const downloader = new MediaDownloader(runner);
 
-    const first = downloader.start("clip", "/api/v1/detections/d1/clip", {
-      id: "d1",
-      fallbackName: "clip.wav",
-    });
+    const first = downloader.start("clip", "/api/v1/detections/d1/clip");
     calls[0]?.resolve({
       kind: "problem",
       problem: {
@@ -66,10 +57,7 @@ describe("MediaDownloader", () => {
     await first;
     expect(downloader.error).toBe("The station does not have this.");
 
-    const second = downloader.start("clip", "/api/v1/detections/d1/clip", {
-      id: "d1",
-      fallbackName: "clip.wav",
-    });
+    const second = downloader.start("clip", "/api/v1/detections/d1/clip");
     expect(downloader.error).toBeNull();
     calls[1]?.resolve({ kind: "unreachable" });
     await second;
@@ -80,10 +68,7 @@ describe("MediaDownloader", () => {
     const { runner, calls } = controlledRunner();
     const downloader = new MediaDownloader(runner);
 
-    const pending = downloader.start("raw", "/api/v1/recordings/r1/audio?stream=raw", {
-      id: "r1",
-      fallbackName: "raw.wav",
-    });
+    const pending = downloader.start("raw", "/api/v1/recordings/r1/audio?stream=raw");
     downloader.reset();
     expect(calls[0]?.signal?.aborted).toBe(true);
     expect(downloader.busy).toBe(false);
