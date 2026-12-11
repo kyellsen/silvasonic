@@ -1,16 +1,19 @@
-"""Silvasonic Fleet-Agent — reports the station's status to a fleet server (ADR-0047).
+"""Silvasonic Fleet-Agent — reports the station's status to a fleet server (ADR-0047, ADR-0042).
 
-An optional Tier 1 service (compose profile ``fleet``).  Once a minute it
-reads the Station API, wraps what it read into one report and posts it to
-the fleet server with the station token.  It has no database access, no
-mount and no Podman socket, so nothing it does can reach recording.
+An optional Tier 1 service (native ``silvasonic-fleet-agent.service`` or compose
+profile ``fleet``).  Once a minute it reads the Station API, wraps what it read
+into one report and posts it to the fleet server with the station token loaded
+from ``LoadCredential=fleet-token`` (or ``SILVASONIC_FLEET_TOKEN``).  It has no
+database access, no recordings mount and no listening TCP port when
+``SILVASONIC_HEALTH_HTTP_ENABLED=false``, so nothing it does can reach recording.
 
-Inherits the ``SilvaService`` lifecycle: structured logging, the health
-endpoint, Redis heartbeats and graceful shutdown.  The health endpoint
-stays ``ok`` while the fleet server is unreachable: the agent is working
-as it should, and the station has nothing to repair.  With an address or
-a token that does not do, the service stays up, says so once in the log
-and in its health, and sends nothing.
+Inherits the ``SilvaService`` lifecycle: structured JSON logging, atomic
+``status.json`` heartbeats, systemd ``sd_notify`` readiness/watchdog/stopping
+notifications, optional legacy HTTP health/Redis, and graceful shutdown.  Health
+stays ``ok`` while the fleet server is unreachable: the agent is working as it
+should, and the station has nothing to repair.  With an address or a token that
+does not do, the service stays up in degraded state, says so once in the log and
+in ``status.json``, and sends nothing.
 """
 
 import asyncio
@@ -61,6 +64,14 @@ class FleetAgentService(SilvaService):
             heartbeat_interval=service.HEARTBEAT_INTERVAL_S,
         )
         self._agent: Agent | None = None
+        if self._settings is None:
+            # Record degraded config before _setup() writes the initial status.json and READY=1.
+            self.health.update_status(
+                "fleet",
+                False,
+                f"not configured: {self._refused}",
+                required=False,
+            )
 
     async def _sleep(self, seconds: float) -> None:
         """Wait ``seconds`` or until shutdown, touching the watchdog meanwhile."""
@@ -87,7 +98,9 @@ class FleetAgentService(SilvaService):
             return
         async with (
             httpx.AsyncClient(
-                base_url=settings.STATION_API_URL, timeout=STATION_API_TIMEOUT_S
+                base_url=settings.STATION_API_URL,
+                timeout=STATION_API_TIMEOUT_S,
+                trust_env=False,
             ) as station_api,
             httpx.AsyncClient(base_url=settings.URL, timeout=FLEET_TIMEOUT_S) as fleet,
         ):

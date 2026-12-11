@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -183,7 +184,10 @@ class TestNotConfigured:
         monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
 
         service = FleetAgentService()
-        await service._setup()
+        mock_rc = MagicMock()
+        mock_rc.collect.return_value = {}
+        with patch("silvasonic.core.service_context.ResourceCollector", return_value=mock_rc):
+            await service._setup()
         try:
             status_path = runtime_dir / "fleet-agent" / "status.json"
             assert status_path.is_file()

@@ -1,14 +1,23 @@
-"""Settings of the Fleet-Agent, from ``SILVASONIC_FLEET_*`` variables (ADR-0047 §2.2).
+"""Settings of the Fleet-Agent, from systemd credentials and env vars (ADR-0047, ADR-0042).
 
-A station without a fleet does not run the service at all (compose profile
-``fleet``).  Where it runs with an address or a token that does not do,
-it stays up and does nothing but say so (:func:`load_settings`): a
-container that exits would be restarted without pause.  Neither is read
-again while it runs.
+On native systemd units, the fleet station token (``sft_…``) is delivered via
+``LoadCredential=fleet-token`` (``<CREDENTIALS_DIRECTORY>/fleet-token``),
+falling back to ``SILVASONIC_FLEET_TOKEN`` for container tests and local
+development (Ruling E-4, E-5).  Where the service runs with an address or a
+token that does not do, it stays up in degraded state and says so in
+``status.json`` (:func:`load_settings`) instead of crash-looping.  Neither is
+read again while it runs.
 """
 
+from __future__ import annotations
+
+import contextlib
 import ipaddress
+import os
+import stat
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -19,10 +28,100 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticCustomError
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 #: The prefix every station token carries; another one is a token of something else.
 TOKEN_PREFIX = "sft_"
+
+#: Environment variable set by systemd when ``LoadCredential=`` is active.
+CREDENTIALS_DIR_ENV = "CREDENTIALS_DIRECTORY"
+
+#: Credential filename under ``CREDENTIALS_DIRECTORY`` carrying the ``sft_`` fleet token.
+FLEET_TOKEN_CREDENTIAL_NAME = "fleet-token"
+
+#: Maximum bytes read from the systemd credential file.
+MAX_CREDENTIAL_BYTES = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class _CredentialLoadError:
+    """Internal marker for a failed credential-file read, carrying only a redacted reason."""
+
+    reason: str
+
+
+def _read_credential_token() -> str | _CredentialLoadError | None:
+    """Read ``<CREDENTIALS_DIRECTORY>/fleet-token`` safely, or ``None`` if absent.
+
+    Returns:
+        The stripped token string when the credential file exists and is valid
+        UTF-8, ``None`` when ``CREDENTIALS_DIRECTORY`` is unset/blank or the
+        file does not exist (allowing fallback to ``SILVASONIC_FLEET_TOKEN``),
+        or a :class:`_CredentialLoadError` carrying a redacted reason when the
+        credential exists or cannot be accessed safely.
+    """
+    cred_dir = os.environ.get(CREDENTIALS_DIR_ENV, "").strip()
+    if not cred_dir:
+        return None
+
+    cred_file = Path(cred_dir) / FLEET_TOKEN_CREDENTIAL_NAME
+    cred_label = f"{CREDENTIALS_DIR_ENV}/{FLEET_TOKEN_CREDENTIAL_NAME}"
+    fd: int | None = None
+    try:
+        fd = os.open(cred_file, os.O_RDONLY | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return _CredentialLoadError(f"credential at {cred_label} is not a regular file")
+        if info.st_size > MAX_CREDENTIAL_BYTES:
+            return _CredentialLoadError(f"credential at {cred_label} exceeds maximum size")
+        chunks: list[bytes] = []
+        remaining = MAX_CREDENTIAL_BYTES
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if remaining == 0 and os.read(fd, 1):
+            return _CredentialLoadError(f"credential at {cred_label} exceeds maximum size")
+    except FileNotFoundError:
+        if cred_file.is_symlink():
+            return _CredentialLoadError(f"cannot read {cred_label}: broken symlink")
+        return None
+    except OSError as exc:
+        return _CredentialLoadError(f"cannot read {cred_label}: {exc.__class__.__name__}")
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    try:
+        token = b"".join(chunks).decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return _CredentialLoadError(f"credential at {cred_label} is not valid UTF-8")
+
+    if not token:
+        return _CredentialLoadError(f"credential at {cred_label} is empty")
+    return token
+
+
+class _FleetCredentialSettingsSource(PydanticBaseSettingsSource):
+    """Settings source reading ``TOKEN`` from ``CREDENTIALS_DIRECTORY/fleet-token``."""
+
+    def get_field_value(
+        self, field: FieldInfo, field_name: str
+    ) -> tuple[Any, str, bool]:  # pragma: no cover - unused by __call__
+        """Required abstract method; values are supplied directly by :meth:`__call__`."""
+        return None, field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        """Return ``{"TOKEN": ...}`` when the credential file is present or broken."""
+        loaded = _read_credential_token()
+        if loaded is None:
+            return {}
+        return {"TOKEN": loaded}
 
 
 def is_local_host(host: str) -> bool:
@@ -86,6 +185,24 @@ class FleetAgentSettings(ServiceSettings):
     #: Unset, the agent omits ``Authorization`` on Station API requests.
     STATION_TOKEN_PATH: Path | None = None
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Read ``TOKEN`` from ``CREDENTIALS_DIRECTORY/fleet-token`` ahead of env vars."""
+        return (
+            init_settings,
+            _FleetCredentialSettingsSource(settings_cls),
+            env_settings,
+            dotenv_settings,
+            file_secret_settings,
+        )
+
     @field_validator("STATION_TOKEN_PATH", mode="before")
     @classmethod
     def _empty_station_token_path_is_none(cls, value: object) -> object:
@@ -100,12 +217,24 @@ class FleetAgentSettings(ServiceSettings):
     def _without_trailing_slash(cls, value: str) -> str:
         return value.strip().rstrip("/")
 
+    @field_validator("TOKEN", mode="before")
+    @classmethod
+    def _check_credential_load_error(cls, value: object) -> object:
+        if isinstance(value, _CredentialLoadError):
+            raise PydanticCustomError("credential_error", "{reason}", {"reason": value.reason})
+        return value
+
     @field_validator("TOKEN")
     @classmethod
     def _is_a_station_token(cls, value: SecretStr) -> SecretStr:
-        if not value.get_secret_value().startswith(TOKEN_PREFIX):
+        secret = value.get_secret_value()
+        if not secret.startswith(TOKEN_PREFIX):
             # The value itself stays out of the message: it may be a secret of something else.
             raise ValueError(f"is no station token: it does not start with {TOKEN_PREFIX}")
+        if not secret.isascii() or any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in secret
+        ):
+            raise ValueError("is no station token: contains whitespace or control characters")
         return value
 
     @model_validator(mode="after")
