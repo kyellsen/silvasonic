@@ -703,6 +703,7 @@ class TestWifiWatchdogDecisions:
             json.dumps({"version": 1, "devices": {"wlan0": {"failed_attempts": -3}}}),
             json.dumps({"version": 1, "devices": {"wlan0": {"first_seen_down": "yesterday"}}}),
             '{"version": 1, "devices": {"wlan0": {"first_seen_down": NaN}}}',
+            '{"version": 1, "devices": {"wlan0": {"first_seen_down": ' + "9" * 400 + "}}}",
         ],
     )
     def test_corrupt_state_file_starts_fresh(self, tmp_path: Path, corrupt_payload: str) -> None:
@@ -766,6 +767,17 @@ class TestWifiWatchdogDecisions:
         assert mod.run_tick(state_file, nmcli_runner=fake_no_wifi, emit=logs_no_wifi.append) == 0
         assert len(logs_no_wifi) == 1
         assert "no_wifi_device" in logs_no_wifi[0]
+
+        def permission_denied_nmcli(_cmd: Sequence[str], _timeout: float) -> Any:
+            raise PermissionError("nmcli not executable")
+
+        logs_perm: list[str] = []
+        assert (
+            mod.run_tick(state_file, nmcli_runner=permission_denied_nmcli, emit=logs_perm.append)
+            == 0
+        )
+        assert len(logs_perm) == 1
+        assert "nmcli_unusable" in logs_perm[0]
 
     def test_connection_up_timeout_backs_off_and_exits_zero(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
