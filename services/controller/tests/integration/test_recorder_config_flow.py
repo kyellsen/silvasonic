@@ -138,9 +138,8 @@ class TestRecorderConfigLeverFlow:
         assert cfg_a.output_format == "flac"
         assert cfg_b.output_format == "flac"
 
-        # Controller made ZERO Podman calls for Recorders.
+        # Controller passed ZERO Recorder specs or containers to Podman.
         assert mgr.sync_state.call_args.args == ([], [])
-        mgr.start.assert_not_called()
         mgr.stop_and_remove.assert_not_called()
 
         # 2. Second cycle with unchanged state writes neither file.
@@ -195,13 +194,13 @@ class TestRecorderConfigLeverFlow:
         await loop._reconcile_once()
         assert not file_b.exists()
 
-        # Still zero Podman calls for any Recorder across the entire lifecycle.
-        mgr.start.assert_not_called()
-        mgr.stop.assert_not_called()
-        mgr.remove.assert_not_called()
+        # Still zero Recorder specs or containers passed to Podman across the entire lifecycle.
+        assert mgr.sync_state.call_args_list
+        assert all(c.args == ([], []) for c in mgr.sync_state.call_args_list)
         mgr.stop_and_remove.assert_not_called()
-        # No stray temp files in config_dir.
-        assert list(config_dir.iterdir()) == []
+        # No non-dot config files or stray temp files remain in config_dir.
+        assert [p for p in config_dir.iterdir() if not p.name.startswith(".")] == []
+        assert [p for p in config_dir.iterdir() if p.name.endswith(".tmp")] == []
 
     async def test_stale_malformed_and_missing_status_never_restart_or_remove_config(
         self, tmp_path: Path, runtime_dir: Path
@@ -260,8 +259,9 @@ class TestRecorderConfigLeverFlow:
         assert health.get_status()["components"]["recorders"]["healthy"] is False
         assert "stale" in health.get_status()["components"]["recorders"]["details"]
 
-        # Zero Podman calls ever issued
-        mgr.start.assert_not_called()
+        # Zero Recorder specs or containers passed to Podman across all unhealthy transitions.
+        assert mgr.sync_state.call_args_list
+        assert all(c.args == ([], []) for c in mgr.sync_state.call_args_list)
         mgr.stop_and_remove.assert_not_called()
 
     async def test_replug_reactivates_same_device_with_bumped_revision(

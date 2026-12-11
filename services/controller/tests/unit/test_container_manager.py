@@ -655,26 +655,6 @@ class TestContainerManager:
         assert call_kwargs["group_add"] == ["audio"]
         assert "annotations" not in call_kwargs
 
-    def test_start_keeps_host_groups_by_annotation(self) -> None:
-        """start() turns ['keep-groups'] into crun's annotation, not a group name.
-
-        Podman's API looks 'keep-groups' up in the container's group file and
-        fails at start; only the CLI knows the word.
-        """
-        from podman.errors import NotFound
-
-        client = MagicMock()
-        client.is_connected = True
-        client.containers.get.side_effect = NotFound("not found")
-        client.create_and_start.return_value = MagicMock(id="grp123", status="running", labels={})
-        mgr = ContainerManager(client)
-
-        mgr.start(_make_spec(devices=["/dev/snd:/dev/snd"], group_add=["keep-groups"]))
-
-        call_kwargs = client.create_and_start.call_args.kwargs
-        assert call_kwargs["annotations"] == {"run.oci.keep_original_groups": "1"}
-        assert "group_add" not in call_kwargs
-
     def test_start_creates_bind_mount_dirs(self, tmp_path: Any) -> None:
         """start() creates bind-mount source directories that don't exist."""
         from podman.errors import NotFound

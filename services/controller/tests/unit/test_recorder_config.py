@@ -5,7 +5,9 @@ from __future__ import annotations
 import errno
 import json
 import os
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -214,6 +216,22 @@ class TestBuildRecorderConfig:
         assert cfg.device.alsa_device == "hw:3,0"
         assert cfg.output_format == "wav"
 
+    def test_profile_with_raw_disabled_is_rejected(self) -> None:
+        mic = _make_mic()
+        profile = _make_profile(raw_enabled=False)
+
+        with pytest.raises(ValueError, match="raw_enabled=False"):
+            build_recorder_config(mic, profile)
+
+    def test_capture_channels_override_output_channels(self) -> None:
+        mic = _make_mic()
+        profile = _make_profile(channels=1)
+        profile.config["audio"]["capture_channels"] = 2
+
+        cfg = build_recorder_config(mic, profile)
+
+        assert cfg.audio.channels == 2
+
     @pytest.mark.parametrize(
         "bad_id",
         [
@@ -368,7 +386,8 @@ class TestRecorderConfigStore:
 
         target = config_dir / f"{cfg.instance_id}.json"
         assert target.is_file()
-        assert list(config_dir.iterdir()) == [target]  # no leftover .tmp files
+        assert [p for p in config_dir.iterdir() if not p.name.startswith(".")] == [target]
+        assert [p for p in config_dir.iterdir() if p.name.endswith(".tmp")] == []
         parsed = RecorderConfig.model_validate_json(target.read_text(encoding="utf-8"))
         assert parsed.revision == 1
         assert parsed.instance_id == cfg.instance_id
@@ -395,7 +414,8 @@ class TestRecorderConfigStore:
 
         # Old file is byte-for-byte intact and no temporary file lingers.
         assert target.read_bytes() == old_bytes
-        assert list(config_dir.iterdir()) == [target]
+        assert [p for p in config_dir.iterdir() if not p.name.startswith(".")] == [target]
+        assert [p for p in config_dir.iterdir() if p.name.endswith(".tmp")] == []
 
         # A subsequent successful write still cleanly advances revision from 1 to 2.
         assert store.write_if_changed(updated) is True
@@ -648,3 +668,80 @@ class TestRecorderConfigStore:
 
         assert not stale_tmp.exists()
         assert (config_dir / f"{cfg.instance_id}.json").is_file()
+        assert (config_dir / ".revisions").is_file()
+
+    def test_written_config_file_mode_is_0644(self, tmp_path: Path) -> None:
+        """Written config file must be world-readable (0644) for the native Recorder user."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+
+        assert store.write_if_changed(cfg) is True
+
+        target = config_dir / f"{cfg.instance_id}.json"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    def test_atomic_tmp_file_created_in_config_dir(self, tmp_path: Path) -> None:
+        """Temp file must live inside config_dir so os.replace stays on the same filesystem."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+
+        dirs_seen: list[Path | None] = []
+        real_ntf = tempfile.NamedTemporaryFile
+
+        def spy_ntf(*args: Any, **kwargs: Any) -> Any:
+            raw_dir = kwargs.get("dir")
+            dirs_seen.append(Path(raw_dir) if raw_dir is not None else None)
+            return real_ntf(*args, **kwargs)
+
+        with patch(
+            "silvasonic.controller.recorder_config.tempfile.NamedTemporaryFile",
+            side_effect=spy_ntf,
+        ):
+            assert store.write_if_changed(cfg) is True
+
+        assert dirs_seen
+        assert all(d == config_dir for d in dirs_seen)
+
+    def test_remove_fsyncs_config_directory(self, tmp_path: Path) -> None:
+        """Removing a config file must fsync config_dir so the unlink is durable."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+        store.write_if_changed(cfg)
+
+        fsynced_dirs: list[Path] = []
+
+        def spy_fsync_dir(directory: Path) -> None:
+            fsynced_dirs.append(directory)
+
+        with (
+            patch("silvasonic.controller.recorder_config._fsync_dir", side_effect=spy_fsync_dir),
+            # Disable _save_revisions side-effect so only remove()'s own fsync is measured.
+            patch.object(store, "_save_revisions"),
+        ):
+            assert store.remove(cfg.instance_id) is True
+
+        assert fsynced_dirs == [config_dir]
+
+    def test_symlink_escaping_config_dir_is_rejected(self, tmp_path: Path) -> None:
+        """A symlink inside config_dir targeting an outside path must be rejected."""
+        config_dir = tmp_path / "config" / "recorder"
+        config_dir.mkdir(parents=True)
+        outside = tmp_path / "outside.json"
+        outside.write_text("keep-me", encoding="utf-8")
+
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+        link = config_dir / f"{cfg.instance_id}.json"
+        link.symlink_to(outside)
+
+        store = RecorderConfigStore(config_dir)
+        with pytest.raises(ValueError, match="escapes"):
+            store.config_path(cfg.instance_id)
+        with pytest.raises(ValueError, match="escapes"):
+            store.write_if_changed(cfg)
+        with pytest.raises(ValueError, match="escapes"):
+            store.remove(cfg.instance_id)
+
+        assert outside.read_text(encoding="utf-8") == "keep-me"

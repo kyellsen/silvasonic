@@ -154,6 +154,11 @@ class TestControllerBinaryIndexerChain:
                 lambda _idx: usb,
             )
 
+            scanner = DeviceScanner(cards_path=cards_file)
+            scanned = scanner.scan_all()
+            assert len(scanned) == 1
+            assert scanned[0].stable_device_id == expected_id
+
             mgr = Mock()
             mgr.list_managed.return_value = []
             mgr.sync_state.return_value = set()
@@ -164,13 +169,19 @@ class TestControllerBinaryIndexerChain:
                 mgr,
                 recorder_config_store=config_store,
                 recorder_health=health_monitor,
-                device_scanner=DeviceScanner(cards_path=cards_file),
+                device_scanner=scanner,
                 profile_matcher=ProfileMatcher(),
                 interval=1.0,
             )
 
             await loop._reconcile_once()
-            mgr.start.assert_not_called()
+            mgr.sync_state.assert_called_once()
+            desired_specs, actual_containers = mgr.sync_state.call_args.args
+            assert all(
+                spec.labels.get("io.silvasonic.service") != "recorder" for spec in desired_specs
+            )
+            assert actual_containers == []
+            mgr.stop_and_remove.assert_not_called()
 
             cfg_path = data_root / "config" / "recorder" / f"{expected_id}.json"
             assert cfg_path.is_file(), "Controller did not write Recorder config file"

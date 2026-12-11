@@ -20,6 +20,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ log = structlog.get_logger()
 
 _INSTANCE_ID_RE = re.compile(INSTANCE_ID_PATTERN)
 _FILE_MODE = 0o644
+_REVISIONS_FILE = ".revisions"
 
 
 def validate_instance_id(instance_id: str) -> str:
@@ -181,6 +183,7 @@ class ConfigSyncResult:
     written: frozenset[str]
     removed: frozenset[str]
     unchanged: frozenset[str]
+    failed: frozenset[str] = frozenset()
 
 
 class RecorderConfigStore:
@@ -189,7 +192,65 @@ class RecorderConfigStore:
     def __init__(self, config_dir: Path) -> None:
         """Store configuration files directly inside *config_dir*."""
         self._config_dir = config_dir
-        self._last_revisions: dict[str, int] = {}
+        self._last_revisions: dict[str, int] = self._load_revisions()
+
+    def _load_revisions(self) -> dict[str, int]:
+        """Read persisted per-instance revision counters from ``.revisions``."""
+        rev_path = self._config_dir / _REVISIONS_FILE
+        if not rev_path.is_file() or rev_path.is_symlink():
+            return {}
+        try:
+            raw = json.loads(rev_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("recorder_config.revisions_unreadable", path=str(rev_path), error=str(exc))
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        revisions: dict[str, int] = {}
+        for key, value in raw.items():
+            if (
+                isinstance(key, str)
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+                and value >= 1
+            ):
+                revisions[key] = value
+        return revisions
+
+    def _save_revisions(self) -> None:
+        """Persist per-instance revision counters atomically (best-effort)."""
+        if not self._last_revisions or not self._config_dir.is_dir():
+            return
+        rev_path = self._config_dir / _REVISIONS_FILE
+        payload = (json.dumps(self._last_revisions, indent=2, sort_keys=True) + "\n").encode(
+            "utf-8"
+        )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self._config_dir,
+                prefix=".revisions.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.chmod(tmp_path, _FILE_MODE)
+            os.replace(tmp_path, rev_path)
+            tmp_path = None
+            _fsync_dir(self._config_dir)
+        except OSError as exc:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            log.warning(
+                "recorder_config.revisions_save_failed",
+                path=str(rev_path),
+                error=str(exc),
+            )
 
     @property
     def config_dir(self) -> Path:
@@ -268,6 +329,7 @@ class RecorderConfigStore:
             raise
 
         self._last_revisions[config.instance_id] = next_rev
+        self._save_revisions()
         log.info(
             "recorder_config.written",
             instance_id=config.instance_id,
@@ -292,6 +354,7 @@ class RecorderConfigStore:
 
         target.unlink()
         _fsync_dir(self._config_dir)
+        self._save_revisions()
         log.info("recorder_config.removed", instance_id=instance_id)
         return True
 
@@ -306,7 +369,8 @@ class RecorderConfigStore:
 
         When *desired* is empty and ``config_dir`` does not exist yet, nothing is
         created on disk.  When *remove_orphans* is ``False`` (e.g. hardware scan
-        failed), existing files are never removed.
+        failed), existing files are never removed.  Per-microphone I/O failures
+        are isolated so other microphones are still written or removed.
         """
         desired_list = list(desired)
         if not desired_list and not self._config_dir.is_dir():
@@ -314,23 +378,59 @@ class RecorderConfigStore:
                 written=frozenset(),
                 removed=frozenset(),
                 unchanged=frozenset(),
+                failed=frozenset(),
             )
 
         written: set[str] = set()
         unchanged: set[str] = set()
+        failed: set[str] = set()
         desired_ids: set[str] = set()
 
         for cfg in desired_list:
             desired_ids.add(cfg.instance_id)
-            if self.write_if_changed(cfg):
-                written.add(cfg.instance_id)
-            else:
-                unchanged.add(cfg.instance_id)
+            try:
+                if self.write_if_changed(cfg):
+                    written.add(cfg.instance_id)
+                else:
+                    unchanged.add(cfg.instance_id)
+            except (OSError, ValueError) as exc:
+                failed.add(cfg.instance_id)
+                log.warning(
+                    "recorder_config.write_failed",
+                    instance_id=cfg.instance_id,
+                    error=str(exc),
+                )
 
         removed: set[str] = set()
-        if remove_orphans and self._config_dir.is_dir():
-            for entry in sorted(self._config_dir.iterdir()):
-                if entry.name.startswith(".") or entry.suffix != ".json":
+        if self._config_dir.is_dir():
+            try:
+                entries = sorted(self._config_dir.iterdir())
+            except OSError as exc:
+                log.warning(
+                    "recorder_config.list_failed",
+                    config_dir=str(self._config_dir),
+                    error=str(exc),
+                )
+                entries = []
+
+            stale_removed = False
+            for entry in entries:
+                if entry.name.startswith("."):
+                    if entry.name.endswith(".tmp"):
+                        try:
+                            if stat.S_ISREG(entry.lstat().st_mode):
+                                entry.unlink()
+                                stale_removed = True
+                                log.warning("recorder_config.stale_tmp_removed", name=entry.name)
+                        except OSError as exc:
+                            log.warning(
+                                "recorder_config.stale_tmp_remove_failed",
+                                name=entry.name,
+                                error=str(exc),
+                            )
+                    continue
+
+                if not remove_orphans or entry.suffix != ".json":
                     continue
                 inst_id = entry.stem
                 if inst_id in desired_ids or inst_id in preserve_ids:
@@ -338,11 +438,24 @@ class RecorderConfigStore:
                 if not _INSTANCE_ID_RE.fullmatch(inst_id) or status_dir_name(inst_id) is None:
                     log.warning("recorder_config.ignoring_unexpected_file", name=entry.name)
                     continue
-                if self.remove(inst_id):
-                    removed.add(inst_id)
+                try:
+                    if self.remove(inst_id):
+                        removed.add(inst_id)
+                except (OSError, ValueError) as exc:
+                    failed.add(inst_id)
+                    log.warning(
+                        "recorder_config.remove_failed",
+                        instance_id=inst_id,
+                        error=str(exc),
+                    )
+
+            if stale_removed:
+                with contextlib.suppress(OSError):
+                    _fsync_dir(self._config_dir)
 
         return ConfigSyncResult(
             written=frozenset(written),
             removed=frozenset(removed),
             unchanged=frozenset(unchanged),
+            failed=frozenset(failed),
         )

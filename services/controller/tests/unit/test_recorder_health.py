@@ -572,3 +572,59 @@ class TestReconcilerNeverCallsPodmanForRecorder:
         rec_comp = health.get_status()["components"]["recorders"]
         assert rec_comp["healthy"] is False
         assert INSTANCE_A in rec_comp["details"]
+
+    async def test_legacy_recorder_container_ignored_when_redis_url_is_none(
+        self, tmp_path: Path
+    ) -> None:
+        """With Redis disabled, legacy Recorder containers are still filtered before sync_state."""
+        config_dir = tmp_path / "config" / "recorder"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        worker_spec = _worker_spec()
+        legacy_recorder = {
+            "name": "silvasonic-recorder-legacy",
+            "status": "running",
+            "labels": {
+                "io.silvasonic.service": "recorder",
+                "io.silvasonic.device_id": INSTANCE_A,
+            },
+        }
+        running_worker = {
+            "name": worker_spec.name,
+            "status": "running",
+            "labels": {
+                **worker_spec.labels,
+                "io.silvasonic.config_hash": worker_spec.config_hash,
+            },
+        }
+
+        mgr = MagicMock()
+        mgr.list_managed.return_value = [legacy_recorder, running_worker]
+        mgr.sync_state.return_value = set()
+
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders([]),
+            sys_evaluator=_StaticWorkers([worker_spec]),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+            redis_url=None,
+        )
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+
+            await loop._reconcile_once()
+
+        mgr.sync_state.assert_called_once_with([worker_spec], [running_worker])
+        mgr.stop_and_remove.assert_not_called()
