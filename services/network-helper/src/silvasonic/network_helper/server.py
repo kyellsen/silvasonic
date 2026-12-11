@@ -71,17 +71,37 @@ class PeerPolicy:
         return not (self.allowed_gids is not None and creds.gid not in self.allowed_gids)
 
 
+class SocketSetupError(OSError):
+    """Base error for Unix socket setup and hardening failures."""
+
+
+class SocketParentError(SocketSetupError):
+    """Raised when the socket parent directory or existing path fails hardening checks."""
+
+
+class UnknownSocketGroupError(SocketSetupError, KeyError):
+    """Raised when ``SILVASONIC_NETWORK_HELPER_SOCKET_GROUP`` names an unknown group."""
+
+    def __init__(self, group: str) -> None:
+        """Store the unknown group name with a human-readable message."""
+        self.group = group
+        OSError.__init__(self, f"Unknown socket group: {group!r}")
+
+    def __str__(self) -> str:
+        """Return the human-readable error message without ``KeyError`` quoting."""
+        return OSError.__str__(self)
+
+
 def resolve_group_gid(group: str | int) -> int:
     """Resolve a group name or numeric GID string to an integer GID."""
     if isinstance(group, int):
         return group
     if group.isdigit():
         return int(group)
-    return grp.getgrnam(group).gr_gid
-
-
-class SocketParentError(OSError):
-    """Raised when the socket parent directory or existing path fails hardening checks."""
+    try:
+        return grp.getgrnam(group).gr_gid
+    except KeyError as exc:
+        raise UnknownSocketGroupError(group) from exc
 
 
 def _validate_socket_parent(socket_path: Path) -> None:
@@ -138,6 +158,10 @@ def _validate_socket_parent(socket_path: Path) -> None:
         if st.st_uid != 0:
             raise SocketParentError(
                 f"Refusing to bind socket in non-root-owned directory: {parent}"
+            )
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise SocketParentError(
+                f"Refusing to bind socket in group- or world-writable directory: {parent}"
             )
     elif st.st_uid != euid:
         raise SocketParentError(
