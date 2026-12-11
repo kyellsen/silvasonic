@@ -1,8 +1,10 @@
-# Caddy in front of the fleet server (profile "proxy"). Edit the two marked
-# lines; Caddy obtains the certificate for the name by itself.
+# Caddy in front of the fleet server (profile "proxy"). Edit the marked line
+# with the server's public DNS name; Caddy obtains the certificate by itself.
 #
-# Stations deliver without a login; everything else needs one. Make the
-# hash with:  podman run --rm docker.io/library/caddy:2-alpine caddy hash-password
+# The public name serves stations and outside health probes only (port 8000);
+# every other path answers 404. Reading and administration (Console and token
+# management on 127.0.0.1:8001) get no public address and are reached over the
+# tailnet via `tailscale serve` (docs/deployment/fleet_server.md §2).
 #
 # A client gets a few seconds for its headers and its body, and a body
 # larger than a report is refused here. Caddy bounds the time of the
@@ -20,7 +22,7 @@
 	}
 }
 
-fleet.example.org {  # <- the server's DNS name, also in .env (ADMIN_HOSTNAMES)
+fleet.example.org {  # <- the server's public DNS name
 	@station path /api/v1/reports /api/v1/info /api/v1/health
 	handle @station {
 		request_body {
@@ -29,10 +31,7 @@ fleet.example.org {  # <- the server's DNS name, also in .env (ADMIN_HOSTNAMES)
 		reverse_proxy 127.0.0.1:8000
 	}
 	handle {
-		basic_auth {
-			operator <bcrypt hash from caddy hash-password>  # <- user and hash
-		}
-		reverse_proxy 127.0.0.1:8001
+		respond 404
 	}
 	log {
 		output stdout
