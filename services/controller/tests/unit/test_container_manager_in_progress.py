@@ -2,15 +2,12 @@
 
 A start that timed out can leave a container half started; it is left alone
 for ``IN_PROGRESS_S`` after its creation.  An inspect that fails skips the
-start; a listing that fails raises.  ``sync_state`` starts the Recorders
-before it stops or starts any worker.
+start; a listing that fails raises.
 """
 
 from __future__ import annotations
 
 import datetime
-import threading
-import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -136,65 +133,6 @@ class TestUnknownAnswers:
         client.list_containers_or_raise.side_effect = PodmanUnavailableError("timed out")
         with pytest.raises(PodmanUnavailableError):
             ContainerManager(client).list_managed()
-
-
-def _running(spec: Tier2ServiceSpec, config_hash: str | None = None) -> dict[str, object]:
-    labels = {**spec.labels, "io.silvasonic.config_hash": config_hash or spec.config_hash}
-    return {"name": spec.name, "status": "running", "labels": labels}
-
-
-@pytest.mark.unit
-class TestSyncOrder:
-    def test_recorders_start_before_any_worker_is_stopped_or_started(self) -> None:
-        other_worker = _spec("silvasonic-birdnet", "birdnet")
-        mgr = ContainerManager(MagicMock())
-        calls: list[tuple[str, str]] = []
-        with (
-            patch.object(mgr, "start", side_effect=lambda s: calls.append(("start", s.name))),
-            patch.object(
-                mgr, "stop_and_remove", side_effect=lambda n: calls.append(("stop", n)) or True
-            ),
-        ):
-            mgr.sync_state(
-                # The workers first in the desired list, as the evaluators may give them
-                [WORKER, other_worker, RECORDER],
-                [_running(WORKER, config_hash="drifted"), _running(_spec("x-orphan", "bats"))],
-            )
-
-        assert calls[0] == ("start", RECORDER.name)
-        assert calls[1:] == [
-            ("stop", WORKER.name),
-            ("start", WORKER.name),
-            ("start", other_worker.name),
-            ("stop", "x-orphan"),
-        ]
-
-    def test_a_worker_stop_of_the_full_grace_period_does_not_delay_a_recorder(self) -> None:
-        """The Recorder is started while the worker's stop has not even begun."""
-        mgr = ContainerManager(MagicMock())
-        recorder_started = threading.Event()
-        started_at: dict[str, float] = {}
-
-        def slow_stop(name: str) -> bool:
-            # A worker that ignores SIGTERM: its stop takes the whole grace period
-            time.sleep(0.5)
-            return True
-
-        def start(spec: Tier2ServiceSpec) -> None:
-            started_at[spec.name] = time.monotonic()
-            if spec.name == RECORDER.name:
-                recorder_started.set()
-
-        began = time.monotonic()
-        with (
-            patch.object(mgr, "start", side_effect=start),
-            patch.object(mgr, "stop_and_remove", side_effect=slow_stop),
-        ):
-            mgr.sync_state([WORKER, RECORDER], [_running(WORKER, config_hash="drifted")])
-
-        assert recorder_started.is_set()
-        assert started_at[RECORDER.name] - began < 0.1
-        assert started_at[WORKER.name] - began >= 0.5
 
 
 def _left_behind(spec: Tier2ServiceSpec, *, current: bool = True) -> MagicMock:

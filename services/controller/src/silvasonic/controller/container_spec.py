@@ -92,10 +92,7 @@ class Tier2ServiceSpec(BaseModel):
     )
     group_add: list[str] = Field(
         default_factory=list,
-        description=(
-            "Additional groups by name or GID. ['keep-groups'] instead keeps the "
-            "host user's own groups, as the Podman CLI spells it"
-        ),
+        description="Additional groups by name or GID",
     )
     privileged: bool = Field(
         default=False,
@@ -141,10 +138,6 @@ class Tier2ServiceSpec(BaseModel):
 # the log forwarder passes each line on with its level and fields, where the
 # console renderer's lines would arrive as ``raw`` text.  Fixed, not a setting.
 TIER2_DEVELOPMENT_MODE = "false"
-
-# What `podman run --group-add` takes to keep the host user's supplementary
-# groups in a rootless container. It is not a group name.
-KEEP_HOST_GROUPS = "keep-groups"
 
 
 # ---------------------------------------------------------------------------

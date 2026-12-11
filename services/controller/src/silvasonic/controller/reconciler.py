@@ -29,6 +29,7 @@ from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.podman_client import PodmanUnavailableError
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.recorder_config import (
+    ConfigSyncResult,
     RecorderConfigStore,
     build_recorder_config,
 )
@@ -582,19 +583,34 @@ class ReconciliationLoop:
         # Step 2.5: Reconcile native Recorder config files and observe their
         # status files BEFORE touching Podman.  The Controller never starts,
         # stops, creates, or removes any Recorder process, unit, or container
-        # (ADR-0042, ADR-0051).
-        await asyncio.to_thread(
-            self._recorder_config_store.sync,
-            desired_recorders,
-            preserve_ids=self._evaluator.failed_hardware_ids,
-            remove_orphans=not scan_failed,
-        )
+        # (ADR-0042, ADR-0051).  A fault while syncing config files must never
+        # block Tier 2 worker reconciliation below.
+        sync_failed_ids: frozenset[str] = frozenset()
+        sync_error: str | None = None
+        try:
+            sync_result = await asyncio.to_thread(
+                self._recorder_config_store.sync,
+                desired_recorders,
+                preserve_ids=self._evaluator.failed_hardware_ids,
+                remove_orphans=not scan_failed,
+            )
+            if isinstance(sync_result, ConfigSyncResult):
+                sync_failed_ids = sync_result.failed
+        except Exception as exc:
+            sync_error = str(exc)[:200]
+            log.exception("reconciler.recorder_config_sync_failed")
+
         recorder_obs = await asyncio.to_thread(
             self._recorder_health.check,
             [cfg.instance_id for cfg in desired_recorders],
         )
         if self._health is not None:
-            rec_healthy, rec_details = RecorderHealthMonitor.summarize(recorder_obs)
+            rec_healthy, rec_details = RecorderHealthMonitor.summarize(
+                recorder_obs,
+                failed_config_ids=self._evaluator.failed_hardware_ids,
+                sync_failed_ids=sync_failed_ids,
+                sync_error=sync_error,
+            )
             self._health.update_status("recorders", rec_healthy, rec_details, required=False)
 
         # Step 3: Get actual running Tier 2 worker containers.  A listing that
@@ -676,7 +692,7 @@ class ReconciliationLoop:
         if deferred:
             self._backoff.defer(deferred)
 
-        # Step 6: The unhealthy workers, now that the Recorders are started.
+        # Step 6: Remove unhealthy workers after sync.
         # Each is gone in the next cycle's listing and started again then.
         # Removed by the id seen hung: a container the sync has just put in
         # its place (a drifted config) has the same name and is left alone.
@@ -706,8 +722,8 @@ class ReconciliationLoop:
                     retry_in_s=run.delay_s,
                 )
             elif run.count & (run.count - 1) == 0:
-                # Never held (a Recorder): logged at 1, 2, 4, 8 … short runs,
-                # not once a second while it keeps failing
+                # Never held (non-worker service): logged at 1, 2, 4, 8 … short
+                # runs, not once a second while it keeps failing
                 log.warning(
                     "reconciler.short_run",
                     container=run.name,
@@ -805,11 +821,10 @@ class ReconciliationLoop:
         error while it is live is kept, and logged once; one whose watchdog
         has lapsed is removed like any other.
 
-        A Recorder is removed here, so that the sync starts it again in the
-        same cycle.  A worker is only noted (``_worker_removals``) and kept
-        in the list: the reconciler removes it after the sync, so that its
-        stop, up to about 100 s while Podman stalls, never delays a
-        Recorder's start.
+        Analysis workers are noted in ``_worker_removals`` and kept in the list
+        until after ``sync_state``, so a slow container stop does not delay
+        starting other desired workers.  Legacy Recorder containers are skipped
+        here and never touched by Podman.
         """
         healthy: list[dict[str, object]] = []
         mono_now = time.monotonic()

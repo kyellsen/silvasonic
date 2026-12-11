@@ -347,19 +347,31 @@ class RecorderHealthMonitor:
     @staticmethod
     def summarize(
         observations: Mapping[str, RecorderHealthObservation],
+        *,
+        failed_config_ids: Iterable[str] = (),
+        sync_failed_ids: Iterable[str] = (),
+        sync_error: str | None = None,
     ) -> tuple[bool, str]:
-        """Format observations for the Controller's optional ``recorders`` health component."""
-        if not observations:
+        """Format observations and config/sync faults for the ``recorders`` component."""
+        failed_cfg = sorted(set(failed_config_ids))
+        failed_sync = sorted(set(sync_failed_ids))
+        if not observations and not failed_cfg and not failed_sync and sync_error is None:
             return True, "no desired recorders"
 
         recording = sum(1 for obs in observations.values() if obs.status == "recording")
         unhealthy = [obs for _, obs in sorted(observations.items()) if not obs.healthy]
-        if not unhealthy:
+        if not unhealthy and not failed_cfg and not failed_sync and sync_error is None:
             return True, f"{recording} recording"
 
         parts: list[str] = []
         if recording:
             parts.append(f"{recording} recording")
+        if sync_error is not None:
+            parts.append(f"config sync failed: {sync_error}")
+        for inst_id in failed_cfg:
+            parts.append(f"{inst_id}: config_invalid")
+        for inst_id in failed_sync:
+            parts.append(f"{inst_id}: config_sync_failed")
         for obs in unhealthy:
             if obs.reason and obs.reason != obs.status:
                 parts.append(f"{obs.instance_id}: {obs.status} ({obs.reason})")
