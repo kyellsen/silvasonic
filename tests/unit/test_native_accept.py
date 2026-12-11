@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
+import dataclasses
 import datetime as dt
 import hashlib
 import http.server
@@ -18,6 +20,7 @@ import io
 import json
 import os
 import pwd
+import secrets
 import signal
 import sqlite3
 import stat
@@ -181,6 +184,21 @@ def _forbid_root_writes_below(monkeypatch: pytest.MonkeyPatch, data_root: Path) 
     monkeypatch.setattr(Path, "open", _w_path_open)
 
 
+def _atomic_write_bytes(path: Path, data: bytes, *, mtime: float | None = None) -> None:
+    """Atomically write ``data`` to ``path`` via a sibling temp file and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        tmp_path.write_bytes(data)
+        if mtime is not None:
+            os.utime(tmp_path, (mtime, mtime))
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _seg_stem(start: dt.datetime, duration_s: int, run_id: str, seq: int) -> str:
     return f"{start.strftime('%Y-%m-%dT%H-%M-%SZ')}_{duration_s}s_{run_id}_{seq:08d}"
 
@@ -218,9 +236,9 @@ def _write_segment(
     journal_dir.mkdir(parents=True, exist_ok=True)
 
     if write_raw_file:
-        (raw_dir / fname).write_bytes(raw_payload)
+        _atomic_write_bytes(raw_dir / fname, raw_payload)
     if processed_enabled and write_proc_file:
-        (proc_dir / fname).write_bytes(proc_payload)
+        _atomic_write_bytes(proc_dir / fname, proc_payload)
 
     files_entry: dict[str, Any] = {
         "raw": {
@@ -484,7 +502,10 @@ sys.exit(0)
         _init_recordings_db(self.db_path, [])
 
     def _save_sys_state(self) -> None:
-        self.sys_state_file.write_text(json.dumps(self.sys_state), encoding="utf-8")
+        _atomic_write_bytes(
+            self.sys_state_file,
+            json.dumps(self.sys_state).encode("utf-8"),
+        )
 
     def write_status(
         self,
@@ -496,7 +517,6 @@ sys.exit(0)
         config_revision: int | None = 1,
         age_s: float = 0.0,
     ) -> None:
-        self.status_file.parent.mkdir(parents=True, exist_ok=True)
         now = time.time() - age_s
         doc = {
             "contract_version": 1,
@@ -519,12 +539,13 @@ sys.exit(0)
                 "clock_synchronized": True,
             },
         }
-        self.status_file.write_text(json.dumps(doc), encoding="utf-8")
-        os.utime(self.status_file, (now, now))
+        _atomic_write_bytes(
+            self.status_file,
+            json.dumps(doc).encode("utf-8"),
+            mtime=now,
+        )
 
-    def run_accept(
-        self, argv: list[str], extra_env: dict[str, str] | None = None
-    ) -> tuple[int, dict[str, Any]]:
+    def run_accept(self, argv: list[str], extra_env: dict[str, str] | None = None) -> AcceptResult:
         env = {
             **os.environ,
             "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -537,8 +558,114 @@ sys.exit(0)
             env=env,
             check=False,
         )
-        raw = proc.stdout.strip() or proc.stderr.strip()
-        return proc.returncode, json.loads(raw)
+        return _parse_accept_result(proc.returncode, proc.stdout, proc.stderr)
+
+
+@dataclasses.dataclass(frozen=True)
+class AcceptResult:
+    """Captured exit code, parsed JSON answer (if any), stdout, and stderr from accept_recorder."""
+
+    returncode: int
+    payload: dict[str, Any] | None
+    stdout: str = ""
+    stderr: str = ""
+
+    @property
+    def json(self) -> dict[str, Any]:
+        """Return the parsed JSON payload or fail with the formatted diagnostic message."""
+        if self.payload is None:
+            raise AssertionError(format_accept_failure("valid JSON object on stdout", self))
+        return self.payload
+
+
+def _parse_accept_result(returncode: int, stdout: str, stderr: str) -> AcceptResult:
+    """Build an ``AcceptResult`` from captured stdout/stderr without discarding diagnostics."""
+    payload: dict[str, Any] | None = None
+    raw = stdout.strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            payload = parsed
+    return AcceptResult(returncode=returncode, payload=payload, stdout=stdout, stderr=stderr)
+
+
+def _extract_not_ok_checks(payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Collect ``(label, check)`` for every check whose ``ok`` field is not ``True``."""
+    not_ok: list[tuple[str, dict[str, Any]]] = []
+    top_checks = payload.get("checks")
+    if isinstance(top_checks, list):
+        for chk in top_checks:
+            if isinstance(chk, dict) and chk.get("ok") is not True:
+                not_ok.append((str(chk.get("name", "<unnamed>")), chk))
+    rounds = payload.get("rounds")
+    if isinstance(rounds, list):
+        for rnd in rounds:
+            if not isinstance(rnd, dict):
+                continue
+            round_no = rnd.get("round", "?")
+            rnd_checks = rnd.get("checks")
+            if isinstance(rnd_checks, list):
+                for chk in rnd_checks:
+                    if isinstance(chk, dict) and chk.get("ok") is not True:
+                        label = f"round {round_no} / {chk.get('name', '<unnamed>')}"
+                        not_ok.append((label, chk))
+    return not_ok
+
+
+def format_accept_failure(expected: str, result: AcceptResult) -> str:
+    """Format an actionable failure message showing failing checks, errors, and stderr."""
+    lines: list[str] = [
+        f"accept_recorder.py exited with {result.returncode} (expected {expected})",
+    ]
+    payload = result.payload
+    if payload is not None:
+        lines.append(f"ok: {payload.get('ok')!r}")
+        if "error" in payload or "error_type" in payload:
+            err_type = payload.get("error_type")
+            err_msg = payload.get("error")
+            if err_type:
+                lines.append(f"error: {err_type}: {err_msg}")
+            else:
+                lines.append(f"error: {err_msg}")
+        not_ok = _extract_not_ok_checks(payload)
+        if not_ok:
+            lines.append("checks not ok:")
+            for label, chk in not_ok:
+                details = {k: v for k, v in chk.items() if k != "name"}
+                lines.append(f"  - {label}: {json.dumps(details, sort_keys=True)}")
+        else:
+            lines.append("checks not ok: (none)")
+    elif result.stdout.strip():
+        lines.append(f"stdout: {result.stdout.strip()}")
+    else:
+        lines.append("stdout: <empty>")
+
+    stderr_text = result.stderr.strip()
+    lines.append(f"stderr: {stderr_text if stderr_text else '<empty>'}")
+    return "\n".join(lines)
+
+
+def assert_accept_exit(
+    result: AcceptResult,
+    expected_code: int | None = None,
+    *,
+    nonzero: bool = False,
+) -> None:
+    """Assert on ``result.returncode`` and include failing checks and stderr on failure."""
+    __tracebackhide__ = True
+    if nonzero:
+        if expected_code is not None:
+            raise ValueError("specify either expected_code or nonzero=True, not both")
+        if result.returncode == 0:
+            raise AssertionError(format_accept_failure("exit code != 0", result))
+        return
+    if expected_code is None:
+        raise ValueError("expected_code is required when nonzero is False")
+    if result.returncode != expected_code:
+        raise AssertionError(format_accept_failure(f"exit code == {expected_code}", result))
 
 
 def _check_map(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -569,7 +696,7 @@ class TestNativeAcceptRecorder:
             indexed.append(f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}")
         _init_recordings_db(env.db_path, indexed)
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -582,7 +709,8 @@ class TestNativeAcceptRecorder:
             ]
         )
 
-        assert code == 0
+        assert_accept_exit(res, 0)
+        out = res.json
         assert out["ok"] is True
         checks = _check_map(out)
         for name in (
@@ -602,7 +730,7 @@ class TestNativeAcceptRecorder:
             env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -612,8 +740,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["unit_and_status"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["unit_and_status"]["ok"] is False
 
     def test_main_process_outside_release_dir_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path, exe_in_release=False)
@@ -623,7 +751,7 @@ class TestNativeAcceptRecorder:
             env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -633,8 +761,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["unit_and_status"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["unit_and_status"]["ok"] is False
 
     def test_stale_status_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path, status_age_s=120.0)
@@ -644,7 +772,7 @@ class TestNativeAcceptRecorder:
             env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -654,8 +782,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["unit_and_status"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["unit_and_status"]["ok"] is False
 
     def test_missing_segment_without_recorded_gap_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
@@ -672,7 +800,7 @@ class TestNativeAcceptRecorder:
             indexed.append(f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}")
         _init_recordings_db(env.db_path, indexed)
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -682,8 +810,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:50Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["window_segments_and_journal"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["window_segments_and_journal"]["ok"] is False
 
     def test_journal_line_without_file_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
@@ -693,7 +821,7 @@ class TestNativeAcceptRecorder:
             env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -703,8 +831,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["window_segments_and_journal"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["window_segments_and_journal"]["ok"] is False
 
     def test_file_without_journal_line_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
@@ -717,7 +845,7 @@ class TestNativeAcceptRecorder:
             env.db_path, [f"{env.workspace_name}/data/raw/{e0['files']['raw']['name']}"]
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -727,39 +855,44 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:20Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["window_segments_and_journal"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["window_segments_and_journal"]["ok"] is False
 
     def test_restart_during_window_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path, start_count=1, n_restarts=0)
         t0 = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        stop_worker = threading.Event()
 
         def _trigger_restart_and_segment() -> None:
             # Wait deterministically until pre-window `systemctl show ... NRestarts` completes.
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
+            deadline = time.monotonic() + 20.0
+            while not stop_worker.is_set() and time.monotonic() < deadline:
                 if env.sys_log_file.is_file():
                     lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
                     if any("NRestarts" in line for line in lines):
                         break
-                time.sleep(0.01)
+                stop_worker.wait(0.01)
+            if stop_worker.is_set():
+                return
+            # Publish the restart counters before slower segment/DB writes so Check 4 sees them.
+            env.write_status(version=env.release_id, start_count=2)
+            env.sys_state[env.unit]["NRestarts"] = 1
+            env._save_sys_state()
             entry = _write_segment(env.workspace, start=t0, seq=0)
             _init_recordings_db(
                 env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
             )
-            env.write_status(version=env.release_id, start_count=2)
-            env.sys_state[env.unit]["NRestarts"] = 1
-            env._save_sys_state()
 
         worker = threading.Thread(target=_trigger_restart_and_segment)
         worker.start()
         try:
-            code, out = env.run_accept(["--window", "0.5", "--index-grace", "999999999"])
+            res = env.run_accept(["--window", "1.0", "--index-grace", "999999999"])
         finally:
+            stop_worker.set()
             worker.join()
 
-        assert code == 1
-        assert _check_map(out)["stability_and_memory"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["stability_and_memory"]["ok"] is False
 
     def test_unindexed_journal_line_past_grace_fails_named_check(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
@@ -767,7 +900,7 @@ class TestNativeAcceptRecorder:
         _write_segment(env.workspace, start=old_start, seq=0)
         # DB intentionally has NO row for this segment!
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -779,8 +912,8 @@ class TestNativeAcceptRecorder:
                 "60",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["indexed"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["indexed"]["ok"] is False
 
     def test_frame_arithmetic_passes_across_utc_day_change_and_recorded_gap(
         self, tmp_path: Path
@@ -810,7 +943,7 @@ class TestNativeAcceptRecorder:
         assert (env.workspace / "journal" / "segments-2026-12-10.jsonl").is_file()
         assert (env.workspace / "journal" / "segments-2026-12-11.jsonl").is_file()
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -822,7 +955,8 @@ class TestNativeAcceptRecorder:
                 "60",
             ]
         )
-        assert code == 0
+        assert_accept_exit(res, 0)
+        out = res.json
         assert out["ok"] is True
         assert _check_map(out)["window_segments_and_journal"]["ok"] is True
 
@@ -834,7 +968,7 @@ class TestNativeAcceptRecorder:
             env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -844,8 +978,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["recorder_verify"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["recorder_verify"]["ok"] is False
 
     def test_fault_config_change_and_remove_restore_config(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
@@ -861,41 +995,50 @@ class TestNativeAcceptRecorder:
 
         def _fake_recorder_config_watcher() -> None:
             nonlocal finalised_once
+            # Initial status already reports ("present", 1); only rewrite on actual transitions.
+            last_state: tuple[str, int | None] = ("present", 1)
             while not stop_watcher.is_set():
                 if not env.config_file.exists():
-                    if not finalised_once:
-                        _write_segment(
-                            env.workspace,
-                            start=t0 + dt.timedelta(seconds=10),
-                            seq=1,
-                            raw_frames=384000 * 3,
-                            proc_frames=48000 * 3,
+                    if last_state != ("absent", None):
+                        if not finalised_once:
+                            _write_segment(
+                                env.workspace,
+                                start=t0 + dt.timedelta(seconds=10),
+                                seq=1,
+                                raw_frames=384000 * 3,
+                                proc_frames=48000 * 3,
+                            )
+                            finalised_once = True
+                        env.write_status(
+                            version=env.release_id,
+                            state="standby",
+                            reason="no_config",
+                            start_count=1,
+                            config_revision=None,
                         )
-                        finalised_once = True
-                    env.write_status(
-                        version=env.release_id,
-                        state="standby",
-                        reason="no_config",
-                        start_count=1,
-                        config_revision=None,
-                    )
+                        last_state = ("absent", None)
                 else:
                     try:
                         cfg = json.loads(env.config_file.read_text(encoding="utf-8"))
-                        env.write_status(
-                            version=env.release_id,
-                            state="recording",
-                            start_count=1,
-                            config_revision=cfg["revision"],
-                        )
-                    except (OSError, json.JSONDecodeError) as _exc:
+                    except OSError, json.JSONDecodeError:
                         pass
-                time.sleep(0.05)
+                    else:
+                        rev = int(cfg["revision"])
+                        cur_state: tuple[str, int | None] = ("present", rev)
+                        if cur_state != last_state:
+                            env.write_status(
+                                version=env.release_id,
+                                state="recording",
+                                start_count=1,
+                                config_revision=rev,
+                            )
+                            last_state = cur_state
+                stop_watcher.wait(0.01)
 
         t = threading.Thread(target=_fake_recorder_config_watcher)
         t.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -908,14 +1051,15 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "config-remove",
                     "--fault-timeout",
-                    "3",
+                    "20",
                 ]
             )
         finally:
             stop_watcher.set()
             t.join()
 
-        assert code == 0
+        assert_accept_exit(res, 0)
+        out = res.json
         assert out["ok"] is True
         checks = _check_map(out)
         assert checks["fault_config_change"]["ok"] is True
@@ -974,7 +1118,7 @@ class TestNativeAcceptRecorder:
         sup = threading.Thread(target=_fake_supervisor)
         sup.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -985,7 +1129,7 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "sigkill",
                     "--fault-timeout",
-                    "5",
+                    "20",
                 ]
             )
         finally:
@@ -995,14 +1139,16 @@ class TestNativeAcceptRecorder:
                 victim.wait()
             sup.join()
 
-        assert code == 0
+        assert_accept_exit(res, 0)
+        out = res.json
         assert out["ok"] is True
         assert _check_map(out)["fault_sigkill"]["ok"] is True
 
     def test_fault_usb_unbind_refuses_without_root(self, tmp_path: Path) -> None:
         env = _FakeStationEnv(tmp_path)
-        code, out = env.run_accept(["--window", "0", "--fault-usb-unbind", "1-1"])
-        assert code != 0
+        res = env.run_accept(["--window", "0", "--fault-usb-unbind", "1-1"])
+        assert_accept_exit(res, nonzero=True)
+        out = res.json
         assert out["ok"] is False
         assert "root" in out["error"].lower()
 
@@ -1015,7 +1161,7 @@ class TestNativeAcceptRecorder:
             indexed.append(f"{env.workspace_name}/data/raw/{e['files']['raw']['name']}")
         _init_recordings_db(env.db_path, indexed)
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -1031,7 +1177,8 @@ class TestNativeAcceptRecorder:
                 "2",
             ]
         )
-        assert code == 0
+        assert_accept_exit(res, 0)
+        out = res.json
         assert out["ok"] is True
         assert len(out["rounds"]) == 2
         assert "totals" in out
@@ -1083,7 +1230,7 @@ class TestNativeAcceptRecorder:
         sup = threading.Thread(target=_fake_supervisor_drops_open_segment)
         sup.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1104,8 +1251,8 @@ class TestNativeAcceptRecorder:
                 victim.wait()
             sup.join()
 
-        assert code == 1
-        sig_chk = _check_map(out)["fault_sigkill"]
+        assert_accept_exit(res, 1)
+        sig_chk = _check_map(res.json)["fault_sigkill"]
         assert sig_chk["ok"] is False
         assert sig_chk["rescued"] is False
 
@@ -1138,7 +1285,7 @@ class TestNativeAcceptRecorder:
             victim.wait()
             if stop_supervisor.is_set():
                 return
-            # Phase 1 (< 0.4s restart deadline): reactivate and rescue open segment immediately.
+            # Phase 1 (< 2.5s restart deadline): reactivate and rescue open segment immediately.
             new_pid = victim.pid + 1000
             new_proc = env.root / "proc" / str(new_pid)
             new_proc.mkdir(parents=True, exist_ok=True)
@@ -1156,10 +1303,9 @@ class TestNativeAcceptRecorder:
             env.sys_state[env.unit]["NRestarts"] = 1
             env._save_sys_state()
             env.write_status(version=env.release_id, state="recording", start_count=2)
-            # Phase 2 (after 0.4s restart deadline, within segment_duration_s): first post-restart
-            # segment completes and writes its journal line carrying frames_lost_before > 0.
-            time.sleep(0.55)
-            if stop_supervisor.is_set():
+            # Phase 2 (strictly after 2.5s restart deadline, within segment_duration_s): first
+            # post-restart segment completes and writes its journal line with frames_lost_before.
+            if stop_supervisor.wait(3.0):
                 return
             _write_segment(
                 env.workspace,
@@ -1173,7 +1319,7 @@ class TestNativeAcceptRecorder:
         sup = threading.Thread(target=_fake_supervisor_two_phase)
         sup.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1184,7 +1330,7 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "sigkill",
                     "--fault-timeout",
-                    "0.4",
+                    "2.5",
                 ]
             )
         finally:
@@ -1194,8 +1340,8 @@ class TestNativeAcceptRecorder:
                 victim.wait()
             sup.join()
 
-        assert code == 0
-        sig_chk = _check_map(out)["fault_sigkill"]
+        assert_accept_exit(res, 0)
+        sig_chk = _check_map(res.json)["fault_sigkill"]
         assert sig_chk["ok"] is True
         assert sig_chk["rescued"] is True
         assert sig_chk["gap_recorded"] is True
@@ -1216,7 +1362,7 @@ class TestNativeAcceptRecorder:
         else:
             env.status_file.unlink()
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -1226,8 +1372,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
-        assert _check_map(out)["stability_and_memory"]["ok"] is False
+        assert_accept_exit(res, 1)
+        assert _check_map(res.json)["stability_and_memory"]["ok"] is False
 
     def test_api_indexed_enforces_microphone_identity_and_bypasses_proxy(
         self, tmp_path: Path
@@ -1283,7 +1429,7 @@ class TestNativeAcceptRecorder:
             proxy_env = {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}
 
             # Recording belongs to OTHER microphone -> indexed MUST fail!
-            code1, out1 = env.run_accept(
+            res1 = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1298,14 +1444,14 @@ class TestNativeAcceptRecorder:
                 ],
                 extra_env=proxy_env,
             )
-            assert code1 == 1
-            assert _check_map(out1)["indexed"]["ok"] is False
+            assert_accept_exit(res1, 1)
+            assert _check_map(res1.json)["indexed"]["ok"] is False
 
             # Now add recording for OUR microphone -> indexed MUST pass even with HTTP_PROXY set!
             api_recordings.append(
                 {"id": "rec-ours", "microphone_id": our_uuid, "started_at": "2026-12-10T10:00:00Z"}
             )
-            code2, out2 = env.run_accept(
+            res2 = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1320,8 +1466,8 @@ class TestNativeAcceptRecorder:
                 ],
                 extra_env=proxy_env,
             )
-            assert code2 == 0
-            assert _check_map(out2)["indexed"]["ok"] is True
+            assert_accept_exit(res2, 0)
+            assert _check_map(res2.json)["indexed"]["ok"] is True
         finally:
             server.shutdown()
             server.server_close()
@@ -1330,19 +1476,24 @@ class TestNativeAcceptRecorder:
         self, tmp_path: Path
     ) -> None:
         env = _FakeStationEnv(tmp_path)
+        # Anchor pre_start before launching the live window so thread scheduling delay cannot
+        # push it past window_start.
+        pre_start = dt.datetime.now(dt.UTC).replace(microsecond=0) - dt.timedelta(seconds=5)
+        stop_worker = threading.Event()
 
         def _promote_segment_with_prewindow_gap() -> None:
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
+            deadline = time.monotonic() + 20.0
+            while not stop_worker.is_set() and time.monotonic() < deadline:
                 if env.sys_log_file.is_file() and any(
                     "NRestarts" in line
                     for line in env.sys_log_file.read_text(encoding="utf-8").splitlines()
                 ):
                     break
-                time.sleep(0.01)
+                stop_worker.wait(0.01)
+            if stop_worker.is_set():
+                return
             # Segment started 5 s BEFORE live window after a 30 s pre-window crash gap,
             # then got promoted during the live window.
-            pre_start = dt.datetime.now(dt.UTC).replace(microsecond=0) - dt.timedelta(seconds=5)
             _write_segment(
                 env.workspace,
                 start=pre_start,
@@ -1354,12 +1505,13 @@ class TestNativeAcceptRecorder:
         t = threading.Thread(target=_promote_segment_with_prewindow_gap)
         t.start()
         try:
-            code, out = env.run_accept(["--window", "0.4", "--index-grace", "999999999"])
+            res = env.run_accept(["--window", "1.5", "--index-grace", "999999999"])
         finally:
+            stop_worker.set()
             t.join()
 
-        assert code == 0
-        assert _check_map(out)["window_segments_and_journal"]["ok"] is True
+        assert_accept_exit(res, 0)
+        assert _check_map(res.json)["window_segments_and_journal"]["ok"] is True
 
     def test_soak_detects_inter_round_restart_and_subtracts_window_from_interval(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1373,16 +1525,20 @@ class TestNativeAcceptRecorder:
 
         # Wait until round 1's end-of-round `NRestarts` check runs, then simulate a crash/restart
         # during the sleep BEFORE round 2 starts.
+        stop_worker = threading.Event()
+
         def _restart_between_rounds() -> None:
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
+            deadline = time.monotonic() + 20.0
+            while not stop_worker.is_set() and time.monotonic() < deadline:
                 if env.sys_log_file.is_file():
                     lines = env.sys_log_file.read_text(encoding="utf-8").splitlines()
                     # Round 1 calls `show ... NRestarts` twice (before + after); trigger right
                     # after the second NRestarts query!
                     if sum(1 for line in lines if "NRestarts" in line) >= 2:
                         break
-                time.sleep(0.01)
+                stop_worker.wait(0.01)
+            if stop_worker.is_set():
+                return
             env.write_status(version=env.release_id, start_count=2)
             env.sys_state[env.unit]["NRestarts"] = 1
             env._save_sys_state()
@@ -1391,7 +1547,7 @@ class TestNativeAcceptRecorder:
         worker.start()
         started = time.monotonic()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1402,16 +1558,18 @@ class TestNativeAcceptRecorder:
                     "--soak",
                     "0.001",
                     "--soak-interval",
-                    "0.25",
+                    "1.0",
                     "--soak-rounds",
                     "2",
                 ]
             )
         finally:
+            stop_worker.set()
             worker.join()
         _ = time.monotonic() - started
 
-        assert code == 1
+        assert_accept_exit(res, 1)
+        out = res.json
         assert out["ok"] is False
         assert out["totals"]["restarts"] >= 1
         assert _check_map(out["rounds"][1])["stability_and_memory"]["ok"] is False
@@ -1481,28 +1639,32 @@ class TestNativeAcceptRecorder:
         stop_watcher = threading.Event()
 
         def _watcher_without_finalise() -> None:
+            last_present = True
             while not stop_watcher.is_set():
-                if not env.config_file.exists():
-                    env.write_status(
-                        version=env.release_id,
-                        state="standby",
-                        reason="no_config",
-                        start_count=1,
-                        config_revision=None,
-                    )
-                else:
-                    env.write_status(
-                        version=env.release_id,
-                        state="recording",
-                        start_count=1,
-                        config_revision=1,
-                    )
-                time.sleep(0.03)
+                present = env.config_file.exists()
+                if present != last_present:
+                    if not present:
+                        env.write_status(
+                            version=env.release_id,
+                            state="standby",
+                            reason="no_config",
+                            start_count=1,
+                            config_revision=None,
+                        )
+                    else:
+                        env.write_status(
+                            version=env.release_id,
+                            state="recording",
+                            start_count=1,
+                            config_revision=1,
+                        )
+                    last_present = present
+                stop_watcher.wait(0.01)
 
         t = threading.Thread(target=_watcher_without_finalise)
         t.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1520,8 +1682,8 @@ class TestNativeAcceptRecorder:
             stop_watcher.set()
             t.join()
 
-        assert code == 1
-        rem_chk = _check_map(out)["fault_config_remove"]
+        assert_accept_exit(res, 1)
+        rem_chk = _check_map(res.json)["fault_config_remove"]
         assert rem_chk["ok"] is False
 
     def test_config_fault_default_timeout_is_5s_at_runtime(
@@ -1573,8 +1735,10 @@ class TestNativeAcceptRecorder:
                 "config-remove",
             ]
         )
-        out = json.loads(capsys.readouterr().out)
-        assert code == 0, out
+        captured = capsys.readouterr()
+        res = _parse_accept_result(code, captured.out, captured.err)
+        assert_accept_exit(res, 0)
+        _ = res.json
         assert seen_timeouts == {"config-change": 5.0, "config-remove": 5.0}
 
     @pytest.mark.parametrize("boundary", ["start", "end"])
@@ -1768,9 +1932,10 @@ class TestNativeAcceptRecorder:
             env={**os.environ, "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
             check=False,
         )
-        assert proc.returncode == 1
+        res = _parse_accept_result(proc.returncode, proc.stdout, proc.stderr)
+        assert_accept_exit(res, 1)
         assert proc.stdout.strip(), f"expected JSON on stdout, stderr={proc.stderr!r}"
-        out = json.loads(proc.stdout)
+        out = res.json
         assert out["ok"] is False
         assert _check_map(out)["unit_and_status"]["ok"] is False
 
@@ -1795,8 +1960,9 @@ class TestNativeAcceptRecorder:
 
         code = accept_mod.main(["--root", str(env.root), "--window", "0"])
         captured = capsys.readouterr()
+        res = _parse_accept_result(code, captured.out, captured.err)
 
-        assert code == accept_mod.EXIT_FAIL
+        assert_accept_exit(res, accept_mod.EXIT_FAIL)
         assert "RuntimeError: synthetic accept crash" in captured.err
         payload = json.loads(captured.out)
         assert payload["ok"] is False
@@ -1865,7 +2031,7 @@ class TestNativeAcceptRecorder:
         sup = threading.Thread(target=_respawn_contract_compliant)
         sup.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1878,7 +2044,7 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "sigkill",
                     "--fault-timeout",
-                    "2",
+                    "20",
                 ]
             )
         finally:
@@ -1888,8 +2054,8 @@ class TestNativeAcceptRecorder:
                 victim.wait()
             sup.join()
 
-        sig_chk = _check_map(out)["fault_sigkill"]
-        assert code == 0, sig_chk
+        assert_accept_exit(res, 0)
+        sig_chk = _check_map(res.json)["fault_sigkill"]
         assert sig_chk["ok"] is True
         assert sig_chk["rescued"] is True
         assert sig_chk["cross_run_gap_s"] == pytest.approx(3.0, abs=0.01)
@@ -1970,7 +2136,7 @@ class TestNativeAcceptRecorder:
         sup = threading.Thread(target=_respawn_defective)
         sup.start()
         try:
-            code, out = env.run_accept(
+            res = env.run_accept(
                 [
                     "--window",
                     "0",
@@ -1983,7 +2149,7 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "sigkill",
                     "--fault-timeout",
-                    "0.4",
+                    "20",
                 ]
             )
         finally:
@@ -1993,8 +2159,8 @@ class TestNativeAcceptRecorder:
                 victim.wait()
             sup.join()
 
-        sig_chk = _check_map(out)["fault_sigkill"]
-        assert code == 1, sig_chk
+        assert_accept_exit(res, 1)
+        sig_chk = _check_map(res.json)["fault_sigkill"]
         assert sig_chk["ok"] is False, sig_chk
         if defect == "corrupt_rescue":
             assert sig_chk["rescued"] is False
@@ -2244,7 +2410,7 @@ class TestNativeAcceptRecorder:
         with jfile.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(bad_entry) + "\n")
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -2254,7 +2420,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1
+        assert_accept_exit(res, 1)
+        out = res.json
         assert out["ok"] is False
         assert "error_type" not in out
         checks = _check_map(out)
@@ -2280,7 +2447,7 @@ class TestNativeAcceptRecorder:
         env.status_file.write_text(json.dumps(doc), encoding="utf-8")
         orig_cfg = env.config_file.read_text(encoding="utf-8")
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -2294,7 +2461,8 @@ class TestNativeAcceptRecorder:
                 "0.3",
             ]
         )
-        assert code == 1
+        assert_accept_exit(res, 1)
+        out = res.json
         assert out["ok"] is False
         assert "error_type" not in out
         checks = _check_map(out)
@@ -2362,17 +2530,26 @@ class TestNativeAcceptRecorder:
         stop_watcher = threading.Event()
 
         def _usb_watcher() -> None:
+            last_state = "init"
             while not stop_watcher.is_set():
                 if bind_f.read_text(encoding="utf-8").strip() == "1-1":
-                    env.write_status(version=env.release_id, state="recording", start_count=1)
+                    desired = "bound"
                 elif unbind_f.read_text(encoding="utf-8").strip() == "1-1":
-                    env.write_status(
-                        version=env.release_id,
-                        state="standby",
-                        reason="device_missing",
-                        start_count=1,
-                    )
-                time.sleep(0.02)
+                    desired = "unbound"
+                else:
+                    desired = last_state
+                if desired != last_state:
+                    if desired == "bound":
+                        env.write_status(version=env.release_id, state="recording", start_count=1)
+                    else:
+                        env.write_status(
+                            version=env.release_id,
+                            state="standby",
+                            reason="device_missing",
+                            start_count=1,
+                        )
+                    last_state = desired
+                stop_watcher.wait(0.01)
 
         monkeypatch.setattr(accept_mod.os, "geteuid", lambda: 0)
         monkeypatch.setattr(accept_mod, "_verify_root_only_writable", lambda *_a, **_kw: None)
@@ -2401,14 +2578,16 @@ class TestNativeAcceptRecorder:
                     "--fault-usb-unbind",
                     "1-1",
                     "--fault-timeout",
-                    "2",
+                    "20",
                 ]
             )
         finally:
             stop_watcher.set()
             watcher.join()
-        out = json.loads(capsys.readouterr().out)
-        assert code == 0, out
+        captured = capsys.readouterr()
+        res = _parse_accept_result(code, captured.out, captured.err)
+        assert_accept_exit(res, 0)
+        out = res.json
         assert _check_map(out)["fault_usb_unbind"]["ok"] is True
         assert unbind_f.read_text(encoding="utf-8").strip() == "1-1"
         assert bind_f.read_text(encoding="utf-8").strip() == "1-1"
@@ -2436,8 +2615,10 @@ class TestNativeAcceptRecorder:
                 "0.3",
             ]
         )
-        out2 = json.loads(capsys.readouterr().out)
-        assert code2 == 1
+        captured2 = capsys.readouterr()
+        res2 = _parse_accept_result(code2, captured2.out, captured2.err)
+        assert_accept_exit(res2, 1)
+        out2 = res2.json
         assert "error_type" not in out2
         assert _check_map(out2)["fault_usb_unbind"]["ok"] is False
 
@@ -2596,8 +2777,10 @@ class TestNativeAcceptRecorder:
         with monkeypatch.context() as mp:
             mp.setattr(accept_mod.os, "geteuid", lambda: 0)
             code1 = accept_mod.main(["--root", str(env.root), "--window", "0"])
-        out1 = json.loads(capsys.readouterr().out)
-        assert code1 == 1
+        cap1 = capsys.readouterr()
+        res1 = _parse_accept_result(code1, cap1.out, cap1.err)
+        assert_accept_exit(res1, 1)
+        out1 = res1.json
         assert out1["ok"] is False
         assert "sudo install -d -m 0700" in out1["error"]
 
@@ -2630,8 +2813,10 @@ class TestNativeAcceptRecorder:
             code2 = accept_mod.main(
                 ["--root", str(env.root), "--window", "0", "--config", str(ext_cfg)]
             )
-        out2 = json.loads(capsys.readouterr().out)
-        assert code2 == 1
+        cap2 = capsys.readouterr()
+        res2 = _parse_accept_result(code2, cap2.out, cap2.err)
+        assert_accept_exit(res2, 1)
+        out2 = res2.json
         assert out2["ok"] is False
         assert "--config" in out2["error"]
 
@@ -2646,8 +2831,10 @@ class TestNativeAcceptRecorder:
             code3 = accept_mod.main(
                 ["--root", str(env.root), "--window", "0", "--config", str(sym_cfg)]
             )
-        out3 = json.loads(capsys.readouterr().out)
-        assert code3 == 1
+        cap3 = capsys.readouterr()
+        res3 = _parse_accept_result(code3, cap3.out, cap3.err)
+        assert_accept_exit(res3, 1)
+        out3 = res3.json
         assert out3["ok"] is False
         assert "symlink" in out3["error"].lower()
         sym_cfg.unlink()
@@ -2675,7 +2862,7 @@ class TestNativeAcceptRecorder:
 
         def _write_mic2_status(state: str, reason: str | None = None) -> None:
             st_dir = env2.root / "run" / "silvasonic" / mic2_id
-            st_dir.mkdir(parents=True, exist_ok=True)
+            now = time.time()
             rec: dict[str, Any] = {
                 "state": state,
                 "config_revision": 1,
@@ -2688,11 +2875,15 @@ class TestNativeAcceptRecorder:
                 "instance_id": mic2_id,
                 "service": "recorder",
                 "version": env2.release_id,
-                "timestamp": time.time(),
+                "timestamp": now,
                 "interval_s": 10.0,
                 "recorder": rec,
             }
-            (st_dir / "status.json").write_text(json.dumps(doc), encoding="utf-8")
+            _atomic_write_bytes(
+                st_dir / "status.json",
+                json.dumps(doc).encode("utf-8"),
+                mtime=now,
+            )
 
         _write_mic2_status("recording")
         e2 = _write_segment(mic2_ws, start=t0, seq=0, processed_enabled=False)
@@ -2707,12 +2898,21 @@ class TestNativeAcceptRecorder:
         stop_watcher = threading.Event()
 
         def _usb_watcher() -> None:
+            last_state = "init"
             while not stop_watcher.is_set():
                 if bind_f.read_text(encoding="utf-8").strip() == "1-2":
-                    _write_mic2_status("recording")
+                    desired = "bound"
                 elif unbind_f.read_text(encoding="utf-8").strip() == "1-2":
-                    _write_mic2_status("standby", reason="device_missing")
-                time.sleep(0.02)
+                    desired = "unbound"
+                else:
+                    desired = last_state
+                if desired != last_state:
+                    if desired == "bound":
+                        _write_mic2_status("recording")
+                    else:
+                        _write_mic2_status("standby", reason="device_missing")
+                    last_state = desired
+                stop_watcher.wait(0.01)
 
         watcher = threading.Thread(target=_usb_watcher)
         watcher.start()
@@ -2745,14 +2945,16 @@ class TestNativeAcceptRecorder:
                         "--fault-usb-unbind",
                         "1-2",
                         "--fault-timeout",
-                        "3",
+                        "20",
                     ]
                 )
         finally:
             stop_watcher.set()
             watcher.join()
-        out4 = json.loads(capsys.readouterr().out)
-        assert code4 == 0, out4
+        cap4 = capsys.readouterr()
+        res4 = _parse_accept_result(code4, cap4.out, cap4.err)
+        assert_accept_exit(res4, 0)
+        out4 = res4.json
         assert out4["ok"] is True
         checks4 = _check_map(out4)
         assert checks4["fault_usb_unbind"]["ok"] is True
@@ -2837,7 +3039,7 @@ class TestNativeAcceptRecorder:
             encoding="utf-8",
         )
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -2847,7 +3049,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:20Z",
             ]
         )
-        assert code == 1, out
+        assert_accept_exit(res, 1)
+        out = res.json
         assert "error_type" not in out, out
         assert len(out["checks"]) == 5, out
         checks = _check_map(out)
@@ -2891,7 +3094,7 @@ class TestNativeAcceptRecorder:
                 "--fault",
                 "config-remove",
                 "--fault-timeout",
-                "10",
+                "20",
             ],
             env=proc_env,
             stdout=subprocess.PIPE,
@@ -2899,9 +3102,9 @@ class TestNativeAcceptRecorder:
             text=True,
         )
         try:
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline and env_kill.config_file.exists():
-                time.sleep(0.05)
+                time.sleep(0.02)
             assert not env_kill.config_file.exists(), "config was not moved aside during fault"
             aside_files = [
                 p
@@ -2911,7 +3114,7 @@ class TestNativeAcceptRecorder:
             assert len(aside_files) == 1, f"expected aside backup on disk, got {aside_files}"
             assert aside_files[0].read_text(encoding="utf-8") == orig_text
             proc_kill.send_signal(signal.SIGKILL)
-            proc_kill.wait(timeout=5)
+            proc_kill.wait(timeout=15)
         finally:
             if proc_kill.poll() is None:
                 proc_kill.kill()
@@ -2949,25 +3152,30 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "config-remove",
                     "--fault-timeout",
-                    "10",
+                    "20",
                 ],
                 env=sig_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            sig_out = ""
+            sig_err = ""
             try:
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 15.0
                 while time.monotonic() < deadline and env_sig.config_file.exists():
-                    time.sleep(0.05)
+                    time.sleep(0.02)
                 assert not env_sig.config_file.exists()
                 proc_sig.send_signal(sig)
-                proc_sig.wait(timeout=5)
+                sig_out, sig_err = proc_sig.communicate(timeout=15)
             finally:
                 if proc_sig.poll() is None:
                     proc_sig.kill()
                     proc_sig.wait(timeout=5)
-            assert proc_sig.returncode != 0
+            assert proc_sig.returncode is not None
+            assert_accept_exit(
+                _parse_accept_result(proc_sig.returncode, sig_out, sig_err), nonzero=True
+            )
             assert env_sig.config_file.is_file(), f"config not restored on {sig.name}"
             assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text
             leftovers = [
@@ -3033,7 +3241,7 @@ class TestNativeAcceptRecorder:
             check=False,
         )
         elapsed = time.monotonic() - started
-        assert proc.returncode == 2, f"rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}"
+        assert_accept_exit(_parse_accept_result(proc.returncode, proc.stdout, proc.stderr), 2)
         assert elapsed < 3.0
         assert "--window-start" in proc.stderr or "--window-end" in proc.stderr, proc.stderr
 
@@ -3067,7 +3275,7 @@ class TestNativeAcceptRecorder:
         )
         bin_path.chmod(0o755)
 
-        c1, out1 = env1.run_accept(
+        res1 = env1.run_accept(
             [
                 "--window",
                 "0",
@@ -3077,7 +3285,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert c1 == 0, out1
+        assert_accept_exit(res1, 0)
+        out1 = res1.json
         assert out1["ok"] is True
         checks1 = _check_map(out1)
         assert checks1["recorder_verify"]["ok"] is True
@@ -3091,7 +3300,7 @@ class TestNativeAcceptRecorder:
         (
             env1.workspace / "data" / "raw" / "2026-12-10T12-00-05Z_10s_deadbeef_00000099.flac"
         ).write_bytes(b"fLaCunjournaled-in-window")
-        c2, out2 = env1.run_accept(
+        res2 = env1.run_accept(
             [
                 "--window",
                 "0",
@@ -3101,7 +3310,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert c2 == 1, out2
+        assert_accept_exit(res2, 1)
+        out2 = res2.json
         assert out2["ok"] is False
         checks2 = _check_map(out2)
         assert checks2["recorder_verify"]["ok"] is True
@@ -3132,7 +3342,7 @@ class TestNativeAcceptRecorder:
         _init_recordings_db(
             env1.db_path, [f"{env1.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
         )
-        c1, out1 = env1.run_accept(
+        res1 = env1.run_accept(
             [
                 "--window",
                 "0",
@@ -3142,7 +3352,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert c1 == 0, out1
+        assert_accept_exit(res1, 0)
+        out1 = res1.json
         assert out1["ok"] is True
         assert _check_map(out1)["window_segments_and_journal"]["ok"] is True
 
@@ -3192,7 +3403,7 @@ class TestNativeAcceptRecorder:
             (env_b.workspace / "journal" / "segments-2026-12-10.jsonl").write_text(
                 json.dumps(eb, separators=(",", ":")) + "\n", encoding="utf-8"
             )
-            cb, outb = env_b.run_accept(
+            resb = env_b.run_accept(
                 [
                     "--window",
                     "0",
@@ -3202,7 +3413,8 @@ class TestNativeAcceptRecorder:
                     "2026-12-10T12:00:10Z",
                 ]
             )
-            assert cb == 1, outb
+            assert_accept_exit(resb, 1)
+            outb = resb.json
             assert "error_type" not in outb, outb
             win_b = _check_map(outb)["window_segments_and_journal"]
             assert win_b["ok"] is False
@@ -3243,15 +3455,17 @@ class TestNativeAcceptRecorder:
                     "--fault",
                     "config-change",
                     "--fault-timeout",
-                    "10",
+                    "20",
                 ],
                 env=sig_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            sig_out = ""
+            sig_err = ""
             try:
-                deadline = time.monotonic() + 10.0
+                deadline = time.monotonic() + 15.0
                 bumped_seen = False
                 while time.monotonic() < deadline:
                     try:
@@ -3261,15 +3475,18 @@ class TestNativeAcceptRecorder:
                             break
                     except OSError, json.JSONDecodeError:
                         pass
-                    time.sleep(0.05)
+                    time.sleep(0.02)
                 assert bumped_seen, "config revision was not bumped to 2 during fault"
                 proc_sig.send_signal(sig)
-                proc_sig.wait(timeout=10)
+                sig_out, sig_err = proc_sig.communicate(timeout=15)
             finally:
                 if proc_sig.poll() is None:
                     proc_sig.kill()
                     proc_sig.wait(timeout=5)
-            assert proc_sig.returncode != 0
+            assert proc_sig.returncode is not None
+            assert_accept_exit(
+                _parse_accept_result(proc_sig.returncode, sig_out, sig_err), nonzero=True
+            )
             assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
                 f"config not restored byte-for-byte after {sig.name}"
             )
@@ -3343,7 +3560,7 @@ class TestNativeAcceptRecorder:
             env_sha.db_path,
             [f"{env_sha.workspace_name}/data/raw/{e_sha['files']['raw']['name']}"],
         )
-        c_sha, out_sha = env_sha.run_accept(
+        res_sha = env_sha.run_accept(
             [
                 "--window",
                 "0",
@@ -3353,8 +3570,8 @@ class TestNativeAcceptRecorder:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert c_sha == 0, out_sha
-        assert _check_map(out_sha)["window_segments_and_journal"]["ok"] is True
+        assert_accept_exit(res_sha, 0)
+        assert _check_map(res_sha.json)["window_segments_and_journal"]["ok"] is True
 
         # 4. --soak combined with --fault or --fault-usb-unbind exits 2 (CLI usage error).
         for bad_cli in (
@@ -3368,7 +3585,7 @@ class TestNativeAcceptRecorder:
                 timeout=10,
                 check=False,
             )
-            assert proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr!r}"
+            assert_accept_exit(_parse_accept_result(proc.returncode, proc.stdout, proc.stderr), 2)
             assert "--soak" in proc.stderr, proc.stderr
 
 
@@ -3541,8 +3758,10 @@ class TestR2cReviewFixes:
             mp.setattr(accept_mod.os, "stat", _make_stat(real_stat, script_ov))
             mp.setattr(accept_mod.os, "lstat", _make_stat(real_lstat, script_ov))
             code_a1 = accept_mod.main(["--root", str(env_sym.root), "--window", "0"])
-        out_a1 = json.loads(capsys.readouterr().out)
-        assert code_a1 == 1, out_a1
+        cap_a1 = capsys.readouterr()
+        res_a1 = _parse_accept_result(code_a1, cap_a1.out, cap_a1.err)
+        assert_accept_exit(res_a1, 1)
+        out_a1 = res_a1.json
         assert "symlink" in out_a1["error"].lower(), out_a1
 
         # (a2) Root mode without --config refuses a symlinked config/recorder directory.
@@ -3561,8 +3780,10 @@ class TestR2cReviewFixes:
             mp.setattr(accept_mod.os, "stat", _make_stat(real_stat, script_ov))
             mp.setattr(accept_mod.os, "lstat", _make_stat(real_lstat, script_ov))
             code_a2 = accept_mod.main(["--root", str(env_symdir.root), "--window", "0"])
-        out_a2 = json.loads(capsys.readouterr().out)
-        assert code_a2 == 1, out_a2
+        cap_a2 = capsys.readouterr()
+        res_a2 = _parse_accept_result(code_a2, cap_a2.out, cap_a2.err)
+        assert_accept_exit(res_a2, 1)
+        out_a2 = res_a2.json
         assert "symlink" in out_a2["error"].lower(), out_a2
 
         # (b) _load_targets rejects traversal / separators in workspace_name and instance_id.
@@ -3644,7 +3865,7 @@ class TestR2cReviewFixes:
         env.sys_state[env.unit][prop_name] = raw_value
         env._save_sys_state()
 
-        code, out = env.run_accept(
+        res = env.run_accept(
             [
                 "--window",
                 "0",
@@ -3654,8 +3875,8 @@ class TestR2cReviewFixes:
                 "2026-12-10T12:00:10Z",
             ]
         )
-        assert code == 1, out
-        stab = _check_map(out)["stability_and_memory"]
+        assert_accept_exit(res, 1)
+        stab = _check_map(res.json)["stability_and_memory"]
         assert stab["ok"] is False, stab
         assert any(prop_name in issue for issue in stab["issues"]), stab
 
@@ -3715,8 +3936,10 @@ class TestR2cReviewFixes:
                     "2026-12-10T12:00:10Z",
                 ]
             )
-        out = json.loads(capsys.readouterr().out)
-        assert code == 1, out
+        captured = capsys.readouterr()
+        res = _parse_accept_result(code, captured.out, captured.err)
+        assert_accept_exit(res, 1)
+        out = res.json
         checks = _check_map(out)
         assert set(checks) == {
             "unit_and_status",
@@ -3960,3 +4183,125 @@ class TestR2cReviewFixes:
                 accept_mod._read_config_text(cfg_link)
         cause = exc_info.value.__cause__
         assert isinstance(cause, OSError) and cause.errno == errno.ELOOP
+
+
+@pytest.mark.unit
+class TestAcceptExitHelper:
+    """Unit tests for the shared ``assert_accept_exit`` failure-formatting helper."""
+
+    def test_passing_exit_codes_do_not_raise(self) -> None:
+        ok_res = _parse_accept_result(0, json.dumps({"ok": True, "checks": []}), "")
+        fail_res = _parse_accept_result(1, json.dumps({"ok": False, "checks": []}), "")
+        sig_res = _parse_accept_result(-15, "", "")
+
+        assert_accept_exit(ok_res, 0)
+        assert_accept_exit(fail_res, 1)
+        assert_accept_exit(fail_res, nonzero=True)
+        assert_accept_exit(sig_res, nonzero=True)
+
+    def test_failure_message_shows_not_ok_checks_and_stderr_and_omits_ok_checks(self) -> None:
+        payload = {
+            "ok": False,
+            "checks": [
+                {"name": "unit_and_status", "ok": True, "issues": []},
+                {
+                    "name": "fault_config_change",
+                    "ok": False,
+                    "instance_id": "mic-01",
+                    "issues": ["config revision 2 not applied within 3.0s"],
+                },
+                {
+                    "name": "fault_config_remove",
+                    "ok": False,
+                    "instance_id": "mic-01",
+                    "finalised": False,
+                    "issues": ["recorder did not enter standby(no_config) within 3.0s"],
+                },
+            ],
+        }
+        res = _parse_accept_result(1, json.dumps(payload), "warning: fake stderr detail\n")
+
+        with pytest.raises(AssertionError) as exc_info:
+            assert_accept_exit(res, 0)
+
+        msg = str(exc_info.value)
+        assert "exited with 1 (expected exit code == 0)" in msg
+        assert "fault_config_change" in msg
+        assert "config revision 2 not applied within 3.0s" in msg
+        assert "fault_config_remove" in msg
+        assert '"finalised": false' in msg
+        assert "recorder did not enter standby(no_config) within 3.0s" in msg
+        assert "unit_and_status" not in msg
+        assert "warning: fake stderr detail" in msg
+
+    def test_failure_message_formats_soak_rounds_and_top_level_errors(self) -> None:
+        soak_payload = {
+            "ok": False,
+            "rounds": [
+                {"round": 1, "ok": True, "checks": [{"name": "unit_and_status", "ok": True}]},
+                {
+                    "round": 2,
+                    "ok": False,
+                    "checks": [
+                        {
+                            "name": "stability_and_memory",
+                            "ok": False,
+                            "issues": ["start_count changed during window (1 -> 2)"],
+                        }
+                    ],
+                },
+            ],
+        }
+        soak_res = _parse_accept_result(1, json.dumps(soak_payload), "")
+        with pytest.raises(AssertionError) as soak_exc:
+            assert_accept_exit(soak_res, 0)
+        soak_msg = str(soak_exc.value)
+        assert "round 2 / stability_and_memory" in soak_msg
+        assert "start_count changed during window (1 -> 2)" in soak_msg
+        assert "unit_and_status" not in soak_msg
+        assert "stderr: <empty>" in soak_msg
+
+        err_payload = {
+            "ok": False,
+            "error_type": "RuntimeError",
+            "error": "boom during preflight",
+            "checks": [],
+        }
+        err_res = _parse_accept_result(1, json.dumps(err_payload), "Traceback: boom\n")
+        with pytest.raises(AssertionError) as err_exc:
+            assert_accept_exit(err_res, 0)
+        err_msg = str(err_exc.value)
+        assert "error: RuntimeError: boom during preflight" in err_msg
+        assert "checks not ok: (none)" in err_msg
+        assert "Traceback: boom" in err_msg
+
+    def test_failure_message_handles_non_json_output_and_nonzero_expectation(self) -> None:
+        cli_res = _parse_accept_result(2, "", "accept_recorder.py: error: bad arg\n")
+        with pytest.raises(AssertionError) as cli_exc:
+            assert_accept_exit(cli_res, 0)
+        cli_msg = str(cli_exc.value)
+        assert "exited with 2 (expected exit code == 0)" in cli_msg
+        assert "stdout: <empty>" in cli_msg
+        assert "accept_recorder.py: error: bad arg" in cli_msg
+
+        with pytest.raises(AssertionError) as json_exc:
+            _ = cli_res.json
+        assert "valid JSON object on stdout" in str(json_exc.value)
+        assert "accept_recorder.py: error: bad arg" in str(json_exc.value)
+
+        raw_res = _parse_accept_result(1, "not-json-stdout\n", "raw stderr\n")
+        with pytest.raises(AssertionError) as raw_exc:
+            assert_accept_exit(raw_res, 0)
+        raw_msg = str(raw_exc.value)
+        assert "stdout: not-json-stdout" in raw_msg
+        assert "stderr: raw stderr" in raw_msg
+
+        ok_res = _parse_accept_result(
+            0, json.dumps({"ok": True, "checks": [{"name": "indexed", "ok": True}]}), ""
+        )
+        with pytest.raises(AssertionError) as nz_exc:
+            assert_accept_exit(ok_res, nonzero=True)
+        nz_msg = str(nz_exc.value)
+        assert "exited with 0 (expected exit code != 0)" in nz_msg
+        assert "checks not ok: (none)" in nz_msg
+        assert "stderr: <empty>" in nz_msg
