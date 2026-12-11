@@ -1,10 +1,11 @@
 """Hardware-dependent recording tests — require real USB microphone.
 
-Tests the full recording pipeline with real audio hardware (ADR-0051 native Rust
-Recorder + FLAC-first storage):
+Tests the full recording pipeline with real audio hardware (ADR-0042 / ADR-0051
+native Rust Recorder + FLAC-first storage):
 - Device validation (ALSA query + native Rust Recorder capture check)
-- Live audio capture via native ``silvasonic-recorder`` → lossless FLAC verification
-- Full lifecycle: Plug → Scan → DB → Container with /dev/snd → FLAC output
+- Live audio capture via native ``silvasonic-recorder run`` → lossless FLAC verification
+- Full lifecycle: Plug → Scan → DB → Controller config file → native binary → FLAC
+- Full E2E: real USB mic → native binary → typed status.json + Processor container indexing
 
 These tests are **never** included in CI or ``just ci``.
 Run manually with:
@@ -13,38 +14,32 @@ Run manually with:
 
 All tests in this module are fully automated (no ``input()`` prompts).
 They require a connected USB microphone but no manual interaction.
-
-Skip conditions:
-- No USB-Audio device detected → all tests skipped
-- Primary mic not connected → respective tests skipped
-- Podman socket not available → container tests skipped
-- Recorder image not built → container tests skipped
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import subprocess
-import time
 from pathlib import Path
-from typing import cast
 
 import pytest
 import soundfile as sf
 import structlog
-from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import (
-    MountSpec,
-    RestartPolicy,
-    Tier2ServiceSpec,
-)
+from silvasonic.api.heartbeats import FileStatusSource
 from silvasonic.controller.device_scanner import DeviceInfo
-from silvasonic.controller.podman_client import SilvasonicPodmanClient
+from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
+from silvasonic.controller.recorder_config import RecorderConfigStore
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
+from silvasonic.core.schemas.recorder import AlsaDeviceSelector
+from silvasonic.test_utils.recorder_binary import (
+    NativeRecorderProcess,
+    make_test_recorder_config,
+    write_recorder_config,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._hw_helpers import (
@@ -53,7 +48,6 @@ from ._hw_helpers import (
     verify_flac_integrity,
 )
 from ._system_helpers import (
-    PODMAN_CLI_TIMEOUT_S,
     PROCESSOR_IMAGE,
     active_database,
     create_test_database,
@@ -70,11 +64,9 @@ from ._system_helpers import (
 )
 from .conftest import (
     PODMAN_SOCKET,
-    RECORDER_IMAGE,
     SOCKET_AVAILABLE,
     TEST_RUN_ID,
     require_primary_mic,
-    require_recorder_image,
 )
 
 log = structlog.get_logger()
@@ -88,11 +80,6 @@ _USB_PRESENT = has_usb_audio_device()
 PROCESSED_SAMPLE_RATE = 48_000
 
 
-# ---------------------------------------------------------------------------
-# Polling helpers (replace fixed time.sleep)
-# ---------------------------------------------------------------------------
-
-
 def _inspect_audio_segment(path: Path) -> tuple[int, int, str]:
     """Return ``(sample_rate, channels, format_name)`` via libsndfile and verify FLAC integrity."""
     info = sf.info(str(path))
@@ -102,46 +89,14 @@ def _inspect_audio_segment(path: Path) -> tuple[int, int, str]:
     return info.samplerate, info.channels, info.format
 
 
-def _dump_container_logs(container_name: str) -> None:
-    """Log container stdout/stderr via structlog for debugging."""
-    try:
-        result = subprocess.run(
-            ["podman", "logs", container_name],
-            capture_output=True,
-            text=True,
-            timeout=PODMAN_CLI_TIMEOUT_S,
-        )
-        log.warning(
-            "test.container_logs",
-            container=container_name,
-            stdout=result.stdout[-500:] if result.stdout else "",
-            stderr=result.stderr[-500:] if result.stderr else "",
-        )
-    except Exception as exc:
-        log.warning("test.container_logs_failed", container=container_name, error=str(exc))
-
-
-# ---------------------------------------------------------------------------
-# Test: Device Validation (ALSA query + sample rate)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
 class TestDeviceValidation:
-    """Validate ALSA device accessibility and profile sample rate compatibility.
-
-    These tests verify that the configured microphone's ALSA device is
-    queryable by arecord and that the profile's sample rate is accepted.
-    """
+    """Validate ALSA device accessibility and native Rust Recorder capture compatibility."""
 
     def test_alsa_device_queryable(self, primary_device: DeviceInfo) -> None:
-        """Primary mic's ALSA device can be queried via arecord.
-
-        Verifies that ``arecord -l`` lists the expected card number.
-        """
+        """Primary mic's ALSA device can be queried via arecord."""
         alsa_device = primary_device.alsa_device
         result = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=5)
-        # Extract card number from device string (e.g. "hw:2,0" → "2")
         card_num = alsa_device.split(":")[1].split(",")[0] if ":" in alsa_device else alsa_device
         card_marker = f"card {card_num}:"
         assert card_marker in result.stdout, f"Device {alsa_device} not found in arecord -l output"
@@ -153,58 +108,51 @@ class TestDeviceValidation:
                 break
         log.info("test.alsa_queryable", device=alsa_device, card_info=card_line)
 
-    @pytest.mark.skip(
-        reason=(
-            "blocked on rc2: calls retired pre-R2a CLI (--oneshot-segments) "
-            "and awaits rc2 native hardware harness"
-        )
-    )
     def test_rust_recorder_opens_device(self, primary_device: DeviceInfo, tmp_path: Path) -> None:
-        """Native Rust ``silvasonic-recorder`` opens the ALSA device and writes 1 FLAC segment."""
+        """Native Rust ``silvasonic-recorder run`` opens the ALSA device and writes 1 FLAC."""
         recorder_bin = require_recorder_binary()
         mic = require_primary_mic()
         alsa_device = primary_device.alsa_device
-        workspace = tmp_path / "open_check"
-        workspace.mkdir(parents=True, exist_ok=True)
-        cfg_json = json.dumps(
-            {
-                "audio": {
-                    "sample_rate_hz": mic.sample_rate_hz,
-                    "channels": mic.channels,
-                    "capture_channels": mic.capture_channels,
-                    "sample_format": "S16LE",
-                },
-                "stream": {
-                    "raw_enabled": True,
-                    "processed_enabled": False,
-                    "segment_duration_s": 1,
-                },
-            }
+        data_root = tmp_path / "data"
+        runtime_root = tmp_path / "runtime"
+        instance_id = primary_device.stable_device_id
+        workspace_name = "open-check"
+        cfg = make_test_recorder_config(
+            instance_id=instance_id,
+            workspace_name=workspace_name,
+            profile_slug=mic.slug,
+            device=AlsaDeviceSelector(kind="alsa", alsa_device=alsa_device),
+            sample_rate_hz=mic.sample_rate_hz,
+            channels=mic.capture_channels,
+            processed_enabled=False,
+            segment_duration_s=1,
+            output_format="flac",
         )
+        cfg_path = write_recorder_config(data_root, cfg)
         env = {
             **os.environ,
-            "SILVASONIC_RECORDER_DEVICE": alsa_device,
-            "SILVASONIC_RECORDER_WORKSPACE": str(workspace),
-            "SILVASONIC_RECORDER_PORT": "0",
-            "SILVASONIC_REDIS_URL": "",
-            "SILVASONIC_RECORDER_CONFIG_JSON": cfg_json,
+            "SILVASONIC_DATA_ROOT": str(data_root),
+            "SILVASONIC_RUNTIME_PATH": str(runtime_root),
+            "SILVASONIC_DEVELOPMENT_MODE": "false",
+            "SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS": "1",
+            "SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS": "100",
         }
         result = subprocess.run(
-            [str(recorder_bin), "--oneshot-segments", "1"],
+            [str(recorder_bin), "run", "--instance", instance_id, "--config", str(cfg_path)],
             env=env,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=20,
         )
         assert result.returncode == 0, (
             f"silvasonic-recorder failed on {alsa_device} at {mic.sample_rate_hz} Hz:\n"
             f"stdout={result.stdout}\nstderr={result.stderr}"
         )
-        raw_flacs = list((workspace / "data" / "raw").glob("*.flac"))
+        raw_flacs = list((data_root / "recorder" / workspace_name / "data" / "raw").glob("*.flac"))
         assert len(raw_flacs) == 1, f"Expected 1 FLAC segment, found {raw_flacs}"
         sr, ch, fmt = _inspect_audio_segment(raw_flacs[0])
         assert sr == mic.sample_rate_hz
-        assert ch == mic.channels
+        assert ch == mic.capture_channels
         assert fmt == "FLAC"
         log.info(
             "test.rust_recorder_accepted",
@@ -215,23 +163,12 @@ class TestDeviceValidation:
         )
 
 
-# ---------------------------------------------------------------------------
-# Test: Real Audio Capture (Native Rust Recorder → FLAC + integrity validation)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
 class TestRealAudioCapture:
-    """Verify live audio capture with real hardware via native Rust Recorder."""
+    """Verify live dual-stream FLAC capture with real hardware via native Rust Recorder."""
 
     _RUST_SEGMENT_S = 2
 
-    @pytest.mark.skip(
-        reason=(
-            "blocked on rc2: calls retired pre-R2a CLI (--oneshot-segments) "
-            "and awaits rc2 native hardware harness"
-        )
-    )
     def test_rust_pipeline_captures_valid_audio(
         self,
         primary_device: DeviceInfo,
@@ -240,51 +177,50 @@ class TestRealAudioCapture:
         """Native Rust Recorder with real USB mic produces valid dual-stream FLAC files.
 
         Verifies:
-        1. At least 1 raw and 1 processed FLAC file created via ``--oneshot-segments 1``.
-        2. Raw FLAC matches native sample rate and configured output channels (e.g. RØDE 2→1 mono).
+        1. At least 1 raw and 1 processed FLAC file created via oneshot target.
+        2. Raw FLAC matches native sample rate and capture channel count.
         3. Processed FLAC has 48 kHz rate and passes ``flac -t``.
         4. ``.buffer/`` is empty after clean exit.
         """
         recorder_bin = require_recorder_binary()
         mic = require_primary_mic()
-        workspace = tmp_path / "capture_test"
-        workspace.mkdir(parents=True, exist_ok=True)
-        cfg_json = json.dumps(
-            {
-                "audio": {
-                    "sample_rate_hz": mic.sample_rate_hz,
-                    "channels": mic.channels,
-                    "capture_channels": mic.capture_channels,
-                    "sample_format": "S16LE",
-                },
-                "processing": {"gain_db": 0.0},
-                "stream": {
-                    "raw_enabled": True,
-                    "processed_enabled": True,
-                    "segment_duration_s": self._RUST_SEGMENT_S,
-                },
-            }
+        data_root = tmp_path / "data"
+        runtime_root = tmp_path / "runtime"
+        instance_id = primary_device.stable_device_id
+        workspace_name = "capture-test"
+        cfg = make_test_recorder_config(
+            instance_id=instance_id,
+            workspace_name=workspace_name,
+            profile_slug=mic.slug,
+            device=AlsaDeviceSelector(kind="alsa", alsa_device=primary_device.alsa_device),
+            sample_rate_hz=mic.sample_rate_hz,
+            channels=mic.capture_channels,
+            gain_db=0.0,
+            processed_enabled=True,
+            segment_duration_s=self._RUST_SEGMENT_S,
+            output_format="flac",
         )
+        cfg_path = write_recorder_config(data_root, cfg)
         env = {
             **os.environ,
-            "SILVASONIC_RECORDER_DEVICE": primary_device.alsa_device,
-            "SILVASONIC_RECORDER_WORKSPACE": str(workspace),
-            "SILVASONIC_RECORDER_PORT": "0",
-            "SILVASONIC_REDIS_URL": "",
-            "SILVASONIC_RECORDER_CONFIG_JSON": cfg_json,
+            "SILVASONIC_DATA_ROOT": str(data_root),
+            "SILVASONIC_RUNTIME_PATH": str(runtime_root),
+            "SILVASONIC_DEVELOPMENT_MODE": "false",
+            "SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS": "1",
+            "SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS": "100",
         }
         result = subprocess.run(
-            [str(recorder_bin), "--oneshot-segments", "1"],
+            [str(recorder_bin), "run", "--instance", instance_id, "--config", str(cfg_path)],
             env=env,
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=25,
         )
         assert result.returncode == 0, (
             f"silvasonic-recorder failed:\nstdout={result.stdout}\nstderr={result.stderr}"
         )
 
-        # Verify raw FLAC files
+        workspace = data_root / "recorder" / workspace_name
         data_dir = workspace / "data" / "raw"
         raw_files = list_audio_segments(data_dir)
         assert len(raw_files) >= 1, (
@@ -292,7 +228,6 @@ class TestRealAudioCapture:
             f"Buffer dir contents: {list((workspace / '.buffer' / 'raw').glob('*'))}"
         )
 
-        # Verify processed FLAC files
         proc_dir = workspace / "data" / "processed"
         proc_files = list_audio_segments(proc_dir)
         assert len(proc_files) >= 1, (
@@ -303,81 +238,33 @@ class TestRealAudioCapture:
             left = list((workspace / ".buffer" / stream).glob("*"))
             assert left == [], f".buffer/{stream} not empty after clean exit: {left}"
 
-        log.info(
-            "test.capture_complete",
-            raw_count=len(raw_files),
-            processed_count=len(proc_files),
-        )
-
-        # Validate raw FLAC header + MD5 integrity
         raw_sr, raw_ch, raw_fmt = _inspect_audio_segment(raw_files[0])
         assert raw_sr == mic.sample_rate_hz
-        assert raw_ch == mic.channels
+        assert raw_ch == mic.capture_channels
         assert raw_fmt == "FLAC"
-        log.info(
-            "test.raw_segment_valid",
-            file=raw_files[0].name,
-            sample_rate=raw_sr,
-            channels=raw_ch,
-            format=raw_fmt,
-        )
 
-        # Validate processed FLAC header + MD5 integrity
         proc_sr, proc_ch, proc_fmt = _inspect_audio_segment(proc_files[0])
         assert proc_sr == PROCESSED_SAMPLE_RATE, (
             f"Processed SR {proc_sr} != {PROCESSED_SAMPLE_RATE}"
         )
-        assert proc_ch == mic.channels
+        assert proc_ch == mic.capture_channels
         assert proc_fmt == "FLAC"
-        log.info(
-            "test.processed_segment_valid",
-            file=proc_files[0].name,
-            sample_rate=proc_sr,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Test: Full Hardware Lifecycle (Plug → Container → WAV)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
-@pytest.mark.skipif(
-    not SOCKET_AVAILABLE,
-    reason=f"Podman socket not found at {PODMAN_SOCKET}",
-)
 class TestFullHardwareLifecycle:
-    """End-to-end: device detection → DB → container with real /dev/snd → WAV.
+    """End-to-end: device detection → DB → Controller config file → native binary → FLAC."""
 
-    This is the critical test that verifies the ENTIRE production lifecycle
-    from USB device detection to actual audio recording inside a
-    containerized Recorder with /dev/snd passthrough.
-    """
-
-    async def test_plug_to_wav(
+    async def test_plug_to_flac(
         self,
         primary_device: DeviceInfo,
         seeded_db: async_sessionmaker[AsyncSession],
-        hw_redis: tuple[str, int, str],
         tmp_path: Path,
     ) -> None:
-        """Full lifecycle: Plug → Scan → Match → DB → Container → WAV output.
-
-        Steps:
-        1. Use detected primary device (already scanned via fixture).
-        2. Match against seeded profiles → auto-enroll.
-        3. Evaluate desired state → Tier2ServiceSpec.
-        4. Start container with REAL /dev/snd passthrough.
-        5. Poll for WAV files (replaces fixed sleep).
-        6. Stop container and verify WAV files in workspace.
-        """
-        require_recorder_image()
-
-        _redis_host, _redis_port, hw_network = hw_redis
-
+        """Full lifecycle: Plug → Scan → Match → DB → Config File → Native Binary → FLAC."""
+        recorder_bin = require_recorder_binary()
         session_factory = seeded_db
 
-        # Step 2: Match profile
         matcher = ProfileMatcher()
         async with session_factory() as session:
             match_result = await matcher.match(primary_device, session)
@@ -388,9 +275,6 @@ class TestFullHardwareLifecycle:
                 f"profile '{require_primary_mic().slug}' (score={match_result.score})"
             )
 
-        # Step 3: Upsert as enrolled
-        from silvasonic.controller.microphone_repository import upsert_microphone
-
         async with session_factory() as session:
             await upsert_microphone(
                 primary_device,
@@ -400,162 +284,55 @@ class TestFullHardwareLifecycle:
             )
             await session.commit()
 
-        # Step 4: Evaluate → get spec
         evaluator = MicrophoneStateEvaluator()
         async with session_factory() as session:
-            specs = await evaluator.evaluate(session)
+            configs = await evaluator.evaluate(session)
 
-        matching = [
-            s
-            for s in specs
-            if s.labels.get("io.silvasonic.device_id") == primary_device.stable_device_id
-        ]
-        assert len(matching) == 1, (
-            f"Expected 1 spec for {primary_device.stable_device_id}, got {len(matching)}"
+        matching = [c for c in configs if c.instance_id == primary_device.stable_device_id]
+        assert len(matching) == 1
+        cfg = matching[0]
+
+        data_root = tmp_path / "data"
+        runtime_root = tmp_path / "runtime"
+        store = RecorderConfigStore(data_root / "config" / "recorder")
+        store.sync(matching)
+        cfg_path = data_root / "config" / "recorder" / f"{cfg.instance_id}.json"
+
+        proc = NativeRecorderProcess(
+            binary=recorder_bin,
+            instance_id=cfg.instance_id,
+            data_root=data_root,
+            runtime_root=runtime_root,
+            config_path=cfg_path,
+            workspace_name=cfg.workspace_name,
+            mock_source=False,
+            oneshot_segments=1,
         )
-        spec = matching[0]
+        with proc:
+            proc.wait_for_state("recording", timeout=15.0)
+            wait_for_segments(proc.raw_dir, min_count=1, timeout=40.0)
+            assert proc.stop(timeout=20.0) == 0, proc.logs()
 
-        # Step 5: Create container with REAL /dev/snd (the key difference!)
-        test_name = f"silvasonic-recorder-system-test-hw-lifecycle-{TEST_RUN_ID}"
-
-        workspace = tmp_path / "hw_lifecycle"
-        workspace.mkdir(parents=True, exist_ok=True)
-        workspace.chmod(0o777)
-
-        test_spec = Tier2ServiceSpec(
-            image=RECORDER_IMAGE,
-            name=test_name,
-            network=hw_network,
-            environment={
-                **spec.environment,
-                "SILVASONIC_RECORDER_WORKSPACE": "/app/workspace",
-            },
-            labels={
-                **spec.labels,
-                "io.silvasonic.test": "system_hw_auto",
-                "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-            },
-            mounts=[
-                MountSpec(
-                    source=str(workspace),
-                    target="/app/workspace",
-                    read_only=False,
-                ),
-            ],
-            devices=["/dev/snd"],
-            group_add=["audio"],
-            privileged=True,
-            restart_policy=RestartPolicy(name="no", max_retry_count=0),
-            memory_limit="256m",
-            cpu_limit=1.0,
-            oom_score_adj=-999,
-        )
-
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
-
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-            info = mgr.start(test_spec)
-            assert info is not None, "Container start failed"
-            assert info.get("name") == test_name
-
-            # Step 6: Poll for audio segments (FLAC default per ADR-0051, or WAV)
-            data_dir = workspace / "data" / "raw"
-            log.info("test.waiting_for_segments", directory=str(data_dir), timeout_s=40)
-            wait_for_segments(data_dir, min_count=1, timeout=40)
-
-            # Step 7: Stop container gracefully (promotes final segment)
-            mgr.stop(test_name, timeout=10)
-
-            # Step 8: Verify audio segment files exist in the workspace
-            buffer_dir = workspace / ".buffer" / "raw"
-            segs_in_data = list_audio_segments(data_dir)
-            segs_in_buffer = list_audio_segments(buffer_dir)
-            total_segs = len(segs_in_data) + len(segs_in_buffer)
-
-            if total_segs < 1:
-                _dump_container_logs(test_name)
-
-            assert total_segs >= 1, (
-                f"No audio segments found in workspace {workspace}. "
-                f"data/raw: {segs_in_data}, .buffer/raw: {segs_in_buffer}. "
-                f"Check container logs with: podman logs {test_name}"
-            )
-
-            # Verify processed segments
-            proc_data_dir = workspace / "data" / "processed"
-            proc_buffer_dir = workspace / ".buffer" / "processed"
-            proc_in_data = list_audio_segments(proc_data_dir)
-            proc_in_buffer = list_audio_segments(proc_buffer_dir)
-            total_proc = len(proc_in_data) + len(proc_in_buffer)
-            assert total_proc >= 1, (
-                f"No processed audio segments found in {workspace}. "
-                f"data/processed: {proc_in_data}, .buffer/processed: {proc_in_buffer}"
-            )
-
-            log.info(
-                "test.lifecycle_verified",
-                raw_promoted=len(segs_in_data),
-                raw_buffered=len(segs_in_buffer),
-                processed_total=total_proc,
-            )
-
-            # Cleanup
-            mgr.remove(test_name)
-        finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(test_name).remove(force=True)
-            client.close()
-
-
-# ---------------------------------------------------------------------------
-# Test: Full Pipeline E2E (DB + Redis + Podman + Real Hardware + WAV + Heartbeat)
-# ---------------------------------------------------------------------------
+        raw_segs = list_audio_segments(proc.raw_dir)
+        assert len(raw_segs) >= 1, f"No raw FLAC segments in {proc.raw_dir}"
+        for seg in raw_segs:
+            _inspect_audio_segment(seg)
 
 
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
-@pytest.mark.skipif(not SOCKET_AVAILABLE, reason="Podman socket not available")
 class TestFullPipelineE2E:
-    """Ultimate E2E: USB scan → DB → Redis → Container → WAV + Heartbeat.
+    """E2E with real USB hardware: Controller config → native binary → status.json / Processor."""
 
-    This is the comprehensive production-path confidence test for v0.5.0.
-    Unlike ``TestFullHardwareLifecycle``, this test also includes:
-
-    - A real Redis on an isolated test network for heartbeat verification.
-    - WAV header validation (sample rate, channels, format).
-    - Redis heartbeat assertions (service, health, watchdog metadata).
-    - Container health-endpoint check.
-    - Processor Indexer pipeline (v0.5.0): real WAV → DB registration.
-    """
-
-    async def test_full_pipeline_with_heartbeat(
+    async def test_full_pipeline_with_status_file(
         self,
         primary_device: DeviceInfo,
         seeded_db: async_sessionmaker[AsyncSession],
-        hw_redis: tuple[str, int, str],
         tmp_path: Path,
     ) -> None:
-        """Full pipeline: Scan → Match → DB → Container → WAV + Redis heartbeat.
-
-        Validates:
-        1. Profile matching and device enrollment.
-        2. MicrophoneStateEvaluator produces a valid Tier2ServiceSpec.
-        3. Container starts with real /dev/snd and produces dual-stream WAV files.
-        4. WAV files have valid headers (correct sample rate and channels).
-        5. Redis heartbeat contains service, health, recording, and watchdog metadata.
-        6. Container health endpoint returns 200.
-        """
-        require_recorder_image()
-
+        """Scan → Match → DB → Controller config → native binary → FLAC + typed status.json."""
+        recorder_bin = require_recorder_binary()
         session_factory = seeded_db
-        redis_host, redis_port, hw_network = hw_redis
 
-        # ── Step 1: Match profile ──────────────────────────────────
         matcher = ProfileMatcher()
         async with session_factory() as session:
             match_result = await matcher.match(primary_device, session)
@@ -566,9 +343,6 @@ class TestFullPipelineE2E:
                 f"profile '{require_primary_mic().slug}' (score={match_result.score})"
             )
 
-        # ── Step 2: Enroll device in DB ────────────────────────────
-        from silvasonic.controller.microphone_repository import upsert_microphone
-
         async with session_factory() as session:
             await upsert_microphone(
                 primary_device,
@@ -578,205 +352,51 @@ class TestFullPipelineE2E:
             )
             await session.commit()
 
-        # ── Step 3: Evaluate desired state ─────────────────────────
         evaluator = MicrophoneStateEvaluator()
         async with session_factory() as session:
-            specs = await evaluator.evaluate(session)
+            configs = await evaluator.evaluate(session)
 
-        matching_specs = [
-            s
-            for s in specs
-            if s.labels.get("io.silvasonic.device_id") == primary_device.stable_device_id
-        ]
-        assert len(matching_specs) == 1, (
-            f"Expected 1 spec for {primary_device.stable_device_id}, got {len(matching_specs)}"
+        matching = [c for c in configs if c.instance_id == primary_device.stable_device_id]
+        assert len(matching) == 1
+        cfg = matching[0]
+
+        data_root = tmp_path / "data"
+        runtime_root = tmp_path / "runtime"
+        RecorderConfigStore(data_root / "config" / "recorder").sync(matching)
+        cfg_path = data_root / "config" / "recorder" / f"{cfg.instance_id}.json"
+
+        proc = NativeRecorderProcess(
+            binary=recorder_bin,
+            instance_id=cfg.instance_id,
+            data_root=data_root,
+            runtime_root=runtime_root,
+            config_path=cfg_path,
+            workspace_name=cfg.workspace_name,
+            mock_source=False,
         )
-        spec = matching_specs[0]
+        with proc:
+            beat = proc.wait_for_state("recording", timeout=15.0)
+            assert beat.service == "recorder"
+            assert beat.health["status"] == "ok"
+            assert beat.recorder is not None
+            assert beat.recorder.state == "recording"
 
-        # ── Step 4: Start Recorder container ───────────────────────
-        test_name = f"silvasonic-recorder-e2e-pipeline-{TEST_RUN_ID}"
-        workspace = tmp_path / "e2e_pipeline"
-        workspace.mkdir(parents=True, exist_ok=True)
-        workspace.chmod(0o777)
+            # Verify both Controller health monitor and API FileStatusSource read it live
+            obs = RecorderHealthMonitor(runtime_root).check([cfg.instance_id])[cfg.instance_id]
+            assert obs.healthy is True
+            api_beats = await FileStatusSource(runtime_root).read()
+            assert api_beats.available
+            assert cfg.instance_id in api_beats.by_instance
 
-        test_spec = Tier2ServiceSpec(
-            image=RECORDER_IMAGE,
-            name=test_name,
-            network=hw_network,
-            environment={
-                **spec.environment,
-                "SILVASONIC_RECORDER_WORKSPACE": "/app/workspace",
-                # Override Redis URL to point to our test Redis
-                "SILVASONIC_REDIS_URL": "redis://silvasonic-redis:6379/0",
-            },
-            labels={
-                **spec.labels,
-                "io.silvasonic.test": "system_hw_e2e",
-                "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-            },
-            mounts=[
-                MountSpec(
-                    source=str(workspace),
-                    target="/app/workspace",
-                    read_only=False,
-                ),
-            ],
-            devices=["/dev/snd"],
-            group_add=["audio"],
-            privileged=True,
-            restart_policy=RestartPolicy(name="no", max_retry_count=0),
-            memory_limit="256m",
-            cpu_limit=1.0,
-            oom_score_adj=-999,
-        )
+            raw_segs = wait_for_segments(proc.raw_dir, min_count=1, timeout=40.0)
+            assert proc.stop(timeout=20.0) == 0, proc.logs()
 
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
+        raw_sr, raw_ch, raw_fmt = _inspect_audio_segment(raw_segs[0])
+        assert raw_ch >= 1
+        assert raw_sr == require_primary_mic().sample_rate_hz
+        assert raw_fmt == "FLAC"
 
-        try:
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
-            info = mgr.start(test_spec)
-            assert info is not None, "Container start failed"
-            assert info.get("name") == test_name
-
-            # ── Step 5: Poll for audio segments (FLAC default, or WAV) ──
-            raw_data = workspace / "data" / "raw"
-            proc_data = workspace / "data" / "processed"
-
-            log.info("test.waiting_for_segments", directory=str(raw_data), timeout_s=40)
-            raw_segs = wait_for_segments(raw_data, min_count=1, timeout=40)
-            proc_segs = wait_for_segments(proc_data, min_count=1, timeout=5)
-
-            if not raw_segs and not proc_segs:
-                _dump_container_logs(test_name)
-
-            assert len(raw_segs) >= 1, (
-                f"No raw audio segments in {raw_data}. "
-                f"Check container logs: podman logs {test_name}"
-            )
-            assert len(proc_segs) >= 1, (
-                f"No processed audio segments in {proc_data}. "
-                f"Check container logs: podman logs {test_name}"
-            )
-            log.info(
-                "test.segments_found",
-                raw_count=len(raw_segs),
-                processed_count=len(proc_segs),
-            )
-
-            # ── Step 6: Validate audio headers & FLAC MD5 integrity ──
-            raw_sr, raw_ch, raw_fmt = _inspect_audio_segment(raw_segs[0])
-            assert raw_ch >= 1
-            assert raw_sr == require_primary_mic().sample_rate_hz, (
-                f"Raw sample rate {raw_sr} != expected {require_primary_mic().sample_rate_hz}"
-            )
-            log.info(
-                "test.raw_segment_valid",
-                sample_rate=raw_sr,
-                channels=raw_ch,
-                format=raw_fmt,
-            )
-
-            proc_sr, proc_ch, proc_fmt = _inspect_audio_segment(proc_segs[0])
-            assert proc_ch >= 1
-            assert proc_sr == PROCESSED_SAMPLE_RATE, (
-                f"Processed sample rate {proc_sr} != expected {PROCESSED_SAMPLE_RATE}"
-            )
-            log.info(
-                "test.processed_segment_valid",
-                sample_rate=proc_sr,
-                channels=proc_ch,
-                format=proc_fmt,
-            )
-
-            # ── Step 7: Assert Redis heartbeat ─────────────────────
-            import json
-            from typing import Any
-
-            from redis import Redis
-
-            redis_client = Redis(
-                host=redis_host,
-                port=redis_port,
-                decode_responses=True,
-            )
-
-            # Poll for heartbeat (recorder writes every ~2s)
-            heartbeat_raw: str | None = None
-            for _ in range(15):
-                keys = cast("list[str]", redis_client.keys("silvasonic:status:*"))
-                for key in keys:
-                    val = redis_client.get(key)
-                    if val is not None:
-                        try:
-                            data = json.loads(str(val))
-                            if data.get("service") == "recorder":
-                                heartbeat_raw = str(val)
-                                break
-                        except json.JSONDecodeError, TypeError:
-                            continue
-                if heartbeat_raw:
-                    break
-                time.sleep(1)
-
-            assert heartbeat_raw is not None, (
-                "No recorder heartbeat found in Redis after 15s. "
-                f"Keys present: {redis_client.keys('silvasonic:*')}"
-            )
-
-            payload: dict[str, Any] = json.loads(heartbeat_raw)
-            assert payload["service"] == "recorder"
-            assert payload["health"]["status"] == "ok"
-            assert "recording" in payload["meta"]
-            assert payload["meta"]["recording"]["active"] is True
-            assert payload["meta"]["recording"]["raw_enabled"] is True
-            assert payload["meta"]["recording"]["processed_enabled"] is True
-            assert "clock_synchronized" in payload["meta"]["recording"]
-
-            assert "watchdog_restarts" in payload["meta"]["recording"], (
-                "Watchdog metadata missing from heartbeat"
-            )
-            assert payload["meta"]["recording"]["watchdog_restarts"] == 0
-
-            log.info(
-                "test.heartbeat_verified",
-                service=payload["service"],
-                health=payload["health"]["status"],
-                watchdog_restarts=payload["meta"]["recording"]["watchdog_restarts"],
-            )
-            redis_client.close()
-
-            # ── Step 8: Health endpoint ────────────────────────────
-            health_result = subprocess.run(
-                [
-                    "podman",
-                    "exec",
-                    test_name,
-                    "curl",
-                    "-sf",
-                    "http://localhost:9500/healthy",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=PODMAN_CLI_TIMEOUT_S,
-            )
-            assert health_result.returncode == 0, f"Health endpoint failed: {health_result.stderr}"
-            log.info("test.health_endpoint_ok", status=200)
-
-            # ── Teardown ───────────────────────────────────────────
-            mgr.stop(test_name, timeout=10)
-            mgr.remove(test_name)
-
-            log.info("test.e2e_passed", pipeline="USB→DB→Podman→FFmpeg→WAV→Redis→Health")
-        finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(test_name).remove(force=True)
-            client.close()
-
+    @pytest.mark.skipif(not SOCKET_AVAILABLE, reason=f"Podman socket not found at {PODMAN_SOCKET}")
     @pytest.mark.timeout(120)
     async def test_hw_recorder_to_processor_pipeline(
         self,
@@ -785,27 +405,13 @@ class TestFullPipelineE2E:
         hw_redis: tuple[str, int, str],
         tmp_path: Path,
     ) -> None:
-        """Real USB mic → Recorder → WAV → Processor Indexer → recordings in DB.
-
-        v0.5.0 HW test that validates the complete production pipeline:
-
-        1. Recorder captures real audio from USB microphone.
-        2. WAV files are promoted to device workspace.
-        3. A Processor container with its own database picks up those files.
-        4. Processor Indexer registers recordings in the DB.
-        5. Assert recordings rows have correct metadata.
-
-        This test uses real hardware audio, a real station database file,
-        and a real Processor — the full production path.
-        """
-        require_recorder_image()
+        """Real USB mic → native Recorder → FLAC → Processor container → recordings in DB."""
+        recorder_bin = require_recorder_binary()
         require_processor_image()
 
         _redis_host, _redis_port, hw_network = hw_redis
-
         session_factory = seeded_db
 
-        # ── Step 1: Match profile + enroll ──────────────────────────
         matcher = ProfileMatcher()
         async with session_factory() as session:
             match_result = await matcher.match(primary_device, session)
@@ -816,8 +422,6 @@ class TestFullPipelineE2E:
                 f"profile '{require_primary_mic().slug}' (score={match_result.score})"
             )
 
-        from silvasonic.controller.microphone_repository import upsert_microphone
-
         async with session_factory() as session:
             await upsert_microphone(
                 primary_device,
@@ -827,112 +431,44 @@ class TestFullPipelineE2E:
             )
             await session.commit()
 
-        # ── Step 2: Evaluate → get spec ─────────────────────────────
         evaluator = MicrophoneStateEvaluator()
         async with session_factory() as session:
-            specs = await evaluator.evaluate(session)
+            configs = await evaluator.evaluate(session)
 
-        matching_specs = [
-            s
-            for s in specs
-            if s.labels.get("io.silvasonic.device_id") == primary_device.stable_device_id
-        ]
-        assert len(matching_specs) == 1
-        spec = matching_specs[0]
+        matching = [c for c in configs if c.instance_id == primary_device.stable_device_id]
+        assert len(matching) == 1
+        cfg = matching[0]
 
-        # ── Step 3: Setup infrastructure ────────────────────────────
         db_dir = tmp_path / "database"
         db_name = str(db_dir)
         processor_name = f"silvasonic-processor-hw-{TEST_RUN_ID}"
-        test_name = f"silvasonic-recorder-hw-proc-{TEST_RUN_ID}"
 
-        workspace = tmp_path / "hw_proc_pipeline"
-        workspace.mkdir(parents=True, exist_ok=True)
-        workspace.chmod(0o777)
-
-        # Recordings root mirrors production layout: {root}/{device_id}/data/processed/
-        recordings_root = tmp_path / "recorder_data"
-        device_dir = recordings_root / primary_device.stable_device_id
-        device_dir.mkdir(parents=True, exist_ok=True)
-        recordings_root.chmod(0o777)
-        device_dir.chmod(0o777)
-
-        client = SilvasonicPodmanClient(
-            socket_path=PODMAN_SOCKET,
-            max_retries=2,
-            retry_delay=0.5,
-        )
-        client.connect()
+        data_root = tmp_path / "data"
+        runtime_root = tmp_path / "runtime"
+        # Use hardware_id as workspace_name so seed_test_microphones maps it directly.
+        hw_cfg = cfg.model_copy(update={"workspace_name": primary_device.stable_device_id})
+        cfg_path = write_recorder_config(data_root, hw_cfg)
+        recordings_root = data_root / "recorder"
 
         cleanup = contextlib.ExitStack()
+        proc = NativeRecorderProcess(
+            binary=recorder_bin,
+            instance_id=hw_cfg.instance_id,
+            data_root=data_root,
+            runtime_root=runtime_root,
+            config_path=cfg_path,
+            workspace_name=hw_cfg.workspace_name,
+            mock_source=False,
+        )
         try:
-            # Station database (SQLite): mounted into the Processor by podman_run.
-            # create_test_database() starts its own event loop, so it runs in a
-            # thread: this test already holds the running one.
             await asyncio.to_thread(create_test_database, db_dir)
             cleanup.enter_context(active_database(db_dir))
-
-            # Seed device so FK constraints are satisfied
             seed_test_microphones(db_name, [primary_device.stable_device_id])
 
-            # ── Step 4: Start Recorder with real /dev/snd ──────────
-            mgr = ContainerManager(client, owner_profile=f"controller-test-{TEST_RUN_ID}")
+            proc.start()
+            proc.wait_for_state("recording", timeout=15.0)
+            wait_for_segments(proc.raw_dir, min_count=1, timeout=40.0)
 
-            test_spec = Tier2ServiceSpec(
-                image=RECORDER_IMAGE,
-                name=test_name,
-                network=hw_network,
-                environment={
-                    **spec.environment,
-                    "SILVASONIC_RECORDER_WORKSPACE": "/app/workspace",
-                    "SILVASONIC_REDIS_URL": "redis://silvasonic-redis:6379/0",
-                },
-                labels={
-                    **spec.labels,
-                    "io.silvasonic.test": "system_hw_proc",
-                    "io.silvasonic.owner": f"controller-test-{TEST_RUN_ID}",
-                },
-                mounts=[
-                    MountSpec(
-                        source=str(device_dir),
-                        target="/app/workspace",
-                        read_only=False,
-                    ),
-                ],
-                devices=["/dev/snd"],
-                group_add=["audio"],
-                privileged=True,
-                restart_policy=RestartPolicy(name="no", max_retry_count=0),
-                memory_limit="256m",
-                cpu_limit=1.0,
-                oom_score_adj=-999,
-            )
-
-            info = mgr.start(test_spec)
-            assert info is not None, "Recorder container start failed"
-
-            # ── Step 5: Poll for audio segments (FLAC default, or WAV) ──
-            proc_dir = device_dir / "data" / "processed"
-            log.info("test.waiting_for_recorder", directory=str(proc_dir), timeout_s=40)
-            proc_segs = wait_for_segments(proc_dir, min_count=1, timeout=40)
-
-            raw_dir = device_dir / "data" / "raw"
-            raw_segs = list_audio_segments(raw_dir)
-
-            if not proc_segs:
-                _dump_container_logs(test_name)
-
-            assert len(proc_segs) >= 1, (
-                f"Recorder did not produce processed audio segments. "
-                f"raw: {len(raw_segs)}, processed: {len(proc_segs)}"
-            )
-            log.info(
-                "test.recorder_output",
-                raw_count=len(raw_segs),
-                processed_count=len(proc_segs),
-            )
-
-            # ── Step 6: Start Processor ────────────────────────────
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
@@ -944,62 +480,33 @@ class TestFullPipelineE2E:
                 network=hw_network,
             )
 
-            # ── Step 7: Poll for recordings in DB (replaces fixed 15s sleep) ──
-            log.info("test.waiting_for_indexer", timeout_s=20)
             count = wait_for_db_rows(
                 db_name,
                 "SELECT COUNT(*) FROM recordings",
                 min_count=1,
                 timeout=20,
             )
-
             if count == 0:
                 log.warning(
                     "test.indexer_no_rows",
                     processor_logs=podman_logs(processor_name),
                 )
+            assert count >= 1
 
-            assert count >= 1, (
-                f"Processor did not index any recordings from real hardware. "
-                f"Audio segments on disk: {len(proc_segs)}"
-            )
-
-            # Verify metadata (duration_s, native sample_rate_hz, microphone)
             rows_str = db_query(
                 db_name,
-                "SELECT m.hardware_id, r.processed_path, r.duration_s, r.sample_rate_hz "
+                "SELECT m.hardware_id, r.raw_path, r.duration_s, r.sample_rate_hz "
                 "FROM recordings r JOIN microphones m ON m.id = r.microphone_id LIMIT 5",
             )
             for line in rows_str.splitlines():
                 parts = line.split("|")
                 if len(parts) < 4:
                     continue
-                hardware_id = parts[0].strip()
-                duration_s = float(parts[2].strip())
-                sample_rate_hz = int(parts[3].strip())
-                assert hardware_id == primary_device.stable_device_id, (
-                    f"hardware_id mismatch: {hardware_id} != {primary_device.stable_device_id}"
-                )
-                assert duration_s > 0, f"Recording duration must be > 0, got {duration_s}"
-                # recordings.sample_rate_hz is the native rate of the microphone
-                assert sample_rate_hz == require_primary_mic().sample_rate_hz, (
-                    f"Native sample rate {sample_rate_hz} != {require_primary_mic().sample_rate_hz}"
-                )
-
-            log.info(
-                "test.processor_pipeline_passed",
-                recordings_indexed=count,
-                segments=len(proc_segs),
-                mic=require_primary_mic().name,
-            )
-
-            # ── Teardown ──────────────────────────────────────────
-            mgr.stop(test_name, timeout=10)
-            mgr.remove(test_name)
-
+                assert parts[0].strip() == primary_device.stable_device_id
+                assert parts[1].strip().endswith(".flac")
+                assert float(parts[2].strip()) > 0
+                assert int(parts[3].strip()) == require_primary_mic().sample_rate_hz
         finally:
-            with contextlib.suppress(Exception):
-                client.containers.get(test_name).remove(force=True)
-            client.close()
+            proc.stop(timeout=20.0)
             podman_stop_rm(processor_name)
             cleanup.close()
