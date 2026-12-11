@@ -18,8 +18,8 @@ Usage:
 
 from __future__ import annotations
 
+import importlib.util
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, MutableMapping
@@ -357,6 +357,40 @@ def run_system() -> int:
     return _pytest("System", cmd_system())
 
 
+_RECORDER_PATH_MODULE = (
+    PROJECT_ROOT
+    / "packages"
+    / "test-utils"
+    / "src"
+    / "silvasonic"
+    / "test_utils"
+    / "_recorder_path.py"
+)
+
+
+def _find_recorder_binary() -> Path | None:
+    """Locate the native Recorder binary via ``find_recorder_binary()``.
+
+    Uses ``silvasonic.test_utils.recorder_binary.find_recorder_binary`` when
+    the workspace virtualenv is active, and loads the stdlib-only
+    ``_recorder_path.py`` module directly when invoked under system
+    ``BOOTSTRAP_PYTHON`` so preflight and tests always share one search order.
+    """
+    try:
+        from silvasonic.test_utils.recorder_binary import find_recorder_binary
+    except ImportError:
+        spec = importlib.util.spec_from_file_location(
+            "_silvasonic_recorder_path", _RECORDER_PATH_MODULE
+        )
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        finder: Callable[..., Path | None] = module.find_recorder_binary
+        return finder(repo_root=PROJECT_ROOT)
+    return find_recorder_binary(repo_root=PROJECT_ROOT)
+
+
 def _preflight_hw() -> None:
     """Print a pre-flight diagnostic banner for hardware tests."""
     sep = "═" * 58
@@ -406,23 +440,8 @@ def _preflight_hw() -> None:
     icon = ok if socket_ok else fail
     print(f"  {icon}  Podman socket ...... {socket_detail}")
 
-    # 3. Native Recorder binary (ADR-0042 / ADR-0051)
-    recorder_bin: Path | None = None
-    env_bin = os.environ.get("SILVASONIC_RECORDER_BIN")
-    if env_bin:
-        candidate = Path(env_bin)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            recorder_bin = candidate
-    if recorder_bin is None:
-        for rel in ("target/release/silvasonic-recorder", "target/debug/silvasonic-recorder"):
-            candidate = PROJECT_ROOT / rel
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                recorder_bin = candidate
-                break
-    if recorder_bin is None:
-        on_path = shutil.which("silvasonic-recorder")
-        if on_path:
-            recorder_bin = Path(on_path)
+    # 3. Native Recorder binary (ADR-0042 / ADR-0051) — exact same finder the tests use
+    recorder_bin = _find_recorder_binary()
     binary_ok = recorder_bin is not None
     binary_detail = str(recorder_bin) if recorder_bin is not None else "NOT FOUND"
     icon = ok if binary_ok else fail

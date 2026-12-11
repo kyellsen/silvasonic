@@ -480,3 +480,19 @@ class TestHardwarePreflightRecorderBinary:
 
         mock_find.assert_called_once_with(repo_root=tmp_path)
         assert f"Recorder binary .... {sentinel}" in capsys.readouterr().out
+
+    def test_preflight_finder_works_under_stdlib_fallback_without_venv(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under system BOOTSTRAP_PYTHON (no .venv), _find_recorder_binary still matches tests."""
+        for rel in ("target/debug/silvasonic-recorder", "target/release/silvasonic-recorder"):
+            binary = tmp_path / rel
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        monkeypatch.delenv("SILVASONIC_RECORDER_BIN", raising=False)
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setitem(sys.modules, "silvasonic.test_utils.recorder_binary", None)
+
+        assert test_runner._find_recorder_binary() == tmp_path / "target/debug/silvasonic-recorder"
