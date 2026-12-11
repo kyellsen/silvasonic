@@ -415,3 +415,68 @@ class TestWebParallelGateWiring:
         assert (_ROOT / "web" / "scripts" / "gate.test.mjs").is_file()
         vite_cfg = (_ROOT / "web" / "vite.config.ts").read_text(encoding="utf-8")
         assert "scripts/**/*.test.mjs" in vite_cfg
+
+
+@pytest.mark.unit
+class TestHardwarePreflightRecorderBinary:
+    """L5: hardware preflight names the exact binary ``find_recorder_binary()`` returns."""
+
+    def test_preflight_names_same_binary_as_find_recorder_binary_when_both_builds_exist(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """With both debug and release builds present, preflight matches test execution."""
+        from silvasonic.test_utils.recorder_binary import find_recorder_binary
+
+        for rel in ("target/debug/silvasonic-recorder", "target/release/silvasonic-recorder"):
+            binary = tmp_path / rel
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        monkeypatch.delenv("SILVASONIC_RECORDER_BIN", raising=False)
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", tmp_path)
+
+        expected = find_recorder_binary(repo_root=tmp_path)
+        assert expected == tmp_path / "target/debug/silvasonic-recorder"
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            stdout = "[]" if "ps" in cmd else "/run/user/1000/podman/podman.sock\n"
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        with patch.object(test_runner.subprocess, "run", side_effect=fake_run):
+            test_runner._preflight_hw()
+
+        out = capsys.readouterr().out
+        assert f"Recorder binary .... {expected}" in out, out
+
+    def test_preflight_delegates_to_find_recorder_binary(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Preflight uses ``find_recorder_binary`` rather than a duplicated search list."""
+        sentinel = tmp_path / "custom-recorder"
+        sentinel.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sentinel.chmod(0o755)
+
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", tmp_path)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            stdout = "[]" if "ps" in cmd else "/run/user/1000/podman/podman.sock\n"
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        with (
+            patch(
+                "silvasonic.test_utils.recorder_binary.find_recorder_binary",
+                return_value=sentinel,
+            ) as mock_find,
+            patch.object(test_runner.subprocess, "run", side_effect=fake_run),
+        ):
+            test_runner._preflight_hw()
+
+        mock_find.assert_called_once_with(repo_root=tmp_path)
+        assert f"Recorder binary .... {sentinel}" in capsys.readouterr().out
