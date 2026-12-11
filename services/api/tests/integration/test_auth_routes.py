@@ -49,6 +49,9 @@ from silvasonic.api.auth.throttle import (
     SETUP_IP_LIMIT,
     THROTTLE_WINDOW,
     TRUSTED_DEVICE_MAX_FAILURES,
+    TRUSTED_DEVICE_MAX_PER_USER,
+    TRUSTED_DEVICE_TTL,
+    issue_trusted_device,
 )
 from silvasonic.api.auth.tokens import create_personal_token, issue_fleet_agent_token
 from silvasonic.api.settings import ApiSettings
@@ -1105,6 +1108,173 @@ class TestLoginLogoutAndSessionRoutes:
                     ),
                 )
                 assert (r_after.status_code, r_after.json()["code"]) == (429, "rate_limited")
+
+    async def test_login_trusted_device_rotates_cookie_and_invalidates_stolen_copy(
+        self, tmp_path: Path
+    ) -> None:
+        """M2: trusted sign-in rotates the device cookie in place, invalidating any stolen copy."""
+        clock = _FakeClock()
+        shared_ip = "10.89.0.2"
+
+        async with _auth_env(tmp_path, trusted_proxies="127.0.0.1", clock=clock) as env:
+            alice, alice_pw = await _add_user(
+                env.writers, username="alice", role="admin", now=clock.utc()
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                # 1. First sign-in mints device_1.
+                _, _, device_1 = await _login_client(
+                    client,
+                    username="alice",
+                    password=alice_pw,
+                    headers={"X-Forwarded-For": shared_ip},
+                )
+                client.cookies.clear()
+
+                # Advance 30 days and sign in again with device_1 -> must rotate to device_2.
+                clock.advance(seconds=30 * 86_400)
+                r_second = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "alice", "password": alice_pw},
+                    headers=_csrf(
+                        **{
+                            "X-Forwarded-For": shared_ip,
+                            "Cookie": f"{DEVICE_COOKIE_NAME}={device_1}",
+                        }
+                    ),
+                )
+                assert r_second.status_code == 200
+                second_cookies = _parse_set_cookies(r_second)
+                device_2 = second_cookies[DEVICE_COOKIE_NAME]["value"]
+                assert device_2 != device_1
+
+                async with env.writers() as db:
+                    rows = (
+                        (
+                            await db.execute(
+                                select(TrustedDevice).where(TrustedDevice.user_id == alice.id)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                assert len(rows) == 1
+                assert rows[0].token_hash == hash_token(device_2)
+                assert rows[0].failed_attempts == 0
+                assert rows[0].expires_at == clock.utc() + TRUSTED_DEVICE_TTL
+
+                # 2. Saturate untrusted buckets; stolen device_1 is rejected with 429 immediately.
+                for _ in range(ACCOUNT_LIMIT):
+                    r = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "alice", "password": _make_password("bad")},
+                        headers=_csrf(**{"X-Forwarded-For": shared_ip}),
+                    )
+                    assert r.status_code == 401
+                for i in range(IP_LIMIT - ACCOUNT_LIMIT):
+                    r = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": f"decoy-{i}", "password": _make_password("bad")},
+                        headers=_csrf(**{"X-Forwarded-For": shared_ip}),
+                    )
+                    assert r.status_code == 401
+
+                r_stolen = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "alice", "password": _make_password("guess")},
+                    headers=_csrf(
+                        **{
+                            "X-Forwarded-For": shared_ip,
+                            "Cookie": f"{DEVICE_COOKIE_NAME}={device_1}",
+                        }
+                    ),
+                )
+                assert (r_stolen.status_code, r_stolen.json()["code"]) == (429, "rate_limited")
+
+                # 3. 9 wrong attempts + 10th correct on device_2 succeeds and rotates to device_3.
+                for _ in range(TRUSTED_DEVICE_MAX_FAILURES - 1):
+                    r_bad = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "alice", "password": _make_password("typo")},
+                        headers=_csrf(
+                            **{
+                                "X-Forwarded-For": shared_ip,
+                                "Cookie": f"{DEVICE_COOKIE_NAME}={device_2}",
+                            }
+                        ),
+                    )
+                    assert r_bad.status_code == 401
+
+                r_tenth_ok = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "alice", "password": alice_pw},
+                    headers=_csrf(
+                        **{
+                            "X-Forwarded-For": shared_ip,
+                            "Cookie": f"{DEVICE_COOKIE_NAME}={device_2}",
+                        }
+                    ),
+                )
+                assert r_tenth_ok.status_code == 200
+                device_3 = _parse_set_cookies(r_tenth_ok)[DEVICE_COOKIE_NAME]["value"]
+                assert device_3 != device_2
+
+                async with env.writers() as db:
+                    rows = (
+                        (
+                            await db.execute(
+                                select(TrustedDevice).where(TrustedDevice.user_id == alice.id)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                assert len(rows) == 1
+                assert rows[0].token_hash == hash_token(device_3)
+                assert rows[0].failed_attempts == 0
+
+                # 4. At the 32-device cap, rotating the oldest device does not evict any other row.
+                other_hashes: list[str] = []
+                async with write(env.writers) as db:
+                    for offset in range(1, TRUSTED_DEVICE_MAX_PER_USER):
+                        row, _ = await issue_trusted_device(
+                            db,
+                            alice.id,
+                            now=clock.utc() + timedelta(seconds=offset),
+                        )
+                        other_hashes.append(row.token_hash)
+
+                clock.advance(seconds=TRUSTED_DEVICE_MAX_PER_USER + 5)
+                r_cap = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "alice", "password": alice_pw},
+                    headers=_csrf(
+                        **{
+                            "X-Forwarded-For": shared_ip,
+                            "Cookie": f"{DEVICE_COOKIE_NAME}={device_3}",
+                        }
+                    ),
+                )
+                assert r_cap.status_code == 200
+                device_4 = _parse_set_cookies(r_cap)[DEVICE_COOKIE_NAME]["value"]
+                assert device_4 != device_3
+
+                async with env.writers() as db:
+                    remaining_hashes = {
+                        r.token_hash
+                        for r in (
+                            await db.execute(
+                                select(TrustedDevice).where(TrustedDevice.user_id == alice.id)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    }
+                assert len(remaining_hashes) == TRUSTED_DEVICE_MAX_PER_USER
+                assert hash_token(device_3) not in remaining_hashes
+                assert hash_token(device_4) in remaining_hashes
+                assert set(other_hashes) < remaining_hashes
 
     async def test_login_throttle_blocks_before_argon2_and_reopens_on_injected_clock(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
