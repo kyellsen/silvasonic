@@ -33,7 +33,10 @@ from silvasonic.api.auth.audit import (
     is_refusal_audit_action,
 )
 from silvasonic.api.auth.crypto import hash_password, hash_token, needs_rehash
-from silvasonic.api.auth.deps import OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS
+from silvasonic.api.auth.deps import (
+    DENIED_AUDIT_PER_ACTOR_LIMIT,
+    OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS,
+)
 from silvasonic.api.auth.middleware import (
     CSRF_HEADER,
     DEVICE_COOKIE_NAME,
@@ -1840,6 +1843,7 @@ class TestLoginLogoutAndSessionRoutes:
         # Case B: Single-IP peer (20 x 401 + 180 x 429) also bounded <= 25 audit & <= 64 throttle.
         clock_b = _FakeClock()
         async with _auth_env(tmp_path / "single-ip", clock=clock_b) as env:
+            statuses_b: list[int] = []
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
             ) as client:
@@ -1853,6 +1857,10 @@ class TestLoginLogoutAndSessionRoutes:
                         headers=_csrf(),
                     )
                     assert resp.status_code in (401, 429)
+                    statuses_b.append(resp.status_code)
+
+            assert statuses_b.count(401) == IP_LIMIT
+            assert statuses_b.count(429) == 200 - IP_LIMIT
 
             async with env.writers() as db:
                 audit_rows = (await db.execute(select(AuditLog))).scalars().all()
@@ -3606,3 +3614,390 @@ class TestSetup422AndAuditWarningRateLimit:
                         if e.get("event") == "auth.failed_audit_rate_limited"
                     ]
                     assert len(warnings_after) == 2
+
+
+@pytest.mark.integration
+class TestAuthRouteHardeningCoverage:
+    """Regression coverage closing a1h review L2 mutant gaps without altering behaviour."""
+
+    async def test_refusal_paths_never_log_or_echo_setup_code_or_password(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """L2 (mutants 52, 53): setup and login refusals never leak secrets in logs or DB."""
+        code_path = tmp_path / "setup.code"
+        real_code = create_setup_code_file(code_path)
+        wrong_code = f"BAD9-{secrets.token_hex(2).upper()}-9999-8888-7777"
+        attempted_setup_pw = _make_password("setup-refuse")
+        attempted_login_pw = _make_password("login-refuse")
+
+        async with _auth_env(tmp_path, setup_code_path=code_path) as env:
+            await _add_user(env.writers, username="alice", role="viewer")
+            # Remove the user first so setup stays unclaimed for the setup-refusal check,
+            # then test login refusal against an active user in a second sub-check.
+            async with write(env.writers) as db:
+                for row in (await db.execute(select(User))).scalars().all():
+                    await db.delete(row)
+
+            with (
+                caplog.at_level(logging.DEBUG),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    r_setup_401 = await client.post(
+                        f"{PREFIX}/setup",
+                        json={
+                            "setup_code": wrong_code,
+                            "admin": {"username": "owner", "password": attempted_setup_pw},
+                            "station": {"name": "Site"},
+                        },
+                        headers=_csrf(),
+                    )
+                    assert r_setup_401.status_code == 401
+
+                    r_login_401 = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "unknown-refusal", "password": attempted_login_pw},
+                        headers=_csrf(),
+                    )
+                    assert r_login_401.status_code == 401
+
+            secrets_to_hide = (
+                real_code,
+                normalize_setup_code(real_code),
+                wrong_code,
+                normalize_setup_code(wrong_code),
+                attempted_setup_pw,
+                attempted_login_pw,
+            )
+            for secret in secrets_to_hide:
+                assert secret not in caplog.text
+                assert secret not in r_setup_401.text
+                assert secret not in r_login_401.text
+                for event_dict in captured_logs:
+                    assert secret not in repr(event_dict)
+
+            con = sqlite3.connect(env.db_path)
+            try:
+                audit_dump = repr(con.execute("SELECT * FROM audit_log").fetchall())
+                for secret in secrets_to_hide:
+                    assert secret not in audit_dump
+            finally:
+                con.close()
+
+    async def test_failed_auth_audit_cap_is_shared_between_setup_and_login(
+        self, tmp_path: Path
+    ) -> None:
+        """L2 (mutant 15): POST /setup and POST /auth/login share one 20/min failed-audit cap."""
+        code_path = tmp_path / "setup.code"
+        create_setup_code_file(code_path)
+        clock = _FakeClock()
+
+        async with _auth_env(tmp_path, setup_code_path=code_path, clock=clock) as env:
+            with structlog.testing.capture_logs() as captured_logs:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    for _ in range(15):
+                        r_setup = await client.post(
+                            f"{PREFIX}/setup",
+                            json={
+                                "setup_code": "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ",
+                                "admin": {"username": "owner", "password": _make_password("s")},
+                                "station": {"name": "Site"},
+                            },
+                            headers=_csrf(),
+                        )
+                        assert r_setup.status_code == 401
+
+                    for idx in range(10):
+                        r_login = await client.post(
+                            f"{PREFIX}/auth/login",
+                            json={
+                                "username": f"shared-cap-{idx}",
+                                "password": _make_password("l"),
+                            },
+                            headers=_csrf(),
+                        )
+                        assert r_login.status_code in (401, 429)
+
+            async with env.writers() as db:
+                rows = (await db.execute(select(AuditLog))).scalars().all()
+            assert len(rows) == 20
+            assert sum(1 for r in rows if r.action == "auth.setup_failed") == 15
+            assert sum(1 for r in rows if r.action == "auth.login_failed") == 5
+            cap_warnings = [
+                e for e in captured_logs if e.get("event") == "auth.failed_audit_rate_limited"
+            ]
+            assert len(cap_warnings) == 1
+
+    async def test_operator_cannot_revoke_another_users_session(self, tmp_path: Path) -> None:
+        """L2 (mutant 21): operator is non-admin and receives 404 for another user's session."""
+        async with _auth_env(tmp_path) as env:
+            op_user, _ = await _add_user(env.writers, username="op-u", role="operator")
+            viewer_user, _ = await _add_user(env.writers, username="view-u", role="viewer")
+            async with write(env.writers) as db:
+                _, op_raw = create_session(db, op_user, now=env.clock.utc())
+                viewer_sess, _ = create_session(db, viewer_user, now=env.clock.utc())
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                resp = await client.delete(
+                    f"{PREFIX}/auth/sessions/{viewer_sess.id}",
+                    headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={op_raw}"),
+                )
+            assert (resp.status_code, resp.json()["code"]) == (404, "not_found")
+            async with env.writers() as db:
+                assert await db.get(AuthSession, viewer_sess.id) is not None
+
+    async def test_password_change_rate_limited_writes_refusal_audit_row(
+        self, tmp_path: Path
+    ) -> None:
+        """L2 (mutant 12): 429 on PUT /auth/password writes an auth.password_change_failed row."""
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            user, _ = await _add_user(env.writers, username="pw-rl-user", role="viewer")
+            async with write(env.writers) as db:
+                _, raw_sess = create_session(db, user, now=clock.utc())
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                headers = _csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={raw_sess}")
+                for _ in range(ACCOUNT_LIMIT):
+                    r_401 = await client.put(
+                        f"{PREFIX}/auth/password",
+                        json={
+                            "current_password": _make_password("bad"),
+                            "new_password": _make_password("new"),
+                        },
+                        headers=headers,
+                    )
+                    assert r_401.status_code == 401
+                r_429 = await client.put(
+                    f"{PREFIX}/auth/password",
+                    json={
+                        "current_password": _make_password("bad"),
+                        "new_password": _make_password("new"),
+                    },
+                    headers=headers,
+                )
+                assert (r_429.status_code, r_429.json()["code"]) == (429, "rate_limited")
+
+            async with env.writers() as db:
+                rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == "auth.password_change_failed")
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            reasons = [r.changes.get("reason") for r in rows if r.changes is not None]
+            assert "rate_limited" in reasons
+
+    async def test_record_failed_auth_audit_truncates_actor_name_to_64(
+        self, tmp_path: Path
+    ) -> None:
+        """L2 (mutant 10): record_failed_auth_audit truncates actor_name past 64 characters."""
+        from silvasonic.api.routes.auth import MAX_ACTOR_NAME_LENGTH, record_failed_auth_audit
+        from starlette.requests import Request
+
+        long_name = "a" * 100
+        async with _auth_env(tmp_path) as env:
+            scope: Scope = {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": f"{PREFIX}/auth/login",
+                "raw_path": f"{PREFIX}/auth/login".encode(),
+                "query_string": b"",
+                "headers": [],
+                "app": env.app,
+            }
+            req = Request(scope)
+            ok = await record_failed_auth_audit(
+                req,
+                actor_type="system",
+                actor_id=None,
+                actor_name=long_name,
+                action="auth.login_failed",
+                now=env.clock.utc(),
+            )
+            assert ok is True
+            async with env.writers() as db:
+                (row,) = (await db.execute(select(AuditLog))).scalars().all()
+            assert row.actor_name == long_name[:MAX_ACTOR_NAME_LENGTH]
+            assert len(row.actor_name) == 64
+
+    async def test_failed_audit_write_error_does_not_turn_401_into_503(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2 (mutant 23): a failed audit write keeps 401 invalid_credentials instead of 503."""
+        import silvasonic.api.routes.auth as auth_routes
+        from silvasonic.apikit.problems import ApiError
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise ApiError(503, "database_busy", "Database is locked.")
+
+        monkeypatch.setattr(auth_routes, "record_audit", _boom)
+
+        async with _auth_env(tmp_path) as env:
+            with structlog.testing.capture_logs() as captured_logs:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    resp = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "nobody", "password": _make_password("bad")},
+                        headers=_csrf(),
+                    )
+            assert (resp.status_code, resp.json()["code"]) == (401, "invalid_credentials")
+            assert any(e.get("event") == "auth.failed_audit_write_failed" for e in captured_logs)
+
+    async def test_inactive_users_trusted_device_gets_no_throttle_exemption(
+        self, tmp_path: Path
+    ) -> None:
+        """L2 (mutant 18): an inactive user's trusted device cookie does not exempt from 429."""
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            user, pw = await _add_user(env.writers, username="deact-dev", role="viewer")
+            async with write(env.writers) as db:
+                device_row, raw_device = await issue_trusted_device(db, user.id, now=clock.utc())
+                db_user = await db.get(User, user.id)
+                assert db_user is not None
+                db_user.active = False
+
+            # Strip IP so only the account bucket (limit 10) vs device exemption is exercised.
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=_StripClientApp(env.app)),
+                base_url="http://station.local",
+            ) as client:
+                headers = _csrf(Cookie=f"{DEVICE_COOKIE_NAME}={raw_device}")
+                for _ in range(ACCOUNT_LIMIT):
+                    r_401 = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "deact-dev", "password": pw},
+                        headers=headers,
+                    )
+                    assert r_401.status_code == 401
+                r_429 = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "deact-dev", "password": pw},
+                    headers=headers,
+                )
+                assert (r_429.status_code, r_429.json()["code"]) == (429, "rate_limited")
+
+            # Device row was never used as an exemption (failed_attempts untouched).
+            async with env.writers() as db:
+                reloaded = await db.get(TrustedDevice, device_row.token_hash)
+            assert reloaded is not None
+            assert reloaded.failed_attempts == 0
+
+    async def test_route_level_denied_audit_is_rate_bounded(self, tmp_path: Path) -> None:
+        """L2 (mutant 26): route-level 403 denied rows obey DeniedAuditLimiter per-actor cap."""
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            viewer, _ = await _add_user(env.writers, username="v-denied", role="viewer")
+            async with write(env.writers) as db:
+                _, raw_sess = create_session(db, viewer, now=clock.utc())
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                for _ in range(DENIED_AUDIT_PER_ACTOR_LIMIT + 5):
+                    resp = await client.get(
+                        f"{PREFIX}/auth/tokens",
+                        params={"owner": "all"},
+                        headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_sess}"},
+                    )
+                    assert (resp.status_code, resp.json()["code"]) == (403, "forbidden")
+
+            async with env.writers() as db:
+                denied_rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(denied_rows) == DENIED_AUDIT_PER_ACTOR_LIMIT
+
+    async def test_login_truncates_oversized_user_agent(self, tmp_path: Path) -> None:
+        """L2 (mutant 11): User-Agent stored on AuthSession is capped at MAX_USER_AGENT_LENGTH."""
+        from silvasonic.api.routes.auth import MAX_USER_AGENT_LENGTH
+
+        raw_ua = "SilvasonicAgent/" + ("x" * 1000)
+        async with _auth_env(tmp_path) as env:
+            _, pw = await _add_user(env.writers, username="ua-user", role="viewer")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                resp = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "ua-user", "password": pw},
+                    headers=_csrf(**{"User-Agent": raw_ua}),
+                )
+            assert resp.status_code == 200
+            sess_id = uuid.UUID(resp.json()["id"])
+            async with env.writers() as db:
+                row = await db.get(AuthSession, sess_id)
+            assert row is not None
+            assert row.user_agent == raw_ua[:MAX_USER_AGENT_LENGTH]
+            assert len(row.user_agent) == MAX_USER_AGENT_LENGTH
+
+    async def test_login_legacy_hash_runs_dummy_verify_and_strips_username(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2 (mutants 24, 25): legacy non-Argon2id hash runs dummy verify; username is stripped."""
+        import silvasonic.api.routes.auth as auth_routes
+        from silvasonic.api.auth.crypto import verify_dummy_password as real_dummy
+
+        dummy_calls = 0
+
+        async def _spy_dummy(password: str) -> None:
+            nonlocal dummy_calls
+            dummy_calls += 1
+            await real_dummy(password)
+
+        monkeypatch.setattr(auth_routes, "verify_dummy_password", _spy_dummy)
+
+        async with _auth_env(tmp_path) as env:
+            async with write(env.writers) as db:
+                db.add(
+                    User(
+                        username="legacy-u",
+                        password_hash="$2b$12$nonargon2legacyhashplaceholdervalue",
+                        role="viewer",
+                        active=True,
+                    )
+                )
+            _, valid_pw = await _add_user(env.writers, username="trimmed-u", role="viewer")
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_legacy = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "legacy-u", "password": _make_password("leg")},
+                    headers=_csrf(),
+                )
+                assert (r_legacy.status_code, r_legacy.json()["code"]) == (
+                    401,
+                    "invalid_credentials",
+                )
+                assert dummy_calls == 1
+
+                r_trimmed = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "  trimmed-u  ", "password": valid_pw},
+                    headers=_csrf(),
+                )
+                assert r_trimmed.status_code == 200
+                assert r_trimmed.json()["user"]["username"] == "trimmed-u"
