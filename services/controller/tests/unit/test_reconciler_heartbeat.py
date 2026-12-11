@@ -49,7 +49,7 @@ class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         """Initialize with static specs to return."""
         self.specs = specs or []
 
-    async def evaluate(self, session: Any) -> list[Tier2ServiceSpec]:
+    async def evaluate(self, session: Any) -> list[Any]:
         return self.specs
 
 
@@ -304,27 +304,22 @@ class TestReconcilerHeartbeatHealth:
         mgr.stop_and_remove.assert_called_once_with(name)
 
     @pytest.mark.parametrize("live", [True, False, None])
-    async def test_a_recorder_reporting_an_error_is_removed_after_grace(
+    async def test_a_recorder_container_is_ignored_and_never_removed_via_redis(
         self, live: bool | None
     ) -> None:
-        """The Recorder path is unchanged: its error heartbeat removes it, live or not.
-
-        A real Recorder heartbeat carries ``live: true``; only analysis
-        workers are kept on it.
-        """
+        """Decisions 1 & 2: ignore Recorder containers and never read Redis for them."""
         name = "silvasonic-recorder-mic6"
         container = {
             "name": name,
             "labels": {"io.silvasonic.service": "recorder", "io.silvasonic.device_id": "mic6"},
         }
         loop = _make_loop(actual_containers=[container], stale_timeout_s=45.0)
-        loop._unhealthy_since[name] = time.monotonic() - 46.0
         redis_data = {"silvasonic:status:mic6": _make_heartbeat(health_status="error", live=live)}
 
         mgr, (_desired, actual) = await self._run_with_redis(loop, redis_data)
 
         assert actual == []
-        mgr.stop_and_remove.assert_called_once_with(name)
+        mgr.stop_and_remove.assert_not_called()
 
     @pytest.mark.parametrize("worker", ["birdnet", "bats"])
     async def test_a_worker_reporting_an_error_is_kept(self, worker: str) -> None:

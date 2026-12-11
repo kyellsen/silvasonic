@@ -13,17 +13,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-import structlog
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from silvasonic.controller.worker_registry import BackgroundWorker
-from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH, status_dir_name
-from silvasonic.core.schemas.recorder import RecorderRuntimeConfig
 from silvasonic.core.settings import DEFAULT_DB_PATH, DatabaseSettings
-
-log = structlog.get_logger()
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +56,7 @@ class RestartPolicy(BaseModel):
 #: ``on-failure`` would restart it at once, up to five times, before the
 #: reconciler sees it gone, and a series of runs that long counts as a long
 #: run, so the hold would never apply.  The price: while the Controller is
-#: down, an ended worker stays down.  A Recorder keeps ``on-failure``.
+#: down, an ended worker stays down.
 WORKER_RESTART_POLICY = RestartPolicy(name="no", max_retry_count=0)
 
 
@@ -76,8 +71,8 @@ class Tier2ServiceSpec(BaseModel):
     are **mandatory** per ADR-0020.
     """
 
-    image: str = Field(..., description="Container image (e.g., 'silvasonic-recorder:latest')")
-    name: str = Field(..., description="Container name (e.g., 'silvasonic-recorder-mic1')")
+    image: str = Field(..., description="Container image (e.g., 'silvasonic-birdnet:latest')")
+    name: str = Field(..., description="Container name (e.g., 'silvasonic-birdnet')")
     network: str = Field(..., description="Network name (from SILVASONIC_NETWORK)")
     environment: dict[str, str] = Field(
         default_factory=dict,
@@ -104,14 +99,13 @@ class Tier2ServiceSpec(BaseModel):
     )
     privileged: bool = Field(
         default=False,
-        description="Privileged mode (ADR-0007 §6: Controller + Recorder)",
+        description="Privileged mode (ADR-0007 §6)",
     )
     restart_policy: RestartPolicy = Field(
         default_factory=RestartPolicy,
         description=(
-            "Podman's restart policy. Default on-failure, max 5: the Recorder's "
-            "(RECORDER_RESTART_MAX_RETRIES). A worker has 'no' (WORKER_RESTART_POLICY): "
-            "only the reconciler restarts it"
+            "Podman's restart policy. Workers use 'no' (WORKER_RESTART_POLICY): "
+            "only the reconciler restarts them."
         ),
     )
 
@@ -286,90 +280,8 @@ def _with_runtime_status(
 
 
 # ---------------------------------------------------------------------------
-# Factory: Recorder
+# Workspace Naming (shared by microphone repository & native recorder config)
 # ---------------------------------------------------------------------------
-# OOM score is a fixed architectural constant (ADR-0020), not configurable.
-_RECORDER_OOM_SCORE_ADJ = -999  # Protected: OOM Killer kills this LAST
-
-# What SILVASONIC_RECORDER_MEMORY_LIMIT accepts: whole MiB or GiB in ASCII
-# digits, as in the way back "512m", between the floor and the ceiling
-# (ADR-0020 §2.1).  The ceiling keeps the byte count far inside Podman's int64.
-_MEMORY_LIMIT_RE = re.compile(r"[0-9]+[mMgG]")
-_RECORDER_MEMORY_FLOOR_MIB = 128
-_RECORDER_MEMORY_CEILING_MIB = 4096
-
-# Invalid values already logged by this process: the spec is built for every
-# microphone in every reconcile cycle, once a second.
-_REPORTED_INVALID: set[str] = set()
-
-
-def _mib(limit: str) -> int:
-    number, unit = int(limit[:-1]), limit[-1].lower()
-    return number * 1024 if unit == "g" else number
-
-
-class RecorderEnvConfig(BaseSettings):
-    """Environment-based defaults for Recorder container specs."""
-
-    model_config = SettingsConfigDict(env_prefix="SILVASONIC_")
-
-    NETWORK: str = "silvasonic-net"
-    WORKSPACE_PATH: str = "/mnt/data/workspace"
-    # Derived, not yet proven on a station (ADR-0020 §2.1): anon 67 MiB at
-    # rest, 81 at a 19 s write stall (Pi 5, 2026-12-06); at the queue's 20 s
-    # ceiling about 84, plus at most about 34 MiB dirty pages at this limit;
-    # the rest is page cache, reclaimed inside it.  Gate run 42 measured a
-    # peak of 64 MiB (cgroup memory.peak, page cache included) across 15
-    # Recorder containers at this limit.  A station goes back to 512m with
-    # one line in its .env: SILVASONIC_RECORDER_MEMORY_LIMIT=512m.
-    RECORDER_MEMORY_LIMIT: str = "256m"
-    RECORDER_CPU_LIMIT: float = 1.0
-    RECORDER_WORKSPACE_LOCAL: str | None = None
-    REDIS_URL: str = "redis://localhost:6379/0"
-
-    # Container image for Recorder instances
-    RECORDER_IMAGE: str = "localhost/silvasonic_recorder:latest"
-
-    # Maximum restart attempts for the Podman restart policy (Level 2 recovery).
-    # After this many consecutive failures, Podman stops restarting the container.
-    # Range: 1-20.  Default 5.
-    RECORDER_RESTART_MAX_RETRIES: int = 5
-
-    @field_validator("RECORDER_MEMORY_LIMIT")
-    @classmethod
-    def _a_limit_podman_takes(cls, value: str) -> str:
-        """Fall back to the default on a value no Recorder could start with.
-
-        The override is the way back from a failed station proof, typed by
-        hand.  ``512`` (bytes, below Podman's minimum), ``512 m`` or ``0.5``
-        would fail every Recorder's create, after the drift check has removed
-        the running ones.  A start never fails for this variable: the value is
-        logged as an error, once per value and process, and the default runs.
-        """
-        default = cls.model_fields["RECORDER_MEMORY_LIMIT"].default
-        if (
-            _MEMORY_LIMIT_RE.fullmatch(value)
-            and _RECORDER_MEMORY_FLOOR_MIB <= _mib(value) <= _RECORDER_MEMORY_CEILING_MIB
-        ):
-            return value
-        if value not in _REPORTED_INVALID:
-            _REPORTED_INVALID.add(value)
-            log.error(
-                "recorder.memory_limit_invalid",
-                value=value,
-                used=default,
-                expected=(
-                    f"whole MiB or GiB such as 512m, from {_RECORDER_MEMORY_FLOOR_MIB}m"
-                    f" to {_RECORDER_MEMORY_CEILING_MIB // 1024}g"
-                ),
-                consequence=(
-                    f"every Recorder runs with {default}; one that ran with another"
-                    " limit is recreated with it"
-                ),
-            )
-        return default
-
-
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -417,139 +329,22 @@ def generate_workspace_name(profile_slug: str, microphone: Microphone) -> str:
 
     Once the scan has stored a name in ``workspace_name``, that name is the
     microphone's identity and is returned as it is, whatever the current
-    profile: the container, the workspace directory and the Indexer's lookup
-    never move.  The slug in it is then the first profile's, which is
-    cosmetic.  A stored name may be numbered (K-02) or carry the old
-    4-character suffix.
+    profile: the workspace directory and the Indexer's lookup never move.
+    The slug in it is then the first profile's, which is cosmetic.  A stored
+    name may be numbered (K-02) or carry the old 4-character suffix.
 
     Args:
         profile_slug: Microphone profile slug (e.g. ``"ultramic_384_evo"``).
         microphone: Microphone row with ``hardware`` containing its identity.
 
     Returns:
-        Podman-safe, human-readable name (lowercase alphanumeric + hyphens).
+        Filesystem-safe, human-readable name (lowercase alphanumeric + hyphens).
     """
     stored = getattr(microphone, "workspace_name", None)
     if isinstance(stored, str) and stored:
         return stored
     safe_slug = _SLUG_RE.sub("-", profile_slug.lower()).strip("-")
     return f"{safe_slug}-{_SLUG_RE.sub('', _device_suffix(microphone).lower())}"
-
-
-def generate_recorder_container_name(workspace_name: str) -> str:
-    """Derive the Podman container name from the workspace name.
-
-    The container name is intrinsically tied to the workspace directory
-    for deterministic file path resolution and stable identities.
-
-    Args:
-        workspace_name: The human-readable workspace directory name.
-
-    Returns:
-        Podman container name (e.g. ``"silvasonic-recorder-..."``).
-    """
-    return f"silvasonic-recorder-{workspace_name}"
-
-
-def build_recorder_spec(
-    microphone: Microphone,
-    profile: MicProfileDB,
-    *,
-    network: str | None = None,
-    workspace_path: str | None = None,
-    memory_limit: str | None = None,
-    cpu_limit: float | None = None,
-) -> Tier2ServiceSpec:
-    """Build a ``Tier2ServiceSpec`` for a Recorder instance.
-
-    Environment variables are read at **call time** (not import time)
-    so that ``monkeypatch.setenv()`` works in tests without module reload.
-
-    Args:
-        microphone: Microphone row from the ``microphones`` table.
-        profile: MicrophoneProfile row from the ``microphone_profiles`` table.
-        network: Override for ``SILVASONIC_NETWORK`` (default from env).
-        workspace_path: Override for ``SILVASONIC_WORKSPACE_PATH`` (default from env).
-        memory_limit: Override for ``SILVASONIC_RECORDER_MEMORY_LIMIT`` (default from env).
-        cpu_limit: Override for ``SILVASONIC_RECORDER_CPU_LIMIT`` (default from env).
-
-    Returns:
-        Complete spec ready for ``ContainerManager.start()``.
-    """
-    # Read env vars via Pydantic BaseSettings (validated, type-safe)
-    env = RecorderEnvConfig()
-    network = network or env.NETWORK
-    workspace_path = workspace_path or env.WORKSPACE_PATH
-    memory_limit = memory_limit or env.RECORDER_MEMORY_LIMIT
-    if cpu_limit is None:
-        cpu_limit = env.RECORDER_CPU_LIMIT
-
-    # Controller-local workspace path (for mkdir inside the controller container).
-    # In container: SILVASONIC_RECORDER_WORKSPACE_LOCAL=/app/recorder-workspace
-    # In tests/dev: falls back to workspace_path/recorder (direct host path).
-    recorder_local = env.RECORDER_WORKSPACE_LOCAL or str(Path(workspace_path) / "recorder")
-
-    # Runtime identifier (instance id, device_id label) is the Stable Device ID
-    device_id = microphone.hardware_id
-    workspace_dir = generate_workspace_name(profile.slug, microphone)
-    container_name = generate_recorder_container_name(workspace_dir)
-
-    runtime_payload = RecorderRuntimeConfig.model_validate(profile.config)
-
-    environment = {
-        "SILVASONIC_RECORDER_DEVICE": microphone.hardware.get("alsa_device", "hw:1,0"),
-        "SILVASONIC_RECORDER_PROFILE_SLUG": profile.slug,
-        "SILVASONIC_RECORDER_CONFIG_JSON": runtime_payload.model_dump_json(),
-        "SILVASONIC_REDIS_URL": env.REDIS_URL,
-        "SILVASONIC_INSTANCE_ID": device_id,
-        # structlog JSON lines, which the log forwarder passes on with
-        # their level and fields; the console renderer is for a terminal
-        "SILVASONIC_DEVELOPMENT_MODE": TIER2_DEVELOPMENT_MODE,
-        # Force PortAudio to use raw ALSA (not PulseAudio/PipeWire).
-        # Prevents "Invalid sample rate" errors on hosts with desktop
-        # audio stacks that cannot handle high sample rates (384kHz).
-        "PULSE_SERVER": "",
-        "PIPEWIRE_RUNTIME_DIR": "",
-    }
-    mounts = [
-        MountSpec(
-            source=str(Path(workspace_path) / "recorder" / workspace_dir),
-            target="/app/workspace",
-            read_only=False,  # Recorder is a producer → RW (ADR-0009)
-            controller_source=str(Path(recorder_local) / workspace_dir),
-        ),
-    ]
-    _with_runtime_status(device_id, environment, mounts)
-
-    spec = Tier2ServiceSpec(
-        image=env.RECORDER_IMAGE,
-        name=container_name,
-        network=network,
-        environment=environment,
-        labels={
-            "io.silvasonic.tier": "2",
-            "io.silvasonic.owner": "controller",
-            "io.silvasonic.service": "recorder",
-            "io.silvasonic.device_id": device_id,
-            "io.silvasonic.profile": profile.slug,
-        },
-        mounts=mounts,
-        devices=["/dev/snd:/dev/snd"],
-        # Rootless, /dev/snd keeps the host's audio group, and no group inside
-        # the container maps to it: the Recorder needs the host user's own
-        # groups. A desktop session hides this behind a seat ACL on the
-        # devices; a headless station has none and records nothing without it.
-        group_add=[KEEP_HOST_GROUPS],
-        privileged=True,  # ADR-0007 §6 — Podman rootless is the security boundary
-        restart_policy=RestartPolicy(max_retry_count=env.RECORDER_RESTART_MAX_RETRIES),
-        memory_limit=memory_limit,
-        cpu_limit=cpu_limit,
-        oom_score_adj=_RECORDER_OOM_SCORE_ADJ,
-    )
-
-    # Inject config hash into labels for drift detection
-    spec.labels["io.silvasonic.config_hash"] = spec.config_hash
-    return spec
 
 
 # ---------------------------------------------------------------------------

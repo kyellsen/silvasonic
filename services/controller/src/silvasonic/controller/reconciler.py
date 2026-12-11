@@ -1,12 +1,15 @@
-"""State reconciliation for Tier 2 containers (ADR-0017).
+"""State reconciliation for native Recorders and Tier 2 workers (ADR-0017, ADR-0042).
 
 Implements the Kubernetes-inspired reconciliation pattern:
 
-1. **MicrophoneStateEvaluator** — determines which microphones should have Recorders.
-2. **ReconciliationLoop** — periodic async task that compares desired vs. actual.
-
-The Controller reads desired state from the database (``microphones`` + ``microphone_profiles``)
-and reconciles against actual state from Podman (running containers queried by label).
+1. **MicrophoneStateEvaluator** — determines desired ``RecorderConfig`` files
+   from the database (``microphones`` + ``microphone_profiles``).
+2. **ReconciliationLoop** — periodic async task that:
+   - writes/updates/removes ``<data_root>/config/recorder/<instance_id>.json``
+     atomically and observes native Recorder health from
+     ``<runtime>/<instance_id>/status.json`` (never calls Podman or Redis for
+     Recorders), and
+   - compares desired vs. actual Tier 2 worker containers via Podman.
 """
 
 from __future__ import annotations
@@ -15,24 +18,30 @@ import asyncio
 import contextlib
 import json
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 import structlog
 from silvasonic.controller.container_manager import ContainerManager
-from silvasonic.controller.container_spec import (
-    Tier2ServiceSpec,
-    build_recorder_spec,
-)
+from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.podman_client import PodmanUnavailableError
 from silvasonic.controller.profile_matcher import ProfileMatcher
+from silvasonic.controller.recorder_config import (
+    RecorderConfigStore,
+    build_recorder_config,
+)
+from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.start_backoff import HeldStart, StartBackoff
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.session import get_session
+from silvasonic.core.paths import recorder_config_dir as default_recorder_config_dir
+from silvasonic.core.runtime_status import RuntimeSettings
+from silvasonic.core.schemas.recorder import RecorderConfig
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,7 +81,7 @@ SCAN_QUIET_S = 600.0
 HELD_WARN_CYCLES = 3
 
 
-#: ``io.silvasonic.service`` of a Recorder container (``build_recorder_spec``).
+#: ``io.silvasonic.service`` of legacy Recorder containers, ignored by the Controller.
 RECORDER_SERVICE = "recorder"
 
 
@@ -81,19 +90,13 @@ class CycleAbortedError(Exception):
 
 
 def _is_recorder(container: dict[str, object]) -> bool:
-    """Whether a container is a Recorder, by its ``io.silvasonic.service`` label."""
+    """Whether a container is labelled as a Recorder (never managed by Podman)."""
     labels = container.get("labels", {})
     return isinstance(labels, dict) and labels.get("io.silvasonic.service") == RECORDER_SERVICE
 
 
-def _device_id(container: dict[str, object]) -> object:
-    """Return the ``io.silvasonic.device_id`` label of a container, if any."""
-    labels = container.get("labels", {})
-    return labels.get("io.silvasonic.device_id") if isinstance(labels, dict) else None
-
-
 class MicrophoneStateEvaluator:
-    """Evaluate which microphones should have running Recorders.
+    """Evaluate which microphones should have native Recorder config files.
 
     A microphone is eligible for recording when ALL conditions are met
     (Controller README §Microphone State Evaluation):
@@ -103,23 +106,23 @@ class MicrophoneStateEvaluator:
     - ``enrollment_state == "enrolled"``
     - ``profile_slug IS NOT NULL``
 
-    Two more conditions keep a Recorder out of another microphone's container
-    name and workspace directory:
+    Two more conditions keep a Recorder out of another microphone's workspace
+    directory:
 
     - The scan has stored a ``workspace_name``: it claims one, numbered if
       another microphone holds the derived name (K-02).  A first profile
       written by the Station API in its own transaction waits for the next
-      scan, about a second.  The spec is built from the stored name, which
+      scan, about a second.  The config is built from the stored name, which
       no later profile changes.
-    - No two specs share a name.  With the rule above and the UNIQUE
-      ``workspace_name`` this cannot happen; if it does, every claimant is
-      logged and held, never merged into one spec.
+    - No two configs share a ``workspace_name``.  With the rule above and the
+      UNIQUE ``workspace_name`` this cannot happen; if it does, every claimant
+      is logged and held, never merged into one config.
     """
 
     # Hardware ids of the eligible microphones the latest `evaluate()` gave no
-    # spec: their spec failed to build, no workspace name is stored yet, or
-    # two of them claim one name.  The reconciler hides their running
-    # Recorders from the sync (README, Microphone State Evaluation).
+    # config: their config failed to build, no workspace name is stored yet, or
+    # two of them claim one workspace.  The reconciler preserves their existing
+    # config files on disk so running Recorders keep recording (K-01).
     failed_hardware_ids: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
@@ -129,11 +132,11 @@ class MicrophoneStateEvaluator:
         self._held: dict[tuple[str, str], int] = {}
         self._held_now: dict[tuple[str, str], int] = {}
 
-    async def evaluate(self, session: AsyncSession) -> list[Tier2ServiceSpec]:
-        """Query eligible microphones and build Tier2ServiceSpecs.
+    async def evaluate(self, session: AsyncSession) -> list[RecorderConfig]:
+        """Query eligible microphones and build native ``RecorderConfig`` objects.
 
         Returns:
-            List of specs for Recorder containers that should be running.
+            List of contract-valid ``RecorderConfig`` objects to sync to disk.
         """
         stmt = select(Microphone).where(
             and_(
@@ -146,7 +149,7 @@ class MicrophoneStateEvaluator:
         result = await session.execute(stmt)
         microphones = result.scalars().all()
 
-        built: list[tuple[Microphone, Tier2ServiceSpec]] = []
+        built: list[tuple[Microphone, RecorderConfig]] = []
         failed: set[str] = set()
         self._held_now = {}
 
@@ -182,54 +185,52 @@ class MicrophoneStateEvaluator:
                 continue
 
             try:
-                spec = build_recorder_spec(microphone, profile)
+                cfg = build_recorder_config(microphone, profile)
             except Exception:
-                # A profile whose config no longer validates must not stop a
-                # Recorder still running on an earlier config (K-01)
+                # A profile whose config no longer validates must not remove a
+                # Recorder's existing valid config file (K-01)
                 failed.add(microphone.hardware_id)
                 log.exception(
-                    "reconciler.spec_build_failed",
+                    "reconciler.config_build_failed",
                     hardware_id=microphone.hardware_id,
                 )
                 continue
-            built.append((microphone, spec))
+            built.append((microphone, cfg))
 
-        specs = self._one_spec_per_name(built, failed)
+        configs = self._one_config_per_workspace(built, failed)
         self.failed_hardware_ids = frozenset(failed)
         self._release_holds({m.hardware_id for m, _ in built} - failed)
-        log.debug("reconciler.evaluated", eligible_count=len(specs))
-        return specs
+        log.debug("reconciler.evaluated", eligible_count=len(configs))
+        return configs
 
-    def _one_spec_per_name(
-        self, built: list[tuple[Microphone, Tier2ServiceSpec]], held: set[str]
-    ) -> list[Tier2ServiceSpec]:
-        """Never two Recorders under one container name and workspace.
+    def _one_config_per_workspace(
+        self, built: list[tuple[Microphone, RecorderConfig]], held: set[str]
+    ) -> list[RecorderConfig]:
+        """Never two Recorders under one workspace directory.
 
-        ``sync_state`` keys the desired state by name, so a second spec of a
-        name would silently replace the first: another microphone's audio in
-        this one's workspace, and its Recorder restarted.  Every spec here
-        is built from the name its microphone stored, and ``workspace_name``
-        is UNIQUE, so a name twice means the database cannot tell the owner:
-        all claimants are added to ``held``, and their Recorders keep running.
+        Every config here is built from the ``workspace_name`` its microphone
+        stored, and ``workspace_name`` is UNIQUE, so a name twice means the
+        database cannot tell the owner: all claimants are added to ``held``,
+        and their existing config files remain untouched.
         """
-        by_name: dict[str, list[tuple[Microphone, Tier2ServiceSpec]]] = {}
-        for microphone, spec in built:
-            by_name.setdefault(spec.name, []).append((microphone, spec))
-        specs: list[Tier2ServiceSpec] = []
-        for name, claimants in by_name.items():
+        by_workspace: dict[str, list[tuple[Microphone, RecorderConfig]]] = {}
+        for microphone, cfg in built:
+            by_workspace.setdefault(cfg.workspace_name, []).append((microphone, cfg))
+        configs: list[RecorderConfig] = []
+        for workspace_name, claimants in by_workspace.items():
             if len(claimants) == 1:
-                specs.append(claimants[0][1])
+                configs.append(claimants[0][1])
                 continue
-            for microphone, _spec in claimants:
+            for microphone, _cfg in claimants:
                 held.add(microphone.hardware_id)
                 self._hold(
                     "reconciler.workspace_name_claimed_twice",
                     microphone,
                     warn_after=1,
-                    container=name,
+                    workspace_name=workspace_name,
                     claimants=sorted(m.hardware_id for m, _ in claimants),
                 )
-        return specs
+        return configs
 
     def _hold(
         self, event: str, microphone: Microphone, *, warn_after: int, **facts: object
@@ -292,16 +293,27 @@ class ReconciliationLoop:
         profile_matcher: ProfileMatcher | None = None,
         hardware_evaluator: MicrophoneStateEvaluator | None = None,
         sys_evaluator: SystemWorkerEvaluator | None = None,
+        recorder_config_store: RecorderConfigStore | None = None,
+        recorder_config_dir: Path | None = None,
+        runtime_path: Path | None = None,
+        recorder_health: RecorderHealthMonitor | None = None,
         interval: float,
         grace_period_s: float = 3.0,
         redis_url: str | None = None,
         stale_timeout_s: float = 45.0,
         start_backoff: StartBackoff | None = None,
     ) -> None:
-        """Initialize with a ContainerManager and reconciliation interval."""
+        """Initialize with a ContainerManager, recorder config store, and interval."""
         self._manager = container_manager
         self._evaluator = hardware_evaluator or MicrophoneStateEvaluator()
         self._sys_evaluator = sys_evaluator or SystemWorkerEvaluator()
+        self._recorder_config_store = recorder_config_store or RecorderConfigStore(
+            recorder_config_dir or default_recorder_config_dir()
+        )
+        resolved_runtime = (
+            runtime_path if runtime_path is not None else RuntimeSettings().SILVASONIC_RUNTIME_PATH
+        )
+        self._recorder_health = recorder_health or RecorderHealthMonitor(resolved_runtime)
         self._scanner = device_scanner
         self._matcher = profile_matcher
         self._interval = interval
@@ -359,6 +371,7 @@ class ReconciliationLoop:
         """
         self._health = health
         health.update_status("reconciler", True, "running", required=False)
+        health.update_status("recorders", True, "no desired recorders", required=False)
         health.update_status("start_backoff", True, "no short runs", required=False)
         self._report_scan()
 
@@ -532,10 +545,9 @@ class ReconciliationLoop:
         """Execute a single reconciliation cycle."""
         # Step 1: Rescan hardware → persist to DB.  A card list that cannot
         # be read is unknown, not empty: taking it for "nothing plugged in"
-        # would mark every microphone disconnected and stop its Recorder.
-        # Instead nothing is written, so the evaluator below returns the
-        # Recorders of the last good scan: a missing one is started, a hung
-        # one recreated, and none is stopped (step 3.6).
+        # would mark every microphone disconnected and remove its config file.
+        # Instead nothing is written, and remove_orphans=False preserves every
+        # config file on disk.
         scan_failed = False
         if self._scanner is not None:
             try:
@@ -547,16 +559,14 @@ class ReconciliationLoop:
                 self._set_scan_error(None)
 
         # Step 2: Evaluate desired state from DB
+        desired_recorders: list[RecorderConfig] = []
         desired: list[Tier2ServiceSpec] = []
         async with get_session() as session:
             try:
-                hardware_specs = await self._evaluator.evaluate(session)
-                desired.extend(hardware_specs)
+                desired_recorders = await self._evaluator.evaluate(session)
             except Exception:
                 # The desired state is unknown, not empty: reconciling against
-                # an empty list would stop every running Recorder as orphaned
-                # (K-01: "database is locked", I/O error, full disk). Leave
-                # every container as it is; the next cycle retries.
+                # an empty list would remove every Recorder config file (K-01).
                 log.exception("reconciler.hardware_evaluator_failed")
                 raise CycleAbortedError from None
 
@@ -569,15 +579,29 @@ class ReconciliationLoop:
                 log.exception("reconciler.worker_evaluator_failed")
                 raise CycleAbortedError from None
 
-        # Step 3: Get actual running containers.  A listing that failed or
-        # timed out is unknown, not empty: reconciling against nothing would
-        # stop no Recorder (sync_state only stops what is listed), but would
-        # start every desired container again and count short runs that never
-        # happened.  Leave everything as it is; the next cycle retries.
-        # Without Podman this fails every cycle: logged at the 1st, 2nd, 4th,
-        # 8th … failure in a row, and once when a listing works again.
+        # Step 2.5: Reconcile native Recorder config files and observe their
+        # status files BEFORE touching Podman.  The Controller never starts,
+        # stops, creates, or removes any Recorder process, unit, or container
+        # (ADR-0042, ADR-0051).
+        await asyncio.to_thread(
+            self._recorder_config_store.sync,
+            desired_recorders,
+            preserve_ids=self._evaluator.failed_hardware_ids,
+            remove_orphans=not scan_failed,
+        )
+        recorder_obs = await asyncio.to_thread(
+            self._recorder_health.check,
+            [cfg.instance_id for cfg in desired_recorders],
+        )
+        if self._health is not None:
+            rec_healthy, rec_details = RecorderHealthMonitor.summarize(recorder_obs)
+            self._health.update_status("recorders", rec_healthy, rec_details, required=False)
+
+        # Step 3: Get actual running Tier 2 worker containers.  A listing that
+        # failed or timed out is unknown, not empty.  Any legacy container
+        # labelled as a Recorder is ignored: Podman never owns Recorders.
         try:
-            actual = await asyncio.to_thread(self._manager.list_managed)
+            listed = await asyncio.to_thread(self._manager.list_managed)
         except PodmanUnavailableError as e:
             self._listing_failures += 1
             failures = self._listing_failures
@@ -587,48 +611,30 @@ class ReconciliationLoop:
         if self._listing_failures:
             log.info("reconciler.listing_recovered", failures=self._listing_failures)
             self._listing_failures = 0
+        actual = [c for c in listed if not _is_recorder(c)]
 
-        # Step 3.5: Health Evaluation (Issue 006)
-        # Verify heartbeat freshness via Redis. A Recorder whose heartbeat has
-        # not changed for `stale_timeout_s` (measured on the Controller's
-        # monotonic clock) is stopped at once and excluded from `actual`, so
-        # `sync_state` recreates it in this cycle; such a worker is noted and
-        # removed after the sync (step 6). A missing or error heartbeat is
-        # tolerated for `stale_timeout_s`: a container that is still booting
-        # has not published yet, and Redis keeps no keys across a restart.
+        # Step 3.5: Worker Health Evaluation via Redis (Issue 006)
+        # Verify heartbeat freshness for analysis workers only.  Recorders are
+        # native units observed via <runtime>/<id>/status.json in step 2.5.
         if self._redis_url:
-            from silvasonic.core.redis import get_redis_connection
+            if actual:
+                from silvasonic.core.redis import get_redis_connection
 
-            redis = await get_redis_connection(self._redis_url)
-            if redis is not None:
-                try:
-                    actual = await self._filter_healthy(actual, redis)
-                finally:
-                    await redis.aclose()
-        # Removed after the sync: a worker's stop never delays a Recorder's start
+                redis = await get_redis_connection(self._redis_url)
+                if redis is not None:
+                    try:
+                        actual = await self._filter_healthy(actual, redis)
+                    finally:
+                        await redis.aclose()
+            else:
+                self._unhealthy_since.clear()
+                self._heartbeat_seen.clear()
+                self._kept_errors.clear()
         worker_removals, self._worker_removals = self._worker_removals, []
 
-        # Step 3.6: A microphone the evaluator held (spec failed to build,
-        # workspace name not claimed or held by another) has no desired spec,
-        # so `sync_state` would stop its Recorder as orphaned. Hide that
-        # Recorder from the sync instead: it keeps recording (K-01).  A
-        # container under a name another microphone's spec wants stays in the
-        # sync, so that name goes back to its owner.
-        kept = self._evaluator.failed_hardware_ids
-        if kept:
-            wanted = {spec.name for spec in desired}
-            actual = [c for c in actual if _device_id(c) not in kept or c.get("name") in wanted]
-        # Without a card list nothing says a microphone is gone: a running
-        # Recorder without a desired spec is hidden from the sync, not
-        # stopped as orphaned.
-        if scan_failed:
-            wanted = {spec.name for spec in desired}
-            actual = [c for c in actual if not _is_recorder(c) or c.get("name") in wanted]
-
         # Step 3.7: A worker that keeps ending soon after its start waits
-        # before the next one; a Recorder never does (start_backoff.py).
-        # The backoff spares workers; it must never cost a Recorder its
-        # start: on any fault here, start everything (fail open).
+        # before the next one (start_backoff.py).  On any fault here, start
+        # everything (fail open).
         try:
             desired = self._admit(desired, actual)
         except Exception as exc:
@@ -810,6 +816,8 @@ class ReconciliationLoop:
         seen: set[str] = set()
 
         for c in actual:
+            if _is_recorder(c):
+                continue
             name = str(c.get("name", ""))
             labels = c.get("labels", {})
             device_id = labels.get("io.silvasonic.device_id") if isinstance(labels, dict) else None
