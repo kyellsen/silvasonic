@@ -229,6 +229,10 @@
          <lastmod>2026-12-11</lastmod>
     </url>
     <url>
+         <loc>https://docs.silvasonic.de/adr/0051-rust-recorder-and-flac-first-storage/</loc>
+         <lastmod>2026-12-11</lastmod>
+    </url>
+    <url>
          <loc>https://docs.silvasonic.de/adr/0053-environmental-data-model-and-sources/</loc>
          <lastmod>2026-12-11</lastmod>
     </url>
