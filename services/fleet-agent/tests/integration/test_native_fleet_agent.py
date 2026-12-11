@@ -295,7 +295,6 @@ class TestNativeFleetAgentLifecycle:
 
         loop = asyncio.get_running_loop()
         before_proc = _process_listening_sockets()
-        ports_before = _listening_tcp_ports_proc()
         service = FleetAgentService()
         task = asyncio.create_task(service._main())
         try:
@@ -342,7 +341,6 @@ class TestNativeFleetAgentLifecycle:
                 if before_proc is not None and during_proc is not None:
                     assert during_proc - before_proc == set()
                 assert unused_agent_port not in _listening_tcp_ports_proc()
-                assert _listening_tcp_ports_proc() - ports_before == set()
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_unbound:
                     verify_unbound.bind(("0.0.0.0", unused_agent_port))
 
@@ -399,7 +397,7 @@ class TestNativeFleetAgentLifecycle:
         monkeypatch.setenv("WATCHDOG_PID", str(os.getpid()))
 
         loop = asyncio.get_running_loop()
-        ports_before = _listening_tcp_ports_proc()
+        before_proc = _process_listening_sockets()
         service = FleetAgentService()
         task = asyncio.create_task(service._main())
         try:
@@ -420,7 +418,12 @@ class TestNativeFleetAgentLifecycle:
             assert not task.done(), "degraded fleet-agent must stay alive, never crash-loop"
             with _unrelated_tcp_listener():
                 assert service._ctx._health_server is None
-                assert _listening_tcp_ports_proc() - ports_before == set()
+                during_proc = _process_listening_sockets()
+                if before_proc is not None and during_proc is not None:
+                    assert during_proc - before_proc == set()
+                assert unused_agent_port not in _listening_tcp_ports_proc()
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_unbound:
+                    verify_unbound.bind(("0.0.0.0", unused_agent_port))
             assert received == []
 
             _drain_datagrams(notify_sock)

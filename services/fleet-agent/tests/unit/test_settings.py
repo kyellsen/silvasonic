@@ -184,12 +184,14 @@ class TestLoadCredentialFleetToken:
 
         monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
         monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
 
         _, settings, reason = load_settings()
 
         assert settings is None
         assert reason is not None
         assert "TOKEN" in reason
+        assert "does not start with sft_" in reason
         assert api_secret not in reason
         assert api_secret[4:16] not in reason
 
@@ -255,11 +257,13 @@ class TestLoadCredentialFleetToken:
 
         monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
         monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
 
         _, settings, reason = load_settings()
 
         assert settings is None
         assert reason is not None and "TOKEN" in reason
+        assert "whitespace or control" in reason
         assert "invented_part" not in reason
         assert "evil_marker" not in reason
 
@@ -303,11 +307,13 @@ class TestLoadCredentialFleetToken:
 
         monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
         monkeypatch.setenv("SILVASONIC_FLEET_URL", "https://fleet.example.org")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", TOKEN)
 
         _, settings, reason = load_settings()
 
         assert settings is None
         assert reason is not None and "TOKEN" in reason
+        assert "maximum size" in reason
         assert "qqqqqq" not in reason
 
     def test_non_regular_credential_paths_refused_without_blocking(
