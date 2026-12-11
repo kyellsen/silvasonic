@@ -361,5 +361,5 @@ async def issue_fleet_agent_token(
                     with contextlib.suppress(OSError):
                         token_path.unlink(missing_ok=True)
             raise
-    log.info("api.fleet_agent_token_issued", prefix=prefix, path=str(token_path))
+    log.info("api.fleet_agent_token_issued", path=str(token_path))
     return raw
