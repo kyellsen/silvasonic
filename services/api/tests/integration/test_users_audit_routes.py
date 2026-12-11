@@ -740,13 +740,48 @@ class TestUsersPatchRoute:
             async with env.writers() as db:
                 assert await active_admin_count(db) == 1
 
-    async def test_patch_demotion_drops_effective_role_immediately_and_publishes_revocation(
+    async def test_patch_two_admins_concurrently_cross_deactivating_leaves_one_admin(
         self, tmp_path: Path
     ) -> None:
-        """Demoting an admin drops their session and token role immediately and notifies bus."""
+        """L5: Two admins concurrently deactivating each other resolve [200, 401] with 1 admin."""
         async with _env(tmp_path) as env:
             admin_a, _ = await _add_user(env.writers, username="admin-a", role="admin")
             admin_b, _ = await _add_user(env.writers, username="admin-b", role="admin")
+            _, _, write_a = await _session_headers(env.writers, admin_a, now=env.clock.utc())
+            _, _, write_b = await _session_headers(env.writers, admin_b, now=env.clock.utc())
+            patch_a = {**MERGE_PATCH, **write_a}
+            patch_b = {**MERGE_PATCH, **write_b}
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r1, r2 = await asyncio.gather(
+                    client.patch(
+                        f"{PREFIX}/users/{admin_b.id}",
+                        json={"active": False},
+                        headers=patch_a,
+                    ),
+                    client.patch(
+                        f"{PREFIX}/users/{admin_a.id}",
+                        json={"active": False},
+                        headers=patch_b,
+                    ),
+                )
+            assert sorted([r1.status_code, r2.status_code]) == [200, 401]
+            denied = r1 if r1.status_code == 401 else r2
+            assert denied.json()["code"] == "unauthenticated"
+
+            async with env.writers() as db:
+                assert await active_admin_count(db) == 1
+
+    async def test_patch_demotion_drops_effective_role_immediately_and_publishes_revocation(
+        self, tmp_path: Path
+    ) -> None:
+        """Demoting an admin drops their role immediately, updates updated_at, and audits diff."""
+        async with _env(tmp_path) as env:
+            admin_a, _ = await _add_user(env.writers, username="admin-a", role="admin")
+            admin_b, _ = await _add_user(env.writers, username="admin-b", role="admin")
+            before_updated_at = admin_b.updated_at
             _, _, write_a = await _session_headers(env.writers, admin_a, now=env.clock.utc())
             _, read_b, _ = await _session_headers(env.writers, admin_b, now=env.clock.utc())
             async with write(env.writers) as db:
@@ -766,6 +801,8 @@ class TestUsersPatchRoute:
                 assert (await client.get(f"{PREFIX}/users", headers=read_b)).status_code == 200
                 assert (await client.get(f"{PREFIX}/users", headers=bearer_b)).status_code == 200
 
+                env.clock.advance(seconds=45)
+                demote_at = env.clock.utc()
                 r_demote = await client.patch(
                     f"{PREFIX}/users/{admin_b.id}",
                     json={"role": "operator"},
@@ -791,6 +828,29 @@ class TestUsersPatchRoute:
                     r_t = await client.get(path, headers=bearer_b)
                     assert (r_t.status_code, r_t.json()["code"]) == (403, "forbidden")
 
+            async with env.writers() as db:
+                reloaded_b = await db.get(User, admin_b.id)
+                update_audits = (
+                    (await db.execute(select(AuditLog).where(AuditLog.action == "user.updated")))
+                    .scalars()
+                    .all()
+                )
+            assert reloaded_b is not None
+            assert reloaded_b.updated_at == demote_at
+            assert reloaded_b.updated_at > before_updated_at
+            assert len(update_audits) == 1
+            row = update_audits[0]
+            assert row.actor_type == "user"
+            assert row.actor_id == str(admin_a.id)
+            assert row.actor_name == "admin-a"
+            assert row.target_type == "user"
+            assert row.target_id == str(admin_b.id)
+            assert row.outcome == "success"
+            assert row.changes == {
+                "username": "admin-b",
+                "fields": {"role": {"old": "admin", "new": "operator"}},
+            }
+
     async def test_patch_deactivation_revokes_sessions_tokens_trusted_devices_and_bus(
         self, tmp_path: Path
     ) -> None:
@@ -799,7 +859,9 @@ class TestUsersPatchRoute:
             admin, _ = await _add_user(env.writers, username="admin", role="admin")
             target, target_pw = await _add_user(env.writers, username="op-user", role="operator")
             _, _, admin_write = await _session_headers(env.writers, admin, now=env.clock.utc())
-            _, target_read, _ = await _session_headers(env.writers, target, now=env.clock.utc())
+            target_sess_id, target_read, _ = await _session_headers(
+                env.writers, target, now=env.clock.utc()
+            )
             async with write(env.writers) as db:
                 tok_row, raw_tok = create_personal_token(db, target, name="op-cli", role="operator")
                 dev_row, _ = await issue_trusted_device(db, target.id, now=env.clock.utc())
@@ -817,6 +879,7 @@ class TestUsersPatchRoute:
                     transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
                 ) as client,
             ):
+                env.clock.advance(seconds=30)
                 r_deact = await client.patch(
                     f"{PREFIX}/users/{target.id}",
                     json={"active": False},
@@ -827,6 +890,27 @@ class TestUsersPatchRoute:
 
                 ev = queue.get_nowait()
                 assert ev.user_id == target.id
+
+                # Session row must be deleted immediately, not merely masked by active=False.
+                async with env.writers() as db:
+                    assert await db.get(AuthSession, target_sess_id) is None
+                    deact_audits = (
+                        (
+                            await db.execute(
+                                select(AuditLog).where(AuditLog.action == "user.updated")
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                assert len(deact_audits) == 1
+                assert deact_audits[0].changes == {
+                    "username": "op-user",
+                    "fields": {"active": {"old": True, "new": False}},
+                    "sessions_revoked": 1,
+                    "tokens_revoked": 1,
+                    "trusted_devices_revoked": 1,
+                }
 
                 # Session cookie, Bearer token, and login all fail with 401.
                 assert (
@@ -846,13 +930,17 @@ class TestUsersPatchRoute:
                     )
                 ).status_code == 401
 
-                # Re-activating allows fresh login while revoked token stays 401.
+                # Re-activating allows fresh login while the pre-deactivation session cookie
+                # and personal token both stay dead (401).
                 r_react = await client.patch(
                     f"{PREFIX}/users/{target.id}",
                     json={"active": True},
                     headers={**MERGE_PATCH, **admin_write},
                 )
                 assert r_react.status_code == 200
+                assert (
+                    await client.get(f"{PREFIX}/auth/session", headers=target_read)
+                ).status_code == 401
                 assert (
                     await client.get(
                         f"{PREFIX}/auth/tokens",
@@ -1006,6 +1094,21 @@ class TestUsersPatchRoute:
                     headers=patch_h,
                 )
                 assert (r_409.status_code, r_409.json()["code"]) == (409, "conflict")
+
+                # Last admin + password + role=operator -> 409 conflict, nothing changed or revoked.
+                never_demote_pw = _make_password("never-demote")
+                r_409_demote = await client.patch(
+                    f"{PREFIX}/users/{admin.id}",
+                    json={"password": never_demote_pw, "role": "operator"},
+                    headers=patch_h,
+                )
+                assert (r_409_demote.status_code, r_409_demote.json()["code"]) == (
+                    409,
+                    "conflict",
+                )
+                assert (await client.get(f"{PREFIX}/users/{admin.id}", headers=admin_read)).json()[
+                    "role"
+                ] == "admin"
                 assert (
                     await client.get(f"{PREFIX}/auth/session", headers=admin_read)
                 ).status_code == 200
@@ -1022,6 +1125,13 @@ class TestUsersPatchRoute:
                         headers=_csrf(),
                     )
                 ).status_code == 200
+                assert (
+                    await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "sole-admin", "password": never_demote_pw},
+                        headers=_csrf(),
+                    )
+                ).status_code == 401
 
                 # Combined weak password + role change on another user -> 422, role untouched.
                 other, _ = await _add_user(env.writers, username="combo-u", role="viewer")
@@ -1051,6 +1161,164 @@ class TestUsersPatchRoute:
                         headers=_csrf(),
                     )
                 ).status_code == 200
+
+            async with env.writers() as db:
+                combo_audits = (
+                    (await db.execute(select(AuditLog).where(AuditLog.target_id == str(other.id))))
+                    .scalars()
+                    .all()
+                )
+            by_action = {row.action: row for row in combo_audits}
+            assert set(by_action) == {"user.password_reset", "user.updated"}
+            assert by_action["user.updated"].actor_id == str(admin.id)
+            assert by_action["user.updated"].actor_name == "sole-admin"
+            assert by_action["user.updated"].changes == {
+                "username": "combo-u",
+                "fields": {
+                    "display_name": {"old": None, "new": "Combo Op"},
+                    "role": {"old": "viewer", "new": "operator"},
+                },
+            }
+            for row in combo_audits:
+                assert combo_pw not in repr(row.changes)
+
+    @pytest.mark.parametrize(
+        "operation",
+        ["post-create", "patch-fields", "patch-password-reset", "delete-user"],
+    )
+    @pytest.mark.parametrize(
+        ("tamper", "expected_status", "expected_code"),
+        [
+            pytest.param("revoke-session", 401, "unauthenticated", id="session-revoked"),
+            pytest.param("demote-caller", 403, "forbidden", id="caller-demoted"),
+        ],
+    )
+    async def test_in_transaction_reverify_rejects_revoked_or_demoted_caller(
+        self,
+        tmp_path: Path,
+        operation: str,
+        tamper: str,
+        expected_status: int,
+        expected_code: str,
+    ) -> None:
+        """L2: Revoking or demoting the caller before BEGIN IMMEDIATE aborts all user writes."""
+        async with _env(tmp_path) as env:
+            admin, _ = await _add_user(env.writers, username="caller-admin", role="admin")
+            await _add_user(env.writers, username="backup-admin", role="admin")
+            target, target_pw = await _add_user(env.writers, username="victim", role="viewer")
+            admin_sess_id, _, admin_write = await _session_headers(
+                env.writers, admin, now=env.clock.utc()
+            )
+            target_sess_id, _, _ = await _session_headers(env.writers, target, now=env.clock.utc())
+
+            fired: list[bool] = []
+
+            def _tamper_before_begin_immediate(
+                _conn: Any,
+                _cursor: Any,
+                statement: str,
+                _parameters: Any,
+                _context: Any,
+                _executemany: bool,
+            ) -> None:
+                if fired or statement.strip().upper() != "BEGIN IMMEDIATE":
+                    return
+                fired.append(True)
+                with closing(sqlite3.connect(env.db_path)) as raw_con:
+                    if tamper == "revoke-session":
+                        raw_con.execute(
+                            "DELETE FROM sessions WHERE id = ?",
+                            (admin_sess_id.hex,),
+                        )
+                    else:
+                        raw_con.execute(
+                            "UPDATE users SET role = 'viewer' WHERE id = ?",
+                            (admin.id.hex,),
+                        )
+                    raw_con.commit()
+
+            event.listen(
+                env.writer.sync_engine,
+                "before_cursor_execute",
+                _tamper_before_begin_immediate,
+            )
+            attempted_new_pw = _make_password("aborted-reset")
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    if operation == "post-create":
+                        resp = await client.post(
+                            f"{PREFIX}/users",
+                            json={
+                                "username": "aborted-user",
+                                "password": _make_password("aborted-create"),
+                                "role": "viewer",
+                            },
+                            headers=admin_write,
+                        )
+                    elif operation == "patch-fields":
+                        resp = await client.patch(
+                            f"{PREFIX}/users/{target.id}",
+                            json={"role": "operator"},
+                            headers={**MERGE_PATCH, **admin_write},
+                        )
+                    elif operation == "patch-password-reset":
+                        resp = await client.patch(
+                            f"{PREFIX}/users/{target.id}",
+                            json={"password": attempted_new_pw},
+                            headers={**MERGE_PATCH, **admin_write},
+                        )
+                    else:
+                        resp = await client.delete(
+                            f"{PREFIX}/users/{target.id}",
+                            headers=admin_write,
+                        )
+            finally:
+                event.remove(
+                    env.writer.sync_engine,
+                    "before_cursor_execute",
+                    _tamper_before_begin_immediate,
+                )
+
+            assert fired == [True]
+            assert (resp.status_code, resp.json()["code"]) == (expected_status, expected_code)
+
+            async with env.writers() as db:
+                if operation == "post-create":
+                    created = (
+                        await db.execute(select(User).where(User.username == "aborted-user"))
+                    ).scalar_one_or_none()
+                    assert created is None
+                elif operation == "patch-fields":
+                    reloaded = await db.get(User, target.id)
+                    assert reloaded is not None and reloaded.role == "viewer"
+                elif operation == "patch-password-reset":
+                    assert await db.get(AuthSession, target_sess_id) is not None
+                    reloaded = await db.get(User, target.id)
+                    assert reloaded is not None and reloaded.password_hash == target.password_hash
+                else:
+                    assert await db.get(User, target.id) is not None
+                    assert await db.get(AuthSession, target_sess_id) is not None
+
+            if operation == "patch-password-reset":
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    assert (
+                        await client.post(
+                            f"{PREFIX}/auth/login",
+                            json={"username": "victim", "password": target_pw},
+                            headers=_csrf(),
+                        )
+                    ).status_code == 200
+                    assert (
+                        await client.post(
+                            f"{PREFIX}/auth/login",
+                            json={"username": "victim", "password": attempted_new_pw},
+                            headers=_csrf(),
+                        )
+                    ).status_code == 401
 
 
 @pytest.mark.integration
@@ -1159,9 +1427,11 @@ class TestUsersDeleteRoute:
 
             async with env.writers() as db:
                 d_after = await db.get(Detection, det.id)
+                sess_after = await db.get(AuthSession, rev_sess_id)
                 tok_after = await db.get(ApiToken, rev_tok_row.id)
                 dev_after = await db.get(TrustedDevice, rev_dev_row.token_hash)
             assert d_after is not None and d_after.reviewed_by == reviewer.id
+            assert sess_after is None
             assert tok_after is not None and tok_after.revoked_at is not None
             assert dev_after is None
 
@@ -1274,6 +1544,30 @@ class TestUsersDeleteRoute:
                 assert sorted([r1.status_code, r2.status_code]) == [204, 409]
                 conflict_resp = r1 if r1.status_code == 409 else r2
                 assert conflict_resp.json()["code"] == "conflict"
+
+            async with env.writers() as db:
+                assert await active_admin_count(db) == 1
+
+    async def test_delete_two_admins_concurrently_cross_targeting_leaves_one_admin(
+        self, tmp_path: Path
+    ) -> None:
+        """L5: Two admins concurrently deleting each other resolve [204, 401] with 1 admin left."""
+        async with _env(tmp_path) as env:
+            admin_a, _ = await _add_user(env.writers, username="admin-a", role="admin")
+            admin_b, _ = await _add_user(env.writers, username="admin-b", role="admin")
+            _, _, write_a = await _session_headers(env.writers, admin_a, now=env.clock.utc())
+            _, _, write_b = await _session_headers(env.writers, admin_b, now=env.clock.utc())
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r1, r2 = await asyncio.gather(
+                    client.delete(f"{PREFIX}/users/{admin_b.id}", headers=write_a),
+                    client.delete(f"{PREFIX}/users/{admin_a.id}", headers=write_b),
+                )
+            assert sorted([r1.status_code, r2.status_code]) == [204, 401]
+            denied = r1 if r1.status_code == 401 else r2
+            assert denied.json()["code"] == "unauthenticated"
 
             async with env.writers() as db:
                 assert await active_admin_count(db) == 1
@@ -1587,5 +1881,23 @@ class TestAuditLogRoute:
                     plan2 = _explain(env.db_path, sql2, sql2_params)
                     assert "SEARCH audit_log USING INDEX ix_audit_log_occurred_at" in plan2, plan2
                     assert "TEMP B-TREE" not in plan2, plan2
+
+                    # Trailing-dot action prefix uses ix_audit_log_action range SEARCH (never a
+                    # full table scan). Because ix_audit_log_action is (action, occurred_at DESC,
+                    # id DESC), ordering across multiple matching actions uses a TEMP B-TREE.
+                    captured.clear()
+                    r_prefix = await client.get(
+                        f"{PREFIX}/audit-log",
+                        params={"action": "user."},
+                        headers=admin_read,
+                    )
+                    assert r_prefix.status_code == 200
+                    assert len(captured) == 1
+                    sql_prefix, sql_prefix_params = captured[0]
+                    plan_prefix = _explain(env.db_path, sql_prefix, sql_prefix_params)
+                    assert "SEARCH audit_log USING INDEX ix_audit_log_action" in plan_prefix, (
+                        plan_prefix
+                    )
+                    assert "SCAN audit_log\n" not in (plan_prefix + "\n")
             finally:
                 event.remove(env.reader.sync_engine, "before_cursor_execute", _capture)
