@@ -762,6 +762,86 @@ class TestSetupRoute:
             async with env.writers() as db:
                 assert (await db.execute(select(AuthThrottle))).scalars().all() == []
 
+    async def test_setup_claimed_and_unavailable_perform_zero_writer_commits(
+        self, tmp_path: Path
+    ) -> None:
+        """M2: repeated 409 (claimed) and 503 (no code file) POST /setup perform 0 DB commits."""
+        # Case A: already-claimed station -> 25 x 409, zero writer commits.
+        code_path = tmp_path / "claimed" / "setup.code"
+        real_code = create_setup_code_file(code_path)
+        async with _auth_env(tmp_path / "claimed", setup_code_path=code_path) as env:
+            writer_commits = 0
+
+            def _count_commit(_conn: Any) -> None:
+                nonlocal writer_commits
+                writer_commits += 1
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_claim = await client.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": real_code,
+                        "admin": {"username": "owner", "password": _make_password("m2a")},
+                        "station": {"name": "Claimed"},
+                    },
+                    headers=_csrf(),
+                )
+                assert r_claim.status_code == 201
+
+                event.listen(env.writer.sync_engine, "commit", _count_commit)
+                try:
+                    for _ in range(SETUP_IP_LIMIT + 5):
+                        r_409 = await client.post(
+                            f"{PREFIX}/setup",
+                            json={
+                                "setup_code": real_code,
+                                "admin": {"username": "other", "password": _make_password("m2b")},
+                                "station": {"name": "Other"},
+                            },
+                            headers=_csrf(),
+                        )
+                        assert (r_409.status_code, r_409.json()["code"]) == (
+                            409,
+                            "setup_completed",
+                        )
+                finally:
+                    event.remove(env.writer.sync_engine, "commit", _count_commit)
+            assert writer_commits == 0
+
+        # Case B: unclaimed station without a setup code file -> 25 x 503, zero writer commits.
+        missing_path = tmp_path / "unavail" / "missing.code"
+        async with _auth_env(tmp_path / "unavail", setup_code_path=missing_path) as env:
+            writer_commits = 0
+
+            def _count_unavail_commit(_conn: Any) -> None:
+                nonlocal writer_commits
+                writer_commits += 1
+
+            event.listen(env.writer.sync_engine, "commit", _count_unavail_commit)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+                ) as client:
+                    for _ in range(SETUP_IP_LIMIT + 5):
+                        r_503 = await client.post(
+                            f"{PREFIX}/setup",
+                            json={
+                                "setup_code": "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ",
+                                "admin": {"username": "owner", "password": _make_password("m2c")},
+                                "station": {"name": "NoCode"},
+                            },
+                            headers=_csrf(),
+                        )
+                        assert (r_503.status_code, r_503.json()["code"]) == (
+                            503,
+                            "setup_code_unavailable",
+                        )
+            finally:
+                event.remove(env.writer.sync_engine, "commit", _count_unavail_commit)
+            assert writer_commits == 0
+
 
 @pytest.mark.integration
 class TestLoginLogoutAndSessionRoutes:
