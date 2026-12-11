@@ -1,0 +1,1094 @@
+"""Integration tests for non-pinning auth deps, 403 audit bounds, and resilient API lifespan.
+
+Covers:
+- R2: non-pinning resolve_principal (streaming pool.checkedout() == 0 invariant),
+  Bearer/cookie/Basic auth resolution across HTTP and HTTPS, CSRF enforcement
+  (L-5), require_role (rank, session_required, scope A-9), rate-bounded 403
+  denied audit rows counted under the M-6 refusal partition.
+- R3: resilient lifespan on schema-3 and foreign databases, locked-DB startup
+  with lazy background fleet-agent.token retry and error-log throttling (B1-F13,
+  Addendum #8), opt-in API_FLEET_TOKEN_PATH, and offline-safe retention loop
+  enforcing row caps even when clock_synchronized() returns False.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import sqlite3
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+import structlog.testing
+from fastapi import Depends, FastAPI
+from fastapi.responses import StreamingResponse
+from silvasonic.api.app import create_app
+from silvasonic.api.auth.audit import AUDIT_ACTION_DENIED
+from silvasonic.api.auth.crypto import hash_password, hash_token
+from silvasonic.api.auth.deps import require_csrf, require_role, resolve_principal
+from silvasonic.api.auth.middleware import (
+    CSRF_HEADER,
+    HTTP_SESSION_COOKIE_NAME,
+    HTTPS_SESSION_COOKIE_NAME,
+)
+from silvasonic.api.auth.policy import Principal
+from silvasonic.api.auth.retention import (
+    AUDIT_LOG_REFUSAL_MAX_ROWS,
+    THROTTLE_MAX_ROWS,
+    prune_auth_row_caps,
+)
+from silvasonic.api.auth.sessions import LAST_USED_TOUCH_INTERVAL, create_session
+from silvasonic.api.auth.tokens import create_personal_token, verify_api_token
+from silvasonic.api.settings import ApiSettings
+from silvasonic.api.writes import write
+from silvasonic.core.database.models.auth import ApiToken, AuditLog, AuthSession
+from silvasonic.core.database.models.system import User
+from silvasonic.core.database.schema import migrate, migrations
+from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.types import to_epoch_us
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import QueuePool
+from starlette.types import Message
+
+from ._factories import StaticStatus
+
+
+class _FakeClock:
+    """Deterministic injectable monotonic clock (Addendum #2)."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _mock_service_context() -> MagicMock:
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=context)
+    context.__aexit__ = AsyncMock(return_value=None)
+    return context
+
+
+async def _init_db(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int | None = None,
+) -> tuple[AsyncEngine, AsyncEngine, async_sessionmaker[AsyncSession]]:
+    """Create a schema-5 SQLite station DB and matching read-only + writable engines."""
+    writer = create_station_engine(db_path)
+    if busy_timeout_ms is not None:
+
+        def _short_timeout(dbapi_conn: Any, _record: Any) -> None:
+            cur = dbapi_conn.cursor()
+            try:
+                cur.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+            finally:
+                cur.close()
+
+        event.listen(writer.sync_engine, "connect", _short_timeout)
+
+    async with writer.connect() as conn:
+        await conn.exec_driver_sql("SELECT 1")
+    reader = create_station_engine(db_path, read_only=True)
+    writers = async_sessionmaker(writer, class_=AsyncSession, expire_on_commit=False)
+    return reader, writer, writers
+
+
+async def _add_user(
+    writers: async_sessionmaker[AsyncSession],
+    *,
+    username: str,
+    role: str = "viewer",
+    active: bool = True,
+) -> User:
+    pw_hash = await hash_password(f"pw-{secrets.token_hex(12)}")
+    now = datetime.now(UTC)
+    user = User(
+        username=username,
+        password_hash=pw_hash,
+        role=role,
+        active=active,
+        created_at=now,
+        updated_at=now,
+    )
+    async with write(writers) as db:
+        db.add(user)
+    return user
+
+
+def _mount_test_routes(app: FastAPI) -> None:
+    """Mount ephemeral test routes exercising auth deps without touching production routes."""
+
+    @app.get("/api/v1/_test/viewer")
+    async def viewer_get(
+        principal: Principal = Depends(require_role("viewer")),
+    ) -> dict[str, Any]:
+        return {
+            "kind": principal.kind,
+            "role": principal.role,
+            "username": principal.user.username if principal.user is not None else None,
+        }
+
+    @app.post("/api/v1/_test/operator")
+    async def operator_post(
+        principal: Principal = Depends(require_role("operator")),
+    ) -> dict[str, str]:
+        return {"role": principal.role}
+
+    @app.post("/api/v1/_test/admin-session")
+    async def admin_session_post(
+        principal: Principal = Depends(require_role("admin", session_required=True)),
+    ) -> dict[str, str]:
+        return {"role": principal.role}
+
+    @app.post("/api/v1/_test/scoped")
+    async def scoped_post(
+        principal: Principal = Depends(require_role("operator", scope="env.write")),
+    ) -> dict[str, str]:
+        return {"role": principal.role}
+
+    @app.post("/api/v1/_test/csrf-only")
+    async def csrf_only(_csrf: None = Depends(require_csrf)) -> dict[str, str]:
+        return {"ok": "yes"}
+
+
+@pytest.mark.integration
+class TestNonPinningPrincipalAndStreaming:
+    """resolve_principal closes its DB session before streaming begins (R2, Mutation #3)."""
+
+    async def test_streaming_route_does_not_pin_reader_or_writer_pool(self, tmp_path: Path) -> None:
+        """Reading 1 byte of a guarded stream and pausing holds 0 checked-out connections."""
+        db_path = tmp_path / "stream.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            user = await _add_user(writers, username="stream-viewer", role="viewer")
+            now = datetime.now(UTC)
+            stale_touch_at = now - LAST_USED_TOUCH_INTERVAL - timedelta(minutes=1)
+            async with write(writers) as db:
+                session_row, raw_session = create_session(db, user, now=now)
+                session_row.last_used_at = stale_touch_at
+                token_row, raw_token = create_personal_token(
+                    db, user, name="stream-tok", role="viewer", now=now
+                )
+                token_row.last_used_at = stale_touch_at
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            first_byte_sent = asyncio.Event()
+            release_stream = asyncio.Event()
+
+            @app.get("/api/v1/_test/stream")
+            async def guarded_stream(
+                principal: Principal = Depends(require_role("viewer")),
+            ) -> StreamingResponse:
+                assert principal.user is not None
+                assert principal.user.username == "stream-viewer"
+
+                async def body() -> AsyncIterator[bytes]:
+                    yield b"A"
+                    first_byte_sent.set()
+                    await release_stream.wait()
+                    yield b"BC"
+
+                return StreamingResponse(body(), media_type="application/octet-stream")
+
+            async def _exercise_stream(label: str, headers: dict[str, str]) -> None:
+                first_byte_sent.clear()
+                release_stream.clear()
+                chunks: list[bytes] = []
+                status_seen: list[int] = []
+
+                scope: dict[str, Any] = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/v1/_test/stream",
+                    "raw_path": b"/api/v1/_test/stream",
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"station.local"),
+                        *((k.encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()),
+                    ],
+                    "client": ("198.51.100.5", 55555),
+                    "server": ("station.local", 80),
+                }
+
+                disconnect_event = asyncio.Event()
+                request_sent = False
+
+                async def receive() -> dict[str, Any]:
+                    nonlocal request_sent
+                    if not request_sent:
+                        request_sent = True
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    await disconnect_event.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message: Message) -> None:
+                    if message["type"] == "http.response.start":
+                        status_seen.append(int(message["status"]))
+                    elif message["type"] == "http.response.body":
+                        chunks.append(bytes(message.get("body", b"")))
+
+                assert isinstance(reader.pool, QueuePool)
+                assert isinstance(writer.pool, QueuePool)
+                task = asyncio.create_task(app(scope, receive, send))
+                try:
+                    await asyncio.wait_for(first_byte_sent.wait(), timeout=5.0)
+                    assert status_seen == [200], label
+                    assert b"".join(chunks) == b"A", label
+                    # CRITICAL INVARIANT: 0 pooled connections checked out while stream is paused!
+                    assert reader.pool.checkedout() == 0, f"{label} pinned reader pool"
+                    assert writer.pool.checkedout() == 0, f"{label} pinned auth_writer pool"
+                finally:
+                    release_stream.set()
+                    await asyncio.wait_for(task, timeout=5.0)
+                    disconnect_event.set()
+
+                assert b"".join(chunks) == b"ABC", label
+
+            # Use a raw ASGI stream receiver so we pause cleanly after the very first chunk!
+            for label, headers in (
+                ("session", {"cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"}),
+                ("bearer", {"authorization": f"Bearer {raw_token}"}),
+            ):
+                await _exercise_stream(label, headers)
+
+            # Opportunistic last_used_at touch also updated both rows cleanly.
+            async with writers() as db:
+                refreshed_session = await db.get(AuthSession, session_row.id)
+                refreshed_token = await db.get(ApiToken, token_row.id)
+                assert refreshed_session is not None
+                assert refreshed_session.last_used_at > stale_touch_at
+                assert refreshed_token is not None
+                assert refreshed_token.last_used_at is not None
+                assert refreshed_token.last_used_at > stale_touch_at
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+
+@pytest.mark.integration
+class TestAuthResolutionCsrfRolesAndAudit:
+    """Bearer, cookie (HTTP/HTTPS), Basic ignored, CSRF (L-5), scopes (A-9), 403 audit (M-6)."""
+
+    async def test_credentials_csrf_and_schemes_http_and_https(self, tmp_path: Path) -> None:
+        """Tests L-5 CSRF, HTTP/HTTPS cookies, Basic ignored, and /info untouched."""
+        db_path = tmp_path / "auth.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            user = await _add_user(writers, username="op-user", role="operator")
+            async with write(writers) as db:
+                _, raw_session = create_session(db, user)
+                _, raw_token = create_personal_token(db, user, name="cli", role="operator")
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path, API_TRUSTED_PROXIES="127.0.0.1"),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as http_client:
+                # Existing GET /api/v1/info stays unauthenticated (setup_required=False).
+                info = await http_client.get("/api/v1/info")
+                assert info.status_code == 200
+                assert info.json()["setup_required"] is False
+                assert info.json()["auth_methods"] == []
+
+                # GET with no credentials -> 401 unauthenticated.
+                r_no_auth = await http_client.get("/api/v1/_test/viewer")
+                assert (r_no_auth.status_code, r_no_auth.json()["code"]) == (401, "unauthenticated")
+
+                # Authorization: Basic is ignored cleanly (falls through to session cookie or 401).
+                r_basic_only = await http_client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Authorization": "Basic dXNlcjpwYXNz"},
+                )
+                assert (r_basic_only.status_code, r_basic_only.json()["code"]) == (
+                    401,
+                    "unauthenticated",
+                )
+                r_basic_with_cookie = await http_client.get(
+                    "/api/v1/_test/viewer",
+                    headers={
+                        "Authorization": "Basic dXNlcjpwYXNz",
+                        "Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}",
+                    },
+                )
+                assert r_basic_with_cookie.status_code == 200
+                assert r_basic_with_cookie.json()["kind"] == "session"
+
+                # Invalid Bearer does NOT fall back to session cookie.
+                r_bad_bearer = await http_client.get(
+                    "/api/v1/_test/viewer",
+                    headers={
+                        "Authorization": "Bearer sst_invalid_token_value",
+                        "Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}",
+                    },
+                )
+                assert (r_bad_bearer.status_code, r_bad_bearer.json()["code"]) == (
+                    401,
+                    "unauthenticated",
+                )
+
+                # L-5 CSRF test 1: unsafe + valid session cookie + no CSRF -> 403.
+                r_cookie_no_csrf = await http_client.post(
+                    "/api/v1/_test/operator",
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                )
+                assert (r_cookie_no_csrf.status_code, r_cookie_no_csrf.json()["code"]) == (
+                    403,
+                    "csrf_rejected",
+                )
+
+                # Unsafe + valid session cookie + CSRF header -> 200.
+                r_cookie_csrf = await http_client.post(
+                    "/api/v1/_test/operator",
+                    headers={
+                        "Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}",
+                        CSRF_HEADER: "1",
+                    },
+                )
+                assert r_cookie_csrf.status_code == 200
+
+                # L-5 CSRF test 2: unsafe + Bearer token + NO CSRF header -> 200.
+                r_bearer_no_csrf = await http_client.post(
+                    "/api/v1/_test/operator",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                )
+                assert r_bearer_no_csrf.status_code == 200
+
+                # L-5 CSRF test 3: unsafe + NEITHER credential NOR CSRF header -> 403 csrf_rejected.
+                r_anon_no_csrf = await http_client.post("/api/v1/_test/operator")
+                assert (r_anon_no_csrf.status_code, r_anon_no_csrf.json()["code"]) == (
+                    403,
+                    "csrf_rejected",
+                )
+
+                # L-5 CSRF test 4: unsafe + NO credential + WITH CSRF header -> 401 unauthenticated.
+                r_anon_with_csrf = await http_client.post(
+                    "/api/v1/_test/operator",
+                    headers={CSRF_HEADER: "1"},
+                )
+                assert (r_anon_with_csrf.status_code, r_anon_with_csrf.json()["code"]) == (
+                    401,
+                    "unauthenticated",
+                )
+
+                # Standalone require_csrf dependency (used by a1h on /setup and /auth/login).
+                r_csrf_dep_fail = await http_client.post("/api/v1/_test/csrf-only")
+                assert (r_csrf_dep_fail.status_code, r_csrf_dep_fail.json()["code"]) == (
+                    403,
+                    "csrf_rejected",
+                )
+                r_csrf_dep_ok = await http_client.post(
+                    "/api/v1/_test/csrf-only", headers={CSRF_HEADER: "1"}
+                )
+                assert r_csrf_dep_ok.status_code == 200
+
+            # HTTPS scheme: __Host-Http- works, plain silvasonic_session NEVER shadows it!
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://station.local"
+            ) as https_client:
+                r_https_plain_only = await https_client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                )
+                assert (r_https_plain_only.status_code, r_https_plain_only.json()["code"]) == (
+                    401,
+                    "unauthenticated",
+                )
+
+                r_https_host_cookie = await https_client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Cookie": f"{HTTPS_SESSION_COOKIE_NAME}={raw_session}"},
+                )
+                assert r_https_host_cookie.status_code == 200
+
+                r_https_post_ok = await https_client.post(
+                    "/api/v1/_test/operator",
+                    headers={
+                        "Cookie": f"{HTTPS_SESSION_COOKIE_NAME}={raw_session}",
+                        "Origin": "https://station.local",
+                        CSRF_HEADER: "1",
+                    },
+                )
+                assert r_https_post_ok.status_code == 200
+
+                r_https_post_wrong_scheme = await https_client.post(
+                    "/api/v1/_test/operator",
+                    headers={
+                        "Cookie": f"{HTTPS_SESSION_COOKIE_NAME}={raw_session}",
+                        "Origin": "http://station.local",
+                        CSRF_HEADER: "1",
+                    },
+                )
+                assert (
+                    r_https_post_wrong_scheme.status_code,
+                    r_https_post_wrong_scheme.json()["code"],
+                ) == (403, "csrf_rejected")
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_require_role_scope_and_session_required_and_403_audit_bounds(
+        self, tmp_path: Path
+    ) -> None:
+        """Tests role rank, session_required, A-9 scope, and M-6 rate-bounded 403 audit."""
+        db_path = tmp_path / "roles.db"
+        reader, writer, writers = await _init_db(db_path)
+        clock = _FakeClock()
+        try:
+            admin = await _add_user(writers, username="admin-u", role="admin")
+            viewer_a = await _add_user(writers, username="viewer-a", role="viewer")
+            viewer_b = await _add_user(writers, username="viewer-b", role="viewer")
+            viewer_c = await _add_user(writers, username="viewer-c", role="viewer")
+            operator_u = await _add_user(writers, username="op-u", role="operator")
+
+            async with write(writers) as db:
+                _, admin_session = create_session(db, admin)
+                _, admin_token = create_personal_token(db, admin, name="adm-tok", role="admin")
+                _, ro_token = create_personal_token(
+                    db, admin, name="ro-tok", role="admin", scopes=["read"]
+                )
+                _, op_token = create_personal_token(db, operator_u, name="op-tok", role="operator")
+                _, va_token = create_personal_token(db, viewer_a, name="va-tok", role="viewer")
+                _, vb_token = create_personal_token(db, viewer_b, name="vb-tok", role="viewer")
+                _, vc_token = create_personal_token(db, viewer_c, name="vc-tok", role="viewer")
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                monotonic=clock,
+            )
+            _mount_test_routes(app)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                # session_required refuses API token with 403 session_required and accepts session.
+                r_tok_sess = await client.post(
+                    "/api/v1/_test/admin-session",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                )
+                assert (r_tok_sess.status_code, r_tok_sess.json()["code"]) == (
+                    403,
+                    "session_required",
+                )
+                r_adm_sess = await client.post(
+                    "/api/v1/_test/admin-session",
+                    headers={
+                        "Cookie": f"{HTTP_SESSION_COOKIE_NAME}={admin_session}",
+                        CSRF_HEADER: "1",
+                    },
+                )
+                assert r_adm_sess.status_code == 200
+
+                # A-9 operation scope via HTTP: read-only token refused, full operator passes.
+                r_ro_scoped = await client.post(
+                    "/api/v1/_test/scoped",
+                    headers={"Authorization": f"Bearer {ro_token}"},
+                )
+                assert (r_ro_scoped.status_code, r_ro_scoped.json()["code"]) == (403, "forbidden")
+
+                r_full_scoped = await client.post(
+                    "/api/v1/_test/scoped",
+                    headers={"Authorization": f"Bearer {op_token}"},
+                )
+                assert r_full_scoped.status_code == 200
+
+                # Scoped principal with invented scope via dependency override on resolve_principal.
+                def _override_principal(principal: Principal) -> None:
+                    app.dependency_overrides[resolve_principal] = lambda: principal
+
+                try:
+                    _override_principal(
+                        Principal(
+                            kind="token",
+                            role="operator",
+                            owner_type="user",
+                            user_id=operator_u.id,
+                            username=operator_u.username,
+                            token_id=admin.id,
+                            token_name="scoped-op",
+                            scopes=("env.write",),
+                        )
+                    )
+                    assert (await client.post("/api/v1/_test/scoped")).status_code == 200
+
+                    _override_principal(
+                        Principal(
+                            kind="token",
+                            role="operator",
+                            owner_type="user",
+                            user_id=operator_u.id,
+                            username=operator_u.username,
+                            token_id=admin.id,
+                            token_name="scoped-wrong",
+                            scopes=("other.scope",),
+                        )
+                    )
+                    r_wrong_scope = await client.post("/api/v1/_test/scoped")
+                    assert (r_wrong_scope.status_code, r_wrong_scope.json()["code"]) == (
+                        403,
+                        "forbidden",
+                    )
+
+                    _override_principal(
+                        Principal(
+                            kind="token",
+                            role="viewer",
+                            owner_type="user",
+                            user_id=viewer_a.id,
+                            username=viewer_a.username,
+                            token_id=admin.id,
+                            token_name="scoped-viewer",
+                            scopes=("env.write",),
+                        )
+                    )
+                    r_low_rank = await client.post("/api/v1/_test/scoped")
+                    assert (r_low_rank.status_code, r_low_rank.json()["code"]) == (403, "forbidden")
+                finally:
+                    app.dependency_overrides.clear()
+
+                # Reset clock past 60 s and clear prior rows to verify 10/min actor & 20/min caps.
+                clock.advance(120.0)
+                async with write(writers) as db:
+                    for row in (await db.execute(select(AuditLog))).scalars().all():
+                        await db.delete(row)
+
+                # Seed 2 operational audit rows that must NEVER be evicted by refusal cap (M-6).
+                async with write(writers) as db:
+                    for idx in range(2):
+                        db.add(
+                            AuditLog(
+                                occurred_at=datetime.now(UTC) - timedelta(days=10 - idx),
+                                actor_type="user",
+                                actor_name="owner",
+                                action="user.created",
+                                outcome="success",
+                            )
+                        )
+
+                # Actor A triggers 15 403s within 1 minute -> per-actor cap writes exactly 10.
+                for _ in range(15):
+                    resp = await client.post(
+                        "/api/v1/_test/operator",
+                        headers={"Authorization": f"Bearer {va_token}"},
+                    )
+                    assert resp.status_code == 403
+
+                async with writers() as db:
+                    denied_after_a = (
+                        (
+                            await db.execute(
+                                select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                assert len(denied_after_a) == 10
+                assert all(r.outcome == "denied" for r in denied_after_a)
+
+                # Actors B (10 attempts) and C (5 attempts) -> global cap holds total to 20/min.
+                for tok, count in ((vb_token, 10), (vc_token, 5)):
+                    for _ in range(count):
+                        resp = await client.post(
+                            "/api/v1/_test/operator",
+                            headers={"Authorization": f"Bearer {tok}"},
+                        )
+                        assert resp.status_code == 403
+
+                async with writers() as db:
+                    denied_after_all = (
+                        (
+                            await db.execute(
+                                select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                assert len(denied_after_all) == 20
+
+                # After 61 s window advances, new denied rows are written again.
+                clock.advance(61.0)
+                for _ in range(5):
+                    resp = await client.post(
+                        "/api/v1/_test/operator",
+                        headers={"Authorization": f"Bearer {va_token}"},
+                    )
+                    assert resp.status_code == 403
+
+                async with writers() as db:
+                    denied_total = (
+                        (
+                            await db.execute(
+                                select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                assert len(denied_total) == 25
+
+            # M-6 proof: 403 denied rows fall under refusal cap, never operational cap.
+            prune_res = await prune_auth_row_caps(
+                writers,
+                audit_max_rows=5,
+                audit_refusal_max_rows=3,
+                batch_pause_s=0.0,
+            )
+            assert prune_res.audit_refusal_cap_deleted == 22
+            assert prune_res.audit_cap_deleted == 0
+
+            async with writers() as db:
+                remaining_ops = (
+                    (await db.execute(select(AuditLog).where(AuditLog.action == "user.created")))
+                    .scalars()
+                    .all()
+                )
+                remaining_denied = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(remaining_ops) == 2
+            assert len(remaining_denied) == 3
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+
+@pytest.mark.integration
+class TestResilientLifespan:
+    """Schema-3/foreign DB survival, locked startup lazy retry, and offline-safe retention (R3)."""
+
+    async def test_lifespan_survives_schema_3_and_foreign_databases(self, tmp_path: Path) -> None:
+        """Lifespan starts cleanly and /healthy returns 200 on schema-3/foreign DBs (R3)."""
+        # 1. Schema-3 database (migrations 1..3 applied).
+        schema3_path = tmp_path / "schema3.db"
+        con = sqlite3.connect(schema3_path, isolation_level=None)
+        try:
+            migrate(con, available=migrations()[:3])
+        finally:
+            con.close()
+
+        token_path = tmp_path / "runtime" / "fleet-agent.token"
+        reader = create_station_engine(schema3_path, read_only=True)
+        writer = create_station_engine(schema3_path)
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.01,),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+                    ) as client:
+                        resp = await client.get("/healthy")
+                    assert resp.status_code == 200
+                    assert not token_path.exists()
+                    assert app.state.fleet_token_retry_task is not None
+
+                    # Migrate to schema 5 while API runs -> retry issues token automatically!
+                    con = sqlite3.connect(schema3_path, isolation_level=None)
+                    try:
+                        migrate(con)
+                    finally:
+                        con.close()
+
+                    await asyncio.wait_for(app.state.fleet_token_retry_task, timeout=5.0)
+                    assert token_path.is_file()
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+        # 2. Foreign database (user_version=1, application_id=0 -> ForeignDatabaseError).
+        foreign_path = tmp_path / "foreign.db"
+        con = sqlite3.connect(foreign_path)
+        try:
+            con.execute("PRAGMA user_version = 1")
+            con.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+            con.commit()
+        finally:
+            con.close()
+
+        foreign_token = tmp_path / "runtime" / "foreign-fleet.token"
+        f_reader = create_station_engine(foreign_path, read_only=True)
+        f_writer = create_station_engine(foreign_path)
+        try:
+            app2 = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=foreign_token,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=f_reader,
+                auth_writer=f_writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.05,),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app2.router.lifespan_context(app2):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app2), base_url="http://station.local"
+                    ) as client:
+                        resp = await client.get("/healthy")
+                    assert resp.status_code == 200
+                    assert not foreign_token.exists()
+                    assert app2.state.fleet_token_retry_task is not None
+        finally:
+            await f_reader.dispose()
+            await f_writer.dispose()
+
+    async def test_locked_db_startup_defers_and_lazy_retry_writes_fleet_token(
+        self, tmp_path: Path
+    ) -> None:
+        """Locked DB startup does not abort; releasing lock lets retry write token (Mutation #2)."""
+        db_path = tmp_path / "locked.db"
+        reader, writer, writers = await _init_db(db_path, busy_timeout_ms=50)
+        token_path = tmp_path / "runtime" / "fleet-agent.token"
+
+        # Acquire a real SQLite write lock before lifespan starts.
+        locker = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            locker.execute("BEGIN IMMEDIATE")
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.01,),
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with app.router.lifespan_context(app):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+                    ) as client:
+                        resp = await client.get("/healthy")
+                    assert resp.status_code == 200
+                    assert not token_path.exists()
+                    retry_task = app.state.fleet_token_retry_task
+                    assert retry_task is not None and not retry_task.done()
+
+                    # Release lock; retry writes the token without restarting the API.
+                    locker.execute("COMMIT")
+                    await asyncio.wait_for(retry_task, timeout=5.0)
+                    assert token_path.is_file()
+                    assert token_path.stat().st_mode & 0o777 == 0o600
+                    raw_token = token_path.read_text(encoding="utf-8").strip()
+
+            # Verify token works and neither token nor prefix appeared in any log (Addendum #8).
+            async with writers() as db:
+                principal = await verify_api_token(db, raw_token)
+                assert principal.owner_type == "station"
+                assert principal.role == "viewer"
+                assert principal.scopes == ("read",)
+
+            prefix = raw_token[:8]
+            for entry in captured_logs:
+                serialized = repr(entry)
+                assert raw_token not in serialized
+                assert prefix not in serialized
+        finally:
+            with sqlite3.connect(db_path):
+                pass
+            locker.close()
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_healthy_startup_issues_fleet_token_immediately_without_logging_secret(
+        self, tmp_path: Path
+    ) -> None:
+        """With API_FLEET_TOKEN_PATH set on a healthy DB, token writes at startup with no retry."""
+        db_path = tmp_path / "healthy-fleet.db"
+        reader, writer, writers = await _init_db(db_path)
+        token_path = tmp_path / "runtime" / "fleet-agent.token"
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with app.router.lifespan_context(app):
+                    assert app.state.fleet_token_retry_task is None
+                    assert token_path.is_file()
+                    assert token_path.stat().st_mode & 0o777 == 0o600
+                    raw_token = token_path.read_text(encoding="utf-8").strip()
+
+            async with writers() as db:
+                principal = await verify_api_token(db, raw_token)
+                assert principal.owner_type == "station"
+                assert principal.role == "viewer"
+                assert principal.scopes == ("read",)
+
+            prefix = raw_token[:8]
+            for entry in captured_logs:
+                serialized = repr(entry)
+                assert raw_token not in serialized
+                assert prefix not in serialized
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_unset_fleet_token_path_issues_nothing_and_starts_no_retry(
+        self, tmp_path: Path
+    ) -> None:
+        """Without API_FLEET_TOKEN_PATH, no fleet token row, file, or retry task is created."""
+        db_path = tmp_path / "no-fleet.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=None,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    assert app.state.fleet_token_retry_task is None
+            async with writers() as db:
+                tokens = (await db.execute(select(ApiToken))).scalars().all()
+            assert tokens == []
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_fleet_token_retry_logs_first_on_change_and_hourly(self, tmp_path: Path) -> None:
+        """Failing retries log on first failure, error change, and hourly (Addendum #8)."""
+        db_path = tmp_path / "log-throttle.db"
+        reader, writer, _ = await _init_db(db_path)
+        token_path = tmp_path / "fleet.token"
+        clock = _FakeClock(start=100.0)
+        attempt = 0
+
+        async def flaky_issue(_writers: Any, _path: Path) -> str:
+            nonlocal attempt
+            attempt += 1
+            if attempt in (1, 2, 3):
+                raise OSError("disk full")
+            if attempt == 4:
+                raise OSError("permission denied")
+            if attempt == 5:
+                clock.advance(1800.0)  # 30 min: same error, must NOT log
+                raise OSError("permission denied")
+            if attempt == 6:
+                clock.advance(1800.0)  # +30 min = 60 min: same error, MUST log again
+                raise OSError("permission denied")
+            return "sst_done"
+
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.0,),
+                monotonic=clock,
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                patch("silvasonic.api.app.issue_fleet_agent_token", side_effect=flaky_issue),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with app.router.lifespan_context(app):
+                    retry_task = app.state.fleet_token_retry_task
+                    assert retry_task is not None
+                    await asyncio.wait_for(retry_task, timeout=5.0)
+
+            failure_logs = [
+                entry
+                for entry in captured_logs
+                if entry.get("event")
+                in {"api.fleet_agent_token_deferred", "api.fleet_agent_token_retry_failed"}
+            ]
+            # Logged on attempt 1 (first), attempt 4 (changed error), and attempt 6 (+1h).
+            assert len(failure_logs) == 3
+            assert [e["error"] for e in failure_logs] == [
+                "disk full",
+                "permission denied",
+                "permission denied",
+            ]
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_offline_retention_enforces_row_caps_and_skips_age_expiry(
+        self, tmp_path: Path
+    ) -> None:
+        """Offline retention prunes row caps while skipping age expiry (R3, Mutation #5)."""
+        db_path = tmp_path / "offline-retention.db"
+        reader, writer, writers = await _init_db(db_path)
+        now = datetime.now(UTC)
+        try:
+            user = await _add_user(writers, username="offline-admin", role="admin")
+            async with write(writers) as db:
+                db.add(
+                    AuthSession(
+                        token_hash=hash_token(secrets.token_hex(16)),
+                        user_id=user.id,
+                        created_at=now - timedelta(days=60),
+                        last_used_at=now - timedelta(days=60),
+                        expires_at=now - timedelta(days=30),
+                    )
+                )
+
+            # Seed THROTTLE_MAX_ROWS + 5 throttle rows, AUDIT_LOG_REFUSAL_MAX_ROWS + 5 refusal rows,
+            # and 1 old (>365d) operational audit row.
+            recent_us = to_epoch_us(now - timedelta(minutes=20))
+            old_us = to_epoch_us(now - timedelta(days=400))
+            con = sqlite3.connect(db_path)
+            try:
+                con.executemany(
+                    "INSERT INTO auth_throttle (key_hash, scope, updated_at) "
+                    "VALUES (?, 'account', ?)",
+                    ((f"{i:064x}", recent_us + i) for i in range(THROTTLE_MAX_ROWS + 5)),
+                )
+                con.execute(
+                    "INSERT INTO audit_log "
+                    "(id, occurred_at, actor_type, actor_name, action, outcome) "
+                    "VALUES (?, ?, 'user', 'owner', 'user.created', 'success')",
+                    (f"{0:032x}", old_us),
+                )
+                con.executemany(
+                    "INSERT INTO audit_log (id, occurred_at, actor_type, action, outcome) "
+                    "VALUES (?, ?, 'system', 'denied', 'denied')",
+                    (
+                        (f"{i + 1:032x}", recent_us + i)
+                        for i in range(AUDIT_LOG_REFUSAL_MAX_ROWS + 5)
+                    ),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            clock_synced = False
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_RETENTION_INTERVAL_S=0.01,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                clock_synchronized=lambda: clock_synced,
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app.router.lifespan_context(app):
+                    await asyncio.wait_for(app.state.retention_cycle_event.wait(), timeout=5.0)
+
+            # Offline check: row caps enforced, age cutoffs skipped!
+            con = sqlite3.connect(db_path)
+            try:
+                assert (
+                    con.execute("SELECT COUNT(*) FROM auth_throttle").fetchone()[0]
+                    == THROTTLE_MAX_ROWS
+                )
+                assert (
+                    con.execute(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'denied'"
+                    ).fetchone()[0]
+                    == AUDIT_LOG_REFUSAL_MAX_ROWS
+                )
+                assert (
+                    con.execute(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'user.created'"
+                    ).fetchone()[0]
+                    == 1
+                )
+                assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+            finally:
+                con.close()
+
+            # Online check: age cutoffs now prune expired session & >365d audit row.
+            clock_synced = True
+            app_online = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_RETENTION_INTERVAL_S=0.01,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                clock_synchronized=lambda: clock_synced,
+            )
+            with patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()):
+                async with app_online.router.lifespan_context(app_online):
+                    await asyncio.wait_for(
+                        app_online.state.retention_cycle_event.wait(), timeout=5.0
+                    )
+
+            con = sqlite3.connect(db_path)
+            try:
+                assert con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+                assert (
+                    con.execute(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'user.created'"
+                    ).fetchone()[0]
+                    == 0
+                )
+            finally:
+                con.close()
+        finally:
+            await reader.dispose()
+            await writer.dispose()
