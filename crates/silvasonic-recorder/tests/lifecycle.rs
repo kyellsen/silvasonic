@@ -5326,3 +5326,330 @@ fn m3_startup_journal_completion_memory_stays_bounded_on_long_run() {
         MAX_RSS_KIB / 1024,
     );
 }
+
+#[test]
+fn r4_m3_writer_stall_within_ring_costs_no_sample_and_no_restart() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::verify::verify_paths;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    let sock_path = tmp.path().join("notify.sock");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let sock = UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_nonblocking(true).unwrap();
+
+    let id = "0869-0389-00000000M3W1";
+    let serial = "00000000M3W1";
+    let ws_name = "r4-m3-within-ring";
+    let ws = data_root.join("recorder").join(ws_name);
+    create_fake_usb_card(&sysfs, 0, "1-6.5", "0869", "0389", Some(serial));
+
+    // Reviewer's exact scenario (`poc_c.py`): stall_timeout_s=5, ring_buffer_s=25,
+    // writer blocked for 7 s (> stall_timeout_s, < ring_buffer_s).
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["ring_buffer_s"] = json!(25);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut proc = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "7000")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "35000")
+            .env("NOTIFY_SOCKET", &sock_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for M3 writer-stall-within-ring test"),
+    );
+
+    let mut wd_pings = 0usize;
+    let mut buf = [0u8; 512];
+    let deadline = Instant::now() + Duration::from_secs(16);
+    let mut reached_target = false;
+
+    while Instant::now() < deadline {
+        while let Ok(n) = sock.recv(&mut buf) {
+            if String::from_utf8_lossy(&buf[..n]).contains("WATCHDOG=1") {
+                wd_pings += 1;
+            }
+        }
+        if let Some(exited) = proc.try_wait() {
+            let st = read_status(&runtime, id);
+            panic!(
+                "M3: writer stall of 7 s inside 25 s ring must NOT end/restart recording (exit={exited:?}, status={st:#?})"
+            );
+        }
+        if let Some(doc) = read_status(&runtime, id) {
+            if doc
+                .recorder
+                .as_ref()
+                .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 8)
+            {
+                reached_target = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        reached_target,
+        "M3: expected >= 8 segments promoted after 7 s write delay inside 25 s ring, status={:#?}",
+        read_status(&runtime, id)
+    );
+    assert!(
+        wd_pings >= 2,
+        "M3: capture-driven WATCHDOG=1 pings must keep firing during a 7 s writer stall (got {wd_pings})"
+    );
+
+    let live_doc = read_status(&runtime, id).expect("live status.json");
+    let live_rec = live_doc.recorder.as_ref().unwrap();
+    assert_eq!(live_rec.state, RecorderState::Recording);
+    assert_eq!(live_rec.start_count, 1);
+    assert_eq!(
+        live_rec.frames_dropped, 0,
+        "M3: 7 s writer stall inside 25 s ring must drop 0 frames"
+    );
+    assert_eq!(live_doc.meta["recording"]["ring_overruns"], json!(0));
+    assert_eq!(live_doc.meta["recording"]["overruns"], json!(0));
+    assert_eq!(live_doc.meta["recording"]["short_segments"], json!({}));
+
+    proc.send_sigterm();
+    let exit_status = proc
+        .wait_with_timeout(Duration::from_secs(6))
+        .expect("M3: clean SIGTERM exit");
+    assert_eq!(exit_status.code(), Some(0));
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0 && v.files_checked >= 8,
+        "M3: verify after 7 s write stall inside 25 s ring failed: {v:#?}"
+    );
+}
+
+#[test]
+fn r4_m3_writer_stall_beyond_ring_exits_with_exit_stall_and_preserves_written_audio() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::verify::verify_paths;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000M3W2";
+    let serial = "00000000M3W2";
+    let ws_name = "r4-m3-beyond-ring";
+    let ws = data_root.join("recorder").join(ws_name);
+    create_fake_usb_card(&sysfs, 0, "1-6.6", "0869", "0389", Some(serial));
+
+    // Writer blocked for 15 s on a 5 s ring (stall_timeout_s=5) with exit_deadline_ms=1000:
+    // must end with EXIT_STALL (10) once the ring can no longer carry the stall, while
+    // preserving seg 0 that was already written before the block.
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["ring_buffer_s"] = json!(5);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut proc1 = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "15000")
+            .env("SILVASONIC_RECORDER_TEST_EXIT_DEADLINE_MS", "1000")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for M3 writer-stall-beyond-ring test"),
+    );
+
+    let exit1 = proc1
+        .wait_with_timeout(Duration::from_secs(12))
+        .expect("M3: writer blocked beyond 5 s ring must exit within 12 s");
+    assert_eq!(
+        exit1.code(),
+        Some(10),
+        "M3: writer blocked beyond ring capacity must exit with EXIT_STALL (10), got {:?}, status={:#?}",
+        exit1.code(),
+        read_status(&runtime, id)
+    );
+    let st1 = read_status(&runtime, id).expect("status after EXIT_STALL");
+    let rec1 = st1.recorder.as_ref().unwrap();
+    assert_eq!(rec1.state, RecorderState::Stopped);
+    assert_eq!(rec1.reason, Some(RecorderStatusReason::Stall));
+
+    // Seg 0 was already written and closed before the writer blocked: it must be preserved
+    // in .buffer/raw/ (or data/raw/) and recovered intact on restart with zero data loss.
+    let buffered_parts: Vec<PathBuf> = fs::read_dir(ws.join(".buffer/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.ends_with(".part.flac") && !s.starts_with('.'))
+        })
+        .collect();
+    assert_eq!(
+        buffered_parts.len(),
+        1,
+        "M3: already-written seg 0 must survive intact in .buffer/raw/ after EXIT_STALL: {buffered_parts:?}"
+    );
+    let seg0_run_prefix = buffered_parts[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .split('_')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let out2 = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime)
+        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+        .output()
+        .expect("M3 restart after EXIT_STALL");
+    assert!(out2.status.success(), "M3 restart failed");
+    assert!(
+        fs::read_dir(ws.join(".buffer/raw"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "M3: restart rescue must empty .buffer/raw/"
+    );
+    let raw_files: Vec<String> = fs::read_dir(ws.join("data/raw"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        raw_files
+            .iter()
+            .any(|n| n.contains(&format!("_{seg0_run_prefix}_00000000"))),
+        "M3: seg 0 written before EXIT_STALL must be rescued into data/raw/: {raw_files:?}"
+    );
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0 && v.files_checked >= 2,
+        "M3: verify after EXIT_STALL restart must pass with all written segments intact: {v:#?}"
+    );
+}
+
+#[test]
+fn r4_m3_capture_stall_still_trips_watchdog_after_stall_timeout_s() {
+    use silvasonic_recorder::contracts::OutputFormatKind;
+    use silvasonic_recorder::verify::verify_paths;
+
+    let tmp = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    let data_root = tmp.path().join("data");
+    let runtime = tmp.path().join("run");
+    let sysfs = tmp.path().join("sys");
+    let stall_flag = tmp.path().join("capture.stall");
+    fs::create_dir_all(&data_root).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+
+    let id = "0869-0389-00000000M3C1";
+    let serial = "00000000M3C1";
+    let ws_name = "r4-m3-capture-stall";
+    let ws = data_root.join("recorder").join(ws_name);
+    create_fake_usb_card(&sysfs, 0, "1-6.7", "0869", "0389", Some(serial));
+
+    // Large 25 s ring with stall_timeout_s=5: when capture itself stops delivering frames,
+    // the stall watchdog MUST still trip right after stall_timeout_s (5 s), NOT wait 25 s.
+    let cfg_path = data_root.join(format!("config/recorder/{id}.json"));
+    let mut cfg = make_usb_config(id, 1, ws_name, serial, 0.0, 5.0);
+    cfg["ring_buffer_s"] = json!(25);
+    cfg["stream"]["processed_enabled"] = json!(false);
+    write_atomic_json(&cfg_path, &cfg);
+
+    let mut proc = ChildGuard::new(
+        Command::new(bin_path())
+            .args([
+                "run",
+                "--instance",
+                id,
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("SILVASONIC_DATA_ROOT", &data_root)
+            .env("SILVASONIC_RUNTIME_PATH", &runtime)
+            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+            .env("SILVASONIC_RECORDER_TEST_STALL_FILE", &stall_flag)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn recorder for M3 capture-stall test"),
+    );
+
+    wait_for_status(&runtime, id, Duration::from_secs(6), |d| {
+        d.recorder
+            .as_ref()
+            .is_some_and(|r| r.state == RecorderState::Recording && r.segments_promoted >= 1)
+    });
+
+    // Freeze capture and verify EXIT_STALL (10) fires after ~5 s (well below ring_buffer_s=25).
+    fs::write(&stall_flag, "freeze").unwrap();
+    let t_freeze = Instant::now();
+    let exit_status = proc
+        .wait_with_timeout(Duration::from_secs(10))
+        .expect("M3: capture stall must trip watchdog after stall_timeout_s=5 s, not wait for ring_buffer_s=25 s");
+    let elapsed = t_freeze.elapsed();
+    assert_eq!(exit_status.code(), Some(10));
+    assert!(
+        elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_millis(9_500),
+        "M3: expected capture stall EXIT_STALL around stall_timeout_s=5 s, took {elapsed:?}"
+    );
+    let st = read_status(&runtime, id).expect("status after capture stall");
+    let rec = st.recorder.as_ref().unwrap();
+    assert_eq!(rec.state, RecorderState::Stopped);
+    assert_eq!(rec.reason, Some(RecorderStatusReason::Stall));
+
+    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+    assert!(
+        v.ok && v.errors.is_empty() && v.unjournaled_files == 0 && v.files_checked >= 1,
+        "M3: verify after capture stall failed: {v:#?}"
+    );
+}
