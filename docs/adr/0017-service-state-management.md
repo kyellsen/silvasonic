@@ -1,6 +1,6 @@
 # ADR-0017: Service State Management — Desired vs. Actual State
 
-> **Status:** Accepted (amended 2026-12-11 for the native Recorder by [ADR-0042](0042-native-units-rust-first.md) and [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)) • **Date:** 2026-02-18 • **Updated:** 2026-12-11
+> **Status:** Accepted (amended for status files by [ADR-0041](0041-service-status-and-logs-without-redis.md) and for the native Recorder by [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)) • **Date:** 2026-02-18 • **Updated:** 2026-12-11
 
 ## 1. Context & Problem
 
