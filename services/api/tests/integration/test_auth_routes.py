@@ -672,6 +672,52 @@ class TestSetupRoute:
                 for entry in captured_logs
             )
 
+    async def test_setup_on_claimed_station_always_returns_409_without_throttling(
+        self, tmp_path: Path
+    ) -> None:
+        """L5: repeated POST /setup on an already-claimed station stays 409, never 429."""
+        code_path = tmp_path / "setup.code"
+        real_code = create_setup_code_file(code_path)
+        clock = _FakeClock()
+
+        async with _auth_env(tmp_path, setup_code_path=code_path, clock=clock) as env:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_claim = await client.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": real_code,
+                        "admin": {"username": "owner", "password": _make_password("l5")},
+                        "station": {"name": "Claimed Station"},
+                    },
+                    headers=_csrf(),
+                )
+                assert r_claim.status_code == 201
+
+                for attempt in range(SETUP_IP_LIMIT + 5):
+                    r_again = await client.post(
+                        f"{PREFIX}/setup",
+                        json={
+                            "setup_code": real_code,
+                            "admin": {"username": "other", "password": _make_password("l5b")},
+                            "station": {"name": "Other"},
+                        },
+                        headers=_csrf(),
+                    )
+                    assert (r_again.status_code, r_again.json()["code"]) == (
+                        409,
+                        "setup_completed",
+                    ), f"attempt {attempt + 1} returned {r_again.status_code}: {r_again.text}"
+
+            async with env.writers() as db:
+                assert (
+                    await db.execute(select(AuthThrottle).where(AuthThrottle.scope == "setup"))
+                ).scalars().all() == []
+                assert (
+                    await db.execute(select(AuditLog).where(AuditLog.action == "auth.setup_failed"))
+                ).scalars().all() == []
+
 
 @pytest.mark.integration
 class TestLoginLogoutAndSessionRoutes:
