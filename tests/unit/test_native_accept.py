@@ -3903,3 +3903,60 @@ class TestR2cReviewFixes:
             )
         assert res_user["ok"] is True, res_user
         assert user_timeouts == [None], f"station-user verify received timeout={user_timeouts!r}"
+
+    def test_r2_f6_verify_refuses_root_owned_data_root_and_read_config_nofollow(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 F6: root verify refuses uid-0 data root; _read_config_text uses O_NOFOLLOW."""
+        import errno
+
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_r2f6", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        # 1. _check_recorder_verify refuses a data root owned by uid 0 without calling runuser.
+        env = _FakeStationEnv(tmp_path / "uid0-root", processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        seg_path = env.workspace / "data" / "raw" / entry["files"]["raw"]["name"]
+        targets = accept_mod._load_targets(env.data_root, None)
+
+        real_stat = os.stat
+        dr_norm = os.path.normpath(str(env.data_root))
+
+        def _stat_uid0(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            res = real_stat(path, *args, **kwargs)
+            if not isinstance(path, int) and os.path.normpath(os.fspath(path)) == dr_norm:
+                lst = list(res)
+                lst[stat.ST_UID] = 0
+                return os.stat_result(lst)
+            return res
+
+        invoked: list[Any] = []
+
+        def _forbid_run(*args: Any, **kwargs: Any) -> Any:
+            invoked.append((args, kwargs))
+            raise AssertionError("verify must not spawn subprocess when data root is uid 0")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            mp.setattr(accept_mod.os, "stat", _stat_uid0)
+            mp.setattr(accept_mod.subprocess, "run", _forbid_run)
+            res = accept_mod._check_recorder_verify(
+                env.release_dir, targets, {targets[0].instance_id: [seg_path]}
+            )
+        assert res["ok"] is False, res
+        assert any("uid 0" in issue for issue in res["issues"]), res
+        assert invoked == []
+
+        # 2. _read_config_text enforces O_NOFOLLOW when running as root.
+        cfg_link = tmp_path / "cfg-symlink.json"
+        cfg_link.symlink_to(env.config_file)
+        with monkeypatch.context() as mp:
+            mp.setattr(accept_mod.os, "geteuid", lambda: 0)
+            with pytest.raises(RuntimeError) as exc_info:
+                accept_mod._read_config_text(cfg_link)
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, OSError) and cause.errno == errno.ELOOP
