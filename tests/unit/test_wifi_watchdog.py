@@ -383,6 +383,95 @@ class TestWifiWatchdogDecisions:
             ["nmcli", "--wait", "45", "connection", "up", "uuid", _UUID_3, "ifname", "wlan0"],
         ]
 
+    def test_four_profiles_rotate_across_rounds_without_starving_fourth(
+        self, tmp_path: Path
+    ) -> None:
+        mod = _load_watchdog()
+        connections = "\n".join(
+            [
+                f"LowNet:{_UUID_4}:802-11-wireless:yes:1:",
+                f"ThirdNet:{_UUID_3}:802-11-wireless:yes:10:",
+                f"SecondNet:{_UUID_2}:802-11-wireless:yes:20:",
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30:",
+            ]
+        )
+        details = {
+            uuid: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n"
+            for uuid in (_UUID_1, _UUID_2, _UUID_3, _UUID_4)
+        }
+
+        # Case 1: all four fail -> round 1 tries 1..3, round 2 tries 4, round 3 wraps to 1..3.
+        state_fail = tmp_path / "rotate_fail.json"
+        fake_fail = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                uuid: (4, "Error: Connection activation failed")
+                for uuid in (_UUID_1, _UUID_2, _UUID_3, _UUID_4)
+            },
+        )
+        per_tick_uuids: list[list[str]] = []
+        for now in (100.0, 280.0, 400.0, 640.0):
+            before = len(fake_fail.calls)
+            assert (
+                mod.run_tick(
+                    state_fail,
+                    nmcli_runner=fake_fail,
+                    clock=lambda t=now: t,
+                    wall_clock=lambda t=now: 1700000000.0 + t,
+                    emit=lambda _line: None,
+                )
+                == 0
+            )
+            per_tick_uuids.append(
+                [cmd[cmd.index("uuid") + 1] for cmd, _ in fake_fail.calls[before:] if "up" in cmd]
+            )
+        assert per_tick_uuids == [
+            [],
+            [_UUID_1, _UUID_2, _UUID_3],
+            [_UUID_4],
+            [_UUID_1, _UUID_2, _UUID_3],
+        ]
+
+        # Case 2: only the fourth profile succeeds -> connects on round 2.
+        state_ok = tmp_path / "rotate_ok.json"
+        fake_ok = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                _UUID_1: (4, "Error: Connection activation failed"),
+                _UUID_2: (4, "Error: Connection activation failed"),
+                _UUID_3: (4, "Error: Connection activation failed"),
+                _UUID_4: (0, ""),
+            },
+        )
+        logs_ok: list[str] = []
+        for now in (100.0, 280.0, 400.0):
+            assert (
+                mod.run_tick(
+                    state_ok,
+                    nmcli_runner=fake_ok,
+                    clock=lambda t=now: t,
+                    wall_clock=lambda t=now: 1700000000.0 + t,
+                    emit=logs_ok.append,
+                )
+                == 0
+            )
+        assert [cmd[cmd.index("uuid") + 1] for cmd, _ in fake_ok.calls if "up" in cmd] == [
+            _UUID_1,
+            _UUID_2,
+            _UUID_3,
+            _UUID_4,
+        ]
+        assert any(f"event=success device=wlan0 uuid={_UUID_4}" in line for line in logs_ok)
+        saved, was_corrupt = mod.load_state(state_ok)
+        assert not was_corrupt
+        assert saved.devices["wlan0"].reconnect_count == 1
+        assert saved.devices["wlan0"].failed_attempts == 0
+        assert saved.devices["wlan0"].tried_uuids == ()
+
     @pytest.mark.parametrize(
         "radio_out",
         ["enabled:disabled\n", "disabled:enabled\n", "disabled:disabled\n"],
