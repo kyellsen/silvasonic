@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { ANIMAL_CATEGORIES } from "#lib/labels.ts";
-import { exportHref, exportQuery } from "./export.ts";
+import {
+  discoverListFilter,
+  exportHref,
+  exportQuery,
+  exportQueryFor,
+  recordingListFilter,
+  speciesListFilter,
+} from "./export.ts";
 import { type Filters, NO_FILTERS } from "./filters.ts";
 
 const MICROPHONE = "01a24748-6e56-724d-ba76-b61faa8110ca";
@@ -96,5 +103,58 @@ describe("exportHref", () => {
   it("encodes the time range for the address", () => {
     const href = exportHref(exportQuery("csv", NO_FILTERS, WINDOW, "en"));
     expect(href).toContain("from=2026-12-01T00%3A00%3A00.000Z");
+  });
+});
+
+function stripKeys<T extends Record<string, unknown>>(
+  obj: T,
+  keys: readonly string[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!keys.includes(k) && v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+describe("page-scoped export queries", () => {
+  it("matches the species page detections list query apart from paging and sort", () => {
+    const filter = speciesListFilter("turdus-merula", WINDOW);
+    const listQuery = { ...filter, sort: "-started_at" as const, limit: 50, cursor: undefined };
+    const query = exportQueryFor("csv", filter, "en");
+
+    expect(stripKeys(query, ["format", "lang"])).toEqual(
+      stripKeys(listQuery, ["sort", "limit", "cursor"]),
+    );
+    expect(Object.fromEntries(paramsOf(exportHref(query)))).toEqual({
+      format: "csv",
+      lang: "en",
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      species_id: "turdus-merula",
+    });
+  });
+
+  it("matches the recording page detections list query apart from paging and sort", () => {
+    const recordingId = "01a24749-990a-7177-9f28-40a4b03d1dd4";
+    const filter = recordingListFilter(recordingId);
+    const listQuery = { ...filter, sort: "started_at" as const, limit: 100, cursor: undefined };
+    const query = exportQueryFor("ndjson", filter, "de");
+
+    expect(stripKeys(query, ["format", "lang"])).toEqual(
+      stripKeys(listQuery, ["sort", "limit", "cursor"]),
+    );
+    expect(Object.fromEntries(paramsOf(exportHref(query)))).toEqual({
+      format: "ndjson",
+      lang: "de",
+      recording_id: recordingId,
+    });
+  });
+
+  it("reuses discoverListFilter inside exportQuery", () => {
+    const filter = discoverListFilter(NO_FILTERS, WINDOW);
+    expect(exportQueryFor("csv", filter, "en")).toEqual(
+      exportQuery("csv", NO_FILTERS, WINDOW, "en"),
+    );
   });
 });
