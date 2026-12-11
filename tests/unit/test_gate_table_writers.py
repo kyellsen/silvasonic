@@ -121,12 +121,14 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "uploads": frozenset({"processor.modules.audit_logger"}),
     # api.auth.setup creates the first administrator on claim;
     # api.auth.credentials updates password_hash on password change/reset;
+    # api.routes.auth updates last_login_at (and password_hash on Argon2id rehash) on sign-in;
     # api.recover_admin resets an administrator's password offline.
     "users": frozenset(
         {
             "api.auth.credentials",
             "api.auth.setup",
             "api.recover_admin",
+            "api.routes.auth",
         }
     ),
 }
