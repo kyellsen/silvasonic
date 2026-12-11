@@ -300,7 +300,7 @@ def eligible_profiles_for_device(
         and profile.autoconnect
         and profile.mode == "infrastructure"
         and (profile.interface_name is None or profile.interface_name == device_name)
-        and (profile.active_device is None or profile.active_device == device_name)
+        and profile.active_device is None
         and profile.uuid not in excluded_uuids
     ]
     return sorted(eligible, key=lambda profile: (-profile.autoconnect_priority, profile.uuid))
@@ -351,6 +351,8 @@ def decide(
         if dev_name not in present_devices:
             new_devices[dev_name] = _reset_outage(new_devices[dev_name])
 
+    busy_devices = {p.active_device for p in facts.profiles if p.active_device is not None}
+
     for dev in facts.devices:
         tracked = dev.name in new_devices
         prev = new_devices.get(dev.name, DeviceState())
@@ -367,6 +369,11 @@ def decide(
                 if was_down:
                     logs.append(f"event=recovered device={dev.name}")
             elif tracked:
+                new_devices[dev.name] = _clear_grace_only(prev)
+            continue
+
+        if dev.name in busy_devices:
+            if tracked:
                 new_devices[dev.name] = _clear_grace_only(prev)
             continue
 
