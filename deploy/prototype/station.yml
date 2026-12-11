@@ -45,6 +45,11 @@
     # and removed (leaving stations without it untouched). Pass
     # -e silvasonic_network_helper=true to install, enable, and manage it.
     silvasonic_network_helper: false
+    # Reconnects a dropped Wi-Fi link via nmcli when NetworkManager blocks a
+    # saved infrastructure profile after a transient handshake failure. On by
+    # default; pass -e silvasonic_wifi_watchdog=false to stop, disable, and
+    # remove the script, service, and timer.
+    silvasonic_wifi_watchdog: true
     # What the exit codes of silvasonic.core.database.migrate mean.
     silvasonic_migrate_exits:
       1: the migration failed and the database is at its previous version
@@ -1071,6 +1076,145 @@
           when: >-
             (silvasonic_network_helper_unit_removed is changed)
             or (silvasonic_network_helper_dropin_removed is changed)
+
+    # --- Wi-Fi watchdog -----------------------------------------------------
+
+    # Standalone oneshot service + timer that reconnects a continuously
+    # disconnected Wi-Fi link via nmcli. On by default via
+    # silvasonic_wifi_watchdog: true; setting it to false (or downgrading to a
+    # ref without deploy/wifi-watchdog/) stops, disables, and removes the
+    # script, service, and timer. Runs with low priority and MemoryMax and has
+    # no dependency in either direction with any Silvasonic unit or container.
+    - name: Install and enable the Wi-Fi reconnect watchdog
+      when: silvasonic_wifi_watchdog | bool
+      tags: [wifi-watchdog, wifi]
+      block:
+        - name: Check whether the checked-out ref ships the Wi-Fi watchdog
+          ansible.builtin.stat:
+            path: "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.py"
+          register: silvasonic_wifi_watchdog_src
+
+        - name: Install the Wi-Fi watchdog script
+          become: true
+          ansible.builtin.copy:
+            remote_src: true
+            src: "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.py"
+            dest: /usr/local/sbin/silvasonic-wifi-watchdog.py
+            owner: root
+            group: root
+            mode: "0755"
+          when: silvasonic_wifi_watchdog_src.stat.exists
+
+        - name: Install the Wi-Fi watchdog systemd service
+          become: true
+          ansible.builtin.copy:
+            remote_src: true
+            src: "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.service"
+            dest: /etc/systemd/system/silvasonic-wifi-watchdog.service
+            owner: root
+            group: root
+            mode: "0644"
+          when: silvasonic_wifi_watchdog_src.stat.exists
+
+        - name: Install the Wi-Fi watchdog systemd timer
+          become: true
+          ansible.builtin.copy:
+            remote_src: true
+            src: "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.timer"
+            dest: /etc/systemd/system/silvasonic-wifi-watchdog.timer
+            owner: root
+            group: root
+            mode: "0644"
+          register: silvasonic_wifi_watchdog_timer_unit
+          when: silvasonic_wifi_watchdog_src.stat.exists
+
+        - name: Enable and start the Wi-Fi watchdog timer
+          become: true
+          ansible.builtin.systemd_service:
+            name: silvasonic-wifi-watchdog.timer
+            daemon_reload: true
+            enabled: true
+            state: started
+          register: silvasonic_wifi_watchdog_timer_started
+          when: silvasonic_wifi_watchdog_src.stat.exists
+
+        - name: Restart the Wi-Fi watchdog timer when its schedule changed
+          become: true
+          ansible.builtin.systemd_service:
+            name: silvasonic-wifi-watchdog.timer
+            daemon_reload: true
+            state: restarted
+          when:
+            - silvasonic_wifi_watchdog_src.stat.exists
+            - silvasonic_wifi_watchdog_timer_started is not changed
+            - silvasonic_wifi_watchdog_timer_unit is changed
+
+    - name: Remove the Wi-Fi reconnect watchdog when disabled or absent from the ref
+      when: >-
+        (not (silvasonic_wifi_watchdog | bool))
+        or (not (silvasonic_wifi_watchdog_src.stat.exists | default(false)))
+      tags: [wifi-watchdog, wifi]
+      block:
+        - name: Check whether the Wi-Fi watchdog timer is installed
+          ansible.builtin.stat:
+            path: /etc/systemd/system/silvasonic-wifi-watchdog.timer
+          register: silvasonic_wifi_watchdog_installed_timer
+
+        - name: Check whether the Wi-Fi watchdog service is installed
+          ansible.builtin.stat:
+            path: /etc/systemd/system/silvasonic-wifi-watchdog.service
+          register: silvasonic_wifi_watchdog_installed_service
+
+        - name: Check whether the Wi-Fi watchdog script is installed
+          ansible.builtin.stat:
+            path: /usr/local/sbin/silvasonic-wifi-watchdog.py
+          register: silvasonic_wifi_watchdog_installed_script
+
+        - name: Stop and disable the Wi-Fi watchdog timer
+          become: true
+          ansible.builtin.systemd_service:
+            name: silvasonic-wifi-watchdog.timer
+            enabled: false
+            state: stopped
+          when: silvasonic_wifi_watchdog_installed_timer.stat.exists
+
+        - name: Stop the Wi-Fi watchdog service if active
+          become: true
+          ansible.builtin.systemd_service:
+            name: silvasonic-wifi-watchdog.service
+            state: stopped
+          when: silvasonic_wifi_watchdog_installed_service.stat.exists
+
+        - name: Remove the Wi-Fi watchdog systemd timer
+          become: true
+          ansible.builtin.file:
+            path: /etc/systemd/system/silvasonic-wifi-watchdog.timer
+            state: absent
+          register: silvasonic_wifi_watchdog_timer_removed
+          when: silvasonic_wifi_watchdog_installed_timer.stat.exists
+
+        - name: Remove the Wi-Fi watchdog systemd service
+          become: true
+          ansible.builtin.file:
+            path: /etc/systemd/system/silvasonic-wifi-watchdog.service
+            state: absent
+          register: silvasonic_wifi_watchdog_service_removed
+          when: silvasonic_wifi_watchdog_installed_service.stat.exists
+
+        - name: Remove the Wi-Fi watchdog script
+          become: true
+          ansible.builtin.file:
+            path: /usr/local/sbin/silvasonic-wifi-watchdog.py
+            state: absent
+          when: silvasonic_wifi_watchdog_installed_script.stat.exists
+
+        - name: Reload systemd after removing the Wi-Fi watchdog units
+          become: true
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when: >-
+            (silvasonic_wifi_watchdog_timer_removed is changed)
+            or (silvasonic_wifi_watchdog_service_removed is changed)
 
     # --- Start --------------------------------------------------------------
 
