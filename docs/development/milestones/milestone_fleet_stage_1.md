@@ -2,7 +2,7 @@
 
 > **Target:** Fleet stage 1 — stations report their status; a fleet server shows them and raises an alarm. The roadmap assigns the version.
 >
-> **Status:** 🧩 Begun — Phases 1 to 5 are built and tested: the fleet server accepts reports, serves them, judges and sends messages, and the Fleet-Agent reports to a fleet server container in the system tests. The image serves the Console's build, and `deploy/fleet/` is the deployment template. Open: the Console's views (Phase 6), the station's own critical alerts (Phase 6b, decided on 2026-12-09) and the desk check (Phase 7); the system test with two stations passes. ADR-0047 is accepted since 2026-12-06 (server on `brain` as a Podman Quadlet, Console from the tailnet only) and updated on 2026-12-09 (critical alerts forwarded, alarm channel `ntfy` + e-mail; outside watcher stays open). Public Hetzner VM with OIDC login and tenancy belongs to Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)). Checked against `dev` at `f1266e5f` on 2026-12-06; the evidence of each ticked item is in brackets
+> **Status:** 🧩 Begun — **AS-IS:** Phases 1 to 6b are built and tested: the fleet server accepts reports, serves them, judges silence/stalls/station critical alerts (with damping, push budgets, intake bounds and unified two-witness `recording.stalled`) and sends messages; the Fleet-Agent reports (including `/alerts`) to a fleet server container in the system tests; the Console station list, detail view and per-station token management are built in `web/` and carried in the server image; and `deploy/fleet/` is the stations-only deployment template. Open: Playwright against a live seeded fleet server (Phase 6), the release version number in `ROADMAP.md`, and the desk/acceptance check (Phase 7). ADR-0047 is accepted since 2026-12-06, updated 2026-12-09/10 (critical alerts, `ntfy` + e-mail, damping/bounds), and **amended 2026-12-11**: stage 1 runs on a small VM under `fleet.silvasonic.de` (station paths public behind Caddy with a Let's Encrypt certificate; Console and token management over the tailnet only via `tailscale serve`; public GHCR image built by `.github/workflows/fleet-image.yml` by hand for a release; the open robustness points in [Fleet Server Deployment §2](../../deployment/fleet_server.md#before-the-server-goes-to-a-public-address) are an accepted stage-1 risk, to be closed in Stage 2). Public users, OIDC sign-in and multi-organisation tenancy remain in Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)). Checked against the tree on 2026-12-11; the evidence of each ticked item is in brackets.
 >
 > **References:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [Fleet API contract](../../api/index.md#fleet-api), [Fleet server](../../services/fleet.md), [Fleet-Agent](../../services/fleet_agent.md), [Fleet Server Deployment](../../deployment/fleet_server.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -139,35 +139,35 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 - [x] A second generated client from `docs/api/fleet-openapi.yaml`, checked by the gate like the first (ef0826fa; `gen:api:check` in `pnpm run gate` compares `web/src/lib/api/fleet-schema.d.ts`)
 - [x] The app asks `GET /info` at start and shows the Console's navigation when `capabilities` contains `fleet` (3136491c; `web/e2e/mode.spec.ts`)
-- [ ] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, recordings waiting for upload, clock, software version, detections today (built in 3e6bdd51 with state, last contact, microphones, storage use, cleanup forecast, waiting uploads, software version and open alerts, `web/e2e/fleet.spec.ts`; the clock and today's detections are not on the card yet)
-- [ ] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens (not started)
-- [x] Interface text in the message catalogues (English, German) (3e6bdd51; the `fleet_*` messages of `web/messages/en.json` and `de.json`, the German page in `web/e2e/fleet.spec.ts`; the detail page brings its own with its route)
+- [x] Route `/stations`: one card per station with state, last contact, microphones recording, days until cleanup, recordings waiting for upload, clock, software version, detections today (`3e6bdd51`, completed in `ce996b3b`; `web/src/lib/fleet/StationCard.svelte`, `web/src/lib/fleet/stations.ts`, `web/src/lib/fleet/stations.test.ts`, `web/e2e/fleet.spec.ts`)
+- [x] Route `/stations/[station_id]`: the same in full, the microphones, the daily timeline, the station's alerts; a way to create and revoke station tokens (`ce996b3b`, follow-ups `dcd84879`, `0e0c78bf`, `c634691e`, `39c2cb8b`; `web/src/routes/(fleet)/stations/[station_id]/+page.svelte`, `web/src/lib/fleet/TokensPanel.svelte`, `web/src/lib/fleet/tokens.test.ts`, `web/e2e/fleet.spec.ts`)
+- [x] Interface text in the message catalogues (English, German) (`3e6bdd51`, `ce996b3b`; the `fleet_*` messages of `web/messages/en.json` and `de.json`, tested in `web/e2e/fleet.spec.ts`)
 - [x] The static build is copied into the fleet server's image and served by it
 
 ### Test
 
-- [x] `svelte-check` and the unit tests of the helpers that turn a `FleetStation` into what a card shows (3e6bdd51, 9f31ed40; `web/src/lib/fleet/stations.test.ts`, `words.test.ts` in `pnpm run gate`)
-- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport (`web/e2e/fleet.spec.ts` shows both states of the list on a desktop and a phone viewport, against answers in the contract's shapes played back in the browser, not a running fleet server; the detail page is not built)
-- [x] End-to-end: the same build in front of a station still shows the Station app (3136491c; `web/e2e/mode.spec.ts`, `web/e2e/fleet.spec.ts`)
+- [x] `svelte-check` and the unit tests of the helpers that turn a `FleetStation` into what a card shows (`3e6bdd51`, `9f31ed40`, `ce996b3b`; `web/src/lib/fleet/stations.test.ts`, `tokens.test.ts`, `words.test.ts` in `pnpm run gate`)
+- [ ] End-to-end (Playwright) against a fleet server seeded with one healthy and one silent station: the list shows both states; the detail page shows microphones, storage and timeline; the same on a phone viewport (`web/e2e/fleet.spec.ts` covers both the list and the detail page — microphones, storage, timeline, alerts and tokens — in both the `desktop` and `phone` projects of `web/playwright.config.ts`, against recorded contract fixtures played back in the browser, not yet against a running seeded fleet server)
+- [x] End-to-end: the same build in front of a station still shows the Station app (`3136491c`; `web/e2e/mode.spec.ts`, `web/e2e/fleet.spec.ts`)
 
 ---
 
 ## Phase 6b: The Station's Critical Alerts (after Phase 5)
 
-**Goal:** A station's own critical alert reaches a person as the fleet's own alerts do. Decided yes by Kyell on 2026-12-09 (ADR-0047 §4); ready for implementation.
+**Goal:** A station's own critical alert reaches a person as the fleet's own alerts do. Decided yes on 2026-12-09 (ADR-0047 §4).
 
-**AS-IS (2026-12-06):** nothing of it is built. Its precondition is met: the Station API serves `GET /alerts` on `dev` (`services/api/src/silvasonic/api/routes/alerts.py`). The report carries counts of the server's own alerts only (`AlertCounts`), and the Fleet-Agent does not read the station's.
+**AS-IS:** built and tested in `d93d679c`, with resolve hold, push budgets, intake bounds and unified two-witness `recording.stalled` added in `61fdd710` (`wp/f1-fleet-alerts`).
 
 ### Tasks
 
-- [ ] `alerts` as an optional part of the report, with the Station API's `Alert` documents, in contract and schema (`GET /alerts` is on `dev`)
-- [ ] The Fleet-Agent reads `GET /alerts` and sends the list
-- [ ] The judgement keeps a row per occurrence of a station alert with `severity: critical`, recognised across reports by `alert_id`; one message at its start and one at its end
+- [x] `alerts` as an optional part of the report, with the Station API's `Alert` documents, in contract and schema (`d93d679c`; `docs/api/fleet-openapi.yaml`, `packages/core/src/silvasonic/core/schemas/fleet.py`, `packages/core/tests/unit/test_fleet_schemas.py`)
+- [x] The Fleet-Agent reads `GET /alerts` and sends the list (`d93d679c`; `services/fleet-agent/src/silvasonic/fleet_agent/collect.py`, `services/fleet-agent/tests/unit/test_collect.py`, `services/fleet-agent/tests/integration/test_reports_reach_the_fleet.py`)
+- [x] The judgement keeps a row per occurrence of a station alert with `severity: critical`, recognised across reports by `alert_id`; one message at its start and one at its end (`d93d679c`, `61fdd710`; `services/fleet/src/silvasonic/fleet/alerting.py`, `alert_bounds.py`, `watch.py`, `models.py`, `migrations/0002_station_alerts.sql`, `migrations/0003_alert_damping.sql`)
 
 ### Test
 
-- [ ] Unit: a critical alert in a report raises once and resolves when a report no longer carries it; a warning raises nothing; a code the server has never heard of is handled by its severity alone
-- [ ] Integration: two reports with the same critical alert send one message; the report without it sends the second; a report whose `alerts` is `null` decides nothing
+- [x] Unit: a critical alert in a report raises once and resolves when a report no longer carries it; a warning raises nothing; a code the server has never heard of is handled by its severity alone (`d93d679c`, `61fdd710`; `services/fleet/tests/unit/test_alerting.py`, `services/fleet/tests/unit/test_alert_bounds.py`)
+- [x] Integration: two reports with the same critical alert send one message; the report without it sends the second; a report whose `alerts` is `null` decides nothing (`d93d679c`, `61fdd710`; `services/fleet/tests/integration/test_watch.py`)
 
 ---
 
@@ -200,20 +200,18 @@ Without `GET /station/status` the stage still works: `status` is `null` in every
 
 ## Remaining Until Two Stations Report for 72 Hours (TO-BE)
 
-The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-06:
+The goal of the roadmap: two stations report to a running fleet server for 72 hours, and a silence reaches a person. As of 2026-12-11:
 
 **Code**
 
-- The station's own critical alerts in the report (Phase 6b, **decided yes** by Kyell on 2026-12-09). A full disk or a lost clock alarms only through it; the silence alarm does not need it.
-- The Console's views (Phase 6, in the Station app's work). They do not block the run: messages are sent, and `GET /api/v1/stations` answers as JSON.
+- Live seeded fleet-server Playwright run (Phase 6) — recorded browser coverage exists for both desktop and phone viewports (`web/e2e/fleet.spec.ts`).
 
-**Operation (Kyell's decisions)**
+**Operation**
 
-- **Decided on 2026-12-09 (ADR-0047 §4):** station critical alerts are forwarded (Phase 6b) and the alarm channel is **`ntfy` (push) + e-mail** as Apprise URLs in the server's environment, outside every repository. Still open: the outside watcher of `GET /api/v1/health` on `brain`; the remaining tuning values run on their recommendations.
-- The server on `brain` as a Podman Quadlet (decided on 2026-12-06), set up by the provisioning of that machine, outside this repository: its tailnet name, a backup of the database outside the house, an outside watcher of `GET /health` ([Fleet Server Deployment §2](../../deployment/fleet_server.md#2-what-the-server-has-to-provide)).
-- Access to the listener for reading and administration: the tailnet only (decided on 2026-12-06). It gets no public address, since it has no login of its own. Moving to a public Hetzner VM is Stage 2 and gated on [ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md) plus all 7 blockers in [Fleet Server Deployment §2](../../deployment/fleet_server.md#before-the-server-goes-to-a-public-address).
-- A station token per station, created on the server, and `SILVASONIC_FLEET_URL` with the token on both stations with the `fleet` profile.
-- The desk check with the two stations (Phase 7), which needs the approval for hardware work.
+- **Decided on 2026-12-09 (ADR-0047 §4):** station critical alerts are forwarded (Phase 6b, built) and the alarm channel is **`ntfy` (push) + e-mail** as Apprise URLs in the server's environment, outside every repository.
+- **Amended on 2026-12-11 (ADR-0047 §2.7 & §4):** stage 1 runs on a small VM under `fleet.silvasonic.de`, provisioned in the VM's own infrastructure repository outside this repository — public station paths behind Caddy with a Let's Encrypt certificate, Console and token management over the tailnet only (`tailscale serve` in front of `127.0.0.1:8001`), public GHCR image built by `.github/workflows/fleet-image.yml` by hand for a release, database backups, and an outside watcher of `GET /api/v1/health` (such as Home Assistant on `brain`). The open robustness points in [Fleet Server Deployment §2](../../deployment/fleet_server.md#before-the-server-goes-to-a-public-address) are an **accepted stage-1 risk**, to be closed in Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)) alongside public users, OIDC sign-in and tenancy.
+- A station token per station, created on the server, and `SILVASONIC_FLEET_URL` with `SILVASONIC_FLEET_TOKEN` placed by hand into `~/silvasonic/.env` (mode `0600`) on each station ([Fleet Server Deployment §3](../../deployment/fleet_server.md#3-what-each-station-needs)).
+- The desk/acceptance check with the stations (Phase 7), which needs the approval for hardware work.
 
 ---
 
@@ -221,9 +219,9 @@ The goal of the roadmap: two stations report to a running fleet server for 72 ho
 
 | Item | Target |
 | --- | --- |
-| The server itself on `brain`: Quadlet, backup, watcher | The provisioning of that machine, outside this repository ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
+| The VM's own provisioning: Caddy, Tailscale, Quadlet, backups, outside watcher | The VM's infrastructure repository, outside this repository ([Fleet Server Deployment](../../deployment/fleet_server.md)) |
 | Results, clips or audio on the fleet server | Fleet Stage 2 |
-| Public Hetzner VM, OIDC login ("Arbo-ID"), three extensible roles & multi-organisation tenancy | Fleet Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)) + 7 blockers in `fleet_server.md` |
+| Public user Console, OIDC login ("Arbo-ID"), three extensible roles & multi-organisation tenancy; closing the accepted stage-1 robustness points | Fleet Stage 2 ([ADR-0050](../../adr/0050-fleet-platform-identity-and-tenancy.md)) and [Fleet Server Deployment §2](../../deployment/fleet_server.md#before-the-server-goes-to-a-public-address) |
 | Reminders, acknowledging an alert, the history of reports as an API | Reserved in the contract (`planned`) |
 | Changing a station from the Console, remote config with canary/fallback | Fleet Stage 2 (after v1.0, ADR-0044 §2.5) |
 
