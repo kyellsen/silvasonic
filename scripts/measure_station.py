@@ -51,6 +51,9 @@ GB = 1000**3
 # A segment's start may differ from its nominal start by this many seconds
 # before it counts as irregular.
 SEGMENT_TOLERANCE_S = 1.5
+# Wall-clock excess above a journal entry's frames_lost_before that counts as
+# an unrecorded hole (matches `silvasonic-recorder verify`, above 2 s reanchor).
+JOURNAL_TIMELINE_TOLERANCE_S = 2.5
 # A segment that holds this much less audio than its nominal duration counts
 # as short. Whole segments run a few milliseconds long, never short.
 SHORT_SEGMENT_S = 0.05
@@ -637,15 +640,25 @@ def analyse_stream(segments: list[Segment], elapsed_s: float) -> StreamReport:
                 _close_stretch(report, stretch)
                 stretch = None
             gap_before = current.journal_gap_before_s
-            report.max_gap_s = max(report.max_gap_s, gap_before)
-            if gap_before > 0.0:
-                report.lost_s += gap_before
+            wall_gap = took - held
+            if wall_gap - gap_before > JOURNAL_TIMELINE_TOLERANCE_S:
+                effective_gap = wall_gap
+                report.lost_s += effective_gap
+                report.max_gap_s = max(report.max_gap_s, effective_gap)
+                report.irregular += 1
                 if is_short:
                     report.short += 1
-                if gap_before > SEGMENT_TOLERANCE_S:
-                    report.irregular += 1
-            elif is_short:
-                report.fragments += 1
+            else:
+                report.max_gap_s = max(report.max_gap_s, gap_before)
+                if gap_before > 0.0:
+                    report.lost_s += gap_before
+                    if is_short:
+                        report.short += 1
+                    if gap_before > SEGMENT_TOLERANCE_S:
+                        report.irregular += 1
+                elif is_short:
+                    report.fragments += 1
+                    report.fragment_offset_s += wall_gap
             continue
         gap = took - previous.duration_s
         report.max_gap_s = max(report.max_gap_s, gap)
