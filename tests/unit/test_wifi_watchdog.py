@@ -932,7 +932,8 @@ class TestWifiWatchdogDecisions:
             for uuid in (_UUID_1, _UUID_2, _UUID_3)
         }
 
-        for step_s, max_expected_attempts in ((55.0, 1), (45.0, 2)):
+        # (step_s, expected_per_tick_counts) across the ticks needed to try all 3 profiles
+        for step_s, expected_counts in ((55.0, [1, 1, 1]), (45.0, [2, 1])):
             state_file = tmp_path / f"state_{int(step_s)}.json"
             now = [100.0]
 
@@ -971,24 +972,120 @@ class TestWifiWatchdogDecisions:
                 == 0
             )
             now[0] += 180.0
+            seen_uuids: list[str] = []
+            for tick_idx, expected_count in enumerate(expected_counts):
+                if tick_idx > 0:
+                    now[0] += 120.0
+                calls_before = len(base_fake.calls)
+                tick_start = now[0]
+                assert (
+                    mod.run_tick(
+                        state_file,
+                        nmcli_runner=slow_runner,
+                        clock=lambda _n=now: _n[0],
+                        wall_clock=lambda _n=now: 1700000000.0 + _n[0],
+                        emit=logs.append,
+                    )
+                    == 0
+                )
+                tick_up_calls = [cmd for cmd, _ in base_fake.calls[calls_before:] if "up" in cmd]
+                assert len(tick_up_calls) == expected_count
+                assert now[0] - tick_start < 120.0
+                seen_uuids.extend(cmd[cmd.index("uuid") + 1] for cmd in tick_up_calls)
+
+                saved = json.loads(state_file.read_text(encoding="utf-8"))
+                if tick_idx < len(expected_counts) - 1:
+                    assert saved["devices"]["wlan0"]["failed_attempts"] == 0
+                    assert saved["devices"]["wlan0"]["next_attempt_at"] is None
+                else:
+                    assert saved["devices"]["wlan0"]["failed_attempts"] == 1
+                    assert saved["devices"]["wlan0"]["next_attempt_at"] == now[0] + 120.0
+                    assert saved["devices"]["wlan0"]["tried_uuids"] == []
+                    assert any("event=backoff" in line for line in logs)
+
+            assert seen_uuids == [_UUID_1, _UUID_2, _UUID_3]
+
+    @pytest.mark.parametrize(
+        ("query_cost_s", "expected_ticks_to_connect"),
+        [(0.3, 2), (1.0, 3)],
+    )
+    def test_slow_first_profiles_do_not_starve_lower_priority_profiles(
+        self,
+        tmp_path: Path,
+        query_cost_s: float,
+        expected_ticks_to_connect: int,
+    ) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        connections = "\n".join(
+            [
+                f"TopNet:{_UUID_1}:802-11-wireless:yes:30:",
+                f"MidNet:{_UUID_2}:802-11-wireless:yes:20:",
+                f"LowNet:{_UUID_3}:802-11-wireless:yes:10:",
+            ]
+        )
+        details = {
+            uuid: "802-11-wireless.mode:infrastructure\nconnection.interface-name:--\n"
+            for uuid in (_UUID_1, _UUID_2, _UUID_3)
+        }
+        now = [100.0]
+        base_fake = _FakeNmcli(
+            mod,
+            connections_out=connections,
+            details=details,
+            up_results={
+                _UUID_1: (3, "Error: Timeout 45 sec expired."),
+                _UUID_2: (3, "Error: Timeout 45 sec expired."),
+                _UUID_3: (0, ""),
+            },
+        )
+
+        def timed_runner(cmd: Sequence[str], timeout: float) -> Any:
+            res = base_fake(cmd, timeout)
+            if "up" in cmd:
+                uuid = cmd[cmd.index("uuid") + 1]
+                now[0] += 2.0 if uuid == _UUID_3 else 45.0
+            else:
+                now[0] += query_cost_s
+            return res
+
+        logs: list[str] = []
+        # Initial seen_down tick.
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=timed_runner,
+                clock=lambda: now[0],
+                wall_clock=lambda: 1700000000.0 + now[0],
+                emit=logs.append,
+            )
+            == 0
+        )
+        now[0] += 180.0
+        for tick_idx in range(expected_ticks_to_connect):
+            if tick_idx > 0:
+                now[0] += 120.0
             tick_start = now[0]
             assert (
                 mod.run_tick(
                     state_file,
-                    nmcli_runner=slow_runner,
-                    clock=lambda _n=now: _n[0],
-                    wall_clock=lambda _n=now: 1700000000.0 + _n[0],
+                    nmcli_runner=timed_runner,
+                    clock=lambda: now[0],
+                    wall_clock=lambda: 1700000000.0 + now[0],
                     emit=logs.append,
                 )
                 == 0
             )
-            up_calls = [cmd for cmd, _ in base_fake.calls if "up" in cmd]
-            assert 1 <= len(up_calls) <= max_expected_attempts
             assert now[0] - tick_start < 120.0
-            saved = json.loads(state_file.read_text(encoding="utf-8"))
-            assert saved["devices"]["wlan0"]["failed_attempts"] == 1
-            assert saved["devices"]["wlan0"]["next_attempt_at"] == now[0] + 120.0
-            assert any("event=backoff" in line for line in logs)
+
+        up_uuids = [cmd[cmd.index("uuid") + 1] for cmd, _ in base_fake.calls if "up" in cmd]
+        assert up_uuids == [_UUID_1, _UUID_2, _UUID_3]
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved["devices"]["wlan0"]["reconnect_count"] == 1
+        assert saved["devices"]["wlan0"]["failed_attempts"] == 0
+        assert saved["devices"]["wlan0"]["first_seen_down"] is None
+        assert saved["devices"]["wlan0"]["tried_uuids"] == []
+        assert any("event=success" in line and _UUID_3 in line for line in logs)
 
     def test_killed_attempt_already_persisted_backoff_state(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
