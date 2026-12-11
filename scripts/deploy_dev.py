@@ -7,7 +7,7 @@ builds the Svelte SPA natively via ``$BUILDPLATFORM``), transfers only that
 image via ``deploy/prototype/transfer_image.sh`` (content-digest checked,
 tmpfs-backed, low priority), and recreates ONLY that container on the Pi.
 
-Running Recorder containers are never stopped (0 s recording gap).
+Running Recorders are never stopped (0 s recording gap).
 
 Usage:
     python3 scripts/deploy_dev.py <service> [--host USER@HOST]
@@ -59,8 +59,9 @@ SAFE_SERVICES: frozenset[str] = frozenset({"gateway", "api", "fleet-agent", "db-
 #: refused unless ``--allow-disruptive`` is passed explicitly.
 DISRUPTIVE_SERVICES: dict[str, str] = {
     "controller": (
-        "manages Tier 2 Recorder containers and shares the database-migrate image; "
-        "recreating it may affect Recorder adoption or assume schema changes"
+        "writes native Recorder config files, manages Tier 2 worker containers, "
+        "and shares the database-migrate image; recreating it may disrupt "
+        "reconciliation or assume schema changes"
     ),
     "processor": (
         "writes to the station database and owns Janitor deletion; may assume schema migrations"
@@ -74,8 +75,8 @@ FORBIDDEN_SERVICES: dict[str, str] = {
         "with preflight backup while the old stack records"
     ),
     "recorder": (
-        "Tier 2 audio capture container managed by Controller; restarting it "
-        "interrupts recording (Data Capture Integrity) — use station.yml"
+        "native systemd unit (silvasonic-recorder@<id>.service, ADR-0042 / ADR-0051), "
+        "not a Compose container; deploy via release tarball / install.py"
     ),
     "birdnet": (
         "Controller-managed Tier 2 worker (profile 'managed'), not a standalone "
@@ -115,10 +116,10 @@ class ComposeServiceSpec:
 
 @dataclass(frozen=True)
 class RecorderSnapshot:
-    """Identity and start time of a running Recorder container on the Pi."""
+    """Identity and start time of a running native Recorder systemd unit on the Pi."""
 
     name: str
-    container_id: str
+    main_pid: str
     started_at: str
 
 
@@ -405,17 +406,32 @@ def build_remote_restart_script(
 
 
 def parse_recorder_snapshots(raw: str) -> list[RecorderSnapshot]:
-    """Parse ``podman ps`` lines formatted as ``name|id|started_at``."""
+    """Parse ``systemctl show`` stanzas for active ``silvasonic-recorder@*.service`` units."""
     snapshots: list[RecorderSnapshot] = []
+    stanza: dict[str, str] = {}
+
+    def flush() -> None:
+        if not stanza:
+            return
+        unit_id = stanza.get("Id", "").strip()
+        active = stanza.get("ActiveState", "").strip()
+        pid = stanza.get("MainPID", "").strip()
+        started = stanza.get("ActiveEnterTimestamp", "").strip()
+        if unit_id and active == "active" and pid and pid != "0":
+            snapshots.append(RecorderSnapshot(name=unit_id, main_pid=pid, started_at=started))
+        stanza.clear()
+
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped:
+            flush()
             continue
-        parts = stripped.split("|", 2)
-        if len(parts) == 3:
-            snapshots.append(
-                RecorderSnapshot(name=parts[0], container_id=parts[1], started_at=parts[2])
-            )
+        if "=" in stripped:
+            key, value = stripped.split("=", 1)
+            if key == "Id" and "Id" in stanza:
+                flush()
+            stanza[key] = value
+    flush()
     return sorted(snapshots, key=lambda item: item.name)
 
 
@@ -423,17 +439,17 @@ def check_recorders_untouched(
     before: list[RecorderSnapshot],
     after: list[RecorderSnapshot],
 ) -> list[str]:
-    """Return human-readable problems if any Recorder stopped or restarted."""
+    """Return human-readable problems if any Recorder unit stopped or restarted."""
     after_by_name = {item.name: item for item in after}
     problems: list[str] = []
     for prev in before:
         curr = after_by_name.get(prev.name)
         if curr is None:
             problems.append(f"{prev.name} is no longer running")
-        elif curr.container_id != prev.container_id or curr.started_at != prev.started_at:
+        elif curr.main_pid != prev.main_pid or curr.started_at != prev.started_at:
             problems.append(
-                f"{prev.name} restarted (was {prev.container_id[:12]} @ {prev.started_at}, "
-                f"now {curr.container_id[:12]} @ {curr.started_at})"
+                f"{prev.name} restarted (was PID {prev.main_pid} @ {prev.started_at}, "
+                f"now PID {curr.main_pid} @ {curr.started_at})"
             )
     return problems
 
@@ -473,11 +489,10 @@ def _ssh_capture(ssh_target: str, remote_cmd: str) -> subprocess.CompletedProces
 
 
 def _snapshot_recorders(ssh_target: str) -> list[RecorderSnapshot]:
-    """Read running Recorder containers on the station."""
+    """Read active native Recorder systemd units on the station."""
     cmd = (
-        'export XDG_RUNTIME_DIR="/run/user/$(id -u)"; '
-        "podman ps --no-trunc --filter label=io.silvasonic.service=recorder "
-        "--format '{{.Names}}|{{.ID}}|{{.StartedAt}}'"
+        "systemctl show 'silvasonic-recorder@*.service' "
+        "--property=Id,ActiveState,MainPID,ActiveEnterTimestamp --no-pager"
     )
     res = _ssh_capture(ssh_target, cmd)
     if res.returncode != 0:
@@ -668,13 +683,18 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     recorders_after = _snapshot_recorders(ssh_target)
-    problems = check_recorders_untouched(recorders_before, recorders_after)
-    if problems:
-        print_warning("Recorder continuity check reported changes: " + "; ".join(problems))
-    else:
-        print_success(
-            f"Recorders untouched ({len(recorders_before)} running, 0 restarted — 0 s gap)."
+    if not recorders_before:
+        print_warning(
+            "No active native Recorder units found before restart; continuity check skipped."
         )
+    else:
+        problems = check_recorders_untouched(recorders_before, recorders_after)
+        if problems:
+            print_warning("Recorder continuity check reported changes: " + "; ".join(problems))
+        else:
+            print_success(
+                f"Recorders untouched ({len(recorders_before)} running, 0 restarted — 0 s gap)."
+            )
 
     elapsed = fmt_duration(time.monotonic() - total_start)
     print_success(f"Fast deploy of '{args.service}' complete in {elapsed}.")

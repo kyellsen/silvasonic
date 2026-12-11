@@ -586,6 +586,70 @@ class TestJanitorIntegration:
 
         await engine.dispose()
 
+    async def test_defensive_with_cloud_sync_target_preserves_unuploaded(
+        self, station_db: Path, tmp_path: Path
+    ) -> None:
+        """Cloud sync on with a target → Defensive mode deletes only uploaded recordings."""
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        await _seed_microphone(factory, "def-keep-mic")
+        await _enable_upload_config(factory, remote_type="sftp")
+
+        recordings_dir = tmp_path / "recorder"
+        specs = [
+            ("older_unuploaded.flac", None, datetime(2026, 2, 1, tzinfo=UTC)),
+            ("middle_uploaded.flac", UPLOADED_AT, datetime(2026, 2, 2, tzinfo=UTC)),
+            ("newer_unuploaded.flac", None, datetime(2026, 2, 3, tzinfo=UTC)),
+        ]
+        seeded: dict[str, tuple[uuid.UUID, Path, Path]] = {}
+        for filename, uploaded_at, started_at in specs:
+            raw = recordings_dir / "def-keep-mic" / "data" / "raw" / filename
+            proc = recordings_dir / "def-keep-mic" / "data" / "processed" / filename
+            _create_wav(raw)
+            _create_wav(proc)
+            rec_id = await _seed_recording(
+                factory,
+                hardware_id="def-keep-mic",
+                raw_path=f"def-keep-mic/data/raw/{filename}",
+                processed_path=f"def-keep-mic/data/processed/{filename}",
+                uploaded_at=uploaded_at,
+                started_at=started_at,
+            )
+            seeded[filename] = (rec_id, raw, proc)
+
+        settings = StorageSettings(
+            warning_percent=1.0,
+            critical_percent=2.0,
+            emergency_percent=100.0,
+            cleanup_batch_files=5,
+        )
+        with patch("silvasonic.processor.janitor.get_disk_usage", return_value=57.8):
+            async with factory() as session:
+                result = await run_cleanup(session, recordings_dir, settings)
+            async with factory() as session:
+                second = await run_cleanup(session, recordings_dir, settings)
+
+        assert result.mode == RetentionMode.DEFENSIVE
+        assert result.cloud_sync_fallback is False
+        assert result.recordings_deleted == 1
+        assert second.mode == RetentionMode.DEFENSIVE
+        assert second.cloud_sync_fallback is False
+        assert second.recordings_deleted == 0
+
+        up_id, up_raw, up_proc = seeded["middle_uploaded.flac"]
+        assert not up_raw.exists()
+        assert not up_proc.exists()
+        assert await _deletion(factory, up_id) == "retention"
+
+        for kept_name in ("older_unuploaded.flac", "newer_unuploaded.flac"):
+            kept_id, kept_raw, kept_proc = seeded[kept_name]
+            assert kept_raw.exists(), f"{kept_name} raw file was deleted"
+            assert kept_proc.exists(), f"{kept_name} processed file was deleted"
+            assert await _deletion(factory, kept_id) is None
+
+        await engine.dispose()
+
     async def test_defensive_cloud_sync_fallback(self, station_db: Path, tmp_path: Path) -> None:
         """85% disk + NO Cloud Sync → all non-deleted recordings eligible."""
         engine = create_station_engine(station_db)

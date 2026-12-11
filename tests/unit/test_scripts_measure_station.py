@@ -49,7 +49,7 @@ def _segment(
 
 
 def _wav(seconds: float, *, rate: int = 48_000, patched: bool = True) -> bytes:
-    """A mono 16-bit PCM WAV file as ffmpeg writes it, with a LIST chunk before the data."""
+    """A mono 16-bit PCM WAV file with an INFO LIST chunk before the data."""
     data = b"\0" * round(seconds * rate) * 2
     fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, rate, rate * 2, 2, 16)
     tag = b"INFOISFT" + struct.pack("<I", 14) + b"Lavf61.7.100\0\0"

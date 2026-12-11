@@ -35,7 +35,7 @@ the following are **mandatory** before tagging:
 - [ ] **Smoke Tests** — Every service included in the release has a passing smoke test (`@pytest.mark.smoke`)
 - [ ] **`just ci` passes** — Full CI pipeline (lint, type-check, all test tiers, container build, compose validation) runs cleanly
 - [ ] **Station Run** — The release candidate has run on a station (§4)
-- [ ] **Hardware Tests** _(recommended)_ — If USB microphone hardware is available, run `just test-hw-all` (`@pytest.mark.system_hw_auto` and `.system_hw_manual`). These tests validate real device detection, profile matching, and container spawning with physical hardware. Not mandatory, but strongly recommended before any release that touches device detection or Recorder spawning.
+- [ ] **Hardware Tests** _(recommended)_ — If USB microphone hardware is available, run `just test-hw-all` (`@pytest.mark.system_hw_auto` and `.system_hw_manual`). These tests validate real device detection, profile matching, and native Recorder capture with physical hardware. Not mandatory, but strongly recommended before any release that touches device detection or Recorder capture.
 
 > [!CAUTION]
 > A Feature Release **MUST NOT** be tagged if any of the above gates fails.
@@ -55,7 +55,7 @@ Bug fixes only. Pre-v1.0.0, internal behavior changes or architecture refactorin
 
 ## 1. Set Version
 
-Silvasonic has **one** central version file. All sub-packages (Controller, Recorder) derive their version dynamically via Hatch.
+Silvasonic has **one** central version file. All Python sub-packages (Controller, Processor, API, BirdNET, Bats, Fleet, Network Helper) derive their version dynamically via Hatch.
 
 | File                                            | Update?                          | Description                                                  |
 | ----------------------------------------------- | -------------------------------- | ------------------------------------------------------------ |
@@ -97,7 +97,7 @@ The web package has its own gate, `pnpm run gate` in `web/`, and its end-to-end 
 
 > [!TIP]
 > If you have a USB microphone connected, also run `just test-hw-all` to validate
-> hardware detection, profile matching, and Recorder spawning with real devices.
+> hardware detection, profile matching, and native Recorder capture with real devices.
 > This is strongly recommended but not enforced by `just ci`.
 
 If any check fails: **Fix → Commit → Re-run `just ci`**.

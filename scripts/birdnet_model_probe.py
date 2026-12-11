@@ -1,4 +1,4 @@
-"""Run one BirdNET model over WAV files inside the worker's image: the probe of a measurement.
+"""Run one BirdNET model over FLAC/WAV files inside the worker's image: the probe of a measurement.
 
 ``scripts/measure_birdnet_models.py`` starts it in a one-off container of
 ``localhost/silvasonic_birdnet`` with this file mounted, beside the running
@@ -32,7 +32,17 @@ from silvasonic.birdnet.service import MODEL_DIR, birdnet_week
 
 #: Detections below this are not kept; the evaluation counts at 0.25 and 0.5.
 KEEP = 0.25
+AUDIO_SUFFIXES = frozenset({".flac", ".wav"})
 STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)_")
+
+
+def find_audio_files(audio_dir: Path) -> list[Path]:
+    """Return all supported audio segment files (``.flac``, ``.wav``) sorted by path."""
+    return sorted(
+        path
+        for path in audio_dir.rglob("*")
+        if path.is_file() and path.suffix.lower() in AUDIO_SUFFIXES
+    )
 
 
 def recorded_at(path: Path) -> datetime:
@@ -63,7 +73,7 @@ def vm_hwm_mib() -> float:
 
 def main() -> int:
     """Analyse the files and write the result."""
-    parser = argparse.ArgumentParser(description="Run one BirdNET model over WAV files.")
+    parser = argparse.ArgumentParser(description="Run one BirdNET model over FLAC or WAV files.")
     parser.add_argument("model", choices=sorted(PINNED))
     parser.add_argument("audio", type=Path)
     parser.add_argument("out", type=Path)
@@ -80,7 +90,7 @@ def main() -> int:
     load_s = time.monotonic() - started
     load_hwm = vm_hwm_mib()
 
-    files = sorted(args.audio.rglob("*.wav"))
+    files = find_audio_files(args.audio)
     masks: dict[int, np.ndarray] = {}
     detections: list[dict[str, Any]] = []
     audio_s = analysis_s = 0.0

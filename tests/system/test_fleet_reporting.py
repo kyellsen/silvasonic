@@ -13,26 +13,27 @@ from __future__ import annotations
 import json
 import subprocess
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from redis import Redis
 from silvasonic.test_utils.built_images import image_of, require_image
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 
 from ._system_helpers import (
     DB_PATH_IN_CONTAINER,
     PODMAN_CLI_TIMEOUT_S,
     count_audio_segments,
     db_query,
-    make_recorder_env,
     podman_logs,
     podman_run,
     podman_stop_rm,
     wait_for_segments,
     wait_until,
 )
-from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE, require_recorder_image
+from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 
 API_IMAGE = image_of("api")
 AGENT_IMAGE = image_of("fleet-agent")
@@ -239,28 +240,29 @@ class TestFleetReporting:
         system_redis: tuple[str, int, str],
         tmp_path: Path,
         run_id: str,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
-        """The agent stays up and healthy, writes nothing, and the Recorder records on."""
+        """The agent stays up and healthy, writes nothing, and the native Recorder records on."""
         _require_images()
-        require_recorder_image()
         db_dir, _ = system_db
         _seed_station(db_dir)
-        recordings = tmp_path / "recorder"
-        recordings.mkdir()
-        recordings.chmod(0o777)
-        api, agent, recorder = (
+        data_root = tmp_path / "data"
+        api, agent = (
             f"silvasonic-api-{run_id}",
             f"silvasonic-fleet-agent-{run_id}",
-            f"silvasonic-recorder-{run_id}",
+        )
+        recorder = native_recorder(
+            instance_id=f"0869-0389-FLT{run_id.upper()}",
+            workspace_name="fleet-mic",
+            data_root=data_root,
+            serial=f"FLT{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=2,
+            output_format="flac",
         )
         try:
-            podman_run(
-                recorder,
-                "localhost/silvasonic_recorder:latest",
-                env=make_recorder_env(),
-                volumes=[f"{recordings}:/app/workspace:z"],
-                network=system_network,
-            )
             _start_api(api, system_network, tmp_path / "workspace")
             # Nothing answers at this name in the test's network.
             _start_agent(agent, system_network, "http://fleet-gone:8000", "sft_" + "x" * 43)
@@ -274,16 +276,18 @@ class TestFleetReporting:
             assert beat["health"]["status"] == "ok", beat["health"]
             assert _healthy(agent, 9300, "/healthy")
 
-            before = count_audio_segments(recordings)
-            wait_for_segments(recordings, min_count=before + 2, timeout=60)
+            before = count_audio_segments(recorder.raw_dir)
+            wait_for_segments(recorder.raw_dir, min_count=before + 2, timeout=60)
 
             assert _healthy(agent, 9300, "/healthy")
             assert _written_files(agent) == []
             assert _unreadable_profiles(api) == []
         except BaseException:
-            for name in (agent, api, recorder):
+            for name in (agent, api):
                 print(podman_logs(name)[-4000:])
+            print(recorder.logs()[-4000:])
             raise
         finally:
-            for name in (agent, api, recorder):
+            recorder.stop(timeout=15.0)
+            for name in (agent, api):
                 podman_stop_rm(name)

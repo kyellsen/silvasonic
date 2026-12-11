@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from measure_station import (
+    CGROUP_ROOT,
     cgroup_of,
     parse_key_values,
     parse_segment,
@@ -90,7 +91,9 @@ def pick(workspace: Path, since: float, until: float, hours: float, dest: Path) 
     Copies, never moves: the station's files stay as they are.
     """
     found: list[tuple[float, Path]] = []
-    for path in workspace.glob("recorder/*/data/processed/*.wav"):
+    for path in workspace.glob("recorder/*/data/processed/*"):
+        if not path.is_file():
+            continue
         segment = parse_segment(path.name, 0)
         if segment is not None and since <= segment.start < until:
             found.append((segment.start, path))
@@ -138,16 +141,64 @@ class RecorderWatch:
     aborted: str = ""
 
 
-def recorder_cgroups() -> dict[str, Path]:
-    """The cgroup of every running Recorder container."""
+SYSTEMD_RECORDER_GLOB = "silvasonic-recorder@*.service"
+
+
+def parse_systemd_recorder_units(
+    raw: str,
+    *,
+    cgroup_root: Path | None = None,
+) -> dict[str, Path]:
+    """Extract cgroup directories for active ``silvasonic-recorder@*.service`` units."""
+    root = CGROUP_ROOT if cgroup_root is None else cgroup_root
     found: dict[str, Path] = {}
-    for entry in json.loads(run(["podman", "ps", "--format", "json"]) or "[]"):
-        name = (entry.get("Names") or [""])[0]
-        if name.startswith("silvasonic-recorder"):
-            cgroup = cgroup_of(int(entry.get("Pid") or 0))
+    stanza: dict[str, str] = {}
+
+    def flush() -> None:
+        if not stanza:
+            return
+        unit_id = stanza.get("Id", "").strip()
+        if unit_id and stanza.get("ActiveState", "").strip() == "active":
+            cgroup: Path | None = None
+            cg_rel = stanza.get("ControlGroup", "").strip().lstrip("/")
+            if cg_rel:
+                candidate = root / cg_rel
+                if candidate.is_dir():
+                    cgroup = candidate
+            if cgroup is None:
+                pid_raw = stanza.get("MainPID", "").strip()
+                if pid_raw.isdigit() and int(pid_raw) > 0:
+                    cgroup = cgroup_of(int(pid_raw))
             if cgroup is not None:
-                found[name] = cgroup
+                found[unit_id] = cgroup
+        stanza.clear()
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            flush()
+            continue
+        if "=" in stripped:
+            key, value = stripped.split("=", 1)
+            if key == "Id" and "Id" in stanza:
+                flush()
+            stanza[key] = value
+    flush()
     return found
+
+
+def recorder_cgroups() -> dict[str, Path]:
+    """The cgroup of every active native Recorder systemd unit."""
+    raw = run(
+        [
+            "systemctl",
+            "show",
+            SYSTEMD_RECORDER_GLOB,
+            "--property=Id,ActiveState,MainPID,ControlGroup",
+            "--no-pager",
+        ]
+    )
+    return parse_systemd_recorder_units(raw)
 
 
 def recorder_counters(cgroups: dict[str, Path]) -> tuple[dict[str, int], dict[str, int]]:

@@ -734,10 +734,20 @@ class LogForwarder:
         if not self._podman.is_connected:
             return
 
-        # Get currently managed containers (synchronous → to_thread)
-        containers = await asyncio.to_thread(
+        # Get currently managed containers (synchronous → to_thread).
+        # Native Recorders are systemd units logging to journald; ignore any
+        # container labelled as a Recorder (Decision 1 & 4, ADR-0051).
+        listed = await asyncio.to_thread(
             self._podman.list_managed_containers,
         )
+        containers = [
+            c
+            for c in listed
+            if not (
+                isinstance(c.get("labels"), dict)
+                and c["labels"].get("io.silvasonic.service") == "recorder"
+            )
+        ]
         current_names = {str(c.get("name", "")) for c in containers if c.get("name")}
 
         # Build a lookup for container info (labels etc.)

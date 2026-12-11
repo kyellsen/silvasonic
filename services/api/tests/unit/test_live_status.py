@@ -31,6 +31,7 @@ from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.settings import SyncSettings, TimeWindow
+from silvasonic.core.schemas.status import RecorderState, RecorderStatus, RecorderStatusReason
 
 NOW = datetime(2026, 11, 9, 6, tzinfo=UTC)
 
@@ -51,6 +52,38 @@ def beat(
         health={"status": status, "live": True, "components": components or {}},
         activity="idle",
         meta=meta,
+    )
+
+
+def recorder_beat(
+    instance_id: str,
+    *,
+    state: RecorderState = "recording",
+    reason: RecorderStatusReason | None = None,
+    start_count: int = 1,
+    segments_promoted: int = 0,
+    clock_synchronized: bool | None = True,
+) -> HeartbeatPayload:
+    """A typed native Recorder status payload."""
+    return HeartbeatPayload(
+        service="recorder",
+        instance_id=instance_id,
+        timestamp=NOW.timestamp(),
+        health={
+            "status": "ok" if state == "recording" else "error",
+            "live": True,
+            "components": {},
+        },
+        activity=state,
+        meta={},
+        recorder=RecorderStatus(
+            state=state,
+            reason=reason,
+            start_count=start_count,
+            frames_dropped=0,
+            segments_promoted=segments_promoted,
+            clock_synchronized=clock_synchronized,
+        ),
     )
 
 
@@ -103,9 +136,11 @@ class TestHeartbeats:
     """Reading the heartbeats from Redis and from the payload."""
 
     async def test_redis_source_reads_every_snapshot(self) -> None:
-        """Valid snapshots are read by instance id; foreign keys and garbage are skipped."""
-        recorder = beat("recorder", "0869-0389-1", recording={"active": True})
+        """Non-recorder snapshots are read; recorders, foreign keys, and garbage are skipped."""
+        processor = beat("processor", "processor")
+        recorder = recorder_beat("0869-0389-1")
         store = {
+            REDIS_KEY_PREFIX + "processor": processor.model_dump_json(),
             REDIS_KEY_PREFIX + "0869-0389-1": recorder.model_dump_json(),
             REDIS_KEY_PREFIX + "broken": "{not json",
             "silvasonic:other": beat("x").model_dump_json(),
@@ -114,8 +149,9 @@ class TestHeartbeats:
         source = RedisStatusSource("redis://unused", client=cast(Any, fake))
         result = await source.read()
         assert result.available
-        assert set(result.by_instance) == {"0869-0389-1"}
-        assert result.of_service("recorder") == [recorder]
+        assert set(result.by_instance) == {"processor"}
+        assert result.of_service("processor") == [processor]
+        assert result.of_service("recorder") == []
         await source.close()
         assert fake.closed
 
@@ -174,44 +210,39 @@ class TestHostProbe:
 
 @pytest.mark.unit
 class TestRecordingActivity:
-    """The database says what is wanted; the Recorder's heartbeat what happens."""
+    """The database says what is wanted; the native Recorder's status file what happens."""
 
     @pytest.mark.parametrize(
-        ("recording", "status", "state", "reason"),
+        ("rec_state", "rec_reason", "expected_state", "expected_reason"),
         [
-            ({"active": True}, "ok", "recording", None),
-            ({"active": False}, "ok", "starting", None),
-            ({"active": False, "watchdog_restarts": 2}, "ok", "starting", None),
-            (
-                {"active": True, "watchdog_giving_up": True, "watchdog_last_failure": "stall"},
-                "ok",
-                "failed",
-                "stall",
-            ),
-            ({"watchdog_giving_up": True}, "ok", "failed", "watchdog_gave_up"),
-            ({"active": False}, "error", "failed", "unhealthy"),
+            ("recording", None, "recording", None),
+            ("recording", "config_rejected", "recording", "config_rejected"),
+            ("standby", "no_config", "starting", "no_config"),
+            ("standby", "device_missing", "failed", "device_missing"),
+            ("stopped", "stall", "failed", "stall"),
+            ("stopped", None, "failed", "stopped"),
         ],
     )
     def test_from_the_heartbeat(
-        self, recording: dict[str, Any], status: str, state: str, reason: str | None
+        self,
+        rec_state: RecorderState,
+        rec_reason: RecorderStatusReason | None,
+        expected_state: str,
+        expected_reason: str | None,
     ) -> None:
-        """Recording, starting or failed, with the watchdog's reason."""
+        """Recording, starting or failed, from the typed native Recorder status block."""
         microphone = mic()
-        payload = beat("recorder", microphone.hardware_id, status=status, recording=recording)
+        payload = recorder_beat(microphone.hardware_id, state=rec_state, reason=rec_reason)
         result = activity.activity_of(microphone, None, beats(payload))
-        assert (result.state, result.failure_reason) == (state, reason)
+        assert (result.state, result.failure_reason) == (expected_state, expected_reason)
 
     def test_counters(self) -> None:
-        """Segments and restarts are passed on; anything but an integer is left out."""
-        payload = beat(
-            "recorder",
+        """Segments and restarts come from the typed block; restart_limit is omitted."""
+        payload = recorder_beat(
             "0869-0389-1",
-            recording={
-                "active": True,
-                "segments_promoted": 12,
-                "watchdog_restarts": 1,
-                "watchdog_max_restarts": "5",
-            },
+            state="recording",
+            start_count=2,
+            segments_promoted=12,
         )
         result = activity.activity_of(mic(), NOW, beats(payload))
         assert (result.segment_count, result.restart_count, result.restart_limit) == (12, 1, None)
@@ -238,13 +269,13 @@ class TestRecordingActivity:
         assert (result.state, result.failure_reason) == (state, reason)
 
     def test_switched_off_beats_a_lingering_heartbeat(self) -> None:
-        """A heartbeat that has not expired yet does not revive a switched-off microphone."""
+        """A status file that has not expired yet does not revive a switched-off microphone."""
         microphone = mic(enabled=False)
-        payload = beat("recorder", microphone.hardware_id, recording={"active": True})
+        payload = recorder_beat(microphone.hardware_id)
         assert activity.activity_of(microphone, None, beats(payload)).state == "stopped"
 
     def test_another_service_with_the_same_id(self) -> None:
-        """Only a Recorder's heartbeat counts for a microphone."""
+        """Only a Recorder's status counts for a microphone."""
         microphone = mic()
         payload = beat("controller", microphone.hardware_id)
         assert activity.activity_of(microphone, None, beats(payload)).state == "failed"
@@ -256,8 +287,7 @@ class TestRecordingActivity:
     def test_clock(self, values: list[bool | None], expected: bool | None) -> None:
         """One unsynchronised Recorder is enough; no value is ``None``."""
         payloads = [
-            beat("recorder", f"r{i}", recording={"clock_synchronized": value})
-            for i, value in enumerate(values)
+            recorder_beat(f"r{i}", clock_synchronized=value) for i, value in enumerate(values)
         ]
         assert activity.clock_synced(beats(*payloads)) is expected
 

@@ -1,7 +1,7 @@
 """In-process FLAC compression for legacy WAV files before uploading (ADR-0051).
 
 Uses ``soundfile`` (``libsndfile`` / Xiph ``libFLAC``) in a worker thread
-instead of spawning an external ``ffmpeg`` subprocess. Recordings already
+without spawning an external encoder subprocess. Recordings already
 stored as ``.flac`` are uploaded directly by :class:`UploadWorker`.
 """
 

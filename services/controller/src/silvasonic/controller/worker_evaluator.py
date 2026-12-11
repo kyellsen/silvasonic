@@ -6,6 +6,7 @@ from typing import Any
 
 import structlog
 from silvasonic.controller.birdnet_model import (
+    RECORDER_MEMORY_LIMIT_MIB,
     BirdnetChoice,
     BirdnetEnvConfig,
     choose,
@@ -14,7 +15,6 @@ from silvasonic.controller.birdnet_model import (
     worker_environment,
 )
 from silvasonic.controller.container_spec import (
-    RecorderEnvConfig,
     Tier2ServiceSpec,
     build_worker_spec,
 )
@@ -93,7 +93,7 @@ class SystemWorkerEvaluator:
         choice = choose(
             settings.model,
             host_mib=self._host_mib,
-            recorder_limit_mib=mib(RecorderEnvConfig().RECORDER_MEMORY_LIMIT),
+            recorder_limit_mib=RECORDER_MEMORY_LIMIT_MIB,
             other_workers_mib=others,
             override=BirdnetEnvConfig().BIRDNET_MEMORY_LIMIT,
         )

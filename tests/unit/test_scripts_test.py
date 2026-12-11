@@ -308,6 +308,69 @@ class TestXdistDistributionAndDurations:
         """Keep collection order so larger files cannot run before structlog capture_logs tests."""
         assert "--no-loadscope-reorder" in test_runner.cmd_unit()
 
+    def test_system_uses_dist_loadscope_for_serialized_preflight_tests(self) -> None:
+        """System-bearing runs use ``--dist loadscope`` so fixed-name migration tests serialize."""
+        for cmd in (test_runner.cmd_system(), test_runner.cmd_all(), test_runner.cmd_cov_all()):
+            dist_idx = cmd.index("--dist")
+            assert cmd[dist_idx + 1] == "loadscope"
+
+    def test_migration_playbook_step_tests_share_one_xdist_scope_and_group(self) -> None:
+        """Playbook-step migration tests stay module-level (one loadscope) and share xdist_group."""
+        import ast
+
+        from xdist.scheduler.loadscope import LoadScopeScheduling
+
+        path = _ROOT / "tests" / "system" / "test_database_migration_image.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+        # Resolve module-level aliases like `_PREFLIGHT_XDIST_GROUP = pytest.mark.xdist_group(...)`
+        group_aliases: dict[str, str] = {}
+
+        def _extract_xdist_group(expr: ast.expr) -> str | None:
+            if isinstance(expr, ast.Name):
+                return group_aliases.get(expr.id)
+            if (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "xdist_group"
+            ):
+                if expr.args and isinstance(expr.args[0], ast.Constant):
+                    return str(expr.args[0].value)
+                for kw in expr.keywords:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        return str(kw.value.value)
+            return None
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                group = _extract_xdist_group(stmt.value)
+                if group:
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            group_aliases[target.id] = group
+
+        funcs = {
+            stmt.name: stmt
+            for stmt in tree.body
+            if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef)
+        }
+        groups: set[str] = set()
+        scopes: set[str] = set()
+        scheduler = LoadScopeScheduling.__new__(LoadScopeScheduling)
+        for fn_name in (
+            "test_step_migrates_a_predecessor_database_and_keeps_a_backup",
+            "test_step_on_the_database_a_release_left",
+        ):
+            assert fn_name in funcs, f"{fn_name} must stay a module-level function for loadscope"
+            fn = funcs[fn_name]
+            found = [g for dec in fn.decorator_list if (g := _extract_xdist_group(dec))]
+            assert len(found) == 1, f"{fn_name} must carry exactly one xdist_group mark"
+            groups.add(found[0])
+            nodeid = f"tests/system/test_database_migration_image.py::{fn_name}[param]"
+            scopes.add(scheduler._split_scope(nodeid))
+        assert len(groups) == 1, f"expected one shared xdist_group, got {groups}"
+        assert scopes == {"tests/system/test_database_migration_image.py"}
+
     @pytest.mark.parametrize(
         "cmd_fn", [test_runner.cmd_smoke, test_runner.cmd_system, test_runner.cmd_e2e]
     )
@@ -352,3 +415,84 @@ class TestWebParallelGateWiring:
         assert (_ROOT / "web" / "scripts" / "gate.test.mjs").is_file()
         vite_cfg = (_ROOT / "web" / "vite.config.ts").read_text(encoding="utf-8")
         assert "scripts/**/*.test.mjs" in vite_cfg
+
+
+@pytest.mark.unit
+class TestHardwarePreflightRecorderBinary:
+    """L5: hardware preflight names the exact binary ``find_recorder_binary()`` returns."""
+
+    def test_preflight_names_same_binary_as_find_recorder_binary_when_both_builds_exist(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """With both debug and release builds present, preflight matches test execution."""
+        from silvasonic.test_utils.recorder_binary import find_recorder_binary
+
+        for rel in ("target/debug/silvasonic-recorder", "target/release/silvasonic-recorder"):
+            binary = tmp_path / rel
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        monkeypatch.delenv("SILVASONIC_RECORDER_BIN", raising=False)
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", tmp_path)
+
+        expected = find_recorder_binary(repo_root=tmp_path)
+        assert expected == tmp_path / "target/debug/silvasonic-recorder"
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            stdout = "[]" if "ps" in cmd else "/run/user/1000/podman/podman.sock\n"
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        with patch.object(test_runner.subprocess, "run", side_effect=fake_run):
+            test_runner._preflight_hw()
+
+        out = capsys.readouterr().out
+        assert f"Recorder binary .... {expected}" in out, out
+
+    def test_preflight_delegates_to_find_recorder_binary(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Preflight uses ``find_recorder_binary`` rather than a duplicated search list."""
+        sentinel = tmp_path / "custom-recorder"
+        sentinel.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sentinel.chmod(0o755)
+
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", tmp_path)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            stdout = "[]" if "ps" in cmd else "/run/user/1000/podman/podman.sock\n"
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        with (
+            patch(
+                "silvasonic.test_utils.recorder_binary.find_recorder_binary",
+                return_value=sentinel,
+            ) as mock_find,
+            patch.object(test_runner.subprocess, "run", side_effect=fake_run),
+        ):
+            test_runner._preflight_hw()
+
+        mock_find.assert_called_once_with(repo_root=tmp_path)
+        assert f"Recorder binary .... {sentinel}" in capsys.readouterr().out
+
+    def test_preflight_finder_works_under_stdlib_fallback_without_venv(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under system BOOTSTRAP_PYTHON (no .venv), _find_recorder_binary still matches tests."""
+        for rel in ("target/debug/silvasonic-recorder", "target/release/silvasonic-recorder"):
+            binary = tmp_path / rel
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binary.chmod(0o755)
+
+        monkeypatch.delenv("SILVASONIC_RECORDER_BIN", raising=False)
+        monkeypatch.setattr(test_runner, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setitem(sys.modules, "silvasonic.test_utils.recorder_binary", None)
+
+        assert test_runner._find_recorder_binary() == tmp_path / "target/debug/silvasonic-recorder"

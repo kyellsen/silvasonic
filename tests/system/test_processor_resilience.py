@@ -5,8 +5,7 @@ and heals Split-Brain state after Panic-Mode filesystem fallback.
 
 Requires:
 - Running Podman socket on the host.
-- Built images: ``silvasonic_recorder:latest``, ``silvasonic_processor:latest``,
-  ``silvasonic_database:latest``.
+- Native ``silvasonic-recorder`` binary and built ``silvasonic_processor:latest`` image.
 - No production stack running (``just stop`` first).
 
 Usage::
@@ -18,9 +17,11 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 
 from ._system_helpers import (
     PODMAN_CLI_TIMEOUT_S,
@@ -28,7 +29,6 @@ from ._system_helpers import (
     count_audio_segments,
     db_query,
     make_processor_env,
-    make_recorder_env,
     podman_is_running,
     podman_logs,
     podman_run,
@@ -43,7 +43,6 @@ from ._system_helpers import (
 from .conftest import (
     PODMAN_SOCKET,
     SOCKET_AVAILABLE,
-    require_recorder_image,
 )
 
 pytestmark = [
@@ -75,38 +74,35 @@ class TestProcessorResilience:
         system_network: str,
         tmp_path: Path,
         run_id: str,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
         """Redis dies → Processor Indexer still writes recordings to DB.
 
         Critical Path independence: Redis is only used for heartbeats,
         never for the Indexer's core data flow.
         """
-        require_recorder_image()
         require_processor_image()
 
         db_container, _ = system_db
         _redis_host, _redis_port, redis_container = system_redis
 
-        recordings_root = tmp_path / "recorder"
-        device_workspace = recordings_root / "test-device"
-        recordings_root.mkdir(parents=True, exist_ok=True)
-        device_workspace.mkdir(parents=True, exist_ok=True)
-        recordings_root.chmod(0o777)
-        device_workspace.chmod(0o777)
-
-        recorder_name = f"silvasonic-recorder-redis1-{run_id}"
+        data_root = tmp_path / "data"
+        recordings_root = data_root / "recorder"
         processor_name = f"silvasonic-processor-redis1-{run_id}"
 
-        try:
-            # Start Recorder (mock source)
-            podman_run(
-                recorder_name,
-                "localhost/silvasonic_recorder:latest",
-                env=make_recorder_env(),
-                volumes=[f"{device_workspace}:/app/workspace:z"],
-                network=system_network,
-            )
+        recorder = native_recorder(
+            instance_id=f"0869-0389-RD1{run_id.upper()}",
+            workspace_name="test-device",
+            data_root=data_root,
+            serial=f"RD1{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=2,
+            output_format="flac",
+        )
 
+        try:
             # Start Processor
             podman_run(
                 processor_name,
@@ -132,7 +128,7 @@ class TestProcessorResilience:
                 timeout=10,
             )
 
-            # Wait for more WAV segments to be produced and indexed
+            # Wait for more FLAC segments to be produced and indexed
             wait_for_db_rows(
                 db_container,
                 "SELECT COUNT(*) FROM recordings",
@@ -158,7 +154,7 @@ class TestProcessorResilience:
             print(f"\n  ✅ Redis outage: Indexer continued, {baseline} → {after} recordings")
         finally:
             podman_stop_rm(processor_name)
-            podman_stop_rm(recorder_name)
+            recorder.stop(timeout=15.0)
 
     @pytest.mark.timeout(90)
     def test_redis_outage_janitor_continues(
@@ -237,38 +233,32 @@ class TestProcessorResilience:
         system_network: str,
         tmp_path: Path,
         run_id: str,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
         """Janitor deletes only uploaded recordings (uploaded_at set) when threshold reached."""
-        require_recorder_image()
         require_processor_image()
 
         db_container, _ = system_db
-
-        recordings_root = tmp_path / "recorder"
-        device_workspace = recordings_root / "test-device"
-        recordings_root.mkdir(parents=True, exist_ok=True)
-        device_workspace.mkdir(parents=True, exist_ok=True)
-        recordings_root.chmod(0o777)
-        device_workspace.chmod(0o777)
-
-        recorder_name = f"silvasonic-recorder-janflag-{run_id}"
+        data_root = tmp_path / "data"
+        recordings_root = data_root / "recorder"
         processor_name = f"silvasonic-processor-janflag-{run_id}"
 
+        recorder = native_recorder(
+            instance_id=f"0869-0389-JAN{run_id.upper()}",
+            workspace_name="test-device",
+            data_root=data_root,
+            serial=f"JAN{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=2,
+            output_format="flac",
+        )
+
         try:
-            podman_run(
-                recorder_name,
-                "localhost/silvasonic_recorder:latest",
-                env=make_recorder_env(),
-                volumes=[f"{device_workspace}:/app/workspace:z"],
-                network=system_network,
-            )
+            wait_for_segments(recorder.processed_dir, min_count=2, timeout=30)
+            recorder.stop(timeout=15.0)
 
-            # Produce segments; wait_for_segments watches recordings_root (including .buffer/),
-            # so stop gracefully to flush in-progress segments into data/ before indexing.
-            wait_for_segments(recordings_root, min_count=2, timeout=30)
-            podman_stop_rm(recorder_name, graceful=True)
-
-            # Start Processor to index them
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
@@ -279,12 +269,10 @@ class TestProcessorResilience:
             wait_for_db_rows(
                 db_container,
                 "SELECT COUNT(*) FROM recordings",
-                min_count=1,
+                min_count=2,
                 timeout=20,
             )
 
-            # Recordings start with uploaded_at NULL; mark exactly 1 as uploaded
-            # and switch the cloud_sync module on.
             db_query(
                 db_container,
                 # Times are epoch microseconds (ADR-0037)
@@ -292,17 +280,22 @@ class TestProcessorResilience:
                 "CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER) "
                 "WHERE id = (SELECT id FROM recordings LIMIT 1)",
             )
+            # Cloud sync protects un-uploaded recordings only when the module is
+            # on AND a target remote_type is configured (janitor.py); without a
+            # target the Janitor intentionally activates Cloud-Sync-Fallback.
             db_query(
                 db_container,
                 "INSERT INTO modules (id, enabled) VALUES ('cloud_sync', true) "
                 "ON CONFLICT (id) DO UPDATE SET enabled = true",
             )
+            db_query(
+                db_container,
+                "INSERT INTO settings (section, value) "
+                "VALUES ('sync', json_object('remote_type', 'sftp')) "
+                "ON CONFLICT (section) "
+                "DO UPDATE SET value = json_set(value, '$.remote_type', 'sftp')",
+            )
 
-            # Now set the lowest thresholds the schema accepts (1 to 100,
-            # strictly rising): a filesystem that is at least 2 % full is in
-            # Defensive Mode (critical), and Panic (emergency) is out of reach.
-            # Out-of-range values are rejected and the Processor then falls
-            # back to the defaults, under which the Janitor stays idle here.
             seed_storage_settings(
                 db_container,
                 warning_percent=1.0,
@@ -313,12 +306,14 @@ class TestProcessorResilience:
                 index_interval_s=2.0,
             )
 
-            # Restart Processor so it reads the new config
             podman_stop_rm(processor_name)
             time.sleep(2)
 
-            # Recalculate baseline after indexing
-            baseline_wavs = count_audio_segments(recordings_root)
+            baseline_segs = count_audio_segments(recordings_root)
+            assert baseline_segs >= 4, (
+                f"Need at least 2 recordings (4 files) to verify un-uploaded preservation, "
+                f"got {baseline_segs}"
+            )
 
             podman_run(
                 processor_name,
@@ -328,29 +323,40 @@ class TestProcessorResilience:
                 network=system_network,
             )
 
-            # Wait for Janitor to act — observe filesystem state change
             wait_until(
                 "janitor deleted uploaded files",
-                lambda: count_audio_segments(recordings_root) <= baseline_wavs - 2,
+                lambda: count_audio_segments(recordings_root) <= baseline_segs - 2,
                 timeout=20,
             )
 
-            after_wavs = count_audio_segments(recordings_root)
-            if after_wavs != baseline_wavs - 2:
-                print(f"\n--- PROCESSOR LOGS ---\n{podman_logs(processor_name)}")
-
+            after_segs = count_audio_segments(recordings_root)
+            logs = podman_logs(processor_name)
+            if after_segs != baseline_segs - 2:
+                print(f"\n--- PROCESSOR LOGS ---\n{logs}")
                 rows_str = db_query(db_container, "SELECT id, uploaded_at FROM recordings")
                 print(f"\n--- DB RECORDINGS ---\n{rows_str}")
 
-            assert after_wavs == baseline_wavs - 2, (
+            assert after_segs == baseline_segs - 2, (
                 f"Janitor should only delete the exact 1 uploaded recording (raw+processed)! "
-                f"baseline={baseline_wavs} → after={after_wavs}"
+                f"baseline={baseline_segs} → after={after_segs}"
             )
+            assert "janitor.cloud_sync_fallback_active" not in logs, (
+                f"Janitor unexpectedly fell back to upload_disabled.\nLogs:\n{logs}"
+            )
+            unuploaded_deleted = int(
+                db_query(
+                    db_container,
+                    "SELECT COUNT(*) FROM recordings "
+                    "WHERE uploaded_at IS NULL AND deleted_at IS NOT NULL",
+                )
+                or "0"
+            )
+            assert unuploaded_deleted == 0, "Janitor deleted an un-uploaded recording"
 
-            print(f"\n  ✅ Janitor respected uploaded_at: {baseline_wavs} → {after_wavs}")
+            print(f"\n  ✅ Janitor respected uploaded_at: {baseline_segs} → {after_segs}")
         finally:
             podman_stop_rm(processor_name)
-            podman_stop_rm(recorder_name)
+            recorder.stop(timeout=15.0)
 
     @pytest.mark.timeout(120)
     def test_db_outage_housekeeping_skips(
@@ -360,39 +366,31 @@ class TestProcessorResilience:
         system_network: str,
         tmp_path: Path,
         run_id: str,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
-        """DB dies during Housekeeping → Janitor skips cycle, 0 files deleted.
-
-        When the DB is unreachable in non-Panic modes, ``run_cleanup_safe()``
-        logs ``janitor.db_unavailable_skipped`` and does NOT delete files.
-        """
-        require_recorder_image()
+        """DB dies during Housekeeping → Janitor skips cycle, 0 files deleted."""
         require_processor_image()
 
         db_container, _ = system_db
         _redis_host, _redis_port, _redis_container = system_redis
 
-        recordings_root = tmp_path / "recorder"
-        device_workspace = recordings_root / "test-device"
-        recordings_root.mkdir(parents=True, exist_ok=True)
-        device_workspace.mkdir(parents=True, exist_ok=True)
-        recordings_root.chmod(0o777)
-        device_workspace.chmod(0o777)
-
-        recorder_name = f"silvasonic-recorder-dbout1-{run_id}"
+        data_root = tmp_path / "data"
+        recordings_root = data_root / "recorder"
         processor_name = f"silvasonic-processor-dbout1-{run_id}"
 
-        try:
-            # Start Recorder to produce WAV files
-            podman_run(
-                recorder_name,
-                "localhost/silvasonic_recorder:latest",
-                env=make_recorder_env(),
-                volumes=[f"{device_workspace}:/app/workspace:z"],
-                network=system_network,
-            )
+        recorder = native_recorder(
+            instance_id=f"0869-0389-DBO{run_id.upper()}",
+            workspace_name="test-device",
+            data_root=data_root,
+            serial=f"DBO{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=2,
+            output_format="flac",
+        )
 
-            # Seed low Janitor thresholds so Housekeeping triggers
+        try:
             seed_storage_settings(
                 db_container,
                 warning_percent=1.0,
@@ -403,13 +401,9 @@ class TestProcessorResilience:
                 index_interval_s=2.0,
             )
 
-            # Wait for WAVs to be produced
             wait_for_segments(recordings_root, min_count=1, timeout=25)
+            baseline_segs = count_audio_segments(recordings_root)
 
-            # Count WAV files on disk (baseline)
-            baseline_wavs = count_audio_segments(recordings_root)
-
-            # Start Processor — it reads config from DB
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
@@ -418,26 +412,20 @@ class TestProcessorResilience:
                 network=system_network,
             )
 
-            # === KILL DB ===
             podman_stop(db_container)
             time.sleep(2)
-
-            # Wait through Janitor cycle(s) — negative assertion: no files deleted
             time.sleep(15)
 
-            # Verify no files were deleted
-            after_wavs = count_audio_segments(recordings_root)
-            assert after_wavs >= baseline_wavs, (
+            after_segs = count_audio_segments(recordings_root)
+            assert after_segs >= baseline_segs, (
                 f"Files were deleted during DB outage! "
-                f"baseline={baseline_wavs} → after={after_wavs}"
+                f"baseline={baseline_segs} → after={after_segs}"
             )
 
-            # Processor must still be running
             assert podman_is_running(processor_name), (
                 f"Processor crashed during DB outage!\nLogs:\n{podman_logs(processor_name)}"
             )
 
-            # Check for expected log message
             logs = podman_logs(processor_name)
             assert "db_unavailable" in logs or "error" in logs.lower(), (
                 f"Expected DB unavailability log message.\nLogs:\n{logs}"
@@ -445,11 +433,11 @@ class TestProcessorResilience:
 
             print(
                 f"\n  ✅ DB outage (Housekeeping): no files deleted "
-                f"({baseline_wavs} → {after_wavs}), Processor stable"
+                f"({baseline_segs} → {after_segs}), Processor stable"
             )
         finally:
             podman_stop_rm(processor_name)
-            podman_stop_rm(recorder_name)
+            recorder.stop(timeout=15.0)
 
     @pytest.mark.timeout(120)
     def test_db_outage_panic_filesystem_fallback(
@@ -459,57 +447,37 @@ class TestProcessorResilience:
         system_network: str,
         tmp_path: Path,
         run_id: str,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
-        """DB unreachable during Panic → Janitor uses mtime-based blind cleanup.
-
-        ``run_cleanup_safe()`` catches the DB error, detects PANIC mode, and
-        invokes ``panic_filesystem_fallback()`` which deletes oldest WAVs
-        by modification time.
-
-        This test directly invokes the panic fallback inside the Processor
-        container (via ``podman exec``) instead of waiting for the main-loop
-        to trigger it, because Podman DNS resolution timeouts make the
-        full-chain approach unreliable in CI.
-        """
-        require_recorder_image()
+        """DB unreachable during Panic → Janitor uses mtime-based blind cleanup."""
         require_processor_image()
 
         _db_container, _ = system_db
         _redis_host, _redis_port, _redis_container = system_redis
 
-        recordings_root = tmp_path / "recorder"
-        device_workspace = recordings_root / "test-device"
-        recordings_root.mkdir(parents=True, exist_ok=True)
-        device_workspace.mkdir(parents=True, exist_ok=True)
-        recordings_root.chmod(0o777)
-        device_workspace.chmod(0o777)
-
-        recorder_name = f"silvasonic-recorder-dbpanic-{run_id}"
+        data_root = tmp_path / "data"
+        recordings_root = data_root / "recorder"
         processor_name = f"silvasonic-processor-dbpanic-{run_id}"
 
+        recorder = native_recorder(
+            instance_id=f"0869-0389-PNC{run_id.upper()}",
+            workspace_name="test-device",
+            data_root=data_root,
+            serial=f"PNC{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=2,
+            output_format="flac",
+        )
+
         try:
-            # Start Recorder to produce WAV files
-            podman_run(
-                recorder_name,
-                "localhost/silvasonic_recorder:latest",
-                env=make_recorder_env(),
-                volumes=[f"{device_workspace}:/app/workspace:z"],
-                network=system_network,
-            )
+            wait_for_segments(recorder.processed_dir, min_count=2, timeout=30)
+            recorder.stop(timeout=15.0)
 
-            # Wait for WAVs to be produced
-            wait_for_segments(device_workspace, min_count=2, timeout=30)
+            baseline_segs = count_audio_segments(recordings_root)
+            assert baseline_segs >= 2, f"Need at least 2 segment files, got {baseline_segs}"
 
-            # Stop Recorder gracefully BEFORE measuring baseline so .buffer/ segments
-            # are promoted into data/ where panic_filesystem_fallback operates.
-            podman_stop_rm(recorder_name, graceful=True)
-            time.sleep(2)
-
-            # Count WAV files on disk (baseline — no new files will appear)
-            baseline_wavs = count_audio_segments(recordings_root)
-            assert baseline_wavs >= 2, f"Need at least 2 WAV files, got {baseline_wavs}"
-
-            # Start Processor container to provide the runtime environment
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
@@ -518,12 +486,6 @@ class TestProcessorResilience:
                 network=system_network,
             )
 
-            # === INVOKE PANIC FALLBACK DIRECTLY ===
-            # We exec into the container to run panic_filesystem_fallback()
-            # against the mounted recordings directory. This validates the
-            # mtime-based blind cleanup logic deterministically, avoiding
-            # Podman DNS timeout issues that make the full main-loop chain
-            # unreliable.
             exec_result = subprocess.run(
                 [
                     "podman",
@@ -550,7 +512,6 @@ class TestProcessorResilience:
                 f"stdout: {exec_result.stdout}\nstderr: {exec_result.stderr}"
             )
 
-            # Parse deleted count from output
             deleted_line = [
                 line
                 for line in exec_result.stdout.strip().splitlines()
@@ -562,25 +523,23 @@ class TestProcessorResilience:
                 f"panic_filesystem_fallback did not delete files.\nOutput: {exec_result.stdout}"
             )
 
-            # Verify files were actually deleted from disk
-            after_wavs = count_audio_segments(recordings_root)
-            assert after_wavs < baseline_wavs, (
+            after_segs = count_audio_segments(recordings_root)
+            assert after_segs < baseline_segs, (
                 f"Panic fallback did not delete files: "
-                f"baseline={baseline_wavs} → after={after_wavs}"
+                f"baseline={baseline_segs} → after={after_segs}"
             )
 
-            # Processor must still be running
             assert podman_is_running(processor_name), (
                 f"Processor crashed!\nLogs:\n{podman_logs(processor_name)}"
             )
 
             print(
                 f"\n  ✅ DB outage (Panic): filesystem fallback worked, "
-                f"{baseline_wavs} → {after_wavs} WAV files ({deleted} deleted)"
+                f"{baseline_segs} → {after_segs} segment files ({deleted} deleted)"
             )
         finally:
             podman_stop_rm(processor_name)
-            podman_stop_rm(recorder_name)
+            recorder.stop(timeout=15.0)
 
     @pytest.mark.timeout(120)
     def test_split_brain_healing(
@@ -590,41 +549,31 @@ class TestProcessorResilience:
         system_network: str,
         tmp_path: Path,
         run_id: str,
+        native_recorder: Callable[..., NativeRecorderProcess],
     ) -> None:
-        """Panic deletes files → DB recovers → Reconciliation heals orphans.
-
-        1. Index recordings normally.
-        2. Manually delete WAV files (simulates Panic blind delete result).
-        3. Restart Processor → Reconciliation Audit sets ``deleted_at`` on orphans
-           (``deletion_reason = 'missing'``).
-        """
-        require_recorder_image()
+        """Panic deletes files → DB recovers → Reconciliation heals orphans."""
         require_processor_image()
 
         db_container, _ = system_db
         _redis_host, _redis_port, _redis_container = system_redis
 
-        recordings_root = tmp_path / "recorder"
-        device_workspace = recordings_root / "test-device"
-        recordings_root.mkdir(parents=True, exist_ok=True)
-        device_workspace.mkdir(parents=True, exist_ok=True)
-        recordings_root.chmod(0o777)
-        device_workspace.chmod(0o777)
-
-        recorder_name = f"silvasonic-recorder-split-{run_id}"
+        data_root = tmp_path / "data"
+        recordings_root = data_root / "recorder"
         processor_name = f"silvasonic-processor-split-{run_id}"
 
-        try:
-            # Start Recorder to produce WAV files
-            podman_run(
-                recorder_name,
-                "localhost/silvasonic_recorder:latest",
-                env=make_recorder_env(),
-                volumes=[f"{device_workspace}:/app/workspace:z"],
-                network=system_network,
-            )
+        recorder = native_recorder(
+            instance_id=f"0869-0389-SPL{run_id.upper()}",
+            workspace_name="test-device",
+            data_root=data_root,
+            serial=f"SPL{run_id.upper()}",
+            sample_rate_hz=48_000,
+            channels=1,
+            processed_enabled=True,
+            segment_duration_s=2,
+            output_format="flac",
+        )
 
-            # Start Processor to index recordings
+        try:
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
@@ -633,7 +582,6 @@ class TestProcessorResilience:
                 network=system_network,
             )
 
-            # Verify recordings exist in DB
             wait_for_db_rows(
                 db_container,
                 "SELECT COUNT(*) FROM recordings",
@@ -641,7 +589,6 @@ class TestProcessorResilience:
                 timeout=30,
             )
 
-            # Get file paths from DB
             files_str = db_query(
                 db_container,
                 "SELECT processed_path FROM recordings WHERE deleted_at IS NULL LIMIT 2",
@@ -649,26 +596,21 @@ class TestProcessorResilience:
             files_to_delete = [line.strip() for line in files_str.splitlines() if line.strip()]
             assert len(files_to_delete) >= 1, "No files found to delete"
 
-            # Stop Processor
             podman_stop_rm(processor_name)
             time.sleep(2)
 
-            # === SIMULATE PANIC BLIND DELETE ===
-            # Manually delete WAV files from disk — DB rows remain (Split-Brain)
             deleted_count = 0
             for rel_path in files_to_delete:
                 full_path = recordings_root / rel_path
                 if full_path.exists():
                     full_path.unlink()
                     deleted_count += 1
-                # Also delete the raw counterpart
                 raw_path = recordings_root / rel_path.replace("/processed/", "/raw/")
                 if raw_path.exists():
                     raw_path.unlink()
 
             assert deleted_count >= 1, "Failed to delete any files from disk"
 
-            # Verify Split-Brain: DB says files exist, disk says they don't
             orphan_check_str = db_query(
                 db_container,
                 "SELECT COUNT(*) FROM recordings WHERE deleted_at IS NULL",
@@ -676,7 +618,6 @@ class TestProcessorResilience:
             orphan_check = int(orphan_check_str) if orphan_check_str else 0
             assert orphan_check >= 2, "DB should still show all recordings as not deleted"
 
-            # === RESTART PROCESSOR → Reconciliation Audit ===
             podman_run(
                 processor_name,
                 PROCESSOR_IMAGE,
@@ -685,7 +626,6 @@ class TestProcessorResilience:
                 network=system_network,
             )
 
-            # Wait for Reconciliation Audit to heal orphaned rows
             wait_until(
                 "reconciliation healed orphans",
                 lambda: (
@@ -702,7 +642,6 @@ class TestProcessorResilience:
                 timeout=20,
             )
 
-            # Verify healing: orphaned rows carry deleted_at and reason 'missing'
             healed_str = db_query(
                 db_container,
                 "SELECT COUNT(*) FROM recordings "
@@ -715,7 +654,6 @@ class TestProcessorResilience:
                 f"Logs:\n{podman_logs(processor_name)}"
             )
 
-            # Verify Processor logs show reconciliation
             logs = podman_logs(processor_name)
             assert "reconciliation" in logs.lower(), (
                 f"Expected 'reconciliation' in logs.\nLogs:\n{logs}"
@@ -733,4 +671,4 @@ class TestProcessorResilience:
             )
         finally:
             podman_stop_rm(processor_name)
-            podman_stop_rm(recorder_name)
+            recorder.stop(timeout=15.0)

@@ -49,7 +49,7 @@ The user running Podman must be a member of the following groups:
 
 > [!NOTE]
 > RPi-specific groups like `gpio`, `spi`, and `i2c` are **NOT** required by Silvasonic.
-> The Recorder uses only ALSA (via FFmpeg) for audio capture.
+> The Recorder uses only ALSA for audio capture (native Rust binary under [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)).
 > Future sensor extensions (BME680, SPS30) may require I²C/SPI — handle at that time.
 
 ## 6. Privileged Exceptions
@@ -62,7 +62,7 @@ The following services are permitted to run with `privileged: true`:
 | Service        | Reason                                                                                                                     | Alternatives Considered                                                                                                                                      |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Controller** | Manages the host Podman socket (DooD pattern, see ADR-0013). Must create Tier 2 containers with arbitrary device mappings and read `/proc/asound` + `/sys/class/sound` for device scanning. | Specific capabilities (`CAP_SYS_ADMIN`) — insufficient for full socket access and sysfs traversal.                                                                               |
-| **Recorder**   | Requires direct ALSA access to `/dev/snd` character devices for audio capture. `privileged: true` eliminates cross-distro issues (GID differences, SELinux labeling) without complex runtime detection. | `group_add` with numeric GID + `security_opt: [label=disable]` — worked but required host-side env var injection (`HOST_AUDIO_GID`, `HOST_SELINUX`) and runtime detection logic. Rejected for KISS. |
+| **Recorder** *(retired container, 2026-12-11)* | Previously required privileged container access to `/dev/snd`; replaced by the native systemd template unit `silvasonic-recorder@.service` with `DevicePolicy=closed` and `DeviceAllow=char-alsa rw` ([ADR-0042](0042-native-units-rust-first.md), [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)). | `group_add` with numeric GID + `security_opt: [label=disable]` — superseded by the native unit. |
 
 > [!NOTE]
 > Under Podman rootless, `privileged: true` does **not** grant root access to the host.

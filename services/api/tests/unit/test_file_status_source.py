@@ -12,7 +12,7 @@ from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.heartbeat import HeartbeatPublisher
 from silvasonic.core.runtime_status import STATUS_FILE, Freshness, StatusFileWriter
-from silvasonic.core.schemas.status import HeartbeatPayload
+from silvasonic.core.schemas.status import HeartbeatPayload, RecorderStatus
 
 
 class _Clock:
@@ -24,14 +24,26 @@ class _Clock:
 
 
 def _beat(service: str, instance_id: str, interval_s: float | None = 10.0) -> HeartbeatPayload:
+    recorder = (
+        RecorderStatus(
+            state="recording",
+            start_count=1,
+            frames_dropped=0,
+            segments_promoted=0,
+            clock_synchronized=True,
+        )
+        if service == "recorder"
+        else None
+    )
     return HeartbeatPayload(
         service=service,
         instance_id=instance_id,
         timestamp=1_000.0,
         health={"status": "ok", "components": {}},
-        activity="idle",
+        activity="recording" if service == "recorder" else "idle",
         meta={},
         interval_s=interval_s,
+        recorder=recorder,
     )
 
 
@@ -135,18 +147,18 @@ class TestFileStatusSource:
 
     async def test_reads_what_the_heartbeat_writes(self, tmp_path: Path) -> None:
         """The core writer and this reader agree on path and document."""
-        writer = StatusFileWriter.for_instance(tmp_path, "0869-0389-1")
+        writer = StatusFileWriter.for_instance(tmp_path, "processor")
         publisher = HeartbeatPublisher(
-            redis=None, service_name="recorder", instance_id="0869-0389-1", status_file=writer
+            redis=None, service_name="processor", instance_id="processor", status_file=writer
         )
-        publisher.set_meta_provider(lambda: {"recording": {"active": True}})
+        publisher.set_meta_provider(lambda: {"indexer": {"active": True}})
         await publisher.publish_once({})
 
         result = await FileStatusSource(tmp_path).read()
 
-        beat = result.get("0869-0389-1")
+        beat = result.get("processor")
         assert beat is not None
-        assert beat.meta["recording"] == {"active": True}
+        assert beat.meta["indexer"] == {"active": True}
 
 
 @pytest.mark.unit

@@ -25,8 +25,13 @@ from silvasonic.core.database.models import (
     Upload,
 )
 from silvasonic.core.database.rollups import store_detections
-from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.ids import uuid7
+from silvasonic.core.schemas.status import (
+    HeartbeatPayload,
+    RecorderState,
+    RecorderStatus,
+    RecorderStatusReason,
+)
 from silvasonic.test_utils.analysis_models import TEST_LABEL_SET, TEST_MODEL_ID, add_test_model
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -210,19 +215,41 @@ def heartbeat(
     )
 
 
-def recorder_heartbeat(mic: Microphone, **recording: Any) -> HeartbeatPayload:
-    """The heartbeat of the Recorder of ``mic``: recording, unless told otherwise."""
-    values: dict[str, Any] = {
-        "active": True,
-        "segments_promoted": 42,
-        "watchdog_restarts": 0,
-        "watchdog_max_restarts": 5,
-        "watchdog_giving_up": False,
-        "watchdog_last_failure": None,
-        "clock_synchronized": True,
-        **recording,
-    }
-    return heartbeat("recorder", mic.hardware_id, recording=values)
+def recorder_heartbeat(
+    mic: Microphone,
+    *,
+    state: RecorderState = "recording",
+    reason: RecorderStatusReason | None = None,
+    start_count: int = 1,
+    frames_dropped: int = 0,
+    segments_promoted: int = 42,
+    clock_synchronized: bool | None = True,
+    at: datetime | None = None,
+) -> HeartbeatPayload:
+    """The typed native status payload of ``mic``'s Recorder: recording by default."""
+    return HeartbeatPayload(
+        service="recorder",
+        instance_id=mic.hardware_id,
+        timestamp=(at or datetime.now(UTC)).timestamp(),
+        health={
+            "status": "ok" if state == "recording" else "error",
+            "live": True,
+            "components": {},
+        },
+        activity=state,
+        meta={},
+        interval_s=10.0,
+        recorder=RecorderStatus(
+            state=state,
+            reason=reason,
+            start_count=start_count,
+            frames_dropped=frames_dropped,
+            segments_promoted=segments_promoted,
+            config_revision=1,
+            profile_slug=mic.profile_slug,
+            clock_synchronized=clock_synchronized,
+        ),
+    )
 
 
 def write_wav(path: Path, seconds: float = 0.1, rate: int = 48_000) -> bytes:

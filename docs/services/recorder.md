@@ -1,10 +1,5 @@
 # Recorder Service
 
-> **Status:** Partial (since v0.2.0) · **Tier:** 2
-
-> [!WARNING]
-> **Docs-as-Code Trap:**
-> This is a temporary **Planning Document**. When the service is implemented, do **NOT** copy this file into the source code as its `README.md`!
-> Instead, strictly follow the rules in `docs/STRUCTURE.md` for Service READMEs (no paraphrased endpoints, no DB tables). Once implemented, this file must be replaced by an abstract link-stub.
+> **Status:** Implemented (native Rust binary, [ADR-0042](../adr/0042-native-units-rust-first.md), [ADR-0051](../adr/0051-rust-recorder-and-flac-first-storage.md)) · **Tier:** 2 (Native systemd template unit `silvasonic-recorder@<instance_id>.service`)
 
 → Full documentation: [services/recorder/README.md](https://github.com/kyellsen/silvasonic/blob/main/services/recorder/README.md)

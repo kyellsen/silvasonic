@@ -1,7 +1,7 @@
 """Indexer — Filesystem polling and recording registration.
 
-Lists the Recorder workspace for promoted WAV files in
-``{recordings_dir}/*/data/processed/*.wav`` and ``*/data/raw/*.wav``,
+Lists the Recorder workspace for promoted audio files in
+``{recordings_dir}/*/data/processed/*.{flac,wav}`` and ``*/data/raw/*.{flac,wav}``,
 extracts metadata via ``soundfile``, and registers new recordings in
 the ``recordings`` table.
 

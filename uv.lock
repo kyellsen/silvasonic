@@ -17,7 +17,6 @@ members = [
     "silvasonic-fleet-agent",
     "silvasonic-network-helper",
     "silvasonic-processor",
-    "silvasonic-recorder",
     "silvasonic-test-utils",
 ]
 
@@ -2011,7 +2010,6 @@ dependencies = [
     { name = "silvasonic-fleet-agent" },
     { name = "silvasonic-network-helper" },
     { name = "silvasonic-processor" },
-    { name = "silvasonic-recorder" },
 ]
 
 [package.dev-dependencies]
@@ -2065,7 +2063,6 @@ requires-dist = [
     { name = "silvasonic-fleet-agent", editable = "services/fleet-agent" },
     { name = "silvasonic-network-helper", editable = "services/network-helper" },
     { name = "silvasonic-processor", editable = "services/processor" },
-    { name = "silvasonic-recorder", editable = "services/recorder" },
 ]
 
 [package.metadata.requires-dev]
@@ -2344,34 +2341,6 @@ dependencies = [
 requires-dist = [
     { name = "silvasonic-core", editable = "packages/core" },
     { name = "soundfile", specifier = ">=0.12.0" },
-]
-
-[[package]]
-name = "silvasonic-recorder"
-source = { editable = "services/recorder" }
-dependencies = [
-    { name = "silvasonic-core" },
-]
-
-[package.dev-dependencies]
-test = [
-    { name = "pytest-asyncio" },
-    { name = "pytest-dotenv" },
-    { name = "pytest-timeout" },
-    { name = "pytest-xdist" },
-    { name = "silvasonic-test-utils" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
-
-[package.metadata.requires-dev]
-test = [
-    { name = "pytest-asyncio", specifier = ">=0.23.0" },
-    { name = "pytest-dotenv", specifier = ">=0.5.2" },
-    { name = "pytest-timeout", specifier = ">=2.3.1" },
-    { name = "pytest-xdist", specifier = ">=3.5.0" },
-    { name = "silvasonic-test-utils", editable = "packages/test-utils" },
 ]
 
 [[package]]
