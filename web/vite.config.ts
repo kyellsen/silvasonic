@@ -9,13 +9,39 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vitest/config";
 import { paraglideOptions } from "./paraglide.config.ts";
+import { invalidateParaglideStamp, paraglideFreshForVitest } from "./scripts/i18n-stamp.ts";
 
 const SRC = `${import.meta.dirname}/src/`;
 
-export default defineConfig({
-  plugins: [
+// Whenever paraglideVitePlugin runs (dev, build, or stale standalone vitest),
+// drop the compile-i18n stamp so the next `compile-i18n` run cannot trust an
+// older stamp against output compiled by Vite.
+function invalidateI18nStampPlugin(rootDir: string) {
+  const invalidate = () => invalidateParaglideStamp(rootDir);
+  return {
+    name: "silvasonic-invalidate-i18n-stamp",
+    buildStart: invalidate,
+    handleHotUpdate(ctx: { file: string }) {
+      if (ctx.file.includes("/messages/") && ctx.file.endsWith(".json")) {
+        invalidate();
+      }
+    },
+  };
+}
+
+// During Vitest runs, skip paraglideVitePlugin when `compile-i18n.mjs` has
+// already written matching output. This avoids a redundant ~3.5 s recompile and
+// prevents Vitest from rewriting `src/lib/paraglide/` while `svelte-check`
+// reads it concurrently during `pnpm run gate`.
+export function buildVitePlugins(
+  rootDir: string = import.meta.dirname,
+  env: Record<string, string | undefined> = process.env,
+) {
+  return [
     tailwindcss(),
-    paraglideVitePlugin(paraglideOptions),
+    ...(paraglideFreshForVitest(rootDir, env)
+      ? []
+      : [invalidateI18nStampPlugin(rootDir), paraglideVitePlugin(paraglideOptions)]),
     sveltekit({
       // Every component of the app compiles in runes mode, so legacy syntax
       // (`export let`, `$:`, `on:click`, `<slot>`) fails. svelte-check reads
@@ -34,7 +60,11 @@ export default defineConfig({
         strict: true,
       }),
     }),
-  ],
+  ];
+}
+
+export default defineConfig({
+  plugins: buildVitePlugins(),
   server: {
     // The Station API: the `api` service of a running stack publishes port
     // 8000 on the loopback address. SILVASONIC_API_ORIGIN names another one.
@@ -53,7 +83,7 @@ export default defineConfig({
     strictPort: true,
   },
   test: {
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "scripts/**/*.test.mjs"],
     environment: "node",
   },
 });

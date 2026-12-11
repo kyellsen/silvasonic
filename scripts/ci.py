@@ -48,7 +48,14 @@ from common import Colors, configure_podman_env, ensure_initialized
 from compose import RUNTIME_VAR
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
-from test import cmd_e2e, cmd_integration, cmd_smoke, cmd_system, cmd_unit
+from test import (
+    cmd_e2e,
+    cmd_integration,
+    cmd_smoke,
+    cmd_system,
+    cmd_unit,
+    configure_blas_env,
+)
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -81,6 +88,7 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
     import xml.etree.ElementTree as ET
 
     configure_podman_env()
+    configure_blas_env()
     xml_path = PROJECT_ROOT / f".tmp/junit_{label.strip().replace(' ', '_').lower()}.xml"
     xml_path.parent.mkdir(exist_ok=True)
     if xml_path.exists():
@@ -138,12 +146,12 @@ def _stage_ty() -> None:
 
 
 def _stage_unit_tests() -> int:
-    """Stage 5: Unit tests with per-package coverage."""
+    """Stage 5: Unit tests."""
     return _run_pytest_stage(cmd_unit, "Unit Tests")
 
 
 def _stage_integration_tests() -> int:
-    """Stage 6: Integration tests with per-package coverage."""
+    """Stage 6: Integration tests."""
     return _run_pytest_stage(cmd_integration, "Integration Tests")
 
 

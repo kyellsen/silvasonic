@@ -124,7 +124,7 @@ class TestSilvaService:
 
         svc = SilvaService()
         with pytest.raises(NotImplementedError):
-            asyncio.get_event_loop().run_until_complete(svc.run())
+            asyncio.run(svc.run())
 
     def test_handle_signal_sets_event(self) -> None:
         """Signal handler sets the shutdown event."""
