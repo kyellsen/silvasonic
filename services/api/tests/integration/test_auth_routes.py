@@ -1059,10 +1059,14 @@ class TestLoginLogoutAndSessionRoutes:
                     ),
                 )
                 assert r_recover.status_code == 200
+                rotated_cookie = _parse_set_cookies(r_recover)[DEVICE_COOKIE_NAME]["value"]
+                assert rotated_cookie != device_cookie
                 async with env.writers() as db:
-                    row = await db.get(TrustedDevice, hash_token(device_cookie))
+                    assert await db.get(TrustedDevice, hash_token(device_cookie)) is None
+                    row = await db.get(TrustedDevice, hash_token(rotated_cookie))
                     assert row is not None
                     assert row.failed_attempts == 0
+                device_cookie = rotated_cookie
 
                 # 4. Nine consecutive failures keep trust; the 10th ends trust!
                 for expected_count in range(1, TRUSTED_DEVICE_MAX_FAILURES):
@@ -1148,6 +1152,7 @@ class TestLoginLogoutAndSessionRoutes:
                 second_cookies = _parse_set_cookies(r_second)
                 device_2 = second_cookies[DEVICE_COOKIE_NAME]["value"]
                 assert device_2 != device_1
+                client.cookies.clear()
 
                 async with env.writers() as db:
                     rows = (
@@ -1219,6 +1224,7 @@ class TestLoginLogoutAndSessionRoutes:
                 assert r_tenth_ok.status_code == 200
                 device_3 = _parse_set_cookies(r_tenth_ok)[DEVICE_COOKIE_NAME]["value"]
                 assert device_3 != device_2
+                client.cookies.clear()
 
                 async with env.writers() as db:
                     rows = (

@@ -116,8 +116,9 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     "stations": frozenset({"fleet.reports", "fleet.routes.stations"}),
     # api.auth.throttle issues, updates failure counters, deletes on 10th failure,
     # and revokes per user (called by credentials.py and recover_admin.py);
+    # api.routes.auth deletes the presented row in place during trusted sign-in rotation;
     # api.auth.retention prunes expired devices and enforces the 5,000-row cap.
-    "trusted_devices": frozenset({"api.auth.retention", "api.auth.throttle"}),
+    "trusted_devices": frozenset({"api.auth.retention", "api.auth.throttle", "api.routes.auth"}),
     "uploads": frozenset({"processor.modules.audit_logger"}),
     # api.auth.setup creates the first administrator on claim;
     # api.auth.credentials updates password_hash on password change/reset;
