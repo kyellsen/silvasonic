@@ -106,52 +106,46 @@ describe("exportHref", () => {
   });
 });
 
-function stripKeys<T extends Record<string, unknown>>(
-  obj: T,
-  keys: readonly string[],
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (!keys.includes(k) && v !== undefined) out[k] = v;
-  }
-  return out;
-}
-
-describe("page-scoped export queries", () => {
-  it("matches the species page detections list query apart from paging and sort", () => {
-    const filter = speciesListFilter("turdus-merula", WINDOW);
-    const listQuery = { ...filter, sort: "-started_at" as const, limit: 50, cursor: undefined };
-    const query = exportQueryFor("csv", filter, "en");
-
-    expect(stripKeys(query, ["format", "lang"])).toEqual(
-      stripKeys(listQuery, ["sort", "limit", "cursor"]),
-    );
-    expect(Object.fromEntries(paramsOf(exportHref(query)))).toEqual({
+// Unit checks for the shared page filter builders and URL serialization.
+// End-to-end parity between each page's live `GET /detections` request and its
+// export link is proven behaviourally in `web/e2e/export.spec.ts`.
+describe("page-scoped export filter helpers", () => {
+  it("speciesListFilter sets only time range and species_id (omitting category and review_state)", () => {
+    const filter = speciesListFilter("power-tools", WINDOW);
+    expect(filter).toEqual({
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      species_id: ["power-tools"],
+    });
+    const params = paramsOf(exportHref(exportQueryFor("csv", filter, "en")));
+    expect(Object.fromEntries(params)).toEqual({
       format: "csv",
       lang: "en",
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
-      species_id: "turdus-merula",
+      species_id: "power-tools",
     });
+    expect(params.has("category")).toBe(false);
+    expect(params.has("review_state")).toBe(false);
   });
 
-  it("matches the recording page detections list query apart from paging and sort", () => {
+  it("recordingListFilter sets only recording_id (omitting range, category, and review_state)", () => {
     const recordingId = "01a24749-990a-7177-9f28-40a4b03d1dd4";
     const filter = recordingListFilter(recordingId);
-    const listQuery = { ...filter, sort: "started_at" as const, limit: 100, cursor: undefined };
-    const query = exportQueryFor("ndjson", filter, "de");
-
-    expect(stripKeys(query, ["format", "lang"])).toEqual(
-      stripKeys(listQuery, ["sort", "limit", "cursor"]),
-    );
-    expect(Object.fromEntries(paramsOf(exportHref(query)))).toEqual({
+    expect(filter).toEqual({ recording_id: recordingId });
+    const params = paramsOf(exportHref(exportQueryFor("ndjson", filter, "de")));
+    expect(Object.fromEntries(params)).toEqual({
       format: "ndjson",
       lang: "de",
       recording_id: recordingId,
     });
+    expect(params.has("from")).toBe(false);
+    expect(params.has("to")).toBe(false);
+    expect(params.has("category")).toBe(false);
+    expect(params.has("review_state")).toBe(false);
   });
 
-  it("reuses discoverListFilter inside exportQuery", () => {
+  it("discoverListFilter feeds exportQuery without duplicating filter mapping", () => {
     const filter = discoverListFilter(NO_FILTERS, WINDOW);
     expect(exportQueryFor("csv", filter, "en")).toEqual(
       exportQuery("csv", NO_FILTERS, WINDOW, "en"),
