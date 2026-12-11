@@ -61,6 +61,9 @@ DENIED_AUDIT_WINDOW_S = 60.0
 #: so a busy writer never stalls read requests for the full 5 s default timeout.
 OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS = 50
 
+#: Maximum character length persisted in ``audit_log.target_id`` for 403 ``denied`` rows.
+DENIED_AUDIT_TARGET_MAX_LEN = 256
+
 #: Maximum raw length accepted for session or Bearer tokens before DB lookup.
 _MAX_RAW_CREDENTIAL_LENGTH = 512
 
@@ -304,6 +307,13 @@ async def _record_denied_audit(
     if requirement.session_required:
         changes["session_required"] = True
 
+    raw_target = f"{request.method.upper()} {request.url.path}"
+    target_id = (
+        f"{raw_target[: DENIED_AUDIT_TARGET_MAX_LEN - 3]}..."
+        if len(raw_target) > DENIED_AUDIT_TARGET_MAX_LEN
+        else raw_target
+    )
+
     try:
         async with _opportunistic_write(auth_writers) as write_db:
             record_audit(
@@ -314,7 +324,7 @@ async def _record_denied_audit(
                 action=AUDIT_ACTION_DENIED,
                 outcome="denied",
                 target_type="endpoint",
-                target_id=f"{request.method.upper()} {request.url.path}",
+                target_id=target_id,
                 client_ip=client_ip_from_request(request),
                 request_id=getattr(request.state, "request_id", None),
                 changes=changes,
