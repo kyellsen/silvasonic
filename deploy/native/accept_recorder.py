@@ -32,13 +32,14 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,8 @@ EXIT_FAIL = 1
 
 #: Default timeout (seconds) for config-change and config-remove faults (R2a R1/R3: 5 s).
 DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
+#: Timeout (seconds) for ``silvasonic-recorder verify`` (ample for long --window decodes).
+VERIFY_TIMEOUT_S: float | None = 300.0
 #: Brief pause before re-reading the journal when a promoted file lacks a journal line yet.
 _JOURNAL_RETRY_PAUSE_S = 0.05
 
@@ -963,6 +966,60 @@ def _evaluate_window_for_target(
     return issues, summary, verified_paths
 
 
+@contextlib.contextmanager
+def _readable_config_for_owner(
+    cfg_path: Path,
+    data_root_dir: Path,
+    owner_uid: int,
+    owner_gid: int,
+) -> Iterator[Path]:
+    """Yield a config path readable by the station user when running ``verify`` as root.
+
+    Live configs under ``<data_root>/config/recorder/`` already readable by the
+    station user are passed directly. Staged root-only configs (e.g. inside a
+    ``0700`` staging directory) are copied into a temporary ``0710``
+    ``root:<owner_gid>`` directory as a ``0440`` file and removed afterwards.
+    """
+    live_cfg_dir = data_root_dir / "config" / "recorder"
+    same_parent = os.path.normpath(os.fspath(cfg_path.parent)) == os.path.normpath(
+        os.fspath(live_cfg_dir)
+    )
+    if same_parent:
+        cfg_st = os.lstat(cfg_path)
+        owner_can_read = (
+            cfg_st.st_uid == owner_uid
+            or (cfg_st.st_mode & 0o004) != 0
+            or (cfg_st.st_gid == owner_gid and (cfg_st.st_mode & 0o040) != 0)
+        )
+        if owner_can_read:
+            yield cfg_path
+            return
+
+    raw_bytes = _read_config_text(cfg_path).encode("utf-8")
+    tmp_dir = Path(tempfile.mkdtemp(prefix="silvasonic-verify-"))
+    try:
+        staged = tmp_dir / cfg_path.name
+        fd = os.open(
+            os.fspath(staged),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o440,
+        )
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        os.chown(staged, 0, owner_gid)
+        os.chmod(staged, 0o440)
+        os.chown(tmp_dir, 0, owner_gid)
+        os.chmod(tmp_dir, 0o710)
+        yield staged
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _check_recorder_verify(
     release_dir: Path,
     targets: list[RecorderTarget],
@@ -987,7 +1044,6 @@ def _check_recorder_verify(
             issues.append(f"{target.instance_id}: no window files available to verify")
             results[target.instance_id] = {"ok": False, "checked": 0}
             continue
-        cmd = [str(binary), "verify", "--config", str(target.config_path), *(str(p) for p in paths)]
         if os.geteuid() == 0:
             try:
                 dr_st = os.stat(target.data_root_dir)
@@ -1003,12 +1059,75 @@ def _check_recorder_verify(
                 results[target.instance_id] = {"ok": False, "exit_code": 1, "checked": len(paths)}
                 continue
             try:
-                owner_user = pwd.getpwuid(dr_st.st_uid).pw_name
+                pw_entry = pwd.getpwuid(dr_st.st_uid)
+                owner_user = pw_entry.pw_name
+                owner_gid = pw_entry.pw_gid
             except KeyError:
                 owner_user = str(dr_st.st_uid)
-            proc = _sqlite_owner_runner(dr_st.st_uid, owner_user, cmd, "")
+                owner_gid = dr_st.st_gid
+            try:
+                with _readable_config_for_owner(
+                    target.config_path,
+                    target.data_root_dir,
+                    dr_st.st_uid,
+                    owner_gid,
+                ) as verify_cfg:
+                    cmd = [
+                        str(binary),
+                        "verify",
+                        "--config",
+                        str(verify_cfg),
+                        *(str(p) for p in paths),
+                    ]
+                    if _sqlite_owner_runner is _DEFAULT_SQLITE_OWNER_RUNNER:
+                        proc = _run_as_owner(
+                            dr_st.st_uid, owner_user, cmd, "", timeout=VERIFY_TIMEOUT_S
+                        )
+                    else:
+                        proc = _sqlite_owner_runner(dr_st.st_uid, owner_user, cmd, "")
+            except subprocess.TimeoutExpired as exc:
+                issues.append(f"{target.instance_id}: verify timed out after {exc.timeout}s")
+                results[target.instance_id] = {
+                    "ok": False,
+                    "exit_code": 124,
+                    "checked": len(paths),
+                    "output": None,
+                }
+                continue
+            except (OSError, RuntimeError) as exc:
+                issues.append(f"{target.instance_id}: verify failed to stage config: {exc}")
+                results[target.instance_id] = {
+                    "ok": False,
+                    "exit_code": 1,
+                    "checked": len(paths),
+                    "output": None,
+                }
+                continue
         else:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            cmd = [
+                str(binary),
+                "verify",
+                "--config",
+                str(target.config_path),
+                *(str(p) for p in paths),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=VERIFY_TIMEOUT_S,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                issues.append(f"{target.instance_id}: verify timed out after {exc.timeout}s")
+                results[target.instance_id] = {
+                    "ok": False,
+                    "exit_code": 124,
+                    "checked": len(paths),
+                    "output": None,
+                }
+                continue
         parsed_out: Any = None
         if proc.stdout.strip():
             with contextlib.suppress(json.JSONDecodeError):
@@ -1132,13 +1251,15 @@ def _check_stability_and_memory(
     )
 
 
-def _sqlite_owner_runner(
+def _run_as_owner(
     uid: int,
     user: str,
     cmd: list[str],
     stdin_data: str,
+    *,
+    timeout: float | None = 15.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``cmd`` as the database owner via ``runuser`` with ``stdin_data``."""
+    """Run ``cmd`` as ``user`` via ``runuser`` with ``stdin_data`` and an optional timeout."""
     exe = shutil.which("runuser")
     if exe is None:
         return subprocess.CompletedProcess(
@@ -1155,9 +1276,22 @@ def _sqlite_owner_runner(
         capture_output=True,
         text=True,
         env=env,
-        timeout=15.0,
+        timeout=timeout,
         check=False,
     )
+
+
+def _sqlite_owner_runner(
+    uid: int,
+    user: str,
+    cmd: list[str],
+    stdin_data: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` as the database owner via ``runuser`` with ``stdin_data`` (15 s timeout)."""
+    return _run_as_owner(uid, user, cmd, stdin_data, timeout=15.0)
+
+
+_DEFAULT_SQLITE_OWNER_RUNNER = _sqlite_owner_runner
 
 
 def query_sqlite_ro(
@@ -2497,9 +2631,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 _STAGE_HINT = (
     "stage accept_recorder.py in a root-owned directory first: "
-    "sudo install -d -m 0700 /root/silvasonic-stage1 && "
-    "sudo install -m 0644 accept_recorder.py /root/silvasonic-stage1/ && "
-    "sudo python3 -I /root/silvasonic-stage1/accept_recorder.py ..."
+    "sudo install -d -m 0700 /root/silvasonic-release && "
+    "sudo install -m 0644 accept_recorder.py /root/silvasonic-release/ && "
+    "sudo python3 -I /root/silvasonic-release/accept_recorder.py ..."
 )
 
 

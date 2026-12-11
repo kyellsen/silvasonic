@@ -3719,13 +3719,14 @@ class TestR2cReviewFixes:
         assert code == 1, out
         checks = _check_map(out)
         assert set(checks) == {
-            "status_and_release",
-            "segments_and_journal",
+            "unit_and_status",
+            "window_segments_and_journal",
             "recorder_verify",
             "stability_and_memory",
-            "indexed_in_sqlite",
+            "indexed",
         }, out
-        assert checks["status_and_release"]["ok"] is True, out
+        assert checks["unit_and_status"]["ok"] is True, out
+        assert checks["indexed"]["ok"] is True, out
         assert checks["recorder_verify"]["ok"] is False, out
         assert any("timed out" in issue.lower() for issue in checks["recorder_verify"]["issues"]), (
             checks["recorder_verify"]

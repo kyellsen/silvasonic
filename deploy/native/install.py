@@ -2283,9 +2283,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 _STAGE_HINT = (
     "stage install.py in a root-owned directory first: "
-    "sudo install -d -m 0700 /root/silvasonic-stage1 && "
-    "sudo install -m 0644 install.py /root/silvasonic-stage1/ && "
-    "sudo python3 -I /root/silvasonic-stage1/install.py ..."
+    "sudo install -d -m 0700 /root/silvasonic-release && "
+    "sudo install -m 0644 install.py /root/silvasonic-release/ && "
+    "sudo python3 -I /root/silvasonic-release/install.py ..."
 )
 
 
