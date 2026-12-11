@@ -1,0 +1,527 @@
+"""Unit tests for native Recorder config file generation and atomic writes (ADR-0042, rc2 R1)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from pydantic import ValidationError
+from silvasonic.controller.device_scanner import DeviceInfo
+from silvasonic.controller.recorder_config import (
+    RecorderConfigStore,
+    build_recorder_config,
+)
+from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
+from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.schemas.recorder import RecorderConfig
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+VECTORS_PATH = (
+    REPO_ROOT / "contracts" / "recorder-config" / "examples" / "device_identity_vectors.json"
+)
+
+
+def _make_profile(
+    slug: str = "ultramic_384_evo",
+    *,
+    sample_rate_hz: int = 384_000,
+    channels: int = 1,
+    sample_format: str = "S16LE",
+    gain_db: float = 12.0,
+    raw_enabled: bool = True,
+    processed_enabled: bool = True,
+    segment_duration_s: int = 10,
+    output_format: str | None = None,
+) -> MicProfileDB:
+    stream: dict[str, Any] = {
+        "raw_enabled": raw_enabled,
+        "processed_enabled": processed_enabled,
+        "segment_duration_s": segment_duration_s,
+    }
+    if output_format is not None:
+        stream["format"] = output_format
+    return MicProfileDB(
+        slug=slug,
+        name=slug,
+        config={
+            "audio": {
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+                "sample_format": sample_format,
+            },
+            "processing": {"gain_db": gain_db, "chunk_frames": 8192},
+            "stream": stream,
+        },
+    )
+
+
+def _make_mic(
+    hardware_id: str = "0869-0389-00000000CAFE",
+    *,
+    workspace_name: str = "ultramic-384-evo-cafe",
+    profile_slug: str = "ultramic_384_evo",
+    usb_vendor_id: str | None = "0869",
+    usb_product_id: str | None = "0389",
+    usb_serial: str | None = "00000000CAFE",
+    usb_bus_path: str | None = "1-1.2",
+    alsa_device: str = "hw:2,0",
+) -> Microphone:
+    return Microphone(
+        hardware_id=hardware_id,
+        name="UltraMic 384K",
+        serial_number=usb_serial or hardware_id,
+        model="UltraMic 384K",
+        connection_state="connected",
+        enrollment_state="enrolled",
+        enabled=True,
+        profile_slug=profile_slug,
+        workspace_name=workspace_name,
+        hardware={
+            "alsa_card_index": 2,
+            "alsa_device": alsa_device,
+            "alsa_name": "UltraMic 384K",
+            "usb_vendor_id": usb_vendor_id,
+            "usb_product_id": usb_product_id,
+            "usb_serial": usb_serial,
+            "usb_bus_path": usb_bus_path,
+        },
+    )
+
+
+def _create_synthetic_sysfs_card(
+    sysfs_root: Path,
+    *,
+    card_index: int,
+    vendor_id: str | None,
+    product_id: str | None,
+    serial: str | None,
+    bus_path: str | None,
+) -> str:
+    """Create a synthetic sysfs layout for ``udev-identify`` testing."""
+    if vendor_id is None and product_id is None and bus_path is None:
+        # Non-USB platform sound card
+        card_dir = sysfs_root / "devices" / "platform" / "soc" / "sound" / f"card{card_index}"
+        card_dir.mkdir(parents=True, exist_ok=True)
+        return f"/devices/platform/soc/sound/card{card_index}"
+
+    bus_dir_name = bus_path or "1-1"
+    usb_bus = sysfs_root / "bus" / "usb"
+    usb_bus.mkdir(parents=True, exist_ok=True)
+
+    usb_dev = sysfs_root / "devices" / "pci0000:00" / "usb1" / bus_dir_name
+    card_dir = usb_dev / f"{bus_dir_name}:1.0" / "sound" / f"card{card_index}"
+    card_dir.mkdir(parents=True, exist_ok=True)
+
+    subsys_link = usb_dev / "subsystem"
+    if not subsys_link.exists():
+        subsys_link.symlink_to(usb_bus)
+    (usb_dev / "uevent").write_text("DEVTYPE=usb_device\n", encoding="utf-8")
+    if vendor_id is not None:
+        (usb_dev / "idVendor").write_text(f"{vendor_id}\n", encoding="utf-8")
+    if product_id is not None:
+        (usb_dev / "idProduct").write_text(f"{product_id}\n", encoding="utf-8")
+    if serial is not None:
+        (usb_dev / "serial").write_text(f"{serial}\n", encoding="utf-8")
+    return f"/devices/pci0000:00/usb1/{bus_dir_name}/{bus_dir_name}:1.0/sound/card{card_index}"
+
+
+@pytest.mark.unit
+class TestBuildRecorderConfig:
+    """Building contract-valid ``RecorderConfig`` documents from DB models."""
+
+    def test_usb_serial_microphone_builds_valid_config(self) -> None:
+        mic = _make_mic()
+        profile = _make_profile()
+
+        cfg = build_recorder_config(mic, profile)
+
+        assert isinstance(cfg, RecorderConfig)
+        assert cfg.contract_version == 1
+        assert cfg.revision == 1
+        assert cfg.instance_id == "0869-0389-00000000CAFE"
+        assert cfg.profile_slug == "ultramic_384_evo"
+        assert cfg.workspace_name == "ultramic-384-evo-cafe"
+        assert cfg.device.kind == "usb_serial"
+        assert cfg.device.usb_vendor_id == "0869"
+        assert cfg.device.usb_product_id == "0389"
+        assert cfg.device.usb_serial == "00000000CAFE"
+        assert cfg.audio.sample_rate_hz == 384_000
+        assert cfg.audio.channels == 1
+        assert cfg.audio.sample_format == "S16LE"
+        assert cfg.processing.gain_db == 12.0
+        assert cfg.stream.raw_enabled is True
+        assert cfg.stream.processed_enabled is True
+        assert cfg.stream.segment_duration_s == 10
+        assert cfg.output_format == "flac"
+
+    def test_usb_port_microphone_builds_port_selector(self) -> None:
+        mic = _make_mic(
+            hardware_id="19f7-0003-port1-3.2",
+            workspace_name="rode-nt-usb-p1d3d2",
+            profile_slug="rode_nt_usb",
+            usb_vendor_id="19f7",
+            usb_product_id="0003",
+            usb_serial=None,
+            usb_bus_path="1-3.2",
+        )
+        profile = _make_profile(
+            "rode_nt_usb",
+            sample_rate_hz=48_000,
+            channels=2,
+            gain_db=0.0,
+            processed_enabled=False,
+        )
+
+        cfg = build_recorder_config(mic, profile)
+
+        assert cfg.instance_id == "19f7-0003-port1-3.2"
+        assert cfg.device.kind == "usb_port"
+        assert cfg.device.usb_vendor_id == "19f7"
+        assert cfg.device.usb_product_id == "0003"
+        assert cfg.device.usb_bus_path == "1-3.2"
+        assert cfg.audio.channels == 2
+        assert cfg.stream.processed_enabled is False
+
+    def test_alsa_fallback_builds_alsa_selector(self) -> None:
+        mic = _make_mic(
+            hardware_id="alsa-card3",
+            workspace_name="generic-usb-c003",
+            profile_slug="generic_usb",
+            usb_vendor_id=None,
+            usb_product_id=None,
+            usb_serial=None,
+            usb_bus_path=None,
+            alsa_device="hw:3,0",
+        )
+        profile = _make_profile(
+            "generic_usb",
+            sample_rate_hz=48_000,
+            channels=1,
+            gain_db=0.0,
+            processed_enabled=False,
+            output_format="wav",
+        )
+
+        cfg = build_recorder_config(mic, profile)
+
+        assert cfg.device.kind == "alsa"
+        assert cfg.device.alsa_device == "hw:3,0"
+        assert cfg.output_format == "wav"
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            "../escape",
+            "sub/dir",
+            ".hidden",
+            "-leading-dash",
+            "0869-0389-SN:00 12",
+            "0869-0389-UNIT/01",
+            "a" * 129,
+            "bad\x00id",
+            "",
+        ],
+    )
+    def test_rejects_invalid_instance_id(self, bad_id: str) -> None:
+        mic = _make_mic(hardware_id=bad_id)
+        profile = _make_profile()
+
+        with pytest.raises((ValueError, ValidationError)):
+            build_recorder_config(mic, profile)
+
+    def test_matches_device_identity_vectors_and_udev_identify_binary(self, tmp_path: Path) -> None:
+        """Controller config ``instance_id`` equals ``DeviceInfo.stable_device_id`` and udev."""
+        doc = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+        profile = _make_profile()
+        binary = REPO_ROOT / "target" / "debug" / "silvasonic-recorder"
+
+        for idx, case in enumerate(doc["vectors"]):
+            vendor = case["usb_vendor_id"]
+            product = case["usb_product_id"]
+            serial = case["usb_serial"] or None
+            bus_path = case["usb_bus_path"]
+
+            info = DeviceInfo(
+                alsa_card_index=idx,
+                alsa_name="Synthetic",
+                alsa_device=f"hw:{idx},0",
+                usb_vendor_id=vendor,
+                usb_product_id=product,
+                usb_serial=serial,
+                usb_bus_path=bus_path,
+            )
+
+            if case["expected_accepted"]:
+                mic = _make_mic(
+                    hardware_id=info.stable_device_id,
+                    workspace_name=f"mic-{idx}",
+                    usb_vendor_id=vendor,
+                    usb_product_id=product,
+                    usb_serial=serial,
+                    usb_bus_path=bus_path,
+                    alsa_device=info.alsa_device,
+                )
+                cfg = build_recorder_config(mic, profile)
+                assert cfg.instance_id == case["expected_instance_id"], case["name"]
+
+                if binary.is_file():
+                    sysfs = tmp_path / f"sysfs-{idx}"
+                    devpath = _create_synthetic_sysfs_card(
+                        sysfs,
+                        card_index=idx,
+                        vendor_id=vendor,
+                        product_id=product,
+                        serial=serial,
+                        bus_path=bus_path,
+                    )
+                    proc = subprocess.run(
+                        [
+                            str(binary),
+                            "udev-identify",
+                            "--sysfs-root",
+                            str(sysfs),
+                            "--devpath",
+                            devpath,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    assert proc.returncode == 0, f"{case['name']}: {proc.stderr}"
+                    assert proc.stdout.strip() == f"SILVASONIC_DEVICE_ID={cfg.instance_id}"
+            elif vendor and product:
+                mic = _make_mic(
+                    hardware_id=info.stable_device_id,
+                    workspace_name=f"mic-{idx}",
+                    usb_vendor_id=vendor,
+                    usb_product_id=product,
+                    usb_serial=serial,
+                    usb_bus_path=bus_path,
+                )
+                with pytest.raises((ValueError, ValidationError)):
+                    build_recorder_config(mic, profile)
+
+
+@pytest.mark.unit
+class TestRecorderConfigStore:
+    """Atomic writes, revision bumping, no-op on unchanged, removal, and path confinement."""
+
+    def test_writes_atomically_with_file_and_dir_fsync(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+
+        fsynced_fds: list[int] = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd: int) -> None:
+            fsynced_fds.append(fd)
+            real_fsync(fd)
+
+        with patch("silvasonic.controller.recorder_config.os.fsync", side_effect=spy_fsync):
+            written = store.write_if_changed(cfg)
+
+        assert written is True
+        # At least two fsync calls: temporary file + containing directory.
+        assert len(fsynced_fds) >= 2
+
+        target = config_dir / f"{cfg.instance_id}.json"
+        assert target.is_file()
+        assert list(config_dir.iterdir()) == [target]  # no leftover .tmp files
+        parsed = RecorderConfig.model_validate_json(target.read_text(encoding="utf-8"))
+        assert parsed.revision == 1
+        assert parsed.instance_id == cfg.instance_id
+
+    def test_crash_between_write_and_rename_leaves_old_file_intact(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        mic = _make_mic()
+        initial = build_recorder_config(mic, _make_profile(gain_db=6.0))
+        assert store.write_if_changed(initial) is True
+
+        target = config_dir / f"{initial.instance_id}.json"
+        old_bytes = target.read_bytes()
+
+        updated = build_recorder_config(mic, _make_profile(gain_db=18.0))
+        with (
+            patch(
+                "silvasonic.controller.recorder_config.os.replace",
+                side_effect=OSError("simulated power loss during rename"),
+            ),
+            pytest.raises(OSError, match="simulated power loss"),
+        ):
+            store.write_if_changed(updated)
+
+        # Old file is byte-for-byte intact and no temporary file lingers.
+        assert target.read_bytes() == old_bytes
+        assert list(config_dir.iterdir()) == [target]
+
+        # A subsequent successful write still cleanly advances revision from 1 to 2.
+        assert store.write_if_changed(updated) is True
+        parsed = RecorderConfig.model_validate_json(target.read_text(encoding="utf-8"))
+        assert parsed.revision == 2
+        assert parsed.processing.gain_db == 18.0
+
+    def test_unchanged_content_writes_nothing(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg = build_recorder_config(_make_mic(), _make_profile())
+
+        assert store.write_if_changed(cfg) is True
+        target = config_dir / f"{cfg.instance_id}.json"
+        before_stat = target.stat()
+
+        with patch("silvasonic.controller.recorder_config.os.replace") as mock_replace:
+            assert store.write_if_changed(cfg) is False
+            mock_replace.assert_not_called()
+
+        after_stat = target.stat()
+        assert after_stat.st_ino == before_stat.st_ino
+        assert after_stat.st_mtime_ns == before_stat.st_mtime_ns
+
+    def test_revision_rises_on_content_change_and_across_restarts(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        mic = _make_mic()
+        store1 = RecorderConfigStore(config_dir)
+
+        cfg1 = build_recorder_config(mic, _make_profile(gain_db=0.0))
+        assert store1.write_if_changed(cfg1) is True
+        target = config_dir / f"{cfg1.instance_id}.json"
+        assert RecorderConfig.model_validate_json(target.read_text()).revision == 1
+
+        cfg2 = build_recorder_config(mic, _make_profile(gain_db=12.0))
+        assert store1.write_if_changed(cfg2) is True
+        assert RecorderConfig.model_validate_json(target.read_text()).revision == 2
+
+        # Fresh store simulates Controller restart reading disk state.
+        store2 = RecorderConfigStore(config_dir)
+        assert store2.write_if_changed(cfg2) is False
+        assert RecorderConfig.model_validate_json(target.read_text()).revision == 2
+
+        cfg3 = build_recorder_config(mic, _make_profile(gain_db=12.0, segment_duration_s=30))
+        assert store2.write_if_changed(cfg3) is True
+        assert RecorderConfig.model_validate_json(target.read_text()).revision == 3
+
+    def test_two_microphones_produce_two_independent_files(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+
+        mic_a = _make_mic(
+            hardware_id="0869-0389-00000000CAFE",
+            workspace_name="ultramic-384-evo-cafe",
+            usb_serial="00000000CAFE",
+        )
+        mic_b = _make_mic(
+            hardware_id="19f7-0003-port1-3.2",
+            workspace_name="rode-nt-usb-p1d3d2",
+            profile_slug="rode_nt_usb",
+            usb_vendor_id="19f7",
+            usb_product_id="0003",
+            usb_serial=None,
+            usb_bus_path="1-3.2",
+        )
+        cfg_a = build_recorder_config(mic_a, _make_profile("ultramic_384_evo", gain_db=6.0))
+        cfg_b = build_recorder_config(
+            mic_b,
+            _make_profile(
+                "rode_nt_usb", sample_rate_hz=48_000, channels=2, processed_enabled=False
+            ),
+        )
+
+        result = store.sync([cfg_a, cfg_b])
+        assert result.written == {cfg_a.instance_id, cfg_b.instance_id}
+        assert result.removed == set()
+        assert {p.name for p in config_dir.glob("*.json")} == {
+            "0869-0389-00000000CAFE.json",
+            "19f7-0003-port1-3.2.json",
+        }
+
+        stat_b_before = (config_dir / "19f7-0003-port1-3.2.json").stat()
+
+        # Change only mic A: mic B must not be rewritten.
+        cfg_a2 = build_recorder_config(mic_a, _make_profile("ultramic_384_evo", gain_db=12.0))
+        result2 = store.sync([cfg_a2, cfg_b])
+        assert result2.written == {cfg_a.instance_id}
+        assert (config_dir / "19f7-0003-port1-3.2.json").stat().st_ino == stat_b_before.st_ino
+        assert (
+            RecorderConfig.model_validate_json(
+                (config_dir / "0869-0389-00000000CAFE.json").read_text()
+            ).revision
+            == 2
+        )
+        assert (
+            RecorderConfig.model_validate_json(
+                (config_dir / "19f7-0003-port1-3.2.json").read_text()
+            ).revision
+            == 1
+        )
+
+    def test_sync_removes_disabled_and_unplugged_files_and_respects_preserve_and_scan_failure(
+        self, tmp_path: Path
+    ) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        cfg_a = build_recorder_config(
+            _make_mic("0869-0389-00000000AAAA", workspace_name="mic-a", usb_serial="00000000AAAA"),
+            _make_profile(),
+        )
+        cfg_b = build_recorder_config(
+            _make_mic("0869-0389-00000000BBBB", workspace_name="mic-b", usb_serial="00000000BBBB"),
+            _make_profile(),
+        )
+        store.sync([cfg_a, cfg_b])
+
+        # On scan failure (remove_orphans=False), neither file is deleted.
+        scan_fail = store.sync([], remove_orphans=False)
+        assert scan_fail.removed == set()
+        assert (config_dir / f"{cfg_a.instance_id}.json").is_file()
+        assert (config_dir / f"{cfg_b.instance_id}.json").is_file()
+
+        # Held id in preserve_ids stays while unpreserved orphan is removed.
+        held = store.sync([], preserve_ids=frozenset({cfg_a.instance_id}))
+        assert held.removed == {cfg_b.instance_id}
+        assert (config_dir / f"{cfg_a.instance_id}.json").is_file()
+        assert not (config_dir / f"{cfg_b.instance_id}.json").exists()
+
+        # Re-adding removed mic bumps its revision past the deleted revision (1 -> 2).
+        re_added = store.sync([cfg_a, cfg_b])
+        assert re_added.written == {cfg_b.instance_id}
+        assert (
+            RecorderConfig.model_validate_json(
+                (config_dir / f"{cfg_b.instance_id}.json").read_text()
+            ).revision
+            == 2
+        )
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            "../outside",
+            "../../etc/passwd",
+            "sub/path",
+            ".dotfile",
+            "bad:char",
+            "bad space",
+            "bad\\slash",
+            "",
+        ],
+    )
+    def test_unexpected_id_cannot_leave_directory(self, tmp_path: Path, bad_id: str) -> None:
+        config_dir = tmp_path / "config" / "recorder"
+        config_dir.mkdir(parents=True)
+        store = RecorderConfigStore(config_dir)
+
+        with pytest.raises(ValueError, match="instance_id"):
+            store.config_path(bad_id)
+
+        with pytest.raises(ValueError, match="instance_id"):
+            store.remove(bad_id)
+
+        # Nothing written outside config_dir
+        assert list(tmp_path.rglob("*.json")) == []
