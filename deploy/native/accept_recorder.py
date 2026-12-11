@@ -1100,6 +1100,10 @@ def _check_stability_and_memory(
         if result_str == "oom-kill" or oom_kills > 0:
             unit_issues.append(f"OOM kill detected (Result={result_str!r}, OOMKills={oom_kills})")
 
+        if mem_current is None:
+            unit_issues.append(f"MemoryCurrent unavailable ({props.get('MemoryCurrent')!r})")
+        if mem_high is None:
+            unit_issues.append(f"MemoryHigh unavailable or unbounded ({props.get('MemoryHigh')!r})")
         if mem_current is not None and mem_high is not None and mem_current >= mem_high:
             unit_issues.append(f"MemoryCurrent ({mem_current}) >= MemoryHigh ({mem_high})")
 
