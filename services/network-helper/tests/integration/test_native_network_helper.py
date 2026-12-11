@@ -33,11 +33,14 @@ def _subprocess_env(extra: dict[str, str]) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("SILVASONIC_") and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC")
+        if not k.startswith(("SILVASONIC_", "DBUS_"))
+        and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC")
     }
     env["PYTHONPATH"] = ":".join(pythonpath_parts)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    # Guarantee no live system D-Bus call even on hosts where dbus_fast is installed (Rule 4).
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = "unix:path=/nonexistent-silvasonic-dbus-bus"
     env.update(extra)
     return env
 
