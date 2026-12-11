@@ -56,9 +56,9 @@ from silvasonic.api.writes import write
 from silvasonic.core.database.models.auth import ApiToken, AuditLog, AuthSession
 from silvasonic.core.database.models.system import User
 from silvasonic.core.database.schema import migrate, migrations
-from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.session import BUSY_TIMEOUT_MS, create_station_engine
 from silvasonic.core.database.types import to_epoch_us
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import QueuePool
 from starlette.types import Message
@@ -689,6 +689,82 @@ class TestAuthResolutionCsrfRolesAndAudit:
                 )
             assert len(remaining_ops) == 2
             assert len(remaining_denied) == 3
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_opportunistic_last_used_touch_uses_short_busy_timeout_and_restores_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Opportunistic touches lower SQLite busy_timeout and restore 5000 ms (L-4)."""
+        import silvasonic.api.auth.deps as deps_mod
+
+        db_path = tmp_path / "touch_timeout.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            user = await _add_user(writers, username="reader-u", role="viewer")
+            stale_at = datetime.now(UTC) - (LAST_USED_TOUCH_INTERVAL * 4)
+            async with write(writers) as db:
+                session_row, raw_session = create_session(db, user, now=stale_at)
+                session_row.last_used_at = stale_at
+                token_row, raw_token = create_personal_token(
+                    db, user, name="tok-touch", role="viewer", now=stale_at
+                )
+                token_row.last_used_at = stale_at
+
+            observed_timeouts: list[tuple[str, int]] = []
+            orig_touch_session = deps_mod.touch_session_last_used
+            orig_touch_token = deps_mod.touch_token_last_used
+
+            async def spy_touch_session(
+                db: AsyncSession, session_id: Any, *, now: datetime | None = None
+            ) -> bool:
+                timeout_ms = int((await db.execute(text("PRAGMA busy_timeout"))).scalar_one())
+                observed_timeouts.append(("session", timeout_ms))
+                return await orig_touch_session(db, session_id, now=now)
+
+            async def spy_touch_token(
+                db: AsyncSession, token_id: Any, *, now: datetime | None = None
+            ) -> bool:
+                timeout_ms = int((await db.execute(text("PRAGMA busy_timeout"))).scalar_one())
+                observed_timeouts.append(("token", timeout_ms))
+                return await orig_touch_token(db, token_id, now=now)
+
+            monkeypatch.setattr(deps_mod, "touch_session_last_used", spy_touch_session)
+            monkeypatch.setattr(deps_mod, "touch_token_last_used", spy_touch_token)
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            _mount_test_routes(app)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as client:
+                r_sess = await client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                )
+                r_tok = await client.get(
+                    "/api/v1/_test/viewer",
+                    headers={"Authorization": f"Bearer {raw_token}"},
+                )
+
+            assert r_sess.status_code == 200
+            assert r_tok.status_code == 200
+            assert len(observed_timeouts) == 2
+            assert all(0 < ms <= 250 for _, ms in observed_timeouts), (
+                f"Expected short busy_timeout for opportunistic touch, got {observed_timeouts}"
+            )
+
+            # Regular writes on the pooled connection must still have the full default timeout.
+            async with write(writers) as db:
+                restored_ms = int((await db.execute(text("PRAGMA busy_timeout"))).scalar_one())
+            assert restored_ms == BUSY_TIMEOUT_MS
+            assert isinstance(writer.pool, QueuePool)
+            assert writer.pool.checkedout() == 0
         finally:
             await reader.dispose()
             await writer.dispose()
