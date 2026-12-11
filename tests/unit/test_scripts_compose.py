@@ -264,3 +264,15 @@ class TestStationPathsConsistency:
         assert "SILVASONIC_DATA_ROOT" not in values
         assert "/etc/silvasonic/station.env" in text
         assert "SILVASONIC_WORKSPACE_PATH" in text and "SILVASONIC_DATA_ROOT" in text
+
+    def test_workspace_dirs_includes_recorder_config_dir(self) -> None:
+        """workspace_dirs.txt creates config/recorder before Podman bind-mounts it."""
+        root = Path(__file__).resolve().parents[2]
+        entries = [
+            line.strip()
+            for line in (root / "scripts" / "workspace_dirs.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        assert "config/recorder" in entries
