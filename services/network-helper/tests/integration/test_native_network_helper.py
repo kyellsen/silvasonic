@@ -126,9 +126,10 @@ class TestNativeNetworkHelperSubprocess:
                 reply = json.loads(raw_reply)
                 assert reply["v"] == 1
                 assert reply["id"] == req_id
-                # Peer passed SO_PEERCRED for the resolved username (answer is either ok or
-                # networkmanager_unavailable when no live system D-Bus is present).
-                assert "ok" in reply
+                # Peer passed SO_PEERCRED for the resolved username, and isolated D-Bus yields
+                # networkmanager_unavailable without ever touching the host system bus.
+                assert reply["ok"] is False
+                assert reply["error"]["code"] == "networkmanager_unavailable"
 
                 # 3. SIGTERM emits STOPPING=1 and unlinks the socket cleanly.
                 proc.send_signal(signal.SIGTERM)
@@ -195,3 +196,69 @@ class TestNativeNetworkHelperSubprocess:
                 and entry.get("username") == "silvasonic_unknown_user_404"
                 for entry in parsed
             )
+
+    def test_subprocess_env_isolates_system_dbus_to_dead_socket(self) -> None:
+        """L5: subprocess env forces DBUS_SYSTEM_BUS_ADDRESS to a dead socket (Rule 4)."""
+        env = _subprocess_env({})
+        addr = env.get("DBUS_SYSTEM_BUS_ADDRESS", "")
+        assert addr.startswith("unix:path=")
+        bus_path = Path(addr.removeprefix("unix:path="))
+        assert not bus_path.exists()
+
+    @pytest.mark.skipif(os.getuid() == 0, reason="requires non-root caller to differ from root")
+    def test_allowed_users_root_rejects_non_root_peer_differing_from_default_self_uid(
+        self, short_tmp_dir: Path, tmp_path: Path
+    ) -> None:
+        """L5: ALLOWED_USERS=root resolves uid 0 and rejects a non-root caller via SO_PEERCRED."""
+        nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
+        nested_dir.mkdir(parents=True)
+        os.chmod(nested_dir, 0o750)
+        sock_path = nested_dir / "network-helper.sock"
+
+        notify_path = str(short_tmp_dir / "n.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify_sock:
+            notify_sock.bind(notify_path)
+
+            env = _subprocess_env(
+                {
+                    "SILVASONIC_DEVELOPMENT_MODE": "false",
+                    "SILVASONIC_NETWORK_HELPER_SOCKET": str(sock_path),
+                    "SILVASONIC_NETWORK_HELPER_SOCKET_MODE": "0660",
+                    "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS": "root",
+                    "SILVASONIC_NETWORK_HELPER_STATE_PATH": str(tmp_path / "last_trial.json"),
+                    "NOTIFY_SOCKET": notify_path,
+                }
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "silvasonic.network_helper"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                assert _recv_datagram(notify_sock, timeout=10.0) == b"READY=1"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(5.0)
+                    client.connect(str(sock_path))
+                    try:
+                        client.sendall(
+                            json.dumps(
+                                {"v": 1, "id": str(uuid.uuid4()), "op": "status", "args": {}}
+                            ).encode("utf-8")
+                            + b"\n"
+                        )
+                        assert client.recv(1024) == b""
+                    except ConnectionError:
+                        pass
+
+                proc.send_signal(signal.SIGTERM)
+                assert _recv_datagram(notify_sock, timeout=5.0) == b"STOPPING=1"
+                stdout, stderr = proc.communicate(timeout=5.0)
+                assert proc.returncode == 0, f"stderr={stderr!r}"
+                parsed = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+                assert any(entry.get("event") == "network_helper.peer_rejected" for entry in parsed)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
