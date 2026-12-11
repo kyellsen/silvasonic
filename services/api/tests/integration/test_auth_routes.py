@@ -607,6 +607,31 @@ class TestSetupRoute:
                     ]
                     assert len(cap_warnings) == 1
 
+                    # L3: advancing 61 s reopens the failed-auth audit cap while the 15-min IP
+                    # throttle is still active -> 429 records auth.setup_failed (rate_limited).
+                    clock.advance(seconds=61.0)
+                    r_rl_audit = await client.post(
+                        f"{PREFIX}/setup",
+                        json=bad_payload,
+                        headers=_csrf(**{"X-Forwarded-For": "198.51.100.10"}),
+                    )
+                    assert (r_rl_audit.status_code, r_rl_audit.json()["code"]) == (
+                        429,
+                        "rate_limited",
+                    )
+                    async with env.writers() as db:
+                        rl_audits = [
+                            row
+                            for row in (
+                                await db.execute(
+                                    select(AuditLog).where(AuditLog.action == "auth.setup_failed")
+                                )
+                            ).scalars()
+                            if row.changes == {"reason": "rate_limited"}
+                        ]
+                    assert len(rl_audits) == 1
+                    assert rl_audits[0].outcome == "failed"
+
                     # Advance injected clock past 15-min throttle window -> valid claim succeeds
                     # and clears setup throttle rows.
                     clock.advance(minutes=15, seconds=1)
@@ -1360,6 +1385,49 @@ class TestLoginLogoutAndSessionRoutes:
                 assert (
                     await db.execute(select(AuthSession).where(AuthSession.user_id == victim.id))
                 ).scalars().all() == []
+
+        # Case C (L3): second verify_password (re-verify after rehash) hits 503 -> rolls back slot.
+        from silvasonic.apikit.problems import ApiError
+
+        async with _auth_env(tmp_path / "reverify-503") as env:
+            pw_c = _make_password("reverify-503")
+            weak_hash_c = weak_hasher.hash(pw_c)
+            upgraded_hash_c = await hash_password(pw_c)
+            user_c, _ = await _add_user(
+                env.writers,
+                username="reverify-503-u",
+                password=pw_c,
+                password_hash=weak_hash_c,
+                role="viewer",
+            )
+
+            verify_call = 0
+
+            async def _verify_upgrade_then_503(stored_hash: str, candidate: str) -> bool:
+                nonlocal verify_call
+                verify_call += 1
+                if verify_call == 1:
+                    ok = await orig_verify(stored_hash, candidate)
+                    async with write(env.writers) as db:
+                        row = await db.get(User, user_c.id)
+                        assert row is not None
+                        row.password_hash = upgraded_hash_c
+                    return ok
+                raise ApiError(503, "auth_busy", "Busy", headers={"Retry-After": "2"})
+
+            monkeypatch.setattr(auth_route, "verify_password", _verify_upgrade_then_503)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_503 = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "reverify-503-u", "password": pw_c},
+                    headers=_csrf(),
+                )
+            assert (r_503.status_code, r_503.json()["code"]) == (503, "auth_busy")
+            assert verify_call == 2
+            async with env.writers() as db:
+                assert (await db.execute(select(AuthThrottle))).scalars().all() == []
 
     async def test_login_trusted_device_9_failures_keep_trust_10th_revokes_success_resets(
         self, tmp_path: Path
@@ -2911,6 +2979,21 @@ class TestPasswordAndTokenRoutes:
                 for r in station_denials
             )
 
+            # L3: role-ceiling 403 on POST /auth/tokens also records a denied audit row.
+            ceiling_denials = [
+                r
+                for r in audits
+                if r.action == AUDIT_ACTION_DENIED and r.target_id == f"POST {PREFIX}/auth/tokens"
+            ]
+            assert len(ceiling_denials) == 1
+            assert ceiling_denials[0].actor_id == str(operator.id)
+            assert ceiling_denials[0].outcome == "denied"
+            assert ceiling_denials[0].changes == {
+                "reason": "forbidden",
+                "requested_role": "admin",
+                "actual_role": "operator",
+            }
+
     async def test_token_create_reverifies_session_and_user_under_write_lock(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2999,6 +3082,33 @@ class TestPasswordAndTokenRoutes:
                     headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s3_tok}"),
                 )
                 assert (r_expired.status_code, r_expired.json()["code"]) == (
+                    401,
+                    "unauthenticated",
+                )
+
+                # Case D (L3): User deactivated after resolve_principal, before write lock -> 401.
+                monkeypatch.setattr(auth_route, "write", orig_write)
+                _, s4_tok, _ = await _login_client(client, username="admin", password=admin_pw)
+                client.cookies.clear()
+
+                @contextlib.asynccontextmanager
+                async def _deactivate_before_write(
+                    factory: async_sessionmaker[AsyncSession],
+                ) -> AsyncGenerator[AsyncSession]:
+                    async with orig_write(factory) as pre_db:
+                        u = await pre_db.get(User, admin.id)
+                        assert u is not None
+                        u.active = False
+                    async with orig_write(factory) as db:
+                        yield db
+
+                monkeypatch.setattr(auth_route, "write", _deactivate_before_write)
+                r_inactive = await client.post(
+                    f"{PREFIX}/auth/tokens",
+                    json={"name": "race-inactive", "role": "viewer"},
+                    headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s4_tok}"),
+                )
+                assert (r_inactive.status_code, r_inactive.json()["code"]) == (
                     401,
                     "unauthenticated",
                 )
