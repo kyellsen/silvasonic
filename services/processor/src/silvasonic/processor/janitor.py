@@ -527,7 +527,7 @@ def _finished_segment_files(
     streams_of: dict[str, list[Path]],
     totals: list[int],
 ) -> Iterator[_SegmentFile]:
-    """Yield every finished segment file, ``{workspace}/data/{stream}/*.wav``.
+    """Yield every finished segment file, ``{workspace}/data/{stream}/*.{flac,wav}``.
 
     One ``scandir`` per directory, one ``lstat`` per file.  A stream
     directory that resolves outside ``recordings_dir`` (a symlink) is

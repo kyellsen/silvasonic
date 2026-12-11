@@ -1,10 +1,10 @@
 # silvasonic-recorder
 
-> **Status:** `partial` (AS-IS: native Rust Recorder binary, systemd/udev/tmpfiles units, status contract, and segment journal are built and unit/integration tested; Stage 1 Raspberry Pi 5 soak verification is still pending; legacy Python+FFmpeg container remains in `services/recorder/src/` and `services/recorder/Containerfile` as the Stage 1 fallback) · **Tier:** 2 (Native systemd template unit `silvasonic-recorder@<id>.service`, or legacy container fallback) · **Network Port:** None (native binary opens zero TCP sockets; legacy Python container uses port 9500)
+> **Status:** `implemented` (AS-IS: standalone native Rust Recorder binary, systemd/udev/tmpfiles units, status contract, segment journal, and Controller config-file/status-file integration; direct cut-over decided 2026-12-11 with full removal of the superseded Python container Recorder; Pi 5 field soak measurements tracked in [ADR-0051 §4.2](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)) · **Tier:** 2 (Native systemd template unit `silvasonic-recorder@<id>.service`) · **Network Port:** None (opens zero TCP sockets)
 
-**AS-IS:** The Recorder is the most critical service in the Silvasonic stack. Under [ADR-0042](../../docs/adr/0042-native-units-rust-first.md) and [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md), the native Rust binary (`crates/silvasonic-recorder/`) runs as a standalone, network-isolated systemd system unit (`deploy/native/systemd/silvasonic-recorder@.service`) activated by udev (`deploy/native/udev/90-silvasonic-recorder.rules`). It captures audio directly from ALSA USB microphones into a lock-free ring buffer, writes lossless `.flac` (or `.wav`) segments and a daily UTC segment journal, and reports typed status to `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json`. The Rust Recorder never runs inside a container; `services/recorder/Containerfile` stays on the Python+FFmpeg entrypoint as the Stage 1 way back.
+**AS-IS:** The Recorder is the most critical service in the Silvasonic stack. Under [ADR-0042](../../docs/adr/0042-native-units-rust-first.md) and [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md), the native Rust binary (`crates/silvasonic-recorder/`) is the sole Recorder implementation and runs as a standalone, network-isolated systemd system unit (`deploy/native/systemd/silvasonic-recorder@.service`) activated by udev (`deploy/native/udev/90-silvasonic-recorder.rules`). It captures audio directly from ALSA USB microphones into a lock-free ring buffer, writes lossless `.flac` (or `.wav`) segments and a daily UTC segment journal, and reports typed status to `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json`. The Controller configures it atomically via `<SILVASONIC_DATA_ROOT>/config/recorder/<instance_id>.json` and reads its status file without ever touching Podman or Redis for Recorders. The Recorder never runs inside a container.
 
-**TO-BE:** Complete Stage 1 soak and fault verification on the Raspberry Pi 5 measuring station (boot with device plugged, hot-plug, unplug/replug while recording, idle second microphone, `ExecStopPost=` and `WATCHDOG_USEC` on systemd 257), then transition the full station stack natively in Stage 2 and retire the Python+FFmpeg container fallback.
+**TO-BE:** Complete Stage 1 soak and fault verification on the Raspberry Pi 5 measuring station (boot with device plugged, hot-plug, unplug/replug while recording, idle second microphone, `ExecStopPost=` and `WATCHDOG_USEC` on systemd 257, CPU/RSS measurements for ADR-0051 §3), then transition the remaining station services natively in Stage 2.
 
 ---
 
@@ -138,12 +138,11 @@ All native host deployment files live under [`deploy/native/`](../../deploy/nati
 
 ### 1.8 Final vs Transitional in Stage 1
 
-*   **Final:** The Rust binary and all subcommands (`run`, `check-config`, `udev-identify`, `record-stop`, `verify`, `--version`), the `recorder-config` / `service-status` / `segment-journal` contracts, self-waiting lifecycle, Station API mapping and `stopped` non-staleness rule, udev rule, template unit, tmpfiles entry, and dynamic linking against system `libasound`, `libFLAC`, and `libsoxr`.
-*   **Transitional (Stage 1 soak only):**
+*   **Final:** The Rust binary and all subcommands (`run`, `check-config`, `udev-identify`, `record-stop`, `verify`, `--version`), the `recorder-config` / `service-status` / `segment-journal` contracts, self-waiting lifecycle, Controller atomic config-file lever and status-file health reading, Station API typed `RecorderStatus` mapping and `stopped` non-staleness rule, udev rule, template unit, tmpfiles entry, and dynamic linking against system `libasound`, `libFLAC`, and `libsoxr`.
+*   **Transitional (Stage 1 until Stage 2 retires remaining station containers):**
     *   The Stage 1 installer applies a drop-in overriding `User=`, `Group=`, `ReadWritePaths=`, and `ProtectHome=` so the unit records into the existing workspace as the existing station user while the rest of the stack remains in rootless containers.
     *   `silvasonic.slice` and `silvasonic-capture.slice` exist to give capture `CPUWeight=1000` / `IOWeight=1000` against rootless containers in `user.slice`; Stage 2 revisits slice placement once all services run natively.
-    *   `services/recorder/Containerfile` stays on the Python+FFmpeg entrypoint without a Rust stage as the Stage 1 rollback path.
-    *   The native status file lives under `/run/silvasonic`, which the Stage 1 container API does not read, so the web app shows the soaking microphone as off while Indexer/analysis continue processing its workspace.
+    *   Recorder structured JSON logs go directly to `systemd-journald` (`journalctl -u 'silvasonic-recorder@*'`) and are not shown in the Station API log view until Stage 2 migrates all station logs to `systemd-journald` ([ADR-0022](../../docs/adr/0022-live-log-streaming.md), [ADR-0042](../../docs/adr/0042-native-units-rust-first.md)).
 
 ---
 
@@ -187,22 +186,15 @@ Additional test-only hooks read directly by `durable::fsync_path` (`SILVASONIC_R
 
 ---
 
-## 4. Legacy Container Fallback (**AS-IS**, Transitional)
-
-`services/recorder/Containerfile` builds the Python+FFmpeg Recorder (`ENTRYPOINT ["python", "-m"]`, `CMD ["silvasonic.recorder"]`) without a Rust build stage. It remains untouched as the Stage 1 fallback for microphones managed by the container Controller until Stage 2 retires containers on stations.
-
----
-
-## 5. Technology Stack (**AS-IS**)
+## 4. Technology Stack (**AS-IS**)
 
 *   **Native Binary (`crates/silvasonic-recorder/`):** Rust (edition 2021, MSRV 1.85), crates `alsa`, `rtrb`, `libc`, `serde`, `serde_json`, `signal-hook`.
 *   **Native Shared Libraries (dynamic linking via `pkg-config`):** `libasound`, `libFLAC`, `libsoxr`.
 *   **Host Deployment Files:** [`deploy/native/README.md`](../../deploy/native/README.md).
-*   **Legacy Container Fallback:** Python + FFmpeg (`services/recorder/src/`, `services/recorder/Containerfile`).
 
 ---
 
-## 6. Out of Scope (**AS-IS**)
+## 5. Out of Scope (**AS-IS**)
 
 *   **Does NOT** support I2S microphones for v1.0.0 (USB/ALSA only).
 *   **Does NOT** analyze audio (BirdNET, Bats, Processor).
@@ -213,7 +205,7 @@ Additional test-only hooks read directly by `durable::fsync_path` (`SILVASONIC_R
 
 ---
 
-## 7. References
+## 6. References
 
 - [ADR-0009: Zero-Trust Data Sharing](../../docs/adr/0009-zero-trust-data-sharing.md) — Consumer Principle
 - [ADR-0011: Audio Recording Strategy](../../docs/adr/0011-audio-recording-strategy.md) — Dual/Triple Stream

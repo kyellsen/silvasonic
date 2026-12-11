@@ -81,8 +81,8 @@ just c --static      # Static checks only (~2–5s, run by the pre-commit hook)
 just v               # Manual local verification:
                      #   Fast Check + DB-Integration Tests (Podman / Testcontainers)
 just ci              # Full CI pipeline (> 4m):
-                     #   Lock → Audit → Lint → Type → Web → Unit → Int
-                     #   → Containerfile → Build → Recorder Image → System → Smoke → E2E
+                     #   Lock → Audit → Lint → Type → Rust → Web → Unit → Int
+                     #   → Containerfile → Build → System → Smoke → E2E
 just attest          # Run `just ci` on a clean tree and post the `local-ci` commit status
 just attest --dry-run  # Same full run, prints the `gh api` call without posting
 ```
@@ -157,7 +157,7 @@ that list, visible in review.
 - Use the `station_db` fixture (a SQLite file per test process) for the database and `testcontainers` for Redis.
 - Do **NOT** rely on the Compose stack — integration tests must be self-contained.
 - Use `polyfactory` for generating Pydantic model instances as test data.
-- **FFmpeg: the host's runs the tests, the image's proves the behaviour.** Integration tests that run FFmpeg use the host's, whose version every test run prints in its header. They must pass with FFmpeg 6.1 (the CI runner, Ubuntu 24.04), 7.1 (the Recorder and Processor images, which is the FFmpeg that records and encodes on a station) and 9.0 (the workstation); a case an older FFmpeg cannot run is skipped with the limit it hit in its reason, never left out silently. A host run shows that the code drives FFmpeg correctly; a statement about how FFmpeg behaves (what it loses, writes or reports under a condition) is proven only with the image's FFmpeg: in the Recorder's image, or in a system test that starts it. The product never uses the host's FFmpeg.
+- **Native Recorder binary tests:** The Rust Recorder's capture, DSP, FLAC encoding, durability, orphan rescue, journal, and `status.json` behaviour are proven directly by `cargo test --workspace` (unit and integration tests in `crates/silvasonic-recorder`) and by system/smoke tests launching `target/debug/silvasonic-recorder run` with its mock capture source and a synthetic sysfs root via `silvasonic.test_utils.recorder_binary` (ADR-0051).
 
 ### System Tests (`@pytest.mark.system`)
 
@@ -200,7 +200,7 @@ that list, visible in review.
 To guarantee that the entire cross-container data pipeline remains unbroken from ingestion to deep-learning inference, the CI suite includes explicit "Vertrauensanker" (trust anchor) System Tests. These tests bypass unit-level mocking to confirm that real audio translates to real SQL insertions:
 
 1. **`test_birdnet_full_pipeline.py` (Marker: `.system`)**:
-   Runs automatically in the CI pipeline. It boots the `database` and `redis` containers, then starts the `recorder`, `processor`, and `birdnet` containers sequentially. It feeds a fixed fixture WAV into the recorder using a mock FFmpeg loop (`SILVASONIC_RECORDER_MOCK_SOURCE`), enforcing deterministic ingestion without hardware. It verifies the complete data flow: chunk creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.
+   Runs automatically in the CI pipeline. It boots the `database` and `redis` containers, launches the native `silvasonic-recorder` binary with a deterministic mock capture source (`SILVASONIC_RECORDER_MOCK_SOURCE=1`) driven by a Controller-format config file, and runs the `processor` and `birdnet` containers sequentially. It verifies the complete data flow: FLAC segment creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.
 
 2. **`test_hw_birdnet_full_pipeline.py` (Marker: `.system_hw_manual`)**:
    An optional physical analog. Instead of mocking the file stream, it uses `ffplay` to output sound out of the workstation's physical speakers, capturing the waveform back through a connected USB microphone. This validates the host ALSA stack, hardware constraints, and the real-world acoustic transfer paths.
@@ -274,8 +274,7 @@ The `just ci` command runs these stages in order:
 | Integration Tests  | Yes      | `@pytest.mark.integration` (testcontainers)       |
 | Clear              | Always   | Clean workspace                                   |
 | Build Images       | Always   | `just build`                                      |
-| Recorder Image Tests | Yes    | Recorder integration tests in its image           |
-| System Tests       | Yes      | `@pytest.mark.system` (real Podman, needs images) |
+| System Tests       | Yes      | `@pytest.mark.system` (native binary + Podman)    |
 | Smoke Tests        | Yes      | `@pytest.mark.smoke` (testcontainers)             |
 | E2E Tests          | Yes      | `@pytest.mark.e2e` (Playwright)                   |
 
@@ -310,7 +309,7 @@ check:
   carries another build's ID.
 - **Skip**, with the image's name and its build in the reason: an image a
   test starts that this build did not make, such as db-viewer when it is
-  off, or an image an override such as `SILVASONIC_RECORDER_IMAGE` names.
+  off.
 - **Unchecked**: images pulled from a registry (Redis, MinIO, the SFTP
   server), which carry no build ID.
 
@@ -328,21 +327,11 @@ line every 30 s while it runs. Both pull steps of `.github/workflows/ci.yml`
 call it (`--no-browser` before `just setup`, and the Playwright image
 afterwards).
 
-**Recorder Image Tests** proves the Recorder's FFmpeg statements with the
-FFmpeg a station records with (§4). It builds the `test` target of
-`services/recorder/Containerfile`, which shares its base (system, FFmpeg,
-sources) with the `runtime` stage Build Images just made, from the build
-cache, and installs the Recorder with the lockfile's `test` group, the root
-`conftest.py` and the audio fixtures. It fails when the test image's
-`ffmpeg -version` differs from the runtime image's. Then it runs the
-Recorder's integration tests in it with `--network none` and four workers;
-`test_recorder_lifecycle.py` needs Redis and stays in the host's Integration
-Tests. A test that skips there fails the stage: a case the host's older
-FFmpeg may skip is exactly what the image must run. `runtime` is the
-Containerfile's last stage, which compose, the deploy playbook and the arm64
-workflow build without naming a target (Buildah skips the unused `test`
-stage by default, Podman 4.9 on the runners included), so no station image
-holds the test group.
+**Native Recorder Tests** run in the Rust gate (`cargo fmt --check`,
+`cargo clippy -- -D warnings`, `cargo test --workspace`) and in the System
+and Smoke suites using `target/debug/silvasonic-recorder` via the shared
+`silvasonic.test_utils.recorder_binary` harness (replacing the retired
+container Recorder Image Tests stage).
 
 **E2E Tests** (`tests/e2e/`) starts Redis, the API and the gateway on an
 isolated stack network and runs the Playwright browser container against it.

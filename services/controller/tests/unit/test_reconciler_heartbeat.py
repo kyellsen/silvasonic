@@ -23,16 +23,16 @@ from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 
 def _make_spec(**overrides: Any) -> Tier2ServiceSpec:
     defaults: dict[str, Any] = {
-        "image": "localhost/silvasonic_recorder:latest",
-        "name": "silvasonic-recorder-test",
+        "image": "localhost/silvasonic_birdnet:latest",
+        "name": "silvasonic-birdnet-test",
         "network": "silvasonic-net",
         "memory_limit": "512m",
         "cpu_limit": 1.0,
-        "oom_score_adj": -999,
+        "oom_score_adj": 500,
         "labels": {
             "io.silvasonic.tier": "2",
             "io.silvasonic.owner": "controller",
-            "io.silvasonic.service": "recorder",
+            "io.silvasonic.service": "birdnet",
         },
     }
     defaults.update(overrides)

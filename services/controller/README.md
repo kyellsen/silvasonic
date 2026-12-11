@@ -4,7 +4,7 @@
 >
 > 📋 **User Stories:** [controller.md](../../docs/user_stories/controller.md)
 
-**AS-IS:** The Controller is the central orchestration service of the Silvasonic system. It detects USB microphones, evaluates the device inventory against the configuration catalog, and manages Tier 2 container lifecycles (start / stop / reconcile) via the Podman REST API (`podman-py`). It follows the **State Reconciliation Pattern** — a pure Listener + Actor with no HTTP API beyond `/healthy`.
+**AS-IS:** The Controller is the central orchestration service of the Silvasonic system. It detects USB microphones, evaluates the device inventory against the configuration catalog, writes and removes atomic native Recorder configuration files (`<data_root>/config/recorder/<instance_id>.json`, [ADR-0042](../../docs/adr/0042-native-units-rust-first.md), [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)), reads native Recorder health strictly from `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json` (never Redis, never Podman), and manages remaining Tier 2 analysis worker container lifecycles (`birdnet`, `bats`) via the Podman REST API (`podman-py`). It follows the **State Reconciliation Pattern** — a pure Listener + Actor with no HTTP API beyond `/healthy`.
 
 ---
 
@@ -24,14 +24,16 @@
 
 ## 3. Core Responsibilities
 ### Inputs
-*   **Hardware:** USB Audio devices (detected via `sysfs`).
-*   **Desired State:** `microphones`, `microphone_profiles` and `modules` from DB (via HTTP nudges).
+*   **Hardware:** USB Audio devices (detected via `sysfs`, sharing `device_identity_vectors.json` with `silvasonic-recorder udev-identify`).
+*   **Desired State:** `microphones`, `microphone_profiles` and `modules` from DB (via polling + Redis nudge).
+*   **Recorder Health:** Typed `recorder` block in `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json` (never Redis).
 ### Processing
-*   **Reconciliation:** Compare actual running containers against DB desired state and auto-repair/restart as needed.
-*   **Profile Injection:** Pass DB profiles as EnvVars to Recorders.
+*   **Native Recorder Config Lever (`RecorderConfigStore`):** Builds `contracts/recorder-config` JSON (`RecorderConfig`) from microphone + profile, writes `<data_root>/config/recorder/<instance_id>.json` atomically (`tmp -> fsync -> replace -> dir fsync`), raises `revision` only when content changes (no-op on unchanged content), and removes the file when a microphone is disabled, unenrolled, or unplugged past the grace period. **Never starts, stops, creates, or removes a Recorder process, unit, or container.**
+*   **Worker Reconciliation:** Compares actual running Tier 2 analysis worker containers (`birdnet`, `bats`) against DB desired state and auto-repairs/restarts as needed.
 ### Outputs
-*   **Containers:** Spawns and kills `silvasonic-recorder` instances via Podman API.
-*   **Logs:** Forwards Tier 2 logs to Redis (`silvasonic:logs`).
+*   **Recorder Configs:** Atomic JSON files in `<data_root>/config/recorder/<instance_id>.json` watched by `silvasonic-recorder@<instance_id>.service`.
+*   **Worker Containers:** Spawns and stops Tier 2 analysis worker containers (`birdnet`, `bats`) via Podman API.
+*   **Logs:** Forwards containerized Tier 2 analysis worker logs to Redis (`silvasonic:logs`). Native Recorder logs go directly to `systemd-journald`.
 ## 4. Operational Constraints & Rules
 
 | Aspect           | Value / Rule                                                   |
@@ -59,16 +61,19 @@
 | `SILVASONIC_CONTROLLER_LOG_STARTUP_S`      | Duration of verbose startup logging                    | `300.0`                            |
 | `SILVASONIC_CONTROLLER_LOG_SUMMARY_INTERVAL_S` | Interval for steady-state log summaries         | `300.0`                            |
 | `SILVASONIC_CONTROLLER_MONITOR_POLL_INTERVAL_S`| Interval for DB/Podman health checks             | `10.0`                             |
-| `SILVASONIC_LOG_FORWARDER_POLL_INTERVAL_S` | Interval for Podman-to-Redis log streaming             | `1.0`                              |
+| `SILVASONIC_RECORDER_CONFIG_DIR`           | Directory for atomic native Recorder JSON config files | `/data/config/recorder`            |
+| `SILVASONIC_RUNTIME_PATH`                  | Runtime directory for status files (Controller + Recorders + workers) | `/run/silvasonic`     |
+| `SILVASONIC_LOG_FORWARDER_POLL_INTERVAL_S` | Interval for Podman-to-Redis worker log streaming      | `1.0`                              |
 
 ### Required Container Mounts & Access
 
 | Mount / Access               | Purpose                                   | Target Path / Group                                               |
 | ---------------------------- | ----------------------------------------- | ----------------------------------------------------------------- |
-| Podman socket                | Orchestrate Tier 2 containers             | `/var/run/container.sock` (with `podman` group)                   |
+| Podman socket                | Orchestrate Tier 2 analysis worker containers | `/var/run/container.sock` (with `podman` group)               |
 | Controller workspace         | Read system config                        | `${SILVASONIC_WORKSPACE_PATH}/controller:/app/workspace:z`        |
-| Recorder workspace           | Read/provision recorder details           | `${SILVASONIC_WORKSPACE_PATH}/recorder:/app/recorder-workspace:z` |
-| Runtime directory            | Own status file; makes each Tier 2 container's subdirectory (ADR-0041 §5) | `${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:z`, with `SILVASONIC_RUNTIME_PATH=/run/silvasonic` and `SILVASONIC_RUNTIME_HOST_PATH` the host path |
+| Recorder config directory    | Write/remove atomic `recorder-config` JSON files | `${SILVASONIC_WORKSPACE_PATH}/config/recorder:/data/config/recorder:z` |
+| Recorder workspace           | Ensure microphone workspace directories   | `${SILVASONIC_WORKSPACE_PATH}/recorder:/app/recorder-workspace:z` |
+| Runtime directory            | Own status file, native Recorder health reads, worker subdirs (ADR-0041, ADR-0042) | `${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:z`, with `SILVASONIC_RUNTIME_PATH=/run/silvasonic` and `SILVASONIC_RUNTIME_HOST_PATH` the host path |
 
 ### Application Settings (Dynamic)
 
@@ -339,11 +344,15 @@ On startup, the Controller queries all containers with `io.silvasonic.owner=cont
 
 ---
 
-### Profile Injection & Management
+### Native Recorder Config Lever & Health (**AS-IS**, 2026-12-11)
 
 > **Status:** ✅ Implemented · **User Story:** [US-C06](../../docs/user_stories/controller.md#us-c06-mikrofon-profile-verwalten-)
 
-The Recorder has **no database access** (ADR-0013). The Controller injects all configuration into Recorder containers via environment variables at container creation time: `SILVASONIC_RECORDER_DEVICE`, `SILVASONIC_RECORDER_PROFILE_SLUG`, `SILVASONIC_RECORDER_CONFIG_JSON`, `SILVASONIC_REDIS_URL`, and `SILVASONIC_INSTANCE_ID`. See [`build_recorder_spec()`](src/silvasonic/controller/container_spec.py) for the canonical implementation.
+The native Rust Recorder has **no database access** and runs outside Podman as a `udev`-activated systemd template unit (`silvasonic-recorder@<instance_id>.service`, [ADR-0042](../../docs/adr/0042-native-units-rust-first.md), [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)):
+
+*   **File lever (`recorder_config.py`, `RecorderConfigStore`):** For every connected, enrolled, enabled microphone with a profile and claimed `workspace_name`, `build_recorder_config()` builds a `contracts/recorder-config` `RecorderConfig` (`instance_id == hardware_id`, matching `silvasonic-recorder udev-identify` via `device_identity_vectors.json`, `output_format: "flac"`). `RecorderConfigStore.sync()` writes `<SILVASONIC_RECORDER_CONFIG_DIR>/<instance_id>.json` atomically (`tmp -> fsync -> os.replace -> dir fsync`), leaves unchanged files untouched without bumping `revision`, bumps `revision` on every content change, refuses any `instance_id` that fails `INSTANCE_ID_PATTERN` or resolves outside the config directory, and unlinks config files for microphones that are disabled, unenrolled, or disconnected past the grace period.
+*   **Zero Podman calls for Recorders:** The Controller never creates, starts, stops, restarts, or lists Recorder containers or systemd units.
+*   **Status-file health (`recorder_health.py`, `RecorderHealthMonitor`):** On each reconciliation cycle the Controller reads `<SILVASONIC_RUNTIME_PATH>/<instance_id>/status.json` (typed `recorder` block, never Redis) for every configured microphone, classifying `fresh`, `stale`, `missing`, or `malformed` and reporting state transitions in logs and the optional `recorders` health component. A stale, missing, or malformed status file is reported only — the Controller never restarts a Recorder (supervision and restarts belong to systemd).
 
 ### Seed & Protection Logic
 
@@ -415,22 +424,21 @@ This enables the Web-Interface dashboard to display system-wide resource gauges 
 
 > **Status:** ✅ Implemented · **User Story:** [US-C09](../../docs/user_stories/controller.md#us-c09-dienst-logs-live-im-browser-)
 
-The Controller forwards Tier 2 container logs via Redis Pub/Sub ([ADR-0022](../../docs/adr/0022-live-log-streaming.md)); the Station API reads them and serves them to the Station app:
+The Controller forwards **containerized Tier 2 analysis worker** (`birdnet`, `bats`) logs via Redis Pub/Sub ([ADR-0022](../../docs/adr/0022-live-log-streaming.md)); the Station API reads them and serves them to the Station app. Native Recorder units (`silvasonic-recorder@*.service`) log structured JSON directly to `systemd-journald` (`journalctl -u 'silvasonic-recorder@*'`) and are **not** forwarded through `silvasonic:logs` (Stage 2 moves all station logs to `systemd-journald`, [ADR-0042](../../docs/adr/0042-native-units-rust-first.md)):
 
 ```
-Service → stdout (structlog) → Controller (podman logs --follow) → PUBLISH silvasonic:logs → Station API (LogHub; GET /logs, GET /logs/stream as SSE) → Station app
+Worker Container → stdout (structlog) → Controller (podman logs --follow) → PUBLISH silvasonic:logs → Station API (LogHub; GET /logs, GET /logs/stream as SSE) → Station app
 ```
 
-*   The Controller reads stdout of each managed container through **one** long-lived `podman logs --follow --timestamps` request, read by a daemon thread of its own (not asyncio's default executor).
+*   The Controller reads stdout of each managed worker container through **one** long-lived `podman logs --follow --timestamps` request, read by a daemon thread of its own (not asyncio's default executor).
 *   The first attach to a container asks for the last 50 lines only; a re-attach starts `since` the last forwarded line and skips, in the replayed overlap only, the lines it already forwarded, so a line is neither lost nor repeated. A running stream is never filtered (bursts with one timestamp and backward clock steps pass). The timestamp prefix is stripped before the line is parsed.
 *   A stream that ends is logged at info, one that fails at warning; either is re-attached after a backoff (5 s, doubling up to 60 s). An empty (possibly failed) container listing cancels no stream, and resume points survive a container's absence from the listing for 10 minutes.
 *   Each log line is published as JSON to the `silvasonic:logs` Redis channel; when a follow task falls 1000 lines behind, further lines are dropped.
 *   **Fire-and-forget:** If no subscriber is connected, log messages are simply discarded (no backpressure, no persistence).
 *   The Station API holds one subscription per process, keeps the newest lines in memory and delivers them to the browser via Server-Sent Events (SSE); see the [API README](../api/README.md) §8 *Log lines*.
-*   The Controller starts every Tier 2 container with `SILVASONIC_DEVELOPMENT_MODE=false` (`TIER2_DEVELOPMENT_MODE` in `container_spec.py`), so structlog renders JSON and a line arrives with its level. A line that is no JSON object (FFmpeg's, a crash before logging is set up) arrives as `raw`.
+*   The Controller starts every Tier 2 worker container with `SILVASONIC_DEVELOPMENT_MODE=false` (`TIER2_DEVELOPMENT_MODE` in `container_spec.py`), so structlog renders JSON and a line arrives with its level. A line that is no JSON object (e.g., a crash traceback before logging is set up) arrives as `raw`.
 *   **A long line arrives whole.** conmon cuts a line longer than its 8 KiB buffer into pieces, each with its own timestamp and all but the last without the final newline (measured with k8s-file and journald, 2026-12-06: a 20 KiB line arrived as three frames). The reader puts the pieces together, with the first piece's timestamp, up to 128 KiB (`MAX_LINE_BYTES`), so a long JSON traceback arrives as one structured line. Of a longer line the rest is dropped; the line goes out `raw`, cut, with its full length in bytes in `fields.truncated_line`. A JSON piece never goes out as a line of its own.
 *   A JSON line's other keys — everything beside `event`, `level`, `timestamp`, `service` and `logger`, structlog's `exception` included — travel as `fields`. A value is at most 8 KiB as JSON; a larger one goes as its text, cut with `…`, and is named in `fields.truncated_fields`. A payload stays under 32 KiB: the largest fields are dropped and named in `fields.dropped_fields`. No line, however it is made, stops the forwarder; one it cannot read goes out as `raw` text. `truncated_fields`, `dropped_fields` and `truncated_line` are the forwarder's own notes (`FORWARDER_NOTES` in `silvasonic.core.schemas.logs`): a key a service logs under one of these names arrives as `logged_<name>`.
-*   **Rolling out the change:** `SILVASONIC_DEVELOPMENT_MODE` is part of every Tier 2 `config_hash`, so after the update the reconciler recreates each running Recorder and worker once (`container_manager.restarting_config_drift`). Each microphone loses one short stretch of recording, from its old FFmpeg's stop to its new one's capture: an estimate of 2–5 s, at most about 15 s (10 s stop timeout plus start), not measured yet. Recorders are recreated one after another, each recording until its own turn. Rolled out together with the start backoff's change of the workers' restart policy, each worker is recreated once, not twice. Spec changes of the Recorder are therefore bundled into one update, never rolled out one at a time.
 
 ---
 
@@ -438,19 +446,15 @@ Service → stdout (structlog) → Controller (podman logs --follow) → PUBLISH
 
 > **Status:** ✅ Implemented
 
-The Controller enforces **mandatory resource limits** on every Tier 2 container it spawns:
+The Controller enforces **mandatory resource limits** on every Tier 2 analysis worker container it spawns (`SYSTEM_WORKERS` in `worker_registry.py`: `memory_limit`, `cpu_limit`, `oom_score_adj=500`, [ADR-0020](../../docs/adr/0020-resource-limits-qos.md)). The native Recorder's resource limits and QoS (`MemoryMax=256M`, `CPUWeight=1000`, `IOWeight=1000`, `Nice=-10`, `OOMScoreAdjust=-999`) are enforced directly by `deploy/native/systemd/silvasonic-recorder@.service` ([ADR-0042](../../docs/adr/0042-native-units-rust-first.md), [ADR-0051](../../docs/adr/0051-rust-recorder-and-flac-first-storage.md)).
 
 ### Container Operational Constraints & Rules
 
 Specific technical rules the Controller must obey:
 
 *   **Concurrency**: **Single Control Loop**. Avoids race conditions by serializing orchestration actions.
-*   **State**: **Stateless** (Authority is DB + Podman states).
-*   **Privileges**: **High Privilege**. Requires access to Podman Socket (Group `podman`).
-
-Every Tier 2 spec carries `memory_limit`, `cpu_limit` and `oom_score_adj`, passed to Podman as `mem_limit`, the CPU quota and `oom_score_adj`. The values are `SYSTEM_WORKERS` (`worker_registry.py`) for the workers and `RecorderEnvConfig` (`container_spec.py`) for the Recorder; how they are chosen and the OOM order (Recorder `-999`, Tier 1 `300`, workers `500`) are [ADR-0020](../../docs/adr/0020-resource-limits-qos.md) §2.1 and §2.2. A change of a limit changes the spec's `config_hash`, so the reconciler recreates the running containers of that kind once.
-
-*   **Rolling out the Recorder's 256m (2026-12-06):** the limit is part of the `config_hash`, so after the update the reconciler recreates each running Recorder once, one after another, with the short loss of recording described above for `SILVASONIC_DEVELOPMENT_MODE`. Bundle it with the CPU period, weight and no-swap change (`claude/recorder-cpu-priority`), which changes the `config_hash` again, so that each Recorder is recreated once, not twice. The station's proof of 256m and the way back to 512m: ADR-0020 §2.1.
+*   **State**: **Stateless** (Authority is DB + config directory + Podman states).
+*   **Privileges**: **High Privilege**. Requires access to Podman Socket (Group `podman`) for remaining Tier 2 analysis workers until Stage 2.
 
 ---
 
