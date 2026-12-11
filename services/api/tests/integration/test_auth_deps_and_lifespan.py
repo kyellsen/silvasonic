@@ -14,6 +14,8 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import secrets
 import sqlite3
 from collections.abc import AsyncIterator
@@ -43,7 +45,11 @@ from silvasonic.api.auth.retention import (
     prune_auth_row_caps,
 )
 from silvasonic.api.auth.sessions import LAST_USED_TOUCH_INTERVAL, create_session
-from silvasonic.api.auth.tokens import create_personal_token, verify_api_token
+from silvasonic.api.auth.tokens import (
+    create_personal_token,
+    issue_fleet_agent_token,
+    verify_api_token,
+)
 from silvasonic.api.settings import ApiSettings
 from silvasonic.api.writes import write
 from silvasonic.core.database.models.auth import ApiToken, AuditLog, AuthSession
@@ -970,6 +976,146 @@ class TestResilientLifespan:
                 "permission denied",
             ]
         finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_fleet_token_retry_throttles_real_unwritable_dir_errors(
+        self, tmp_path: Path
+    ) -> None:
+        """Real mkstemp PermissionError retries log once per hour despite temp names (M-1)."""
+        if os.geteuid() == 0:
+            pytest.skip("chmod 0500 does not block root writes")
+
+        db_path = tmp_path / "unwritable-dir.db"
+        reader, writer, _ = await _init_db(db_path)
+        locked_dir = tmp_path / "readonly-runtime"
+        locked_dir.mkdir(mode=0o700)
+        token_path = locked_dir / "fleet-agent.token"
+        clock = _FakeClock(start=500.0)
+        attempts = 0
+        reached_ten = asyncio.Event()
+        reached_fifteen = asyncio.Event()
+
+        async def real_issue_spy(writers_arg: Any, path_arg: Path) -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 10:
+                reached_ten.set()
+            if attempts == 15:
+                reached_fifteen.set()
+            return await issue_fleet_agent_token(writers_arg, path_arg)
+
+        locked_dir.chmod(0o500)
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.0,),
+                monotonic=clock,
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                patch("silvasonic.api.app.issue_fleet_agent_token", side_effect=real_issue_spy),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with app.router.lifespan_context(app):
+                    await asyncio.wait_for(reached_ten.wait(), timeout=5.0)
+                    failure_logs_before_hour = [
+                        e
+                        for e in captured_logs
+                        if e.get("event")
+                        in {"api.fleet_agent_token_deferred", "api.fleet_agent_token_retry_failed"}
+                    ]
+                    assert len(failure_logs_before_hour) == 1
+
+                    # Advance 1 hour: exactly one more failure warning is allowed.
+                    clock.advance(3600.0)
+                    await asyncio.wait_for(reached_fifteen.wait(), timeout=5.0)
+                    failure_logs_after_hour = [
+                        e
+                        for e in captured_logs
+                        if e.get("event")
+                        in {"api.fleet_agent_token_deferred", "api.fleet_agent_token_retry_failed"}
+                    ]
+                    assert len(failure_logs_after_hour) == 2
+        finally:
+            locked_dir.chmod(0o700)
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_fleet_token_driver_io_error_never_logs_prefix_or_hash_and_throttles(
+        self, tmp_path: Path
+    ) -> None:
+        """Driver OperationalError on INSERT api_tokens logs no prefix/hash and throttles (M-2)."""
+        db_path = tmp_path / "io-error.db"
+        reader, writer, writers = await _init_db(db_path)
+        token_path = tmp_path / "runtime" / "fleet-agent.token"
+        clock = _FakeClock(start=1000.0)
+        insert_failures_left = 6
+
+        def inject_io_error(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _params: Any,
+            _ctx: Any,
+            _execmany: bool,
+        ) -> None:
+            nonlocal insert_failures_left
+            if "INSERT INTO api_tokens" in statement and insert_failures_left > 0:
+                insert_failures_left -= 1
+                raise sqlite3.OperationalError("disk I/O error")
+
+        event.listen(writer.sync_engine, "before_cursor_execute", inject_io_error)
+        try:
+            app = create_app(
+                ApiSettings(
+                    API_STORAGE_PATH=tmp_path,
+                    API_FLEET_TOKEN_PATH=token_path,
+                    API_RETENTION_INTERVAL_S=3600.0,
+                ),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+                fleet_token_retry_delays=(0.0,),
+                monotonic=clock,
+            )
+            with (
+                patch("silvasonic.api.app.ServiceContext", return_value=_mock_service_context()),
+                structlog.testing.capture_logs() as captured_logs,
+            ):
+                async with app.router.lifespan_context(app):
+                    retry_task = app.state.fleet_token_retry_task
+                    assert retry_task is not None
+                    await asyncio.wait_for(retry_task, timeout=5.0)
+
+            assert token_path.is_file()
+            raw_token = token_path.read_text(encoding="utf-8").strip()
+            async with writers() as db:
+                principal = await verify_api_token(db, raw_token)
+                assert principal.owner_type == "station"
+
+            failure_logs = [
+                e
+                for e in captured_logs
+                if e.get("event")
+                in {"api.fleet_agent_token_deferred", "api.fleet_agent_token_retry_failed"}
+            ]
+            # 6 identical driver errors within the same hour -> exactly 1 logged warning.
+            assert len(failure_logs) == 1
+            for entry in captured_logs:
+                serialized = repr(entry)
+                assert "sst_" not in serialized
+                assert "INSERT INTO api_tokens" not in serialized
+                assert not re.search(r"[0-9a-f]{64}", serialized)
+        finally:
+            event.remove(writer.sync_engine, "before_cursor_execute", inject_io_error)
             await reader.dispose()
             await writer.dispose()
 
