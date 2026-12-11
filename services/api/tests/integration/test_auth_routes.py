@@ -291,6 +291,8 @@ class TestSetupRoute:
         setup_code = create_setup_code_file(code_path)
         admin_password = _make_password("setup")
         expected_origin = f"{'https' if expect_https else 'http'}://station.local"
+        expected_ip = "198.51.100.12" if trusted_proxies else "127.0.0.1"
+        setup_ua = "SilvasonicSetupTest/1.0"
 
         async with _auth_env(
             tmp_path,
@@ -312,7 +314,10 @@ class TestSetupRoute:
                             "admin": {"username": "owner", "password": admin_password},
                             "station": {"name": "Forest Clearing"},
                         },
-                        headers=_csrf(expected_origin, **extra_headers),
+                        headers=_csrf(
+                            expected_origin,
+                            **{"User-Agent": setup_ua, **extra_headers},
+                        ),
                     )
 
                     assert resp.status_code == 201, resp.text
@@ -324,6 +329,7 @@ class TestSetupRoute:
                     assert body["user"]["username"] == "owner"
                     assert body["user"]["role"] == "admin"
                     assert body["user"]["active"] is True
+                    assert body["client"] == {"user_agent": setup_ua, "ip": expected_ip}
 
                     cookies = _parse_set_cookies(resp)
                     expected_cookie = (
@@ -384,6 +390,10 @@ class TestSetupRoute:
                 assert device_row is not None
                 assert str(device_row.user_id) == body["user"]["id"]
                 assert device_row.failed_attempts == 0
+                sess_row = await db.get(AuthSession, uuid.UUID(body["id"]))
+                assert sess_row is not None
+                assert sess_row.user_agent == setup_ua
+                assert sess_row.client_ip == expected_ip
 
             for secret in (
                 setup_code,
@@ -721,6 +731,37 @@ class TestSetupRoute:
                     await db.execute(select(AuditLog).where(AuditLog.action == "auth.setup_failed"))
                 ).scalars().all() == []
 
+    async def test_setup_rolls_back_throttle_slot_when_claim_station_returns_503(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: 503 auth_busy from claim_station rolls back the unjudged setup throttle slot."""
+        import silvasonic.api.routes.setup as setup_route
+        from silvasonic.apikit.problems import ApiError
+
+        async def _busy_claim(*_args: Any, **_kwargs: Any) -> Any:
+            raise ApiError(503, "auth_busy", "Busy", headers={"Retry-After": "2"})
+
+        monkeypatch.setattr(setup_route, "claim_station", _busy_claim)
+        code_path = tmp_path / "setup.code"
+        real_code = create_setup_code_file(code_path)
+
+        async with _auth_env(tmp_path, setup_code_path=code_path) as env:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                resp = await client.post(
+                    f"{PREFIX}/setup",
+                    json={
+                        "setup_code": real_code,
+                        "admin": {"username": "owner", "password": _make_password("busy")},
+                        "station": {"name": "Busy Station"},
+                    },
+                    headers=_csrf(),
+                )
+            assert (resp.status_code, resp.json()["code"]) == (503, "auth_busy")
+            async with env.writers() as db:
+                assert (await db.execute(select(AuthThrottle))).scalars().all() == []
+
 
 @pytest.mark.integration
 class TestLoginLogoutAndSessionRoutes:
@@ -809,6 +850,8 @@ class TestLoginLogoutAndSessionRoutes:
         """Login mints fresh session + device cookies, updates last_login_at, logout clears."""
         cookie_name = HTTPS_SESSION_COOKIE_NAME if expect_https else HTTP_SESSION_COOKIE_NAME
         expected_origin = f"{'https' if expect_https else 'http'}://station.local"
+        expected_ip = "198.51.100.33" if trusted_proxies else "127.0.0.1"
+        login_ua = "SilvasonicLoginTest/1.0"
         clock = _FakeClock()
 
         async with _auth_env(tmp_path, trusted_proxies=trusted_proxies, clock=clock) as env:
@@ -832,7 +875,7 @@ class TestLoginLogoutAndSessionRoutes:
                         headers=_csrf(
                             expected_origin,
                             Cookie=f"{cookie_name}={old_raw_session}",
-                            **extra_headers,
+                            **{"User-Agent": login_ua, **extra_headers},
                         ),
                     )
                     assert login_resp.status_code == 200, login_resp.text
@@ -845,6 +888,13 @@ class TestLoginLogoutAndSessionRoutes:
                     assert session_body["user"]["username"] == "alice"
                     assert session_body["user"]["role"] == "operator"
                     assert session_body["user"]["last_login_at"] is not None
+                    assert session_body["client"] == {"user_agent": login_ua, "ip": expected_ip}
+
+                    async with env.writers() as db:
+                        stored_sess = await db.get(AuthSession, uuid.UUID(session_body["id"]))
+                        assert stored_sess is not None
+                        assert stored_sess.user_agent == login_ua
+                        assert stored_sess.client_ip == expected_ip
 
                     cookies = _parse_set_cookies(login_resp)
                     assert cookie_name in cookies
@@ -1081,6 +1131,36 @@ class TestLoginLogoutAndSessionRoutes:
                 assert refreshed is not None
                 assert refreshed.password_hash != weak_hash
                 assert needs_rehash(refreshed.password_hash) is False
+
+            # 4. Opportunistic rehash hitting 503 auth_busy still succeeds (200), keeping weak hash.
+            from silvasonic.apikit.problems import ApiError
+
+            async def _busy_hash(_password: str) -> str:
+                raise ApiError(503, "auth_busy", "Busy", headers={"Retry-After": "2"})
+
+            weak_pw_2 = _make_password("rehash-busy")
+            weak_hash_2 = weak_hasher.hash(weak_pw_2)
+            busy_rehash_user, _ = await _add_user(
+                env.writers,
+                username="rehash-busy-u",
+                password=weak_pw_2,
+                password_hash=weak_hash_2,
+                role="viewer",
+            )
+            monkeypatch.setattr(auth_route, "hash_password", _busy_hash)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                r_busy_ok = await client.post(
+                    f"{PREFIX}/auth/login",
+                    json={"username": "rehash-busy-u", "password": weak_pw_2},
+                    headers=_csrf(),
+                )
+            assert r_busy_ok.status_code == 200, r_busy_ok.text
+            async with env.writers() as db:
+                kept = await db.get(User, busy_rehash_user.id)
+                assert kept is not None
+                assert kept.password_hash == weak_hash_2
 
     async def test_login_parallel_signins_during_rehash_succeed_while_real_change_refuses(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1813,6 +1893,23 @@ class TestLoginLogoutAndSessionRoutes:
                 assert (r_missing.status_code, r_missing.json()["code"]) == (404, "not_found")
                 assert admin.id != alice.id
 
+            async with env.writers() as db:
+                revoked_audits = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == "auth.session_revoked")
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            by_target = {row.target_id: row for row in revoked_audits}
+            assert set(by_target) == {alice_s2_id, bob_s_id}
+            assert by_target[alice_s2_id].actor_id == str(alice.id)
+            assert by_target[alice_s2_id].outcome == "success"
+            assert by_target[bob_s_id].actor_id == str(admin.id)
+            assert by_target[bob_s_id].changes == {"target_user_id": str(bob.id)}
+
     @pytest.mark.parametrize(
         ("base_url", "expect_https"),
         [
@@ -2156,7 +2253,9 @@ class TestPasswordAndTokenRoutes:
                 client.cookies.clear()
 
                 s3_holder: list[uuid.UUID] = []
+                t3_holder: list[uuid.UUID] = []
                 q_s3_holder: list[Any] = []
+                q_t3_holder: list[Any] = []
                 bus = env.app.state.revocation_bus
 
                 async def _hash_with_session_swap(password: str) -> str:
@@ -2166,8 +2265,13 @@ class TestPasswordAndTokenRoutes:
                         assert old_sess is not None
                         await db.delete(old_sess)
                         s3_row, _ = create_session(db, alice, now=clock.utc())
+                        t3_row, _ = create_personal_token(
+                            db, alice, name="concurrent-tok", role="operator", now=clock.utc()
+                        )
                         s3_id = s3_row.id
+                        t3_id = t3_row.id
                     s3_holder.append(s3_id)
+                    t3_holder.append(t3_id)
                     p_s3 = Principal(
                         kind="session",
                         role="operator",
@@ -2176,9 +2280,21 @@ class TestPasswordAndTokenRoutes:
                         username=alice.username,
                         session_id=s3_id,
                     )
+                    p_t3 = Principal(
+                        kind="token",
+                        role="operator",
+                        owner_type="user",
+                        user_id=alice.id,
+                        username=alice.username,
+                        token_id=t3_id,
+                        token_name="concurrent-tok",
+                    )
                     sub_ctx = bus.subscribe(p_s3)
                     q_s3 = await sub_ctx.__aenter__()
                     q_s3_holder.append((sub_ctx, q_s3))
+                    tok_ctx = bus.subscribe(p_t3)
+                    q_t3 = await tok_ctx.__aenter__()
+                    q_t3_holder.append((tok_ctx, q_t3))
                     return digest
 
                 monkeypatch.setattr(creds_mod, "hash_password", _hash_with_session_swap)
@@ -2203,14 +2319,18 @@ class TestPasswordAndTokenRoutes:
                         )
                         assert r_chg.status_code == 204
                         assert len(s3_holder) == 1
+                        assert len(t3_holder) == 1
                         s3_id = s3_holder[0]
+                        t3_id = t3_holder[0]
                         _, q_s3 = q_s3_holder[0]
+                        _, q_t3 = q_t3_holder[0]
                         assert q_s1.empty()
                         assert not q_s3.empty(), "Swapped session S3 never received revocation"
-                        event = q_s3.get_nowait()
-                        assert event.session_id == s3_id
+                        assert q_s3.get_nowait().session_id == s3_id
+                        assert not q_t3.empty(), "Concurrent token T3 never received revocation"
+                        assert q_t3.get_nowait().token_id == t3_id
                 finally:
-                    for sub_ctx, _ in q_s3_holder:
+                    for sub_ctx, _ in (*q_s3_holder, *q_t3_holder):
                         await sub_ctx.__aexit__(None, None, None)
 
     async def test_password_change_wrong_current_password_counts_in_account_bucket_l8(
@@ -2315,6 +2435,62 @@ class TestPasswordAndTokenRoutes:
                     headers=_csrf(Cookie=auth_cookie),
                 )
                 assert r_ok.status_code == 204
+
+    async def test_password_change_throttle_slot_release_and_rollback_on_422_and_503(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L3: PUT /auth/password rolls back throttle on 422/503 and releases on 204 success."""
+        import silvasonic.api.auth.credentials as creds_mod
+        from silvasonic.apikit.problems import ApiError
+
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            _, alice_pw = await _add_user(
+                env.writers, username="alice", role="viewer", now=clock.utc()
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                _, sess_tok, _ = await _login_client(client, username="alice", password=alice_pw)
+                client.cookies.clear()
+                cookie_hdr = f"{HTTP_SESSION_COOKIE_NAME}={sess_tok}"
+
+                # 1. Policy-rejected new password (422) rolls back the throttle slot.
+                r_422 = await client.put(
+                    f"{PREFIX}/auth/password",
+                    json={"current_password": alice_pw, "new_password": "password1234"},
+                    headers=_csrf(Cookie=cookie_hdr),
+                )
+                assert (r_422.status_code, r_422.json()["code"]) == (422, "validation_failed")
+                async with env.writers() as db:
+                    assert (await db.execute(select(AuthThrottle))).scalars().all() == []
+
+                # 2. 503 auth_busy during Argon2id rolls back the throttle slot.
+                orig_verify = creds_mod.verify_password
+
+                async def _busy_verify(_stored: str, _candidate: str) -> bool:
+                    raise ApiError(503, "auth_busy", "Busy", headers={"Retry-After": "2"})
+
+                monkeypatch.setattr(creds_mod, "verify_password", _busy_verify)
+                r_503 = await client.put(
+                    f"{PREFIX}/auth/password",
+                    json={"current_password": alice_pw, "new_password": _make_password("next")},
+                    headers=_csrf(Cookie=cookie_hdr),
+                )
+                assert (r_503.status_code, r_503.json()["code"]) == (503, "auth_busy")
+                async with env.writers() as db:
+                    assert (await db.execute(select(AuthThrottle))).scalars().all() == []
+
+                # 3. Valid password change (204) releases the throttle slot cleanly.
+                monkeypatch.setattr(creds_mod, "verify_password", orig_verify)
+                r_204 = await client.put(
+                    f"{PREFIX}/auth/password",
+                    json={"current_password": alice_pw, "new_password": _make_password("done")},
+                    headers=_csrf(Cookie=cookie_hdr),
+                )
+                assert r_204.status_code == 204
+                async with env.writers() as db:
+                    assert (await db.execute(select(AuthThrottle))).scalars().all() == []
 
     async def test_tokens_create_list_scopes_owner_id_and_revoke(self, tmp_path: Path) -> None:
         """Tokens enforce role ceiling, B1-F12 scopes, owner_id, and 403/404 revocation rules."""
@@ -2532,6 +2708,50 @@ class TestPasswordAndTokenRoutes:
                 )
                 assert after_me.json()["items"] == []
 
+                # L3: revoked tokens are also excluded from GET /auth/tokens?owner=all.
+                after_all = await client.get(
+                    f"{PREFIX}/auth/tokens",
+                    params={"owner": "all"},
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={admin_sess}"},
+                )
+                assert after_all.status_code == 200
+                assert {t["id"] for t in after_all.json()["items"]} == {
+                    adm_tok_data["id"],
+                    station_tok["id"],
+                }
+
+            # L3: assert exact audit rows for token create, revoke, and station-token 403 denial.
+            async with env.writers() as db:
+                audits = (await db.execute(select(AuditLog))).scalars().all()
+            created_targets = {r.target_id: r for r in audits if r.action == "auth.token_created"}
+            assert set(created_targets) == {
+                op_full_data["id"],
+                op_ro_data["id"],
+                adm_tok_data["id"],
+            }
+            ro_changes = created_targets[op_ro_data["id"]].changes
+            assert ro_changes is not None
+            assert ro_changes["scopes"] == ["read"]
+            assert all(r.outcome == "success" for r in created_targets.values())
+
+            revoked_targets = {r.target_id: r for r in audits if r.action == "auth.token_revoked"}
+            assert set(revoked_targets) == {op_ro_data["id"], op_full_data["id"]}
+            assert revoked_targets[op_full_data["id"]].actor_id == str(admin.id)
+            assert all(r.outcome == "success" for r in revoked_targets.values())
+
+            station_delete_target = f"DELETE {PREFIX}/auth/tokens/{station_tok['id']}"
+            station_denials = [
+                r
+                for r in audits
+                if r.action == AUDIT_ACTION_DENIED and r.target_id == station_delete_target
+            ]
+            assert len(station_denials) == 2
+            assert all(
+                r.outcome == "denied"
+                and r.changes == {"reason": "forbidden", "target_owner_type": "station"}
+                for r in station_denials
+            )
+
     async def test_token_create_reverifies_session_and_user_under_write_lock(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2595,6 +2815,34 @@ class TestPasswordAndTokenRoutes:
                     headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s2_tok}"),
                 )
                 assert (r_demoted.status_code, r_demoted.json()["code"]) == (403, "forbidden")
+
+                # Case C (L3): Session expires after resolve_principal, before write lock -> 401.
+                monkeypatch.setattr(auth_route, "write", orig_write)
+                r_s3, s3_tok, _ = await _login_client(client, username="admin", password=admin_pw)
+                s3_id = uuid.UUID(r_s3.json()["id"])
+                client.cookies.clear()
+
+                @contextlib.asynccontextmanager
+                async def _expire_before_write(
+                    factory: async_sessionmaker[AsyncSession],
+                ) -> AsyncGenerator[AsyncSession]:
+                    async with orig_write(factory) as pre_db:
+                        row = await pre_db.get(AuthSession, s3_id)
+                        assert row is not None
+                        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+                    async with orig_write(factory) as db:
+                        yield db
+
+                monkeypatch.setattr(auth_route, "write", _expire_before_write)
+                r_expired = await client.post(
+                    f"{PREFIX}/auth/tokens",
+                    json={"name": "race-expired", "role": "viewer"},
+                    headers=_csrf(Cookie=f"{HTTP_SESSION_COOKIE_NAME}={s3_tok}"),
+                )
+                assert (r_expired.status_code, r_expired.json()["code"]) == (
+                    401,
+                    "unauthenticated",
+                )
 
             async with env.writers() as db:
                 assert (await db.execute(select(ApiToken))).scalars().all() == []
@@ -2836,13 +3084,14 @@ class TestRefusalAuditVocabularyAndInfoUnchanged:
 
             declared_all = refusal_actions | operational_actions
             observed_actions = {r.action for r in all_rows}
-            assert observed_actions <= declared_all, (
-                f"Undeclared audit actions written: {observed_actions - declared_all}"
+            expected_exercised = declared_all - {"setup.failed"}
+            assert observed_actions == expected_exercised, (
+                f"Expected exact audit actions {sorted(expected_exercised)}, "
+                f"observed {sorted(observed_actions)}"
             )
-            assert AUDIT_ACTION_DENIED in observed_actions
-            assert {"auth.setup_failed", "auth.login_failed", "auth.password_change_failed"} <= (
-                observed_actions
-            )
+            denied_targets = {r.target_id for r in all_rows if r.action == AUDIT_ACTION_DENIED}
+            assert f"GET {PREFIX}/auth/session" in denied_targets
+            assert f"DELETE {PREFIX}/auth/tokens/{station_id}" in denied_targets
 
             for row in all_rows:
                 if row.outcome in ("failed", "denied"):
