@@ -36,6 +36,7 @@ _PLAYBOOK_PATH = _REPO_ROOT / "deploy" / "prototype" / "station.yml"
 _HOST_SCRIPT_PATH = "/usr/local/sbin/silvasonic-wifi-watchdog.py"
 _HOST_SERVICE_PATH = "/etc/systemd/system/silvasonic-wifi-watchdog.service"
 _HOST_TIMER_PATH = "/etc/systemd/system/silvasonic-wifi-watchdog.timer"
+_HOST_RUNTIME_DIR = "/run/silvasonic-wifi-watchdog"
 
 _UUID_1 = "11111111-1111-4111-8111-111111111111"
 _UUID_2 = "22222222-2222-4222-8222-222222222222"
@@ -616,6 +617,89 @@ class TestWifiWatchdogDecisions:
         decision_two = mod.decide(two_profiles, initial, now=500.0)
         all_uuids = [uuid for action in decision_two.actions for uuid in action.profile_uuids]
         assert len(all_uuids) == len(set(all_uuids))
+
+    def test_missing_device_resets_outage_so_replug_starts_fresh_grace(
+        self, tmp_path: Path
+    ) -> None:
+        mod = _load_watchdog()
+        profiles = (mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),)
+        initial = mod.WatchdogState(
+            devices={
+                "wlan1": mod.DeviceState(
+                    first_seen_down=100.0,
+                    failed_attempts=2,
+                    next_attempt_at=500.0,
+                    last_success_at=50.0,
+                    reconnect_count=1,
+                )
+            }
+        )
+        # wlan1 disappears (unplugged) while wlan0 stays present.
+        unplugged_facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan0", "connected"),),
+            profiles=profiles,
+        )
+        d_unplugged = mod.decide(unplugged_facts, initial, now=200.0)
+        wlan1_state = d_unplugged.state.devices["wlan1"]
+        assert wlan1_state.first_seen_down is None
+        assert wlan1_state.failed_attempts == 0
+        assert wlan1_state.next_attempt_at is None
+        assert wlan1_state.reconnect_count == 1
+
+        # Replugging wlan1 at t=400 starts a fresh grace window instead of acting immediately.
+        replugged_facts = mod.NetworkFacts(
+            wifi_radio_enabled=True,
+            devices=(mod.WifiDevice("wlan1", "disconnected"),),
+            profiles=profiles,
+        )
+        d_replugged = mod.decide(replugged_facts, d_unplugged.state, now=400.0)
+        assert d_replugged.actions == ()
+        assert d_replugged.state.devices["wlan1"].first_seen_down == 400.0
+
+        # End-to-end: when the sole Wi-Fi adapter is unplugged (no_wifi_device),
+        # its stored outage state is also cleared so replug waits for grace.
+        state_file = tmp_path / "state.json"
+        fake_down = _FakeNmcli(
+            mod,
+            device_out="wlan0:wifi:disconnected\n",
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+        )
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake_down,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        fake_gone = _FakeNmcli(mod, device_out="eth0:ethernet:connected\n")
+        gone_logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake_gone,
+                clock=lambda: 200.0,
+                wall_clock=lambda: 1700000200.0,
+                emit=gone_logs.append,
+            )
+            == 0
+        )
+        assert len(gone_logs) == 1 and "no_wifi_device" in gone_logs[0]
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake_down,
+                clock=lambda: 400.0,
+                wall_clock=lambda: 1700000400.0,
+                emit=lambda _line: None,
+            )
+            == 0
+        )
+        assert not any("up" in cmd for cmd, _ in fake_down.calls)
 
     def test_backoff_schedule_2_4_8_16_30_30_min_and_never_gives_up(self) -> None:
         mod = _load_watchdog()
@@ -1307,6 +1391,7 @@ def _is_removal_action(task: dict[str, Any]) -> bool:
             _HOST_SCRIPT_PATH,
             _HOST_SERVICE_PATH,
             _HOST_TIMER_PATH,
+            _HOST_RUNTIME_DIR,
         }
     return False
 
@@ -1319,6 +1404,7 @@ def _simulate_watchdog_tasks(
     host_script_exists: bool = False,
     host_service_exists: bool = False,
     host_timer_exists: bool = False,
+    host_runtime_dir_exists: bool = False,
     timer_unit_changed: bool = False,
     timer_started_changed: bool = False,
 ) -> list[_EffectiveTask]:
@@ -1351,6 +1437,8 @@ def _simulate_watchdog_tasks(
                 exists = host_service_exists
             elif path == _HOST_TIMER_PATH:
                 exists = host_timer_exists
+            elif path == _HOST_RUNTIME_DIR:
+                exists = host_runtime_dir_exists
             else:
                 exists = False
             context[register] = {"changed": False, "stat": {"exists": exists}}
@@ -1366,6 +1454,7 @@ def _simulate_watchdog_tasks(
                     _HOST_SCRIPT_PATH: host_script_exists,
                     _HOST_SERVICE_PATH: host_service_exists,
                     _HOST_TIMER_PATH: host_timer_exists,
+                    _HOST_RUNTIME_DIR: host_runtime_dir_exists,
                 }
                 changed = exists_map.get(path, False)
             else:
@@ -1514,6 +1603,7 @@ class TestWifiWatchdogPlaybook:
             host_script_exists=True,
             host_service_exists=True,
             host_timer_exists=True,
+            host_runtime_dir_exists=True,
         )
         tasks = [item.task for item in ran]
         assert not [t for t in tasks if _is_install_action(t)]
@@ -1545,7 +1635,12 @@ class TestWifiWatchdogPlaybook:
             for t in tasks
             if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("state") == "absent"
         }
-        assert removed == {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+        assert removed == {
+            _HOST_SCRIPT_PATH,
+            _HOST_SERVICE_PATH,
+            _HOST_TIMER_PATH,
+            _HOST_RUNTIME_DIR,
+        }
 
         reloads = [
             t
@@ -1578,6 +1673,7 @@ class TestWifiWatchdogPlaybook:
             host_script_exists=True,
             host_service_exists=True,
             host_timer_exists=True,
+            host_runtime_dir_exists=True,
         )
         tasks = [item.task for item in ran_downgrade]
         assert not [t for t in tasks if _is_install_action(t)]
@@ -1586,7 +1682,12 @@ class TestWifiWatchdogPlaybook:
             for t in tasks
             if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("state") == "absent"
         }
-        assert removed == {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+        assert removed == {
+            _HOST_SCRIPT_PATH,
+            _HOST_SERVICE_PATH,
+            _HOST_TIMER_PATH,
+            _HOST_RUNTIME_DIR,
+        }
 
     def test_false_removes_orphaned_script_without_touching_missing_units(self) -> None:
         play = _load_station_play()
