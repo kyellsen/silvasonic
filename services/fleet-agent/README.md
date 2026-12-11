@@ -1,11 +1,11 @@
 # silvasonic-fleet-agent
 
-> **Status:** Partial (fleet stage 1; the roadmap assigns the version) · **Tier:** 1, optional (compose profile `fleet`) · **Instances:** Single · **Port:** 9300 (health, internal only)
+> **Status:** partial (fleet stage 1; native systemd support ready under ADR-0042) · **Tier:** 1, optional (`silvasonic-fleet-agent.service` / compose profile `fleet`) · **Instances:** Single · **Port:** none (native unit with `SILVASONIC_HEALTH_HTTP_ENABLED=false`; legacy container fallback `9300`)
 >
 > 📋 **User Stories:** n/a
 
-**AS-IS:** Reads the Station API once a minute (optionally authenticating with a read-only `Authorization: Bearer` token from `SILVASONIC_FLEET_STATION_TOKEN_PATH`, [ADR-0034 §5.2](../../docs/adr/0034-authentication-and-authorization.md)), wraps what it read into one status report and posts it to a fleet server with the fleet station token ([ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md)). Built and tested against the contract, and in the system tests with the Station API's image in front of a fleet server container (`tests/system/test_fleet_reporting.py`).
-**TO-BE:** See [§5 Configuration & Environment](#5-configuration--environment) for Stage 2 native unit wiring of `SILVASONIC_FLEET_STATION_TOKEN_PATH`. Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
+**AS-IS:** Reads the Station API once a minute (optionally authenticating with a read-only `Authorization: Bearer` token from `SILVASONIC_FLEET_STATION_TOKEN_PATH`, [ADR-0034 §5.2](../../docs/adr/0034-authentication-and-authorization.md)), wraps what it read into one status report and posts it to a fleet server with the fleet station token (`sft_…`, loaded from systemd `$CREDENTIALS_DIRECTORY/fleet-token` via `LoadCredential=fleet-token` or `SILVASONIC_FLEET_TOKEN`, [ADR-0047](../../docs/adr/0047-fleet-stage-1-status-reports.md), [ADR-0042 §2.4 & §2.10](../../docs/adr/0042-native-units-rust-first.md)). Supports native systemd operation with zero listening TCP ports (`SILVASONIC_HEALTH_HTTP_ENABLED=false`), no Redis (`SILVASONIC_REDIS_URL=""`), atomic `status.json` heartbeats with `version`, and `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`), while keeping container env defaults working under Ruling E-5.
+**TO-BE:** See [§5 Configuration & Environment](#5-configuration--environment) for Stage 2 native unit wiring (`silvasonic-fleet-agent.service` and `LoadCredential=fleet-token:<path>`). Stage 4 adopts explicit `protocol_version: 1` emission on `fleet-report` (ADR-0042 §5 Open Point 9). Plan and progress: [Milestone: Fleet Stage 1](../../docs/development/milestones/milestone_fleet_stage_1.md).
 
 ---
 
@@ -53,21 +53,25 @@
 
 ## 5. Configuration & Environment
 
-### Infrastructure (.env / Container Variables)
+### Infrastructure (Native systemd Credentials & Environment Variables)
 
-| Variable / Mount                       | Description                                                                 | Default / Example           |
+| Variable / Credential                  | Description                                                                 | Default / Example           |
 | -------------------------------------- | --------------------------------------------------------------------------- | --------------------------- |
-| `SILVASONIC_FLEET_URL`                 | Address of the fleet server. Without it `scripts/compose.py` leaves the profile `fleet` off and the service does not run | `https://fleet.example.org` |
-| `SILVASONIC_FLEET_TOKEN`               | The station token (`sft_…`), created on the fleet server. **A secret**: never logged, never shown in an error | — |
+| `LoadCredential=fleet-token` (`$CREDENTIALS_DIRECTORY/fleet-token`) | **Native systemd secret delivery (ADR-0042 §2.4, §2.10, Ruling E-4):** mode-`0600` file containing the fleet server station token (`sft_…`, trailing whitespace/newline stripped). Takes precedence over `SILVASONIC_FLEET_TOKEN` when present; unreadable or invalid credentials never fall back to the environment and never leak secret bytes, keeping the service alive in degraded state reporting the reason in `status.json` | `$CREDENTIALS_DIRECTORY/fleet-token` (bridged by unit `LoadCredential=fleet-token:<path>`) |
+| `SILVASONIC_FLEET_URL`                 | Address of the fleet server (`/etc/silvasonic/fleet.env` on native stations; without it in compose, `scripts/compose.py` leaves profile `fleet` off) | `https://fleet.example.org` |
+| `SILVASONIC_FLEET_TOKEN`               | Fallback environment variable for the fleet server station token (`sft_…`) used by container tests and local dev under Ruling E-5 (never stored in `/etc/silvasonic/station.env`). **A secret**: never logged, never shown in an error | — |
 | `SILVASONIC_FLEET_REPORT_INTERVAL_S`   | Seconds between reports, ±10 % jitter; at least 60                          | `60`                        |
 | `SILVASONIC_FLEET_ALLOW_HTTP`          | Accept `http://` for a server in the station's own network: a loopback or private address, `localhost`, or a name without a dot: a home machine in the LAN, or a desk test | `false` |
-| `SILVASONIC_FLEET_STATION_API_URL`     | The Station API as this container reaches it (pinned in `compose.yml`)      | `http://api:8000`           |
-| `SILVASONIC_FLEET_STATION_TOKEN_PATH`  | Path to the station-owned read-only Station API token file (`sst_…`, [ADR-0034 §5.2](../../docs/adr/0034-authentication-and-authorization.md)). Empty or whitespace-only values are treated as unset, and the agent omits `Authorization`. Because the path is a setting, the Stage 2 native unit can point it at its own runtime path | Unset (`None`; e.g. `/run/silvasonic/api/fleet-agent.token`) |
-| `SILVASONIC_FLEET_AGENT_PORT`          | Port of the health endpoint (pinned in `compose.yml`)                       | `9300`                      |
-| `SILVASONIC_REDIS_URL`                 | Redis for the heartbeat                                                     | `redis://redis:6379/0`      |
+| `SILVASONIC_FLEET_STATION_API_URL`     | Station API base URL. Native systemd units poll loopback `http://127.0.0.1:8000` (with outbound proxy env ignored); container default remains `http://api:8000` until cut-over (Ruling E-5) | `http://api:8000` (native unit: `http://127.0.0.1:8000`) |
+| `SILVASONIC_FLEET_STATION_TOKEN_PATH`  | Path to the station-owned read-only Station API `viewer` token file (`sst_…`, [ADR-0034 §5.2](../../docs/adr/0034-authentication-and-authorization.md)) written and atomically rotated by `services/api` at `SILVASONIC_API_FLEET_TOKEN_PATH` (mode `0600`, trailing `\n`). Empty or whitespace-only values are treated as unset, and the agent omits `Authorization` | Unset (`None`; e.g. `/run/silvasonic/api/fleet-agent.token`) |
+| `SILVASONIC_HEALTH_HTTP_ENABLED`       | Set `false` on native systemd units so `fleet-agent` binds **zero** listening TCP ports and reports health exclusively via `status.json` and `sd_notify` (`Type=notify`, `WatchdogSec=120s`) | `true` (native unit: `false`) |
+| `SILVASONIC_FLEET_AGENT_PORT`          | Legacy HTTP `/healthy` port (used only while `SILVASONIC_HEALTH_HTTP_ENABLED=true`) | `9300`                      |
+| `SILVASONIC_REDIS_URL`                 | Redis for legacy heartbeats; set to `""` on native systemd units to disable Redis completely | `redis://localhost:6379/0` (native unit: `""`) |
+| `SILVASONIC_RUNTIME_PATH`              | Runtime directory holding atomic `/run/silvasonic/fleet-agent/status.json`  | `/run/silvasonic`           |
+| `SILVASONIC_RELEASE_VERSION`           | Optional canonical release identifier (`<version>+<short_sha>`) emitted as top-level `version` in `status.json` | Unset (`None`) |
 
-**AS-IS:** No volumes are mounted in `compose.yml` yet, and `SILVASONIC_FLEET_STATION_TOKEN_PATH` defaults to unset so existing unauthenticated stacks stay green. The container gets the variables named in `compose.yml` and no others, so the station's keys and passwords stay out of the one service that connects to the internet.
-**TO-BE:** Once Station API authentication is enforced with Stage 2 native units, the Station API issues and atomically rotates its station-owned `viewer` token file on every start and the fleet-agent unit points `SILVASONIC_FLEET_STATION_TOKEN_PATH` at it read-only (ADR-0034 §5.2).
+**AS-IS:** Both secret-file readers (`$CREDENTIALS_DIRECTORY/fleet-token` for the fleet server `sft_…` token in `settings.py`, and `SILVASONIC_FLEET_STATION_TOKEN_PATH` for the local Station API `sst_…` token in `collect.py`) accept the mode-`0600`, single-line + trailing-`\n` file format produced by the API's secret writer (`services/api/src/silvasonic/api/auth/tokens.py`), while keeping prefixes strictly separated (`sft_` for the fleet server vs `sst_` for the local Station API so a local API token is never accepted as a fleet server credential). Container defaults (`SILVASONIC_FLEET_TOKEN`, `http://api:8000`, HTTP health on `9300`) remain active under Ruling E-5 until cut-over.
+**TO-BE:** On a native station (ADR-0042 §2.4, §2.10), `silvasonic-fleet-agent.service` runs as `User=silvasonic` with `Type=notify`, `WatchdogSec=120s` (turn timeout `50 s` stays safely below the `60 s` liveness window), `SILVASONIC_HEALTH_HTTP_ENABLED=false`, `SILVASONIC_REDIS_URL=""`, and `SILVASONIC_FLEET_STATION_API_URL=http://127.0.0.1:8000`. The unit's `LoadCredential=fleet-token:<path>` bridges the root-only `0600` fleet-server token file (`sft_…`, e.g. `/etc/silvasonic/fleet-token`) into `$CREDENTIALS_DIRECTORY/fleet-token` without putting secrets in `/etc/silvasonic/station.env` or `/etc/silvasonic/fleet.env`; separately, for local Station API authentication, the Station API writes its rotating `sst_…` viewer token to `SILVASONIC_API_FLEET_TOKEN_PATH` (e.g. `/run/silvasonic/api/fleet-agent.token`) and the unit points `SILVASONIC_FLEET_STATION_TOKEN_PATH` at that path so `Collector` picks up atomic rotations on HTTP `401` (whereas `LoadCredential=` snapshots a static file once at unit start).
 
 ### Application Settings (Dynamic)
 
