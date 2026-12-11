@@ -848,6 +848,7 @@ class TestWifiWatchdogDecisions:
             json.dumps({"version": 1, "devices": {"wlan0": {"first_seen_down": "yesterday"}}}),
             '{"version": 1, "devices": {"wlan0": {"first_seen_down": NaN}}}',
             '{"version": 1, "devices": {"wlan0": {"first_seen_down": ' + "9" * 400 + "}}}",
+            pytest.param("[" * 100000 + "]" * 100000, id="deeply_nested"),
         ],
     )
     def test_corrupt_state_file_starts_fresh(self, tmp_path: Path, corrupt_payload: str) -> None:
@@ -874,6 +875,31 @@ class TestWifiWatchdogDecisions:
         repaired = json.loads(state_file.read_text(encoding="utf-8"))
         assert repaired["devices"]["wlan0"]["first_seen_down"] == 900.0
         assert repaired["devices"]["wlan0"]["failed_attempts"] == 0
+
+    def test_unwritable_state_file_exits_zero_without_traceback(self, tmp_path: Path) -> None:
+        mod = _load_watchdog()
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("file", encoding="utf-8")
+        unwritable = blocker / "state.json"
+
+        assert mod.save_state(unwritable, mod.WatchdogState()) is False
+
+        fake = _FakeNmcli(
+            mod,
+            device_out="wlan0:wifi:disconnected\n",
+            connections_out=f"Birch:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+        )
+        logs: list[str] = []
+        rc = mod.run_tick(
+            unwritable,
+            nmcli_runner=fake,
+            clock=lambda: 100.0,
+            wall_clock=lambda: 1700000100.0,
+            emit=logs.append,
+        )
+        assert rc == 0
+        assert any("event=state_write_error" in line for line in logs)
 
     def test_expected_conditions_exit_zero_with_one_line(self, tmp_path: Path) -> None:
         mod = _load_watchdog()
@@ -1488,6 +1514,8 @@ class TestWifiWatchdogDecisions:
             timeout: float,
             check: bool,
             env: dict[str, str],
+            encoding: str | None = None,
+            errors: str | None = None,
         ) -> subprocess.CompletedProcess[str]:
             recorded["cmd"] = cmd
             recorded["capture_output"] = capture_output
@@ -1495,6 +1523,8 @@ class TestWifiWatchdogDecisions:
             recorded["timeout"] = timeout
             recorded["check"] = check
             recorded["env"] = env
+            recorded["encoding"] = encoding
+            recorded["errors"] = errors
             return subprocess.CompletedProcess(cmd, 0, "enabled:enabled\n", "")
 
         monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
@@ -1507,6 +1537,23 @@ class TestWifiWatchdogDecisions:
         assert recorded["check"] is False
         assert recorded["env"]["LC_ALL"] == "C"
         assert recorded["env"]["LANG"] == "C"
+        assert recorded["encoding"] == "utf-8"
+        assert recorded["errors"] == "replace"
+
+    def test_run_nmcli_replaces_non_utf8_output(self) -> None:
+        mod = _load_watchdog()
+        result = mod.run_nmcli(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'ok\\xff\\n'); "
+                "sys.stderr.buffer.write(b'err\\xfe\\n')",
+            ],
+            5.0,
+        )
+        assert result.returncode == 0
+        assert result.stdout == "ok\ufffd\n"
+        assert result.stderr == "err\ufffd\n"
 
     def test_main_exits_zero_and_run_tick_defaults_to_monotonic_clock(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
