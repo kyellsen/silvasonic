@@ -4011,10 +4011,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#candidate-tag-stage-2" class="md-nav__link">
+  <a href="#candidate-tag-stage-2-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Candidate Tag (Stage 2)
+        Candidate Tag (Stage 2) (AS-IS)
       
     </span>
   </a>
@@ -4669,10 +4669,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#candidate-tag-stage-2" class="md-nav__link">
+  <a href="#candidate-tag-stage-2-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Candidate Tag (Stage 2)
+        Candidate Tag (Stage 2) (AS-IS)
       
     </span>
   </a>
@@ -4760,7 +4760,7 @@
 <td><strong>Stage 2</strong></td>
 <td>Own continuous-operation Pis</td>
 <td>Green <code>main</code> commit tagged <code>vX.Y.Z-rc.1</code> (future: <code>beta</code> channel)</td>
-<td>PR + green CI (<code>Full Pipeline (ci)</code> + <code>Station app (web gate)</code>), then station run (§4)</td>
+<td>PR + green <strong>full</strong> CI on the candidate tag (<code>Full Pipeline (ci)</code> + <code>Station app (web gate)</code>), then station run (§4)</td>
 </tr>
 <tr>
 <td><strong>Stage 3</strong></td>
@@ -4904,7 +4904,7 @@ This is strongly recommended but not enforced by <code>just ci</code>.</p>
 <p>Wait until the PR is merged into <code>main</code> and the post-merge checks on <code>origin/main</code> are green, then fetch <code>main</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>git<span class="w"> </span>fetch<span class="w"> </span>origin<span class="w"> </span>main
 </code></pre></div>
-<h3 id="candidate-tag-stage-2">Candidate Tag (Stage 2)<a class="headerlink" href="#candidate-tag-stage-2" title="Permanent link">&para;</a></h3>
+<h3 id="candidate-tag-stage-2-as-is">Candidate Tag (Stage 2) (AS-IS)<a class="headerlink" href="#candidate-tag-stage-2-as-is" title="Permanent link">&para;</a></h3>
 <p>Tag the green release commit on <code>origin/main</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>git<span class="w"> </span>tag<span class="w"> </span>-a<span class="w"> </span>vX.Y.Z-rc.1<span class="w"> </span>-m<span class="w"> </span><span class="s2">"vX.Y.Z-rc.1 — Milestone-Name, release candidate"</span><span class="w"> </span>origin/main
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>git<span class="w"> </span>push<span class="w"> </span>origin<span class="w"> </span>vX.Y.Z-rc.1
@@ -4912,6 +4912,13 @@ This is strongly recommended but not enforced by <code>just ci</code>.</p>
 <blockquote>
 <p><strong>Important:</strong> Always use <strong>annotated tags</strong> (<code>-a</code>), never lightweight tags. Annotated tags include author, date, and message.</p>
 </blockquote>
+<p>Pushing a <code>v*</code> tag triggers the <code>full</code> tier of <code>Full Pipeline (ci)</code> on GitHub
+Actions unconditionally (never downgraded by <code>local-ci</code> and never cancelled by
+a push). <strong>The full pipeline's proof for a release is that green GitHub Actions
+run on the candidate tag — a local attestation (<code>just attest</code> / <code>local-ci</code>)
+does not replace it.</strong> Wait for the candidate tag's full <code>Full Pipeline (ci)</code>
+and <code>Station app (web gate)</code> runs on GitHub to pass before starting the Stage 2
+station run or tagging the final release.</p>
 <hr />
 <h2 id="4-station-run-final-tag-stage-3">4. Station Run &amp; Final Tag (Stage 3)<a class="headerlink" href="#4-station-run-final-tag-stage-3" title="Permanent link">&para;</a></h2>
 <p>The candidate is rolled out to a station with real microphones, by its tag, and runs there for at least two hours beside running Recorders. It passes when:</p>

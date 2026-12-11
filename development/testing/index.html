@@ -4134,6 +4134,51 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="6. ci Pipeline Stages">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#github-actions-ci-tiers-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GitHub Actions CI Tiers (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="GitHub Actions CI Tiers (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#local-attestation-just-attest" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Local Attestation (just attest)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#trust-model-neutral-proof" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Trust Model &amp; Neutral Proof
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -5058,6 +5103,51 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="6. ci Pipeline Stages">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#github-actions-ci-tiers-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GitHub Actions CI Tiers (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="GitHub Actions CI Tiers (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#local-attestation-just-attest" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Local Attestation (just attest)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#trust-model-neutral-proof" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Trust Model &amp; Neutral Proof
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -5342,10 +5432,12 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>just<span class="w"> </span>ci<span class="w">              </span><span class="c1"># Full CI pipeline (&gt; 4m):</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Lint → Type → Web → Unit → Int</span>
 <a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">                     </span><span class="c1">#   → Containerfile → Build → Recorder Image → System → Smoke → E2E</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>just<span class="w"> </span>attest<span class="w">          </span><span class="c1"># Run `just ci` on a clean tree and post the `local-ci` commit status</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>just<span class="w"> </span>attest<span class="w"> </span>--dry-run<span class="w">  </span><span class="c1"># Same full run, prints the `gh api` call without posting</span>
 </code></pre></div>
 <blockquote>
 <p>[!NOTE]
-The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check --static</code>, and — only when files under <code>web/</code> are staged — Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (<code>just check</code>, ~25 s, Podman-free, on branch pushes; skips tag-only pushes <code>refs/tags/...</code>). GitHub Actions enforces the full integration, system, smoke, and E2E suites on every PR before auto-merge. <code>just check</code> (<code>just c</code>), <code>just verify</code> (<code>just v</code>), and <code>just ci</code> keep their full test suites.</p>
+The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check --static</code>, and — only when files under <code>web/</code> are staged — Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (<code>just check</code>, ~25 s, Podman-free, on branch pushes; skips tag-only pushes <code>refs/tags/...</code>). On GitHub Actions, <code>Full Pipeline (ci)</code> runs in three tiers (<code>docs</code>, <code>fast</code>, or <code>full</code>; see <em>GitHub Actions CI Tiers</em> below) while <code>just check</code> (<code>just c</code>), <code>just verify</code> (<code>just v</code>), and <code>just ci</code> keep their full local suites.</p>
 </blockquote>
 <h3 id="when-to-run-what">When to Run What<a class="headerlink" href="#when-to-run-what" title="Permanent link">&para;</a></h3>
 <table>
@@ -5380,7 +5472,12 @@ The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code
 <tr>
 <td>Verify Full CI</td>
 <td><code>just ci</code></td>
-<td>Full 12-stage pipeline incl. build</td>
+<td>Full pipeline incl. build</td>
+</tr>
+<tr>
+<td>Attest PR head locally</td>
+<td><code>just attest</code></td>
+<td>Clean-tree <code>just ci</code> + <code>local-ci</code> commit status</td>
 </tr>
 <tr>
 <td>Before release</td>
@@ -5727,6 +5824,99 @@ container's live address, and from the gateway container both the container's
 <code>/etc/hosts</code> entry (<code>getent hosts api</code>) and one direct query against the
 network's name service using whichever DNS tool the image carries (or a note
 when none is present).</p>
+<h3 id="github-actions-ci-tiers-as-is">GitHub Actions CI Tiers (AS-IS)<a class="headerlink" href="#github-actions-ci-tiers-as-is" title="Permanent link">&para;</a></h3>
+<p>In <code>.github/workflows/ci.yml</code>, the required job <code>Full Pipeline (ci)</code> keeps its
+name for branch ruleset compatibility and runs in one of three tiers chosen by
+<code>scripts/ci_tier.py</code> before any heavy runner setup runs. The required job
+<code>Station app (web gate)</code> is unchanged (it runs on every non-docs-only run).</p>
+<ul>
+<li><strong><code>docs</code></strong> — docs-only pull request: <code>just check --static</code> and strict MkDocs
+  build (<code>mkdocs build --strict</code>).</li>
+<li><strong><code>fast</code></strong> — static stages and unit suite (<code>just check</code>): no Podman setup, no
+  container image pulls, no Playwright browser image, and no container builds.</li>
+<li><strong><code>full</code></strong> — full pipeline (<code>just ci</code>), with every stage in the same order as
+  locally.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Event</th>
+<th>Tier</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>schedule</code> (nightly at 02:30 UTC on <code>main</code>), <code>workflow_dispatch</code>, push of a tag <code>v*</code></td>
+<td><code>full</code>, always</td>
+</tr>
+<tr>
+<td><code>pull_request</code>, docs-only</td>
+<td><code>docs</code></td>
+</tr>
+<tr>
+<td><code>pull_request</code>, head commit carries a newest <code>local-ci</code> commit status of <code>success</code></td>
+<td><code>fast</code></td>
+</tr>
+<tr>
+<td><code>pull_request</code>, otherwise</td>
+<td><code>full</code></td>
+</tr>
+<tr>
+<td><code>push</code> to <code>main</code></td>
+<td><code>fast</code> (the nightly <code>schedule</code> run is the full one)</td>
+</tr>
+</tbody>
+</table>
+<h4 id="local-attestation-just-attest">Local Attestation (<code>just attest</code>)<a class="headerlink" href="#local-attestation-just-attest" title="Permanent link">&para;</a></h4>
+<p>A maintainer can run and attest the full pipeline for the current commit with
+<code>just attest</code> (<code>scripts/attest.py</code>). It always executes the pipeline itself and
+ignores any earlier run:</p>
+<ol>
+<li>Refuses any working tree with uncommitted or untracked-unignored changes.</li>
+<li>Records <code>HEAD</code> and resolves <code>owner/repo</code> from the <code>origin</code> remote.</li>
+<li>Runs the full pipeline (<code>scripts/ci.py</code>, identically to <code>just ci</code>).</li>
+<li>Only when the pipeline exits <code>0</code>, <code>HEAD</code> is still the same commit, and the
+   working tree is still clean, posts the commit status <code>local-ci</code> = <code>success</code>
+   for that SHA via <code>gh api</code> (<code>repos/{owner}/{repo}/statuses/{sha}</code>) with
+   description <code>full pipeline green locally in &lt;mm:ss&gt;</code> (free of host name,
+   user name, or local paths). On failure, nothing is posted and the pipeline's
+   exit code is preserved.</li>
+</ol>
+<p><code>just attest --dry-run</code> runs the full pipeline with the same guards and prints
+the <code>gh api</code> command without posting.</p>
+<p><strong>Order of steps to get the <code>fast</code> tier:</strong> GitHub accepts a commit status only
+for a commit that is already on the remote, and <code>scripts/ci_tier.py</code> reads
+statuses once when the workflow run starts (posting a status does not trigger a
+run):</p>
+<ul>
+<li><strong>Before opening a PR:</strong> push the branch (<code>git push -u origin &lt;branch&gt;</code>), run
+  <code>just attest</code>, then open the PR (<code>just pr</code>). Running <code>just attest</code> before
+  pushing runs the whole pipeline locally and then fails when <code>gh api</code> posts to
+  an unknown commit; running <code>just pr</code> first starts an unattested <code>full</code> run.</li>
+<li><strong>On an already open PR:</strong> push the commit, run <code>just attest</code>, and if an
+  unattested <code>Full Pipeline (ci)</code> run is already in progress on GitHub, cancel
+  it first and then re-run the workflow.</li>
+</ul>
+<h4 id="trust-model-neutral-proof">Trust Model &amp; Neutral Proof<a class="headerlink" href="#trust-model-neutral-proof" title="Permanent link">&para;</a></h4>
+<ul>
+<li><strong>Why the attestation is trustworthy for fork PRs:</strong> GitHub commit statuses
+  can only be created by an account with write access to this repository, so a
+  pull request cannot forge <code>local-ci</code> (no attestation file in the tree, label,
+  or PR title/body is consulted). The workflow reads statuses for
+  <code>github.event.pull_request.head.sha</code> with the job's own token
+  (<code>statuses: read</code>, nothing wider). The newest <code>local-ci</code> status by timestamp
+  decides, so a later <code>failure</code> or <code>error</code> withdraws an earlier <code>success</code>; any
+  malformed payload or error while reading statuses falls back to <code>full</code>. As in
+  every <code>pull_request</code> run, <code>.github/workflows/ci.yml</code>, <code>scripts/ci_tier.py</code>,
+  and the tests themselves are checked out from the pull request's merge
+  commit, so code review must still inspect edits to <code>.github/</code> and <code>scripts/</code>.</li>
+<li><strong>Neutral test bench on GitHub:</strong> Local attestation covers the PR's head
+  commit (while the <code>fast</code> tier tests the merge commit), so an integration,
+  system, or E2E clash with a newer <code>main</code> is caught by the nightly run. Local
+  attestation only speeds up pull requests from maintainers: the nightly
+  <code>schedule</code> run on <code>main</code> (02:30 UTC) and every release tag (<code>v*</code>) always
+  execute the <code>full</code> tier on GitHub's runners and are never cancelled by pushes.</li>
+</ul>
 <hr />
 <h2 id="7-test-infrastructure">7. Test Infrastructure<a class="headerlink" href="#7-test-infrastructure" title="Permanent link">&para;</a></h2>
 <table>

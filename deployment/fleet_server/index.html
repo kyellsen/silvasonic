@@ -1597,10 +1597,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#on-a-home-machine-the-console-from-the-tailnet" class="md-nav__link">
+  <a href="#stage-1-layout-public-station-paths-and-tailnet-only-console" class="md-nav__link">
     <span class="md-ellipsis">
       
-        On a home machine: the Console from the tailnet
+        Stage-1 layout: public station paths and tailnet-only Console
       
     </span>
   </a>
@@ -1631,6 +1631,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="3. What each station needs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#operator-steps-on-the-station-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Operator steps on the station (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -4548,10 +4565,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#on-a-home-machine-the-console-from-the-tailnet" class="md-nav__link">
+  <a href="#stage-1-layout-public-station-paths-and-tailnet-only-console" class="md-nav__link">
     <span class="md-ellipsis">
       
-        On a home machine: the Console from the tailnet
+        Stage-1 layout: public station paths and tailnet-only Console
       
     </span>
   </a>
@@ -4582,6 +4599,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="3. What each station needs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#operator-steps-on-the-station-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Operator steps on the station (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -4618,13 +4652,13 @@
 
 <h1 id="fleet-server-deployment">Fleet Server Deployment<a class="headerlink" href="#fleet-server-deployment" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> TO-BE — the requirements of fleet stage 1 (<a href="../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>, accepted on 2026-12-06: the server on <code>brain</code>, the Console from the tailnet only). <strong>AS-IS:</strong> the server exists as a Python package with the token command of §1 and the two listeners of §2 (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md"><code>services/fleet</code></a>). The Fleet-Agent and the compose profile <code>fleet</code> exist (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md"><code>services/fleet-agent</code></a>). The image and <code>deploy/fleet/</code> exist and were tried in a clone on the workstation: x86-64 and arm64 (under emulation), the proxy's routes and login, two reporting stations, a move between the two. Not yet on a VM or on <code>brain</code>. The image carries the static build of <code>web/</code> and serves it on the second listener; the app knows it faces a fleet server and opens with the list of stations; a station's own view and the station tokens are not built yet.</p>
+<p><strong>Status:</strong> <strong>AS-IS (built &amp; decided):</strong> Fleet stage 1 is decided for a small VM under <code>fleet.silvasonic.de</code> (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>). The server package (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md"><code>services/fleet</code></a>), the Fleet-Agent and compose profile <code>fleet</code> (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md"><code>services/fleet-agent</code></a>), the image (carrying the static Console build with station list, detail view and per-station token management) and <code>deploy/fleet/</code> exist and were tried in a clone on the workstation (x86-64 and arm64 under emulation, two reporting stations, move between the two). <strong>TO-BE (not yet tried live):</strong> <code>.github/workflows/fleet-image.yml</code> has not run yet (no image published to GHCR yet); the template has not yet run on a VM or on <code>brain</code>; the <code>tailscale serve</code> recipe has not yet been tried on a tailnet; and the live VM rollout (provisioned in the VM's own infrastructure repository) and stage-1 desk/acceptance check (§4) are open.</p>
 </blockquote>
-<p>The <a href="../../services/fleet/">fleet server</a> runs on a machine of its own, not on a station: probably a VM (x86-64), or a home machine that runs day and night, such as <code>brain</code> (arm64), in the words of <a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>. This repository delivers the image, a template to run it and the list below. The machine, its name, its certificate and its secrets belong to whoever operates it and are set up from that machine's own infrastructure repository, which fetches the image and the template from here; this repository writes into none of them.</p>
+<p>The <a href="../../services/fleet/">fleet server</a> runs on a machine of its own, not on a station: in stage 1 on a small cloud VM under <code>fleet.silvasonic.de</code>, and the same template also fits a home machine that runs day and night such as <code>brain</code> (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>). This repository delivers the image, a template to run it and the list below. The VM, its Caddy and Tailscale setup, its certificate and its secrets belong to the VM's own infrastructure repository, which fetches the image and the template from here; this repository writes into none of them.</p>
 <h2 id="1-what-this-repository-delivers">1. What this repository delivers<a class="headerlink" href="#1-what-this-repository-delivers" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>The image</strong> <code>localhost/silvasonic_fleet</code>, built from <code>services/fleet/Containerfile</code> for x86-64 and arm64: the Fleet API, later with the static Console in it. Until CI publishes images (v0.14.0), it is built from a tagged checkout of this repository, on the machine or for it (<code>podman build --platform linux/arm64</code>). <strong>TO-BE:</strong> the draft workflow <code>.github/workflows/fleet-image.yml</code>, started by hand with a release's version, builds the image of that tag on an x86-64 and an arm64 runner, checks that it answers health, and publishes it as <code>ghcr.io/&lt;owner&gt;/silvasonic-fleet:&lt;version&gt;</code> for both; a machine then pulls it by that tag. It has never run: whether the image is public is Kyell's decision (ADR-0047 §4).</li>
-<li><strong>The template</strong> <a href="https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet"><code>deploy/fleet/</code></a>: <code>compose.yml</code> with the server and, under the profile <code>proxy</code>, a stock Caddy; the <code>Caddyfile</code>; <code>.env.example</code>; and <code>silvasonic-fleet.container</code>, the same server as a reference Quadlet unit for a machine that runs its containers that way. Every container uses the host's network, so the listener for reading and administration stays on the machine's loopback.</li>
+<li><strong>The image</strong> <code>ghcr.io/&lt;owner&gt;/silvasonic-fleet:&lt;version&gt;</code> (x86-64 and arm64), built from <code>services/fleet/Containerfile</code> (Fleet API and the static build of <code>web/</code>): by the 2026-12-11 decision (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>), published as a public GHCR package by running <code>.github/workflows/fleet-image.yml</code> by hand for a release tag (<code>v&lt;version&gt;</code>), which builds on native x86-64 and arm64 runners, smoke-tests <code>/api/v1/health</code>, and pushes a multi-arch manifest list. <strong>TO-BE:</strong> the workflow has never run yet (its header still marks it manual/draft); until a release tag is published, local trials build <code>localhost/silvasonic_fleet:latest</code> from a tagged checkout (<code>podman build -f services/fleet/Containerfile</code>). Pin a release tag in deployment rather than <code>:latest</code>.</li>
+<li><strong>The template</strong> <a href="https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet"><code>deploy/fleet/</code></a>: <code>compose.yml</code> with the server and, under the profile <code>proxy</code>, a stock Caddy; the stations-only <code>Caddyfile</code>; <code>.env.example</code>; and <code>silvasonic-fleet.container</code>, the same server as a reference Quadlet unit for a machine that runs its containers that way. Every container uses the host's network, so the listener for reading and administration stays on the machine's loopback.</li>
 <li><strong>A command to create station tokens</strong> inside the container: <code>podman exec silvasonic-fleet python -m silvasonic.fleet token create --name &lt;station&gt;</code>.</li>
 </ul>
 <h3 id="what-a-machines-infrastructure-repository-takes-from-here">What a machine's infrastructure repository takes from here<a class="headerlink" href="#what-a-machines-infrastructure-repository-takes-from-here" title="Permanent link">&para;</a></h3>
@@ -4644,23 +4678,23 @@
 </tr>
 <tr>
 <td>Image</td>
-<td><code>localhost/silvasonic_fleet:latest</code></td>
-<td>Built from the checkout of a tag, for the machine's architecture</td>
+<td><code>ghcr.io/&lt;owner&gt;/silvasonic-fleet:&lt;version&gt;</code></td>
+<td>Public multi-arch release image once <code>.github/workflows/fleet-image.yml</code> has run for a tag (pin the release tag, never <code>:latest</code>), or <code>localhost/silvasonic_fleet:latest</code> built locally</td>
 </tr>
 <tr>
 <td>Port 8000</td>
 <td>Public listener: reports, info, health</td>
-<td>VM: <code>127.0.0.1</code>, Caddy in front. Home machine: <code>0.0.0.0</code>, reached in the LAN or the tailnet; a firewall keeps it from the internet. Without a proxy only where every device that reaches it is the operator's (<a href="#before-the-server-goes-to-a-public-address">Before a public address</a>)</td>
+<td>Stage-1 VM (<code>fleet.silvasonic.de</code>): <code>127.0.0.1</code>, Caddy in front. Home machine: <code>0.0.0.0</code>, reached in the LAN or the tailnet; a firewall keeps it from the internet. Without a proxy only where every device that reaches it is the operator's (<a href="#before-the-server-goes-to-a-public-address">Before a public address</a>)</td>
 </tr>
 <tr>
 <td>Port 8001</td>
 <td>Reading and administration</td>
-<td><code>127.0.0.1</code>, with <code>tailscale serve</code> in front on a home machine (<a href="#on-a-home-machine-the-console-from-the-tailnet">below</a>); or a private address such as the tailnet's; never public</td>
+<td><code>127.0.0.1</code>, reached over the tailnet only through <code>tailscale serve</code> (<a href="#stage-1-layout-public-station-paths-and-tailnet-only-console">below</a>); never exposed through Caddy or on a public address</td>
 </tr>
 <tr>
 <td>Ports 80, 443</td>
-<td>Caddy, profile <code>proxy</code></td>
-<td>VM only. Rootless Podman needs <code>net.ipv4.ip_unprivileged_port_start=80</code></td>
+<td>Caddy (native unit or profile <code>proxy</code>)</td>
+<td>Stage-1 VM (<code>fleet.silvasonic.de</code>), stations-only TLS proxy (<a href="#stage-1-layout-public-station-paths-and-tailnet-only-console">below</a>). Rootless Podman needs <code>net.ipv4.ip_unprivileged_port_start=80</code></td>
 </tr>
 <tr>
 <td>Variables</td>
@@ -4705,13 +4739,13 @@
 </tr>
 </tbody>
 </table>
-<p>The second listener asks nobody for a password. It listens on loopback behind the proxy's login, or on a private address the operator alone reaches, such as the machine's tailnet address; never on a public one. The server logs a warning when it is bound to every address. It answers only the host names in <code>SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES</code>, loopback by default: enter the proxy's name (the one in the <code>Caddyfile</code>, which Caddy passes on as <code>Host</code>) or the tailnet name people use, or a page that reaches the listener under its own name by DNS rebinding could use it. The proxy must pass the client's <code>Host</code> on unchanged, as Caddy does by default; one that writes its upstream's address there makes every request look like loopback. The server checks the entries at start and refuses to start on an empty one, <code>*</code>, a URL, a port or a path; an IPv6 address counts with and without brackets. A request there that changes something must carry <code>X-Silvasonic-Csrf: 1</code>, as the Console sends it, and must not come from another origin by <code>Sec-Fetch-Site</code> or <code>Origin</code>, or it is refused with <code>403</code>; a script that deletes a station or creates a token over HTTP sends the header too. The token command inside the container needs none of this.</p>
+<p>The second listener asks nobody for a password and gets <strong>no public address</strong>. It stays on loopback (<code>127.0.0.1:8001</code>) behind <code>tailscale serve</code>, or on a private tailnet address the operator alone reaches; never behind the public Caddy site block. The server logs a warning when it is bound to every address. It answers only the host names in <code>SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES</code>, loopback by default: enter the machine's tailnet name people use (never the public DNS name from the <code>Caddyfile</code>), or a page that reaches the listener under its own name by DNS rebinding could use it. The proxy (<code>tailscale serve</code>) must pass the client's <code>Host</code> on unchanged; one that writes its upstream's address there makes every request look like loopback. The server checks the entries at start and refuses to start on an empty one, <code>*</code>, a URL, a port or a path; an IPv6 address counts with and without brackets. A request there that changes something must carry <code>X-Silvasonic-Csrf: 1</code>, as the Console sends it, and must not come from another origin by <code>Sec-Fetch-Site</code> or <code>Origin</code>, or it is refused with <code>403</code>; a script that deletes a station or creates a token over HTTP sends the header too. The token command inside the container needs none of this.</p>
 <table>
 <thead>
 <tr>
 <th>Need</th>
 <th>Why</th>
-<th>On a VM</th>
+<th>On a VM (stage 1, <code>fleet.silvasonic.de</code>)</th>
 <th>On a home machine (<code>brain</code>)</th>
 </tr>
 </thead>
@@ -4719,13 +4753,13 @@
 <tr>
 <td>A machine that runs day and night</td>
 <td>Stations report every minute</td>
-<td>2 vCPU, 2 GB memory, 20 GB disk; Podman with compose</td>
+<td>Small VM (2 vCPU, 2 GB memory, 20 GB disk); Podman (Quadlet or compose)</td>
 <td>Whatever it has; the server takes at most <code>256m</code> and half a CPU</td>
 </tr>
 <tr>
 <td>A way in for stations</td>
 <td>Stations call it from behind their routers</td>
-<td>Inbound 443 and 80, nothing else; a DNS name with A and AAAA records</td>
+<td>Inbound 443 and 80, nothing else; <code>fleet.silvasonic.de</code> (A and AAAA records) behind stations-only Caddy (<a href="#stage-1-layout-public-station-paths-and-tailnet-only-console">below</a>)</td>
 <td>The LAN, and the tailnet once stations have Tailscale (v0.12.0); nothing from the internet</td>
 </tr>
 <tr>
@@ -4735,10 +4769,10 @@
 <td>In the LAN plain HTTP with <code>SILVASONIC_FLEET_ALLOW_HTTP=true</code> on the station; over the tailnet WireGuard, or HTTPS through <code>tailscale serve</code></td>
 </tr>
 <tr>
-<td>A login for people</td>
-<td>The server authenticates stations, not people, until <a href="../../adr/0034-authentication-and-authorization/">ADR-0034</a> is implemented</td>
-<td>Caddy forwards the public paths without a login and everything else after one credential</td>
-<td>None: the second listener stays on loopback and is reached from the tailnet through <code>tailscale serve</code> (<a href="#on-a-home-machine-the-console-from-the-tailnet">below</a>)</td>
+<td>Access for people (Console &amp; tokens)</td>
+<td>The server authenticates stations, not people, until <a href="../../adr/0034-authentication-and-authorization/">ADR-0034</a> / Stage 2 (<a href="../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>)</td>
+<td>Tailnet only: the second listener stays on <code>127.0.0.1:8001</code> behind <code>tailscale serve</code> (<a href="#stage-1-layout-public-station-paths-and-tailnet-only-console">below</a>); no public address and no proxy login</td>
+<td>The same: the second listener stays on loopback behind <code>tailscale serve</code></td>
 </tr>
 <tr>
 <td>A backup</td>
@@ -4761,7 +4795,7 @@
 <tr>
 <td>A watcher outside the machine</td>
 <td>A server that is down raises no alarm</td>
-<td>Home Assistant on <code>brain</code>, or any monitor, requests <code>GET /api/v1/health</code> every few minutes</td>
+<td>Home Assistant on <code>brain</code>, or any monitor, polls <code>https://fleet.silvasonic.de/api/v1/health</code> every few minutes</td>
 <td>A monitor outside the house; Home Assistant on the same machine sees <code>messages_undelivered</code>, not a dead machine</td>
 </tr>
 <tr>
@@ -4772,20 +4806,25 @@
 </tr>
 </tbody>
 </table>
-<h3 id="on-a-home-machine-the-console-from-the-tailnet">On a home machine: the Console from the tailnet<a class="headerlink" href="#on-a-home-machine-the-console-from-the-tailnet" title="Permanent link">&para;</a></h3>
-<p><strong>TO-BE, the recommended way</strong> for a server that people reach from the tailnet only (ADR-0047 §2.3). It is not yet tried on a tailnet.</p>
-<p>The second listener stays where the server puts it by default, on the machine's loopback, and Tailscale's own proxy serves it to the tailnet with a certificate:</p>
-<ol>
-<li>On the machine, once: <code>tailscale serve --bg --https=443 http://127.0.0.1:8001</code>. This needs HTTPS certificates switched on in the tailnet's settings; the machine's name then appears in the public Certificate Transparency logs.</li>
-<li>In the server's environment: <code>SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES=&lt;machine&gt;.&lt;tailnet&gt;.ts.net,localhost,127.0.0.1</code> and <code>SILVASONIC_FLEET_SERVER_PUBLIC_URL=https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net</code>, the link in every message. <code>SILVASONIC_FLEET_SERVER_ADMIN_HOST</code> stays unset.</li>
-<li>The firewall opens nothing for port 8001.</li>
-<li>Check from another device in the tailnet: the Console opens under that address and lists the stations. A refused host name in the server's log means the name in step 2 differs from the one the browser used.</li>
-</ol>
-<p>Why this way: the listener keeps the server's safest default, nobody outside the tailnet can reach it, and neither a proxy nor a firewall rule has to be kept. The alternative, <code>SILVASONIC_FLEET_SERVER_ADMIN_HOST</code> set to the machine's tailnet address, serves plain HTTP, fails to bind when the server starts before Tailscale, and needs a firewall that admits the port from the tailnet interface alone.</p>
-<p>The public listener is not affected: stations reach port 8000 in the LAN, and over the tailnet once they have Tailscale (v0.12.0).</p>
+<h3 id="stage-1-layout-public-station-paths-and-tailnet-only-console">Stage-1 layout: public station paths and tailnet-only Console<a class="headerlink" href="#stage-1-layout-public-station-paths-and-tailnet-only-console" title="Permanent link">&para;</a></h3>
+<p><strong>AS-IS decision (2026-12-11, <a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>); TO-BE on the live VM (not yet tried on a VM or a tailnet).</strong> Configured by the VM's own infrastructure repository:</p>
+<ul>
+<li><strong>Public listener (<code>127.0.0.1:8000</code>) behind Caddy:</strong> Caddy terminates TLS with a Let's Encrypt certificate for <code>fleet.silvasonic.de</code> (ports 80 and 443 only in the VM firewall), enforces the header/body timeouts and <code>256 KiB</code> body limit of <code>deploy/fleet/Caddyfile</code>, proxies <code>/api/v1/reports</code>, <code>/api/v1/info</code> and <code>/api/v1/health</code> to <code>127.0.0.1:8000</code>, and answers <code>404</code> to every other path.</li>
+<li>
+<p><strong>Admin listener (<code>127.0.0.1:8001</code>) over the tailnet only:</strong> The Console and token management stay off Caddy and carry no <code>basic_auth</code>. Tailscale's own proxy serves <code>127.0.0.1:8001</code> to the tailnet with a certificate (the same recipe also fits a home machine):</p>
+</li>
+<li>
+<p>On the VM, once (provisioned by the VM's repository): <code>tailscale serve --bg --https=8443 http://127.0.0.1:8001</code>. Because Caddy binds <code>*:443</code> (and <code>*:80</code>) for <code>fleet.silvasonic.de</code>, serving the Console on a separate tailnet HTTPS port (<code>8443</code>, or alternatively restricting the VM's Caddyfile with <code>bind</code> to the VM's public addresses) prevents an <code>EADDRINUSE</code> conflict between <code>tailscaled</code> and Caddy on reboot. This needs HTTPS certificates switched on in the tailnet's settings; the machine's name then appears in the public Certificate Transparency logs.</p>
+</li>
+<li>In the server's environment (mode <code>0600</code>): <code>SILVASONIC_FLEET_SERVER_HOST=127.0.0.1</code>, <code>SILVASONIC_FLEET_SERVER_ADMIN_HOSTNAMES=&lt;machine&gt;.&lt;tailnet&gt;.ts.net,localhost,127.0.0.1</code> (without port: <code>HostMiddleware</code> strips the port from <code>Host</code>), and <code>SILVASONIC_FLEET_SERVER_PUBLIC_URL=https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net:8443</code> (the link in every alarm message). <code>SILVASONIC_FLEET_SERVER_ADMIN_HOST</code> stays unset (<code>127.0.0.1</code>).</li>
+<li>The firewall opens inbound 80 and 443 only; nothing is opened on the public interface for port 8000, 8001 or 8443 (port 8443 listens on the tailnet interface only).</li>
+<li>Check from another device in the tailnet (and again after a VM reboot, verifying listeners with <code>ss -ltnp</code>): the Console opens under <code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net:8443</code> and lists the stations, while <code>https://fleet.silvasonic.de/stations</code> answers <code>404</code> and <code>https://fleet.silvasonic.de/api/v1/health</code> answers <code>200</code>. A refused host name in the server's log means the name in step 2 differs from the one the browser used.</li>
+</ul>
+<p>Why this way: the admin listener keeps the server's safest default, nobody outside the tailnet can reach the Console or token management, and no second password lives in Caddy. The alternative, <code>SILVASONIC_FLEET_SERVER_ADMIN_HOST</code> set to the machine's tailnet address, serves plain HTTP, fails to bind when the server starts before Tailscale, and needs a firewall that admits the port from the tailnet interface alone.</p>
+<p>On a home machine (<code>brain</code>) where no Caddy binds port 443, <code>tailscale serve --bg --https=443 http://127.0.0.1:8001</code> works on port 443 directly while stations reach port 8000 in the LAN (or over the tailnet once stations have Tailscale, v0.12.0).</p>
 <h3 id="before-the-server-goes-to-a-public-address">Before the server goes to a public address<a class="headerlink" href="#before-the-server-goes-to-a-public-address" title="Permanent link">&para;</a></h3>
 <p><strong>AS-IS, a rule.</strong> Port 8000 sits behind a proxy with header and body timeouts, such as the Caddy of <code>deploy/fleet</code>, wherever a client the operator does not control can reach it, a home machine's guest network included. The server bounds the size of the headers per connection, but neither their time nor the number of connections: without a proxy, clients that never finish their headers hold the public listener's 64 connections and, by their number, exhaust the server's memory, without a token. A review measured 19.2 kB per such connection; about 11 000 fill the container's 256 MiB, and one host opens them in seconds. Behind the proxy, a sustained flood of requests is still not withstood: neither Caddy nor the server limits connections or requests per source.</p>
-<p><strong>TO-BE.</strong> The server is not ready for a public address. Before a VM, these are fixed or decided; the first two come from the second review of 2026-12-06, which read the limits below:</p>
+<p><strong>TO-BE (accepted stage-1 risk on 2026-12-11; closed in Stage 2).</strong> Under the stage-1 VM layout (<code>fleet.silvasonic.de</code>), only the station/health paths on port 8000 are public behind Caddy (with token-first checks, size limits, rate limits and header/body timeouts); the Console and token management stay tailnet-only. The seven robustness items below remain open and are an <strong>accepted stage-1 risk</strong> (<a href="../../adr/0047-fleet-stage-1-status-reports/#4-consequences">ADR-0047 §4</a>), to be closed in Stage 2 (<a href="../../adr/0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>); the first two come from the second review of 2026-12-06, which read the limits below:</p>
 <ul>
 <li><strong>Update the server before its stations.</strong> A server refuses the report of a newer station whose <code>status</code> holds a value it does not know yet, and that station falls silent. ADR-0047 §4 does not say so yet.</li>
 <li><strong>Resolved alerts are kept for good.</strong> Names are kept short and station-supplied alert items are bounded at intake (<code>code</code> at most 64 characters matching <code>[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+</code>, <code>params</code> at most 16 keys, keys at most 64 characters, scalar values only with strings at most 256 characters, compact ASCII-escaped JSON at most 2 KiB; offending items are dropped and counted per station), so each alert row is small. Deleting resolved alerts after a long horizon is open.</li>
@@ -4903,11 +4942,41 @@
 </tbody>
 </table>
 <h2 id="3-what-each-station-needs">3. What each station needs<a class="headerlink" href="#3-what-each-station-needs" title="Permanent link">&para;</a></h2>
+<p><strong>AS-IS:</strong></p>
 <ul>
-<li>Outbound HTTPS to the server's name; for a server in the house's LAN, HTTP to its address with <code>SILVASONIC_FLEET_ALLOW_HTTP=true</code>. No port forwarding and no VPN.</li>
-<li>One station token, created on the server, and the server's address, both in the station's <code>.env</code> (<code>SILVASONIC_FLEET_TOKEN</code>, <code>SILVASONIC_FLEET_URL</code>).</li>
+<li>Outbound HTTPS to <code>https://fleet.silvasonic.de</code> (or, for a server in the house's LAN, HTTP to its address with <code>SILVASONIC_FLEET_ALLOW_HTTP=true</code>). No port forwarding and no VPN.</li>
+<li>One station token, created on the server, and the server's address, placed by hand in the station's <code>.env</code> (<code>SILVASONIC_FLEET_TOKEN</code>, <code>SILVASONIC_FLEET_URL</code>).</li>
 <li>The compose profile <code>fleet</code>, which starts the <a href="../../services/fleet_agent/">Fleet-Agent</a>.</li>
 </ul>
+<h3 id="operator-steps-on-the-station-as-is">Operator steps on the station (AS-IS)<a class="headerlink" href="#operator-steps-on-the-station-as-is" title="Permanent link">&para;</a></h3>
+<ol>
+<li><strong>Check reachability and version order first.</strong> Update the fleet server before its stations. From the station, confirm the public endpoint answers HTTP <code>200</code> (<code>{"status":"ok"}</code>):
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>curl<span class="w"> </span>-fsS<span class="w"> </span>https://fleet.silvasonic.de/api/v1/health
+</code></pre></div>
+    Because public <code>GET /api/v1/info</code> withholds <code>software_version</code> on purpose, confirm the server's version is at least as new as the station's from the deployed image tag on the VM or over the tailnet (<code>curl -fsS https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net:8443/api/v1/info</code>).</li>
+<li><strong>Create a station token on the VM.</strong> Run <code>podman exec silvasonic-fleet python -m silvasonic.fleet token create --name &lt;station&gt;</code> on the server (or create a token for an existing station in the Console over the tailnet). Copy the printed secret (<code>sft_EXAMPLE</code>) once; do not paste it into logs or chat.</li>
+<li><strong>Write URL and token into <code>~/silvasonic/.env</code> on the station by hand.</strong> This assumes the station has already been provisioned once by <code>deploy/prototype/station.yml</code> (which creates <code>~/silvasonic/.env</code> with mode <code>0600</code>); for a brand-new station, run the playbook once first, then add these lines. Connect to the station over SSH, edit <code>~/silvasonic/.env</code> directly (owned by the station user, file mode <code>0600</code> — run <code>chmod 600 ~/silvasonic/.env</code> to be sure), and add:
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>SILVASONIC_FLEET_URL=https://fleet.silvasonic.de
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>SILVASONIC_FLEET_TOKEN=sft_EXAMPLE
+</code></pre></div>
+    Never pass <code>SILVASONIC_FLEET_URL</code> or <code>SILVASONIC_FLEET_TOKEN</code> through <code>deploy/prototype/station.yml</code> (<code>silvasonic_env</code> rejects both), Ansible inventory or <code>-e</code> variables, or shell logs. Today <code>fleet-agent</code> reads the fleet server token (<code>sft_…</code>) from the environment only (<code>compose.yml</code> passes <code>SILVASONIC_FLEET_TOKEN</code> from <code>.env</code>; <code>SILVASONIC_FLEET_STATION_TOKEN_PATH</code> in <a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md"><code>services/fleet-agent</code></a> is a separate optional setting for the local Station API <code>sst_…</code> token of <a href="../../adr/0034-authentication-and-authorization/">ADR-0034 §5.2</a>). <code>deploy/prototype/station.yml</code> creates <code>~/silvasonic/.env</code> with <code>force: false</code> and mode <code>0600</code> and touches only its own keys, so these lines stay across runs. <strong>Complete steps 3 and 4 in one sitting, with no reboot and no <code>just start</code> in between:</strong> once <code>SILVASONIC_FLEET_URL</code> is in <code>.env</code>, <code>scripts/compose.py</code> enables <code>--profile fleet</code>, so an intervening <code>just start</code> before the image arrives makes <code>podman-compose up</code> try to build <code>fleet-agent</code> on the station before starting any container (failing offline).</li>
+<li><strong>Ship the <code>fleet-agent</code> image and start or recreate the container.</strong><ul>
+<li>To ship the <code>fleet-agent</code> image and start the profile without upgrading the station, pass the commit currently checked out on the station (<code>git -C ~/silvasonic rev-parse HEAD</code>) as <code>-e silvasonic_ref=&lt;commit&gt;</code> to <code>deploy/prototype/station.yml</code> (omitting <code>silvasonic_ref</code> defaults to the control checkout's <code>HEAD</code>, which may roll out a newer ref and stop the stack). The playbook checks <code>~/silvasonic/.env</code> on the target (with <code>no_log: true</code>), includes <code>fleet-agent</code> whenever <code>SILVASONIC_FLEET_URL</code> is non-empty, tags <code>:latest</code>, and runs <code>just start</code> (<code>scripts/compose.py</code> enables <code>--profile fleet</code>, leaving running Recorders untouched when the commit and Recorder image are unchanged).</li>
+<li>When the <code>fleet-agent</code> image is already on the station and only <code>.env</code> changed (for example after rotating <code>SILVASONIC_FLEET_TOKEN</code>), <strong>recreate</strong> the container — do <strong>not</strong> run <code>podman restart silvasonic-fleet-agent</code> (Podman fixes <code>environment:</code> values at container creation, so a restarted container keeps sending the old token):
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nb">cd</span><span class="w"> </span>~/silvasonic<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>python3<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import sys; sys.path.insert(0, './scripts'); from compose import compose; compose('up', '-d', '--no-deps', '--force-recreate', '--no-build', 'fleet-agent')"</span>
+</code></pre></div>
+    This recreates only <code>silvasonic-fleet-agent</code> with <code>--profile fleet</code> and Tier 1 <code>oom_score_adj=300</code> without touching other services or running Recorders (<code>cd ~/silvasonic &amp;&amp; just start</code> starts it when stopped and recreates changed services where <code>podman-compose</code> compares config hashes). Never print <code>SILVASONIC_FLEET_TOKEN</code> when checking the container. Check recording continuity throughout (AGENTS.md §1).</li>
+</ul>
+</li>
+<li><strong>Check the first report (within 1–2 minutes).</strong><ul>
+<li>On the station: <code>podman ps --filter name=silvasonic-fleet-agent</code> shows the container running and healthy, and
+    <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>podman<span class="w"> </span><span class="nb">exec</span><span class="w"> </span>silvasonic-fleet-agent<span class="w"> </span>curl<span class="w"> </span>-fsS<span class="w"> </span>http://127.0.0.1:9300/healthy
+</code></pre></div>
+    returns HTTP <code>200</code> with <code>"status": "ok"</code> and <code>components.fleet</code> reporting <code>"healthy": true</code> and <code>"details": "delivered"</code> (verify with <code>podman logs silvasonic-fleet-agent</code> that neither <code>fleet_agent.not_configured</code> nor <code>fleet_agent.not_delivered</code> is logged).</li>
+<li>On the server and Console: the server access log shows <code>POST /api/v1/reports</code> answering <code>204</code>, and the Console (opened over the tailnet) lists the station under <code>/stations</code> with recent contact and its microphones.</li>
+</ul>
+</li>
+</ol>
 <h2 id="4-checking-the-stage-without-a-server">4. Checking the stage without a server<a class="headerlink" href="#4-checking-the-stage-without-a-server" title="Permanent link">&para;</a></h2>
 <p><strong>Without hardware.</strong> A system test starts the fleet server from its image with a silence period of seconds and plays two stations of the same name, posting their reports as the Fleet-Agent does: both stations appear apart, one stops and is reported silent while the other is not, it resumes and its alert resolves (<code>tests/system/test_fleet_two_stations.py</code>). The Fleet-Agent itself reports once a minute at most; a second system test runs it in front of the real Station API (<code>tests/system/test_fleet_reporting.py</code>).</p>
 <p><strong>On a desk, with two stations and a workstation in one network.</strong> The workstation runs the fleet server from <code>deploy/fleet/</code> without the proxy, its public listener bound to the workstation's address in the network and the second listener left on loopback, where the workstation's browser reads it. Each station gets <code>SILVASONIC_FLEET_URL=http://&lt;workstation&gt;:&lt;public port&gt;</code> and <code>SILVASONIC_FLEET_ALLOW_HTTP=true</code>. The silence and stall periods are set to 120 seconds and the message channel is left empty, so messages appear in the server's log.</p>

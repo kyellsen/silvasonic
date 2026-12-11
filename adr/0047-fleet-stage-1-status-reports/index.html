@@ -3055,10 +3055,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#decided-2026-12-06-2026-12-09-2026-12-10" class="md-nav__link">
+  <a href="#decided-2026-12-06-2026-12-09-2026-12-10-2026-12-11" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Decided (2026-12-06, 2026-12-09 &amp; 2026-12-10)
+        Decided (2026-12-06, 2026-12-09, 2026-12-10 &amp; 2026-12-11)
       
     </span>
   </a>
@@ -3066,10 +3066,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#open-kyell-decides" class="md-nav__link">
+  <a href="#open-owner-decides" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Open: Kyell decides
+        Open: owner decides
       
     </span>
   </a>
@@ -4713,10 +4713,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#decided-2026-12-06-2026-12-09-2026-12-10" class="md-nav__link">
+  <a href="#decided-2026-12-06-2026-12-09-2026-12-10-2026-12-11" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Decided (2026-12-06, 2026-12-09 &amp; 2026-12-10)
+        Decided (2026-12-06, 2026-12-09, 2026-12-10 &amp; 2026-12-11)
       
     </span>
   </a>
@@ -4724,10 +4724,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#open-kyell-decides" class="md-nav__link">
+  <a href="#open-owner-decides" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Open: Kyell decides
+        Open: owner decides
       
     </span>
   </a>
@@ -4772,7 +4772,7 @@
 
 <h1 id="adr-0047-fleet-stage-1-stations-report-their-status">ADR-0047: Fleet Stage 1 — Stations Report Their Status<a class="headerlink" href="#adr-0047-fleet-stage-1-stations-report-their-status" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-05 • <strong>Accepted by Kyell on 2026-12-06</strong> (Console from tailnet only, server on <code>brain</code> as Podman Quadlet); <strong>updated 2026-12-09</strong> (station critical alerts forwarded as Phase 6b, alarm channel <code>ntfy</code> + e-mail; outside watcher remains open); <strong>updated 2026-12-10</strong> (alert resolve hold, per-code push budget, intake bounds, unified two-witness <code>recording.stalled</code>, resolved alerts kept without limit) • <strong>Decides what <a href="../0034-authentication-and-authorization/">ADR-0034</a> and <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> left open:</strong> how a station proves its identity to a fleet server • <strong>Stage 2 public fleet identity &amp; tenancy:</strong> <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a></p>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-05 • <strong>Accepted by Kyell on 2026-12-06</strong> (Console from tailnet only, server on <code>brain</code> as Podman Quadlet); <strong>updated 2026-12-09</strong> (station critical alerts forwarded as Phase 6b, alarm channel <code>ntfy</code> + e-mail; outside watcher remains open); <strong>updated 2026-12-10</strong> (alert resolve hold, per-code push budget, intake bounds, unified two-witness <code>recording.stalled</code>, resolved alerts kept without limit); <strong>amended 2026-12-11</strong> (stage 1 on a small VM under <code>fleet.silvasonic.de</code>, see <a href="#27-server-and-console">§2.7</a>) • <strong>Decides what <a href="../0034-authentication-and-authorization/">ADR-0034</a> and <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a> left open:</strong> how a station proves its identity to a fleet server • <strong>Stage 2 public fleet identity &amp; tenancy:</strong> <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a></p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>From 2027-01-01 two stations run continuously at one house, and the year of data counts from that day. A station that stops recording, fills its disk or loses its clock has to be noticed within the hour, not at the next look. Today nothing outside a station knows how it is doing: <a href="../0032-api-first-station-contract/">ADR-0032</a> and <a href="../0036-svelte-spa-frontend/">ADR-0036</a> reserve a place for a fleet server and its Console, and nothing of either exists.</p>
@@ -4862,7 +4862,8 @@
 <li><strong>The first report binds it, to a new station only.</strong> A station has had its own UUIDv7 since first boot (<a href="../0033-unified-naming-and-global-identifiers/">ADR-0033</a>); a token is bound to the station id of the first report it delivers. The same token arriving with another id is refused (<code>409 station_mismatch</code>), and so is an unbound token naming a station the server already knows: a token that leaked before its use cannot take over a station that reports with its own. To rotate, the operator creates the second token for the station's id, which binds it at once, and revokes the first.</li>
 <li><strong>People</strong> read the Console from the tailnet only (Kyell, 2026-12-06). The listener for reading and administration gets no public address; membership of the tailnet is its only gate, since it has no login of its own. A login at a reverse proxy in front of a public name, the temporary arrangement the station's own Gateway uses today, remains the way for a server that people outside the tailnet must reach. When ADR-0034 is implemented its sessions replace both.</li>
 <li><strong>Two listeners, so that a proxy's mistake exposes nothing.</strong> The server answers stations on a public listener that serves <code>POST /reports</code>, <code>GET /info</code> and <code>GET /health</code> and nothing else; every other path is <code>404</code> there. Reading the fleet, deleting a station and the station tokens are served on a second listener, bound to loopback unless configured otherwise. With the proxy's login, the proxy forwards to it after the login; with access from the tailnet only, it binds to the machine's tailnet address. A proxy that forwards everything to the public port reaches reports, info and health, and nothing that reads or changes the fleet.
-    &gt; <strong>Amended 2026-12-06:</strong> access from the tailnet only takes either of two ways. The second listener binds to the machine's tailnet address, or it stays on loopback and <code>tailscale serve</code> passes the tailnet to it over HTTPS. The second is the one <a href="../../deployment/fleet_server/"><code>docs/deployment/fleet_server.md</code></a> recommends, because the listener then needs no address of its own and the Console gets a certificate.</li>
+    &gt; <strong>Amended 2026-12-06:</strong> access from the tailnet only takes either of two ways. The second listener binds to the machine's tailnet address, or it stays on loopback and <code>tailscale serve</code> passes the tailnet to it over HTTPS. The second is the one <a href="../../deployment/fleet_server/"><code>docs/deployment/fleet_server.md</code></a> recommends, because the listener then needs no address of its own and the Console gets a certificate.
+    &gt; <strong>Amended 2026-12-11:</strong> on the stage-1 VM (<code>fleet.silvasonic.de</code>), Caddy proxies only the public listener's station/health paths and carries no <code>basic_auth</code> block for the admin listener; the Console and token management stay on loopback behind <code>tailscale serve</code> over the tailnet only (<a href="../../deployment/fleet_server/#2-what-the-server-has-to-provide">Fleet Server Deployment §2</a>).</li>
 </ul>
 <h3 id="24-who-reports-a-fleet-agent-service-on-the-station">2.4 Who reports: a <code>fleet-agent</code> service on the station<a class="headerlink" href="#24-who-reports-a-fleet-agent-service-on-the-station" title="Permanent link">&para;</a></h3>
 <p>A new Tier 1 service, optional, started only on a station that has a fleet server (compose profile <code>fleet</code>). It is a client of the Station API like any other: it reads <code>http://api:8000/api/v1</code> and posts to the fleet server. Specified in <a href="../../services/fleet_agent/"><code>docs/services/fleet_agent.md</code></a>.</p>
@@ -4948,18 +4949,25 @@
 <li><strong>Everything non-critical is shown, not sent:</strong> an unsynchronised clock, a clock offset, warning-level alerts, a non-critical failed component and a missing part make a station <code>degraded</code> in the Console; stage 1 sends no push message for them.</li>
 <li><strong>One condition, two witnesses for <code>recording.stalled</code> (decided 2026-12-10, amending the earlier note on never-recording microphones):</strong> the station's own critical <code>recording.stalled</code> alert is forwarded and unified with the fleet's own stall judgement for the same microphone. Whichever witness sees the condition first opens one alert row and sends one raise message; it resolves only when neither witness sees it any more (after the hold time). A microphone that is expected to record and has never written a segment therefore raises an alert as soon as the station reports it failed.</li>
 <li><strong>Channel.</strong> Messages leave through one interface whose channels are configured, not coded: Apprise (BSD-2-Clause, pure Python), where a channel is one URL. A message counts as sent when one channel took it. The recommendation is push through ntfy and e-mail as the second channel; both work when the house is offline, which is the commonest cause of silence. The options are in §3.</li>
-<li><strong>A server that is down raises no alarm.</strong> Something outside the server's machine has to poll <code>GET /api/v1/health</code>. For a server on a VM, Home Assistant on the house's <code>brain</code> is at hand: the house watches the server, the server watches the house. For a server on <code>brain</code> itself, the place chosen in §2.7, the watcher stands outside the house; which one is open (§4).</li>
+<li><strong>A server that is down raises no alarm.</strong> Something outside the server's machine has to poll <code>GET /api/v1/health</code>. On the stage-1 VM (§2.7, amended 2026-12-11), Home Assistant on the house's <code>brain</code> is at hand: the house watches <code>https://fleet.silvasonic.de/api/v1/health</code>, and the server watches the house (not yet set up, §4). For a home-machine deployment on <code>brain</code>, the watcher stands outside the house.</li>
 <li><strong>A server that cannot send keeps judging and says so.</strong> Messages leave in a task beside the passes, so judging never waits on them. The channels are asked at once and each gets 30 seconds; a channel that did not answer rests five minutes while the others carry the messages, and a message no channel took waits for the next round. When a message has waited 15 minutes, <code>GET /api/v1/health</code> answers <code>503</code> with <code>messages_undelivered</code>, so the watcher learns that alarms are raised and nobody hears them. The message leaves once a channel takes it.</li>
 </ul>
 <h3 id="27-server-and-console">2.7 Server and Console<a class="headerlink" href="#27-server-and-console" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>The server is a service of this repository,</strong> <code>services/fleet</code> (<a href="../../services/fleet/"><code>docs/services/fleet.md</code></a>): FastAPI on the stack of the <code>api</code> service, one container.</li>
-<li><strong>Where it runs.</strong> When this ADR was proposed on 2026-12-05, two places were weighed: a rented VM, the likelier one then, and a home machine that runs day and night, such as <code>brain</code>; the server had to fit both. <strong>Decided by Kyell on 2026-12-06:</strong> the server runs on <code>brain</code>, the house's Raspberry Pi 5, as a Podman Quadlet; the listener for reading and administration has no public address (§2.3). The design keeps fitting both places:<ul>
-<li><strong>One image, two places:</strong> x86-64 on a VM, arm64 on a home machine such as <code>brain</code> (Raspberry Pi 5). The image is built from the same Containerfile for both.</li>
-<li><strong>Nothing assumes a public address, a cloud service or a particular machine.</strong> On a VM a stock reverse proxy terminates TLS and asks people for the login; on a home machine stations reach the public listener in the LAN or the tailnet, and the second listener stays on loopback either way. Without the internet the server keeps accepting the reports that reach it and judging, and says when its messages do not leave (§2.6).</li>
+<li><strong>Where it runs.</strong> When this ADR was proposed on 2026-12-05, two places were weighed: a rented VM and a home machine that runs day and night, such as <code>brain</code>; the server had to fit both. On 2026-12-06 <code>brain</code> was chosen initially. <strong>Amended 2026-12-11 (AS-IS decision; live VM rollout TO-BE):</strong> stage 1 runs on a small VM under <code>fleet.silvasonic.de</code>, not on the home server:<ul>
+<li><strong>Public station paths behind Caddy:</strong> Caddy terminates TLS with a Let's Encrypt certificate for <code>fleet.silvasonic.de</code> and proxies only the public listener's station/health paths (port 8000); every other path answers <code>404</code>.</li>
+<li><strong>Console and token management over the tailnet only:</strong> the admin listener (port 8001) stays on loopback behind <code>tailscale serve</code> with no public address and no proxy login (§2.3).</li>
+<li><strong>Image distribution:</strong> the container image is public on GHCR (<code>ghcr.io/&lt;owner&gt;/silvasonic-fleet:&lt;version&gt;</code>), built for x86-64 and arm64 by <code>.github/workflows/fleet-image.yml</code> by hand for a release (workflow not yet dispatched).</li>
+<li><strong>Accepted stage-1 risk:</strong> the open robustness items listed in <a href="../../deployment/fleet_server/#before-the-server-goes-to-a-public-address">Fleet Server Deployment §2 ("Before the server goes to a public address")</a> are an <strong>accepted stage-1 risk</strong>, to be closed in Stage 2. The proposed public-exposure gate in <a href="../0050-fleet-platform-identity-and-tenancy/#24-public-exposure-gate">ADR-0050 §2.4</a> applies to opening the platform to public users in Stage 2 and is set aside for the stage-1 stations-only public listener.</li>
+<li>The design keeps fitting both a VM and a home machine:<ul>
+<li><strong>One image, two places:</strong> x86-64 or arm64 on a VM or a home machine, built from the same Containerfile for both.</li>
+<li><strong>Nothing assumes a cloud service or a particular machine.</strong> On the stage-1 VM, Caddy terminates TLS for the public station paths only while the admin listener stays on loopback behind <code>tailscale serve</code>; on a home machine, stations reach the public listener in the LAN or the tailnet and the admin listener stays on loopback either way. Without the internet the server keeps accepting the reports that reach it and judging, and says when its messages do not leave (§2.6).</li>
 <li><strong>Limits for a machine with other duties:</strong> memory and CPU are capped in the template, at values measured with two reporting stations.</li>
-<li><strong>Moving is copying one directory.</strong> The template keeps the database, the settings and the proxy's certificates beside each other. Station tokens are in the database, so a moved server accepts the stations' reports with the tokens they have; only the address they report to may change.</li>
-<li><strong>This repository writes into no other.</strong> It delivers the image, the template <a href="https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet"><code>deploy/fleet/</code></a> and the list of variables, ports and directories in <a href="../../deployment/fleet_server/"><code>docs/deployment/fleet_server.md</code></a>. Putting the server onto a VM or onto <code>brain</code> belongs to the infrastructure repositories of those machines.</li>
+<li><strong>Moving is copying one directory.</strong> The template keeps the database, the settings and the proxy's certificates beside each other. Station tokens are in the database, so a moved server accepts the stations' reports with the tokens they have; with <code>fleet.silvasonic.de</code> moving with the server, stations do not change URL.</li>
+<li><strong>This repository writes into no other.</strong> It delivers the image, the template <a href="https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet"><code>deploy/fleet/</code></a> and the list of variables, ports and directories in <a href="../../deployment/fleet_server/"><code>docs/deployment/fleet_server.md</code></a>. Putting the server onto the VM (or onto <code>brain</code>) belongs to that machine's infrastructure repository.</li>
+</ul>
+</li>
 </ul>
 </li>
 <li><strong>The Console is the Station app,</strong> not a second application. The SvelteKit code base in <code>web/</code> gains two routes, the list of stations and one station, and decides at start from <code>GET /info</code> whether it faces a station or a fleet server. The static build is served by the fleet server's image as it is by the station's Gateway. Reported documents have the station's schemas, so cards, state dots, charts and formats are used as they are.</li>
@@ -5092,18 +5100,18 @@
 <li><strong>Negative:</strong><ul>
 <li>One more container on a reporting station, about 50 MB of memory (estimate).</li>
 <li>The fleet server validates reports with the station's schemas, and a server and its stations run different versions. A field added to <code>Station</code>, <code>StationStatus</code>, <code>Microphone</code>, <code>Storage</code>, <code>DetectionTimeline</code> or the report itself is therefore optional or has a default, and the server takes the report of the station version before its own (the contract's "Server and stations at different versions"). A test replays a frozen report of every station version, from dev 1a16ccb on, and fails on a required field.</li>
-<li>A server has to be run, patched, backed up and watched; on a VM it is a public endpoint.</li>
-<li>The server on <code>brain</code> shares the house's connection. When the house is offline, the alarms about its own stations are raised and cannot leave until the connection is back; the watcher learns it from <code>messages_undelivered</code>. A VM does not have this gap.</li>
-<li>Until ADR-0034 is implemented the Console has no login and no roles: whoever is in the tailnet reads and administers the fleet.</li>
+<li>A server has to be run, patched, backed up and watched; on the stage-1 VM (<code>fleet.silvasonic.de</code>) the station/health paths are a public endpoint behind Caddy, and the open robustness items in <a href="../../deployment/fleet_server/#before-the-server-goes-to-a-public-address">Fleet Server Deployment §2</a> are an accepted stage-1 risk until Stage 2.</li>
+<li>Because stage 1 runs on a VM outside the house (amended 2026-12-11), a house outage raises <code>station.silent</code> for the house's stations directly rather than waiting for an outside watcher to notice <code>messages_undelivered</code> on <code>brain</code>; on a home-machine deployment (<code>brain</code>), alarms wait while the house is offline.</li>
+<li>Until ADR-0034 / Stage 2 (<a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>) is implemented the Console has no login and no roles: whoever is in the tailnet reads and administers the fleet.</li>
 <li>The status history of an outage is lost by design.</li>
-<li>With a server outside the house, every station of a house that loses its connection raises an alarm at once. With the server on <code>brain</code>, the stations in the house keep reaching it, and only the outside watcher notices that the house is offline.</li>
+<li>With the server outside the house, every station of a house that loses its connection raises an alarm at once.</li>
 <li><code>compose.yml</code> passes the whole <code>.env</code> to every other service, so the station token is readable by the station's other containers until services get secrets of their own (v0.13.0). The fleet-agent itself gets only its own variables.</li>
 <li>When the Station API authenticates (ADR-0034), the fleet-agent needs a <code>viewer</code> token that no person had to create. ADR-0034 says only a signed-in person creates one; it needs a provision for the station's own services.</li>
 </ul>
 </li>
 <li><strong>Not in this stage:</strong> results, clips or audio on the server; a map; sites and deployments as records of their own; changing a station from the Console; accounts and roles; a station name under the product's domain (<a href="../0035-https-and-certificates/">ADR-0035</a>); repeated reminders and acknowledging an alert.</li>
 </ul>
-<h3 id="decided-2026-12-06-2026-12-09-2026-12-10">Decided (2026-12-06, 2026-12-09 &amp; 2026-12-10)<a class="headerlink" href="#decided-2026-12-06-2026-12-09-2026-12-10" title="Permanent link">&para;</a></h3>
+<h3 id="decided-2026-12-06-2026-12-09-2026-12-10-2026-12-11">Decided (2026-12-06, 2026-12-09, 2026-12-10 &amp; 2026-12-11)<a class="headerlink" href="#decided-2026-12-06-2026-12-09-2026-12-10-2026-12-11" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
@@ -5124,8 +5132,8 @@
 <td>2026-12-06</td>
 </tr>
 <tr>
-<td>Where the server runs in stage 1</td>
-<td>On <code>brain</code>, as a Podman Quadlet (public Hetzner VM deferred to Stage 2 / <a href="../0050-fleet-platform-identity-and-tenancy/">ADR-0050</a>)</td>
+<td>Where the server runs in stage 1 <em>(superseded 2026-12-11)</em></td>
+<td>Initially on <code>brain</code> as a Podman Quadlet</td>
 <td>2026-12-06</td>
 </tr>
 <tr>
@@ -5153,10 +5161,15 @@
 <td>Kept without limit; <code>HISTORY_DAYS</code> governs <code>report_samples</code> only</td>
 <td>2026-12-10</td>
 </tr>
+<tr>
+<td>Stage-1 VM, public GHCR image &amp; accepted risk <em>(amends 2026-12-06; <a href="#27-server-and-console">§2.7</a>)</em></td>
+<td>Small VM under <code>fleet.silvasonic.de</code>, stations-only Caddy, tailnet-only Console, public GHCR release image via <code>fleet-image.yml</code> by hand; open items in <a href="../../deployment/fleet_server/#before-the-server-goes-to-a-public-address">Fleet Server Deployment §2</a> accepted until Stage 2 (setting aside proposed <a href="../0050-fleet-platform-identity-and-tenancy/#24-public-exposure-gate">ADR-0050 §2.4</a> for stage 1)</td>
+<td>2026-12-11</td>
+</tr>
 </tbody>
 </table>
-<h3 id="open-kyell-decides">Open: Kyell decides<a class="headerlink" href="#open-kyell-decides" title="Permanent link">&para;</a></h3>
-<p>Until he does, the silence period, the location, the report interval, the history and the service's name run on their recommendations, as built; no outside watcher stands yet.</p>
+<h3 id="open-owner-decides">Open: owner decides<a class="headerlink" href="#open-owner-decides" title="Permanent link">&para;</a></h3>
+<p>Until decided, the silence period, the location, the report interval, the history and the service's name run on their recommendations, as built; no outside watcher stands yet.</p>
 <table>
 <thead>
 <tr>
@@ -5167,8 +5180,8 @@
 </thead>
 <tbody>
 <tr>
-<td>The outside watcher of the server on <code>brain</code> (§2.6)</td>
-<td>external healthcheck / uptime monitor polling <code>GET /api/v1/health</code></td>
+<td>The outside watcher of the stage-1 VM (§2.6)</td>
+<td>Home Assistant on <code>brain</code> (or another outside monitor) polling <code>https://fleet.silvasonic.de/api/v1/health</code></td>
 <td>—</td>
 </tr>
 <tr>
