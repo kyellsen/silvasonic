@@ -207,8 +207,9 @@ class RuntimePaths:
     In ``compose.yml`` the Controller runs in a container and sees the
     directory at ``/run/silvasonic`` (``SILVASONIC_RUNTIME_PATH``), while
     Podman resolves a Tier 2 mount's source on the host
-    (``SILVASONIC_RUNTIME_HOST_PATH``, ``/run/user/<uid>/silvasonic`` on a
-    station).  A Controller on the host has one path for both.
+    (``SILVASONIC_RUNTIME_HOST_PATH``, ``/run/silvasonic`` on a station or
+    ``$XDG_RUNTIME_DIR/silvasonic`` on a developer host).  A Controller on the
+    host has one path for both.
     """
 
     #: The directory as the Controller sees it: where it makes subdirectories.
