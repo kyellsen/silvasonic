@@ -14,9 +14,11 @@ router = APIRouter(tags=["Meta"])
 async def get_info(session: Session, settings: Settings) -> v1.Info:
     """What this station speaks.
 
-    ``capabilities`` lists the station's modules (``modules`` table).  No
-    sign-in exists yet (ADR-0034 is open), so ``auth_methods`` is empty and
-    ``setup_required`` is ``false``: there is no ``POST /setup`` to call.
+    ``capabilities`` lists the station's modules (``modules`` table).
+    ``POST /setup`` and ``/auth/*`` are served, but sign-in enforcement and
+    the Gateway handover are not active yet (ADR-0034), so ``auth_methods``
+    stays empty and ``setup_required`` stays ``false`` until the enforcement
+    package flips them.
     ``writes_enabled`` is ``SILVASONIC_API_WRITES_ENABLED``
     (``silvasonic.api.writes``).
     """
