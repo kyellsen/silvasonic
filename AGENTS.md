@@ -85,6 +85,18 @@ Full testing guide (anti-patterns, CI stages, writing rules, isolation): **[Test
 *   **Single Source of Truth:** All shared data structures, event payloads, and configurations **MUST** use the central Pydantic schemas located in `packages/core/src/silvasonic/core/schemas/`.
 *   **No Duplication:** **Never** hardcode or duplicate these payloads inside individual Tier 2 services. Before writing code that exchanges data between services, check the core schemas first.
 
+## 9. Work Packages (`workpack`)
+A package built by a headless model runs through `workpack run <id>`; the profiles are in [`workpack.toml`](https://github.com/kyellsen/silvasonic/blob/main/workpack.toml). The session that writes the brief picks the profile by what a defect in the package would cost:
+
+| Profile | The package touches |
+| ------- | ------------------- |
+| `--profile deep` | architecture or a contract (`contracts/`, the core schemas, a database migration); sign-in, secrets or tokens; the Recorder or anything else on the capture path; privileged code (network helper, installer, systemd units, `deploy/`) |
+| none (the default) | a feature or a fix inside one service or the web app |
+| `--profile light` | wording, documentation, layout or tests only, with no change to what runs |
+
+*   **In doubt, the stronger profile.** A package that fits two rows gets the upper one, and a continued run (`--resume`) keeps the profile it started with.
+*   **Why:** a review costs tokens and time, and a missed defect in sign-in or on the capture path costs far more than one in a label.
+
 ---
 
 ## See Also
