@@ -1980,12 +1980,17 @@ class TestNativeInstaller:
         assert code2 == inst_mod.EXIT_PRECONDITION
         assert out2["ok"] is False
 
-        # 3. Root-owned script 0644 in root-owned 0700 dir -> allowed.
+        # 3. Root-owned script 0644 in root-owned 0700 dir (all ancestors root-only) -> allowed.
         bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[])
+        script_ancestors = {
+            os.path.normpath(str(anc)): (0, 0o755)
+            for candidate in (Path(inst_mod.__file__).absolute(), Path(inst_mod.__file__).resolve())
+            for anc in candidate.parents
+        }
         with monkeypatch.context() as mp:
             mp.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
             mp.setattr(inst_mod.os, "geteuid", lambda: 0)
-            ov3 = {script_path: (0, 0o644), script_dir: (0, 0o700)}
+            ov3 = {**script_ancestors, script_path: (0, 0o644), script_dir: (0, 0o700)}
             mp.setattr(inst_mod.os, "stat", _fake_stat(ov3))
             mp.setattr(inst_mod.os, "lstat", _fake_stat(ov3))
             code3 = inst_mod.main(["--root", str(root), "status"])
