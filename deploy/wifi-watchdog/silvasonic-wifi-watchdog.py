@@ -647,7 +647,7 @@ def _emit_stdout(line: str) -> None:
 def run_tick(
     state_path: Path,
     *,
-    nmcli_runner: Callable[[Sequence[str], float], CommandResult] = run_nmcli,
+    nmcli_runner: Callable[[Sequence[str], float], CommandResult] | None = None,
     clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
     emit: Callable[[str], None] = _emit_stdout,
@@ -656,17 +656,16 @@ def run_tick(
     tick_budget_s: float = TICK_BUDGET_S,
 ) -> int:
     """Execute one watchdog tick and return the process exit code."""
+    runner = run_nmcli if nmcli_runner is None else nmcli_runner
     tick_start = clock()
-    radio_res = _call_nmcli(
-        nmcli_runner, [*_NMCLI_TERSE, "WIFI-HW,WIFI", "radio", "all"], "radio", emit
-    )
+    radio_res = _call_nmcli(runner, [*_NMCLI_TERSE, "WIFI-HW,WIFI", "radio", "all"], "radio", emit)
     if radio_res is None:
         _persist_cleared_grace(state_path, emit)
         return 0
     wifi_radio_enabled = parse_radio_status(radio_res.stdout)
 
     dev_cmd = [*_NMCLI_TERSE, "DEVICE,TYPE,STATE", "device", "status"]
-    device_res = _call_nmcli(nmcli_runner, dev_cmd, "device_status", emit)
+    device_res = _call_nmcli(runner, dev_cmd, "device_status", emit)
     if device_res is None:
         _persist_cleared_grace(state_path, emit)
         return 0
@@ -682,7 +681,7 @@ def run_tick(
     profiles: list[WifiProfile] = []
     sensitive_names: list[str] = []
     if wifi_radio_enabled and any(dev.state == "disconnected" for dev in devices):
-        collected = _collect_profiles(nmcli_runner, emit)
+        collected = _collect_profiles(runner, emit)
         if collected is None:
             _persist_cleared_grace(state_path, emit, loaded_state, was_corrupt=state_was_corrupt)
             return 0
@@ -737,7 +736,7 @@ def run_tick(
             emit(f"event=attempt device={action.device} uuid={uuid}")
             try:
                 up_res = _call_nmcli(
-                    nmcli_runner,
+                    runner,
                     [*_NMCLI_UP, uuid, "ifname", action.device],
                     "connection_up",
                     emit,
@@ -802,7 +801,7 @@ def resolve_state_path() -> Path:
 
 def main() -> int:
     """Entry point for the oneshot Wi-Fi reconnect watchdog."""
-    return run_tick(resolve_state_path())
+    return run_tick(resolve_state_path(), nmcli_runner=run_nmcli)
 
 
 if __name__ == "__main__":
