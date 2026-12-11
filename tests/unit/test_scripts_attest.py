@@ -239,6 +239,33 @@ class TestAttestGuardsAndFlow:
         assert gh_calls == []
         assert "HEAD" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("dirty_kind", ["modified_tracked", "untracked_file"])
+    def test_worktree_dirtied_during_run_posts_nothing(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        dirty_kind: str,
+    ) -> None:
+        repo, _ = _init_repo(tmp_path)
+        gh_calls: list[list[str]] = []
+
+        def pipeline_that_dirties_tree() -> int:
+            if dirty_kind == "modified_tracked":
+                (repo / "tracked.txt").write_text("edited mid-run\n", encoding="utf-8")
+            else:
+                (repo / "stray.txt").write_text("new mid-run\n", encoding="utf-8")
+            return 0
+
+        code = attest.run_attest(
+            cwd=repo,
+            pipeline_runner=pipeline_that_dirties_tree,
+            gh_runner=lambda cmd: (gh_calls.append(cmd), _done(0))[1],
+            gh_bin="/usr/bin/gh",
+        )
+        assert code == 1
+        assert gh_calls == []
+        assert "dirty" in capsys.readouterr().err.lower()
+
     def test_green_pipeline_posts_exactly_one_clean_status(self, tmp_path: Path) -> None:
         repo, sha = _init_repo(tmp_path, origin_url="git@github.com:example-org/silvasonic.git")
         gh_calls: list[list[str]] = []
