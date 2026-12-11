@@ -1277,9 +1277,10 @@ class TestWifiWatchdogDecisions:
         assert "Camp North" not in sanitized
         assert "<redacted>" in sanitized
 
-        # Profile name differs from 802-11-wireless.ssid; both must be redacted from stderr.
+        # Profile name differs from 802-11-wireless.ssid (multiline output is not escaped);
+        # both must be redacted from stderr even with colons, backslashes, and double spaces.
         profile_alias = "StationAlias"
-        distinct_ssid = "Hidden:Meadow  5G"
+        distinct_ssid = "Hidden:Moss\\Trail  5G"
         state_file = tmp_path / "state.json"
         fake = _FakeNmcli(
             mod,
@@ -1288,7 +1289,7 @@ class TestWifiWatchdogDecisions:
                 _UUID_1: (
                     "802-11-wireless.mode:infrastructure\n"
                     "connection.interface-name:--\n"
-                    f"802-11-wireless.ssid:{_escape_terse(distinct_ssid)}\n"
+                    f"802-11-wireless.ssid:{distinct_ssid}\n"
                 )
             },
             up_results={
@@ -1323,7 +1324,7 @@ class TestWifiWatchdogDecisions:
         for line in logs:
             assert profile_alias not in line
             assert distinct_ssid not in line
-            assert "Hidden:Meadow 5G" not in line
+            assert "Hidden:Moss\\Trail 5G" not in line
 
     def test_profile_detail_parsing_handles_blank_as_infrastructure_and_rejects_missing(
         self,
@@ -1332,8 +1333,8 @@ class TestWifiWatchdogDecisions:
         assert mod.parse_profile_details(
             "802-11-wireless.mode:infrastructure\n"
             "connection.interface-name:wlan0\n"
-            "802-11-wireless.ssid:Birch\\:Net\n"
-        ) == ("infrastructure", "wlan0", "Birch:Net")
+            "802-11-wireless.ssid:Birch:Moss\\Trail\n"
+        ) == ("infrastructure", "wlan0", "Birch:Moss\\Trail")
         assert mod.parse_profile_details(
             "802-11-wireless.mode:\nconnection.interface-name:--\n"
         ) == ("infrastructure", None, None)
