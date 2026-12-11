@@ -49,49 +49,6 @@ def redis_container(shared_network: Any) -> Iterator[Any]:
     yield from _delegate_container_fixture("redis_container", shared_network)
 
 
-def _is_unit_path(arg: str) -> bool:
-    """Whether a pytest CLI path argument targets a ``tests/unit`` directory."""
-    parts = Path(arg.split("::", 1)[0]).parts
-    return any(parts[i : i + 2] == ("tests", "unit") for i in range(len(parts) - 1))
-
-
-def _is_unit_only_run(config: pytest.Config) -> bool:
-    """Whether pytest was invoked for unit tests only."""
-    markexpr = (getattr(config.option, "markexpr", "") or "").strip()
-    if markexpr == "unit":
-        return True
-    if markexpr:
-        return False
-    args = getattr(config, "args", ())
-    return bool(args) and all(_is_unit_path(str(arg)) for arg in args)
-
-
-def pytest_report_header(config: pytest.Config | None = None) -> str | None:
-    """The host's FFmpeg, which tests that need some FFmpeg run with.
-
-    It differs between a developer machine and the GitHub runner; a statement
-    about FFmpeg's behaviour is tested with the image's (testing.md §4).
-    Skipped on unit-only runs so no subprocess is spawned needlessly.
-    """
-    if config is not None and _is_unit_only_run(config):
-        return None
-
-    import shutil
-    import subprocess
-
-    binary = shutil.which("ffmpeg")
-    if binary is None:
-        return "ffmpeg: none on this host"
-    try:
-        shown = subprocess.run(
-            [binary, "-version"], capture_output=True, text=True, timeout=10, check=False
-        )
-        version = shown.stdout.splitlines()[0]
-    except OSError, subprocess.SubprocessError, IndexError:
-        version = "its version could not be read"
-    return f"ffmpeg: {version} ({binary})"
-
-
 @pytest.fixture
 async def _dispose_default_database_engine_async() -> AsyncIterator[None]:
     """Close the cached default engine after an integration test.

@@ -7,8 +7,8 @@ so the Processor can resolve it to the microphone's ``id``.
 This test reproduces the exact production flow:
   1. Controller creates a Microphone row via ``upsert_microphone()``
   2. Controller computes workspace_name via ``generate_workspace_name()``
-  3. Controller derives workspace dir via ``build_recorder_spec()``
-  4. Recorder writes WAV files into that workspace dir
+  3. Controller derives workspace dir via ``build_recorder_config()``
+  4. Recorder writes FLAC or WAV files into that workspace dir
   5. Processor's ``index_recordings()`` looks up by workspace_name
 
 If the contract holds, recordings are indexed.
@@ -24,9 +24,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
-from silvasonic.controller.container_spec import build_recorder_spec, generate_workspace_name
+from silvasonic.controller.container_spec import generate_workspace_name
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
+from silvasonic.controller.recorder_config import build_recorder_config
 from silvasonic.core.database.session import (
     _get_engine,
     _get_session_factory,
@@ -53,8 +54,8 @@ class TestWorkspaceMicrophoneContract:
     1. Scan a USB device (simulated DeviceInfo)
     2. Upsert it into the microphones table (Controller's microphone_repository)
     3. Compute workspace_name (Controller's generate_workspace_name)
-    4. Build a Recorder container spec (Controller's container_spec)
-    5. Create WAV files in the workspace dir derived from the spec
+    4. Build a native RecorderConfig (Controller's recorder_config)
+    5. Create FLAC/WAV files in the workspace dir derived from the config
     6. Run the Processor's index_recordings()
     7. Assert that recordings are actually indexed
     """
@@ -139,8 +140,8 @@ class TestWorkspaceMicrophoneContract:
             microphone_row = await session.get(Microphone, db_microphone_id)
             assert microphone_row is not None
 
-            spec = build_recorder_spec(microphone_row, profile)
-            workspace_dir = spec.name.removeprefix("silvasonic-recorder-")
+            cfg = build_recorder_config(microphone_row, profile)
+            workspace_dir = cfg.workspace_name
 
         # --- Step 4: Recorder creates FLAC/WAV segment files in the workspace ---
         processed_dir = tmp_path / workspace_dir / "data" / "processed"

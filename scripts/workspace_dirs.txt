@@ -15,6 +15,7 @@ processor
 
 # --- Recorder ---
 recorder
+config/recorder
 
 # --- BirdNET ---
 birdnet

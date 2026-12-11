@@ -3,7 +3,7 @@
 A branch written before a base-image move still carries the old ``FROM`` and
 the old uv after a rebase that resolved without conflict, because a new
 Containerfile has nothing to conflict with. The stack then mixes Debian
-releases, with a different FFmpeg and SQLite per image, and nothing else
+releases, with different system libraries and SQLite per image, and nothing else
 fails. The same holds for a Redis tag in a new test or compose file.
 These tests compare the references with each other, not with a version.
 """

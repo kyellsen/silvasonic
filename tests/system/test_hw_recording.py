@@ -45,13 +45,6 @@ from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.podman_client import SilvasonicPodmanClient
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.reconciler import MicrophoneStateEvaluator
-from silvasonic.recorder.ffmpeg_pipeline import (
-    PROCESSED_SAMPLE_RATE,
-    FFmpegConfig,
-    FFmpegPipeline,
-    probe_alsa_channel_option,
-)
-from silvasonic.recorder.workspace import ensure_workspace
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ._hw_helpers import (
@@ -92,34 +85,12 @@ pytestmark = [
 
 
 _USB_PRESENT = has_usb_audio_device()
+PROCESSED_SAMPLE_RATE = 48_000
 
 
 # ---------------------------------------------------------------------------
 # Polling helpers (replace fixed time.sleep)
 # ---------------------------------------------------------------------------
-
-
-def _ffprobe_wav(path: Path) -> tuple[int, int, str]:
-    """Return (sample_rate, channels, codec) via ffprobe."""
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=sample_rate,channels,codec_name",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert result.returncode == 0, f"ffprobe failed on {path.name}: {result.stderr}"
-    parts = result.stdout.strip().split(",")
-    assert len(parts) >= 3, f"Unexpected ffprobe output: {result.stdout}"
-    return int(parts[1]), int(parts[2]), parts[0]
 
 
 def _inspect_audio_segment(path: Path) -> tuple[int, int, str]:
@@ -181,44 +152,6 @@ class TestDeviceValidation:
                 card_line = line.strip()
                 break
         log.info("test.alsa_queryable", device=alsa_device, card_info=card_line)
-
-    def test_ffmpeg_accepts_device(self, primary_device: DeviceInfo) -> None:
-        """FFmpeg can open the ALSA device for a brief capture.
-
-        This is the host's FFmpeg, not the Recorder image's, so the channel
-        option is the one the Recorder would pick for it.
-        """
-        mic = require_primary_mic()
-        alsa_device = primary_device.alsa_device
-        sample_rate = mic.sample_rate_hz
-        channel_args = FFmpegConfig(channels=1).alsa_channel_args(probe_alsa_channel_option())
-
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-nostdin",
-                "-f",
-                "alsa",
-                "-sample_rate",
-                str(sample_rate),
-                *channel_args,
-                "-i",
-                alsa_device,
-                "-t",
-                "0.5",
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert result.returncode == 0, (
-            f"FFmpeg failed to open {alsa_device} at {sample_rate} Hz: {result.stderr}"
-        )
-        log.info("test.ffmpeg_accepted", device=alsa_device, sample_rate=sample_rate)
 
     @pytest.mark.skip(
         reason=(
@@ -289,97 +222,9 @@ class TestDeviceValidation:
 
 @pytest.mark.skipif(not _USB_PRESENT, reason="No USB-Audio device connected")
 class TestRealAudioCapture:
-    """Verify live audio capture with real hardware (FFmpeg on rc1; Rust skipped until rc2)."""
+    """Verify live audio capture with real hardware via native Rust Recorder."""
 
-    _SEGMENT_S = 3
-    _CAPTURE_S = 3.5
     _RUST_SEGMENT_S = 2
-
-    def _make_pipeline(
-        self,
-        workspace: Path,
-        device: str,
-        sample_rate: int,
-    ) -> FFmpegPipeline:
-        """Create a pipeline with test-friendly short segment duration."""
-        ensure_workspace(workspace)
-        cfg = FFmpegConfig(
-            sample_rate_hz=sample_rate,
-            channels=1,
-            sample_format="S16LE",
-            segment_duration_s=self._SEGMENT_S,
-            gain_db=0.0,
-        )
-        return FFmpegPipeline(config=cfg, workspace=workspace, device=device)
-
-    @staticmethod
-    def _run_pipeline(pipeline: FFmpegPipeline, duration_s: float) -> None:
-        """Start pipeline, wait for *duration_s*, then stop."""
-        pipeline.start()
-        time.sleep(duration_s)
-        pipeline.stop()
-
-    def test_pipeline_captures_valid_audio(
-        self,
-        primary_device: DeviceInfo,
-        tmp_path: Path,
-    ) -> None:
-        """FFmpegPipeline with real device produces valid WAV files.
-
-        Verifies:
-        1. At least 1 raw and 1 processed WAV file created.
-        2. Raw WAV header matches expected sample rate and codec.
-        3. Processed WAV has correct downsampled rate.
-        """
-        workspace = tmp_path / "capture_test"
-        pipeline = self._make_pipeline(
-            workspace,
-            primary_device.alsa_device,
-            require_primary_mic().sample_rate_hz,
-        )
-
-        self._run_pipeline(pipeline, self._CAPTURE_S)
-        assert not pipeline.is_active, "Pipeline should be inactive after stop()"
-
-        data_dir = workspace / "data" / "raw"
-        wav_files = list(data_dir.glob("*.wav"))
-        assert len(wav_files) >= 1, (
-            f"Expected at least 1 WAV file in {data_dir}, "
-            f"found {len(wav_files)}. "
-            f"Buffer dir contents: {list((workspace / '.buffer' / 'raw').glob('*'))}"
-        )
-
-        proc_dir = workspace / "data" / "processed"
-        proc_wavs = list(proc_dir.glob("*.wav"))
-        assert len(proc_wavs) >= 1, (
-            f"Expected at least 1 processed WAV in {proc_dir}, found {len(proc_wavs)}"
-        )
-
-        log.info(
-            "test.capture_complete",
-            raw_count=len(wav_files),
-            processed_count=len(proc_wavs),
-        )
-
-        raw_sr, raw_ch, raw_codec = _ffprobe_wav(wav_files[0])
-        assert raw_ch >= 1
-        log.info(
-            "test.raw_wav_valid",
-            file=wav_files[0].name,
-            sample_rate=raw_sr,
-            channels=raw_ch,
-            codec=raw_codec,
-        )
-
-        proc_sr, _proc_ch, _proc_codec = _ffprobe_wav(proc_wavs[0])
-        assert proc_sr == PROCESSED_SAMPLE_RATE, (
-            f"Processed WAV SR {proc_sr} != {PROCESSED_SAMPLE_RATE}"
-        )
-        log.info(
-            "test.processed_wav_valid",
-            file=proc_wavs[0].name,
-            sample_rate=proc_sr,
-        )
 
     @pytest.mark.skip(
         reason=(

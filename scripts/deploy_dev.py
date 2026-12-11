@@ -7,7 +7,7 @@ builds the Svelte SPA natively via ``$BUILDPLATFORM``), transfers only that
 image via ``deploy/prototype/transfer_image.sh`` (content-digest checked,
 tmpfs-backed, low priority), and recreates ONLY that container on the Pi.
 
-Running Recorder containers are never stopped (0 s recording gap).
+Running Recorders are never stopped (0 s recording gap).
 
 Usage:
     python3 scripts/deploy_dev.py <service> [--host USER@HOST]
@@ -59,8 +59,9 @@ SAFE_SERVICES: frozenset[str] = frozenset({"gateway", "api", "fleet-agent", "db-
 #: refused unless ``--allow-disruptive`` is passed explicitly.
 DISRUPTIVE_SERVICES: dict[str, str] = {
     "controller": (
-        "manages Tier 2 Recorder containers and shares the database-migrate image; "
-        "recreating it may affect Recorder adoption or assume schema changes"
+        "writes native Recorder config files, manages Tier 2 worker containers, "
+        "and shares the database-migrate image; recreating it may disrupt "
+        "reconciliation or assume schema changes"
     ),
     "processor": (
         "writes to the station database and owns Janitor deletion; may assume schema migrations"
@@ -74,8 +75,8 @@ FORBIDDEN_SERVICES: dict[str, str] = {
         "with preflight backup while the old stack records"
     ),
     "recorder": (
-        "Tier 2 audio capture container managed by Controller; restarting it "
-        "interrupts recording (Data Capture Integrity) — use station.yml"
+        "native systemd unit (silvasonic-recorder@<id>.service, ADR-0042 / ADR-0051), "
+        "not a Compose container; deploy via release tarball / install.py"
     ),
     "birdnet": (
         "Controller-managed Tier 2 worker (profile 'managed'), not a standalone "

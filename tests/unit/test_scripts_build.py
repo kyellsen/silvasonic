@@ -147,10 +147,10 @@ class TestTheFleetAgentIsBuiltWithItsProfile:
         monkeypatch.delenv("SILVASONIC_FLEET_URL", raising=False)
 
         [api] = _compose_commands(monkeypatch, "api")
-        [recorder] = _compose_commands(monkeypatch, "recorder")
+        [birdnet] = _compose_commands(monkeypatch, "birdnet")
 
         assert "fleet" not in _profiles(api)
-        assert "managed" in _profiles(recorder)
+        assert "managed" in _profiles(birdnet)
 
 
 @pytest.mark.unit

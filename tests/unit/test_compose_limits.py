@@ -1,11 +1,12 @@
 """Unit tests: every service has its resource limits, in one place each (ADR-0020).
 
-Tier 2 containers run with the limits of the Controller (``SYSTEM_WORKERS``,
-``RecorderEnvConfig``); their ``managed`` blocks in ``compose.yml`` are
-templates and must say the same.  Tier 1 containers run with the limits in
-``compose.yml``; the station play's migrate step repeats the migrate
-service's.  Together the limits of a default station fit the default board,
-a Raspberry Pi 5 with 4 GB (Kyell, 2026-12-06), with room left for the
+Tier 2 containers run with the limits of the Controller (``SYSTEM_WORKERS``);
+their ``managed`` blocks in ``compose.yml`` are templates and must say the
+same.  The native Recorder runs as ``deploy/native/systemd/silvasonic-recorder@.service``
+(ADR-0042 / ADR-0051) with its limits in that unit file.  Tier 1 containers
+run with the limits in ``compose.yml``; the station play's migrate step repeats
+the migrate service's.  Together the limits of a default station fit the
+default board, a Raspberry Pi 5 with 4 GB (2026-12-06), with room left for the
 kernel, Podman and the page cache.
 """
 
@@ -18,14 +19,11 @@ from typing import Any
 import pytest
 import yaml
 from silvasonic.controller import birdnet_model
-from silvasonic.controller.container_spec import (
-    _RECORDER_OOM_SCORE_ADJ,
-    RecorderEnvConfig,
-)
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 _ROOT = Path(__file__).resolve().parents[2]
 _COMPOSE_FILE = _ROOT / "compose.yml"
+_RECORDER_UNIT = _ROOT / "deploy" / "native" / "systemd" / "silvasonic-recorder@.service"
 _STATION_PLAY = _ROOT / "deploy" / "prototype" / "station.yml"
 _ADR = _ROOT / "docs" / "adr" / "0020-resource-limits-qos.md"
 
@@ -48,13 +46,12 @@ _RECORDERS_ON_A_DEFAULT_STATION = 2
 _DEFAULT_STATION_BUDGET_MIB = 2560
 
 
-def _recorder_default(field: str) -> Any:
-    """The Recorder's default, whatever the environment or ``.env`` overrides.
-
-    A station's override (``SILVASONIC_RECORDER_MEMORY_LIMIT=512m``, the way
-    back from 256m) is its own decision and outside the default's budget.
-    """
-    return RecorderEnvConfig.model_fields[field].default
+def _unit_directive(name: str) -> str:
+    """Read a ``[Service]`` directive from the native Recorder template unit."""
+    text = _RECORDER_UNIT.read_text(encoding="utf-8")
+    match = re.search(rf"^{re.escape(name)}=(\S+)$", text, re.MULTILINE)
+    assert match is not None, f"{_RECORDER_UNIT.name} does not define {name}="
+    return match.group(1)
 
 
 def _services() -> dict[str, dict[str, Any]]:
@@ -105,25 +102,19 @@ class TestTemplatesSayWhatTheControllerRuns:
         assert float(template["cpus"]) == worker.cpu_limit
         assert template["oom_score_adj"] == worker.oom_score_adj
 
-    def test_recorder_template_equals_recorder_defaults(self) -> None:
-        template = _services()["recorder"]
-        assert _managed(template)
-        assert _mib(template["mem_limit"]) == _mib(_recorder_default("RECORDER_MEMORY_LIMIT"))
-        assert float(template["cpus"]) == _recorder_default("RECORDER_CPU_LIMIT")
-        assert template["oom_score_adj"] == _RECORDER_OOM_SCORE_ADJ
-
-    def test_a_station_override_leaves_the_template_at_the_default(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A station's way back to 512m is its own; the template says the default."""
-        monkeypatch.setenv("SILVASONIC_RECORDER_MEMORY_LIMIT", "512m")
-        assert RecorderEnvConfig().RECORDER_MEMORY_LIMIT == "512m"
-
-        self.test_recorder_template_equals_recorder_defaults()
+    def test_native_recorder_unit_holds_protected_limits(self) -> None:
+        """The Recorder is a native systemd unit, never a compose service, with strict QoS."""
+        assert "recorder" not in _services()
+        assert _mib(_unit_directive("MemoryMax")) == birdnet_model.RECORDER_MEMORY_LIMIT_MIB
+        assert _mib(_unit_directive("MemoryMax")) == 256
+        assert int(_unit_directive("OOMScoreAdjust")) == -999
+        assert int(_unit_directive("CPUWeight")) == 1000
+        assert int(_unit_directive("IOWeight")) == 1000
+        assert int(_unit_directive("Nice")) == -10
 
     def test_every_managed_block_has_a_controller_source(self) -> None:
         managed = {name for name, service in _services().items() if _managed(service)}
-        assert managed == {"recorder"} | {worker.name for worker in SYSTEM_WORKERS}
+        assert managed == {worker.name for worker in SYSTEM_WORKERS}
 
 
 @pytest.mark.unit
@@ -137,9 +128,7 @@ class TestDefaultStationFitsFourGigabytes:
             for name, service in services.items()
             if _on_a_station(service) and not _managed(service) and name not in _ONE_SHOTS
         }
-        recorders = _RECORDERS_ON_A_DEFAULT_STATION * _mib(
-            _recorder_default("RECORDER_MEMORY_LIMIT")
-        )
+        recorders = _RECORDERS_ON_A_DEFAULT_STATION * _mib(_unit_directive("MemoryMax"))
         workers = sum(_mib(worker.memory_limit) for worker in SYSTEM_WORKERS)
 
         shipped = sum(tier1.values()) + recorders + workers
@@ -192,6 +181,7 @@ class TestTheBirdnetRuleUsesTheseNumbers:
         assert tier1 == birdnet_model.TIER1_LIMITS_MIB
         assert birdnet_model.HOST_RESERVE_MIB == 4030 - _DEFAULT_STATION_BUDGET_MIB
         assert birdnet_model.RECORDERS_ON_A_DEFAULT_STATION == _RECORDERS_ON_A_DEFAULT_STATION
+        assert _mib(_unit_directive("MemoryMax")) == birdnet_model.RECORDER_MEMORY_LIMIT_MIB
 
 
 @pytest.mark.unit

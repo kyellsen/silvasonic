@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import inspect
 import re
 import subprocess
 import sys
@@ -216,24 +215,8 @@ class TestHardwareTestContract:
             + "\n".join(offenders)
         )
 
-    def test_ffmpeg_hardware_tests_remain_active_on_rc1(self) -> None:
-        """Main's FFmpeg hardware tests stay active while FFmpeg still records."""
+    def test_no_ffmpeg_hardware_tests_remain(self) -> None:
+        """The Python/FFmpeg Recorder is removed; no FFmpeg hardware test remains."""
         mod = _import_system_module("test_hw_recording")
-        assert hasattr(mod.TestDeviceValidation, "test_ffmpeg_accepts_device"), (
-            "main's TestDeviceValidation.test_ffmpeg_accepts_device is missing"
-        )
-        assert hasattr(mod.TestRealAudioCapture, "test_pipeline_captures_valid_audio"), (
-            "main's TestRealAudioCapture.test_pipeline_captures_valid_audio is missing"
-        )
-        for fn in (
-            mod.TestDeviceValidation.test_ffmpeg_accepts_device,
-            mod.TestRealAudioCapture.test_pipeline_captures_valid_audio,
-        ):
-            marks = getattr(fn, "pytestmark", [])
-            assert not any(m.name == "skip" for m in marks), (
-                f"{fn.__qualname__} must not be unconditionally skipped on rc1"
-            )
-        capture_src = inspect.getsource(mod.TestRealAudioCapture.test_pipeline_captures_valid_audio)
-        assert "FFmpegPipeline" in capture_src or "_make_pipeline" in capture_src, (
-            "test_pipeline_captures_valid_audio must test FFmpegPipeline on rc1"
-        )
+        assert not hasattr(mod.TestDeviceValidation, "test_ffmpeg_accepts_device")
+        assert not hasattr(mod.TestRealAudioCapture, "test_pipeline_captures_valid_audio")
