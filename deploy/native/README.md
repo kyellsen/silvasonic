@@ -30,7 +30,7 @@ Per `systemd.slice(5)`, hyphens in slice names encode cgroup hierarchy from `-.s
 
 ### Stage 1 Drop-In Keys (**Transitional**)
 
-During Stage 1 soak, one microphone is switched off in the app while the native Recorder runs as the existing station user into the existing workspace. The installer drop-in overrides `User=`, `Group=`, `ReadWritePaths=` (starting with an empty `ReadWritePaths=` reset line because systemd treats `ReadWritePaths=` as an additive list, then listing `/run/silvasonic` and `<data-root>/recorder`), and `ProtectHome=` (when the existing workspace lives under `/home`) and applies `tmpfiles/silvasonic.conf` with the station owner. In Stage 2, the standalone defaults (`silvasonic:silvasonic`, `/var/lib/silvasonic`, `ProtectHome=yes`) take effect without a drop-in.
+During Stage 1, the native Recorder runs as the existing station user into the existing workspace before Stage 2 moves the station to `silvasonic:silvasonic` and `/var/lib/silvasonic`. The installer drop-in overrides `User=`, `Group=`, `ReadWritePaths=` (starting with an empty `ReadWritePaths=` reset line because systemd treats `ReadWritePaths=` as an additive list, then listing `/run/silvasonic` and `<data-root>/recorder`), and `ProtectHome=` (when the existing workspace lives under `/home`) and applies `tmpfiles/silvasonic.conf` with the station owner. In Stage 2, the standalone defaults (`silvasonic:silvasonic`, `/var/lib/silvasonic`, `ProtectHome=yes`) take effect without a drop-in.
 
 ---
 

@@ -997,7 +997,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=float,
         default=None,
         metavar="EPOCH",
-        help="measure nothing; report the audio missing in segments started since this Unix time",
+        help=(
+            "measure nothing; report the audio missing in segments started since this Unix time "
+            "(for journaled native streams, files already pruned by the Janitor inside the window "
+            "cannot be told apart from lost files and count as missing)"
+        ),
     )
     return parser.parse_args(argv)
 
