@@ -114,6 +114,21 @@
           silvasonic_image_source must be 'local' or 'ghcr', got
           {{ silvasonic_image_source | to_json }}.
 
+    # Fleet settings belong in ~/silvasonic/.env on the station by hand (mode
+    # 0600), never in the silvasonic_env play variable: writing SILVASONIC_FLEET_URL
+    # later in the play would enable the fleet profile after image selection
+    # skipped fleet-agent, and SILVASONIC_FLEET_TOKEN must never pass through
+    # play variables or logs (ADR-0047).
+    - name: Refuse fleet settings in silvasonic_env play variable
+      ansible.builtin.assert:
+        that:
+          - "'SILVASONIC_FLEET_URL' not in silvasonic_env"
+          - "'SILVASONIC_FLEET_TOKEN' not in silvasonic_env"
+        fail_msg: >-
+          SILVASONIC_FLEET_URL and SILVASONIC_FLEET_TOKEN belong in
+          ~/silvasonic/.env on the station by hand (mode 0600), not in
+          silvasonic_env (docs/deployment/fleet_server.md §3).
+
     # The last task counts the audio the Recorders lost from here on.
     - name: Note when the rollout began
       ansible.builtin.command:
@@ -450,21 +465,6 @@
         chdir: "{{ silvasonic_control_checkout }}"
       register: silvasonic_compose
       changed_when: false
-
-    # Fleet settings belong in ~/silvasonic/.env on the station by hand (mode
-    # 0600), never in the silvasonic_env play variable: writing SILVASONIC_FLEET_URL
-    # later in the play would enable the fleet profile after image selection
-    # skipped fleet-agent, and SILVASONIC_FLEET_TOKEN must never pass through
-    # play variables or logs (ADR-0047).
-    - name: Refuse fleet settings in silvasonic_env play variable
-      ansible.builtin.assert:
-        that:
-          - "'SILVASONIC_FLEET_URL' not in silvasonic_env"
-          - "'SILVASONIC_FLEET_TOKEN' not in silvasonic_env"
-        fail_msg: >-
-          SILVASONIC_FLEET_URL and SILVASONIC_FLEET_TOKEN belong in
-          ~/silvasonic/.env on the station by hand (mode 0600), not in
-          silvasonic_env (docs/deployment/fleet_server.md §3).
 
     # The Fleet-Agent runs when the station's own .env sets a non-empty
     # SILVASONIC_FLEET_URL, matching scripts/compose.py::fleet_agent_runs()
