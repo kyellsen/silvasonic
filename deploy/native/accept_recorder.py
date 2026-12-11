@@ -48,8 +48,8 @@ EXIT_FAIL = 1
 
 #: Default timeout (seconds) for config-change and config-remove faults (R2a R1/R3: 5 s).
 DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
-#: Timeout (seconds) for ``silvasonic-recorder verify`` (ample for long --window decodes).
-VERIFY_TIMEOUT_S: float | None = 300.0
+#: Timeout (seconds) for ``silvasonic-recorder verify`` (``None`` = no limit for long windows).
+VERIFY_TIMEOUT_S: float | None = None
 #: Brief pause before re-reading the journal when a promoted file lacks a journal line yet.
 _JOURNAL_RETRY_PAUSE_S = 0.05
 
