@@ -90,6 +90,54 @@ class TestRuntimeDirectory:
         assert path == xdg / "silvasonic"
         assert sorted(p.name for p in path.iterdir()) == sorted(RUNTIME_SUBDIRS)
 
+    def test_default_fallback_to_xdg_runtime_dir_is_quiet(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L6: dev fallback from unset default /run/silvasonic to XDG tmpfs prints no errors."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        xdg = tmp_path / "xdg"
+        xdg.mkdir()
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+        real_make = compose_mod._make_runtime_dir
+
+        def refuse_system_run(path: Path) -> None:
+            if path == Path("/run/silvasonic"):
+                raise PermissionError("Permission denied: '/run/silvasonic'")
+            real_make(path)
+
+        with (
+            patch("compose.load_env_value", return_value=None),
+            patch("compose._make_runtime_dir", side_effect=refuse_system_run),
+        ):
+            path = prepare_runtime_dir()
+
+        captured = capsys.readouterr()
+        assert path == xdg / "silvasonic"
+        assert captured.err == ""
+
+    def test_system_default_runtime_dir_preserves_0755_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L6: /run/silvasonic keeps tmpfiles 0755 and strips only group/world write bits."""
+        monkeypatch.delenv(RUNTIME_VAR, raising=False)
+        fake_run = tmp_path / "run-silvasonic"
+        fake_run.mkdir(mode=0o755)
+        fake_run.chmod(0o755)
+
+        monkeypatch.setattr(compose_mod, "DEFAULT_RUNTIME_PATH", fake_run)
+        with patch("compose.load_env_value", return_value=None):
+            assert prepare_runtime_dir() == fake_run
+        assert fake_run.stat().st_mode & 0o777 == 0o755
+
+        # Group/world write bits on the default runtime dir are still clamped to 0755.
+        fake_run.chmod(0o777)
+        with patch("compose.load_env_value", return_value=None):
+            assert prepare_runtime_dir() == fake_run
+        assert fake_run.stat().st_mode & 0o777 == 0o755
+
     def test_env_file_value_is_used(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A path set in .env counts when the environment has none."""
         monkeypatch.delenv(RUNTIME_VAR, raising=False)
