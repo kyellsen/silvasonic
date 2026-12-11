@@ -855,31 +855,14 @@ def run_tick(
 
 
 def resolve_state_path() -> Path:
-    """Resolve the state JSON path from env overrides or systemd's ``RUNTIME_DIRECTORY``."""
-    override = os.environ.get("SILVASONIC_WIFI_WATCHDOG_STATE_FILE", "").strip()
-    if override:
-        return Path(override)
+    """Resolve the state JSON path under systemd's ``RUNTIME_DIRECTORY``."""
     runtime_dir = os.environ.get("RUNTIME_DIRECTORY", "").strip() or DEFAULT_RUNTIME_DIR
     return Path(runtime_dir) / DEFAULT_STATE_FILENAME
 
 
-def resolve_down_grace_s() -> float:
-    """Resolve ``DOWN_GRACE_S`` from environment or fall back to the 180 s default."""
-    raw = os.environ.get("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", "").strip()
-    if not raw:
-        return DOWN_GRACE_S
-    try:
-        value = float(raw)
-    except ValueError:
-        return DOWN_GRACE_S
-    if not math.isfinite(value) or value < 0:
-        return DOWN_GRACE_S
-    return value
-
-
 def main() -> int:
     """Entry point for the oneshot Wi-Fi reconnect watchdog."""
-    return run_tick(resolve_state_path(), down_grace_s=resolve_down_grace_s())
+    return run_tick(resolve_state_path())
 
 
 if __name__ == "__main__":

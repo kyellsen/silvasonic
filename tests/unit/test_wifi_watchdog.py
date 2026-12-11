@@ -14,24 +14,38 @@ from __future__ import annotations
 import ast
 import configparser
 import importlib.util
+import inspect
 import json
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import jinja2
 import pytest
 import yaml
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+from tests.unit._station_playbook import (
+    REPO_ROOT as _REPO_ROOT,
+)
+from tests.unit._station_playbook import (
+    EffectiveTask as _EffectiveTask,
+)
+from tests.unit._station_playbook import (
+    evaluate_when as _evaluate_when,
+)
+from tests.unit._station_playbook import (
+    load_station_play as _load_station_play,
+)
+from tests.unit._station_playbook import (
+    station_effective_tasks as _station_effective_tasks,
+)
+
 _WATCHDOG_DIR = _REPO_ROOT / "deploy" / "wifi-watchdog"
 _SCRIPT_PATH = _WATCHDOG_DIR / "silvasonic-wifi-watchdog.py"
 _SERVICE_PATH = _WATCHDOG_DIR / "silvasonic-wifi-watchdog.service"
 _TIMER_PATH = _WATCHDOG_DIR / "silvasonic-wifi-watchdog.timer"
-_PLAYBOOK_PATH = _REPO_ROOT / "deploy" / "prototype" / "station.yml"
 
 _HOST_SCRIPT_PATH = "/usr/local/sbin/silvasonic-wifi-watchdog.py"
 _HOST_SERVICE_PATH = "/etc/systemd/system/silvasonic-wifi-watchdog.service"
@@ -1192,24 +1206,148 @@ class TestWifiWatchdogDecisions:
             None,
         )
 
-    def test_runtime_directory_and_grace_resolution(
+    def test_runtime_directory_resolution(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         mod = _load_watchdog()
-        monkeypatch.delenv("SILVASONIC_WIFI_WATCHDOG_STATE_FILE", raising=False)
         monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
         assert mod.resolve_state_path() == tmp_path / "state.json"
 
-        custom_state = tmp_path / "custom.json"
-        monkeypatch.setenv("SILVASONIC_WIFI_WATCHDOG_STATE_FILE", str(custom_state))
-        assert mod.resolve_state_path() == custom_state
+        monkeypatch.delenv("RUNTIME_DIRECTORY", raising=False)
+        assert mod.resolve_state_path() == Path("/run/silvasonic-wifi-watchdog/state.json")
 
-        monkeypatch.delenv("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", raising=False)
-        assert mod.resolve_down_grace_s() == 180.0
-        monkeypatch.setenv("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", "60")
-        assert mod.resolve_down_grace_s() == 60.0
-        monkeypatch.setenv("SILVASONIC_WIFI_WATCHDOG_DOWN_GRACE_S", "invalid")
-        assert mod.resolve_down_grace_s() == 180.0
+    def test_decide_radio_off_with_eligible_profiles_clears_outage_state(self) -> None:
+        mod = _load_watchdog()
+        facts = mod.NetworkFacts(
+            wifi_radio_enabled=False,
+            devices=(mod.WifiDevice("wlan0", "disconnected"),),
+            profiles=(mod.WifiProfile(_UUID_1, "802-11-wireless", True, 10, "infrastructure"),),
+        )
+        prev = mod.WatchdogState(
+            devices={
+                "wlan0": mod.DeviceState(
+                    first_seen_down=100.0,
+                    failed_attempts=3,
+                    next_attempt_at=900.0,
+                    last_success_at=50.0,
+                    reconnect_count=2,
+                )
+            }
+        )
+        decision = mod.decide(facts, prev, now=500.0)
+        assert decision.actions == ()
+        assert decision.logs == ()
+        dev_after = decision.state.devices["wlan0"]
+        assert dev_after.first_seen_down is None
+        assert dev_after.failed_attempts == 0
+        assert dev_after.next_attempt_at is None
+        assert dev_after.last_success_at == 50.0
+        assert dev_after.reconnect_count == 2
+
+    def test_run_nmcli_sets_c_locale_and_passes_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mod = _load_watchdog()
+        recorded: dict[str, Any] = {}
+
+        def fake_subprocess_run(
+            cmd: list[str],
+            *,
+            capture_output: bool,
+            text: bool,
+            timeout: float,
+            check: bool,
+            env: dict[str, str],
+        ) -> subprocess.CompletedProcess[str]:
+            recorded["cmd"] = cmd
+            recorded["capture_output"] = capture_output
+            recorded["text"] = text
+            recorded["timeout"] = timeout
+            recorded["check"] = check
+            recorded["env"] = env
+            return subprocess.CompletedProcess(cmd, 0, "enabled:enabled\n", "")
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_subprocess_run)
+        result = mod.run_nmcli(["nmcli", "radio", "all"], 12.5)
+        assert result == mod.CommandResult(0, "enabled:enabled\n", "")
+        assert recorded["cmd"] == ["nmcli", "radio", "all"]
+        assert recorded["timeout"] == 12.5
+        assert recorded["capture_output"] is True
+        assert recorded["text"] is True
+        assert recorded["check"] is False
+        assert recorded["env"]["LC_ALL"] == "C"
+        assert recorded["env"]["LANG"] == "C"
+
+    def test_main_exits_zero_and_run_tick_defaults_to_monotonic_clock(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        mod = _load_watchdog()
+        assert inspect.signature(mod.run_tick).parameters["clock"].default is time.monotonic
+
+        monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+        monkeypatch.setattr(
+            mod,
+            "run_nmcli",
+            lambda _cmd, _timeout: mod.CommandResult(8, "", "NetworkManager is not running."),
+        )
+        assert mod.main() == 0
+
+    def test_parsers_reject_option_like_device_names_and_uuids(self) -> None:
+        mod = _load_watchdog()
+        devices = mod.parse_wifi_devices(
+            "-wlan0:wifi:disconnected\n--evil:wifi:disconnected\nwlan0:wifi:disconnected\n"
+        )
+        assert devices == (mod.WifiDevice("wlan0", "disconnected"),)
+
+        summaries, _names = mod.parse_connection_summaries(
+            f"BadNet:--bad-uuid:802-11-wireless:yes:10:\n"
+            f"GoodNet:{_UUID_1}:802-11-wireless:yes:10:\n"
+        )
+        assert [s.uuid for s in summaries] == [_UUID_1]
+
+    @pytest.mark.parametrize(
+        ("exc", "expected_reason"),
+        [
+            (FileNotFoundError("nmcli"), "nmcli_missing"),
+            (PermissionError("nmcli"), "nmcli_unusable"),
+        ],
+    )
+    def test_nmcli_unavailable_during_connection_up_exits_zero_and_rolls_back_presave(
+        self, tmp_path: Path, exc: Exception, expected_reason: str
+    ) -> None:
+        mod = _load_watchdog()
+        state_file = tmp_path / "state.json"
+        fake = _FakeNmcli(
+            mod,
+            connections_out=f"Cedar:{_UUID_1}:802-11-wireless:yes:10:\n",
+            details={_UUID_1: "802-11-wireless.mode:infrastructure\n"},
+            up_results={_UUID_1: exc},
+        )
+        logs: list[str] = []
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 100.0,
+                wall_clock=lambda: 1700000100.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        logs.clear()
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 300.0,
+                wall_clock=lambda: 1700000300.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert any(f"reason={expected_reason}" in line for line in logs)
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved["devices"]["wlan0"]["failed_attempts"] == 0
 
 
 # --- R3: systemd unit files & station playbook checks -----------------------
@@ -1244,81 +1382,6 @@ def _assert_names_no_silvasonic_unit(parser: _CasePreservingConfigParser) -> Non
             )
 
 
-@dataclass(frozen=True)
-class _EffectiveTask:
-    task: dict[str, Any]
-    when_clauses: tuple[Any, ...]
-    tags: frozenset[str]
-    top_level_index: int
-
-
-def _load_station_play() -> dict[str, Any]:
-    plays = yaml.safe_load(_PLAYBOOK_PATH.read_text(encoding="utf-8"))
-    assert isinstance(plays, list) and len(plays) == 1
-    play = plays[0]
-    assert isinstance(play, dict)
-    return play
-
-
-def _normalize_when(raw: Any) -> tuple[Any, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, list):
-        return tuple(raw)
-    return (raw,)
-
-
-def _normalize_tags(raw: Any) -> frozenset[str]:
-    if raw is None:
-        return frozenset()
-    if isinstance(raw, str):
-        return frozenset({raw})
-    return frozenset(str(tag) for tag in raw)
-
-
-def _flatten_tasks(
-    entries: list[dict[str, Any]],
-    *,
-    inherited_when: tuple[Any, ...] = (),
-    inherited_tags: frozenset[str] = frozenset(),
-    top_level_index: int | None = None,
-) -> list[_EffectiveTask]:
-    flattened: list[_EffectiveTask] = []
-    for idx, entry in enumerate(entries):
-        effective_index = idx if top_level_index is None else top_level_index
-        combined_when = inherited_when + _normalize_when(entry.get("when"))
-        combined_tags = inherited_tags | _normalize_tags(entry.get("tags"))
-        if "block" in entry:
-            for section in ("block", "rescue", "always"):
-                nested = entry.get(section)
-                if isinstance(nested, list):
-                    flattened.extend(
-                        _flatten_tasks(
-                            nested,
-                            inherited_when=combined_when,
-                            inherited_tags=combined_tags,
-                            top_level_index=effective_index,
-                        )
-                    )
-        else:
-            flattened.append(
-                _EffectiveTask(
-                    task=entry,
-                    when_clauses=combined_when,
-                    tags=combined_tags,
-                    top_level_index=effective_index,
-                )
-            )
-    return flattened
-
-
-def _station_effective_tasks(play: dict[str, Any] | None = None) -> list[_EffectiveTask]:
-    loaded_play = _load_station_play() if play is None else play
-    tasks = loaded_play["tasks"]
-    assert isinstance(tasks, list)
-    return _flatten_tasks(tasks)
-
-
 def _watchdog_tasks(tasks: list[_EffectiveTask]) -> list[_EffectiveTask]:
     return [item for item in tasks if "wifi-watchdog" in item.tags]
 
@@ -1326,45 +1389,6 @@ def _watchdog_tasks(tasks: list[_EffectiveTask]) -> list[_EffectiveTask]:
 def _mentions_watchdog(task: dict[str, Any]) -> bool:
     serialized = yaml.safe_dump(task)
     return "wifi-watchdog" in serialized or "wifi_watchdog" in serialized
-
-
-def _ansible_bool(value: Any) -> bool:
-    if value is None or isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in {"true", "yes", "on", "1", "y", "t"}:
-            return True
-        if normalized in {"false", "no", "off", "0", "n", "f", ""}:
-            return False
-        raise ValueError(f"Unrecognized boolean string: {value!r}")
-    if isinstance(value, int):
-        return value != 0
-    return bool(value)
-
-
-def _ansible_result_flag(flag: str) -> Any:
-    def _test(value: Any) -> bool:
-        return isinstance(value, Mapping) and bool(value.get(flag, False))
-
-    return _test
-
-
-def _evaluate_when(clauses: tuple[Any, ...], context: Mapping[str, Any]) -> bool:
-    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    env.filters["bool"] = _ansible_bool
-    env.tests["changed"] = _ansible_result_flag("changed")
-    env.tests["skipped"] = _ansible_result_flag("skipped")
-    env.tests["failed"] = _ansible_result_flag("failed")
-    for clause in clauses:
-        if isinstance(clause, bool):
-            if not clause:
-                return False
-            continue
-        expr = env.compile_expression(str(clause))
-        if not bool(expr(**context)):
-            return False
-    return True
 
 
 def _is_install_action(task: dict[str, Any]) -> bool:
@@ -1541,12 +1565,26 @@ class TestWifiWatchdogPlaybook:
             t["ansible.builtin.copy"]["dest"]: t for t in tasks if "ansible.builtin.copy" in t
         }
         assert set(copies) == {_HOST_SCRIPT_PATH, _HOST_SERVICE_PATH, _HOST_TIMER_PATH}
+        assert (
+            copies[_HOST_SCRIPT_PATH]["ansible.builtin.copy"]["src"]
+            == "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.py"
+        )
+        assert (
+            copies[_HOST_SERVICE_PATH]["ansible.builtin.copy"]["src"]
+            == "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.service"
+        )
+        assert (
+            copies[_HOST_TIMER_PATH]["ansible.builtin.copy"]["src"]
+            == "{{ silvasonic_dir }}/deploy/wifi-watchdog/silvasonic-wifi-watchdog.timer"
+        )
         assert copies[_HOST_SCRIPT_PATH]["ansible.builtin.copy"]["mode"] == "0755"
         assert copies[_HOST_SERVICE_PATH]["ansible.builtin.copy"]["mode"] == "0644"
         assert copies[_HOST_TIMER_PATH]["ansible.builtin.copy"]["mode"] == "0644"
         for copy_task in copies.values():
             assert copy_task.get("become") is True
             assert copy_task["ansible.builtin.copy"].get("remote_src") is True
+            assert copy_task["ansible.builtin.copy"].get("owner") == "root"
+            assert copy_task["ansible.builtin.copy"].get("group") == "root"
 
         start_tasks = [
             t
