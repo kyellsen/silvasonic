@@ -11,7 +11,8 @@
     "build": "svelte-kit sync && vite build",
     "preview": "vite preview",
     "i18n": "node scripts/compile-i18n.mjs",
-    "check": "svelte-kit sync && node scripts/compile-i18n.mjs && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "svelte-check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "check": "svelte-kit sync && node scripts/compile-i18n.mjs && pnpm run svelte-check",
     "lint": "biome ci .",
     "format:check": "biome format .",
     "fix": "biome check --write .",
@@ -21,7 +22,7 @@
     "gen:api:check": "node scripts/gen-api.mjs --check",
     "design:sync": "node scripts/sync-design.mjs",
     "design:check": "node scripts/sync-design.mjs --check",
-    "gate": "pnpm run lint && pnpm run design:check && pnpm run gen:api:check && pnpm run check && pnpm run test:unit",
+    "gate": "node scripts/gate.mjs",
     "test:e2e:container": "node scripts/e2e-container.mjs",
     "record:api": "node e2e/record.mjs"
   },
