@@ -2050,6 +2050,85 @@ class TestLoginLogoutAndSessionRoutes:
             async with env.writers() as db:
                 assert (await db.execute(select(AuthThrottle))).scalars().all() == []
 
+    async def test_login_503_on_final_write_rolls_back_throttle_lease_and_preserves_device(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: 503 database_busy on final sign-in write rolls back lease and preserves device."""
+        import silvasonic.api.routes.auth as auth_route
+        from silvasonic.apikit.problems import ApiError
+
+        clock = _FakeClock()
+        async with _auth_env(tmp_path, clock=clock) as env:
+            _, pw = await _add_user(env.writers, username="alice", role="viewer", now=clock.utc())
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=env.app), base_url="http://station.local"
+            ) as client:
+                _, _, device_cookie = await _login_client(client, username="alice", password=pw)
+                client.cookies.clear()
+
+                @contextlib.asynccontextmanager
+                async def _busy_write(
+                    _factory: async_sessionmaker[AsyncSession],
+                ) -> AsyncGenerator[AsyncSession]:
+                    raise ApiError(
+                        503,
+                        "database_busy",
+                        "The station database stayed locked; try again.",
+                        headers={"Retry-After": "5"},
+                    )
+                    yield  # pragma: no cover
+
+                monkeypatch.setattr(auth_route, "write", _busy_write)
+
+                # Ten right passwords hitting 503 database_busy must not delete the trusted device.
+                for _ in range(TRUSTED_DEVICE_MAX_FAILURES):
+                    r_503 = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "alice", "password": pw},
+                        headers=_csrf(Cookie=f"{DEVICE_COOKIE_NAME}={device_cookie}"),
+                    )
+                    assert (r_503.status_code, r_503.json()["code"]) == (503, "database_busy")
+
+                async with env.writers() as db:
+                    dev_row = await db.get(TrustedDevice, hash_token(device_cookie))
+                    assert dev_row is not None
+                    assert dev_row.failed_attempts == 0
+
+                # Untrusted right passwords hitting 503 must not consume account/ip buckets.
+                for _ in range(2):
+                    r_untrusted = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "alice", "password": pw},
+                        headers=_csrf(),
+                    )
+                    assert (r_untrusted.status_code, r_untrusted.json()["code"]) == (
+                        503,
+                        "database_busy",
+                    )
+
+                async with env.writers() as db:
+                    assert (await db.execute(select(AuthThrottle))).scalars().all() == []
+
+                # Best-effort rollback: if rollback itself raises 503, still answer 503 + log warn.
+                async def _busy_rollback(*_args: Any, **_kwargs: Any) -> None:
+                    raise ApiError(503, "database_busy", "Still locked")
+
+                monkeypatch.setattr(auth_route, "rollback_unjudged_throttle_lease", _busy_rollback)
+                with structlog.testing.capture_logs() as captured_logs:
+                    r_both_busy = await client.post(
+                        f"{PREFIX}/auth/login",
+                        json={"username": "alice", "password": pw},
+                        headers=_csrf(),
+                    )
+                assert (r_both_busy.status_code, r_both_busy.json()["code"]) == (
+                    503,
+                    "database_busy",
+                )
+                assert any(
+                    entry.get("event") == "auth.login_lease_rollback_failed"
+                    for entry in captured_logs
+                )
+
 
 @pytest.mark.integration
 class TestPasswordAndTokenRoutes:
