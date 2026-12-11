@@ -13,6 +13,7 @@ that it is UTF-8.
 
 import re
 import secrets
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,12 +24,16 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 from silvasonic.api.app import create_app
+from silvasonic.api.auth.crypto import hash_password
 from silvasonic.api.auth.middleware import CSRF_HEADER, HTTP_SESSION_COOKIE_NAME
+from silvasonic.api.auth.sessions import create_session
 from silvasonic.api.auth.setup import create_setup_code_file
 from silvasonic.api.auth.throttle import ACCOUNT_LIMIT
-from silvasonic.api.auth.tokens import issue_fleet_agent_token
+from silvasonic.api.auth.tokens import create_personal_token, issue_fleet_agent_token
 from silvasonic.api.settings import ApiSettings
+from silvasonic.api.writes import write
 from silvasonic.core.database.models import SettingsSection
+from silvasonic.core.database.models.system import User
 from silvasonic.core.database.session import create_station_engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -652,6 +657,209 @@ class TestContract:
                 statuses.add(r_429.status_code)
 
                 assert statuses == {200, 201, 204, 401, 403, 404, 409, 422, 429, 503}
+        finally:
+            await reader.dispose()
+            await writer.dispose()
+
+    async def test_users_and_audit_log_operations_conform(
+        self, tmp_path: Path, contract: dict[str, Any]
+    ) -> None:
+        """All 6 /users* and /audit-log operations and error statuses conform to openapi.yaml."""
+        db_path = tmp_path / "users-audit-contract.db"
+        writer = create_station_engine(db_path)
+        async with writer.connect() as conn:
+            await conn.exec_driver_sql("SELECT 1")
+        reader = create_station_engine(db_path, read_only=True)
+        writers = async_sessionmaker(writer, class_=AsyncSession, expire_on_commit=False)
+        csrf = {CSRF_HEADER: "1"}
+        merge_patch = {"Content-Type": "application/merge-patch+json"}
+        statuses: set[int] = set()
+        try:
+            admin_pw = f"contract-adm-{secrets.token_hex(12)}"
+            admin = User(
+                username="owner",
+                password_hash=await hash_password(admin_pw),
+                role="admin",
+                active=True,
+            )
+            async with write(writers) as db:
+                db.add(admin)
+                await db.flush()
+                _, admin_cookie = create_session(db, admin)
+                _, admin_token = create_personal_token(db, admin, name="adm-tok", role="admin")
+
+            auth_read = {"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={admin_cookie}"}
+            auth_write = {**csrf, **auth_read}
+            bearer = {"Authorization": f"Bearer {admin_token}"}
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station.local"
+            ) as http:
+                # 1. GET /users (401 + 200 + 422)
+                for r in (
+                    await http.get(f"{PREFIX}/users"),
+                    await http.get(f"{PREFIX}/users", params={"limit": 1}, headers=auth_read),
+                    await http.get(f"{PREFIX}/users", params={"limit": 0}, headers=auth_read),
+                ):
+                    assert_conforms(contract, r)
+                    statuses.add(r.status_code)
+
+                # 2. POST /users (403 session_required + 422 + 201 + 409)
+                r_post_403 = await http.post(
+                    f"{PREFIX}/users",
+                    json={
+                        "username": "nope",
+                        "password": f"pw-{secrets.token_hex(12)}",
+                        "role": "viewer",
+                    },
+                    headers=bearer,
+                )
+                assert r_post_403.status_code == 403
+                assert_conforms(contract, r_post_403)
+                statuses.add(r_post_403.status_code)
+
+                r_post_422 = await http.post(
+                    f"{PREFIX}/users",
+                    json={"username": "weak", "password": "z" * 16, "role": "viewer"},
+                    headers=auth_write,
+                )
+                assert r_post_422.status_code == 422
+                assert_conforms(contract, r_post_422)
+                statuses.add(r_post_422.status_code)
+
+                r_post = await http.post(
+                    f"{PREFIX}/users",
+                    json={
+                        "username": "reviewer",
+                        "password": f"pw-{secrets.token_hex(12)}",
+                        "display_name": "Reviewer",
+                        "role": "operator",
+                        "language": "de",
+                    },
+                    headers=auth_write,
+                )
+                assert r_post.status_code == 201
+                assert_conforms(contract, r_post)
+                statuses.add(r_post.status_code)
+                rev_id = r_post.json()["id"]
+
+                r_post_409 = await http.post(
+                    f"{PREFIX}/users",
+                    json={
+                        "username": "reviewer",
+                        "password": f"pw-{secrets.token_hex(12)}",
+                        "role": "viewer",
+                    },
+                    headers=auth_write,
+                )
+                assert r_post_409.status_code == 409
+                assert_conforms(contract, r_post_409)
+                statuses.add(r_post_409.status_code)
+
+                # Create a second user with no reviews for 204 DELETE.
+                r_post_del = await http.post(
+                    f"{PREFIX}/users",
+                    json={
+                        "username": "removable",
+                        "password": f"pw-{secrets.token_hex(12)}",
+                        "role": "viewer",
+                    },
+                    headers=auth_write,
+                )
+                assert r_post_del.status_code == 201
+                del_id = r_post_del.json()["id"]
+
+                # 3. GET /users/{user_id} (200 + 404)
+                for r in (
+                    await http.get(f"{PREFIX}/users/{rev_id}", headers=auth_read),
+                    await http.get(f"{PREFIX}/users/{UNKNOWN}", headers=auth_read),
+                ):
+                    assert_conforms(contract, r)
+                    statuses.add(r.status_code)
+
+                # 4. PATCH /users/{user_id} (200 + 404 + 409 last admin + 422)
+                for r in (
+                    await http.patch(
+                        f"{PREFIX}/users/{rev_id}",
+                        json={"display_name": "Reviewer Updated", "language": None},
+                        headers={**merge_patch, **auth_write},
+                    ),
+                    await http.patch(
+                        f"{PREFIX}/users/{UNKNOWN}",
+                        json={"display_name": "Ghost"},
+                        headers={**merge_patch, **auth_write},
+                    ),
+                    await http.patch(
+                        f"{PREFIX}/users/{admin.id}",
+                        json={"active": False},
+                        headers={**merge_patch, **auth_write},
+                    ),
+                    await http.patch(
+                        f"{PREFIX}/users/{rev_id}",
+                        json={},
+                        headers={**merge_patch, **auth_write},
+                    ),
+                ):
+                    assert_conforms(contract, r)
+                    statuses.add(r.status_code)
+
+                # Attach a reviewed detection to `reviewer` so DELETE returns 409 user_has_reviews.
+                st = Station(writer)
+                mic = microphone()
+                sp = species("Turdus merula", {"en": "Eurasian Blackbird"})
+                rec = recording(mic)
+                det = detection(
+                    rec,
+                    sp,
+                    review_state="confirmed",
+                    reviewed_at=T0,
+                    reviewed_by=uuid.UUID(rev_id),
+                )
+                await st.add(mic, sp)
+                await st.add(rec)
+                await st.detect(det)
+
+                # 5. DELETE /users/{user_id} (409 conflict + 409 user_has_reviews + 404 + 204)
+                r_del_last = await http.delete(f"{PREFIX}/users/{admin.id}", headers=auth_write)
+                assert (r_del_last.status_code, r_del_last.json()["code"]) == (409, "conflict")
+                assert_conforms(contract, r_del_last)
+
+                r_del_rev = await http.delete(f"{PREFIX}/users/{rev_id}", headers=auth_write)
+                assert (r_del_rev.status_code, r_del_rev.json()["code"]) == (
+                    409,
+                    "user_has_reviews",
+                )
+                assert_conforms(contract, r_del_rev)
+
+                r_del_404 = await http.delete(f"{PREFIX}/users/{UNKNOWN}", headers=auth_write)
+                assert r_del_404.status_code == 404
+                assert_conforms(contract, r_del_404)
+
+                r_del_204 = await http.delete(f"{PREFIX}/users/{del_id}", headers=auth_write)
+                assert r_del_204.status_code == 204
+                assert_conforms(contract, r_del_204)
+                statuses.add(r_del_204.status_code)
+
+                # 6. GET /audit-log (200 + filtered + 422)
+                for params in (
+                    {"limit": 10},
+                    {"actor_id": str(admin.id), "action": "user."},
+                    {"from": "2026-01-01T00:00:00Z", "to": "2027-01-01T00:00:00Z"},
+                    {"from": "2026-12-11T12:00:00Z", "to": "2026-12-11T12:00:00Z"},
+                ):
+                    r_audit = await http.get(
+                        f"{PREFIX}/audit-log", params=params, headers=auth_read
+                    )
+                    assert_conforms(contract, r_audit)
+                    statuses.add(r_audit.status_code)
+
+                assert statuses == {200, 201, 204, 401, 403, 404, 409, 422}
         finally:
             await reader.dispose()
             await writer.dispose()

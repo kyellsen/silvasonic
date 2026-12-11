@@ -197,7 +197,7 @@
 - [x] Already changed values and user-created profiles are never overwritten.
 - [x] After a database reset, all defaults are automatically restored on the next startup.
 
-> **Note:** No default user credentials are seeded on startup ([ADR-0034](../adr/0034-authentication-and-authorization.md)). Fresh installations start unclaimed and create the first administrator via the Station API first-boot setup (`POST /setup`) using the station's unique setup code.
+> **Note (AS-IS / TO-BE):** **AS-IS:** No default user credentials are seeded on startup ([ADR-0034](../adr/0034-authentication-and-authorization.md)); the Station API serves `POST /setup`, `/auth/*`, `/users` and `GET /audit-log`, while existing domain routes do not enforce sign-in yet. **TO-BE (Stage 2):** Fresh installations receive their unique setup code via the Stage 2 native stack and create the first administrator through `POST /setup`.
 
 ### References
 

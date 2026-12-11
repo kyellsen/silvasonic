@@ -345,7 +345,7 @@ These features are essential but are **intentionally not** exposed in the fronte
 | **Reconciliation Loop** (1s Polling) | US-C01, US-C03 | Controller | Internal mechanism — user only sees the result in the UI |
 | **Redis Nudge Subscriber** | US-C03, US-C07 | Controller | Internal messaging — UI writes to DB, Controller reacts |
 | **Profile Seeding** (YAML → DB) | US-C06, US-C08 | Controller | Bootstrapping on start — result visible in profile list |
-| **Auth Seeder** (bcrypt Default-Admin) | US-C08 | Controller | One-time initialization — result visible at login |
+| **Auth Seeder** *(retired — ADR-0034)* | US-C08 | Controller | Retired; fresh stations seed no default user and claim their first admin through `POST /setup` with a per-station setup code (provisioned in Stage 2) |
 | **Stable Device ID** (Vendor+Product+Serial) | US-C01 | Controller | Internal identification — user only sees the device name |
 | **Dual-Stream Buffer → Data Promotion** | US-R03 | Recorder | Filesystem mechanics — user only sees finished files in Indexer |
 | **FLAC Compression** before Upload | US-U01 | Processor (Cloud-Sync-Worker) | Transparent optimization — user only notices smaller upload sizes |

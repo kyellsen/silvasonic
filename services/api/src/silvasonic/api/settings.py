@@ -105,9 +105,13 @@ class ApiSettings(BaseSettings):
     #: full file on the station.
     API_EXPORT_DEADLINE_S: float = Field(default=600.0, gt=0)
 
-    #: Accept changes (``PATCH /modules/{id}`` and every later write).  Off
-    #: until sign-in with roles exists (ADR-0034): on, writes sit behind the
-    #: Gateway's single per-installation login (``silvasonic.api.writes``).
+    #: Accept domain changes (``PATCH /modules/{id}``, ``PATCH /detections/{id}``,
+    #: ``PATCH /station``, ``PATCH /microphones/{id}``, ``PATCH /settings/{section}``,
+    #: ``/network``).  Does not govern setup, auth or user-management writes
+    #: (``POST /setup``, ``/auth/*``, ``/users``), which use ``app.state.auth_writers``
+    #: unconditionally.  Off until sign-in with roles is enforced on domain routes
+    #: (ADR-0034): on, domain writes sit behind the Gateway's single per-installation
+    #: login (``silvasonic.api.writes``).
     API_WRITES_ENABLED: bool = False
 
     #: The network helper's socket (ADR-0048), mounted into this container

@@ -1872,7 +1872,7 @@ components:
       description: No such resource (`not_found`), or the feature is absent on this station (`module_unavailable`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     Conflict:
-      description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`, `user_has_reviews`)
+      description: The request contradicts the current state (`conflict`, `setup_completed`, `module_unavailable`, `last_uplink`)
       content: {application/problem+json: {schema: {$ref: '#/components/schemas/Problem'}}}
     WritesDisabled:
       description: The station accepts no changes (`writes_disabled`); `Info.writes_enabled` says so in advance
