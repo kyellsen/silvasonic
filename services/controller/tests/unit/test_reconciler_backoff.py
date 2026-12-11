@@ -10,7 +10,9 @@ everything instead of nothing (fail open).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -189,6 +191,100 @@ class TestReconcilerBackoff:
         assert [e["container"] for e in logs if e["event"] == "reconciler.start_held"] == [
             WORKER.name
         ]
+
+    async def test_deadlocked_worker_missing_heartbeat_is_removed_held_then_recreated(
+        self,
+    ) -> None:
+        """Missing Redis heartbeat removes worker in step 6, holds one cycle, then recreates it."""
+        containers: dict[str, dict[str, object]] = {}
+        next_id = 0
+
+        class _FakeManager:
+            def list_managed(self) -> list[dict[str, object]]:
+                return list(containers.values())
+
+            def get(self, name: str) -> dict[str, object] | None:
+                return next((c for c in containers.values() if c["name"] == name), None)
+
+            def sync_state(
+                self, desired: list[Tier2ServiceSpec], actual: list[dict[str, object]]
+            ) -> list[str]:
+                nonlocal next_id
+                actual_names = {str(c["name"]) for c in actual}
+                for spec in desired:
+                    if spec.name not in actual_names:
+                        next_id += 1
+                        cid = f"cid-{next_id}"
+                        containers[cid] = {**_running(spec), "id": cid}
+                return []
+
+            def stop_and_remove(self, name_or_id: str, timeout: int = 10) -> bool:
+                for key, c in list(containers.items()):
+                    if name_or_id in (key, c["name"]):
+                        del containers[key]
+                        return True
+                return False
+
+        mgr = _FakeManager()
+        loop = _loop(
+            [WORKER],
+            mgr,
+            redis_url="redis://unused",
+            stale_timeout_s=0.05,
+            start_backoff=StartBackoff(first_delay_s=0.05),
+        )
+        redis_store: dict[str, bytes] = {}
+        redis = AsyncMock()
+        redis.get = AsyncMock(side_effect=lambda k: redis_store.get(k))
+        redis.aclose = AsyncMock()
+
+        with (
+            _no_database(),
+            patch(
+                "silvasonic.core.redis.get_redis_connection",
+                new_callable=AsyncMock,
+                return_value=redis,
+            ),
+            capture_logs() as logs,
+        ):
+            # 1. Start worker
+            await loop._reconcile_once()
+            first = mgr.get(WORKER.name)
+            assert first is not None
+            first_id = first["id"]
+
+            # 2. Live heartbeat keeps it running
+            key = f"silvasonic:status:{WORKER.labels['io.silvasonic.device_id']}"
+            redis_store[key] = json.dumps(
+                {"timestamp": time.time(), "health": {"status": "ok", "live": True}}
+            ).encode()
+            await loop._reconcile_once()
+            assert (mgr.get(WORKER.name) or {}).get("id") == first_id
+
+            # 3. Missing heartbeat starts grace period only
+            redis_store.clear()
+            await loop._reconcile_once()
+            assert (mgr.get(WORKER.name) or {}).get("id") == first_id
+
+            # 4. Past stale_timeout_s: step 6 removes deadlocked worker
+            await asyncio.sleep(0.08)
+            await loop._reconcile_once()
+            assert mgr.get(WORKER.name) is None
+
+            # 5. Next cycle observes the short run and starts the hold
+            await loop._reconcile_once()
+            assert mgr.get(WORKER.name) is None
+
+            # 6. Past first_delay_s: replacement container starts
+            await asyncio.sleep(0.08)
+            await loop._reconcile_once()
+            replacement = mgr.get(WORKER.name)
+            assert replacement is not None
+            assert replacement["id"] != first_id
+
+        events = [e["event"] for e in logs]
+        assert "reconciler.worker_removed" in events
+        assert "reconciler.start_held" in events
 
     async def test_a_hung_worker_whose_config_drifted_leaves_its_successor_running(
         self,
