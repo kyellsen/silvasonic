@@ -1842,3 +1842,12 @@ class TestWifiWatchdogPlaybook:
             if "ansible.builtin.file" in t and t["ansible.builtin.file"].get("state") == "absent"
         ]
         assert removed == [_HOST_SCRIPT_PATH]
+
+    def test_watchdog_runs_after_stack_start(self) -> None:
+        tasks = _station_effective_tasks()
+        start_idx = next(
+            item.top_level_index for item in tasks if item.task.get("name") == "Start the stack"
+        )
+        wd_indices = [item.top_level_index for item in _watchdog_tasks(tasks)]
+        assert wd_indices
+        assert min(wd_indices) > start_idx
