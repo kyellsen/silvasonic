@@ -40,7 +40,9 @@ from silvasonic.api.routes.auth import (
 )
 from silvasonic.api.writes import write
 from silvasonic.apikit.problems import ApiError
+from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.schemas import api as v1
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
@@ -142,11 +144,16 @@ async def complete_setup(
             await rollback_unjudged_throttle_lease(auth_writers, lease, now=now)
         raise
 
-    async with write(auth_writers) as db:
-        _, raw_device_cookie = await issue_trusted_device(db, claimed.user.id, now=now)
-        await clear_setup_throttle(db)
+    raw_device_cookie: str | None = None
+    try:
+        async with write(auth_writers) as db:
+            _, raw_device_cookie = await issue_trusted_device(db, claimed.user.id, now=now)
+            await clear_setup_throttle(db)
+    except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
+        logger.warning("auth.setup_post_claim_write_failed", error=type(exc).__name__)
 
     is_https = is_https_request(request)
     set_session_cookie(response, claimed.raw_session_token, is_https=is_https)
-    set_device_cookie(response, raw_device_cookie, is_https=is_https)
+    if raw_device_cookie is not None:
+        set_device_cookie(response, raw_device_cookie, is_https=is_https)
     return session_to_schema(claimed.session, claimed.user, current_session_id=claimed.session.id)
