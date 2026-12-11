@@ -139,7 +139,7 @@ Inserts one row per optional feature into the `modules` table: each Tier 2 singl
 
 Writes the archive budget of [ADR-0040 §2.4](../../docs/adr/0040-storage-classes.md) when all three `SILVASONIC_ARCHIVE_BUDGET_*` variables are set: `_BYTES` (an integer), `_START` and `_END` (dates, both inclusive). They replace `budget_bytes`, `budget_start` and `budget_end` in the `archive` object of the `sync` section and leave every other setting alone. Like the cloud target, the variables win at every start while they are present; absent, the seeder does nothing. Partial or invalid values are logged and change nothing.
 
-> **No default user seeding ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)):** The Controller does **not** seed any rows into `users`. Fresh stations start unclaimed and create their first administrator through the Station API's first-boot setup (`POST /setup`) using the per-station setup code.
+> **No default user seeding ([ADR-0034](../../docs/adr/0034-authentication-and-authorization.md)) — AS-IS / TO-BE:** **AS-IS:** The Controller does **not** seed any rows into `users`; the Station API serves `POST /setup`, `/auth/*`, `/users` and `GET /audit-log`, while existing domain routes do not enforce sign-in yet and `GET /info` is unchanged. **TO-BE (Stage 2):** Fresh stations receive a per-station setup code via the native Stage 2 stack and create their first administrator through `POST /setup`.
 
 ### After a Database Reset
 

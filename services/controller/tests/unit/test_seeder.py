@@ -5,12 +5,14 @@ edge cases (missing files, invalid YAML, .gitkeep), and schema_map ↔
 defaults.yml parity.
 """
 
+import secrets
 import uuid
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import structlog.testing
 import yaml
 from silvasonic.controller.seeder import (
     ConfigSeeder,
@@ -370,15 +372,16 @@ birdnet:
         assert added["birdnet"]["min_confidence"] == 0.99
 
     async def test_retired_auth_section_is_ignored(self, tmp_path: Path) -> None:
-        """A legacy auth section (e.g. in defaults.override.yml) is never written to settings."""
+        """A legacy auth section in an edited config/defaults.yml is ignored and logged safely."""
+        sentinel_value = f"sentinel-{secrets.token_hex(8)}"
         yml = tmp_path / "defaults.yml"
         yml.write_text(
-            """
+            f"""
 station:
   name: "Station"
 
 auth:
-  legacy_key: "ignored"
+  legacy_key: "{sentinel_value}"
 """,
             encoding="utf-8",
         )
@@ -386,10 +389,22 @@ auth:
         session = _uuid_session()
         session.get = AsyncMock(return_value=None)
 
-        await seeder.seed(session)
+        with structlog.testing.capture_logs() as captured_logs:
+            await seeder.seed(session)
 
         added_sections = {call[0][0].section for call in session.add.call_args_list}
         assert added_sections == {"station"}
+        retired_warnings = [
+            entry
+            for entry in captured_logs
+            if entry.get("event") == "seeder.config.retired_section_ignored"
+        ]
+        assert len(retired_warnings) == 1
+        assert retired_warnings[0].get("log_level") == "warning"
+        assert retired_warnings[0].get("section") == "auth"
+        for entry in captured_logs:
+            assert sentinel_value not in repr(entry)
+            assert "legacy_key" not in repr(entry)
 
 
 # ===================================================================

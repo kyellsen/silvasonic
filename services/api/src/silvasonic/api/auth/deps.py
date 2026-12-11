@@ -13,12 +13,10 @@ CRITICAL POOL/WAL INVARIANT (``services/api/src/silvasonic/api/deps.py:88-93``):
 
 from __future__ import annotations
 
-import contextlib
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import structlog
@@ -38,13 +36,12 @@ from silvasonic.api.auth.sessions import (
     verify_session,
 )
 from silvasonic.api.auth.tokens import touch_token_last_used, verify_api_token
-from silvasonic.api.writes import write
+from silvasonic.api.writes import OPPORTUNISTIC_BUSY_TIMEOUT_MS, opportunistic_write
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models.auth import ApiToken, AuthSession
 from silvasonic.core.database.schema import SchemaVersionError
-from silvasonic.core.database.session import BUSY_TIMEOUT_MS
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = structlog.get_logger()
 
@@ -59,7 +56,7 @@ DENIED_AUDIT_WINDOW_S = 60.0
 
 #: Short SQLite ``busy_timeout`` (ms) for opportunistic auth writes (touches, 403 audit)
 #: so a busy writer never stalls read requests for the full 5 s default timeout.
-OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS = 50
+OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS = OPPORTUNISTIC_BUSY_TIMEOUT_MS
 
 #: Maximum character length persisted in ``audit_log.target_id`` for 403 ``denied`` rows.
 DENIED_AUDIT_TARGET_MAX_LEN = 256
@@ -141,51 +138,6 @@ def require_csrf(request: Request) -> None:
     verify_csrf(request)
 
 
-@asynccontextmanager
-async def _opportunistic_write(
-    auth_writers: async_sessionmaker[AsyncSession],
-    *,
-    busy_timeout_ms: int = OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS,
-) -> AsyncGenerator[AsyncSession]:
-    """Run one best-effort auth write with a short SQLite ``busy_timeout``.
-
-    Lowers ``PRAGMA busy_timeout`` on the checked-out driver connection before
-    ``BEGIN IMMEDIATE`` so a contending writer never stalls read or ``403``
-    responses for the full 5 s default timeout, and restores
-    :data:`BUSY_TIMEOUT_MS` before returning the connection to the pool.
-    """
-    bind = auth_writers.kw.get("bind")
-    if not isinstance(bind, AsyncEngine):
-        async with write(auth_writers) as session:
-            yield session
-        return
-    try:
-        async with bind.connect() as conn:
-            raw = await conn.get_raw_connection()
-            dbapi = raw.driver_connection
-            if dbapi is not None:
-                cursor = await dbapi.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
-                await cursor.close()
-            try:
-                async with auth_writers(bind=conn) as session, session.begin():
-                    yield session
-            finally:
-                if dbapi is not None:
-                    with contextlib.suppress(Exception):
-                        restore_cursor = await dbapi.execute(
-                            f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}"
-                        )
-                        await restore_cursor.close()
-    except OperationalError as error:
-        if "locked" not in str(error.orig) and "busy" not in str(error.orig):
-            raise
-        raise ApiError(
-            503,
-            "database_busy",
-            "The station database stayed locked; try again.",
-        ) from error
-
-
 async def _touch_token_opportunistically(
     request: Request, token_id: uuid.UUID, now: datetime
 ) -> None:
@@ -195,7 +147,9 @@ async def _touch_token_opportunistically(
     if auth_writers is None:
         return
     try:
-        async with _opportunistic_write(auth_writers) as write_db:
+        async with opportunistic_write(
+            auth_writers, busy_timeout_ms=OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS
+        ) as write_db:
             await touch_token_last_used(write_db, token_id, now=now)
     except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
         logger.debug("auth.touch_token_skipped", error=type(exc).__name__)
@@ -210,7 +164,9 @@ async def _touch_session_opportunistically(
     if auth_writers is None:
         return
     try:
-        async with _opportunistic_write(auth_writers) as write_db:
+        async with opportunistic_write(
+            auth_writers, busy_timeout_ms=OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS
+        ) as write_db:
             await touch_session_last_used(write_db, session_id, now=now)
     except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
         logger.debug("auth.touch_session_skipped", error=type(exc).__name__)
@@ -315,7 +271,9 @@ async def _record_denied_audit(
     )
 
     try:
-        async with _opportunistic_write(auth_writers) as write_db:
+        async with opportunistic_write(
+            auth_writers, busy_timeout_ms=OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS
+        ) as write_db:
             record_audit(
                 write_db,
                 actor_type=principal.actor_type,
