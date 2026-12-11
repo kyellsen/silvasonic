@@ -785,6 +785,35 @@ class TestCsrfValidator:
         assert exc.value.status == 403
         assert exc.value.code == "csrf_rejected"
 
+    @pytest.mark.parametrize(
+        ("host", "origin"),
+        [
+            ("station.local", "http://["),
+            ("station.local", "http://[::1"),
+            ("station.local", "http://bad[host"),
+            ("station.local", "http://station.local:999999"),
+            ("[", "http://station.local"),
+            ("[::1", "http://station.local"),
+        ],
+    )
+    def test_malformed_origin_or_host_returns_403_csrf_rejected_never_500(
+        self, host: str, origin: str
+    ) -> None:
+        """Malformed Origin or Host headers raise 403 csrf_rejected, never ValueError/500 (L-1)."""
+        req = _make_request(
+            method="POST",
+            scheme="http",
+            headers={
+                "Host": host,
+                "Origin": origin,
+                CSRF_HEADER: "1",
+            },
+        )
+        with pytest.raises(ApiError) as exc:
+            verify_csrf(req)
+        assert exc.value.status == 403
+        assert exc.value.code == "csrf_rejected"
+
 
 @pytest.mark.unit
 class TestRevocationBus:
