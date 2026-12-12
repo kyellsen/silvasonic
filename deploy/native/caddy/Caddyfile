@@ -23,12 +23,13 @@
     }
 
     # Station API on loopback (ADR-0032, ADR-0042). `handle`, not `handle_path`,
-    # keeps the /api/v1 prefix intact and forwards the incoming scheme and host
-    # so the API's trusted-proxy middleware works identically on HTTP and HTTPS.
+    # keeps the /api/v1 prefix intact and forwards the incoming scheme and
+    # host+port ({hostport}, never {host} which strips non-default ports) so
+    # the API's trusted-proxy CSRF checks work identically on HTTP and HTTPS.
     handle /api/* {
         reverse_proxy 127.0.0.1:8000 {
             header_up X-Forwarded-Proto {scheme}
-            header_up X-Forwarded-Host {host}
+            header_up X-Forwarded-Host {hostport}
         }
     }
 
