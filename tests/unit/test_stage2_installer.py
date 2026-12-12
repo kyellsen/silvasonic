@@ -2199,6 +2199,258 @@ class TestStage2ModelStaging:
         assert out_skip["ok"] is True
         assert out_skip["models"]["skipped_all"] is True
 
+    def test_c3_f5_fifo_at_model_path_refused_immediately_without_blocking(
+        self, tmp_path: Path
+    ) -> None:
+        """Chief F5: FIFO at a model target path is refused immediately with O_NONBLOCK."""
+        import signal as sig_mod
+
+        inst = _load_module("silvasonic_install_c3_f5", _INSTALL_SCRIPT)
+        _root, data_dir = _setup_station_root(tmp_path)
+        fifo_path = data_dir / "models" / "bats" / "model.onnx"
+        fifo_path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(fifo_path)
+
+        asset = inst._ModelAsset(
+            id="bats-fifo",
+            path="bats/model.onnx",
+            source_url="https://example.invalid/bats/model.onnx",
+            size_bytes=4,
+            sha256=hashlib.sha256(b"abcd").hexdigest(),
+            license="MIT",
+            archive_url=None,
+            archive_sha256=None,
+            archive_member=None,
+        )
+
+        def _alarm_handler(_signum: int, _frame: Any) -> None:
+            raise TimeoutError("blocked opening FIFO at model path (missing O_NONBLOCK)")
+
+        prev_handler = sig_mod.signal(sig_mod.SIGALRM, _alarm_handler)
+        sig_mod.alarm(2)
+        try:
+            with pytest.raises(inst.InstallerError) as exc_info:
+                inst._check_existing_model(data_dir, asset)
+        finally:
+            sig_mod.alarm(0)
+            sig_mod.signal(sig_mod.SIGALRM, prev_handler)
+
+        assert exc_info.value.code == inst.EXIT_VERIFICATION
+        assert "not a regular file" in str(exc_info.value).lower()
+
+    def test_c3_f6_model_sources_bounded_declared_size_stream_cap_and_models_staging_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Chief F6: Content-Length/file_size refused upfront, stream capped at size+1, no /tmp."""
+        inst = _load_module("silvasonic_install_c3_f6", _INSTALL_SCRIPT)
+        root, data_dir = _setup_station_root(tmp_path)
+        env = inst.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+        owner = inst.resolve_data_root_owner(root, env.data_root)
+
+        # A) HTTP Content-Length larger than manifest size_bytes -> refused before reading a byte.
+        read_called = {"count": 0}
+
+        class _TooLargeResp:
+            def __init__(self) -> None:
+                self.headers = {"Content-Length": "99999"}
+                self._sent = False
+
+            def read(self, n: int = -1) -> bytes:
+                read_called["count"] += 1
+                if self._sent:
+                    return b""
+                self._sent = True
+                return b"X" * min(n if n > 0 else 1024, 1024)
+
+            def __enter__(self) -> _TooLargeResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        monkeypatch.setattr(inst.urllib.request, "urlopen", lambda req, timeout=0: _TooLargeResp())
+        model_a = [
+            {
+                "id": "too-large-hdr",
+                "path": "bats/small.onnx",
+                "source_url": "https://example.invalid/small.onnx",
+                "size_bytes": 16,
+                "sha256": hashlib.sha256(b"0" * 16).hexdigest(),
+                "license": "MIT",
+            }
+        ]
+        with pytest.raises(inst.InstallerError) as exc_a:
+            inst._stage_models(
+                root, env, owner, model_a, models_cache=None, dry_run=False, actions=[]
+            )
+        assert exc_a.value.code == inst.EXIT_VERIFICATION
+        assert read_called["count"] == 0, "read() was called despite oversized Content-Length"
+
+        # B) HTTP stream omitting Content-Length -> stops at size_bytes + 1 bytes.
+        bytes_read = {"total": 0}
+
+        class _EndlessResp:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+
+            def read(self, n: int = -1) -> bytes:
+                if bytes_read["total"] >= 1024 * 1024:
+                    return b""
+                chunk_len = min(n if n > 0 else 65536, 65536)
+                bytes_read["total"] += chunk_len
+                return b"Z" * chunk_len
+
+            def __enter__(self) -> _EndlessResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        monkeypatch.setattr(inst.urllib.request, "urlopen", lambda req, timeout=0: _EndlessResp())
+        with pytest.raises(inst.InstallerError) as exc_b:
+            inst._stage_models(
+                root, env, owner, model_a, models_cache=None, dry_run=False, actions=[]
+            )
+        assert exc_b.value.code == inst.EXIT_VERIFICATION
+        assert bytes_read["total"] <= 17, (
+            f"stream did not stop at size_bytes+1 (17); read {bytes_read['total']} bytes"
+        )
+
+        # C) Zip archive member with declared file_size > size_bytes refused before writing.
+        big_arc_path, big_arc_sha = _make_zip_file(
+            tmp_path / "cache" / "big.zip", {"pkg/m.onnx": b"M" * 500}
+        )
+        install_called = {"count": 0}
+        orig_install = inst._install_verified_model_file
+
+        def _spy_install(*args: Any, **kwargs: Any) -> Any:
+            install_called["count"] += 1
+            return orig_install(*args, **kwargs)
+
+        monkeypatch.setattr(inst, "_install_verified_model_file", _spy_install)
+        model_c = [
+            {
+                "id": "zip-too-big",
+                "path": "birdnet/m.onnx",
+                "source_url": "https://example.invalid/dl/big.zip",
+                "size_bytes": 16,
+                "sha256": hashlib.sha256(b"0" * 16).hexdigest(),
+                "license": "MIT",
+                "archive_url": "https://example.invalid/dl/big.zip",
+                "archive_sha256": big_arc_sha,
+                "archive_member": "pkg/m.onnx",
+            }
+        ]
+        with pytest.raises(inst.InstallerError) as exc_c:
+            inst._stage_models(
+                root,
+                env,
+                owner,
+                model_c,
+                models_cache=big_arc_path.parent,
+                dry_run=False,
+                actions=[],
+            )
+        assert exc_c.value.code == inst.EXIT_VERIFICATION
+        assert install_called["count"] == 0, "oversized zip member reached temp-file writer"
+
+        # D) HTTPS archive download is staged below <data_root>/models/, NOT in /tmp.
+        monkeypatch.setattr(inst, "_install_verified_model_file", orig_install)
+        good_member = b"GOOD-ARCHIVED-MODEL"
+        good_arc_path, good_arc_sha = _make_zip_file(
+            tmp_path / "remote" / "good.zip", {"pkg/good.onnx": good_member}
+        )
+        good_arc_bytes = good_arc_path.read_bytes()
+
+        class _ArcResp:
+            def __init__(self, data: bytes) -> None:
+                self._buf = io.BytesIO(data)
+                self.headers = {"Content-Length": str(len(data))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self) -> _ArcResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        staged_paths: list[Path] = []
+        orig_dl = inst._download_https_to_file
+
+        def _spy_dl(url: str, out_fh: Any, **kwargs: Any) -> tuple[int, str]:
+            staged_paths.append(Path(out_fh.name).resolve())
+            return orig_dl(url, out_fh, **kwargs)
+
+        monkeypatch.setattr(
+            inst.urllib.request, "urlopen", lambda req, timeout=0: _ArcResp(good_arc_bytes)
+        )
+        monkeypatch.setattr(inst, "_download_https_to_file", _spy_dl)
+        model_d = [
+            {
+                "id": "remote-arc",
+                "path": "birdnet/good.onnx",
+                "source_url": "https://example.invalid/dl/good.zip",
+                "size_bytes": len(good_member),
+                "sha256": hashlib.sha256(good_member).hexdigest(),
+                "license": "MIT",
+                "archive_url": "https://example.invalid/dl/good.zip",
+                "archive_sha256": good_arc_sha,
+                "archive_member": "pkg/good.onnx",
+            }
+        ]
+        res = inst._stage_models(
+            root, env, owner, model_d, models_cache=None, dry_run=False, actions=[]
+        )
+        assert res["fetched"] == 1
+        assert staged_paths, "expected archive download"
+        models_dir_resolved = (data_dir / "models").resolve()
+        assert models_dir_resolved in staged_paths[0].parents, (
+            f"archive staged outside <data_root>/models/: {staged_paths[0]}"
+        )
+        # Temporary archive staging directory is cleaned up after _stage_models completes.
+        assert not staged_paths[0].exists()
+
+    def test_c3_f7_existing_model_with_different_hash_is_set_aside_never_overwritten(
+        self, tmp_path: Path
+    ) -> None:
+        """Chief F7/B6: model at manifest path with different hash is set aside under dated name."""
+        inst = _load_module("silvasonic_install_c3_f7", _INSTALL_SCRIPT)
+        root, data_dir = _setup_station_root(tmp_path)
+        env = inst.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+        owner = inst.resolve_data_root_owner(root, env.data_root)
+
+        old_bytes = b"OLD-MODEL-BYTES-MUST-SURVIVE"
+        new_bytes = b"NEW-VERIFIED-MODEL-WEIGHTS-V2"
+        target = data_dir / "models" / "bats" / "model.onnx"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(old_bytes)
+
+        cache_dir = tmp_path / "cache"
+        (cache_dir / "bats").mkdir(parents=True)
+        (cache_dir / "bats" / "model.onnx").write_bytes(new_bytes)
+
+        models = [
+            {
+                "id": "bats-v2",
+                "path": "bats/model.onnx",
+                "source_url": "https://example.invalid/bats/model.onnx",
+                "size_bytes": len(new_bytes),
+                "sha256": hashlib.sha256(new_bytes).hexdigest(),
+                "license": "MIT",
+            }
+        ]
+        actions: list[str] = []
+        res = inst._stage_models(
+            root, env, owner, models, models_cache=cache_dir, dry_run=False, actions=actions
+        )
+        assert res["fetched"] == 1
+        assert target.read_bytes() == new_bytes
+        set_asides = sorted(target.parent.glob("model.onnx.replaced-*"))
+        assert len(set_asides) == 1, f"expected dated set-aside beside model, got {set_asides}"
+        assert set_asides[0].read_bytes() == old_bytes
+
 
 def _create_station_sqlite_db(
     db_path: Path,
