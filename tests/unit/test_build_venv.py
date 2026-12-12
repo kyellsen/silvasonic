@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import py_compile
+import re
 import shutil
 import struct
 import subprocess
@@ -653,7 +654,7 @@ class TestReleaseBytecode:
 
         msg = str(exc_info.value)
         assert "uncompiled_pkg" in msg
-        assert "compiled_pkg" not in msg
+        assert re.search(r"\bcompiled_pkg\b", msg) is None
         # Verification ran with bytecode writing disabled; it must not create the missing .pyc.
         assert not uncompiled_pyc.exists()
 
@@ -805,6 +806,77 @@ class TestReleaseBytecode:
                 release_dir=release_dir,
                 required_modules=("math",),
                 python_executable=Path(sys.executable),
+            )
+
+    def test_compile_release_bytecode_refuses_missing_dirs_bad_mode_and_syntax_error(
+        self, tmp_path: Path
+    ) -> None:
+        release_dir, _stdlib_dir, site_packages = _make_synthetic_release_tree(tmp_path)
+
+        with pytest.raises(build_venv.VenvBuildError, match="invalidation mode"):
+            build_venv.compile_release_bytecode(
+                release_dir,
+                invalidation_mode="bogus",
+                python_executable=Path(sys.executable),
+                workers=1,
+            )
+
+        incomplete = tmp_path / "incomplete"
+        (incomplete / "venv" / "lib").mkdir(parents=True)
+        with pytest.raises(build_venv.VenvBuildError, match="missing library directory"):
+            build_venv.compile_release_bytecode(
+                incomplete,
+                python_executable=Path(sys.executable),
+                workers=1,
+            )
+
+        (site_packages / "broken_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+        with pytest.raises(build_venv.VenvBuildError, match="bytecode compilation failed"):
+            build_venv.compile_release_bytecode(
+                release_dir,
+                python_executable=Path(sys.executable),
+                workers=1,
+            )
+
+    def test_verify_release_bytecode_handles_namespace_packages_and_unwitnessed_trace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release_dir, _stdlib_dir, site_packages = _make_synthetic_release_tree(tmp_path)
+        ns_pkg = site_packages / "ns_station"
+        ns_pkg.mkdir()
+        (ns_pkg / "worker.py").write_text("OK = True\n", encoding="utf-8")
+
+        # Namespace package itself has no __init__.py; uncompiled submodule still fails.
+        with pytest.raises(build_venv.VenvBuildError, match=r"ns_station\.worker"):
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("ns_station.worker",),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
+            )
+
+        build_venv.compile_release_bytecode(
+            release_dir,
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+        summary = build_venv.verify_release_bytecode(
+            release_dir=release_dir,
+            required_modules=("ns_station.worker",),
+            python_executable=Path(sys.executable),
+            extra_sys_path=(site_packages,),
+        )
+        assert summary["ok"] is True
+        assert summary["modules_checked"] == 1
+
+        # Rule 3: if -v trace fails to witness a .pyc load, verification must fail rather than pass.
+        monkeypatch.setattr(build_venv, "_parse_verbose_import_trace", lambda *_a: ({}, set()))
+        with pytest.raises(build_venv.VenvBuildError, match="did not witness"):
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("ns_station.worker",),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
             )
 
     def test_build_release_venv_compiles_bytecode_after_uv_sync(
