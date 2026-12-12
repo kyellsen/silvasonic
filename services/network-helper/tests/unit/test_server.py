@@ -6,23 +6,65 @@ import asyncio
 import contextlib
 import json
 import os
+import pwd
 import shutil
+import socket
 import stat
 import tempfile
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
+from silvasonic.core import sd_notify
 from silvasonic.core.schemas import network
-from silvasonic.network_helper.__main__ import HelperConfig, run_daemon
+from silvasonic.network_helper.__main__ import HelperConfig, main, run_daemon
 from silvasonic.network_helper.backend import InMemoryNetworkManagerBackend
 from silvasonic.network_helper.server import PeerCredentials, PeerPolicy, UnixSocketServer
 from silvasonic.network_helper.service import NetworkHelperService
+from structlog.testing import capture_logs
 
 
 def _short_socket_path() -> tuple[Path, Path]:
-    directory = Path(tempfile.mkdtemp(prefix="nh-srv-"))
+    tmp_root = Path.cwd() / ".tmp"
+    tmp_root.mkdir(exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="nh-srv-", dir=tmp_root))
     return directory, directory / "helper.sock"
+
+
+@pytest.fixture
+def notify_dgram_socket() -> Iterator[tuple[socket.socket, str]]:
+    """Bind a real AF_UNIX SOCK_DGRAM server under a short clone-local path."""
+    tmp_root = Path.cwd() / ".tmp"
+    tmp_root.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nh-sdn-", dir=tmp_root) as raw_dir:
+        sock_path = str(Path(raw_dir) / "n.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
+            server.bind(sock_path)
+            yield server, sock_path
+
+
+def _drain_datagrams(server: socket.socket) -> list[bytes]:
+    received: list[bytes] = []
+    server.setblocking(False)
+    try:
+        while True:
+            try:
+                received.append(server.recv(1024))
+            except BlockingIOError:
+                break
+    finally:
+        server.setblocking(True)
+    return received
+
+
+async def _wait_for_datagram(server: socket.socket, timeout: float = 5.0) -> bytes:
+    loop = asyncio.get_running_loop()
+    server.setblocking(False)
+    return await asyncio.wait_for(loop.sock_recv(server, 1024), timeout=timeout)
 
 
 @pytest.mark.unit
@@ -164,6 +206,541 @@ class TestDaemonEntrypoint:
             assert sock_path.exists()
             stop_event.set()
             await task
+            assert not sock_path.exists()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.mark.unit
+class TestAllowedUsersConfig:
+    """SILVASONIC_NETWORK_HELPER_ALLOWED_USERS resolution and SO_PEERCRED policy (S9-3)."""
+
+    def test_root_daemon_simulation_accepts_resolved_silvasonic_user_and_rejects_others(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        silvasonic_uid = 987
+        silvasonic_gid = 987
+
+        def fake_getpwnam(name: str) -> SimpleNamespace:
+            if name == "silvasonic":
+                return SimpleNamespace(pw_name=name, pw_uid=silvasonic_uid, pw_gid=silvasonic_gid)
+            raise KeyError(name)
+
+        monkeypatch.setattr(pwd, "getpwnam", fake_getpwnam)
+        monkeypatch.setattr(os, "getuid", lambda: 0)
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS", raising=False)
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS", raising=False)
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", "  silvasonic ")
+
+        cfg = HelperConfig.from_env()
+        assert cfg.allowed_uids == frozenset({silvasonic_uid})
+
+        policy = PeerPolicy(allowed_uids=cfg.allowed_uids, allowed_gids=cfg.allowed_gids)
+        assert policy.is_allowed(PeerCredentials(pid=42, uid=silvasonic_uid, gid=silvasonic_gid))
+        assert not policy.is_allowed(PeerCredentials(pid=43, uid=1001, gid=1001))
+        assert not policy.is_allowed(PeerCredentials(pid=44, uid=0, gid=0))
+
+    def test_allowed_users_unions_cleanly_with_allowed_uids(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        table = {"silvasonic": 987, "operator": 1005}
+
+        def fake_getpwnam(name: str) -> SimpleNamespace:
+            if name in table:
+                return SimpleNamespace(pw_name=name, pw_uid=table[name], pw_gid=table[name])
+            raise KeyError(name)
+
+        monkeypatch.setattr(pwd, "getpwnam", fake_getpwnam)
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS", "0, 1000")
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", " silvasonic , operator ")
+
+        cfg = HelperConfig.from_env()
+        assert cfg.allowed_uids == frozenset({0, 1000, 987, 1005})
+
+    @pytest.mark.parametrize("raw", ["", "   ", " , , "])
+    def test_blank_allowed_users_preserves_default_none(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS", raising=False)
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", raw)
+
+        cfg = HelperConfig.from_env()
+        assert cfg.allowed_uids is None
+
+    def test_comma_only_allowed_uids_and_gids_stay_empty_frozenset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L7a: comma-only UID/GID allowlists remain fail-closed frozenset(), not None."""
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS", " , ")
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS", " , ")
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", raising=False)
+
+        cfg = HelperConfig.from_env()
+        assert cfg.allowed_uids == frozenset()
+        assert cfg.allowed_gids == frozenset()
+        policy = PeerPolicy(allowed_uids=cfg.allowed_uids, allowed_gids=cfg.allowed_gids)
+        assert not policy.is_allowed(PeerCredentials(pid=1, uid=os.getuid(), gid=os.getgid()))
+
+    def test_unknown_username_fails_cleanly_at_startup_without_binding_socket(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from silvasonic.network_helper.__main__ import UnknownAllowedUserError
+
+        directory, sock_path = _short_socket_path()
+        try:
+            monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_SOCKET", str(sock_path))
+            monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_STATE_PATH", str(tmp_path / "state.json"))
+            monkeypatch.setenv(
+                "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", "silvasonic_no_such_user_xyz"
+            )
+            monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS", raising=False)
+
+            with pytest.raises(UnknownAllowedUserError) as exc_info:
+                HelperConfig.from_env()
+            assert exc_info.value.username == "silvasonic_no_such_user_xyz"
+            assert "silvasonic_no_such_user_xyz" in str(exc_info.value)
+            assert not sock_path.exists()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_run_daemon_logs_structured_error_and_never_binds_socket_for_unknown_user(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        notify_dgram_socket: tuple[socket.socket, str],
+    ) -> None:
+        from silvasonic.network_helper.__main__ import UnknownAllowedUserError
+
+        notify_sock, notify_path = notify_dgram_socket
+        directory, sock_path = _short_socket_path()
+        try:
+            monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_SOCKET", str(sock_path))
+            monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_STATE_PATH", str(tmp_path / "state.json"))
+            monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS", "unknown_user_999")
+            monkeypatch.setenv("NOTIFY_SOCKET", notify_path)
+            monkeypatch.setattr(
+                "silvasonic.network_helper.__main__.configure_logging", lambda **_: None
+            )
+
+            with capture_logs() as logs, pytest.raises(UnknownAllowedUserError):
+                await run_daemon(backend=InMemoryNetworkManagerBackend())
+
+            assert not sock_path.exists()
+            assert _drain_datagrams(notify_sock) == []
+            assert any(
+                entry.get("event") == "network_helper.unknown_allowed_user"
+                and entry.get("username") == "unknown_user_999"
+                for entry in logs
+            )
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.mark.unit
+class TestHardenedSocketParent:
+    """Hardened parent directory checks for root and nested socket paths (S9-3, Addendum #4)."""
+
+    async def test_root_refuses_non_root_owned_parent_without_chmod_or_binding(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, _ = _short_socket_path()
+        parent = directory / "network-helper"
+        parent.mkdir(mode=0o750)
+        parent_mode_before = stat.S_IMODE(os.stat(parent).st_mode)
+        nested_sock = parent / "network-helper.sock"
+
+        chmod_calls: list[Path] = []
+        real_chmod = os.chmod
+
+        def spy_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+            chmod_calls.append(Path(path))
+            real_chmod(path, mode)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "chmod", spy_chmod)
+        # Ensure parent looks owned by non-root uid 1000 even if tests run as root
+        real_lstat = os.lstat
+
+        def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) == parent:
+                return SimpleNamespace(st_mode=st.st_mode, st_uid=1000, st_gid=1000)
+            return st
+
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+        )
+        try:
+            with pytest.raises(SocketParentError):
+                await server.start()
+            assert not nested_sock.exists()
+            assert parent not in chmod_calls
+            assert stat.S_IMODE(os.stat(parent).st_mode) == parent_mode_before
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_root_refuses_missing_parent_without_creating_directory(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, _ = _short_socket_path()
+        missing_parent = directory / "network-helper"
+        nested_sock = missing_parent / "network-helper.sock"
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+        )
+        try:
+            with pytest.raises(SocketParentError):
+                await server.start()
+            assert not missing_parent.exists()
+            assert not nested_sock.exists()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_root_refuses_symlink_parent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, _ = _short_socket_path()
+        target = directory / "real-dir"
+        target.mkdir(mode=0o750)
+        link = directory / "network-helper"
+        link.symlink_to(target)
+        nested_sock = link / "network-helper.sock"
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+        )
+        try:
+            with pytest.raises(SocketParentError):
+                await server.start()
+            assert not (target / "network-helper.sock").exists()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_root_accepts_root_owned_subdir_under_non_root_grandparent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Grandparent /run/silvasonic owned by silvasonic does not block root-owned subdir."""
+        directory, _ = _short_socket_path()
+        grandparent = directory / "silvasonic"
+        parent = grandparent / "network-helper"
+        parent.mkdir(parents=True)
+        os.chmod(parent, 0o750)
+        nested_sock = parent / "network-helper.sock"
+
+        real_lstat = os.lstat
+
+        def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None:
+                p = Path(path)
+                if p == grandparent:
+                    return SimpleNamespace(st_mode=st.st_mode, st_uid=987, st_gid=987)
+                if p == parent:
+                    return SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_gid=988)
+            return st
+
+        chmod_calls: list[Path] = []
+        chown_calls: list[tuple[Path, int, int]] = []
+        real_chmod = os.chmod
+
+        def spy_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+            chmod_calls.append(Path(path))
+            real_chmod(path, mode)
+
+        def spy_chown(path: os.PathLike[str] | str, uid: int, gid: int) -> None:
+            chown_calls.append((Path(path), uid, gid))
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        monkeypatch.setattr(os, "chmod", spy_chmod)
+        monkeypatch.setattr(os, "chown", spy_chown)
+        monkeypatch.setattr(
+            "silvasonic.network_helper.server.resolve_group_gid",
+            lambda group: 988 if group == "silvasonic-net" else 0,
+        )
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+            socket_group="silvasonic-net",
+        )
+        try:
+            await server.start()
+            assert nested_sock.exists()
+            assert stat.S_IMODE(os.stat(nested_sock).st_mode) == 0o660
+            assert stat.S_IMODE(os.stat(parent).st_mode) == 0o750
+            assert parent not in chmod_calls
+            assert grandparent not in chmod_calls
+            assert chown_calls == [(nested_sock, -1, 988)]
+        finally:
+            await server.stop()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_nested_subdirectory_binds_with_0660_permissions(self) -> None:
+        directory, _ = _short_socket_path()
+        parent = directory / "silvasonic" / "network-helper"
+        parent.mkdir(parents=True)
+        os.chmod(parent, 0o750)
+        nested_sock = parent / "network-helper.sock"
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+        )
+        try:
+            await server.start()
+            assert stat.S_IMODE(os.stat(nested_sock).st_mode) == 0o660
+            assert stat.S_IMODE(os.stat(parent).st_mode) == 0o750
+        finally:
+            await server.stop()
+            assert not nested_sock.exists()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_unknown_socket_group_fails_before_creating_socket(self) -> None:
+        directory, sock_path = _short_socket_path()
+        server = UnixSocketServer(
+            sock_path,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_group="silvasonic_nonexistent_group_404",
+        )
+        try:
+            with pytest.raises(KeyError):
+                await server.start()
+            assert not sock_path.exists()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_refuses_to_unlink_regular_file_at_socket_path(self) -> None:
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, sock_path = _short_socket_path()
+        sock_path.write_text("not a socket", encoding="utf-8")
+        server = UnixSocketServer(
+            sock_path,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+        )
+        try:
+            with pytest.raises(SocketParentError):
+                await server.start()
+            assert sock_path.read_text(encoding="utf-8") == "not a socket"
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    @pytest.mark.parametrize("bad_mode", [0o777, 0o770])
+    async def test_root_refuses_group_or_world_writable_root_owned_parent(
+        self, monkeypatch: pytest.MonkeyPatch, bad_mode: int
+    ) -> None:
+        """L8: root refuses group/world-writable parent directories even when owned by root."""
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, _ = _short_socket_path()
+        parent = directory / "network-helper"
+        parent.mkdir(mode=0o750)
+        nested_sock = parent / "network-helper.sock"
+
+        real_lstat = os.lstat
+
+        def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) == parent:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | bad_mode, st_uid=0, st_gid=0)
+            return st
+
+        chmod_calls: list[Path] = []
+        real_chmod = os.chmod
+
+        def spy_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+            chmod_calls.append(Path(path))
+            real_chmod(path, mode)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        monkeypatch.setattr(os, "chmod", spy_chmod)
+
+        server = UnixSocketServer(
+            nested_sock,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+        )
+        try:
+            with pytest.raises(SocketParentError, match="writable"):
+                await server.start()
+            assert not nested_sock.exists()
+            assert parent not in chmod_calls
+        finally:
+            await server.stop()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_run_daemon_logs_error_reason_on_socket_setup_failure(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """L4: socket_setup_failed log event includes the failure reason."""
+        from silvasonic.network_helper.server import SocketParentError
+
+        directory, sock_path = _short_socket_path()
+        sock_path.write_text("not a socket", encoding="utf-8")
+        cfg = HelperConfig(socket_path=sock_path, state_path=tmp_path / "state.json")
+        monkeypatch.setattr(
+            "silvasonic.network_helper.__main__.configure_logging", lambda **_: None
+        )
+        try:
+            with capture_logs() as logs, pytest.raises(SocketParentError):
+                await run_daemon(cfg, backend=InMemoryNetworkManagerBackend())
+            failed = [
+                entry
+                for entry in logs
+                if entry.get("event") == "network_helper.socket_setup_failed"
+            ]
+            assert len(failed) == 1
+            assert "error" in failed[0]
+            assert "non-socket" in str(failed[0]["error"])
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_run_daemon_logs_unknown_socket_group_with_reason(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """L4: unknown socket group logs group and error cleanly without binding."""
+        from silvasonic.network_helper.server import UnknownSocketGroupError
+
+        directory, sock_path = _short_socket_path()
+        missing_group = "silvasonic_no_such_group_404"
+        cfg = HelperConfig(
+            socket_path=sock_path,
+            socket_group=missing_group,
+            state_path=tmp_path / "state.json",
+        )
+        monkeypatch.setattr(
+            "silvasonic.network_helper.__main__.configure_logging", lambda **_: None
+        )
+        try:
+            with capture_logs() as logs, pytest.raises(UnknownSocketGroupError):
+                await run_daemon(cfg, backend=InMemoryNetworkManagerBackend())
+            failed = [
+                entry
+                for entry in logs
+                if entry.get("event") == "network_helper.socket_setup_failed"
+            ]
+            assert len(failed) == 1
+            assert failed[0].get("group") == missing_group
+            assert missing_group in str(failed[0].get("error", ""))
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def test_main_exits_1_on_unknown_socket_group_and_propagates_unrelated_keyerror(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: main() exits 1 on UnknownSocketGroupError but never swallows unrelated KeyError."""
+        from silvasonic.network_helper.server import UnknownSocketGroupError
+
+        async def raise_unknown_group() -> None:
+            raise UnknownSocketGroupError("silvasonic_no_such_group_404")
+
+        monkeypatch.setattr("silvasonic.network_helper.__main__.run_daemon", raise_unknown_group)
+        with pytest.raises(SystemExit) as exited:
+            main()
+        assert exited.value.code == 1
+
+        async def raise_unrelated_keyerror() -> None:
+            raise KeyError("unrelated_internal_bug")
+
+        monkeypatch.setattr(
+            "silvasonic.network_helper.__main__.run_daemon", raise_unrelated_keyerror
+        )
+        with pytest.raises(KeyError, match="unrelated_internal_bug"):
+            main()
+
+
+@pytest.mark.unit
+class TestDaemonSdNotify:
+    """sd_notify READY=1 / STOPPING=1 ordering around socket listen & unlink (S9-3)."""
+
+    async def test_ready_sent_strictly_after_socket_accepts_and_stopping_before_unlink(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        notify_dgram_socket: tuple[socket.socket, str],
+    ) -> None:
+        notify_sock, notify_path = notify_dgram_socket
+        directory, _ = _short_socket_path()
+        parent = directory / "network-helper"
+        parent.mkdir(mode=0o750)
+        sock_path = parent / "network-helper.sock"
+
+        monkeypatch.setenv("NOTIFY_SOCKET", notify_path)
+
+        socket_state_at_ready: list[tuple[bool, int | None, bool]] = []
+        socket_exists_at_stopping: list[bool] = []
+        real_ready = sd_notify.ready
+        real_stopping = sd_notify.stopping
+
+        def spy_ready() -> bool:
+            exists = sock_path.exists()
+            mode = stat.S_IMODE(os.stat(sock_path).st_mode) if exists else None
+            connectable = False
+            if exists:
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.settimeout(1.0)
+                        probe.connect(str(sock_path))
+                        connectable = True
+                except OSError:
+                    connectable = False
+            socket_state_at_ready.append((exists, mode, connectable))
+            return real_ready()
+
+        def spy_stopping() -> bool:
+            socket_exists_at_stopping.append(sock_path.exists())
+            return real_stopping()
+
+        stop_event = asyncio.Event()
+        cfg = HelperConfig(
+            socket_path=sock_path,
+            socket_mode=0o660,
+            state_path=tmp_path / "state.json",
+        )
+        try:
+            with (
+                patch("silvasonic.network_helper.__main__.sd_notify.ready", side_effect=spy_ready),
+                patch(
+                    "silvasonic.network_helper.__main__.sd_notify.stopping",
+                    side_effect=spy_stopping,
+                ),
+            ):
+                task = asyncio.create_task(
+                    run_daemon(
+                        cfg,
+                        backend=InMemoryNetworkManagerBackend(),
+                        stop_event=stop_event,
+                    )
+                )
+                first = await _wait_for_datagram(notify_sock, timeout=5.0)
+                assert first == b"READY=1"
+                assert socket_state_at_ready == [(True, 0o660, True)]
+
+                stop_event.set()
+                second = await _wait_for_datagram(notify_sock, timeout=5.0)
+                assert second == b"STOPPING=1"
+                await asyncio.wait_for(task, timeout=5.0)
+
+            assert socket_exists_at_stopping == [True]
             assert not sock_path.exists()
         finally:
             shutil.rmtree(directory, ignore_errors=True)

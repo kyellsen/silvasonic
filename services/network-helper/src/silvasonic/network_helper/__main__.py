@@ -1,19 +1,28 @@
-"""Entry point for the Silvasonic Network Helper host daemon (ADR-0048)."""
+"""Entry point for the Silvasonic Network Helper host daemon (ADR-0048, ADR-0042)."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import pwd
 import signal
+import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 import structlog
+from silvasonic.core import sd_notify
 from silvasonic.core.logging import configure_logging
 from silvasonic.core.schemas import network
 from silvasonic.network_helper.backend import DEFAULT_TRIAL_TIMEOUT_S, NetworkManagerBackend
 from silvasonic.network_helper.dbus_backend import DBusNetworkManagerBackend
-from silvasonic.network_helper.server import PeerPolicy, UnixSocketServer
+from silvasonic.network_helper.server import (
+    PeerPolicy,
+    SocketSetupError,
+    UnixSocketServer,
+    UnknownSocketGroupError,
+)
 from silvasonic.network_helper.service import NetworkHelperService
 
 log = structlog.get_logger()
@@ -21,10 +30,50 @@ log = structlog.get_logger()
 DEFAULT_STATE_PATH = Path("/var/lib/silvasonic/network-helper/last_trial.json")
 
 
+class HelperStartupError(Exception):
+    """Base error for clean, structured startup failures of network-helper."""
+
+
+class HelperConfigError(HelperStartupError, ValueError):
+    """Raised when network-helper environment configuration is invalid."""
+
+
+class UnknownAllowedUserError(HelperConfigError):
+    """Raised when ``SILVASONIC_NETWORK_HELPER_ALLOWED_USERS`` names an unknown user."""
+
+    def __init__(self, username: str) -> None:
+        """Store the unknown username and build a clear message."""
+        self.username = username
+        super().__init__(
+            f"Unknown username in SILVASONIC_NETWORK_HELPER_ALLOWED_USERS: {username!r}"
+        )
+
+
 def _parse_id_set(raw: str | None) -> frozenset[int] | None:
     if raw is None or not raw.strip():
         return None
     return frozenset(int(part.strip()) for part in raw.split(",") if part.strip())
+
+
+def _parse_user_names(raw: str | None) -> tuple[str, ...]:
+    if raw is None or not raw.strip():
+        return ()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def resolve_allowed_users(usernames: Iterable[str]) -> frozenset[int]:
+    """Resolve usernames to numeric UIDs via :func:`pwd.getpwnam`.
+
+    Raises:
+        UnknownAllowedUserError: If any username does not exist on the host.
+    """
+    resolved: set[int] = set()
+    for name in usernames:
+        try:
+            resolved.add(pwd.getpwnam(name).pw_uid)
+        except KeyError as exc:
+            raise UnknownAllowedUserError(name) from exc
+    return frozenset(resolved)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +98,10 @@ class HelperConfig:
         socket_mode = int(mode_raw, 8)
         socket_group = os.environ.get("SILVASONIC_NETWORK_HELPER_SOCKET_GROUP") or None
         allowed_uids = _parse_id_set(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS"))
+        allowed_users = _parse_user_names(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"))
+        if allowed_users:
+            user_uids = resolve_allowed_users(allowed_users)
+            allowed_uids = (allowed_uids or frozenset()) | user_uids
         allowed_gids = _parse_id_set(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS"))
         state_path = Path(
             os.environ.get("SILVASONIC_NETWORK_HELPER_STATE_PATH", str(DEFAULT_STATE_PATH))
@@ -73,9 +126,17 @@ async def run_daemon(
     backend: NetworkManagerBackend | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Start the Unix socket server and wait until ``stop_event`` or SIGTERM/SIGINT."""
-    cfg = config if config is not None else HelperConfig.from_env()
+    """Start the Unix socket server, notify systemd, and wait until shutdown."""
     configure_logging(service_name="network-helper")
+    try:
+        cfg = config if config is not None else HelperConfig.from_env()
+    except UnknownAllowedUserError as exc:
+        log.error("network_helper.unknown_allowed_user", username=exc.username)
+        raise
+    except HelperConfigError as exc:
+        log.error("network_helper.invalid_config", error=str(exc))
+        raise
+
     nm_backend: NetworkManagerBackend = (
         backend if backend is not None else DBusNetworkManagerBackend()
     )
@@ -105,18 +166,50 @@ async def run_daemon(
         except NotImplementedError:
             pass
 
-    await server.start()
+    try:
+        await server.start()
+    except UnknownSocketGroupError as exc:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        log.error(
+            "network_helper.socket_setup_failed",
+            socket=str(cfg.socket_path),
+            group=exc.group,
+            error=str(exc),
+        )
+        raise
+    except (SocketSetupError, OSError) as exc:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        log.error(
+            "network_helper.socket_setup_failed",
+            socket=str(cfg.socket_path),
+            error=str(exc),
+        )
+        raise
+    except BaseException:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        raise
+
+    if not sd_notify.ready() and os.environ.get(sd_notify.NOTIFY_SOCKET_ENV, "").strip():
+        log.warning("network_helper.sd_notify_ready_failed")
+
     try:
         await shutdown_event.wait()
     finally:
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
+        sd_notify.stopping()
         await server.stop()
 
 
 def main() -> None:
     """CLI entry point for ``python -m silvasonic.network_helper``."""
-    asyncio.run(run_daemon())
+    try:
+        asyncio.run(run_daemon())
+    except HelperStartupError, SocketSetupError:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
