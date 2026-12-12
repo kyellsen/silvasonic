@@ -22,9 +22,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Scale down parallel workers for 2-vCPU GitHub Runner
   SILVASONIC_UNIT_WORKERS: "4"
-  SILVASONIC_INTEGRATION_WORKERS: "2"
+  SILVASONIC_INTEGRATION_WORKERS: "4"
   SILVASONIC_SYSTEM_WORKERS: "2"
 
 jobs:
@@ -78,6 +77,8 @@ jobs:
   ci:
     name: Full Pipeline (ci)
     needs: changes
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
     permissions:
       contents: read
       statuses: read
@@ -458,3 +459,65 @@ jobs:
           path: .tmp/releases/silvasonic-*-linux-${{ matrix.arch }}.tar.zst
           if-no-files-found: error
           retention-days: 30
+
+  venv-proof:
+    name: Target Python venv proof (arm64)
+    needs: ci
+    if: needs.ci.outputs.tier == 'full'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and verify target Python venv in Debian 13 userland
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          # Multi-arch Debian 13 (Trixie) slim image pinned by index digest (PIN-1).
+          DEBIAN13_IMAGE: docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+          # Standalone uv 0.13.13 aarch64 tarball pinned by URL and SHA-256 (PIN-4).
+          UV_URL: https://github.com/astral-sh/uv/releases/download/0.13.13/uv-aarch64-unknown-linux-gnu.tar.gz
+          UV_SHA256: 0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e
+        run: |
+          set -euo pipefail
+          docker pull "$DEBIAN13_IMAGE"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e COMMIT_SHA \
+            -e UV_URL \
+            -e UV_SHA256 \
+            "$DEBIAN13_IMAGE" \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                binutils \
+                ca-certificates \
+                curl \
+                python3 \
+                tzdata
+              curl -fsSL -o /tmp/uv.tar.gz "$UV_URL"
+              printf "%s  %s\n" "$UV_SHA256" /tmp/uv.tar.gz | sha256sum --check --strict -
+              mkdir -p /tmp/uv-unpack
+              tar -xzf /tmp/uv.tar.gz -C /tmp/uv-unpack
+              install -m 0755 /tmp/uv-unpack/uv-aarch64-unknown-linux-gnu/uv /usr/local/bin/uv
+              rm -rf /tmp/uv.tar.gz /tmp/uv-unpack
+              uv --version
+              python3 /work/scripts/build_venv.py \
+                --repo-root /work \
+                --commit "$COMMIT_SHA" \
+                --arch arm64 \
+                --uv-bin /usr/local/bin/uv \
+                --output-json /tmp/venv-proof.json
+              VENV_PYTHON=$(python3 -c "import json; print(json.load(open(\"/tmp/venv-proof.json\"))[\"venv_python\"])")
+              "$VENV_PYTHON" /work/scripts/model_assets.py export-manifest \
+                --repo-root /work \
+                --output /tmp/models-manifest.json
+              python3 -c "import json; m = json.load(open(\"/tmp/models-manifest.json\")); assert len(m) == 50, len(m); print(f\"Exported {len(m)} pinned model assets\")"
+            '
