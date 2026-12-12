@@ -4585,6 +4585,16 @@ def _main():
     tmp_name = f".{db_name}.restore.{os.getpid()}.{secrets.token_hex(4)}"
     replaced = False
     try:
+        orig_gid = None
+        orig_mode = 0o644
+        if _exists_in_dir(db_name, dir_fd):
+            st_db_pre = os.lstat(db_name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st_db_pre.st_mode) or not stat.S_ISREG(st_db_pre.st_mode):
+                raise RuntimeError(f"refusing non-regular database file: {db_name}")
+            orig_gid = st_db_pre.st_gid
+            orig_mode = st_db_pre.st_mode & 0o777
+
+        group_preserved = True
         b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         try:
             b_st = os.fstat(b_fd)
@@ -4593,7 +4603,7 @@ def _main():
             tmp_fd = os.open(
                 tmp_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o644,
+                orig_mode & 0o600,
                 dir_fd=dir_fd,
             )
             try:
@@ -4606,7 +4616,12 @@ def _main():
                             break
                         dst_fh.write(chunk)
                     dst_fh.flush()
-                    os.fchmod(dst_fh.fileno(), 0o644)
+                    if orig_gid is not None and os.fstat(dst_fh.fileno()).st_gid != orig_gid:
+                        try:
+                            os.fchown(dst_fh.fileno(), -1, orig_gid)
+                        except PermissionError:
+                            group_preserved = False
+                    os.fchmod(dst_fh.fileno(), orig_mode)
                     os.fsync(dst_fh.fileno())
             finally:
                 if tmp_fd >= 0:
@@ -4649,6 +4664,9 @@ def _main():
                     "set_aside_wal_path": set_aside_wal,
                     "set_aside_shm_path": set_aside_shm,
                     "restored_from": os.path.join(db_dir, backup_name),
+                    "orig_gid": orig_gid,
+                    "orig_mode": orig_mode,
+                    "group_preserved": group_preserved,
                 }
             )
         )
@@ -5140,6 +5158,32 @@ def _restore_db_from_backup_non_destructive(
         raise InstallerError(
             EXIT_ERROR, f"malformed DB restore helper output: {proc.stdout!r}"
         ) from exc
+    # If db_owner was not in orig_gid's supplementary groups, finish restoring group as root (L2).
+    if (
+        out.get("group_preserved") is False
+        and isinstance(out.get("orig_gid"), int)
+        and not isinstance(out.get("orig_gid"), bool)
+        and os.geteuid() == 0
+    ):
+        orig_gid_root: int = out["orig_gid"]
+        raw_mode = out.get("orig_mode")
+        orig_mode_root = (
+            raw_mode & 0o777
+            if isinstance(raw_mode, int) and not isinstance(raw_mode, bool)
+            else 0o644
+        )
+        rfd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            rst = os.fstat(rfd)
+            if not stat.S_ISREG(rst.st_mode) or rst.st_uid != db_owner.uid:
+                raise InstallerError(
+                    EXIT_ERROR,
+                    f"restored database {db_path} changed type or owner before group restore",
+                )
+            os.fchown(rfd, db_owner.uid, orig_gid_root)
+            os.fchmod(rfd, orig_mode_root)
+        finally:
+            os.close(rfd)
     return out
 
 
