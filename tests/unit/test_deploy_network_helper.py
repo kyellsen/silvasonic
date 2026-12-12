@@ -752,10 +752,8 @@ class TestStationPlaybookNetworkHelper:
         assert min(nh_indices) > setup_idx
         assert max(nh_indices) < start_idx
 
-    def test_c4_leftover_cleanup_removes_only_root_owned_legacy_paths(
-        self, tmp_path: Path
-    ) -> None:
-        """C4: leftover cleanup removes only root-owned legacy dir/socket, never symlinks or user files."""
+    def test_c4_leftover_cleanup_removes_only_root_owned_legacy_paths(self, tmp_path: Path) -> None:
+        """C4: leftover cleanup removes only root-owned legacy paths, never symlinks/user files."""
         import socket as socket_mod
 
         tasks = [item.task for item in _network_helper_tasks(_station_effective_tasks())]
@@ -790,7 +788,7 @@ class TestStationPlaybookNetworkHelper:
         assert (rt_user / "network-helper.sock").is_symlink()
         assert (outside / "keep.txt").is_file()
 
-        # 2. Root-owned legacy directory (with inner socket) and root-owned legacy socket are removed;
+        # 2. Root-owned legacy directory (with inner socket) and socket are removed;
         # sibling Recorder status directory stays intact.
         root_legacy = tmp_path / "root_owned"
         rt_legacy = root_legacy / "run" / "silvasonic"
@@ -833,7 +831,7 @@ class TestStationPlaybookNetworkHelper:
     def test_c5_preserve_dropin_and_reload_precede_stop_and_restart_for_legacy_unit(
         self,
     ) -> None:
-        """C5: legacy RuntimeDirectory=silvasonic unit gets RuntimeDirectoryPreserve=yes + reload before stop/restart."""
+        """C5: legacy RuntimeDirectory=silvasonic gets RuntimeDirectoryPreserve=yes before stop."""
         play = _load_station_play()
 
         # 1. Remove path (helper disabled, pre-rc3 unit installed without prior .service.d):

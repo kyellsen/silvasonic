@@ -812,7 +812,7 @@ class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
     def test_m1_runtime_dir_recreated_after_legacy_helper_opt_out_before_start(
         self, tmp_path: Path
     ) -> None:
-        """M1/C5: systemd-tmpfiles --create runs unconditionally after helper block with idempotent changed_when."""
+        """M1/C5: systemd-tmpfiles --create runs unconditionally with idempotent changed_when."""
         tasks = _load_play()["tasks"]
         native_idx, _ = _find_top_task(
             tasks, "Install or converge the native Recorder release while the old stack records"
@@ -848,7 +848,7 @@ class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
             _eval_expr(str(cw), silvasonic_tmpfiles_apply={"rc": 0, "stdout": "unchanged"}) is False
         )
 
-        # Execute the inline script against a fake systemd-tmpfiles: changed once, unchanged second time.
+        # Run inline script against fake systemd-tmpfiles: changed once, unchanged next.
         argv = apply_task["ansible.builtin.command"]["argv"]
         assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
         script = argv[3]
@@ -984,9 +984,7 @@ class TestR4RetiredRecorderImagesAndHostPackages:
             tasks,
             "Record whether this ref retires the FFmpeg Recorder container and image",
         )
-        fact_expr = str(
-            fact_task["ansible.builtin.set_fact"]["silvasonic_retires_ffmpeg_recorder"]
-        )
+        fact_expr = str(fact_task["ansible.builtin.set_fact"]["silvasonic_retires_ffmpeg_recorder"])
 
         # 1. Transition ref: has install.py + compose.yml still defines `recorder` service.
         compose_with_recorder_service = yaml.safe_dump(
@@ -1396,7 +1394,7 @@ class TestR6NoSecretsInOutput:
         assert guarded_count >= 5
 
     def test_c3_root_tasks_use_fixed_system_path_and_isolated_python(self) -> None:
-        """C3: every root command/shell in rc3 blocks sets fixed system PATH; no root python3 -c lacks -I."""
+        """C3: rc3 root commands pin system PATH; no root python3 -c lacks -I."""
         play = _load_play()
         tasks = play["tasks"]
         expected_path = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1453,7 +1451,7 @@ class TestR6NoSecretsInOutput:
     def test_c6_no_log_installer_refusal_surfaces_error_and_exit_code_without_station_env(
         self, tmp_path: Path
     ) -> None:
-        """C6: real install.py init-env refusal surfaces error + exit code without station.env contents."""
+        """C6: real install.py init-env refusal surfaces error + rc without station.env."""
         tasks = _load_play()["tasks"]
         init_task = _find_leaf_task(
             tasks, "Initialise /etc/silvasonic/station.env with the installer"
@@ -1505,7 +1503,7 @@ class TestR6NoSecretsInOutput:
         assert "SILVASONIC_DATA_ROOT=" not in rendered
         assert "SILVASONIC_RUNTIME_PATH=" not in rendered
 
-        # Same for install refusal and convergence check refusal: only error + exit code, no secrets.
+        # Same for install and convergence refusals: only error + exit code, no secrets.
         fake_install_out = json.dumps(
             {
                 "ok": False,
@@ -1565,7 +1563,7 @@ class TestR6NoSecretsInOutput:
         assert "Gateway login: <hidden>" in rendered_ok
         assert "All services healthy." in rendered_ok
 
-        # 2. Failure message stays diagnosable while masking Gateway login in both stdout and stderr.
+        # 2. Failure message stays diagnosable while masking Gateway login in stdout/stderr.
         rendered_fail = _render_str(
             str(fail_task["ansible.builtin.fail"]["msg"]),
             silvasonic_start={"rc": 1, "stdout": sample_stdout, "stderr": sample_stderr},
@@ -1859,6 +1857,22 @@ class TestC2RecordingProof:
             "exit 0\n",
         )
         rec_status = runtime_dir / _INVENTED_ID_1 / "status.json"
+        rec_payload = json.dumps(
+            {
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": _INVENTED_ID_1,
+                "version": _RELEASE_A,
+                "timestamp": 1700000000.0,
+                "recorder": {
+                    "state": "recording",
+                    "config_revision": 2,
+                    "segments_promoted": 5,
+                },
+            },
+            separators=(",", ":"),
+        )
+        unit_line = f"silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"
         _write_fake_tool(
             fake_bin,
             "systemctl",
@@ -1872,12 +1886,12 @@ class TestC2RecordingProof:
             f'    if [ "$2" = "silvasonic-recorder@{_INVENTED_ID_1}.service" ]; then\n'
             f'      touch "{state_file}"\n'
             f'      mkdir -p "{rec_status.parent}"\n'
-            f"""      printf '{{"contract_version":1,"service":"recorder","instance_id":"{_INVENTED_ID_1}","version":"{_RELEASE_A}","timestamp":1700000000.0,"recorder":{{"state":"recording","config_revision":2,"segments_promoted":5}}}}' > "{rec_status}"\n"""
+            f"      printf '%s' '{rec_payload}' > \"{rec_status}\"\n"
             "      exit 0\n"
             "    fi\n"
             "    exit 1 ;;\n"
             "  list-units)\n"
-            f'    if [ -f "{state_file}" ]; then echo "silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"; fi\n'
+            f'    if [ -f "{state_file}" ]; then echo "{unit_line}"; fi\n'
             "    exit 0 ;;\n"
             "esac\n",
         )
@@ -1981,13 +1995,14 @@ class TestC2RecordingProof:
             f"#!/bin/sh\necho 'SILVASONIC_DEVICE_ID={_INVENTED_ID_1}'\n",
         )
         _write_fake_tool(fake_bin, "udevadm", "#!/bin/sh\nexit 0\n")
+        unit_line = f"silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"
         _write_fake_tool(
             fake_bin,
             "systemctl",
             "#!/bin/sh\n"
             'case "$1" in\n'
             "  is-active) echo active; exit 0 ;;\n"
-            f"  list-units) echo 'silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1'; exit 0 ;;\n"
+            f"  list-units) echo '{unit_line}'; exit 0 ;;\n"
             "  *) exit 0 ;;\n"
             "esac\n",
         )
@@ -2039,7 +2054,9 @@ class TestC2RecordingProof:
         assert self._when_matches(warn_task, ctx_bench) is True
         warn_msg = _eval_expr(str(warn_task["ansible.builtin.debug"]["msg"]), **ctx_bench)
         assert any("WARNING" in part for part in warn_msg)
-        assert any(f"This station is not recording on {_INVENTED_ID_1}." in part for part in warn_msg)
+        assert any(
+            f"This station is not recording on {_INVENTED_ID_1}." in part for part in warn_msg
+        )
 
     def test_c2_refused_usb_capture_card_fails_with_card_number_and_reason(
         self, tmp_path: Path
@@ -2093,9 +2110,7 @@ class TestC2RecordingProof:
         }
         assert self._when_matches(fail_task, ctx) is True
 
-    def test_c2_no_usb_capture_card_is_green_with_plain_summary_line(
-        self, tmp_path: Path
-    ) -> None:
+    def test_c2_no_usb_capture_card_is_green_with_plain_summary_line(self, tmp_path: Path) -> None:
         script, _proof_task, fail_task, warn_task = self._proof_script_and_tasks()
         # Only a non-USB HDMI card and a USB playback-only DAC: zero USB capture microphones.
         sound_dir = self._make_sysfs_sound_tree(tmp_path, [(0, False, True), (1, True, False)])
@@ -2282,9 +2297,7 @@ class TestR12RunbookExecutableCommands:
         }
         assert unhealthy_paths == {stale_part.resolve(), rescued.resolve()}
 
-    def test_c10_runbook_wal_set_aside_preserves_uncheckpointed_write(
-        self, tmp_path: Path
-    ) -> None:
+    def test_c10_runbook_wal_set_aside_preserves_uncheckpointed_write(self, tmp_path: Path) -> None:
         """C10/L1: moving silvasonic.db with -wal and -shm preserves un-checkpointed WAL rows."""
         import sqlite3
 
@@ -2331,7 +2344,8 @@ class TestR12RunbookExecutableCommands:
                 "w.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
                 "r.execute('BEGIN')\n"
                 "assert r.execute('SELECT COUNT(*) FROM recordings').fetchone() == (1,)\n"
-                "w.execute(\"INSERT INTO recordings (id, note) VALUES (2, 'uncheckpointed-wal-row')\")\n"
+                "w.execute("
+                "\"INSERT INTO recordings (id, note) VALUES (2, 'uncheckpointed-wal-row')\")\n"
                 "w.commit()\n"
                 "os._exit(0)\n",
                 str(db_path),
