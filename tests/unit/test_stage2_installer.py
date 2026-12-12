@@ -5989,7 +5989,8 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         )
         assert stale_rel in state_rb_s2.get("preserved", {}), state_rb_s2
 
-        # Case 1b: Stage 1 -> Stage 2 -> rollback to Stage 1 restores the preserved stale drop-in.
+        # Case 1b: Stage 1 -> Stage 2 -> rollback to Stage 1 keeps a stale drop-in preserved
+        # (with warning) while station.env differs, and restores it if station.env matches.
         c1b = tmp_path / "case1b"
         c1b.mkdir()
         root1b, _ = _setup_station_root(c1b)
@@ -6020,15 +6021,15 @@ class TestStage2UninstallAndStage1RollbackOwnership:
 
         code, out = _run_installer(bin_dir1b, ["--root", str(root1b), "rollback"])
         assert code == 0, out
-        assert stale1b.is_file(), "rollback to Stage 1 must restore preserved stale drop-in"
-        assert stale1b.read_text(encoding="utf-8") == stale_body
-        assert (stale1b.stat().st_mode & 0o777) == 0o640
+        assert not stale1b.exists(), "stale drop-in must stay preserved when station.env differs"
+        assert any(stale_rel in w for w in out.get("warnings", [])), out
         state_s1 = json.loads(
             (root1b / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
         )
-        assert "preserved" not in state_s1, state_s1
-        assert list(state_s1.keys()) == ["release", "files", "reloads_pending"], state_s1
-        assert not (root1b / "opt" / "silvasonic" / "preserved-host-files").exists()
+        assert stale_rel in state_s1.get("preserved", {}), state_s1
+        assert (root1b / state_s1["preserved"][stale_rel]["backup"]).read_text(
+            encoding="utf-8"
+        ) == stale_body
 
         # Case 2: Stage 1 -> Stage 2 -> uninstall (dry-run + real) restores the stale drop-in.
         c2 = tmp_path / "case2"
