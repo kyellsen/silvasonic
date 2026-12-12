@@ -650,6 +650,58 @@ class TestSegmentJournalIngestion:
         assert second_cursor[0] != first_cursor[0]
         assert state.journal_entry(ws, f"{stem2}.flac") is not None
 
+    def test_permanent_partial_tail_does_not_force_relisting_every_cycle(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: Unchanged partial tail on a past-day journal does not defeat mtime caching."""
+        ws = "mic-01"
+        raw = tmp_path / ws / "data" / "raw"
+        raw.mkdir(parents=True)
+        stem1 = "2027-03-01T23-59-50Z_10s_aaaa1111_00000000"
+        stem2 = "2027-03-01T23-59-59Z_10s_aaaa1111_00000001"
+        (raw / f"{stem1}.flac").write_bytes(b"x")
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        e1 = _make_journal_entry(
+            stem=stem1,
+            run_id="aaaa1111",
+            sequence=0,
+            started_at="2027-03-01T23:59:50Z",
+            include_processed=False,
+        )
+        e2_str = json.dumps(
+            _make_journal_entry(
+                stem=stem2,
+                run_id="aaaa1111",
+                sequence=1,
+                started_at="2027-03-01T23:59:59Z",
+                include_processed=False,
+            ),
+            separators=(",", ":"),
+        )
+        split_at = len(e2_str) // 2
+        _append_journal_line(jpath, e1)
+        _append_journal_line(jpath, e2_str[:split_at])
+
+        state = indexer.IndexerState()
+        state.refresh(tmp_path)
+        # Age the directory listing past the racy-mtime window without touching the file
+        for directory in state._directories.values():
+            directory.listed_wall_ns += 10_000_000_000
+        first_listings = state.listings
+
+        for _ in range(5):
+            state.refresh(tmp_path)
+
+        assert state.listings == first_listings, (
+            f"listed {state.listings - first_listings} extra times on unchanged partial tail"
+        )
+
+        # Once the tail actually finishes writing, the next cycle picks it up immediately
+        (raw / f"{stem2}.flac").write_bytes(b"y")
+        _append_journal_line(jpath, e2_str[split_at:] + "\n")
+        state.refresh(tmp_path)
+        assert state.journal_entry(ws, f"{stem2}.flac") is not None
+
 
 @pytest.mark.unit
 class TestJournalMemoryBounds:
