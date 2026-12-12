@@ -27,7 +27,7 @@ import os
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -2131,3 +2131,62 @@ class TestStationPlaybookRealExecution:
             "Conditional probe did not evaluate copied task-level vars (lazy vars skipped)"
         )
         assert run.event(stop_name, play="broken_task_vars")["status"] == "failed"
+
+    def test_conditional_edge_cases_catch_network_helper_second_operand_and_socket_branch_typos(
+        self,
+        tmp_path: Path,
+        ansible_engine: AnsibleEnginePreflight,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """F4: edge-case probes must evaluate both the block's 2nd operand and the socket branch."""
+        _require_ansible_engine(ansible_engine)
+        base_indexed = _index_effective_tasks()
+        cleanup_name = "Remove root-owned leftover network-helper paths under /run/silvasonic"
+
+        def _mutated_index(
+            old_clause: str, new_clause: str, *, clause_idx: int
+        ) -> dict[str, EffectiveTask]:
+            eff = copy.deepcopy(base_indexed[cleanup_name])
+            clauses = list(eff.when_clauses)
+            assert old_clause in clauses[clause_idx], (
+                f"Expected {old_clause!r} in clause {clause_idx}: {clauses[clause_idx]!r}"
+            )
+            clauses[clause_idx] = clauses[clause_idx].replace(old_clause, new_clause, 1)
+            mutated_eff = replace(eff, when_clauses=tuple(clauses))
+            return {**base_indexed, cleanup_name: mutated_eff}
+
+        # H5a: typo in the block when's second operand (dropping default -> undefined variable).
+        h5_undefined = _mutated_index(
+            "silvasonic_has_native_recorder | default(true) | bool",
+            "silvasonic_has_native_recorder_typo | bool",
+            clause_idx=0,
+        )
+        monkeypatch.setattr(sys.modules[__name__], "_index_effective_tasks", lambda: h5_undefined)
+        with pytest.raises(AssertionError):
+            self.test_conditional_edge_cases_changed_when_and_failed_when(
+                tmp_path / "h5_undefined", ansible_engine
+            )
+
+        # H5b: typo in the block when's second operand keeping default(true) -> wrong skip result.
+        h5_defaulted = _mutated_index(
+            "silvasonic_has_native_recorder | default(true) | bool",
+            "silvasonic_has_native_recorder_typo | default(true) | bool",
+            clause_idx=0,
+        )
+        monkeypatch.setattr(sys.modules[__name__], "_index_effective_tasks", lambda: h5_defaulted)
+        with pytest.raises(AssertionError):
+            self.test_conditional_edge_cases_changed_when_and_failed_when(
+                tmp_path / "h5_defaulted", ansible_engine
+            )
+
+        # H6: typo in the cleanup task when's socket branch (.issock -> .issocket).
+        h6_socket = _mutated_index(
+            "silvasonic_legacy_network_helper_sock.stat.issock",
+            "silvasonic_legacy_network_helper_sock.stat.issocket",
+            clause_idx=1,
+        )
+        monkeypatch.setattr(sys.modules[__name__], "_index_effective_tasks", lambda: h6_socket)
+        with pytest.raises(AssertionError):
+            self.test_conditional_edge_cases_changed_when_and_failed_when(
+                tmp_path / "h6_socket", ansible_engine
+            )
