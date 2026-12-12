@@ -306,6 +306,7 @@ services:
       SILVASONIC_API_RECORDINGS_PATH: /data/recorder
       SILVASONIC_API_STORAGE_PATH: /data/recorder
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
+      SILVASONIC_NETWORK_HELPER_SOCKET: /run/silvasonic/network-helper/network-helper.sock
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_API_PORT:-8000}:8000"
     volumes:

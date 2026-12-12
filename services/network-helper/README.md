@@ -7,8 +7,7 @@
 > **Current limitations (AS-IS):** This service is **partial** and opt-in (`silvasonic_network_helper: false` by default in `deploy/prototype/station.yml`):
 >
 > *   **Untested against a real NetworkManager:** The D-Bus backend has not yet run against a live NetworkManager daemon; `dbus_backend.py` currently has a D-Bus `Variant` marshalling bug on real D-Bus calls.
-> *   **API container socket wiring pending:** `compose.yml` mounts `${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:ro,z` and does not yet override `SILVASONIC_NETWORK_HELPER_SOCKET` from `DEFAULT_SOCKET` (`/run/silvasonic/network-helper.sock`) to `/run/silvasonic/network-helper/network-helper.sock` or map the helper socket group into the rootless container.
-> *   **Stage 2 native unit cut-over pending:** Switching `DEFAULT_SOCKET`, moving the unit to `Type=notify`, and using the dedicated `silvasonic-net` group land in Stage 2.
+> *   **Stage 2 native unit cut-over pending:** `compose.yml` sets `SILVASONIC_NETWORK_HELPER_SOCKET=/run/silvasonic/network-helper/network-helper.sock` on `silvasonic-api` to match the shipped unit; switching `DEFAULT_SOCKET` in `packages/core`, moving the unit to `Type=notify`, and using the dedicated `silvasonic-net` group land in Stage 2.
 
 **TO-BE:** Under [ADR-0042 §2.10](../../docs/adr/0042-native-units-rust-first.md), `silvasonic-network-helper.service` runs as a Stage 2 native unit (`Type=notify`, `User=root`, no `RuntimeDirectory=silvasonic`) with `/run/silvasonic/network-helper` owned `0750 root:silvasonic-net` by `tmpfiles.d`, binding `/run/silvasonic/network-helper/network-helper.sock` (`root:silvasonic-net`, `0660`) and allowing `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic`. From v0.13.0 it gains the recovery setup access point (ADR-0048 §2.5), keeping the same Unix socket interface.
 
