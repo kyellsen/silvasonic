@@ -10,7 +10,6 @@ After=local-fs.target
 Before=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service
 
 [Service]
-Slice=silvasonic.slice
 Type=oneshot
 RemainAfterExit=yes
 

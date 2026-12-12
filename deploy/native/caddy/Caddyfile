@@ -5,8 +5,13 @@
 # with no web app rebuild. Credentials come from /etc/silvasonic/gateway.env
 # (0600 root:root, loaded via caddy.service.d/silvasonic.conf).
 
+# Move the admin API off loopback TCP (default localhost:2019) onto a private
+# Unix socket inside RuntimeDirectory=caddy (0700 caddy:caddy) so no local
+# station service can read the adapted config (including basic_auth hash) or
+# mutate Gateway rules, while Debian's `ExecReload` keeps working.
 {
     auto_https off
+    admin unix//run/caddy/admin.sock
 }
 
 # Single listen address and port (default :80 — every interface, any host name

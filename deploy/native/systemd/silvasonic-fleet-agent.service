@@ -14,7 +14,6 @@ After=local-fs.target systemd-tmpfiles-setup.service silvasonic-api.service netw
 Wants=network-online.target
 
 [Service]
-Slice=silvasonic.slice
 Type=notify
 NotifyAccess=main
 WatchdogSec=120s

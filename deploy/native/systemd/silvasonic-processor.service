@@ -12,7 +12,6 @@ Requires=silvasonic-database-migrate.service
 After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service silvasonic-controller.service
 
 [Service]
-Slice=silvasonic.slice
 Type=notify
 NotifyAccess=main
 WatchdogSec=120s
