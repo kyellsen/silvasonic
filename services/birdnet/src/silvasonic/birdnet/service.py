@@ -1,30 +1,23 @@
 """BirdNET inference worker."""
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import gc
+import importlib
 import os
 import re
+import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import soundfile as sf
 import structlog
 from pydantic import BaseModel
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
-from silvasonic.birdnet.engine import (
-    AcousticEngine,
-    RangeModel,
-    allowed_classes,
-    load_engine,
-    load_range_model,
-    resample,
-)
-from silvasonic.birdnet.labels import LabelTable, read_label_table
 from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
 from silvasonic.birdnet.species import (
     ModelLabel,
@@ -69,11 +62,57 @@ from silvasonic.core.schemas.birdnet_models import (
 from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings, valid_section
 from silvasonic.core.service import SilvaService
+from silvasonic.core.worker_marker import (
+    is_marker_present,
+    marker_path,
+    wait_for_marker,
+    wait_for_marker_removal,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+if TYPE_CHECKING:
+    import numpy as np
+    from silvasonic.birdnet.engine import AcousticEngine, RangeModel
+    from silvasonic.birdnet.labels import LabelTable
+
 log = structlog.get_logger()
+
+# Lazy ML/numeric/audio imports (ADR-0042 §2.5, Ruling E-1): while idle without
+# its activation marker, BirdNET keeps numpy, soundfile, soxr, litert, and onnx
+# completely out of ``sys.modules``.  PEP 562 ``__getattr__`` preserves module
+# attribute patching in unit/integration tests.
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "np": ("numpy", None),
+    "sf": ("soundfile", None),
+    "allowed_classes": ("silvasonic.birdnet.engine", "allowed_classes"),
+    "load_engine": ("silvasonic.birdnet.engine", "load_engine"),
+    "load_range_model": ("silvasonic.birdnet.engine", "load_range_model"),
+    "resample": ("silvasonic.birdnet.engine", "resample"),
+    "read_label_table": ("silvasonic.birdnet.labels", "read_label_table"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazy ML/numeric/audio dependency, honouring module-level test patches."""
+    if name in globals():
+        return globals()[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    mod = importlib.import_module(module_name)
+    value = getattr(mod, attr_name) if attr_name is not None else mod
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Windows, timestamps and clips are counted at the rate the Recorder
 # delivers (ADR-0011); a model that hears another rate gets resampled audio.
@@ -168,6 +207,7 @@ def write_clip(dest: Path, samples: np.ndarray, sample_rate: int) -> bool:
     temporary file is removed. A detection whose clip failed is stored without
     ``clip_path``, so no row could ever lead the Janitor to a partial file.
     """
+    sf = _lazy("sf")
     tmp = dest.with_name(f".{dest.stem}.part{dest.suffix}")
     try:
         if dest.suffix.lower() == ".flac":
@@ -260,6 +300,7 @@ def read_tail(path: Path, n_samples: int) -> np.ndarray | None:
 
     Returns ``None`` when the file is shorter or not at the model's rate.
     """
+    sf = _lazy("sf")
     info = sf.info(str(path))
     if info.samplerate != INPUT_SR or info.frames < n_samples:
         return None
@@ -354,6 +395,7 @@ class BirdNETService(SilvaService):
         # Snapshot Refresh: monitor birdnet tuning + station location (ADR-0031)
         self._config_sections = ["birdnet", "station"]
         self._backlog_pending: int = 0
+        self._model_load_lock = threading.Lock()
 
     @staticmethod
     def _controller_model(value: str | None) -> RunnableModelKey | None:
@@ -431,6 +473,7 @@ class BirdNETService(SilvaService):
         """
         assert self.station_config is not None
 
+        np = _lazy("np")
         loc_filter_active = False
         allowed_mask = np.ones(len(labels), dtype=bool)
 
@@ -439,13 +482,13 @@ class BirdNETService(SilvaService):
             model_dir = self._model_dir()
             try:
                 if self.range_model is None:
-                    self.range_model = load_range_model(self.model, model_dir)
+                    self.range_model = _lazy("load_range_model")(self.model, model_dir)
                 if self.label_table is None:
-                    self.label_table = read_label_table(self.model, model_dir)
+                    self.label_table = _lazy("read_label_table")(self.model, model_dir)
                 probabilities = self.range_model.probabilities(
                     self.station_config.latitude, self.station_config.longitude, week
                 )
-                allowed_mask = allowed_classes(probabilities, self.label_table.geo_index)
+                allowed_mask = _lazy("allowed_classes")(probabilities, self.label_table.geo_index)
                 log.info(
                     "birdnet.location_filter_active",
                     species_allowed=int(np.sum(allowed_mask)),
@@ -487,6 +530,9 @@ class BirdNETService(SilvaService):
         assert self.birdnet_config is not None
         assert self.station_config is not None
 
+        np = _lazy("np")
+        sf = _lazy("sf")
+        resample = _lazy("resample")
         loop = asyncio.get_running_loop()
 
         # Load audio blocking call bound to executor
@@ -786,9 +832,10 @@ class BirdNETService(SilvaService):
         model_dir = self._model_dir()
 
         def _load() -> tuple[AcousticEngine, LabelTable]:
-            verify_files(model, model_dir)
-            table = read_label_table(model, model_dir)
-            return load_engine(model, model_dir, threads), table
+            with self._model_load_lock:
+                verify_files(model, model_dir)
+                table = _lazy("read_label_table")(model, model_dir)
+                return _lazy("load_engine")(model, model_dir, threads), table
 
         # A switch loads up to two models in a row: each load starts the
         # watchdog's interval afresh (touched on the event loop, see
@@ -959,8 +1006,21 @@ class BirdNETService(SilvaService):
             self.failed_model = wanted
             return None
 
-    async def run(self) -> None:
-        """Main inference loop."""
+    def _marker_path(self) -> Path:
+        """Resolve this worker's E-1 activation marker path."""
+        raw = self.env_settings.WORKER_MARKERS_DIR
+        override = Path(raw.strip()) if raw and raw.strip() else None
+        return marker_path(ANALYZER_KEY, markers_dir=override)
+
+    def _enter_idle_state(self) -> None:
+        """Report healthy idle state for liveness and status heartbeats."""
+        self.health.update_status("birdnet", True, "idle")
+        self.health.touch()
+        if self._ctx.heartbeat is not None:
+            self._ctx.heartbeat.set_activity("idle")
+
+    def _ensure_configs(self) -> None:
+        """Ensure ``birdnet_config`` and ``station_config`` hold at least defaults."""
         if self.birdnet_config is None or self.station_config is None:
             # The database could not be read at the start (``load_config_failed``).
             # The first refresh of the loop reads the stored values before any
@@ -980,184 +1040,324 @@ class BirdNETService(SilvaService):
             self.birdnet_config = self.birdnet_config or BirdnetSettings()
             self.station_config = self.station_config or StationSettings()
 
+    async def _ready_model(self) -> tuple[AcousticEngine, list[str]] | None:
+        """Load the configured model chain or hold unhealthy until stopped."""
         self.health.update_status("birdnet", True, "initializing native engine")
-
         try:
-            engine, labels = await self._activate_or_fall_back(self._wanted())
+            return await self._activate_or_fall_back(self._wanted())
         except _ShutdownRequestedError:
-            return
+            return None
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
             await self.hold_unhealthy("birdnet", str(e))
-            return
+            return None
 
-        await self._release_exhausted()
-        self.health.update_status("birdnet", True, "idle")
+    async def _ready_model_while_marked(
+        self, marker: Path
+    ) -> tuple[tuple[AcousticEngine, list[str]] | None, bool]:
+        """Run ``_ready_model()`` while *marker* stays present (Ruling E-1).
 
+        Races model loading/hold against :func:`wait_for_marker_removal` so
+        removing the marker returns the worker to ``idle`` even if model load
+        is held unhealthy, while keeping ``health.touch()`` fresh on every poll
+        tick during slow model verification and runtime initialization.
+        """
+        ready_task = asyncio.create_task(self._ready_model())
+        watch_task = asyncio.create_task(
+            wait_for_marker_removal(
+                marker,
+                self._shutdown_event,
+                poll_interval_s=self.env_settings.MARKER_POLL_INTERVAL_S,
+                on_tick=self.health.touch,
+            )
+        )
+        try:
+            done, _pending = await asyncio.wait(
+                {ready_task, watch_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if ready_task in done:
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
+                loaded = ready_task.result()
+                if not is_marker_present(marker) and not self._shutdown_event.is_set():
+                    del loaded
+                    return None, True
+                return loaded, False
+
+            marker_removed = watch_task.result()
+            ready_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ready_task
+            return None, marker_removed
+        except BaseException:
+            for task in (watch_task, ready_task):
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
+
+    async def _poll_loop(
+        self,
+        initial: list[tuple[AcousticEngine, list[str]]],
+        *,
+        marker: Path | None,
+    ) -> bool:
+        """Claim and analyse recordings until shutdown, fatal switch failure, or marker removal.
+
+        ``initial`` transfers ownership of the initial ``(engine, labels)`` pair
+        into this frame (via ``pop()``) so ``run()`` retains no reference that
+        would keep the old model alive across a hot model switch.
+
+        Returns:
+            ``True`` if exited cleanly because *marker* was removed, ``False``
+            when shutting down or exiting after an unrecoverable model switch.
+        """
+        engine, labels = initial.pop()
         # Species masks by BirdNET week, valid for the current location only.
         species_masks: dict[int, tuple[np.ndarray, bool]] = {}
 
-        while not self._shutdown_event.is_set():
-            self.health.touch()
-            self.stats.maybe_emit_summary()
+        try:
+            while not self._shutdown_event.is_set():
+                if marker is not None and not is_marker_present(marker):
+                    return True
 
-            # --- Snapshot Refresh: reload tuning parameters (ADR-0031) ---
-            prev_lat = self.station_config.latitude if self.station_config else None
-            prev_lon = self.station_config.longitude if self.station_config else None
-            await self._refresh_config()
-            # Another model: free the one in use, load the new one, and step
-            # down its chain if that fails.  A failed value waits for the next
-            # change of the setting.  The Controller's choice does not change
-            # here: another choice is another container.
-            wanted = self._wanted()
-            if wanted != self.failed_model:
-                self.failed_model = None
-            if wanted not in (self.model_setting, self.failed_model):
-                previous = self.model.key
-                species_masks.clear()
-                del engine, labels
-                self._release_model()
-                switched = await self._switch_model(wanted, previous)
-                if switched is None:
-                    if self._shutdown_event.is_set():
-                        return
-                    # The previous model ran minutes ago: its failure now is
-                    # most likely this process (memory the released model's
-                    # runtime kept), not the image.  End; the Controller
-                    # starts a fresh process, whose start steps down the
-                    # chain or holds.
-                    self.health.update_status("birdnet", False, "no model could be loaded")
-                    return
-                engine, labels = switched
-                await self._release_exhausted()
-            # A new location invalidates every cached species mask
-            if self.station_config and (
-                self.station_config.latitude != prev_lat
-                or self.station_config.longitude != prev_lon
-            ):
-                species_masks.clear()
-                log.info(
-                    "birdnet.species_masks_reset",
-                    lat=self.station_config.latitude,
-                    lon=self.station_config.longitude,
-                )
+                self.health.touch()
+                self.stats.maybe_emit_summary()
 
-            # Backlog update (for heartbeat meta)
-            with contextlib.suppress(Exception):  # Best-effort — keep last known value
-                self._backlog_pending = await count_pending(ANALYZER_KEY)
-
-            try:
-                self.health.update_status("birdnet", True, "polling")
-
-                recording = await self._claim_next_recording()
-                if recording is None:
-                    # No work found, wait for polling interval or shutdown
-                    await wait_or_shutdown(
-                        self._shutdown_event, self.env_settings.POLLING_INTERVAL_S
+                # --- Snapshot Refresh: reload tuning parameters (ADR-0031) ---
+                prev_lat = self.station_config.latitude if self.station_config else None
+                prev_lon = self.station_config.longitude if self.station_config else None
+                await self._refresh_config()
+                # Another model: free the one in use, load the new one, and step
+                # down its chain if that fails.  A failed value waits for the next
+                # change of the setting.  The Controller's choice does not change
+                # here: another choice is another container.
+                wanted = self._wanted()
+                if wanted != self.failed_model:
+                    self.failed_model = None
+                if wanted not in (self.model_setting, self.failed_model):
+                    previous = self.model.key
+                    species_masks.clear()
+                    del engine, labels
+                    self._release_model()
+                    switched = await self._switch_model(wanted, previous)
+                    if switched is None:
+                        if self._shutdown_event.is_set():
+                            return False
+                        # The previous model ran minutes ago: its failure now is
+                        # most likely this process (memory the released model's
+                        # runtime kept), not the image.  End; the Controller
+                        # starts a fresh process, whose start steps down the
+                        # chain or holds.
+                        self.health.update_status("birdnet", False, "no model could be loaded")
+                        return False
+                    engine, labels = switched
+                    await self._release_exhausted()
+                # A new location invalidates every cached species mask
+                if self.station_config and (
+                    self.station_config.latitude != prev_lat
+                    or self.station_config.longitude != prev_lon
+                ):
+                    species_masks.clear()
+                    log.info(
+                        "birdnet.species_masks_reset",
+                        lat=self.station_config.latitude,
+                        lon=self.station_config.longitude,
                     )
-                    continue
 
-                if await self._give_up_if_exhausted(recording):
-                    continue
-
-                # Check file existence — DB stores relative paths, prefix with recordings_dir
-                rel_path = recording.processed_path or recording.raw_path
-                audio_path = self.recordings_dir / rel_path
-                if not audio_path.exists():
-                    log.error("birdnet.file_missing", path=str(audio_path))
-                    # Mark as failed in DB to prevent infinite loop
-                    await self._finish_recording(
-                        recording, AnalysisState.failed(REASON_FILE_MISSING)
-                    )
-                    continue
-
-                # Process — no database transaction is open while the model runs
-                self.health.update_status("birdnet", True, f"analyzing {recording.id}")
-                start_time = time.perf_counter()
+                # Backlog update (for heartbeat meta)
+                with contextlib.suppress(Exception):  # Best-effort — keep last known value
+                    self._backlog_pending = await count_pending(ANALYZER_KEY)
 
                 try:
-                    week = birdnet_week(recording.started_at)
-                    if week not in species_masks:
-                        species_masks[week] = self._get_allowed_species_mask(labels, week)
-                    allowed_mask, loc_filter_active = species_masks[week]
-                    async with get_session() as session:
-                        lead_in_path = await self._previous_segment_path(session, recording)
+                    self.health.update_status("birdnet", True, "polling")
 
-                    detections = await self._process_recording(
-                        recording,
-                        audio_path,
-                        engine,
-                        labels,
-                        allowed_mask,
-                        loc_filter_active,
-                        week,
-                        lead_in_path,
-                    )
-
-                    if detections:
-                        await register_species(
-                            self._model_labels(d.label for d in detections),
-                            self.model.acoustic.label_set,
+                    recording = await self._claim_next_recording()
+                    if recording is None:
+                        # No work found, wait for polling interval or shutdown
+                        delay_s = (
+                            min(
+                                self.env_settings.POLLING_INTERVAL_S,
+                                self.env_settings.MARKER_POLL_INTERVAL_S,
+                            )
+                            if marker is not None
+                            else self.env_settings.POLLING_INTERVAL_S
                         )
-                    await self._finish_recording(
-                        recording, AnalysisState.done(len(detections)), detections
+                        await wait_or_shutdown(self._shutdown_event, delay_s)
+                        continue
+
+                    if await self._give_up_if_exhausted(recording):
+                        continue
+
+                    # Check file existence — DB stores relative paths, prefix with recordings_dir
+                    rel_path = recording.processed_path or recording.raw_path
+                    audio_path = self.recordings_dir / rel_path
+                    if not audio_path.exists():
+                        log.error("birdnet.file_missing", path=str(audio_path))
+                        # Mark as failed in DB to prevent infinite loop
+                        await self._finish_recording(
+                            recording, AnalysisState.failed(REASON_FILE_MISSING)
+                        )
+                        continue
+
+                    # Process — no database transaction is open while the model runs
+                    self.health.update_status("birdnet", True, f"analyzing {recording.id}")
+                    start_time = time.perf_counter()
+
+                    try:
+                        week = birdnet_week(recording.started_at)
+                        if week not in species_masks:
+                            species_masks[week] = self._get_allowed_species_mask(labels, week)
+                        allowed_mask, loc_filter_active = species_masks[week]
+                        async with get_session() as session:
+                            lead_in_path = await self._previous_segment_path(session, recording)
+
+                        detections = await self._process_recording(
+                            recording,
+                            audio_path,
+                            engine,
+                            labels,
+                            allowed_mask,
+                            loc_filter_active,
+                            week,
+                            lead_in_path,
+                        )
+
+                        if detections:
+                            await register_species(
+                                self._model_labels(d.label for d in detections),
+                                self.model.acoustic.label_set,
+                            )
+                        await self._finish_recording(
+                            recording, AnalysisState.done(len(detections)), detections
+                        )
+                        elapsed = time.perf_counter() - start_time
+                        self.stats.record_analyzed(recording.id, elapsed, len(detections))
+
+                    except asyncio.CancelledError:
+                        # An orderly stop (SIGTERM cancels run()): the claim goes
+                        # back uncounted.  A hard kill leaves it to run out and
+                        # count, which gives up a recording workers die on.
+                        await self._release_claim(recording)
+                        raise
+
+                    except ClaimLostError:
+                        # Not an analysis error: the loop below logs it
+                        raise
+
+                    except NonFiniteScoresError as e:
+                        # Not final: the claim stays ``running`` and is taken over
+                        # after CLAIM_LEASE, like the claim of a worker that died;
+                        # the attempt after MAX_ATTEMPTS gives the recording up.
+                        self.stats.record_error(recording.id, e)
+
+                    except UnsupportedSampleRateError as e:
+                        log.warning(
+                            "birdnet.unsupported_sample_rate",
+                            recording_id=recording.id,
+                            error=str(e),
+                        )
+                        await self._finish_recording(
+                            recording, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
+                        )
+
+                    except SQLAlchemyError:
+                        # The database's error, not the recording's (reading the
+                        # lead-in, registering species, storing the result): it
+                        # goes to the soft fail below, as in the bat worker.  The
+                        # claim stays ``running`` and is taken over after
+                        # CLAIM_LEASE; storing ``failed`` would give up a recording
+                        # that has nothing wrong with it.
+                        raise
+
+                    except Exception as e:
+                        self.stats.record_error(recording.id, e)
+                        # Store the failure in state; the error text is in the log
+                        await self._finish_recording(recording, AnalysisState.failed())
+
+                except ClaimLostError as exc:
+                    # Taken over after the lease ran out: the other worker's
+                    # result stands, this one is dropped (its clips stay, they
+                    # may be the files the other worker's rows name)
+                    log.warning("birdnet.claim_lost", recording_id=exc.recording_id)
+
+                except Exception as exc:
+                    # Soft-fail transient DB errors or post-rollback persistence failures (ADR-0030)
+                    log.warning("birdnet.db_cycle_failed", error=str(exc))
+                    self.health.update_status("birdnet", False, "database_unavailable")
+                    retry_s = (
+                        min(
+                            self.env_settings.DB_RETRY_INTERVAL_S,
+                            self.env_settings.MARKER_POLL_INTERVAL_S,
+                        )
+                        if marker is not None
+                        else self.env_settings.DB_RETRY_INTERVAL_S
                     )
-                    elapsed = time.perf_counter() - start_time
-                    self.stats.record_analyzed(recording.id, elapsed, len(detections))
+                    await wait_or_shutdown(self._shutdown_event, retry_s)
+                    continue
+        finally:
+            species_masks.clear()
 
-                except asyncio.CancelledError:
-                    # An orderly stop (SIGTERM cancels run()): the claim goes
-                    # back uncounted.  A hard kill leaves it to run out and
-                    # count, which gives up a recording workers die on.
-                    await self._release_claim(recording)
-                    raise
+        return False
 
-                except ClaimLostError:
-                    # Not an analysis error: the loop below logs it
-                    raise
+    async def run(self) -> None:
+        """Main inference loop (with optional E-1 presence-only idle activation)."""
+        if not self.env_settings.WORKER_MARKER_REQUIRED:
+            self._ensure_configs()
+            loaded = await self._ready_model()
+            if loaded is None:
+                return
+            initial = [loaded]
+            loaded = None
+            await self._release_exhausted()
+            self.health.update_status("birdnet", True, "idle")
+            if self._ctx.heartbeat is not None:
+                self._ctx.heartbeat.set_activity("running")
+            await self._poll_loop(initial, marker=None)
+            self.stats.emit_final_summary()
+            return
 
-                except NonFiniteScoresError as e:
-                    # Not final: the claim stays ``running`` and is taken over
-                    # after CLAIM_LEASE, like the claim of a worker that died;
-                    # the attempt after MAX_ATTEMPTS gives the recording up.
-                    self.stats.record_error(recording.id, e)
+        marker = self._marker_path()
+        while not self._shutdown_event.is_set():
+            if not is_marker_present(marker):
+                self._enter_idle_state()
+                log.info("birdnet.waiting_for_marker", path=str(marker))
+                activated = await wait_for_marker(
+                    marker,
+                    self._shutdown_event,
+                    poll_interval_s=self.env_settings.MARKER_POLL_INTERVAL_S,
+                    on_tick=self.health.touch,
+                )
+                if not activated:
+                    break
 
-                except UnsupportedSampleRateError as e:
-                    log.warning(
-                        "birdnet.unsupported_sample_rate",
-                        recording_id=recording.id,
-                        error=str(e),
-                    )
-                    await self._finish_recording(
-                        recording, AnalysisState.skipped(REASON_SAMPLE_RATE_UNSUPPORTED)
-                    )
+            log.info("birdnet.marker_present", path=str(marker))
+            await self._refresh_config()
+            self._ensure_configs()
+            loaded, marker_removed = await self._ready_model_while_marked(marker)
+            if not marker_removed:
+                if loaded is None:
+                    break
+                initial = [loaded]
+                loaded = None
+                await self._release_exhausted()
+                self.health.update_status("birdnet", True, "idle")
+                if self._ctx.heartbeat is not None:
+                    self._ctx.heartbeat.set_activity("running")
 
-                except SQLAlchemyError:
-                    # The database's error, not the recording's (reading the
-                    # lead-in, registering species, storing the result): it
-                    # goes to the soft fail below, as in the bat worker.  The
-                    # claim stays ``running`` and is taken over after
-                    # CLAIM_LEASE; storing ``failed`` would give up a recording
-                    # that has nothing wrong with it.
-                    raise
+                deactivated = await self._poll_loop(initial, marker=marker)
+                if self._shutdown_event.is_set() or not deactivated:
+                    break
 
-                except Exception as e:
-                    self.stats.record_error(recording.id, e)
-                    # Store the failure in state; the error text is in the log
-                    await self._finish_recording(recording, AnalysisState.failed())
-
-            except ClaimLostError as exc:
-                # Taken over after the lease ran out: the other worker's
-                # result stands, this one is dropped (its clips stay, they
-                # may be the files the other worker's rows name)
-                log.warning("birdnet.claim_lost", recording_id=exc.recording_id)
-
-            except Exception as exc:
-                # Soft-fail transient DB errors or post-rollback persistence failures (ADR-0030)
-                log.warning("birdnet.db_cycle_failed", error=str(exc))
-                self.health.update_status("birdnet", False, "database_unavailable")
-                await wait_or_shutdown(self._shutdown_event, self.env_settings.DB_RETRY_INTERVAL_S)
-                continue
+            log.info("birdnet.marker_removed", path=str(marker))
+            loaded = None
+            self.model_setting = None
+            self.failed_model = None
+            self._release_model()
+            self._enter_idle_state()
 
         # Emit final summary on shutdown
         self.stats.emit_final_summary()
