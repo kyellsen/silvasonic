@@ -616,7 +616,7 @@ export interface paths {
         };
         /**
          * The audio of a recording
-         * @description Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted, and for a stream whose file is gone or empty (never an empty WAV).
+         * @description Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted, and for a stream whose file is gone or empty (never an empty WAV). Sets `Content-Disposition: inline; filename="<name>"` to the stored stream file's basename when it matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$`, otherwise `{recording_id}_{stream}{ext}`.
          */
         get: operations["getRecordingAudio"];
         put?: never;
@@ -773,7 +773,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The audio clip of a detection, with padding before and after */
+        /**
+         * The audio clip of a detection, with padding before and after
+         * @description Supports `Range` requests. Sets `Content-Disposition: inline; filename="<name>"` to `<recording stem>_clip_<start ms>-<end ms><ext>` when the stored recording basename and resulting name match `^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$`, otherwise `{detection_id}{ext}`.
+         */
         get: operations["getDetectionClip"];
         put?: never;
         post?: never;
@@ -852,7 +855,7 @@ export interface paths {
         };
         /**
          * Headline numbers for a time window
-         * @description `category` narrows the detection and species figures to species of those categories, e.g. `bird,bat,mammal,amphibian,insect` for the animals without noise classes; the recording figures do not depend on a species and stay as they are.
+         * @description `category` and `analyzer` narrow the detection and species figures (e.g. `category=bird,bat,mammal,amphibian,insect` for animals without noise classes, or `analyzer=bats` for one analyzer's models); the recording figures do not depend on a species or analyzer and stay as they are.
          */
         get: operations["getStatsSummary"];
         put?: never;
@@ -3364,6 +3367,8 @@ export interface components {
         Audio: {
             headers: {
                 "Accept-Ranges"?: "bytes";
+                /** @description `inline; filename="..."` with the stored basename (or `<recording stem>_clip_<start ms>-<end ms><ext>` for clips), falling back to an ID-based name when unsafe */
+                "Content-Disposition"?: string;
                 "Content-Range"?: string;
                 [name: string]: unknown;
             };
@@ -4916,6 +4921,7 @@ export interface operations {
                 min_confidence?: components["parameters"]["MinConfidence"];
                 /** @description The species' category (of a detection: of its `species_id`); an open enum, so an unknown value matches nothing */
                 category?: components["parameters"]["CategoryFilter"];
+                analyzer?: components["parameters"]["AnalyzerFilter"];
                 /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
                 model_id?: components["parameters"]["ModelFilter"];
             };

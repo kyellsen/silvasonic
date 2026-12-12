@@ -210,7 +210,6 @@
   "diagnostics_uptime": "Uptime",
   "discover_analyzer": "Analyzer",
   "discover_analyzer_all": "All analyzers",
-  "discover_analyzer_species_note": "Per-analyzer species counts are not reported yet.",
   "discover_confidence": "Least confidence",
   "discover_confidence_all": "All",
   "discover_confidence_label": "Bar chart of detections per tenth of confidence",
