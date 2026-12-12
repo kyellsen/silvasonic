@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -284,8 +285,23 @@ class TestProcessorSpeciesEnrichment:
                 ):
                     forbidden_imports.append(f"{py_file.name}:{node.module}")
         assert forbidden_imports == []
-        assert "silvasonic.birdnet" not in sys.modules
-        assert "silvasonic.bats" not in sys.modules
+        # Runtime check in a fresh subprocess so earlier tests in a shared pytest worker
+        # cannot pollute sys.modules (even when birdnet/bats are on PYTHONPATH).
+        probe = (
+            "import json, sys, silvasonic.processor.__main__; "
+            "bad = sorted(m for m in sys.modules "
+            "if m == 'silvasonic.birdnet' or m.startswith('silvasonic.birdnet.') "
+            "or m == 'silvasonic.bats' or m.startswith('silvasonic.bats.')); "
+            "print(json.dumps(bad))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert json.loads(proc.stdout) == []
         # Enrichment task stopped cleanly on shutdown
         assert svc._enrichment_task is not None
         assert not svc._enrichment_task.running
