@@ -74,7 +74,9 @@ function load(how: "anew" | "again"): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
   }
   read(summary, (signal) =>
-    call(api.GET("/stats/summary", { params: { query: { from, to, category } }, signal })),
+    call(
+      api.GET("/stats/summary", { params: { query: { from, to, category, analyzer } }, signal }),
+    ),
   );
   read(latest, (signal) =>
     call(
@@ -409,12 +411,7 @@ let today = $derived(range.choice.kind === "preset" && range.choice.preset === "
         </a>
       </section>
     {/if}
-    <Glance
-      summary={summary.state}
-      storage={storage.state}
-      analyzer={chosenAnalyzer}
-      timeline={timeline.state}
-    />
+    <Glance summary={summary.state} storage={storage.state} />
     <div class="grid gap-3.5 lg:grid-cols-2">
       <LatestDetections detections={latest.state} />
       <TopSpecies species={species.state} analyzer={chosenAnalyzer} />

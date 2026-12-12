@@ -7,7 +7,16 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from silvasonic.api.coverage import Island, bucket_starts, expected_since, gaps_of, spread
-from silvasonic.api.media import OpenFile, analyzer_workspace, requested_range, resolve
+from silvasonic.api.media import (
+    OpenFile,
+    analyzer_workspace,
+    audio_extension,
+    clip_download_name,
+    inline_disposition,
+    requested_range,
+    resolve,
+    stored_basename,
+)
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.database.models import Microphone
 from starlette.requests import Request
@@ -149,3 +158,64 @@ class TestMediaFiles:
         assert analyzer_workspace(tmp_path, "birdnet") == tmp_path / "birdnet"
         for odd in ("../recorder", "BirdNET", "bird/net", ""):
             assert analyzer_workspace(tmp_path, odd) is None, odd
+
+    def test_inline_disposition_accepts_safe_basenames_and_falls_back(self) -> None:
+        """Only strict ASCII basenames up to 200 chars reach Content-Disposition."""
+        fallback = "0193f1c2_raw.flac"
+        for good in (
+            "a",
+            "2026-12-05T17-38-44Z_10s_run1_0001.flac",
+            "A" * 200,
+        ):
+            assert inline_disposition(good, fallback=fallback) == f'inline; filename="{good}"'
+
+        for bad in (
+            None,
+            "",
+            "A" * 201,
+            ".hidden.flac",
+            "_leading.flac",
+            "-leading.flac",
+            "dir/seg.flac",
+            r"dir\seg.flac",
+            'bad"name.flac',
+            "bad\nname.flac",
+            "seg.flac\n",
+            "bad\rname.flac",
+            "vögel.flac",
+            "space name.flac",
+            "semi;colon.flac",
+        ):
+            assert inline_disposition(bad, fallback=fallback) == f'inline; filename="{fallback}"', (
+                repr(bad)
+            )
+
+    def test_stored_basename_and_clip_download_name(self) -> None:
+        """Basename extraction drops directories and clip naming guards unsafe stems."""
+        assert stored_basename("mic/data/raw/seg.flac") == "seg.flac"
+        assert stored_basename("mic/data/raw/") is None
+        assert stored_basename("") is None
+        assert stored_basename(None) is None
+
+        assert (
+            clip_download_name(
+                "mic/data/raw/2026-12-05T17-38-44Z_10s_r1_0001.flac", 500, 3500, ".flac"
+            )
+            == "2026-12-05T17-38-44Z_10s_r1_0001_clip_500-3500.flac"
+        )
+        assert clip_download_name('mic/data/raw/bad"name.flac', 0, 1000, ".flac") is None
+        assert clip_download_name("mic/data/raw/", 0, 1000, ".flac") is None
+        # A valid 190-char stem whose clip suffix exceeds 200 chars falls back via disposition.
+        long_raw = f"mic/data/raw/{'a' * 190}.flac"
+        candidate = clip_download_name(long_raw, 1000, 4000, ".flac")
+        assert candidate is not None and len(candidate) > 200
+        assert inline_disposition(candidate, fallback="det.flac") == 'inline; filename="det.flac"'
+
+    def test_audio_extension_restricts_to_known_audio_types(self) -> None:
+        """Only canonical audio suffixes pass through; unsafe or unknown ones become ``.wav``."""
+        assert audio_extension(Path("seg.flac")) == ".flac"
+        assert audio_extension(Path("seg.FLAC")) == ".flac"
+        assert audio_extension(Path("seg.wav")) == ".wav"
+        assert audio_extension(Path("seg")) == ".wav"
+        assert audio_extension(Path('seg.w"av')) == ".wav"
+        assert audio_extension(Path("seg.wav\n")) == ".wav"

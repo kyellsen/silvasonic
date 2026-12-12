@@ -298,6 +298,7 @@ def _requests(ids: dict[str, str]) -> Iterator[tuple[str, dict[str, Any], dict[s
     yield "/stats/summary", {}, none
     yield "/stats/summary", {"from": "2026-11-09T00:00:00Z", "to": "2026-11-10T00:00:00Z"}, none
     yield "/stats/summary", {"min_confidence": 0.5}, none
+    yield "/stats/summary", {"analyzer": "birdnet"}, none
     yield "/stats/summary", {"category": "bird,bat"}, none
     yield "/stats/categories", {}, none
     yield "/stats/categories", {"from": "2026-11-09T00:00:00Z", "to": "2026-11-10T00:00:00Z"}, none

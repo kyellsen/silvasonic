@@ -775,7 +775,11 @@ paths:
       tags: [Recordings]
       operationId: getRecordingAudio
       summary: The audio of a recording
-      description: Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file is deleted, and for a stream whose file is gone or empty (never an empty WAV).
+      description: >-
+        Supports `Range` requests. Answers `410` with code `media_unavailable` once the local file
+        is deleted, and for a stream whose file is gone or empty (never an empty WAV). Sets
+        `Content-Disposition: inline; filename="<name>"` to the stored stream file's basename when
+        it matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$`, otherwise `{recording_id}_{stream}{ext}`.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -976,6 +980,10 @@ paths:
       tags: [Detections]
       operationId: getDetectionClip
       summary: The audio clip of a detection, with padding before and after
+      description: >-
+        Supports `Range` requests. Sets `Content-Disposition: inline; filename="<name>"` to
+        `<recording stem>_clip_<start ms>-<end ms><ext>` when the stored recording basename and
+        resulting name match `^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$`, otherwise `{detection_id}{ext}`.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -1062,9 +1070,10 @@ paths:
       operationId: getStatsSummary
       summary: Headline numbers for a time window
       description: >-
-        `category` narrows the detection and species figures to species of those categories,
-        e.g. `bird,bat,mammal,amphibian,insect` for the animals without noise classes; the
-        recording figures do not depend on a species and stay as they are.
+        `category` and `analyzer` narrow the detection and species figures (e.g.
+        `category=bird,bat,mammal,amphibian,insect` for animals without noise classes, or
+        `analyzer=bats` for one analyzer's models); the recording figures do not depend on a
+        species or analyzer and stay as they are.
       x-maturity: core
       x-required-role: viewer
       parameters:
@@ -1072,6 +1081,7 @@ paths:
         - {$ref: '#/components/parameters/To'}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/CategoryFilter'}
+        - {$ref: '#/components/parameters/AnalyzerFilter'}
         - {$ref: '#/components/parameters/ModelFilter'}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StatsSummary'}}}}
@@ -1909,6 +1919,9 @@ components:
       description: Audio data; `206` for a byte range
       headers:
         Accept-Ranges: {schema: {type: string, const: bytes}}
+        Content-Disposition:
+          description: '`inline; filename="..."` with the stored basename (or `<recording stem>_clip_<start ms>-<end ms><ext>` for clips), falling back to an ID-based name when unsafe'
+          schema: {type: string}
         Content-Range: {schema: {type: string}}
       content:
         audio/flac: {schema: {type: string, format: binary}}
