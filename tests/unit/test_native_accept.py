@@ -5873,19 +5873,33 @@ class TestCgroupStabilityAndMemory:
             memory_events_text="low 0\nhigh 100\nmax 0\noom 0\noom_kill 0\n",
         )
 
-        # Bump `high` by +250 and `oom_kill` by +1 after the first `systemctl show ... NRestarts`.
+        # Deterministically pause Check 4's `systemctl show` (3rd `show` call:
+        # 1=pre-window, 2=Check 1 MainPID, 3=Check 4) so pre-window `memory.events`
+        # has already been read before we update it for the post-window read.
+        updated_marker = tmp_path / "events-updated.marker"
+        env.set_systemctl_barrier(
+            on_cmd="show",
+            after_call=3,
+            wait_for=updated_marker,
+            timeout_s=15.0,
+        )
+
         def _bump_events() -> None:
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
-                if env.sys_log_file.is_file() and any(
-                    "NRestarts" in line
-                    for line in env.sys_log_file.read_text(encoding="utf-8").splitlines()
-                ):
-                    (cg_dir / "memory.events").write_text(
-                        "low 0\nhigh 350\nmax 0\noom 1\noom_kill 1\n",
-                        encoding="utf-8",
-                    )
-                    return
+                if env.sys_log_file.is_file():
+                    calls = [
+                        json.loads(line)
+                        for line in env.sys_log_file.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    if sum(1 for call in calls if call and call[0] == "show") >= 3:
+                        _atomic_write_bytes(
+                            cg_dir / "memory.events",
+                            b"low 0\nhigh 350\nmax 0\noom 1\noom_kill 1\n",
+                        )
+                        _release_rendezvous(updated_marker)
+                        return
                 time.sleep(0.01)
 
         bumper = threading.Thread(target=_bump_events, daemon=True)
@@ -5894,10 +5908,15 @@ class TestCgroupStabilityAndMemory:
             res = env.run_accept(
                 [
                     "--window",
-                    "0.25",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
                 ]
             )
         finally:
+            _release_rendezvous(updated_marker)
             bumper.join(timeout=5.0)
 
         stab = _check_map(res.json)["stability_and_memory"]
@@ -5962,27 +5981,49 @@ class TestCgroupStabilityAndMemory:
             memory_stat_text="anon 22544384\nfile 172000000\ninactive_file 172000000\n",
             memory_events_text="low 0\nhigh 949\nmax 0\noom 0\noom_kill 0\n",
         )
+        updated_marker2 = tmp_path / "high-rise-ok" / "events-updated.marker"
+        env2.set_systemctl_barrier(
+            on_cmd="show",
+            after_call=3,
+            wait_for=updated_marker2,
+            timeout_s=15.0,
+        )
 
         def _bump_high_only() -> None:
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
-                if env2.sys_log_file.is_file() and any(
-                    "NRestarts" in line
-                    for line in env2.sys_log_file.read_text(encoding="utf-8").splitlines()
-                ):
-                    (cg_dir2 / "memory.events").write_text(
-                        "low 0\nhigh 3449\nmax 0\noom 0\noom_kill 0\n",
-                        encoding="utf-8",
-                    )
-                    return
+                if env2.sys_log_file.is_file():
+                    calls = [
+                        json.loads(line)
+                        for line in env2.sys_log_file.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    if sum(1 for call in calls if call and call[0] == "show") >= 3:
+                        _atomic_write_bytes(
+                            cg_dir2 / "memory.events",
+                            b"low 0\nhigh 3449\nmax 0\noom 0\noom_kill 0\n",
+                        )
+                        _release_rendezvous(updated_marker2)
+                        return
                 time.sleep(0.01)
 
         bumper = threading.Thread(target=_bump_high_only, daemon=True)
         bumper.start()
         try:
-            res2 = env2.run_accept(["--window", "0.25"])
+            res2 = env2.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                ]
+            )
         finally:
+            _release_rendezvous(updated_marker2)
             bumper.join(timeout=5.0)
+        assert_accept_exit(res2, 0)
         stab2 = _check_map(res2.json)["stability_and_memory"]
         assert stab2["ok"] is True, stab2
         inst2 = stab2["instances"][env2.instance_id]
