@@ -4059,6 +4059,7 @@ def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
 
 def _run_pre_switch_db_migration(
     root: Path,
+    env: StationEnv,
     release_dir: Path,
     release_id: str,
     current_before: str | None,
@@ -4068,8 +4069,9 @@ def _run_pre_switch_db_migration(
     *,
     dry_run: bool,
     actions: list[str],
+    warnings: list[str],
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Run pre-switch DB migration strictly as ``db_owner`` and prune backups > 3 (S11-3)."""
+    """Run pre-switch DB migration strictly as ``db_owner`` and prune backups > 3 (S11-3, F3)."""
     if not db_path.exists() and not db_path.is_symlink():
         return None, []
 
@@ -4114,28 +4116,16 @@ def _run_pre_switch_db_migration(
         )
 
     events = _parse_migrate_events(proc.stdout)
-    backup_path_str = events.get("backup_path")
+    raw_backup = events.get("backup_path")
+    backup_path_str = raw_backup if isinstance(raw_backup, str) and raw_backup else None
     post_version = _read_sqlite_user_version(db_path, db_owner)
     actions.append(f"verify PRAGMA user_version of {db_path} as {db_owner.user} -> {post_version}")
-    if post_version < min_schema_version:
-        raise InstallerError(
-            EXIT_ERROR,
-            f"database schema version after migration is {post_version}, "
-            f"below manifest min_schema_version {min_schema_version}",
-        )
 
-    pruned: list[str] = []
-    if isinstance(backup_path_str, str) and backup_path_str:
-        pruned = _prune_db_backups(
-            db_path,
-            db_owner,
-            keep=_DB_BACKUP_KEEP_COUNT,
-            protected_backup=Path(backup_path_str),
-            actions=actions,
-        )
-
-    if post_version > pre_version and isinstance(backup_path_str, str) and backup_path_str:
-        record: dict[str, Any] = {
+    # Persist migration record IMMEDIATELY after migration succeeds, before pruning or later checks,
+    # even if backup_path could not be parsed (Chief F1, F3).
+    record: dict[str, Any] | None = None
+    if post_version > pre_version:
+        record = {
             "from_release": current_before,
             "to_release": release_id,
             "database": str(db_path),
@@ -4145,9 +4135,87 @@ def _run_pre_switch_db_migration(
             "recorded_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
         }
         _save_last_migration_record(root, record)
-        return record, pruned
 
-    return None, pruned
+    if post_version < min_schema_version:
+        msg = (
+            f"database schema version after migration is {post_version}, "
+            f"below manifest min_schema_version {min_schema_version}"
+        )
+        if record is not None:
+            # D1 / Chief F3: schema moved ahead of the existing release -> restore DB!
+            cur_dir = (root / _RELEASES_REL / current_before) if current_before else None
+            cur_is_stage2 = cur_dir is not None and is_stage2_release_dir(cur_dir)
+            cur_mf = _read_release_manifest_dict(cur_dir) if cur_dir is not None else None
+            managed_now = set(_load_managed_host_files(root))
+            managed_has_target = "etc/systemd/system/silvasonic.target" in managed_now
+            try:
+                db_rb = _maybe_rollback_database(
+                    root,
+                    env,
+                    fallback_owner,
+                    cur_id=release_id,
+                    prev_id=current_before,
+                    prev_manifest=cur_mf,
+                    target_already_stopped=False,
+                    managed_has_target=managed_has_target or cur_is_stage2,
+                    dry_run=False,
+                    actions=actions,
+                    migration_record=record,
+                )
+            except Exception as db_exc:
+                if managed_has_target or cur_is_stage2:
+                    actions.append("run systemctl stop silvasonic.target")
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                raise InstallerError(
+                    EXIT_ROLLBACK,
+                    msg,
+                    extra={
+                        "release_id": release_id,
+                        "rolled_back": True,
+                        "database_restored": False,
+                        "database_rollback_error": str(db_exc),
+                        "stage2_services_started": False,
+                        "actions": actions,
+                    },
+                ) from db_exc
+            stage2_started = False
+            if cur_is_stage2:
+                _restart_stage2_services(
+                    restart_caddy=False,
+                    dry_run=False,
+                    actions=actions,
+                )
+                stage2_started = True
+            raise InstallerError(
+                EXIT_ERROR,
+                msg,
+                extra={
+                    "release_id": release_id,
+                    "rolled_back": True,
+                    "database_restored": True,
+                    "database_rollback": db_rb,
+                    "stage2_services_started": stage2_started,
+                    "actions": actions,
+                },
+            )
+        raise InstallerError(EXIT_ERROR, msg)
+
+    pruned: list[str] = []
+    if backup_path_str is not None:
+        try:
+            pruned = _prune_db_backups(
+                db_path,
+                db_owner,
+                keep=_DB_BACKUP_KEEP_COUNT,
+                protected_backup=Path(backup_path_str),
+                actions=actions,
+            )
+        except Exception as prune_exc:
+            warn = f"database backup pruning failed: {prune_exc}"
+            warnings.append(warn)
+            actions.append(f"warning: {warn}")
+
+    return record, pruned
 
 
 def _restore_db_from_backup_non_destructive(
@@ -4415,8 +4483,9 @@ def _execute_rollback(
     restore_previous_on_failure: bool = False,
     previous_before: str | None = None,
     migration_record: dict[str, Any] | None = None,
+    force_stage2_restart: bool = False,
 ) -> dict[str, Any]:
-    """Switch ``current`` to ``previous``, apply host files, restore DB if needed, restart."""
+    """Unified code-first rollback (D1): code/host -> Recorders -> DB -> Stage 2 services."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
     if prev_id is None:
         raise InstallerError(EXIT_PRECONDITION, "no previous release recorded for rollback")
@@ -4439,20 +4508,8 @@ def _execute_rollback(
         or migration_record is not None
         or _load_last_migration_record(root) is not None
     )
-    # Pre-flight DB rollback validation BEFORE touching systemd, current, or /etc (R2 F2, F6).
-    db_rollback_plan: dict[str, Any] | None = None
-    if needs_db_check:
-        db_rollback_plan = _plan_database_rollback(
-            root,
-            env,
-            owner,
-            cur_id=cur_id,
-            prev_id=prev_id,
-            prev_manifest=prev_manifest,
-            dry_run=dry_run,
-            migration_record=migration_record,
-        )
 
+    # (a) Flip current to previous and re-apply its host files.
     # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
     # obsolete installer-owned Stage 2 unit files (never pre-existing preserved units, H1/B7).
     # Stage 1 -> Stage 1 rollbacks skip this completely so F2 behaviour stays unchanged (M2).
@@ -4500,42 +4557,7 @@ def _execute_rollback(
         changes_out=rb_apply_changes,
     )
 
-    if needs_db_check:
-        db_rollback = _maybe_rollback_database(
-            root,
-            env,
-            owner,
-            cur_id=cur_id,
-            prev_id=prev_id,
-            prev_manifest=prev_manifest,
-            target_already_stopped=target_stopped,
-            managed_has_target=managed_has_target or prev_is_stage2,
-            dry_run=dry_run,
-            actions=actions,
-            migration_record=migration_record,
-            precomputed_plan=db_rollback_plan,
-        )
-    else:
-        db_rollback = {"performed": False}
-    db_changed = bool(db_rollback.get("performed", False))
-
-    if prev_is_stage2 and (symlink_changed or host_changed or db_changed):
-        restart_caddy = bool(rb_apply_changes.get("caddy_changed", False)) or (
-            prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest)
-        )
-        _restart_stage2_services(
-            restart_caddy=restart_caddy,
-            dry_run=dry_run,
-            actions=actions,
-        )
-    elif not prev_is_stage2 and active_preserved_units:
-        _restart_restored_preserved_units(
-            active_preserved_units,
-            set(rb_apply_changes.get("restored_host_files", [])),
-            dry_run=dry_run,
-            actions=actions,
-        )
-
+    # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
     if target_units is not None:
         units = target_units
     else:
@@ -4559,14 +4581,89 @@ def _execute_rollback(
             f"rollback verification failed for {unit_name}: {reason}",
             extra={"failed_unit": unit_name, "failed_check": reason, "restarted_units": restarted},
         )
+
+    # (c) Plan and execute database restore (D1). If it fails, keep Stage 2 services stopped so
+    # old Stage 2 code never runs against an unknown/newer schema.
+    db_rollback: dict[str, Any] = {"performed": False}
+    db_restore_failed = False
+    db_rollback_error: str | None = None
+    if needs_db_check:
+        try:
+            db_rollback = _maybe_rollback_database(
+                root,
+                env,
+                owner,
+                cur_id=cur_id,
+                prev_id=prev_id,
+                prev_manifest=prev_manifest,
+                target_already_stopped=target_stopped,
+                managed_has_target=managed_has_target or prev_is_stage2,
+                dry_run=dry_run,
+                actions=actions,
+                migration_record=migration_record,
+            )
+            if db_rollback.get("performed") and (managed_has_target or prev_is_stage2):
+                target_stopped = True
+        except Exception as db_exc:
+            db_restore_failed = True
+            db_rollback_error = str(db_exc)
+            db_rollback = {"performed": False, "error": db_rollback_error}
+            if (managed_has_target or prev_is_stage2) and not target_stopped:
+                actions.append("run systemctl stop silvasonic.target")
+                if not dry_run:
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                target_stopped = True
+    db_changed = bool(db_rollback.get("performed", False))
+
+    # (d) Start previous release's Stage 2 services ONLY when (c) succeeded or no restore needed.
+    stage2_services_started = False
+    if not db_restore_failed:
+        if prev_is_stage2 and (
+            symlink_changed or host_changed or db_changed or force_stage2_restart
+        ):
+            restart_caddy = bool(rb_apply_changes.get("caddy_changed", False)) or (
+                prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest)
+            )
+            _restart_stage2_services(
+                restart_caddy=restart_caddy,
+                dry_run=dry_run,
+                actions=actions,
+            )
+            stage2_services_started = True
+        elif not prev_is_stage2 and active_preserved_units:
+            _restart_restored_preserved_units(
+                active_preserved_units,
+                set(rb_apply_changes.get("restored_host_files", [])),
+                dry_run=dry_run,
+                actions=actions,
+            )
+    elif not prev_is_stage2 and active_preserved_units:
+        _restart_restored_preserved_units(
+            active_preserved_units,
+            set(rb_apply_changes.get("restored_host_files", [])),
+            dry_run=dry_run,
+            actions=actions,
+        )
+
     res_rb: dict[str, Any] = {
         "previous_current": cur_id,
         "current": prev_id,
-        "changed": bool(symlink_changed or host_changed or db_changed or restarted),
+        "changed": bool(
+            symlink_changed or host_changed or db_changed or restarted or stage2_services_started
+        ),
         "restarted_units": restarted,
     }
-    if db_changed or prev_is_stage2 or managed_has_target:
+    if needs_db_check or db_changed or prev_is_stage2 or managed_has_target:
         res_rb["database_rollback"] = db_rollback
+        if db_restore_failed:
+            res_rb["database_restored"] = False
+            res_rb["database_rollback_error"] = db_rollback_error
+            res_rb["stage2_services_started"] = False
+        else:
+            if db_changed:
+                res_rb["database_restored"] = True
+            if prev_is_stage2:
+                res_rb["stage2_services_started"] = stage2_services_started
     return res_rb
 
 
@@ -4777,6 +4874,7 @@ def _cmd_install_unlocked(
         )
 
     pruned_backups: list[str] = []
+    warnings: list[str] = []
 
     # Convergence check: same release already at `current` and verified on disk.
     # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
@@ -4879,6 +4977,19 @@ def _cmd_install_unlocked(
                         "failed_check": failed_check,
                         "rolled_back": rolled_back,
                         "rollback": rollback_info,
+                        **(
+                            {
+                                k: rollback_info[k]
+                                for k in (
+                                    "database_restored",
+                                    "database_rollback_error",
+                                    "stage2_services_started",
+                                )
+                                if k in rollback_info
+                            }
+                            if rollback_info is not None
+                            else {}
+                        ),
                         "actions": actions,
                     },
                 )
@@ -4961,6 +5072,7 @@ def _cmd_install_unlocked(
         db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
         migration_record, pruned_backups = _run_pre_switch_db_migration(
             root,
+            env,
             release_dir,
             release_id,
             current_before,
@@ -4969,6 +5081,7 @@ def _cmd_install_unlocked(
             min_schema_raw,
             dry_run=dry_run,
             actions=actions,
+            warnings=warnings,
         )
 
     if current_before is not None and current_before != release_id:
@@ -5092,109 +5205,56 @@ def _cmd_install_unlocked(
     except Exception as exc:
         rolled_back = False
         rollback_error: str | None = None
+        rollback_info_err: dict[str, Any] | None = None
+        d1_extra: dict[str, Any] = {}
+        db_restore_failed_err = False
         if current_before is not None and current_before != release_id:
             actions.append(f"rollback current -> releases/{current_before}")
             try:
-                _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}", root=root)
-                if previous_before is not None and previous_before != current_before:
-                    _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}", root=root)
-                else:
-                    prev_link = root / _PREVIOUS_REL
-                    if prev_link.exists() or prev_link.is_symlink():
-                        prev_link.unlink()
-                prev_dir = root / _RELEASES_REL / current_before
-                prev_is_stage2 = is_stage2_release_dir(prev_dir)
-                prev_mf = _read_release_manifest_dict(prev_dir)
-                managed_now_list, _, _, preserved_now = _load_managed_host_state(root)
-                managed_now = set(managed_now_list)
-                target_stopped_on_err = False
-                active_preserved_err: list[str] = []
-                if not prev_is_stage2 and "etc/systemd/system/silvasonic.target" in managed_now:
-                    active_preserved_err = _active_preserved_systemd_units(
-                        preserved_now, managed_now
-                    )
-                    actions.append("run systemctl stop silvasonic.target")
-                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
-                    target_stopped_on_err = True
-                rb_apply_changes: dict[str, Any] = {}
-                host_changed_rb = apply_host_files(
+                rollback_info_err = _execute_rollback(
                     root,
                     env,
                     owner,
+                    target_units=[],
+                    check_timeout_s=check_timeout_s,
                     dry_run=False,
                     actions=actions,
-                    stage2=prev_is_stage2,
-                    changes_out=rb_apply_changes,
+                    restore_previous_on_failure=True,
+                    previous_before=previous_before,
+                    migration_record=migration_record,
+                    force_stage2_restart=stage2_restart_attempted,
                 )
-                db_rb_info: dict[str, Any] = {"performed": False}
-                if migration_record is not None:
-                    db_rb_info = _maybe_rollback_database(
-                        root,
-                        env,
-                        owner,
-                        cur_id=release_id,
-                        prev_id=current_before,
-                        prev_manifest=prev_mf,
-                        target_already_stopped=target_stopped_on_err,
-                        managed_has_target=("etc/systemd/system/silvasonic.target" in managed_now)
-                        or prev_is_stage2,
-                        dry_run=False,
-                        actions=actions,
-                        migration_record=migration_record,
-                    )
-                if prev_is_stage2 and (
-                    stage2_restart_attempted
-                    or bool(db_rb_info.get("performed", False))
-                    or host_changed_rb
-                ):
-                    restart_caddy_rb = bool(rb_apply_changes.get("caddy_changed", False)) or (
-                        prev_mf is not None and _web_bundle_changed(root, release_id, prev_mf)
-                    )
-                    _restart_stage2_services(
-                        restart_caddy=restart_caddy_rb,
-                        dry_run=False,
-                        actions=actions,
-                    )
-                elif not prev_is_stage2 and active_preserved_err:
-                    _restart_restored_preserved_units(
-                        active_preserved_err,
-                        set(rb_apply_changes.get("restored_host_files", [])),
-                        dry_run=False,
-                        actions=actions,
-                    )
                 rolled_back = True
+                for key in (
+                    "database_restored",
+                    "database_rollback_error",
+                    "stage2_services_started",
+                ):
+                    if key in rollback_info_err:
+                        d1_extra[key] = rollback_info_err[key]
+                if rollback_info_err.get("database_restored") is False:
+                    db_restore_failed_err = True
             except Exception as rb_exc:
                 rollback_error = str(rb_exc)
         elif current_before is None:
             try:
                 managed_fresh_list, _, _, preserved_fresh = _load_managed_host_state(root)
                 active_preserved_fresh: list[str] = []
-                if is_stage2 and stage2_restart_attempted:
+                target_stopped_fresh = False
+                if is_stage2 and (
+                    stage2_restart_attempted or _is_systemd_unit_active("silvasonic.target")
+                ):
                     active_preserved_fresh = _active_preserved_systemd_units(
                         preserved_fresh, managed_fresh_list
                     )
                     actions.append("run systemctl stop silvasonic.target")
                     _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                    target_stopped_fresh = True
                 cur_link = root / _CURRENT_REL
                 if cur_link.exists() or cur_link.is_symlink():
                     cur_link.unlink()
                 restored_fresh: list[str] = []
                 _remove_all_managed_host_files(root, actions=actions, restored_out=restored_fresh)
-                if migration_record is not None:
-                    with contextlib.suppress(InstallerError):
-                        _maybe_rollback_database(
-                            root,
-                            env,
-                            owner,
-                            cur_id=release_id,
-                            prev_id=None,
-                            prev_manifest=None,
-                            target_already_stopped=stage2_restart_attempted,
-                            managed_has_target=False,
-                            dry_run=False,
-                            actions=actions,
-                            migration_record=migration_record,
-                        )
                 if active_preserved_fresh:
                     _restart_restored_preserved_units(
                         active_preserved_fresh,
@@ -5202,9 +5262,37 @@ def _cmd_install_unlocked(
                         dry_run=False,
                         actions=actions,
                     )
+                rolled_back = True
             except Exception as rb_exc:
                 rollback_error = str(rb_exc)
-        err_code = exc.code if isinstance(exc, InstallerError) else EXIT_ERROR
+            if migration_record is not None:
+                try:
+                    db_rb_fresh = _maybe_rollback_database(
+                        root,
+                        env,
+                        owner,
+                        cur_id=release_id,
+                        prev_id=None,
+                        prev_manifest=None,
+                        target_already_stopped=target_stopped_fresh if rolled_back else False,
+                        managed_has_target=False,
+                        dry_run=False,
+                        actions=actions,
+                        migration_record=migration_record,
+                    )
+                    if db_rb_fresh.get("performed"):
+                        d1_extra["database_restored"] = True
+                        d1_extra["database_rollback"] = db_rb_fresh
+                except Exception as db_exc:
+                    db_restore_failed_err = True
+                    d1_extra["database_restored"] = False
+                    d1_extra["database_rollback_error"] = str(db_exc)
+                    d1_extra["stage2_services_started"] = False
+        err_code = (
+            EXIT_ROLLBACK
+            if db_restore_failed_err
+            else (exc.code if isinstance(exc, InstallerError) else EXIT_ERROR)
+        )
         err_extra = (
             exc.extra
             if isinstance(exc, InstallerError)
@@ -5217,8 +5305,11 @@ def _cmd_install_unlocked(
                 **err_extra,
                 "release_id": release_id,
                 "rolled_back": rolled_back,
+                **({"rollback": rollback_info_err} if rollback_info_err is not None else {}),
+                **d1_extra,
                 **({"rollback_error": rollback_error} if rollback_error else {}),
                 **({"pruned_backups": pruned_backups} if is_stage2 else {}),
+                **({"warnings": warnings} if warnings else {}),
                 "actions": actions,
             },
         ) from exc
@@ -5259,7 +5350,21 @@ def _cmd_install_unlocked(
                 "failed_check": failed_check,
                 "rolled_back": rolled_back,
                 "rollback": rollback_info,
+                **(
+                    {
+                        k: rollback_info[k]
+                        for k in (
+                            "database_restored",
+                            "database_rollback_error",
+                            "stage2_services_started",
+                        )
+                        if k in rollback_info
+                    }
+                    if rollback_info is not None
+                    else {}
+                ),
                 **({"pruned_backups": pruned_backups} if is_stage2 else {}),
+                **({"warnings": warnings} if warnings else {}),
                 "actions": actions,
             },
         )
@@ -5281,6 +5386,8 @@ def _cmd_install_unlocked(
         final_res["models"] = models_summary
         final_res["pruned_backups"] = pruned_backups
         final_res["skip_models"] = skip_models
+        if warnings:
+            final_res["warnings"] = warnings
         if "encryption_key_path" in apply_changes_live:
             final_res["encryption_key_path"] = apply_changes_live["encryption_key_path"]
     return final_res
@@ -5307,6 +5414,17 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
             dry_run=dry_run,
             actions=actions,
         )
+        if info.get("database_restored") is False:
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"code rolled back to {info['current']}, but database restore failed: "
+                f"{info.get('database_rollback_error')}",
+                extra={
+                    "rolled_back": True,
+                    **info,
+                    "actions": actions,
+                },
+            )
         return {
             "ok": True,
             "command": "rollback",
