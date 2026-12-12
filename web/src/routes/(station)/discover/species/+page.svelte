@@ -17,14 +17,18 @@ import ListFooter from "#lib/components/ListFooter.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
+import AnalyzerFilter from "#lib/discover/AnalyzerFilter.svelte";
 import { discoverCategories } from "#lib/discover/categories.svelte.ts";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import {
+  analyzerOf,
+  analyzerParam,
   categoryValidation,
   type Group,
   groupOf,
   isUnvalidated,
   speciesCategories,
+  withAnalyzer,
   withGroup,
 } from "#lib/discover/filters.ts";
 import {
@@ -59,18 +63,22 @@ const ORDER_LABELS: Record<Order, () => string> = {
 const listing = new Listing<Schemas["Species"]>();
 
 let group = $derived(groupOf(page.url.searchParams));
+let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
 let categories = $derived(speciesCategories(group, discoverCategories.items));
 let categoriesKey = $derived(categories.join(","));
 let unvalidated = $derived(
   isUnvalidated(categoryValidation(discoverCategories.items, group === "all" ? null : group)),
 );
 let choice = $derived(parseGrid(page.url.searchParams));
-let key = $derived(`${group}|${categoriesKey}|${choice.order}|${choice.search}`);
+let key = $derived(
+  `${group}|${categoriesKey}|${chosenAnalyzer ?? ""}|${choice.order}|${choice.search}`,
+);
 
 function load(): void {
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const category = categories;
+  const analyzer = analyzerParam(chosenAnalyzer);
   const { order, search } = choice;
   void listing.load((cursor, signal) =>
     call(
@@ -80,6 +88,7 @@ function load(): void {
             from,
             to,
             category,
+            analyzer,
             q: search === "" ? undefined : search,
             sort: ORDER_PARAM[order],
             limit: PAGE_SIZE,
@@ -110,6 +119,14 @@ function hrefOf(chosen: Group): string {
 function addressOf(params: URLSearchParams): string {
   const search = params.toString();
   return `${page.url.pathname}${search === "" ? "" : `?${search}`}`;
+}
+
+function speciesHref(id: string): string {
+  const base = range.href(speciesPath(id));
+  if (chosenAnalyzer === null) return base;
+  const [pathname, search = ""] = base.split("?");
+  const next = withAnalyzer(new URLSearchParams(search), chosenAnalyzer).toString();
+  return `${pathname}${next === "" ? "" : `?${next}`}`;
 }
 
 function set(change: Partial<GridChoice>, replace = false): void {
@@ -149,6 +166,8 @@ let orderOptions = $derived(
 </script>
 
 <DiscoverHead {hrefOf} />
+
+<AnalyzerFilter class="mb-4" />
 
 <form
   aria-label={m.discover_filters()}
@@ -199,7 +218,7 @@ let orderOptions = $derived(
           data-testid="species-grid"
         >
           {#each shown.items as species (species.id)}
-            <li><SpeciesCard {species} href={range.href(speciesPath(species.id))} /></li>
+            <li><SpeciesCard {species} href={speciesHref(species.id)} /></li>
           {/each}
         </ul>
         <ListFooter {listing} {shown} failed={m.discover_species_more_failed()} />

@@ -616,12 +616,7 @@ class ReconciliationLoop:
             [cfg.instance_id for cfg in desired_recorders],
         )
         if self._health is not None:
-            raw_awaiting = getattr(self._evaluator, "awaiting_workspace_ids", frozenset())
-            awaiting_ws: frozenset[str] = (
-                frozenset(raw_awaiting)
-                if isinstance(raw_awaiting, frozenset | set)
-                else frozenset()
-            )
+            awaiting_ws = frozenset(self._evaluator.awaiting_workspace_ids)
             rec_healthy, rec_details = RecorderHealthMonitor.summarize(
                 recorder_obs,
                 failed_config_ids=self._evaluator.failed_hardware_ids - awaiting_ws,

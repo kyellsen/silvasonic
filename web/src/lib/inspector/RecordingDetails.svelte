@@ -29,11 +29,16 @@ import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
 import { audioGone, audioOf, downloadableStreams } from "#lib/timeline/audio.ts";
 import DownloadLink from "#lib/timeline/DownloadLink.svelte";
 import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
+import {
+  fetchRecordingDetections,
+  INSPECTOR_MAX_DETECTIONS,
+  type RecordingDetections,
+} from "./detections.ts";
 
 let { recording }: { recording: Schemas["Recording"] } = $props();
 
 const downloader = new MediaDownloader();
-const detectionsQuery = new Query<Schemas["DetectionPage"]>();
+const detectionsQuery = new Query<RecordingDetections>();
 
 $effect(() => {
   const id = recording.id;
@@ -42,11 +47,16 @@ $effect(() => {
     downloader.reset();
     if (hasDetections) {
       void detectionsQuery.load((signal) =>
-        call(
-          api.GET("/detections", {
-            params: { query: { recording_id: id, sort: "started_at", limit: 100 } },
-            signal,
-          }),
+        fetchRecordingDetections(
+          id,
+          (cursor, limit, pageSignal) =>
+            call(
+              api.GET("/detections", {
+                params: { query: { recording_id: id, sort: "started_at", limit, cursor } },
+                signal: pageSignal,
+              }),
+            ),
+          signal,
         ),
       );
     } else {
@@ -59,11 +69,15 @@ $effect(() => {
   };
 });
 
-let detections = $derived(
-  detectionsQuery.state.kind === "ok" && recording.detection_count > 0
-    ? detectionsQuery.state.data.items
-    : [],
+let detectionsForRecording = $derived(
+  detectionsQuery.state.kind === "ok" &&
+    detectionsQuery.state.data.recordingId === recording.id &&
+    recording.detection_count > 0
+    ? detectionsQuery.state.data
+    : null,
 );
+let detections = $derived(detectionsForRecording?.items ?? []);
+let detectionsTruncated = $derived(detectionsForRecording?.truncated ?? false);
 
 let microphone = $derived(station.microphoneName(recording.microphone_id));
 let when = $derived(formatDateTimeFull(new Date(recording.started_at), i18n.locale, range.zone));
@@ -155,6 +169,13 @@ let analysis = $derived(
 
   {#if audio}
     {#key recording.id}<Spectrogram {recording} {detections} />{/key}
+    {#if detectionsTruncated}
+      <p class="text-xs text-muted-foreground" data-testid="recording-detections-capped">
+        {m.recording_inspector_detections_capped({
+          limit: formatNumber(INSPECTOR_MAX_DETECTIONS, i18n.locale),
+        })}
+      </p>
+    {/if}
   {:else}
     <EmptyState
       kind="empty"

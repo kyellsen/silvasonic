@@ -48,6 +48,8 @@ class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
     def __init__(self, specs: list[Tier2ServiceSpec] | None = None) -> None:
         """Initialize with static specs to return."""
         self.specs = specs or []
+        self.failed_hardware_ids = frozenset()
+        self.awaiting_workspace_ids = frozenset()
 
     async def evaluate(self, session: Any) -> list[Any]:
         return self.specs

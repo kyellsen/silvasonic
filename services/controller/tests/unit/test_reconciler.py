@@ -84,6 +84,7 @@ class FakeEvaluator(MicrophoneStateEvaluator, SystemWorkerEvaluator):
         self.specs = specs or []
         self.error = error
         self.failed_hardware_ids = frozenset(failed or ())
+        self.awaiting_workspace_ids = frozenset()
 
     async def evaluate(self, session: Any) -> list[Any]:
         if self.error:

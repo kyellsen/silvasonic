@@ -346,7 +346,7 @@ class TestHardenedSocketParent:
         from silvasonic.network_helper.server import SocketParentError
 
         directory, _ = _short_socket_path()
-        parent = directory / "network-helper"
+        parent = directory / "silvasonic-network-helper"
         parent.mkdir(mode=0o750)
         parent_mode_before = stat.S_IMODE(os.stat(parent).st_mode)
         nested_sock = parent / "network-helper.sock"
@@ -391,7 +391,7 @@ class TestHardenedSocketParent:
         from silvasonic.network_helper.server import SocketParentError
 
         directory, _ = _short_socket_path()
-        missing_parent = directory / "network-helper"
+        missing_parent = directory / "silvasonic-network-helper"
         nested_sock = missing_parent / "network-helper.sock"
         monkeypatch.setattr(os, "geteuid", lambda: 0)
 
@@ -414,7 +414,7 @@ class TestHardenedSocketParent:
         directory, _ = _short_socket_path()
         target = directory / "real-dir"
         target.mkdir(mode=0o750)
-        link = directory / "network-helper"
+        link = directory / "silvasonic-network-helper"
         link.symlink_to(target)
         nested_sock = link / "network-helper.sock"
         monkeypatch.setattr(os, "geteuid", lambda: 0)
@@ -431,39 +431,40 @@ class TestHardenedSocketParent:
         finally:
             shutil.rmtree(directory, ignore_errors=True)
 
-    async def test_root_accepts_root_owned_subdir_under_non_root_grandparent(
+    async def test_root_accepts_top_level_root_owned_dir_without_chmod_and_with_lchown(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Grandparent /run/silvasonic owned by silvasonic does not block root-owned subdir."""
+        """Top-level /run/silvasonic-network-helper (0750 root) binds via umask + lchown."""
         directory, _ = _short_socket_path()
-        grandparent = directory / "silvasonic"
-        parent = grandparent / "network-helper"
+        parent = directory / "silvasonic-network-helper"
         parent.mkdir(parents=True)
         os.chmod(parent, 0o750)
-        nested_sock = parent / "network-helper.sock"
+        sock_path = parent / "network-helper.sock"
 
         real_lstat = os.lstat
 
         def fake_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
             st = real_lstat(path, dir_fd=dir_fd)
-            if dir_fd is None:
-                p = Path(path)
-                if p == grandparent:
-                    return SimpleNamespace(st_mode=st.st_mode, st_uid=987, st_gid=987)
-                if p == parent:
-                    return SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_gid=988)
+            if dir_fd is None and Path(path) == parent:
+                return SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_gid=988)
             return st
 
         chmod_calls: list[Path] = []
-        chown_calls: list[tuple[Path, int, int]] = []
+        chown_calls: list[tuple[Path, int, int, bool]] = []
         real_chmod = os.chmod
 
         def spy_chmod(path: os.PathLike[str] | str, mode: int) -> None:
             chmod_calls.append(Path(path))
             real_chmod(path, mode)
 
-        def spy_chown(path: os.PathLike[str] | str, uid: int, gid: int) -> None:
-            chown_calls.append((Path(path), uid, gid))
+        def spy_chown(
+            path: os.PathLike[str] | str,
+            uid: int,
+            gid: int,
+            *,
+            follow_symlinks: bool = True,
+        ) -> None:
+            chown_calls.append((Path(path), uid, gid, follow_symlinks))
 
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(os, "lstat", fake_lstat)
@@ -474,43 +475,114 @@ class TestHardenedSocketParent:
             lambda group: 988 if group == "silvasonic-net" else 0,
         )
 
+        umask_before = os.umask(0o022)
+        os.umask(umask_before)
+
         server = UnixSocketServer(
-            nested_sock,
+            sock_path,
             NetworkHelperService(InMemoryNetworkManagerBackend()),
             socket_mode=0o660,
             socket_group="silvasonic-net",
         )
         try:
             await server.start()
-            assert nested_sock.exists()
-            assert stat.S_IMODE(os.stat(nested_sock).st_mode) == 0o660
+            assert sock_path.exists()
+            assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o660
             assert stat.S_IMODE(os.stat(parent).st_mode) == 0o750
-            assert parent not in chmod_calls
-            assert grandparent not in chmod_calls
-            assert chown_calls == [(nested_sock, -1, 988)]
+            assert chmod_calls == []
+            assert chown_calls == [(sock_path, -1, 988, False)]
+            umask_after = os.umask(umask_before)
+            os.umask(umask_before)
+            assert umask_after == umask_before
         finally:
             await server.stop()
             shutil.rmtree(directory, ignore_errors=True)
 
-    async def test_nested_subdirectory_binds_with_0660_permissions(self) -> None:
+    async def test_symlink_placed_at_socket_path_after_bind_is_not_followed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C4: swapping socket_path to a symlink after bind leaves target owner/mode intact."""
+        import socket as socket_mod
+
         directory, _ = _short_socket_path()
-        parent = directory / "silvasonic" / "network-helper"
+        parent = directory / "silvasonic-network-helper"
         parent.mkdir(parents=True)
         os.chmod(parent, 0o750)
-        nested_sock = parent / "network-helper.sock"
+        sock_path = parent / "network-helper.sock"
+
+        victim = directory / "victim.txt"
+        victim.write_text("sensitive", encoding="utf-8")
+        os.chmod(victim, 0o600)
+        victim_before = victim.stat()
+
+        real_socket_cls = socket_mod.socket
+        real_chown = os.chown
+        chmod_calls: list[Path] = []
+        chown_calls: list[tuple[Path, int, int, bool]] = []
+
+        class _SwappingSocket(real_socket_cls):
+            def bind(self, address: Any) -> None:
+                super().bind(address)
+                if Path(address) == sock_path:
+                    sock_path.unlink()
+                    sock_path.symlink_to(victim)
+
+        def spy_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+            chmod_calls.append(Path(path))
+
+        def spy_chown(
+            path: os.PathLike[str] | str,
+            uid: int,
+            gid: int,
+            *,
+            follow_symlinks: bool = True,
+        ) -> None:
+            chown_calls.append((Path(path), uid, gid, follow_symlinks))
+            real_chown(path, uid, gid, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(socket_mod, "socket", _SwappingSocket)
+        monkeypatch.setattr(os, "chmod", spy_chmod)
+        monkeypatch.setattr(os, "chown", spy_chown)
+
+        current_gid = os.getgid()
+        server = UnixSocketServer(
+            sock_path,
+            NetworkHelperService(InMemoryNetworkManagerBackend()),
+            socket_mode=0o660,
+            socket_group=current_gid,
+        )
+        try:
+            await server.start()
+            assert sock_path.is_symlink()
+            assert chmod_calls == []
+            assert chown_calls == [(sock_path, -1, current_gid, False)]
+            victim_after = victim.stat()
+            assert stat.S_IMODE(victim_after.st_mode) == 0o600
+            assert victim_after.st_uid == victim_before.st_uid
+            assert victim_after.st_gid == victim_before.st_gid
+        finally:
+            await server.stop()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    async def test_top_level_helper_directory_binds_with_0660_permissions(self) -> None:
+        directory, _ = _short_socket_path()
+        parent = directory / "silvasonic-network-helper"
+        parent.mkdir(parents=True)
+        os.chmod(parent, 0o750)
+        sock_path = parent / "network-helper.sock"
 
         server = UnixSocketServer(
-            nested_sock,
+            sock_path,
             NetworkHelperService(InMemoryNetworkManagerBackend()),
             socket_mode=0o660,
         )
         try:
             await server.start()
-            assert stat.S_IMODE(os.stat(nested_sock).st_mode) == 0o660
+            assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o660
             assert stat.S_IMODE(os.stat(parent).st_mode) == 0o750
         finally:
             await server.stop()
-            assert not nested_sock.exists()
+            assert not sock_path.exists()
             shutil.rmtree(directory, ignore_errors=True)
 
     async def test_unknown_socket_group_fails_before_creating_socket(self) -> None:
@@ -551,7 +623,7 @@ class TestHardenedSocketParent:
         from silvasonic.network_helper.server import SocketParentError
 
         directory, _ = _short_socket_path()
-        parent = directory / "network-helper"
+        parent = directory / "silvasonic-network-helper"
         parent.mkdir(mode=0o750)
         nested_sock = parent / "network-helper.sock"
 
