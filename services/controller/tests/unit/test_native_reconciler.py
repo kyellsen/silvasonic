@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import json
 import os
@@ -540,51 +539,6 @@ class TestNativeReconciliationLoop:
                 runtime.chmod(0o700)
                 for p in runtime.rglob("*"):
                     p.chmod(0o700)
-
-    async def test_on_progress_callback_fires_only_on_cycle_completion(
-        self, tmp_path: Path
-    ) -> None:
-        """Progress callback never fires while a scan is blocked in a thread."""
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        progress_calls = 0
-
-        def on_progress() -> None:
-            nonlocal progress_calls
-            progress_calls += 1
-
-        scanner = MagicMock()
-        scanner.scan.return_value = ScanResult(devices=[])
-
-        class _BlockingEval(MicrophoneStateEvaluator):
-            async def evaluate(self, session: Any) -> list[RecorderConfig]:
-                entered.set()
-                await release.wait()
-                return []
-
-        loop = NativeReconciliationLoop(
-            device_scanner=scanner,
-            hardware_evaluator=_BlockingEval(),
-            recorder_config_store=RecorderConfigStore(tmp_path / "config" / "recorder"),
-            worker_marker_store=WorkerMarkerStore(tmp_path / "config" / "modules"),
-            runtime_path=tmp_path / "runtime",
-            interval=1.0,
-            on_progress=on_progress,
-        )
-
-        with patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session:
-            mock_get_session.return_value.__aenter__ = AsyncMock(
-                return_value=_session_with_modules([])
-            )
-            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
-            task = asyncio.create_task(loop._run_cycle_once())
-            await entered.wait()
-            await asyncio.sleep(0.05)
-            assert progress_calls == 0
-            release.set()
-            await task
-
-        assert progress_calls == 1
 
     def test_native_reconciler_and_worker_markers_import_zero_podman_or_redis(self) -> None:
         """Importing native_reconciler + worker_markers loads zero Podman or Redis modules."""

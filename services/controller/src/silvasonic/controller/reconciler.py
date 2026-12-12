@@ -10,19 +10,18 @@ management via Podman and Redis heartbeats until Wave 6 removes container mode
 
 from __future__ import annotations
 
-import asyncio
+import asyncio as asyncio
 import contextlib
 import json
-import time
-from collections.abc import Callable
+import time as time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, ClassVar
 
 import structlog
 from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import Tier2ServiceSpec
 from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
-from silvasonic.controller.microphone_repository import upsert_microphone
+from silvasonic.controller.microphone_repository import upsert_microphone as upsert_microphone
 from silvasonic.controller.native_reconciler import (
     CYCLE_SLOW_S as CYCLE_SLOW_S,
 )
@@ -52,17 +51,16 @@ from silvasonic.controller.podman_client import PodmanUnavailableError
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.recorder_config import (
     RecorderConfigStore,
-    build_recorder_config,
+)
+from silvasonic.controller.recorder_config import (
+    build_recorder_config as build_recorder_config,
 )
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.start_backoff import HeldStart, StartBackoff
 from silvasonic.controller.worker_evaluator import SystemWorkerEvaluator
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
-from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
-from silvasonic.core.database.models.system import Microphone
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_session as get_session
 from silvasonic.core.schemas.recorder import RecorderConfig
-from sqlalchemy.ext.asyncio import AsyncSession
 
 #: ``io.silvasonic.service`` of the analysis workers. A worker whose
 #: heartbeat reports an error while its liveness watchdog holds (``live``) is
@@ -75,7 +73,6 @@ WORKER_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
-    from silvasonic.controller.device_scanner import DeviceInfo
     from silvasonic.core.health import HealthMonitor
 
 log = structlog.get_logger()
@@ -93,13 +90,7 @@ def _is_recorder(container: dict[str, object]) -> bool:
 class MicrophoneStateEvaluator(_CoreMicrophoneStateEvaluator):
     """Container-mode binding of the shared :class:`MicrophoneStateEvaluator`."""
 
-    def _log(self) -> Any:
-        return log
-
-    def _build_recorder_config(
-        self, microphone: Microphone, profile: MicProfileDB
-    ) -> RecorderConfig:
-        return build_recorder_config(microphone, profile)
+    _module_name: ClassVar[str] = __name__
 
 
 class ReconciliationLoop(ReconciliationCore):
@@ -110,6 +101,8 @@ class ReconciliationLoop(ReconciliationCore):
     status-file health checks, and adds Tier 2 worker container management via
     Podman + Redis heartbeats for container mode (E-5).
     """
+
+    _module_name: ClassVar[str] = __name__
 
     def __init__(
         self,
@@ -162,44 +155,6 @@ class ReconciliationLoop(ReconciliationCore):
         self._worker_removals: list[tuple[str, str]] = []
         # Legacy Recorder containers last seen in Podman (logged on change only)
         self._legacy_recorder_containers: frozenset[str] = frozenset()
-
-    # Bind core hooks to this module's globals so legacy patches on
-    # ``silvasonic.controller.reconciler.*`` keep working unchanged.
-    def _get_session(self) -> Any:
-        return get_session()
-
-    async def _upsert_microphone(
-        self,
-        device_info: DeviceInfo,
-        session: AsyncSession,
-        *,
-        profile_slug: str | None = None,
-        enrollment_state: str = "pending",
-    ) -> Microphone:
-        return await upsert_microphone(
-            device_info,
-            session,
-            profile_slug=profile_slug,
-            enrollment_state=enrollment_state,
-        )
-
-    def _monotonic(self) -> float:
-        return time.monotonic()
-
-    async def _to_thread(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return await asyncio.to_thread(fn, *args, **kwargs)
-
-    def _cycle_slow_s(self) -> float:
-        return CYCLE_SLOW_S
-
-    def _cycle_stuck_s(self) -> float:
-        return CYCLE_STUCK_S
-
-    def _cycle_watch_interval_s(self) -> float:
-        return CYCLE_WATCH_INTERVAL_S
-
-    def _scan_quiet_s(self) -> float:
-        return SCAN_QUIET_S
 
     def set_health(self, health: HealthMonitor) -> None:
         """Wire the service's HealthMonitor for reconciler, recorders, backoff, and scan."""

@@ -20,23 +20,28 @@ This module contains the single reconciliation core shared by both native mode
 from __future__ import annotations
 
 import asyncio
-import time
+import sys
+import time as time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 
 import structlog
 from pydantic import ValidationError
 from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 from silvasonic.controller.microphone_repository import (
     mark_microphone_disconnected,
-    upsert_microphone,
+)
+from silvasonic.controller.microphone_repository import (
+    upsert_microphone as upsert_microphone,
 )
 from silvasonic.controller.profile_matcher import ProfileMatcher
 from silvasonic.controller.recorder_config import (
     ConfigSyncResult,
     RecorderConfigStore,
-    build_recorder_config,
+)
+from silvasonic.controller.recorder_config import (
+    build_recorder_config as build_recorder_config,
 )
 from silvasonic.controller.recorder_health import RecorderHealthMonitor
 from silvasonic.controller.worker_markers import (
@@ -46,7 +51,7 @@ from silvasonic.controller.worker_markers import (
 )
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
-from silvasonic.core.database.session import get_session
+from silvasonic.core.database.session import get_session as get_session
 from silvasonic.core.paths import recorder_config_dir as default_recorder_config_dir
 from silvasonic.core.paths import recorder_dir as default_recorder_dir
 from silvasonic.core.runtime_status import Freshness, RuntimeSettings, read_status_files
@@ -123,6 +128,8 @@ class MicrophoneStateEvaluator:
     # scan to claim their workspace_name (distinct from invalid configs in health).
     awaiting_workspace_ids: frozenset[str] = frozenset()
 
+    _module_name: ClassVar[str] = __name__
+
     def __init__(self) -> None:
         """Initialize with empty rate-limiting sets for warnings."""
         self._warned_profiles: set[str] = set()
@@ -130,15 +137,18 @@ class MicrophoneStateEvaluator:
         self._held: dict[tuple[str, str], int] = {}
         self._held_now: dict[tuple[str, str], int] = {}
 
+    def _mod(self) -> Any:
+        return sys.modules[self._module_name]
+
     def _log(self) -> Any:
-        """Return the logger used by this evaluator (overridden by legacy reconciler subclass)."""
-        return log
+        """Return the module logger for this evaluator's mode."""
+        return self._mod().log
 
     def _build_recorder_config(
         self, microphone: Microphone, profile: MicProfileDB
     ) -> RecorderConfig:
-        """Build one ``RecorderConfig`` (overridden by legacy reconciler subclass for tests)."""
-        return build_recorder_config(microphone, profile)
+        """Build one ``RecorderConfig`` through this evaluator's module binding."""
+        return self._mod().build_recorder_config(microphone, profile)
 
     async def evaluate(self, session: AsyncSession) -> list[RecorderConfig]:
         """Query eligible microphones and build native ``RecorderConfig`` objects.
@@ -350,6 +360,8 @@ class ReconciliationCore:
     monitoring, and cycle timing / slow-stuck detection.
     """
 
+    _module_name: ClassVar[str] = __name__
+
     def __init__(
         self,
         *,
@@ -363,7 +375,6 @@ class ReconciliationCore:
         recorder_health: RecorderHealthMonitor | None = None,
         interval: float = 1.0,
         grace_period_s: float = 3.0,
-        on_progress: Callable[[], None] | None = None,
     ) -> None:
         """Initialize shared device-scan, config-store, and cycle-tracking state."""
         self._evaluator = hardware_evaluator or MicrophoneStateEvaluator()
@@ -380,7 +391,6 @@ class ReconciliationCore:
         self._matcher = profile_matcher
         self._interval = interval
         self._grace_period_s = grace_period_s
-        self._on_progress = on_progress
         self._missing_microphones: dict[str, float] = {}
         # USB-Audio cards the last scan could not identify (logged on change)
         self._unknown_cards: list[int] = []
@@ -402,11 +412,14 @@ class ReconciliationCore:
         self._cycle_stuck_reported = False
 
     # ------------------------------------------------------------------
-    # Thin overridable module hooks (preserves legacy reconciler patches)
+    # Module-bound lookups (one copy shared across native & container modes)
     # ------------------------------------------------------------------
 
+    def _mod(self) -> Any:
+        return sys.modules[self._module_name]
+
     def _get_session(self) -> Any:
-        return get_session()
+        return self._mod().get_session()
 
     async def _upsert_microphone(
         self,
@@ -416,7 +429,7 @@ class ReconciliationCore:
         profile_slug: str | None = None,
         enrollment_state: str = "pending",
     ) -> Microphone:
-        return await upsert_microphone(
+        return await self._mod().upsert_microphone(
             device_info,
             session,
             profile_slug=profile_slug,
@@ -424,22 +437,22 @@ class ReconciliationCore:
         )
 
     def _monotonic(self) -> float:
-        return time.monotonic()
+        return float(self._mod().time.monotonic())
 
     async def _to_thread(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        return await asyncio.to_thread(fn, *args, **kwargs)
+        return await self._mod().asyncio.to_thread(fn, *args, **kwargs)
 
     def _cycle_slow_s(self) -> float:
-        return CYCLE_SLOW_S
+        return float(self._mod().CYCLE_SLOW_S)
 
     def _cycle_stuck_s(self) -> float:
-        return CYCLE_STUCK_S
+        return float(self._mod().CYCLE_STUCK_S)
 
     def _cycle_watch_interval_s(self) -> float:
-        return CYCLE_WATCH_INTERVAL_S
+        return float(self._mod().CYCLE_WATCH_INTERVAL_S)
 
     def _scan_quiet_s(self) -> float:
-        return SCAN_QUIET_S
+        return float(self._mod().SCAN_QUIET_S)
 
     # ------------------------------------------------------------------
     # Stats, health, and scan-error reporting
@@ -541,8 +554,6 @@ class ReconciliationCore:
         else:
             self._end_cycle()
             self._report_cycle(ok=True)
-        if self._on_progress is not None:
-            self._on_progress()
 
     def _end_cycle(self) -> None:
         """Log the length of a slow or stuck cycle that just ended."""
@@ -780,7 +791,6 @@ class NativeReconciliationLoop(ReconciliationCore):
         status_files_monitor: StatusFilesMonitor | None = None,
         interval: float = 1.0,
         grace_period_s: float = 3.0,
-        on_progress: Callable[[], None] | None = None,
     ) -> None:
         """Initialize native reconciliation with atomic config and worker marker stores."""
         resolved_recorder_dir = recorder_dir if recorder_dir is not None else default_recorder_dir()
@@ -795,7 +805,6 @@ class NativeReconciliationLoop(ReconciliationCore):
             recorder_health=recorder_health,
             interval=interval,
             grace_period_s=grace_period_s,
-            on_progress=on_progress,
         )
         self._worker_marker_store = worker_marker_store or WorkerMarkerStore(worker_markers_dir)
         self._status_files_monitor = status_files_monitor or StatusFilesMonitor(self._runtime_path)
