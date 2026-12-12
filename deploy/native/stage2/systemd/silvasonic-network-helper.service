@@ -1,0 +1,77 @@
+# Silvasonic Stage 2 Network Helper Daemon (ADR-0048, ADR-0042 §2.2, §2.10).
+#
+# Installed by the Stage 2 release installer; deploy/network-helper/silvasonic-network-helper.service
+# remains untouched for the Stage 1 prototype playbook and stays in sync on socket,
+# state path, and trial timeout settings.
+#
+# No RuntimeDirectory=: /run/silvasonic (station user) and /run/silvasonic-network-helper
+# (0750 root:silvasonic) are separate top-level directories owned by tmpfiles.d/silvasonic.conf.
+
+[Unit]
+Description=Silvasonic Network Helper Daemon (ADR-0048)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0048-network-setup-wifi.md
+PartOf=silvasonic.target
+After=NetworkManager.service dbus.service systemd-tmpfiles-setup.service
+Wants=NetworkManager.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+User=root
+Group=root
+StateDirectory=silvasonic/network-helper
+StateDirectoryMode=0700
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_NETWORK_HELPER_SOCKET=/run/silvasonic-network-helper/network-helper.sock
+Environment=SILVASONIC_NETWORK_HELPER_SOCKET_MODE=0660
+Environment=SILVASONIC_NETWORK_HELPER_SOCKET_GROUP=silvasonic
+Environment=SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic
+Environment=SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic/network-helper/last_trial.json
+Environment=SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S=90
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; highest OOM score so the kernel
+# drops this helper long before any Recorder at -999).
+MemoryHigh=96M
+MemoryMax=128M
+CPUWeight=20
+CPUQuota=25%
+IOWeight=50
+OOMScoreAdjust=900
+Nice=10
+
+# Host hardening (keeps system D-Bus, AF_NETLINK, helper socket dir, and state dir accessible)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+ReadWritePaths=/var/lib/silvasonic/network-helper /run/silvasonic-network-helper
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-network-helper
+
+[Install]
+WantedBy=silvasonic.target

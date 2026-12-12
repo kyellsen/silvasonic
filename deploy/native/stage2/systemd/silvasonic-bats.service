@@ -1,0 +1,84 @@
+# Silvasonic Bats Ultrasonic Analysis Worker (ADR-0042 §2.5, §2.10; Rulings B-9, E-1).
+#
+# Runs offline with no network access (species portraits are fetched exclusively
+# by silvasonic-processor.service). Idles cheaply until the Controller's module
+# enable marker exists (SILVASONIC_WORKER_MARKER_REQUIRED=true).
+# Base 4 GB defaults below are overridden per host RAM class by ram_dropin.py.
+
+[Unit]
+Description=Silvasonic Bats Ultrasonic Analysis Worker
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+PartOf=silvasonic.target
+Requires=silvasonic-database-migrate.service
+After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service
+StartLimitBurst=5
+StartLimitIntervalSec=600s
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=180s
+Restart=on-failure
+RestartSec=5s
+RestartSteps=5
+RestartMaxDelaySec=300s
+
+User=silvasonic
+Group=silvasonic
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
+Environment=SILVASONIC_WORKER_MARKER_REQUIRED=true
+Environment=SILVASONIC_HEALTH_HTTP_ENABLED=false
+Environment=SILVASONIC_REDIS_URL=
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=-/etc/silvasonic/station.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.bats
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; 4 GB Pi 5 default, overridden
+# on > 4096 MiB hosts by the installer drop-in from deploy/native/ram_dropin.py).
+MemoryHigh=448M
+MemoryMax=512M
+CPUWeight=50
+CPUQuota=100%
+IOWeight=50
+OOMScoreAdjust=500
+Nice=10
+
+# Baseline non-root hardening (offline local ML inference only)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+# MemoryDenyWriteExecute=no is required for ONNX Runtime JIT execution.
+MemoryDenyWriteExecute=no
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/var/lib/silvasonic/database /var/lib/silvasonic/bats /run/silvasonic/bats
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-bats
+
+[Install]
+WantedBy=silvasonic.target

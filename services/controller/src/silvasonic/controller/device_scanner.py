@@ -24,8 +24,45 @@ from pathlib import Path
 
 import structlog
 from pydantic import BaseModel, Field
+from silvasonic.controller.recorder_config import validate_instance_id
 
 log = structlog.get_logger()
+
+_VALID_INSTANCE_CHAR_RE = re.compile(r"[A-Za-z0-9._-]")
+_VALID_LEADING_CHAR_RE = re.compile(r"[A-Za-z0-9]")
+_MAX_INSTANCE_ID_LEN = 128
+
+
+def _describe_instance_id_rejection(candidate: str) -> tuple[str, str | None]:
+    """Return ``(reason, offending_char)`` for a candidate failing ``INSTANCE_ID_PATTERN``."""
+    if not candidate:
+        return "empty_candidate", None
+    if _VALID_LEADING_CHAR_RE.fullmatch(candidate[0]) is None:
+        return "invalid_leading_char", candidate[0]
+    for ch in candidate[1:]:
+        if _VALID_INSTANCE_CHAR_RE.fullmatch(ch) is None:
+            return "invalid_character", ch
+    if len(candidate) > _MAX_INSTANCE_ID_LEN:
+        return "exceeds_max_length", None
+    return "candidate_not_in_instance_id_pattern", None
+
+
+def _format_refusal_reason(
+    reason: str,
+    offending_char: str | None,
+    *,
+    has_serial: bool,
+) -> str:
+    """Format a human-readable refusal reason for ``device_scan`` health details."""
+    target = "serial" if has_serial else "device id"
+    if reason == "invalid_character" and offending_char is not None:
+        return f"invalid character {offending_char!r} in {target}"
+    if reason == "invalid_leading_char" and offending_char is not None:
+        return f"invalid leading character {offending_char!r} in {target}"
+    if reason == "exceeds_max_length":
+        return f"device id exceeds {_MAX_INSTANCE_ID_LEN} characters"
+    return reason
+
 
 # ---------------------------------------------------------------------------
 # DeviceInfo — internal model (not a DB model)
@@ -133,12 +170,16 @@ def _read_sysfs(path: Path) -> str | None:
         raise CardUnreadableError(f"{path}: {e}") from e
 
 
-def _get_usb_info_for_card(card_index: int) -> UsbInfo:
+def _get_usb_info_for_card(
+    card_index: int,
+    *,
+    sys_sound_path: Path | None = None,
+) -> UsbInfo:
     """Look up USB parent info for an ALSA card via sysfs.
 
-    Resolves the ``/sys/class/sound/cardN`` symlink and walks up the
-    directory tree to find the USB parent device (``subsystem=usb``,
-    ``DEVTYPE=usb_device``).
+    Resolves the ``/sys/class/sound/cardN`` (or ``<sys_sound_path>/cardN``)
+    symlink and walks up the directory tree to find the USB parent device
+    (``subsystem=usb``, ``DEVTYPE=usb_device``).
 
     Returns:
         :class:`UsbInfo` of the USB parent device.
@@ -150,7 +191,11 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
     """
     result = UsbInfo()
 
-    card_path = Path(f"/sys/class/sound/card{card_index}")
+    card_path = (
+        Path(f"/sys/class/sound/card{card_index}")
+        if sys_sound_path is None
+        else sys_sound_path / f"card{card_index}"
+    )
     if not card_path.exists():
         msg = f"card{card_index}: not in sysfs"
         raise CardUnreadableError(msg)
@@ -211,28 +256,46 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
 
 @dataclass
 class ScanResult:
-    """One scan: the devices identified, and the USB-Audio cards that were not."""
+    """One scan: the devices identified, the unreadable cards, and refused serials."""
 
     devices: list[DeviceInfo] = field(default_factory=list)
     #: ALSA indexes of USB-Audio cards whose identity could not be read.
     unknown_cards: list[int] = field(default_factory=list)
     #: Why each of ``unknown_cards`` could not be read, by ALSA index.
     errors: dict[int, str] = field(default_factory=dict)
+    #: ALSA indexes of USB-Audio cards refused because their derived id fails INSTANCE_ID_PATTERN.
+    refused_cards: list[int] = field(default_factory=list)
+    #: Human-readable reason each of ``refused_cards`` was refused, by ALSA index.
+    refused_reasons: dict[int, str] = field(default_factory=dict)
+    #: Derived candidate ``hardware_id`` of each refused card, by ALSA index (so
+    #: an existing DB row for a plugged-in refused card is not marked disconnected).
+    refused_device_ids: dict[int, str] = field(default_factory=dict)
 
 
 class DeviceScanner:
     """Scan for USB audio devices by reading ALSA cards and correlating with sysfs."""
 
-    def __init__(self, cards_path: Path = _CARDS_PATH) -> None:
-        """Initialize with path to ALSA cards file."""
+    def __init__(
+        self,
+        cards_path: Path = _CARDS_PATH,
+        *,
+        sys_sound_path: Path | None = None,
+    ) -> None:
+        """Initialize with paths to the ALSA cards file and optional sysfs sound class."""
         self._cards_path = cards_path
+        self._sys_sound_path = sys_sound_path
+        # Card index -> refused candidate string last logged (logged once per card + state change).
+        self._refused_cards: dict[int, str] = {}
 
     def scan(self) -> ScanResult:
         """Enumerate the USB-Audio devices connected now.
 
         Reads ``/proc/asound/cards``, filters for USB-Audio drivers, and
         enriches each card with USB info from sysfs.  A card whose sysfs data
-        cannot be read whole is listed in ``unknown_cards`` instead.
+        cannot be read whole is listed in ``unknown_cards`` instead.  A card
+        whose derived identity fails ``INSTANCE_ID_PATTERN`` is refused (omitted
+        from both ``devices`` and ``unknown_cards``, listed in ``refused_cards``,
+        and logged once per card and state change).
 
         Raises:
             DeviceScanError: The card list cannot be read (missing, permission,
@@ -247,6 +310,7 @@ class DeviceScanner:
 
         cards = parse_asound_cards(text)
         result = ScanResult()
+        current_refused: dict[int, str] = {}
 
         for card in cards:
             driver = str(card["driver"])
@@ -255,7 +319,11 @@ class DeviceScanner:
 
             index = int(card["index"])
             try:
-                usb = _get_usb_info_for_card(index)
+                usb = (
+                    _get_usb_info_for_card(index)
+                    if self._sys_sound_path is None
+                    else _get_usb_info_for_card(index, sys_sound_path=self._sys_sound_path)
+                )
             except CardUnreadableError as e:
                 # Debug: the reconciler logs a change of the unknown cards
                 log.debug("device_scanner.card_unknown", card_index=index, error=str(e))
@@ -272,12 +340,42 @@ class DeviceScanner:
                 usb_serial=usb.serial,
                 usb_bus_path=usb.bus_path,
             )
+            candidate = info.stable_device_id
+            try:
+                validate_instance_id(candidate)
+            except ValueError:
+                reason, offending_char = _describe_instance_id_rejection(candidate)
+                result.refused_cards.append(index)
+                result.refused_reasons[index] = _format_refusal_reason(
+                    reason, offending_char, has_serial=bool(usb.serial)
+                )
+                result.refused_device_ids[index] = candidate
+                current_refused[index] = candidate
+                if self._refused_cards.get(index) != candidate:
+                    log_fields: dict[str, object] = {
+                        "card_index": index,
+                        "candidate": candidate,
+                        "reason": reason,
+                        "usb_vendor_id": usb.vendor_id,
+                        "usb_product_id": usb.product_id,
+                        "usb_bus_path": usb.bus_path,
+                    }
+                    if offending_char is not None:
+                        log_fields["offending_char"] = offending_char
+                    log.warning("device_scanner.serial_refused", **log_fields)
+                continue
+
             result.devices.append(info)
+
+        for cleared_index in sorted(self._refused_cards.keys() - current_refused.keys()):
+            log.info("device_scanner.refused_card_cleared", card_index=cleared_index)
+        self._refused_cards = current_refused
 
         log.debug(
             "device_scanner.scan_complete",
             devices_found=len(result.devices),
             unknown_cards=result.unknown_cards,
+            refused_cards=result.refused_cards,
         )
         return result
 
