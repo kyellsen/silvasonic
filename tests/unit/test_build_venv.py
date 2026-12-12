@@ -1007,7 +1007,7 @@ class TestReleaseBytecode:
         assert not core_pyc.exists()
 
         # After compiling the entire release tree (both python/lib and venv/lib):
-        build_venv.compile_release_bytecode(paths.release_dir)
+        build_venv.compile_release_bytecode(paths.release_dir, workers=1)
         summary = build_venv.verify_release_venv(repo_root=_ROOT, paths=paths)
         assert summary["ok"] is True
         bc = summary["bytecode_verification"]

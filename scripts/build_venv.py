@@ -469,6 +469,9 @@ def compile_release_bytecode(
         "LC_ALL": "C.UTF-8",
         "LANG": "C.UTF-8",
     }
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir:
+        clean_env["TMPDIR"] = tmpdir
     proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
