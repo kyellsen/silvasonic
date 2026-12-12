@@ -1947,3 +1947,68 @@ class TestClosedJournalPruningEfficiency:
         assert result.pruned == 0
         assert result.skipped_unreadable == 3
         assert touches >= 3
+
+    async def test_kept_unindexed_rechecks_at_most_once_per_24h_when_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: An unchanged kept_unindexed journal is re-read at most once per 24 h."""
+        from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
+        from silvasonic.processor.janitor import JournalPruneState, prune_closed_journals
+
+        ws = "mic-01"
+        jdir = tmp_path / ws / "journal"
+        jdir.mkdir(parents=True)
+        stem = "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        (jdir / "segments-2026-12-01.jsonl").write_text(
+            _journal_line(stem, started_at="2026-12-01T06:30:00Z"),
+            encoding="utf-8",
+        )
+
+        session = AsyncMock()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        session.execute.return_value = empty_res
+
+        state = JournalPruneState()
+        clock = [1_000.0]
+
+        with (
+            patch("silvasonic.processor.janitor.time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(
+                SegmentJournalEntry,
+                "model_validate",
+                wraps=SegmentJournalEntry.model_validate,
+            ) as spy_validate,
+        ):
+            # Initial pass at t=0: parses and queries DB once.
+            r1 = await prune_closed_journals(session, tmp_path, now=self._now(), state=state)
+            assert r1.kept_unindexed == 1
+            assert spy_validate.call_count == 1
+            assert session.execute.call_count == 1
+
+            # 1 hour later and 23h59m59s later: unchanged file identity -> zero re-reads/queries.
+            for delta_s in (3_600.0, 86_399.0):
+                spy_validate.reset_mock()
+                session.execute.reset_mock()
+                clock[0] = 1_000.0 + delta_s
+                r_mid = await prune_closed_journals(session, tmp_path, now=self._now(), state=state)
+                assert r_mid.kept_unindexed == 1
+                assert spy_validate.call_count == 0
+                assert session.execute.call_count == 0
+
+            # At 24h: re-reads and re-checks DB once, then stays silent again 1h later.
+            spy_validate.reset_mock()
+            session.execute.reset_mock()
+            clock[0] = 1_000.0 + 86_400.0
+            r_24h = await prune_closed_journals(session, tmp_path, now=self._now(), state=state)
+            assert r_24h.kept_unindexed == 1
+            assert spy_validate.call_count == 1
+            assert session.execute.call_count == 1
+
+            spy_validate.reset_mock()
+            session.execute.reset_mock()
+            clock[0] = 1_000.0 + 86_400.0 + 3_600.0
+            r_25h = await prune_closed_journals(session, tmp_path, now=self._now(), state=state)
+            assert r_25h.kept_unindexed == 1
+            assert spy_validate.call_count == 0
+            assert session.execute.call_count == 0
