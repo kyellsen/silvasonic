@@ -1867,3 +1867,83 @@ class TestClosedJournalPruningEfficiency:
             assert any(evt.get("event") == "janitor.journal_pruned" for evt in logs3)
             # Still zero repeated warnings for the unchanged foreign/corrupt/unindexed files
             assert [evt for evt in logs3 if evt.get("log_level") == "warning"] == []
+
+    async def test_e3_scan_reports_on_progress_for_each_closed_journal_before_db_phase(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: E-3 scan invokes on_progress per past-day journal before DB verification starts."""
+        from contextlib import asynccontextmanager
+        from datetime import UTC, datetime
+
+        from silvasonic.processor.janitor import prune_closed_journals_safe
+
+        ws = "mic-01"
+        jdir = tmp_path / ws / "journal"
+        jdir.mkdir(parents=True)
+
+        db_rows: list[tuple[str, datetime | None]] = []
+        for day_num in (1, 2, 3):
+            day = f"2026-12-0{day_num}"
+            stem = f"{day}T06-00-00Z_10s_1a2b3c4d_00000000"
+            (jdir / f"segments-{day}.jsonl").write_text(
+                _journal_line(stem, sequence=0, started_at=f"{day}T06:00:00Z"),
+                encoding="utf-8",
+            )
+            db_rows.append((f"{ws}/data/raw/{stem}.flac", datetime(2026, 12, 5, tzinfo=UTC)))
+
+        touches = 0
+        touches_before_db: int | None = None
+
+        def on_progress() -> None:
+            nonlocal touches
+            touches += 1
+
+        @asynccontextmanager
+        async def fake_get_session() -> Any:
+            nonlocal touches_before_db
+            touches_before_db = touches
+            session = AsyncMock()
+
+            async def fake_execute(*_args: Any, **_kwargs: Any) -> MagicMock:
+                res = MagicMock()
+                res.all.return_value = list(db_rows)
+                return res
+
+            session.execute.side_effect = fake_execute
+            yield session
+
+        with patch("silvasonic.core.database.session.get_session", fake_get_session):
+            result = await prune_closed_journals_safe(
+                tmp_path, now=self._now(), on_progress=on_progress
+            )
+
+        assert result.pruned == 3
+        assert touches_before_db is not None
+        assert touches_before_db >= 3
+        assert touches > touches_before_db
+
+    async def test_e3_scan_reports_on_progress_even_when_all_journals_fail_scan(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: E-3 scan invokes on_progress per inspected file even with zero DB candidates."""
+        from silvasonic.processor.janitor import prune_closed_journals_safe
+
+        ws = "mic-01"
+        jdir = tmp_path / ws / "journal"
+        jdir.mkdir(parents=True)
+        for day_num in (1, 2, 3):
+            (jdir / f"segments-2026-12-0{day_num}.jsonl").write_text("{corrupt\n", encoding="utf-8")
+
+        touches = 0
+
+        def on_progress() -> None:
+            nonlocal touches
+            touches += 1
+
+        result = await prune_closed_journals_safe(
+            tmp_path, now=self._now(), on_progress=on_progress
+        )
+
+        assert result.pruned == 0
+        assert result.skipped_unreadable == 3
+        assert touches >= 3
