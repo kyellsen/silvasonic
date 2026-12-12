@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import tracemalloc
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -1458,6 +1459,59 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         )
         assert "SILVASONIC_GATEWAY_USER=silvasonic" not in scrubbed
         assert "sft_secret_fleet_token_999" not in scrubbed
+
+    def test_l5_streaming_tarball_verify_and_unpack_avoids_holding_full_bundle_in_ram(
+        self, tmp_path: Path
+    ) -> None:
+        """L5: Stage 2 tarball verification and unpack stream in O(1) RAM without full buffering."""
+        inst = _load_module("silvasonic_install_l5", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+
+        blob_size = 16 * 1024 * 1024  # 16 MiB compressible runtime blob (~1 KiB zstd)
+        large_blob = b"\x00" * blob_size
+        large_sha = hashlib.sha256(large_blob).hexdigest()
+        tb, rel_id = _build_stage2_tarball(
+            tmp_path,
+            stage=2,
+            extra_files={"venv/lib/large_runtime.bin": (large_blob, False)},
+        )
+        del large_blob  # Release test copy before measuring installer peak RAM.
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            manifest, host_files, got_id = inst._read_and_verify_tarball(tb)
+            _, peak_verify = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert got_id == rel_id
+        # Verification must stream members and NEVER retain large non-host artifacts in RAM.
+        assert "venv/lib/large_runtime.bin" not in host_files
+        assert "manifest.json" in host_files
+        assert peak_verify < 8 * 1024 * 1024, (
+            f"verify buffered too much RAM: {peak_verify} bytes for a {blob_size}-byte member"
+        )
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            rel_dir = inst._unpack_release(root, rel_id, manifest, host_files, tarball_path=tb)
+            _, peak_unpack = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert peak_unpack < 8 * 1024 * 1024, (
+            f"unpack buffered too much RAM: {peak_unpack} bytes for a {blob_size}-byte member"
+        )
+        unpacked = rel_dir / "venv" / "lib" / "large_runtime.bin"
+        assert unpacked.is_file()
+        assert unpacked.stat().st_size == blob_size
+        actual_sha = hashlib.sha256()
+        with unpacked.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                actual_sha.update(chunk)
+        assert actual_sha.hexdigest() == large_sha
 
 
 def _make_zip_file(dest: Path, members: dict[str, bytes]) -> tuple[Path, str]:
