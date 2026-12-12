@@ -244,10 +244,7 @@ class TestR1NativeReleasePreflightAndInstall:
             "Record verified native release metadata",
             "Install the runtime packages the native Recorder and installer need",
             "Install or converge the native Recorder release while the old stack records",
-            "Find legacy FFmpeg Recorder containers before stopping the stack",
-            "Ensure no legacy FFmpeg Recorder container survives before the new stack starts",
             "Activate native Recorder units for plugged USB microphones not yet running",
-            "Remove retired FFmpeg Recorder images after the new stack is up",
             "Read the native Recorder units and status files",
             "Show the native Recorders",
         ):
@@ -695,7 +692,7 @@ class TestR2RolloutOrderAndLegacyContainerCleanup:
         )
         start_idx, _ = _find_top_task(tasks, "Start the stack")
         assert setup_idx < recheck_idx == start_idx - 1
-        assert recheck_block.get("when") == "silvasonic_has_native_recorder | bool"
+        assert recheck_block.get("when") == "silvasonic_retires_ffmpeg_recorder | bool"
         recheck_assert = _find_leaf_task(
             [recheck_block],
             "Refuse to start the stack if a legacy Recorder container reappeared",
