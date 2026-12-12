@@ -5013,6 +5013,356 @@ class TestStage2RollbackAndDataMonotonicity:
         assert ver_b == 2, f"expected v2 restored, got v{ver_b}"
         assert (2, "v2-kept-data") in rows_b
 
+    def test_c4_f2_d5_explicit_rollback_refuses_completed_or_missing_and_supports_flags(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 F2 / D5: explicit rollback refuses completed/missing record without choice flag."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        # Case A + B + D: Completed record -> refuse without flag (zero changes, zero systemctl);
+        # missing record -> refuse without flag; --restore-database restores + reports timestamp;
+        # mutually exclusive flags -> exit 2.
+        ca = tmp_path / "restore_case"
+        ca.mkdir()
+        root, data_dir = _setup_station_root(ca)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="d5-v1")
+        bin_dir, log_file, _ = _install_fake_tools(ca, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            ca,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_v2)]
+            )[0]
+            == 0
+        )
+
+        mig_path = root / "opt" / "silvasonic" / "last-migration.json"
+        mig_raw = mig_path.read_text(encoding="utf-8")
+        mig_doc = json.loads(mig_raw)
+        assert mig_doc["completed"] is True
+        backup_name = Path(mig_doc["backup_path"]).name
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO stations (id, name) VALUES (2, 'post-v2-row')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Remove lock file to verify refusal does not even recreate run/silvasonic-install.lock.
+        lock_file = root / "run" / "silvasonic-install.lock"
+        if lock_file.exists():
+            lock_file.unlink()
+        tree_before = _tree_digest(root)
+        log_file.write_text("", encoding="utf-8")
+
+        code_refuse, out_refuse = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+        )
+        assert code_refuse == 3, out_refuse
+        assert out_refuse["ok"] is False
+        assert backup_name in out_refuse["error"], out_refuse
+        assert "--restore-database" in out_refuse["error"], out_refuse
+        assert "--keep-database" in out_refuse["error"], out_refuse
+        assert out_refuse.get("backup_timestamp"), out_refuse
+        assert out_refuse["backup_timestamp"] in out_refuse["error"], out_refuse
+        assert _tree_digest(root) == tree_before
+        assert not lock_file.exists()
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+        # Missing migration record also refuses without a flag, leaving tree & systemctl untouched.
+        mig_path.unlink()
+        tree_missing = _tree_digest(root)
+        log_file.write_text("", encoding="utf-8")
+        code_miss, out_miss = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+        )
+        assert code_miss == 3, out_miss
+        assert out_miss["ok"] is False
+        assert "--restore-database" in out_miss["error"]
+        assert "--keep-database" in out_miss["error"]
+        assert _tree_digest(root) == tree_missing
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+        # Passing both mutually exclusive flags returns EXIT_USAGE (2).
+        code_both, out_both = _run_installer(
+            bin_dir,
+            ["--root", str(root), "rollback", "--restore-database", "--keep-database"],
+        )
+        assert code_both == 2, out_both
+        assert out_both["ok"] is False
+
+        # Restore completed record and run --restore-database -> restores v1 + reports timestamp.
+        mig_path.write_text(mig_raw, encoding="utf-8")
+        code_rest, out_rest = _run_installer(
+            bin_dir,
+            ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
+        )
+        assert code_rest == 0, out_rest
+        assert out_rest["ok"] is True
+        assert out_rest["current"] == rel_v1
+        assert out_rest["database_restored"] is True
+        assert out_rest["stage2_services_started"] is True
+        assert out_rest.get("backup_timestamp"), out_rest
+        assert out_rest["database_rollback"].get("backup_timestamp") == out_rest["backup_timestamp"]
+        ver_rest, _, rows_rest = _read_db_summary(db_path)
+        assert ver_rest == 1
+        assert rows_rest == [(1, "d5-v1")]
+        set_aside = Path(out_rest["database_rollback"]["set_aside_path"])
+        assert set_aside.is_file()
+        assert (2, "post-v2-row") in _read_db_summary(set_aside)[2]
+
+        # Case C: --keep-database rolls back code + Recorders only, keeps live DB untouched,
+        # leaves target Stage 2 services stopped, and reports the D1 fields.
+        cc = tmp_path / "keep_case"
+        cc.mkdir()
+        root_k, data_k = _setup_station_root(cc)
+        db_k = data_k / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_k, schema_version=1, station_name="d5-keep-v1")
+        bin_k, log_k, _ = _install_fake_tools(cc, root=root_k, active_units=[rec1])
+        _init_station_env(bin_k, root_k)
+
+        tb_k1, rel_k1 = _build_stage2_tarball(
+            cc,
+            version="0.13.0",
+            commit="3" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_k,
+                [
+                    "--root",
+                    str(root_k),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_k1),
+                ],
+            )[0]
+            == 0
+        )
+        tb_k2, _ = _build_stage2_tarball(
+            cc,
+            version="0.14.0",
+            commit="4" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_k, ["--root", str(root_k), "install", "--check-timeout", "3", str(tb_k2)]
+            )[0]
+            == 0
+        )
+        conn_k = sqlite3.connect(db_k)
+        try:
+            conn_k.execute("INSERT INTO stations (id, name) VALUES (2, 'kept-v2-row')")
+            conn_k.commit()
+        finally:
+            conn_k.close()
+
+        log_k.write_text("", encoding="utf-8")
+        code_k, out_k = _run_installer(
+            bin_k,
+            ["--root", str(root_k), "rollback", "--keep-database", "--check-timeout", "3"],
+        )
+        assert code_k == 0, out_k
+        assert out_k["ok"] is True
+        assert out_k["current"] == rel_k1
+        assert out_k["rolled_back"] is True
+        assert out_k["database_restored"] is False
+        assert "database_rollback_error" in out_k and out_k["database_rollback_error"] is None
+        assert out_k["stage2_services_started"] is False
+        assert out_k["database_rollback"]["performed"] is False
+        assert out_k["database_rollback"]["kept"] is True
+        assert (root_k / "opt" / "silvasonic" / "current").resolve().name == rel_k1
+        ver_k, _, rows_k = _read_db_summary(db_k)
+        assert ver_k == 2
+        assert (2, "kept-v2-row") in rows_k
+        assert not list(db_k.parent.glob("silvasonic.db.rollback-*"))
+        sys_k = [c["args"] for c in _read_calls(log_k) if c["tool"] == "systemctl"]
+        assert ["restart", rec1] in sys_k, sys_k
+        assert ["stop", "silvasonic.target"] in sys_k, sys_k
+        stop_idx_k = sys_k.index(["stop", "silvasonic.target"])
+        assert not any(
+            a[:1] in (["restart"], ["start"])
+            and any(u in a for u in ("silvasonic.target", "silvasonic-database-migrate.service"))
+            for a in sys_k[stop_idx_k + 1 :]
+        ), sys_k
+
+    def test_c4_f2_d5_explicit_rollback_uncompleted_record_and_stage1_target_need_no_flag(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 F2 / D5: uncompleted record runs D1 without flag; Stage 1 target never restores DB."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        # Case A: Not-completed migration record -> plain rollback runs D1 DB restore without flag.
+        ca = tmp_path / "uncompleted"
+        ca.mkdir()
+        root_a, data_a = _setup_station_root(ca)
+        db_a = data_a / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_a, schema_version=1, station_name="uncompleted-v1")
+        bin_a, _, _ = _install_fake_tools(ca, root=root_a, active_units=[rec1])
+        _init_station_env(bin_a, root_a)
+
+        tb_a1, rel_a1 = _build_stage2_tarball(
+            ca,
+            version="0.13.0",
+            commit="5" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_a,
+                [
+                    "--root",
+                    str(root_a),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_a1),
+                ],
+            )[0]
+            == 0
+        )
+        tb_a2, _ = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="6" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_a, ["--root", str(root_a), "install", "--check-timeout", "3", str(tb_a2)]
+            )[0]
+            == 0
+        )
+        # Simulate an install that failed mid-way and left completed=False on disk.
+        mig_a = root_a / "opt" / "silvasonic" / "last-migration.json"
+        doc_a = json.loads(mig_a.read_text(encoding="utf-8"))
+        doc_a["completed"] = False
+        doc_a.pop("completed_at", None)
+        mig_a.write_text(json.dumps(doc_a, indent=2) + "\n", encoding="utf-8")
+
+        code_a, out_a = _run_installer(
+            bin_a, ["--root", str(root_a), "rollback", "--check-timeout", "3"]
+        )
+        assert code_a == 0, out_a
+        assert out_a["ok"] is True
+        assert out_a["current"] == rel_a1
+        assert out_a["database_restored"] is True
+        assert out_a["stage2_services_started"] is True
+        assert out_a.get("backup_timestamp"), out_a
+        assert _read_db_summary(db_a)[0] == 1
+
+        # Case B: Rollback to Stage 1 release needs neither flag and NEVER restores the database.
+        cb = tmp_path / "to_stage1"
+        cb.mkdir()
+        root_b, data_b = _setup_station_root(cb)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="s1-init")
+        bin_b, log_b, _ = _install_fake_tools(cb, root=root_b, active_units=[rec1])
+        _init_station_env(bin_b, root_b)
+
+        tb_s1, rel_s1 = _build_stage2_tarball(cb, version="0.12.0", commit="7" * 40, stage=1)
+        assert (
+            _run_installer(
+                bin_b, ["--root", str(root_b), "install", "--check-timeout", "3", str(tb_s1)]
+            )[0]
+            == 0
+        )
+        tb_s2, _ = _build_stage2_tarball(
+            cb,
+            version="0.14.0",
+            commit="8" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_s2),
+                ],
+            )[0]
+            == 0
+        )
+        conn_b = sqlite3.connect(db_b)
+        try:
+            conn_b.execute(
+                "INSERT INTO stations (id, name) VALUES (2, 'stage2-data-kept-on-s1-rb')"
+            )
+            conn_b.commit()
+        finally:
+            conn_b.close()
+
+        log_b.write_text("", encoding="utf-8")
+        code_b, out_b = _run_installer(
+            bin_b, ["--root", str(root_b), "rollback", "--check-timeout", "3"]
+        )
+        assert code_b == 0, out_b
+        assert out_b["ok"] is True
+        assert out_b["current"] == rel_s1
+        assert out_b["database_rollback"]["performed"] is False
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2, f"Stage 1 rollback must never restore DB, got v{ver_b}"
+        assert (2, "stage2-data-kept-on-s1-rb") in rows_b
+        assert not list(db_b.parent.glob("silvasonic.db.rollback-*"))
+        sys_b = [c["args"] for c in _read_calls(log_b) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_b, sys_b
+        assert ["disable", "silvasonic.target"] in sys_b, sys_b
+        assert ["restart", rec1] in sys_b, sys_b
+
 
 @pytest.mark.unit
 class TestStage2UninstallAndStage1RollbackOwnership:
