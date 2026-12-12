@@ -2816,6 +2816,36 @@ def _load_preserved_host_files(root: Path) -> dict[str, dict[str, Any]]:
     return preserved
 
 
+def _is_stage2_start_pending(root: Path) -> bool:
+    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2)."""
+    state_path = root / _MANAGED_STATE_REL
+    if not state_path.is_file():
+        return False
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as _exc:
+        return False
+    return isinstance(data, dict) and bool(data.get("stage2_start_pending", False))
+
+
+def _set_stage2_start_pending(root: Path, pending: bool) -> None:
+    """Update ``stage2_start_pending`` in ``managed-host-files.json`` for Stage 2 stations (D2)."""
+    state_path = root / _MANAGED_STATE_REL
+    if not state_path.is_file() or state_path.is_symlink():
+        return
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as _exc:
+        return
+    if not isinstance(data, dict):
+        return
+    if data.get("stage2_start_pending") is pending:
+        return
+    data["stage2_start_pending"] = pending
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(state_path, payload, mode=0o644, uid=0, gid=0, root=root)
+
+
 def _is_installer_dropin_rel(rel_path: str) -> bool:
     return rel_path.endswith(("/10-silvasonic-station.conf", "/20-silvasonic-ram.conf"))
 
@@ -2967,6 +2997,7 @@ def apply_host_files(
     source_files: dict[str, bytes] | None = None,
     stage2: bool | None = None,
     changes_out: dict[str, Any] | None = None,
+    mark_stage2_start_pending: bool = False,
 ) -> bool:
     """Apply host files from the release ``current`` points to (P-4, S11-4).
 
@@ -3139,10 +3170,17 @@ def apply_host_files(
     )
     need_reload = files_changed or previous_reloads_pending
     need_journald_restart = journald_changed or previous_journald_pending
+    prev_start_pending = _is_stage2_start_pending(root) if is_stage2 else False
+    next_start_pending = (
+        bool(mark_stage2_start_pending or files_changed or prev_start_pending)
+        if is_stage2
+        else False
+    )
 
     # Record the union of previously managed and desired files (plus reloads_pending and preserved
     # originals) BEFORE the first write so any rollback, retry, or uninstall knows every host file
     # written, restores any pre-existing foreign file, and re-runs pending reloads on retry.
+    # Stage 1 keeps its exact base keys and order (never writes stage2_start_pending, D2).
     state_path = root / _MANAGED_STATE_REL
     union_managed = sorted(previous_managed | set(desired))
     pre_state_obj: dict[str, Any] = {
@@ -3152,6 +3190,8 @@ def apply_host_files(
     }
     if need_journald_restart:
         pre_state_obj["journald_reload_pending"] = True
+    if is_stage2:
+        pre_state_obj["stage2_start_pending"] = next_start_pending
     if updated_preserved:
         pre_state_obj["preserved"] = updated_preserved
     pre_state_payload = (json.dumps(pre_state_obj, indent=2) + "\n").encode("utf-8")
@@ -3214,6 +3254,8 @@ def apply_host_files(
         "files": sorted(desired),
         "reloads_pending": False,
     }
+    if is_stage2:
+        final_state_obj["stage2_start_pending"] = next_start_pending
     if final_preserved:
         final_state_obj["preserved"] = final_preserved
     state_payload = (json.dumps(final_state_obj, indent=2) + "\n").encode("utf-8")
@@ -4555,6 +4597,7 @@ def _execute_rollback(
         release_id_override=prev_id if dry_run else None,
         stage2=prev_is_stage2,
         changes_out=rb_apply_changes,
+        mark_stage2_start_pending=prev_is_stage2,
     )
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
@@ -4629,6 +4672,8 @@ def _execute_rollback(
                 dry_run=dry_run,
                 actions=actions,
             )
+            if not dry_run:
+                _set_stage2_start_pending(root, False)
             stage2_services_started = True
         elif not prev_is_stage2 and active_preserved_units:
             _restart_restored_preserved_units(
@@ -4747,8 +4792,13 @@ def _restart_stage2_services(
     restart_caddy: bool,
     dry_run: bool,
     actions: list[str],
-) -> None:
-    """Restart Stage 2 station units in order: migrate, target, then Caddy if changed."""
+    enable_target: bool = True,
+) -> list[str]:
+    """Enable ``silvasonic.target`` (D3) and restart Stage 2 station units in order."""
+    if enable_target:
+        actions.append("run systemctl enable silvasonic.target")
+        if not dry_run:
+            _run_tool(["systemctl", "enable", "silvasonic.target"])
     units = ["silvasonic-database-migrate.service", "silvasonic.target"]
     if restart_caddy:
         units.append("caddy.service")
@@ -4756,6 +4806,21 @@ def _restart_stage2_services(
         actions.append(f"run systemctl restart {unit}")
         if not dry_run:
             _run_tool(["systemctl", "restart", unit])
+    return units
+
+
+def _start_stage2_target(
+    *,
+    dry_run: bool,
+    actions: list[str],
+) -> list[str]:
+    """Enable (D3) and start ``silvasonic.target`` when inactive with a clear marker (D2)."""
+    actions.append("run systemctl enable silvasonic.target")
+    actions.append("run systemctl start silvasonic.target")
+    if not dry_run:
+        _run_tool(["systemctl", "enable", "silvasonic.target"])
+        _run_tool(["systemctl", "start", "silvasonic.target"])
+    return ["silvasonic.target"]
 
 
 def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
@@ -4891,6 +4956,7 @@ def _cmd_install_unlocked(
                 dry_run=dry_run,
                 actions=actions,
             )
+        prev_start_pending = _is_stage2_start_pending(root) if is_stage2 else False
         apply_changes: dict[str, Any] = {}
         host_changed = apply_host_files(
             root,
@@ -4900,6 +4966,7 @@ def _cmd_install_unlocked(
             actions=actions,
             stage2=is_stage2,
             changes_out=apply_changes,
+            mark_stage2_start_pending=prev_start_pending,
         )
         models_changed = bool(
             models_summary_conv
@@ -4925,12 +4992,24 @@ def _cmd_install_unlocked(
                 ),
                 "actions": actions,
             }
-        if is_stage2 and host_changed:
-            _restart_stage2_services(
-                restart_caddy=bool(apply_changes.get("caddy_changed", False)),
-                dry_run=dry_run,
-                actions=actions,
-            )
+        started_stage2_conv: list[str] = []
+        if is_stage2:
+            if prev_start_pending or host_changed:
+                restart_caddy_conv = (
+                    True if prev_start_pending else bool(apply_changes.get("caddy_changed", False))
+                )
+                started_stage2_conv = _restart_stage2_services(
+                    restart_caddy=restart_caddy_conv,
+                    dry_run=dry_run,
+                    actions=actions,
+                )
+                if not dry_run:
+                    _set_stage2_start_pending(root, False)
+            elif not _is_systemd_unit_active("silvasonic.target"):
+                started_stage2_conv = _start_stage2_target(
+                    dry_run=dry_run,
+                    actions=actions,
+                )
         active_units = _list_active_recorder_units()
         units_to_restart = [
             unit for unit in active_units if not _unit_matches_release(root, env, unit, release_id)
@@ -5007,6 +5086,8 @@ def _cmd_install_unlocked(
                 res["stage"] = 2
                 res["models"] = models_summary_conv
                 res["pruned_backups"] = pruned_backups
+                if started_stage2_conv:
+                    res["started_stage2_units"] = started_stage2_conv
                 if "encryption_key_path" in apply_changes:
                     res["encryption_key_path"] = apply_changes["encryption_key_path"]
             return res
@@ -5015,7 +5096,7 @@ def _cmd_install_unlocked(
             "command": "install",
             "dry_run": dry_run,
             "release_id": release_id,
-            "changed": host_changed or models_changed,
+            "changed": host_changed or models_changed or bool(started_stage2_conv),
             "already_current": True,
             "restarted_units": [],
             "actions": actions,
@@ -5024,6 +5105,8 @@ def _cmd_install_unlocked(
             res_cur["stage"] = 2
             res_cur["models"] = models_summary_conv
             res_cur["pruned_backups"] = pruned_backups
+            if started_stage2_conv:
+                res_cur["started_stage2_units"] = started_stage2_conv
             if "encryption_key_path" in apply_changes:
                 res_cur["encryption_key_path"] = apply_changes["encryption_key_path"]
         return res_cur
@@ -5159,6 +5242,7 @@ def _cmd_install_unlocked(
 
     apply_changes_live: dict[str, Any] = {}
     stage2_restart_attempted = False
+    started_stage2_live: list[str] = []
     try:
         apply_host_files(
             root,
@@ -5168,6 +5252,7 @@ def _cmd_install_unlocked(
             actions=actions,
             stage2=is_stage2,
             changes_out=apply_changes_live,
+            mark_stage2_start_pending=is_stage2,
         )
         if is_stage2 and no_start_target:
             return {
@@ -5184,6 +5269,7 @@ def _cmd_install_unlocked(
                 "restarted_units": [],
                 "models": models_summary,
                 "pruned_backups": pruned_backups,
+                **({"warnings": warnings} if warnings else {}),
                 **(
                     {"encryption_key_path": apply_changes_live["encryption_key_path"]}
                     if "encryption_key_path" in apply_changes_live
@@ -5196,11 +5282,12 @@ def _cmd_install_unlocked(
                 apply_changes_live.get("caddy_changed", False)
             ) or _web_bundle_changed(root, current_before, manifest)
             stage2_restart_attempted = True
-            _restart_stage2_services(
+            started_stage2_live = _restart_stage2_services(
                 restart_caddy=restart_caddy,
                 dry_run=False,
                 actions=actions,
             )
+            _set_stage2_start_pending(root, False)
         active_units = _list_active_recorder_units()
     except Exception as exc:
         rolled_back = False
@@ -5386,6 +5473,8 @@ def _cmd_install_unlocked(
         final_res["models"] = models_summary
         final_res["pruned_backups"] = pruned_backups
         final_res["skip_models"] = skip_models
+        if started_stage2_live:
+            final_res["started_stage2_units"] = started_stage2_live
         if warnings:
             final_res["warnings"] = warnings
         if "encryption_key_path" in apply_changes_live:
