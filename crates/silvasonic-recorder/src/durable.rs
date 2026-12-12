@@ -17,8 +17,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -1072,6 +1073,7 @@ pub fn rescue_orphans_for_run(
     active_run_id: Option<&str>,
     configured_segment_duration_s: Option<u32>,
 ) -> RescueReport {
+    let warn_gate = CacheAdviceWarningGate::new_const();
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
@@ -1081,7 +1083,9 @@ pub fn rescue_orphans_for_run(
         None,
         &open_file_reader,
         &crate::clock::is_clock_synced,
-        &fsync_path,
+        None,
+        &advise_dontneed_file,
+        &warn_gate,
     )
     .report
 }
@@ -1113,6 +1117,7 @@ pub fn rescue_orphans_for_active_runs_stoppable(
     configured_segment_duration_s: Option<u32>,
     stop: Option<&AtomicBool>,
 ) -> RescueOutcome {
+    let warn_gate = CacheAdviceWarningGate::new_const();
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
@@ -1122,7 +1127,9 @@ pub fn rescue_orphans_for_active_runs_stoppable(
         stop,
         &open_file_reader,
         &crate::clock::is_clock_synced,
-        &fsync_path,
+        None,
+        &advise_dontneed_file,
+        &warn_gate,
     )
 }
 
@@ -1136,6 +1143,29 @@ pub fn rescue_orphans_for_active_runs_with_failed(
     configured_segment_duration_s: Option<u32>,
     stop: Option<&AtomicBool>,
 ) -> RescueOutcome {
+    let warn_gate = CacheAdviceWarningGate::new_const();
+    rescue_orphans_for_active_runs_with_failed_and_gate(
+        workspace,
+        active_run_id,
+        active_runs,
+        failed_syncs,
+        configured_segment_duration_s,
+        stop,
+        &warn_gate,
+    )
+}
+
+/// Like [`rescue_orphans_for_active_runs_with_failed`], sharing `cache_advice_warned` with
+/// the run's live movers so `segment.cache_advice_failed` is emitted at most once per run.
+pub fn rescue_orphans_for_active_runs_with_failed_and_gate(
+    workspace: &Path,
+    active_run_id: Option<&str>,
+    active_runs: &ActiveRunSet,
+    failed_syncs: &FailedSyncSet,
+    configured_segment_duration_s: Option<u32>,
+    stop: Option<&AtomicBool>,
+    cache_advice_warned: &CacheAdviceWarningGate,
+) -> RescueOutcome {
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
@@ -1145,7 +1175,9 @@ pub fn rescue_orphans_for_active_runs_with_failed(
         stop,
         &open_file_reader,
         &crate::clock::is_clock_synced,
-        &fsync_path,
+        None,
+        &advise_dontneed_file,
+        cache_advice_warned,
     )
 }
 
@@ -1156,6 +1188,7 @@ pub fn rescue_orphans_with_sync_fn(
     configured_segment_duration_s: Option<u32>,
     sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
 ) -> RescueReport {
+    let warn_gate = CacheAdviceWarningGate::new_const();
     rescue_orphans_with_hooks(
         workspace,
         active_run_id,
@@ -1165,7 +1198,34 @@ pub fn rescue_orphans_with_sync_fn(
         None,
         &open_file_reader,
         &crate::clock::is_clock_synced,
-        sync_fn,
+        Some(sync_fn),
+        &advise_dontneed_file,
+        &warn_gate,
+    )
+    .report
+}
+
+/// Like [`rescue_orphans_for_run`], accepting an injected page-cache `advise_fn` and warning gate
+/// for deterministic fault testing (R1, R3).
+pub fn rescue_orphans_with_advise_fn(
+    workspace: &Path,
+    active_run_id: Option<&str>,
+    configured_segment_duration_s: Option<u32>,
+    advise_fn: &dyn Fn(&File) -> Result<(), i32>,
+    cache_advice_warned: &CacheAdviceWarningGate,
+) -> RescueReport {
+    rescue_orphans_with_hooks(
+        workspace,
+        active_run_id,
+        None,
+        None,
+        configured_segment_duration_s,
+        None,
+        &open_file_reader,
+        &crate::clock::is_clock_synced,
+        None,
+        advise_fn,
+        cache_advice_warned,
     )
     .report
 }
@@ -1176,6 +1236,7 @@ pub(crate) fn rescue_orphans_with_opener(
     configured_segment_duration_s: Option<u32>,
     open_reader: &ReaderOpener,
 ) -> RescueReport {
+    let warn_gate = CacheAdviceWarningGate::new_const();
     rescue_orphans_with_hooks(
         workspace,
         None,
@@ -1185,7 +1246,9 @@ pub(crate) fn rescue_orphans_with_opener(
         None,
         open_reader,
         &crate::clock::is_clock_synced,
-        &fsync_path,
+        None,
+        &advise_dontneed_file,
+        &warn_gate,
     )
     .report
 }
@@ -1198,6 +1261,8 @@ fn is_run_protected(
     active_run_id == Some(run_id) || active_runs.is_some_and(|set| set.contains(run_id))
 }
 
+type SyncHook<'a> = &'a dyn Fn(&Path, bool) -> Result<(), String>;
+
 #[allow(clippy::too_many_arguments)]
 fn rescue_orphans_with_hooks(
     workspace: &Path,
@@ -1208,7 +1273,9 @@ fn rescue_orphans_with_hooks(
     stop: Option<&AtomicBool>,
     open_reader: &ReaderOpener,
     host_clock_synced: &dyn Fn() -> bool,
-    sync_fn: &dyn Fn(&Path, bool) -> Result<(), String>,
+    sync_fn: Option<SyncHook<'_>>,
+    advise_fn: &dyn Fn(&File) -> Result<(), i32>,
+    cache_advice_warned: &CacheAdviceWarningGate,
 ) -> RescueOutcome {
     let mut outcome = RescueOutcome::default();
     let report = &mut outcome.report;
@@ -1223,6 +1290,18 @@ fn rescue_orphans_with_hooks(
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             break;
         }
+        let stream_sync = |p: &Path, is_dir: bool| -> Result<(), String> {
+            if let Some(custom) = sync_fn {
+                custom(p, is_dir)
+            } else {
+                let fname = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                fsync_path_with_advice(p, is_dir, stream, &fname, advise_fn, cache_advice_warned)
+            }
+        };
+        let sync_fn: &dyn Fn(&Path, bool) -> Result<(), String> = &stream_sync;
         let buf_dir = workspace.join(".buffer").join(stream);
         let data_dir = workspace.join("data").join(stream);
         let Ok(entries) = fs::read_dir(&buf_dir) else {
@@ -1653,7 +1732,104 @@ fn maybe_test_block_sync(path: &Path, directory: bool) {
     }
 }
 
-pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
+/// Run-scoped deduplication gate for `segment.cache_advice_failed` warnings (R1).
+///
+/// A failed `posix_fadvise(POSIX_FADV_DONTNEED)` is never an error of the segment:
+/// emit one warning event per run (carrying the errno), then silence.
+#[derive(Debug, Default)]
+pub struct CacheAdviceWarningGate {
+    warned: AtomicBool,
+    warnings_emitted: AtomicU64,
+}
+
+impl CacheAdviceWarningGate {
+    pub const fn new_const() -> Self {
+        Self {
+            warned: AtomicBool::new(false),
+            warnings_emitted: AtomicU64::new(0),
+        }
+    }
+
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Emit `segment.cache_advice_failed` at most once for this gate. Returns `true`
+    /// iff this call emitted the warning.
+    pub fn warn_once(&self, stream: &str, filename: &str, errno: i32) -> bool {
+        if !self.warned.swap(true, Ordering::AcqRel) {
+            self.warnings_emitted.fetch_add(1, Ordering::AcqRel);
+            logging::warning(
+                "segment.cache_advice_failed",
+                &[
+                    ("stream", json!(stream)),
+                    ("filename", json!(filename)),
+                    ("errno", json!(errno)),
+                    (
+                        "error",
+                        json!(std::io::Error::from_raw_os_error(errno).to_string()),
+                    ),
+                ],
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of `segment.cache_advice_failed` warnings emitted through this gate (0 or 1).
+    pub fn warnings_emitted(&self) -> u64 {
+        self.warnings_emitted.load(Ordering::Acquire)
+    }
+}
+
+static DEFAULT_CACHE_ADVICE_WARNED: CacheAdviceWarningGate = CacheAdviceWarningGate::new_const();
+
+/// Injectable page-cache advice hook `(synced_file) -> Result<(), i32>` returning `Err(errno)`
+/// on failure (R3).
+pub type AdviseFn = Arc<dyn Fn(&File) -> Result<(), i32> + Send + Sync>;
+
+/// Test-only cache-advice fault seam (R3): when `SILVASONIC_RECORDER_TEST_FADVISE_ERRNO`
+/// holds a positive integer errno (e.g. `22` for `EINVAL`), [`advise_dontneed_file`] returns
+/// `Err(errno)` without calling `posix_fadvise(2)`. Zero-cost when unset in production.
+fn maybe_test_fadvise_errno() -> Option<i32> {
+    let raw = std::env::var_os("SILVASONIC_RECORDER_TEST_FADVISE_ERRNO")?;
+    raw.to_str()?.trim().parse::<i32>().ok().filter(|&n| n > 0)
+}
+
+/// Advise the kernel that the synced pages of `file` will not be read again
+/// (`POSIX_FADV_DONTNEED`).
+///
+/// `posix_fadvise(2)` returns `0` on success and a positive error number directly on failure
+/// (it does not set `errno`).
+pub fn advise_dontneed_file(file: &File) -> Result<(), i32> {
+    if let Some(errno) = maybe_test_fadvise_errno() {
+        return Err(errno);
+    }
+    // SAFETY: `file.as_raw_fd()` is a valid open regular-file descriptor owned by `file`
+    // for the duration of this syscall; `offset = 0` and `len = 0` advise the whole file.
+    let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Sync a file or directory to disk and, for regular segment files (`directory == false`),
+/// advise the kernel on the **same synced file descriptor** to drop its page cache before
+/// promotion (R1).
+///
+/// Order: `file.sync_all()` MUST return `Ok(())` before `advise_fn` runs. A failed advice
+/// is never an error of the segment: it warns once via `warn_gate` and returns `Ok(())`.
+pub fn fsync_path_with_advice(
+    path: &Path,
+    directory: bool,
+    stream: &str,
+    filename: &str,
+    advise_fn: &dyn Fn(&File) -> Result<(), i32>,
+    warn_gate: &CacheAdviceWarningGate,
+) -> Result<(), String> {
     maybe_test_block_sync(path, directory);
     let file = File::open(path).map_err(|e| {
         let kind = if directory { "dir" } else { "file" };
@@ -1662,7 +1838,28 @@ pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
     file.sync_all().map_err(|e| {
         let kind = if directory { "dir" } else { "file" };
         format!("fsync {kind} {}: {e}", path.display())
-    })
+    })?;
+    if !directory {
+        if let Err(errno) = advise_fn(&file) {
+            warn_gate.warn_once(stream, filename, errno);
+        }
+    }
+    Ok(())
+}
+
+pub fn fsync_path(path: &Path, directory: bool) -> Result<(), String> {
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    fsync_path_with_advice(
+        path,
+        directory,
+        "segment",
+        &filename,
+        &advise_dontneed_file,
+        &DEFAULT_CACHE_ADVICE_WARNED,
+    )
 }
 
 /// Injectable `fsync` hook `(path, is_directory) -> Result<(), String>`.
@@ -1762,7 +1959,9 @@ struct MoverState {
 
 struct MoverShared {
     stream_name: String,
-    sync_fn: SyncFn,
+    sync_fn: Option<SyncFn>,
+    advise_fn: AdviseFn,
+    cache_advice_warned: Arc<CacheAdviceWarningGate>,
     rename_fn: RenameFn,
     on_event: Option<MoverCallback>,
     state: Mutex<MoverState>,
@@ -1779,7 +1978,8 @@ fn default_rename(src: &Path, dst: &Path) -> std::io::Result<()> {
 ///
 /// Guarantees:
 /// - A file is renamed into `data/<stream>/` ONLY after `fsync(src)` returned `Ok(())`;
-///   then `fsync(data_dir)` runs.
+///   on the same synced file descriptor `posix_fadvise(POSIX_FADV_DONTNEED)` drops the
+///   segment's page cache before rename, and then `fsync(data_dir)` runs.
 /// - `enqueue()` never blocks waiting for disk sync (returns immediately to the writer).
 /// - The queue has no cap and drops nothing; segments are promoted strictly in order.
 /// - A failed `fsync` leaves the file in `.buffer/`, logs once, increments `failed_syncs`,
@@ -1791,11 +1991,30 @@ pub struct DurableMover {
 
 impl DurableMover {
     pub fn new(stream_name: impl Into<String>) -> Self {
-        Self::with_hooks(stream_name, Arc::new(fsync_path), None, None)
+        Self::try_with_all_hooks(stream_name, None, None, None, None, None, false)
+            .expect("failed to spawn durable mover thread")
     }
 
     pub fn with_sync_fn(stream_name: impl Into<String>, sync_fn: SyncFn) -> Self {
         Self::with_hooks(stream_name, sync_fn, None, None)
+    }
+
+    pub fn with_advise_fn(
+        stream_name: impl Into<String>,
+        advise_fn: AdviseFn,
+        cache_advice_warned: Arc<CacheAdviceWarningGate>,
+        on_event: Option<MoverCallback>,
+    ) -> Self {
+        Self::try_with_all_hooks(
+            stream_name,
+            None,
+            Some(advise_fn),
+            None,
+            on_event,
+            Some(cache_advice_warned),
+            false,
+        )
+        .expect("failed to spawn durable mover thread")
     }
 
     pub fn with_hooks(
@@ -1825,10 +2044,37 @@ impl DurableMover {
         on_event: Option<MoverCallback>,
         fail_spawn: bool,
     ) -> std::io::Result<Self> {
+        Self::try_with_all_hooks(
+            stream_name,
+            Some(sync_fn),
+            None,
+            rename_fn,
+            on_event,
+            None,
+            fail_spawn,
+        )
+    }
+
+    /// Full constructor allowing optional overrides for `sync_fn`, `advise_fn`, `rename_fn`,
+    /// `on_event`, and a shared `cache_advice_warned` gate (R1, R3, F8).
+    ///
+    /// When `sync_fn` is `None`, the mover uses [`fsync_path_with_advice`] so `advise_fn`
+    /// runs directly on the synced file descriptor immediately after `file.sync_all()`.
+    pub fn try_with_all_hooks(
+        stream_name: impl Into<String>,
+        sync_fn: Option<SyncFn>,
+        advise_fn: Option<AdviseFn>,
+        rename_fn: Option<RenameFn>,
+        on_event: Option<MoverCallback>,
+        cache_advice_warned: Option<Arc<CacheAdviceWarningGate>>,
+        fail_spawn: bool,
+    ) -> std::io::Result<Self> {
         let name = stream_name.into();
         let shared = Arc::new(MoverShared {
             stream_name: name.clone(),
             sync_fn,
+            advise_fn: advise_fn.unwrap_or_else(|| Arc::new(advise_dontneed_file)),
+            cache_advice_warned: cache_advice_warned.unwrap_or_default(),
             rename_fn: rename_fn.unwrap_or_else(|| Arc::new(default_rename)),
             on_event,
             state: Mutex::new(MoverState {
@@ -2052,8 +2298,20 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
     let started = Instant::now();
     let dst = req.data_dir.join(&req.final_name);
 
-    // Step 1 (R1): fsync file in `.buffer/` BEFORE renaming into `data/`.
-    if let Err(err) = (shared.sync_fn)(&req.src, false) {
+    // Step 1 (R1): fsync file in `.buffer/` BEFORE renaming into `data/`, then advise
+    // `POSIX_FADV_DONTNEED` on the same synced file descriptor before releasing it.
+    let sync_file_res = match shared.sync_fn {
+        Some(ref f) => f(&req.src, false),
+        None => fsync_path_with_advice(
+            &req.src,
+            false,
+            &shared.stream_name,
+            &req.final_name,
+            &*shared.advise_fn,
+            &shared.cache_advice_warned,
+        ),
+    };
+    if let Err(err) = sync_file_res {
         {
             let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             g.failed_syncs = g.failed_syncs.saturating_add(1);
@@ -2095,7 +2353,18 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
     }
 
     // Step 3 (R1): fsync destination directory `data/<stream>/`.
-    if let Err(err) = (shared.sync_fn)(&req.data_dir, true) {
+    let sync_dir_res = match shared.sync_fn {
+        Some(ref f) => f(&req.data_dir, true),
+        None => fsync_path_with_advice(
+            &req.data_dir,
+            true,
+            &shared.stream_name,
+            &req.final_name,
+            &*shared.advise_fn,
+            &shared.cache_advice_warned,
+        ),
+    };
+    if let Err(err) = sync_dir_res {
         {
             let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             g.failed_syncs = g.failed_syncs.saturating_add(1);
@@ -2699,6 +2968,7 @@ mod tests {
         enc_u.write_interleaved(&vec![200i32; 48_000]).unwrap();
         enc_u.finish().unwrap();
 
+        let warn_gate = CacheAdviceWarningGate::new_const();
         rescue_orphans_with_hooks(
             tmp.path(),
             None,
@@ -2708,7 +2978,9 @@ mod tests {
             None,
             &open_file_reader,
             &simulated_synced_host,
-            &fsync_path,
+            None,
+            &advise_dontneed_file,
+            &warn_gate,
         );
 
         let mut promoted: Vec<String> = fs::read_dir(&data_raw)
@@ -2754,6 +3026,7 @@ mod tests {
         enc_s.finish().unwrap();
 
         let simulated_unsynced_host = || false;
+        let warn_gate2 = CacheAdviceWarningGate::new_const();
         rescue_orphans_with_hooks(
             tmp2.path(),
             None,
@@ -2763,7 +3036,9 @@ mod tests {
             None,
             &open_file_reader,
             &simulated_unsynced_host,
-            &fsync_path,
+            None,
+            &advise_dontneed_file,
+            &warn_gate2,
         );
         let promoted2: Vec<String> = fs::read_dir(tmp2.path().join("data/raw"))
             .unwrap()
@@ -3225,6 +3500,7 @@ mod tests {
             let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
             let orig = make_unfinished_orphan(&part);
 
+            let warn_gate = CacheAdviceWarningGate::new_const();
             let report = rescue_orphans_with_hooks(
                 tmp.path(),
                 None,
@@ -3234,13 +3510,15 @@ mod tests {
                 None,
                 &open_file_reader,
                 &|| true,
-                &|_p, is_dir| {
+                Some(&|_p, is_dir| {
                     if !is_dir {
                         Err("injected file fsync EIO".to_string())
                     } else {
                         Ok(())
                     }
-                },
+                }),
+                &advise_dontneed_file,
+                &warn_gate,
             )
             .report;
             assert_eq!(
@@ -3269,6 +3547,7 @@ mod tests {
             let part = tmp.path().join(".buffer/raw/1a2b3c4d_00000000.part.flac");
             let orig = make_unfinished_orphan(&part);
 
+            let warn_gate = CacheAdviceWarningGate::new_const();
             let report = rescue_orphans_with_hooks(
                 tmp.path(),
                 None,
@@ -3278,13 +3557,15 @@ mod tests {
                 None,
                 &open_file_reader,
                 &|| true,
-                &|_p, is_dir| {
+                Some(&|_p, is_dir| {
                     if is_dir {
                         Err("injected dir fsync EIO".to_string())
                     } else {
                         Ok(())
                     }
-                },
+                }),
+                &advise_dontneed_file,
+                &warn_gate,
             )
             .report;
             assert_eq!(
@@ -3671,6 +3952,7 @@ mod tests {
 
         let failed_syncs = FailedSyncSet::new();
         let active_runs = ActiveRunSet::new();
+        let warn_gate = CacheAdviceWarningGate::new_const();
         let out1 = rescue_orphans_with_hooks(
             tmp.path(),
             Some("f1999999"),
@@ -3680,7 +3962,7 @@ mod tests {
             None,
             &open_file_reader,
             &crate::clock::is_clock_synced,
-            &|p, is_dir| {
+            Some(&|p, is_dir| {
                 if !is_dir && p.to_string_lossy().contains("f1000001") {
                     return Err("injected rescue file fsync EIO".to_string());
                 }
@@ -3688,7 +3970,9 @@ mod tests {
                     return Err("injected rescue dir fsync EIO".to_string());
                 }
                 Ok(())
-            },
+            }),
+            &advise_dontneed_file,
+            &warn_gate,
         );
         assert_eq!(out1.report.rescue_io_errors, 2);
         assert_eq!(
@@ -3715,6 +3999,7 @@ mod tests {
         // Second rescue pass in the SAME process with healthy storage must NOT sync or promote either file.
         let synced_second: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
         let synced_cb = Arc::clone(&synced_second);
+        let warn_gate2 = CacheAdviceWarningGate::new_const();
         let out2 = rescue_orphans_with_hooks(
             tmp.path(),
             Some("f1999998"),
@@ -3724,10 +4009,12 @@ mod tests {
             None,
             &open_file_reader,
             &crate::clock::is_clock_synced,
-            &|p, _is_dir| {
+            Some(&|p, _is_dir| {
                 synced_cb.lock().unwrap().push(p.to_path_buf());
                 Ok(())
-            },
+            }),
+            &advise_dontneed_file,
+            &warn_gate2,
         );
         assert_eq!(out2.report.rescue_io_errors, 0);
         assert_eq!(out2.report.failed_syncs, 0);
@@ -3738,5 +4025,231 @@ mod tests {
         );
         assert!(p_file_fail.is_file());
         assert!(p_dir_fail.is_file());
+    }
+
+    #[test]
+    fn r3_durable_mover_injected_advice_failure_warns_once_and_promotes_three_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_dir = tmp.path().join(".buffer/raw");
+        let data_dir = tmp.path().join("data/raw");
+
+        let advise_calls = Arc::new(AtomicUsize::new(0));
+        let advise_cb = Arc::clone(&advise_calls);
+        let warn_gate = CacheAdviceWarningGate::new();
+        let events: Arc<Mutex<Vec<MoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+
+        let mut mover = DurableMover::with_advise_fn(
+            "raw",
+            Arc::new(move |_file| {
+                advise_cb.fetch_add(1, Ordering::SeqCst);
+                Err(libc::EINVAL)
+            }),
+            Arc::clone(&warn_gate),
+            Some(Arc::new(move |ev| events_cb.lock().unwrap().push(ev))),
+        );
+
+        for seq in 0u64..3 {
+            let src = buf_dir.join(format!("aa330001_{seq:08}.part.flac"));
+            let payload = format!("segment-payload-{seq}");
+            fs::write(&src, payload.as_bytes()).unwrap();
+            let final_name = format!("2026-12-12T10-00-0{seq}Z_1s_aa330001_{seq:08}.flac");
+            mover.enqueue(PromoteRequest {
+                src,
+                data_dir: data_dir.clone(),
+                final_name,
+                size_bytes: payload.len() as u64,
+                seq,
+            });
+        }
+        assert!(mover.finish_and_wait_until(Instant::now() + Duration::from_secs(5)));
+
+        assert_eq!(
+            advise_calls.load(Ordering::SeqCst),
+            3,
+            "advise hook must run once per synced segment file (not on directories)"
+        );
+        assert_eq!(
+            warn_gate.warnings_emitted(),
+            1,
+            "R1/R3: failed cache advice must emit exactly one warning per run"
+        );
+        assert_eq!(
+            mover.failed_syncs(),
+            0,
+            "R1/R3: failed cache advice must never increment failed_syncs"
+        );
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded
+            .iter()
+            .all(|ev| matches!(ev, MoverEvent::Promoted { .. })));
+        assert_eq!(fs::read_dir(&data_dir).unwrap().flatten().count(), 3);
+        assert!(fs::read_dir(&buf_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn r1_advise_uses_same_synced_inode_and_never_runs_on_dir_or_failed_open() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let seg = tmp.path().join("seg.part.flac");
+        fs::write(&seg, b"payload-for-inode-check").unwrap();
+        let expected_ino = fs::metadata(&seg).unwrap().ino();
+
+        let seen_inos: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen_inos);
+        let gate = CacheAdviceWarningGate::new_const();
+
+        // File sync: advise receives the exact synced File descriptor matching `seg`'s inode.
+        fsync_path_with_advice(
+            &seg,
+            false,
+            "raw",
+            "seg.flac",
+            &|f| {
+                seen_cb.lock().unwrap().push(f.metadata().unwrap().ino());
+                Ok(())
+            },
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(*seen_inos.lock().unwrap(), vec![expected_ino]);
+        assert_eq!(gate.warnings_emitted(), 0);
+
+        // Directory sync: advise must NOT be called.
+        fsync_path_with_advice(
+            tmp.path(),
+            true,
+            "raw",
+            "seg.flac",
+            &|_f| {
+                seen_cb.lock().unwrap().push(0);
+                Ok(())
+            },
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(*seen_inos.lock().unwrap(), vec![expected_ino]);
+
+        // Failed open/sync: advise must NOT be called.
+        let missing = tmp.path().join("does-not-exist.flac");
+        let err = fsync_path_with_advice(
+            &missing,
+            false,
+            "raw",
+            "missing.flac",
+            &|_f| {
+                seen_cb.lock().unwrap().push(999);
+                Err(libc::EIO)
+            },
+            &gate,
+        );
+        assert!(err.is_err());
+        assert_eq!(*seen_inos.lock().unwrap(), vec![expected_ino]);
+        assert_eq!(gate.warnings_emitted(), 0);
+    }
+
+    #[test]
+    fn r3_rescue_injected_advice_failure_warns_once_and_promotes_valid_reencoded_and_wav() {
+        use crate::ffi_flac::FlacEncoder;
+
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_raw = tmp.path().join(".buffer/raw");
+        let data_raw = tmp.path().join("data/raw");
+
+        let sr = 48_000u32;
+        let frames = 16_384u64;
+        let samples: Vec<i32> = (0..frames)
+            .map(|i| ((i % 251) as i32) * 37 - 4000)
+            .collect();
+
+        // 1. Already-valid FLAC orphan
+        let valid_part = buf_raw.join("cc330001_00000000.part.flac");
+        {
+            let mut enc = FlacEncoder::create(
+                &valid_part,
+                sr,
+                1,
+                16,
+                5,
+                frames,
+                &[
+                    ("SILVASONIC_RUN_ID", "cc330001"),
+                    ("SILVASONIC_SEQ", "0"),
+                    ("SILVASONIC_STARTED_AT", "2026-12-12T10:00:00.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&samples).unwrap();
+            enc.finish().unwrap();
+        }
+
+        // 2. Unfinished FLAC orphan (must re-encode)
+        let reenc_part = buf_raw.join("cc330001_00000001.part.flac");
+        {
+            let mut enc = FlacEncoder::create(
+                &reenc_part,
+                sr,
+                1,
+                16,
+                5,
+                frames,
+                &[
+                    ("SILVASONIC_RUN_ID", "cc330001"),
+                    ("SILVASONIC_SEQ", "1"),
+                    ("SILVASONIC_STARTED_AT", "2026-12-12T10:00:01.000000Z"),
+                    ("SILVASONIC_CLOCK_SYNCED", "true"),
+                ],
+            )
+            .unwrap();
+            enc.write_interleaved(&samples).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut partial = fs::read(&reenc_part).unwrap();
+        partial[26..42].fill(0);
+        partial.truncate(partial.len() * 3 / 4 + 5);
+        fs::write(&reenc_part, &partial).unwrap();
+
+        // 3. Unfinalized WAV orphan
+        let wav_part = buf_raw.join("cc330001_00000002.part.wav");
+        {
+            let mut w =
+                crate::wav::WavWriter::create(&wav_part, sr, 1, crate::config::SampleFormat::S16LE)
+                    .unwrap();
+            w.write_interleaved(&samples).unwrap();
+        }
+
+        let advise_calls = Arc::new(AtomicUsize::new(0));
+        let advise_cb = Arc::clone(&advise_calls);
+        let warn_gate = CacheAdviceWarningGate::new_const();
+        let report = rescue_orphans_with_advise_fn(
+            tmp.path(),
+            Some("dd330001"),
+            Some(1),
+            &|_f| {
+                advise_cb.fetch_add(1, Ordering::SeqCst);
+                Err(libc::EINVAL)
+            },
+            &warn_gate,
+        );
+
+        assert_eq!(report.rescue_io_errors, 0);
+        assert_eq!(report.failed_syncs, 0);
+        assert_eq!(
+            advise_calls.load(Ordering::SeqCst),
+            3,
+            "all 3 rescued segments (valid FLAC, re-encoded FLAC, WAV) must run cache advice"
+        );
+        assert_eq!(
+            warn_gate.warnings_emitted(),
+            1,
+            "R1/R3: failed cache advice across 3 rescued segments must warn exactly once"
+        );
+        assert_eq!(fs::read_dir(&data_raw).unwrap().flatten().count(), 3);
+        assert!(fs::read_dir(&buf_raw).unwrap().next().is_none());
     }
 }

@@ -20,8 +20,8 @@ use crate::contracts::{
 };
 use crate::dsp::{select_channels, ProcessedDsp};
 use crate::durable::{
-    build_segment_filename, fsync_path, generate_run_id, set_target_xattr, ActiveRunGuard,
-    ActiveRunSet, DurableMover, FailedSyncSet, MoverCallback, MoverEvent, MoverHandle,
+    build_segment_filename, generate_run_id, set_target_xattr, ActiveRunGuard, ActiveRunSet,
+    CacheAdviceWarningGate, DurableMover, FailedSyncSet, MoverCallback, MoverEvent, MoverHandle,
     PromoteRequest, RenameFn, SyncFn,
 };
 use crate::ffi_flac::FlacEncoder;
@@ -808,6 +808,7 @@ impl SegmentJournalAccumulator {
 pub(crate) struct WorkspaceMovers {
     active_runs: Arc<ActiveRunSet>,
     failed_syncs: Arc<FailedSyncSet>,
+    cache_advice_warned: Arc<CacheAdviceWarningGate>,
     raw_mover: Option<DurableMover>,
     proc_mover: Option<DurableMover>,
     journal_writer: JournalWriter,
@@ -827,10 +828,14 @@ pub(crate) struct SessionMoverHandles {
 }
 
 impl WorkspaceMovers {
-    pub(crate) fn try_new(failed_syncs: Arc<FailedSyncSet>) -> std::io::Result<Self> {
+    pub(crate) fn try_new(
+        failed_syncs: Arc<FailedSyncSet>,
+        cache_advice_warned: Arc<CacheAdviceWarningGate>,
+    ) -> std::io::Result<Self> {
         Ok(Self {
             active_runs: ActiveRunSet::new(),
             failed_syncs,
+            cache_advice_warned,
             raw_mover: None,
             proc_mover: None,
             journal_writer: JournalWriter::try_new()?,
@@ -846,15 +851,18 @@ impl WorkspaceMovers {
         &mut self,
         raw_enabled: bool,
         processed_enabled: bool,
-        sync_fn: SyncFn,
+        sync_fn: Option<SyncFn>,
     ) -> std::io::Result<(SessionMoverHandles, SessionFatalSlot)> {
         let raw_mover = if raw_enabled {
             if self.raw_mover.is_none() {
-                self.raw_mover = Some(DurableMover::try_with_hooks(
+                self.raw_mover = Some(DurableMover::try_with_all_hooks(
                     "raw",
-                    Arc::clone(&sync_fn),
+                    sync_fn.clone(),
                     None,
                     None,
+                    None,
+                    Some(Arc::clone(&self.cache_advice_warned)),
+                    false,
                 )?);
             }
             self.raw_mover.as_ref().map(DurableMover::handle)
@@ -863,11 +871,14 @@ impl WorkspaceMovers {
         };
         let proc_mover = if processed_enabled {
             if self.proc_mover.is_none() {
-                self.proc_mover = Some(DurableMover::try_with_hooks(
+                self.proc_mover = Some(DurableMover::try_with_all_hooks(
                     "processed",
                     sync_fn,
                     None,
                     None,
+                    None,
+                    Some(Arc::clone(&self.cache_advice_warned)),
+                    false,
                 )?);
             }
             self.proc_mover.as_ref().map(DurableMover::handle)
@@ -1031,7 +1042,8 @@ impl StreamWriter {
         registry: Arc<Mutex<SegmentMetaRegistry>>,
         inject_write_delay_ms: u64,
         injected_fault: Option<WriterFaultKind>,
-        sync_fn: SyncFn,
+        sync_fn: Option<SyncFn>,
+        cache_advice_warned: Arc<CacheAdviceWarningGate>,
         shared_mover: Option<(MoverHandle, Arc<ActiveRunSet>)>,
         failed_syncs: Option<Arc<FailedSyncSet>>,
         stats: Arc<RecordingStats>,
@@ -1133,11 +1145,13 @@ impl StreamWriter {
             }
         } else {
             StreamMover::Owned(
-                DurableMover::try_with_hooks_spawn_fault(
+                DurableMover::try_with_all_hooks(
                     stream_name,
                     sync_fn,
+                    None,
                     rename_fn,
                     Some(on_complete),
+                    Some(cache_advice_warned),
                     fail_spawn,
                 )
                 .map_err(|e| {
@@ -1632,7 +1646,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
     shared_exit_deadline: Option<Arc<Mutex<Option<Instant>>>>,
 ) -> PipelineOutcome {
     let run_id = run_id_override.unwrap_or_else(generate_run_id);
-    let sync_fn = sync_fn_override.unwrap_or_else(|| Arc::new(fsync_path));
+    let sync_fn = sync_fn_override;
     let run_stop = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(CaptureCounters::default());
     let written_frames = Arc::new(AtomicU64::new(0));
@@ -1724,7 +1738,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
     let writer_drain_deadline = Arc::clone(&drain_deadline);
     let writer_exit = Arc::clone(&exit_notify);
     let writer_run_stop = Arc::clone(&run_stop);
-    let writer_sync_fn = Arc::clone(&sync_fn);
+    let writer_sync_fn = sync_fn;
     let supervisor_counts = journal_counts.clone();
     let writer_handle = match thread::Builder::new()
         .name("silva-writer".to_string())
@@ -2181,7 +2195,7 @@ fn run_writer_loop(
         fault,
         true,
         None,
-        Arc::new(fsync_path),
+        None,
         run_stop,
         exit_notify,
         Arc::new(AtomicU64::new(0)),
@@ -2202,7 +2216,7 @@ fn run_writer_loop_with_opts(
     fault: Option<PipelineFault>,
     check_inter_run_gap: bool,
     journal_counts: Option<Arc<JournalOpenCounts>>,
-    sync_fn: SyncFn,
+    sync_fn: Option<SyncFn>,
     run_stop: Arc<AtomicBool>,
     exit_notify: Arc<(Mutex<ThreadExitState>, Condvar)>,
     written_frames: Arc<AtomicU64>,
@@ -2268,6 +2282,7 @@ fn run_writer_loop_with_opts(
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);
     let proc_fault = fault.filter(|f| f.stream == "processed").map(|f| f.kind);
+    let session_cache_advice_warned = CacheAdviceWarningGate::new();
 
     let mut raw_writer = if cfg.raw_enabled {
         Some(StreamWriter::new(
@@ -2283,7 +2298,8 @@ fn run_writer_loop_with_opts(
             Arc::clone(&registry),
             cfg.inject_write_delay_ms,
             raw_fault,
-            Arc::clone(&sync_fn),
+            sync_fn.clone(),
+            Arc::clone(&session_cache_advice_warned),
             raw_shared,
             failed_syncs.clone(),
             Arc::clone(stats),
@@ -2326,6 +2342,7 @@ fn run_writer_loop_with_opts(
             0,
             proc_fault,
             sync_fn,
+            session_cache_advice_warned,
             proc_shared,
             failed_syncs,
             Arc::clone(stats),
@@ -2693,7 +2710,7 @@ fn run_writer_loop_with_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::durable::init_workspace;
+    use crate::durable::{fsync_path, init_workspace};
 
     #[test]
     fn meta_registry_reanchors_on_ntp_sync_and_keeps_streams_identical() {
@@ -3622,7 +3639,8 @@ mod tests {
             registry,
             0,
             None,
-            sync_fn,
+            Some(sync_fn),
+            CacheAdviceWarningGate::new(),
             None,
             None,
             Arc::clone(&stats),

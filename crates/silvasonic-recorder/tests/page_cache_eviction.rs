@@ -64,11 +64,9 @@ fn is_memory_backed_fs(path: &Path) -> Result<bool, String> {
     }
     // SAFETY: `statfs(2)` returned 0 and initialized `stat`.
     let stat = unsafe { stat.assume_init() };
-    let fs_type = stat.f_type as i64;
-    let tmpfs_magic = libc::TMPFS_MAGIC as i64;
     // Linux `<linux/magic.h>` RAMFS_MAGIC (not re-exported by `libc` 0.2).
-    const RAMFS_MAGIC: i64 = 0x8584_58f6;
-    Ok(fs_type == tmpfs_magic || fs_type == RAMFS_MAGIC)
+    const RAMFS_MAGIC: libc::c_long = 0x8584_58f6;
+    Ok(stat.f_type == libc::TMPFS_MAGIC || stat.f_type == RAMFS_MAGIC)
 }
 
 /// Create a temporary directory strictly below `CARGO_TARGET_TMPDIR` (never `/tmp`),
