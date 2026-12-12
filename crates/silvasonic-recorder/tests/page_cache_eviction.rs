@@ -293,8 +293,8 @@ fn r2_live_pipeline_evicts_page_cache_for_raw_and_processed_segments() {
     // and drop to 0 pages once `fsync_path` runs.
     let ws_ctrl = tmp.path().join("ws-live-control");
     init_workspace(&ws_ctrl).expect("init control workspace");
-    let before_counts: Arc<Mutex<Vec<(String, Result<(usize, usize), String>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type PreAdviceCounts = Arc<Mutex<Vec<(String, Result<(usize, usize), String>)>>>;
+    let before_counts: PreAdviceCounts = Arc::new(Mutex::new(Vec::new()));
     let before_cb = Arc::clone(&before_counts);
     let sync_hook: SyncFn = Arc::new(move |path: &Path, is_dir: bool| {
         if !is_dir {

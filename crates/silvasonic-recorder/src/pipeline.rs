@@ -808,7 +808,6 @@ impl SegmentJournalAccumulator {
 pub(crate) struct WorkspaceMovers {
     active_runs: Arc<ActiveRunSet>,
     failed_syncs: Arc<FailedSyncSet>,
-    cache_advice_warned: Arc<CacheAdviceWarningGate>,
     raw_mover: Option<DurableMover>,
     proc_mover: Option<DurableMover>,
     journal_writer: JournalWriter,
@@ -824,18 +823,15 @@ pub(crate) struct SessionMoverHandles {
     journal_writer: JournalWriterHandle,
     active_runs: Arc<ActiveRunSet>,
     failed_syncs: Arc<FailedSyncSet>,
+    cache_advice_warned: Arc<CacheAdviceWarningGate>,
     session_fatal_slot: SessionFatalSlot,
 }
 
 impl WorkspaceMovers {
-    pub(crate) fn try_new(
-        failed_syncs: Arc<FailedSyncSet>,
-        cache_advice_warned: Arc<CacheAdviceWarningGate>,
-    ) -> std::io::Result<Self> {
+    pub(crate) fn try_new(failed_syncs: Arc<FailedSyncSet>) -> std::io::Result<Self> {
         Ok(Self {
             active_runs: ActiveRunSet::new(),
             failed_syncs,
-            cache_advice_warned,
             raw_mover: None,
             proc_mover: None,
             journal_writer: JournalWriter::try_new()?,
@@ -852,6 +848,7 @@ impl WorkspaceMovers {
         raw_enabled: bool,
         processed_enabled: bool,
         sync_fn: Option<SyncFn>,
+        cache_advice_warned: Arc<CacheAdviceWarningGate>,
     ) -> std::io::Result<(SessionMoverHandles, SessionFatalSlot)> {
         let raw_mover = if raw_enabled {
             if self.raw_mover.is_none() {
@@ -861,7 +858,7 @@ impl WorkspaceMovers {
                     None,
                     None,
                     None,
-                    Some(Arc::clone(&self.cache_advice_warned)),
+                    None,
                     false,
                 )?);
             }
@@ -877,7 +874,7 @@ impl WorkspaceMovers {
                     None,
                     None,
                     None,
-                    Some(Arc::clone(&self.cache_advice_warned)),
+                    None,
                     false,
                 )?);
             }
@@ -893,6 +890,7 @@ impl WorkspaceMovers {
                 journal_writer: self.journal_writer.handle(),
                 active_runs: Arc::clone(&self.active_runs),
                 failed_syncs: Arc::clone(&self.failed_syncs),
+                cache_advice_warned,
                 session_fatal_slot: Arc::clone(&slot),
             },
             slot,
@@ -966,6 +964,7 @@ enum StreamMover {
         handle: MoverHandle,
         on_complete: MoverCallback,
         active_runs: Arc<ActiveRunSet>,
+        cache_advice_warned: Arc<CacheAdviceWarningGate>,
     },
 }
 
@@ -977,9 +976,15 @@ impl StreamMover {
                 handle,
                 on_complete,
                 active_runs,
+                cache_advice_warned,
             } => {
                 let guard = active_runs.acquire(run_id);
-                handle.enqueue_with_callback(req, Some(Arc::clone(on_complete)), Some(guard));
+                handle.enqueue_with_callback_and_gate(
+                    req,
+                    Some(Arc::clone(on_complete)),
+                    Some(guard),
+                    Some(Arc::clone(cache_advice_warned)),
+                );
             }
         }
     }
@@ -1142,6 +1147,7 @@ impl StreamWriter {
                 handle,
                 on_complete,
                 active_runs,
+                cache_advice_warned,
             }
         } else {
             StreamMover::Owned(
@@ -2241,6 +2247,7 @@ fn run_writer_loop_with_opts(
         proc_shared,
         acc_active_runs,
         failed_syncs,
+        session_cache_advice_warned,
         _session_run_guard,
     ) = if let Some(handles) = shared_movers {
         *handles
@@ -2261,6 +2268,7 @@ fn run_writer_loop_with_opts(
             proc_s,
             Some(handles.active_runs),
             Some(handles.failed_syncs),
+            handles.cache_advice_warned,
             Some(guard),
         )
     } else {
@@ -2268,7 +2276,16 @@ fn run_writer_loop_with_opts(
             WriterError::internal(format!("failed to spawn journal writer thread: {e}"))
         })?;
         let handle = jw.handle();
-        (Some(jw), handle, None, None, None, None, None)
+        (
+            Some(jw),
+            handle,
+            None,
+            None,
+            None,
+            None,
+            CacheAdviceWarningGate::for_run(&run_id),
+            None,
+        )
     };
     let journal_acc = Arc::new(Mutex::new(SegmentJournalAccumulator::new(
         cfg.workspace.clone(),
@@ -2282,7 +2299,6 @@ fn run_writer_loop_with_opts(
 
     let raw_fault = fault.filter(|f| f.stream == "raw").map(|f| f.kind);
     let proc_fault = fault.filter(|f| f.stream == "processed").map(|f| f.kind);
-    let session_cache_advice_warned = CacheAdviceWarningGate::new();
 
     let mut raw_writer = if cfg.raw_enabled {
         Some(StreamWriter::new(
