@@ -1,9 +1,10 @@
-"""Wikipedia enrichment of a species row against a real station database.
+"""Wikipedia enrichment compatibility of BirdNET-registered species rows.
 
-The first three tests call ``enrich_if_needed`` with its fetchers replaced.  The
-others run the background task (``EnrichmentTask``) as BirdNET does, with only
-the HTTP client replaced: what Wikipedia and Commons answer is parsed by the
-real code and ends up in the real ``species`` row.  No test uses the network.
+Species portrait fetching runs solely in ``silvasonic-processor.service``
+(ADR-0042 §2.10, S6-2).  These integration tests verify that ``species`` rows
+inserted by BirdNET's ``ensure_species`` are picked up cleanly by core's
+``labels_to_enrich`` / ``EnrichmentTask`` (which Processor runs), with only the
+HTTP client replaced.  No test uses the network.
 """
 
 from __future__ import annotations
@@ -256,12 +257,8 @@ class FakeWikimedia:
 
 @contextmanager
 def _real_lookup(wikimedia: FakeWikimedia) -> Generator[None]:
-    """Give the task its real seed and lookup back (conftest fakes both) on a fake client."""
-    with (
-        patch("silvasonic.core.enrichment.enrichment_task.labels_to_enrich", new=labels_to_enrich),
-        patch("silvasonic.core.enrichment.enrichment_task.enrich_if_needed", new=enrich_if_needed),
-        patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=wikimedia),
-    ):
+    """Run core enrichment against ``FakeWikimedia`` without live network I/O."""
+    with patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=wikimedia):
         yield
 
 
