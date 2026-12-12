@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from silvasonic.api.settings import ApiSettings
 from silvasonic.network_helper.server import (
     SocketParentError,
     UnixSocketServer,
@@ -49,6 +50,7 @@ from tests.unit._station_playbook import (
 _UNIT_PATH = _REPO_ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
 _TMPFILES_PATH = _REPO_ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
 _INSTALLER_PATH = _REPO_ROOT / "deploy" / "native" / "install.py"
+_COMPOSE_PATH = _REPO_ROOT / "compose.yml"
 
 _HOST_UNIT_PATH = "/etc/systemd/system/silvasonic-network-helper.service"
 _HOST_DROPIN_DIR = "/etc/systemd/system/silvasonic-network-helper.service.d"
@@ -245,6 +247,34 @@ class TestNetworkHelperSystemdUnit:
             == "/run/silvasonic/network-helper/network-helper.sock"
         )
         assert env["SILVASONIC_NETWORK_HELPER_SOCKET_MODE"] == "0660"
+
+    def test_l4_api_container_socket_path_matches_network_helper_unit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: compose.yml wires the API container to the exact socket path the unit binds."""
+        unit_env = _unit_env(_parse_systemd_unit(_UNIT_PATH))
+        unit_socket = unit_env["SILVASONIC_NETWORK_HELPER_SOCKET"]
+
+        compose_doc = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
+        api_service = compose_doc["services"]["api"]
+        api_env = api_service.get("environment", {})
+        assert isinstance(api_env, dict)
+
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_SOCKET", raising=False)
+        if "SILVASONIC_NETWORK_HELPER_SOCKET" in api_env:
+            monkeypatch.setenv(
+                "SILVASONIC_NETWORK_HELPER_SOCKET",
+                str(api_env["SILVASONIC_NETWORK_HELPER_SOCKET"]),
+            )
+        effective_api_socket = str(ApiSettings().NETWORK_HELPER_SOCKET)
+        assert effective_api_socket == unit_socket, (
+            f"API container dials {effective_api_socket!r}, "
+            f"but network-helper unit binds {unit_socket!r}"
+        )
+        assert any(
+            str(v).startswith("${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:")
+            for v in api_service.get("volumes", [])
+        )
 
     def test_tmpfiles_owns_runtime_root_and_root_owned_helper_subdir(
         self, monkeypatch: pytest.MonkeyPatch
