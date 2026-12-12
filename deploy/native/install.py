@@ -57,7 +57,7 @@ import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -4935,7 +4935,7 @@ def _run_pre_switch_db_migration(
                 )
                 stage2_started = True
             raise InstallerError(
-                EXIT_ERROR,
+                EXIT_ROLLBACK,
                 msg,
                 extra={
                     "release_id": release_id,
@@ -6493,9 +6493,18 @@ def cmd_prune(args: argparse.Namespace) -> dict[str, Any]:
         }
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser whose CLI usage errors flow through the JSON error boundary (L2)."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise InstallerError(EXIT_USAGE, message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI parser for ``deploy/native/install.py``."""
-    parser = argparse.ArgumentParser(
+    parser = _JsonArgumentParser(
         prog="install.py",
         description="Manage Silvasonic native releases under /opt/silvasonic/releases/.",
         epilog=_HELP_EPILOG,
