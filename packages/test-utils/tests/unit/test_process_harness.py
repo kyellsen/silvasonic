@@ -49,12 +49,13 @@ class TestWaitForHttpPolling:
         sleeps: list[float] = []
 
         with (
-            patch.object(helpers.httpx, "get", side_effect=[httpx.ConnectError("down"), ok]),
+            patch.object(helpers.httpx, "get", side_effect=[httpx.ConnectError("down"), ok]) as get,
             patch.object(helpers.time, "sleep", side_effect=sleeps.append),
         ):
             helpers.wait_for_http("127.0.0.1", 18080, path="/api/v1/health", timeout=5.0)
 
         assert sleeps == [0.25]
+        assert all(call.kwargs.get("trust_env") is False for call in get.call_args_list)
 
 
 @pytest.mark.unit
@@ -471,11 +472,13 @@ class TestBytecodeCacheAndBaseEnv:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
         basetemp = tmp_path_factory.getbasetemp()
 
         with NativeStationHarness(tmp_path / "station", basetemp=basetemp) as harness:
             env = harness.base_env()
             assert "PYTHONDONTWRITEBYTECODE" not in env
+            assert "HTTP_PROXY" not in env
             pycache = Path(env["PYTHONPYCACHEPREFIX"])
             assert pycache.is_relative_to(basetemp)
             assert not pycache.is_relative_to(harness.repo_root / "packages")

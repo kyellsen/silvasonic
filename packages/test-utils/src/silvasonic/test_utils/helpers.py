@@ -59,7 +59,7 @@ def wait_for_http(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            resp = httpx.get(f"http://{host}:{port}{path}", timeout=3.0)
+            resp = httpx.get(f"http://{host}:{port}{path}", timeout=3.0, trust_env=False)
             if resp.status_code == 200:
                 return
         except httpx.HTTPError:
