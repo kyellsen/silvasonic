@@ -100,6 +100,43 @@ Root-only USB unbind fault testing uses `--fault-usb-unbind <usb-dev>`, which re
 
 ---
 
+### Stage 2 acceptance check (`deploy/native/accept_station.py`) (AS-IS; TO-BE on device)
+
+Strictly read-only Python 3.11+ standard-library script for verifying a full Stage 2 native station stack after an install or migration (verified in unit tests against fabricated `--root` trees and fakes; not yet run on a physical station). Prints one JSON object (`{ok, release_id, stage, checks, totals}`) on stdout with every secret scrubbed from stdout and stderr.
+
+Run on a Stage 2 station (needs `root` to inspect `0600` `gateway.env`, `0700` `/etc/silvasonic/credentials/`, and `ss -H -tlnp` process ownership; SQLite reads always delegate to the database file's owner via `runuser`):
+
+```bash
+sudo python3 -I /opt/silvasonic/current/deploy/native/accept_station.py
+```
+
+Options: `--root` (default `/`), `--window` seconds (default `120`), `--index-grace` seconds (default `600`), `--api-url` (default `http://127.0.0.1:8000`), `--gateway-url` (default derived from `SILVASONIC_GATEWAY_ADDRESS` in `gateway.env`, else `http://127.0.0.1:80`), and `--skip-recorder` (omits the `recorder` check on a station with no microphone, reporting it explicitly as `skipped`).
+
+Checks run (after verifying `/opt/silvasonic/current` points to a Stage 2 release whose manifest contains a `python_env` artifact):
+
+1. `units`: `silvasonic.target` is enabled and active, `stage2_start_pending` in `/opt/silvasonic/managed-host-files.json` is `false`, every unit in `silvasonic.target`'s `Wants=` is active (except `silvasonic-fleet-agent.service` when `/etc/silvasonic/fleet.env` is absent, which must be inactive), `silvasonic-database-migrate.service` finished with `Result=success`, `caddy.service` is active, `silvasonic-network-helper.service` is checked only when enabled, every active Silvasonic unit runs from `current`, and `NRestarts` is unchanged across `--window`.
+2. `status_files`: every status-writing service (`controller`, `processor`, `api`, `birdnet`, `bats`, `fleet-agent` when `fleet.env` is present, and active Recorders unless `--skip-recorder`) has a fresh `/run/silvasonic/<id>/status.json` whose `version` equals `current` (`caddy.service`, `silvasonic-network-helper.service`, and `silvasonic-database-migrate.service` write none and are exempt).
+3. `listeners` (from `ss -H -tlnp`): the Station API listens on `127.0.0.1:8000` only, Caddy listens on the Gateway address, no Silvasonic unit listens on a non-loopback address, and nothing listens on ports `6379`, `9100`, `9200`, or `9500`.
+4. `resources`: every active Recorder has `OOMScoreAdjust=-999`, `Nice=-10`, `CPUWeight=1000`, `IOWeight=1000`; every active Silvasonic unit with `MemoryHigh` has `MemoryCurrent` below it; each worker (`birdnet`, `bats`) without `<data-root>/config/modules/<worker>.enabled` is active and `idle` with main-process `VmRSS <= 100 MiB`.
+5. `host_files`: `station.env` (`0640 root:<data-root-group>`) defines `SILVASONIC_DATA_ROOT` and `SILVASONIC_RUNTIME_PATH` with no `SILVASONIC_REDIS_URL` and no `*_KEY`/`*_PASS`/`*_PASSWORD`/`*_TOKEN`/`*_SECRET`/`*_HASH` keys; `gateway.env` (`0600 root:root`) holds a non-empty unquoted `SILVASONIC_GATEWAY_PASSWORD_HASH` (reported as booleans only); `/etc/silvasonic/credentials/` (`0700 root:root`) holds `encryption-key` (`0600 root:root`) and, when `fleet.env` is present, `fleet-token` (`0600 root:root`); the data root is non-root and matches the units' `User=`.
+6. `recorder`: invokes sibling `accept_recorder.py` with `--root`, `--window`, `--index-grace`, and `--api-url` and embeds its JSON (skipped explicitly when `--skip-recorder` is passed).
+7. `api`: plain loopback HTTP without proxies or credentials: `GET /api/v1/health` returns `200`; `GET /api/v1/station/status` returns `200` with `recording.recording_count` at least the number of `config/recorder/<id>.json` files (at least `1` unless `--skip-recorder`; `expected_count > recording_count` emits a warning without failing); `GET /api/v1/logs` returns `200` with at least one line newer than `silvasonic-api.service` unit start.
+8. `gateway`: unauthenticated `GET /` and `GET /api/v1/health` on the Gateway both return `401` (`200` fails the check).
+9. `database`: `PRAGMA user_version` (read strictly read-only as the database file owner; a root-owned database fails cleanly) is at least the release manifest's `min_schema_version`.
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All checks passed (`ok: true`). |
+| `1` | One or more checks failed, or an unexpected internal error reached the outermost JSON boundary (completed checks returned on stdout; traceback on stderr). |
+| `2` | CLI usage error (one JSON object on stdout). |
+| `3` | Not a Stage 2 station (no `current` release or its manifest has no `python_env` artifact; runs no check). |
+
+What it does not do: it writes nothing under the data root, `/etc`, `/opt`, or `/run`; creates no `-wal` or `-shm` files; sends no signals; starts, stops, or restarts no unit; has no `--fault` mode (fault injection stays in `accept_recorder.py`); and never authenticates anywhere or accepts a password or token option.
+
+---
+
 ### Example `recorder-config` File (Invented Values)
 
 Configuration files under `<data-root>/config/recorder/<instance-id>.json` follow [`contracts/recorder-config/schema.json`](../../contracts/recorder-config/schema.json):
@@ -238,7 +275,7 @@ Optional idempotency check: running the exact same `ansible-playbook` command a 
 | **Debian 13 runtime ABI** | Binary starts cleanly, matches `current`, and has zero `not found` libraries (`install.py` already checked `--version` before switching `current`) | `/opt/silvasonic/current/bin/silvasonic-recorder --version && ldd /opt/silvasonic/current/bin/silvasonic-recorder` |
 | **SD-card write stalls** | `oldest_awaiting_promotion_s` is `null` or small (`< 10 s`), `failed_syncs == 0`, zero `recorder.inter_run_gap` events after the switch | `python3 -c 'import glob,json; [print(p, {k: r[k] for k in ("oldest_awaiting_promotion_s","failed_syncs","ring_fill_pct","ring_overruns")}) for p in sorted(glob.glob("/run/silvasonic/*/status.json")) if isinstance((r := (json.load(open(p)).get("meta") or {}).get("recording")), dict)]'` and `journalctl -u 'silvasonic-recorder@*' --since '1 hour ago' \| grep 'inter_run_gap' \|\| true` |
 | **CPU & memory at 384 kHz** (FLAC + soxr) | `frames_dropped == 0`, `MemoryPeak` well below `MemoryHigh`/`MemoryMax` (`256M`), steady CPU | `systemctl show -p MemoryCurrent,MemoryPeak,MemoryHigh,MemoryMax,CPUUsageNSec 'silvasonic-recorder@*.service'` and `python3 -c 'import glob,json; [print(p, "frames_dropped=", r["frames_dropped"]) for p in sorted(glob.glob("/run/silvasonic/*/status.json")) if isinstance((r := json.load(open(p)).get("recorder")), dict)]'` |
-| **FLAC indexing & API readers** | `accept_recorder.py` check `indexed.ok == true` (needs no login); Station API reports `capture` healthy (never `no_heartbeat`; `/api/v1/station/status` requires a `viewer` API token in `SILVASONIC_API_TOKEN`, or check **Station › Diagnostics** in the signed-in web UI) | `python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --window 120` and `curl -fsS -H "Authorization: Bearer $SILVASONIC_API_TOKEN" http://127.0.0.1:8000/api/v1/station/status \| python3 -c 'import json,sys; raw=sys.stdin.read(); d=json.loads(raw) if raw.strip() else sys.exit(1); [print(c["id"], c["state"], c.get("message")) for c in d.get("components", []) if c["kind"]=="capture"]'` |
+| **FLAC indexing & API readers** | `accept_recorder.py` check `indexed.ok == true` (needs no login); Station API reports `capture` healthy (never `no_heartbeat`; the internal loopback port `127.0.0.1:8000` has no sign-in today and listens on loopback only while the Gateway authenticates external requests, or check **Station › Diagnostics** in the signed-in web UI) | `python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --window 120` and `curl -fsS http://127.0.0.1:8000/api/v1/station/status \| python3 -c 'import json,sys; raw=sys.stdin.read(); d=json.loads(raw) if raw.strip() else sys.exit(1); [print(c["id"], c["state"], c.get("message")) for c in d.get("components", []) if c["kind"]=="capture"]'` |
 | **Ops measurement script visibility** | `measure_station.py` counts FLAC segments and reports `0.00 s` lost after the switch | `cd ~/silvasonic && python3 ~/measure_station.py --workspace ~/silvasonic-data --audio-loss-since "$(date -d '1 hour ago' +%s)"` |
 
 #### First 24 Hours Targets (10 s Segments)
