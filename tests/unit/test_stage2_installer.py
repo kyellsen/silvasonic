@@ -2583,3 +2583,158 @@ class TestStage2UninstallAndStage1RollbackOwnership:
             if not p.name.endswith(("-wal", "-shm"))
         ]
         assert len(set_aside) == 1
+
+    def test_h1_foreign_network_helper_survives_stage1_rollback_when_shipped_in_release(
+        self, tmp_path: Path
+    ) -> None:
+        """H1/B7: pre-existing foreign network-helper unit restored & never disabled on rollback."""
+        root, data_dir = _setup_station_root(tmp_path)
+        _create_station_sqlite_db(data_dir / "database" / "silvasonic.db", schema_version=1)
+        sys_dir = root / "etc" / "systemd" / "system"
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        foreign_text = "[Unit]\nDescription=Network helper installed by prototype playbook\n"
+        helper_unit = sys_dir / "silvasonic-network-helper.service"
+        helper_unit.write_text(foreign_text, encoding="utf-8")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        tb1, _ = _build_stage2_tarball(tmp_path, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb1)])[0] == 0
+
+        # Default Stage 2 tarball ships stage2/systemd/silvasonic-network-helper.service.
+        tb2, _ = _build_stage2_tarball(
+            tmp_path, version="0.14.0", commit="2" * 40, stage=2, min_schema_version=None
+        )
+        code2, out2 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb2)],
+        )
+        assert code2 == 0, out2
+
+        log_file.write_text("", encoding="utf-8")
+        code_rb, out_rb = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert code_rb == 0, out_rb
+
+        calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["disable", "silvasonic-network-helper.service"] not in calls, calls
+        assert helper_unit.is_file(), "foreign network helper unit was deleted on Stage 1 rollback"
+        assert helper_unit.read_text(encoding="utf-8") == foreign_text
+
+    def test_h1_foreign_network_helper_survives_upgrade_and_uninstall_when_shipped(
+        self, tmp_path: Path
+    ) -> None:
+        """H1/B7: pre-existing network-helper unit restored across Stage 2 upgrade + uninstall."""
+        root, _ = _setup_station_root(tmp_path)
+        sys_dir = root / "etc" / "systemd" / "system"
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        foreign_text = "[Unit]\nDescription=Externally installed network helper\n"
+        helper_unit = sys_dir / "silvasonic-network-helper.service"
+        helper_unit.write_text(foreign_text, encoding="utf-8")
+
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        # Install Stage 2 v1 then upgrade to Stage 2 v2 (both shipping the helper unit).
+        tb1, _ = _build_stage2_tarball(tmp_path, version="0.13.0", commit="1" * 40, stage=2)
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb1)])[0]
+            == 0
+        )
+        tb2, _ = _build_stage2_tarball(tmp_path, version="0.14.0", commit="2" * 40, stage=2)
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb2)])[0]
+            == 0
+        )
+
+        log_file.write_text("", encoding="utf-8")
+        code_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert code_un == 0, out_un
+        calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["disable", "silvasonic-network-helper.service"] not in calls, calls
+        assert helper_unit.is_file(), "foreign network helper unit was deleted on uninstall"
+        assert helper_unit.read_text(encoding="utf-8") == foreign_text
+
+    def test_l1_package_caddyfile_restored_and_caddy_handled_on_uninstall_and_stage1_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: Debian caddy package Caddyfile is restored on uninstall and Stage 1 rollback."""
+        pkg_caddy = ":80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n"
+
+        # Case 1: uninstall restores pre-existing Caddyfile and reloads active caddy.service.
+        c1 = tmp_path / "case1"
+        c1.mkdir()
+        root1, _ = _setup_station_root(c1)
+        caddyfile1 = root1 / "etc" / "caddy" / "Caddyfile"
+        caddyfile1.parent.mkdir(parents=True)
+        caddyfile1.write_text(pkg_caddy, encoding="utf-8")
+        bin_dir1, log1, _ = _install_fake_tools(c1, root=root1)
+        _init_station_env(bin_dir1, root1)
+        tb_s2, _ = _build_stage2_tarball(c1, stage=2)
+        assert (
+            _run_installer(
+                bin_dir1, ["--root", str(root1), "install", "--skip-models", str(tb_s2)]
+            )[0]
+            == 0
+        )
+        log1.write_text("", encoding="utf-8")
+        code_un, out_un = _run_installer(bin_dir1, ["--root", str(root1), "uninstall"])
+        assert code_un == 0, out_un
+        assert caddyfile1.is_file(), "package /etc/caddy/Caddyfile was deleted on uninstall"
+        assert caddyfile1.read_text(encoding="utf-8") == pkg_caddy
+        calls1 = [c["args"] for c in _read_calls(log1) if c["tool"] == "systemctl"]
+        assert ["reload-or-restart", "caddy.service"] in calls1, calls1
+
+        # Case 2: Stage 1 rollback restores pre-existing Caddyfile and reloads active caddy.service.
+        c2 = tmp_path / "case2"
+        c2.mkdir()
+        root2, _ = _setup_station_root(c2)
+        caddyfile2 = root2 / "etc" / "caddy" / "Caddyfile"
+        caddyfile2.parent.mkdir(parents=True)
+        caddyfile2.write_text(pkg_caddy, encoding="utf-8")
+        bin_dir2, log2, _ = _install_fake_tools(c2, root=root2)
+        _init_station_env(bin_dir2, root2)
+        tb_s1, _ = _build_stage2_tarball(c2, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir2, ["--root", str(root2), "install", str(tb_s1)])[0] == 0
+        tb_s2_b, _ = _build_stage2_tarball(c2, version="0.14.0", commit="2" * 40, stage=2)
+        assert (
+            _run_installer(
+                bin_dir2,
+                [
+                    "--root",
+                    str(root2),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_s2_b),
+                ],
+            )[0]
+            == 0
+        )
+        log2.write_text("", encoding="utf-8")
+        code_rb, out_rb = _run_installer(bin_dir2, ["--root", str(root2), "rollback"])
+        assert code_rb == 0, out_rb
+        assert caddyfile2.is_file(), "package /etc/caddy/Caddyfile was deleted on Stage 1 rollback"
+        assert caddyfile2.read_text(encoding="utf-8") == pkg_caddy
+        calls2 = [c["args"] for c in _read_calls(log2) if c["tool"] == "systemctl"]
+        assert ["reload-or-restart", "caddy.service"] in calls2, calls2
+
+        # Case 3: when no Caddyfile existed before Stage 2, uninstall stops active caddy.service.
+        c3 = tmp_path / "case3"
+        c3.mkdir()
+        root3, _ = _setup_station_root(c3)
+        bin_dir3, log3, _ = _install_fake_tools(c3, root=root3)
+        _init_station_env(bin_dir3, root3)
+        tb_s2_c, _ = _build_stage2_tarball(c3, stage=2)
+        assert (
+            _run_installer(
+                bin_dir3, ["--root", str(root3), "install", "--skip-models", str(tb_s2_c)]
+            )[0]
+            == 0
+        )
+        log3.write_text("", encoding="utf-8")
+        assert _run_installer(bin_dir3, ["--root", str(root3), "uninstall"])[0] == 0
+        assert not (root3 / "etc" / "caddy" / "Caddyfile").exists()
+        calls3 = [c["args"] for c in _read_calls(log3) if c["tool"] == "systemctl"]
+        assert ["stop", "caddy.service"] in calls3, calls3
