@@ -12,8 +12,9 @@ Exit codes (also shown in ``--help``):
     2  CLI usage error.
     3  Precondition error (missing or root-owned data root or database,
        missing station.env, caddy < 2.8, running containers without
-       ``--containers-stopped``, missing ``zstd`` on Python <3.14, or no
-       previous release to roll back to).
+       ``--containers-stopped``, Stage 1 install over an active Stage 2
+       release, missing ``zstd`` on Python <3.14, or no previous release
+       to roll back to).
     4  Verification error (corrupted tarball, manifest/checksum/model mismatch,
        wrong architecture, or binary ``--version`` / Stage 2 venv import check
        failure).
@@ -222,8 +223,8 @@ _HELP_EPILOG = """exit codes:
   1  operational or runtime failure (also outermost JSON error boundary)
   2  CLI usage error
   3  precondition error (missing/root-owned data root or database, missing station.env,
-     caddy < 2.8, running containers without --containers-stopped, missing zstd on
-     Python <3.14, or no previous release)
+     caddy < 2.8, running containers without --containers-stopped, Stage 1 install over
+     an active Stage 2 release, missing zstd on Python <3.14, or no previous release)
   4  verification error (corrupt tarball, manifest/checksum/model mismatch, arch mismatch,
      binary --version or Stage 2 venv import check failed)
   5  rollback outcome (rolling Recorder restart check failed, post-migration schema
@@ -508,6 +509,29 @@ def _check_no_running_containers(
             EXIT_PRECONDITION,
             "existing non-Stage-2 station detected; stop the container stack (api and "
             "controller) and re-run with --containers-stopped",
+        )
+
+
+def _check_not_stage1_over_stage2(
+    root: Path,
+    *,
+    is_stage2: bool,
+    current_before: str | None,
+) -> None:
+    """Refuse installing a Stage 1 release over an active Stage 2 ``current`` release (B1).
+
+    A Stage 1 ``install`` must never touch Stage 2 host files or Caddy, nor leave Stage 2
+    services running without unit files on a migrated database. Use ``rollback`` to return
+    cleanly to a previous Stage 1 release or ``uninstall`` first.
+    """
+    if is_stage2 or current_before is None:
+        return
+    if is_stage2_release_dir(root / _RELEASES_REL / current_before):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"refusing to install Stage 1 release over active Stage 2 release "
+            f"{current_before}; use 'rollback' to return to a previous Stage 1 release "
+            f"(with database restore and Stage 2 service shutdown) or 'uninstall' first",
         )
 
 
@@ -5582,15 +5606,21 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
     owner = resolve_data_root_owner(root, env.data_root)
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+    current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
     if is_stage2_manifest(manifest):
-        current_before = _read_symlink_release(root, _CURRENT_REL)
         _check_caddy_version()
         _check_no_running_containers(
             root,
             env,
             owner,
-            current_before=current_before,
+            current_before=current_before_preflight,
             containers_stopped=containers_stopped,
+        )
+    else:
+        _check_not_stage1_over_stage2(
+            root,
+            is_stage2=False,
+            current_before=current_before_preflight,
         )
 
     with _acquire_install_lock(root):
@@ -5638,7 +5668,7 @@ def _cmd_install_unlocked(
     # Refuse before unpacking if release_id is already installed with a different manifest.
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
 
-    # Stage 2 preflight checks (B2): always enforce before any mutation (even when lock existed).
+    # Stage 2 / cross-stage preflight checks (B1, B2): always enforce before any mutation.
     if is_stage2:
         _check_caddy_version()
         _check_no_running_containers(
@@ -5647,6 +5677,12 @@ def _cmd_install_unlocked(
             owner,
             current_before=current_before,
             containers_stopped=containers_stopped,
+        )
+    else:
+        _check_not_stage1_over_stage2(
+            root,
+            is_stage2=False,
+            current_before=current_before,
         )
 
     pruned_backups: list[str] = []
