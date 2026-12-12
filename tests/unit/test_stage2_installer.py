@@ -3665,7 +3665,9 @@ class TestStage2RollbackAndDataMonotonicity:
             shm_file.write_bytes(b"SHM-SIDECAR-BYTES")
 
         log_file.write_text("", encoding="utf-8")
-        rb_code, rb_out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        rb_code, rb_out = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--restore-database"]
+        )
         assert rb_code == 0, rb_out
         assert rb_out["ok"] is True
         assert rb_out["current"] == rel_v1
@@ -3883,7 +3885,8 @@ class TestStage2RollbackAndDataMonotonicity:
         log_file.write_text("", encoding="utf-8")
 
         rb_code, rb_out = _run_installer(
-            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+            bin_dir,
+            ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
         )
         assert rb_code == 5, rb_out
         assert rb_out["ok"] is False
@@ -3965,7 +3968,8 @@ class TestStage2RollbackAndDataMonotonicity:
 
         log_file.write_text("", encoding="utf-8")
         rb_code, rb_out = _run_installer(
-            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+            bin_dir,
+            ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
         )
         assert rb_code == 5, rb_out
         assert rb_out["ok"] is False
@@ -4506,7 +4510,8 @@ class TestStage2RollbackAndDataMonotonicity:
 
         # Step 4: explicit rollback back to v1 -> set of files only grows!
         code_rb, out_rb = _run_installer(
-            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+            bin_dir,
+            ["--root", str(root), "rollback", "--restore-database", "--check-timeout", "3"],
         )
         assert code_rb == 0, out_rb
         files_4 = _snapshot_data_files(data_dir)
@@ -4654,7 +4659,8 @@ class TestStage2RollbackAndDataMonotonicity:
         log_b.write_text("", encoding="utf-8")
 
         code_b, out_b = _run_installer(
-            bin_b, ["--root", str(root_b), "rollback", "--check-timeout", "0.5"]
+            bin_b,
+            ["--root", str(root_b), "rollback", "--restore-database", "--check-timeout", "0.5"],
         )
         assert code_b == 5, out_b
         assert out_b["ok"] is False
@@ -5554,17 +5560,12 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert ["restart", "systemd-journald"] in sys_calls
         assert ["restart", rec1] in sys_calls
 
-        # DB rolled back non-destructively from v2 -> v1 with v2 set aside.
-        ver, tables, rows = _read_db_summary(db_path)
-        assert ver == 1
-        assert "v2_notes" not in tables
+        # D5: rollback to a Stage 1 release needs neither flag and never restores the DB.
+        assert rb_out["database_rollback"]["performed"] is False
+        ver, _, rows = _read_db_summary(db_path)
+        assert ver == 2
         assert rows == [(1, "stage1-origin")]
-        set_aside = [
-            p
-            for p in db_path.parent.glob("silvasonic.db.rollback-*")
-            if not p.name.endswith(("-wal", "-shm"))
-        ]
-        assert len(set_aside) == 1
+        assert not list(db_path.parent.glob("silvasonic.db.rollback-*"))
 
     def test_h1_foreign_network_helper_survives_stage1_rollback_when_shipped_in_release(
         self, tmp_path: Path
