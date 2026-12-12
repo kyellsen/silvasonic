@@ -154,7 +154,13 @@ class _ShutdownRequestedError(Exception):
 
 
 def _cgroup_v2_rel_path(proc_cgroup: Path) -> Path | None:
-    """Parse the unified cgroup v2 relative path (``0::<rel_path>``) from *proc_cgroup*."""
+    """Parse the unified cgroup v2 relative path (``0::<rel_path>``) from *proc_cgroup*.
+
+    When the process's cgroup lies outside its cgroup-namespace root, Linux
+    reports ``..`` segments (e.g. ``0::/../slice``); clamp to ``Path()`` so
+    ``memory_max_mib`` still reads ``<cgroup_root>/memory.max`` without ever
+    escaping the cgroup mount.
+    """
     try:
         text = proc_cgroup.read_text(encoding="utf-8")
     except OSError:
@@ -165,7 +171,7 @@ def _cgroup_v2_rel_path(proc_cgroup: Path) -> Path | None:
             rel = line[3:].strip()
             parts = [part for part in rel.split("/") if part and part != "."]
             if any(part == ".." for part in parts):
-                return None
+                return Path()
             return Path(*parts) if parts else Path()
     return None
 
