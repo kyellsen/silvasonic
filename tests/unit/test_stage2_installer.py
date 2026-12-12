@@ -399,7 +399,7 @@ def _install_fake_tools(
 ) -> tuple[Path, Path, Path]:
     """Install fake host CLI binaries into a private directory."""
     bin_dir = tmp_path / "fake-bin"
-    bin_dir.mkdir(exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
     log_file = tmp_path / "tool-calls.jsonl"
     state_file = tmp_path / "systemctl-state.json"
 
