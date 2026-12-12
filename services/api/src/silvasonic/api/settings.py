@@ -1,17 +1,41 @@
 """Infrastructure settings of the API service, from ``SILVASONIC_*`` variables."""
 
+from __future__ import annotations
+
 import ipaddress
 import os
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from silvasonic.api.logs_journald import DEFAULT_JOURNALCTL_BIN, validate_journalctl_bin
+from silvasonic.core import paths
 from silvasonic.core.schemas.network import DEFAULT_SOCKET
 
 type TrustedProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
-#: The contract in a checkout of the repository; the image sets its own path.
-_REPOSITORY_CONTRACT = Path(__file__).resolve().parents[5] / "docs" / "api" / "openapi.yaml"
+
+def _default_contract_path() -> Path:
+    """Return the repository contract path in a checkout, else the container fallback."""
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 5:
+        return parents[5] / "docs" / "api" / "openapi.yaml"
+    return Path("/app/docs/api/openapi.yaml")
+
+
+#: The contract in a checkout of the repository; native units and images set their own path.
+_REPOSITORY_CONTRACT = _default_contract_path()
+
+
+def _default_recorder_path() -> Path:
+    """Derive the Recorder directory from ``SILVASONIC_DATA_ROOT`` or legacy ``/data/recorder``."""
+    return paths.recorder_dir()
+
+
+def _default_analyzer_workspaces_path() -> Path:
+    """Derive the analyzer workspaces parent from ``SILVASONIC_DATA_ROOT`` or legacy ``/data``."""
+    return paths.data_root() or paths.DEFAULT_DATA_DIR
 
 
 def parse_trusted_proxies(value: str) -> tuple[TrustedProxyNetwork, ...]:
@@ -59,31 +83,49 @@ class ApiSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="SILVASONIC_")
 
-    #: Listen port inside the container; compose pins it (port_allocation.md).
+    #: Listen host address; defaults to ``0.0.0.0`` until Redis/container removal (E-5),
+    #: while native systemd units and the process harness set ``127.0.0.1`` (ADR-0042 §2.4).
+    API_HOST: str = "0.0.0.0"
+
+    #: Listen port inside the container or on loopback (port_allocation.md).
     API_PORT: int = 8000
 
     #: Redis for the live log lines (ADR-0022), and for the heartbeat where
-    #: there is no runtime directory (ADR-0019).
+    #: there is no runtime directory (ADR-0019).  Empty string disables Redis
+    #: cleanly on native systemd stations (ADR-0042 §2.4, §2.5).
     REDIS_URL: str = "redis://redis:6379/0"
+
+    #: Live log backend (``"redis"`` or ``"journald"``).  Unset (``None``) picks
+    #: ``"journald"`` when ``SILVASONIC_REDIS_URL`` is empty and keeps legacy
+    #: ``"redis"`` otherwise (E-5).
+    LOG_SOURCE: Literal["redis", "journald"] | None = None
+
+    #: ``journalctl`` binary path (absolute) or bare executable name resolved
+    #: once at start (ADR-0042 §2.5).
+    JOURNALCTL_BIN: str = DEFAULT_JOURNALCTL_BIN
 
     #: Seconds between heartbeats.
     HEARTBEAT_INTERVAL_S: float = 10.0
 
     #: The runtime directory (ADR-0041 §5): the API reads every service's
-    #: status file there.  Unset, it reads the Redis keys instead.
+    #: status file there.  Unset, it reads the Redis keys instead (or
+    #: ``/run/silvasonic`` when Redis is disabled).
     RUNTIME_PATH: Path | None = None
 
     #: A path on the filesystem that holds the recordings; ``GET /storage``
-    #: reports its usage, as the Janitor measures it.
-    API_STORAGE_PATH: Path = Path("/data/recorder")
+    #: reports its usage, as the Janitor measures it.  Derives from
+    #: ``SILVASONIC_DATA_ROOT/recorder`` when unset (ADR-0042 §2.4).
+    API_STORAGE_PATH: Path = Field(default_factory=_default_recorder_path)
 
     #: The Recorder workspace, mounted read-only: ``recordings.raw_path`` and
-    #: ``processed_path`` are relative to it.
-    API_RECORDINGS_PATH: Path = Path("/data/recorder")
+    #: ``processed_path`` are relative to it.  Derives from
+    #: ``SILVASONIC_DATA_ROOT/recorder`` when unset (ADR-0042 §2.4).
+    API_RECORDINGS_PATH: Path = Field(default_factory=_default_recorder_path)
 
     #: Holds one read-only workspace per analyzer, named after it
-    #: (``/data/birdnet``): clips and species pictures are relative to that.
-    API_ANALYZER_WORKSPACES_PATH: Path = Path("/data")
+    #: (``<data_root>/birdnet``): clips and species pictures are relative to that.
+    #: Derives from ``SILVASONIC_DATA_ROOT`` when unset (ADR-0042 §2.4).
+    API_ANALYZER_WORKSPACES_PATH: Path = Field(default_factory=_default_analyzer_workspaces_path)
 
     #: Seconds a read of the services' heartbeats may take.
     API_STATUS_TIMEOUT_S: float = 1.0
@@ -155,7 +197,7 @@ class ApiSettings(BaseSettings):
     #: Seconds between background auth retention pruning passes (default 1 hour).
     API_RETENTION_INTERVAL_S: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
 
-    @field_validator("API_SETUP_CODE_PATH", "API_FLEET_TOKEN_PATH", mode="before")
+    @field_validator("RUNTIME_PATH", "API_SETUP_CODE_PATH", "API_FLEET_TOKEN_PATH", mode="before")
     @classmethod
     def _empty_optional_path_is_none(cls, value: object) -> object:
         """Treat empty or whitespace-only env values as unset instead of ``Path('.')``."""
@@ -163,12 +205,83 @@ class ApiSettings(BaseSettings):
             return None
         return value
 
+    @field_validator("API_HOST", mode="before")
+    @classmethod
+    def _normalize_api_host(cls, value: object) -> object:
+        """Strip whitespace from ``SILVASONIC_API_HOST``; blank falls back to ``0.0.0.0``."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or "0.0.0.0"
+        return value
+
+    @field_validator("API_STORAGE_PATH", "API_RECORDINGS_PATH", mode="before")
+    @classmethod
+    def _empty_recorder_path_uses_resolver(cls, value: object) -> object:
+        """Treat empty env values as unset so ``SILVASONIC_DATA_ROOT`` applies."""
+        if isinstance(value, str) and not value.strip():
+            return _default_recorder_path()
+        return value
+
+    @field_validator("API_ANALYZER_WORKSPACES_PATH", mode="before")
+    @classmethod
+    def _empty_analyzer_path_uses_resolver(cls, value: object) -> object:
+        """Treat empty env values as unset so ``SILVASONIC_DATA_ROOT`` applies."""
+        if isinstance(value, str) and not value.strip():
+            return _default_analyzer_workspaces_path()
+        return value
+
+    @field_validator("API_CONTRACT_PATH", mode="before")
+    @classmethod
+    def _empty_contract_path_uses_default(cls, value: object) -> object:
+        """Treat empty ``SILVASONIC_API_CONTRACT_PATH`` as unset instead of ``Path('.')``."""
+        if isinstance(value, str) and not value.strip():
+            return _REPOSITORY_CONTRACT
+        return value
+
+    @field_validator("NETWORK_HELPER_SOCKET", mode="before")
+    @classmethod
+    def _empty_socket_path_uses_default(cls, value: object) -> object:
+        """Treat empty ``SILVASONIC_NETWORK_HELPER_SOCKET`` as unset instead of ``Path('.')``."""
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_SOCKET
+        return value
+
+    @field_validator("LOG_SOURCE", mode="before")
+    @classmethod
+    def _normalize_log_source(cls, value: object) -> object:
+        """Normalise ``SILVASONIC_LOG_SOURCE``; blank means auto-detect."""
+        if isinstance(value, str):
+            stripped = value.strip().lower()
+            return stripped or None
+        return value
+
+    @field_validator("JOURNALCTL_BIN")
+    @classmethod
+    def _validate_journalctl_bin(cls, value: str) -> str:
+        """Require an absolute path or bare executable name for ``SILVASONIC_JOURNALCTL_BIN``."""
+        return validate_journalctl_bin(value)
+
     @field_validator("API_TRUSTED_PROXIES")
     @classmethod
     def _validate_trusted_proxies(cls, value: str) -> str:
         """Validate comma-separated IP addresses/CIDRs at startup (M-4)."""
         parse_trusted_proxies(value)
         return value.strip()
+
+    @model_validator(mode="after")
+    def _check_log_source_redis_consistency(self) -> ApiSettings:
+        """Refuse explicit ``SILVASONIC_LOG_SOURCE=redis`` when Redis is disabled."""
+        if self.LOG_SOURCE == "redis" and not self.REDIS_URL.strip():
+            msg = "SILVASONIC_LOG_SOURCE=redis requires a non-empty SILVASONIC_REDIS_URL."
+            raise ValueError(msg)
+        return self
+
+    @property
+    def resolved_log_source(self) -> Literal["redis", "journald"]:
+        """Effective log backend: explicit setting, else journald when Redis is disabled."""
+        if self.LOG_SOURCE is not None:
+            return self.LOG_SOURCE
+        return "journald" if not self.REDIS_URL.strip() else "redis"
 
     @property
     def trusted_proxy_networks(self) -> tuple[TrustedProxyNetwork, ...]:

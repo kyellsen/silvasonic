@@ -1,13 +1,16 @@
 """Entry point: ``python -m silvasonic.api`` serves the Station API with Uvicorn."""
 
+import logging
 import socket
 import sys
 from collections.abc import Callable
 
 import uvicorn
 from pydantic import ValidationError
-from silvasonic.api.app import create_app
+from silvasonic.api.app import SERVICE_NAME, create_app, notify_ready
 from silvasonic.api.settings import ApiSettings
+from silvasonic.core import sd_notify
+from silvasonic.core.logging import configure_logging
 
 #: Exit status when the server never started (lifespan or bind failed), as
 #: ``uvicorn.run`` exits.
@@ -23,8 +26,27 @@ GRACEFUL_SHUTDOWN_S = 7
 PODMAN_STOP_TIMEOUT_S = 10
 
 
+def configure_uvicorn_logging() -> None:
+    """Route stdlib ``uvicorn`` loggers through structlog's formatter (ADR-0042 §2.4).
+
+    Called before ``uvicorn.Server.run()`` so every startup and shutdown message
+    from ``uvicorn`` / ``uvicorn.error`` / ``uvicorn.asgi`` emits valid JSON
+    when ``SILVASONIC_DEVELOPMENT_MODE=false``, while ``uvicorn.access`` stays
+    disabled.
+    """
+    configure_logging(SERVICE_NAME)
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.asgi"):
+        uv_logger = logging.getLogger(name)
+        uv_logger.handlers.clear()
+        uv_logger.propagate = True
+        uv_logger.setLevel(logging.INFO)
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.handlers.clear()
+    access_logger.propagate = False
+
+
 class StationServer(uvicorn.Server):
-    """Uvicorn's server, which ends the open log streams before it drains.
+    """Uvicorn's server with ``sd_notify`` readiness/stopping and SSE stream ending.
 
     On SIGTERM Uvicorn stops accepting, then waits for every open response
     to finish, and only then runs the lifespan's shutdown.  A Server-Sent
@@ -33,13 +55,30 @@ class StationServer(uvicorn.Server):
     ``GRACEFUL_SHUTDOWN_S`` to finish before Uvicorn cancels it.
     """
 
-    def __init__(self, config: uvicorn.Config, before_shutdown: Callable[[], None]) -> None:
-        """Serve ``config``; call ``before_shutdown`` when the shutdown begins."""
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        before_shutdown: Callable[[], None],
+        *,
+        on_started: Callable[[], None] | None = None,
+        on_stopping: Callable[[], None] | None = None,
+    ) -> None:
+        """Serve ``config``; invoke lifecycle hooks on startup and shutdown."""
         super().__init__(config)
         self._before_shutdown = before_shutdown
+        self._on_started = on_started
+        self._on_stopping = on_stopping
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        """Start lifespan and bind listening sockets, then announce readiness."""
+        await super().startup(sockets=sockets)
+        if self.started and self._on_started is not None:
+            self._on_started()
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        """End the log streams, then shut down as Uvicorn does."""
+        """Signal stopping, end the log streams, then shut down as Uvicorn does."""
+        if self._on_stopping is not None:
+            self._on_stopping()
         self._before_shutdown()
         await super().shutdown(sockets)
 
@@ -59,17 +98,26 @@ def _format_settings_error(exc: ValidationError) -> str:
 
 
 def main() -> None:
-    """Serve the API on ``SILVASONIC_API_PORT`` until SIGTERM."""
+    """Serve the API on ``SILVASONIC_API_HOST:SILVASONIC_API_PORT`` until SIGTERM."""
     try:
         settings = ApiSettings()
     except ValidationError as exc:
         print(f"Invalid API configuration: {_format_settings_error(exc)}", file=sys.stderr)
         sys.exit(STARTUP_FAILURE)
+    configure_uvicorn_logging()
     app = create_app(settings)
+    app.state.defer_sd_notify_ready = True
+
+    def _on_stopping() -> None:
+        app.state._sd_notify_stopping_sent = True
+        sd_notify.stopping()
+
     config = uvicorn.Config(
         app,
-        host="0.0.0.0",  # inside the container; compose binds the host side
+        host=settings.API_HOST,
         port=settings.API_PORT,
+        log_config=None,
+        access_log=False,
         log_level="info",
         # Trusted-proxy resolution lives in silvasonic.api.auth.middleware
         # (SILVASONIC_API_TRUSTED_PROXIES), so Uvicorn preserves the direct TCP
@@ -77,7 +125,12 @@ def main() -> None:
         proxy_headers=False,
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
-    server = StationServer(config, before_shutdown=app.state.log_hub.end_streams)
+    server = StationServer(
+        config,
+        before_shutdown=app.state.log_hub.end_streams,
+        on_started=notify_ready,
+        on_stopping=_on_stopping,
+    )
     server.run()
     if not server.started:
         sys.exit(STARTUP_FAILURE)

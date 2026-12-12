@@ -23,8 +23,10 @@ import contextlib
 import ctypes
 import ctypes.util
 import functools
+import os
+import sys
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -44,14 +46,17 @@ from silvasonic.api.export import ExportSlot
 from silvasonic.api.heartbeats import FileStatusSource, RedisStatusSource, StatusSource
 from silvasonic.api.host import HostProbe
 from silvasonic.api.logs import LogHub
+from silvasonic.api.logs_journald import JournaldLogHub
 from silvasonic.api.network_helper import NetworkHelper
 from silvasonic.api.routes import router
 from silvasonic.api.settings import ApiSettings
 from silvasonic.api.spectrogram import SpectrogramRenderer
 from silvasonic.apikit.problems import ApiError, register_problem_handlers
 from silvasonic.apikit.request_id import RequestIdMiddleware
+from silvasonic.core import sd_notify
 from silvasonic.core.database.schema import ForeignDatabaseError, SchemaVersionError
 from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH
 from silvasonic.core.schemas.api import API_VERSION
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.core.settings import DatabaseSettings
@@ -130,11 +135,47 @@ async def healthy() -> dict[str, str]:
     return {"status": "ok", "service": SERVICE_NAME}
 
 
+@contextlib.contextmanager
+def _suppress_notify_socket() -> Generator[None]:
+    """Hide ``NOTIFY_SOCKET`` around ``ServiceContext`` hooks managed by the API."""
+    saved = os.environ.pop(sd_notify.NOTIFY_SOCKET_ENV, None)
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.environ[sd_notify.NOTIFY_SOCKET_ENV] = saved
+
+
+def notify_ready() -> None:
+    """Send ``sd_notify`` ``READY=1`` once startup (and Uvicorn bind) completed."""
+    if not sd_notify.ready() and os.environ.get(sd_notify.NOTIFY_SOCKET_ENV, "").strip():
+        logger.warning("api.sd_notify_ready_failed")
+
+
 def _status_source(settings: ApiSettings) -> StatusSource:
-    """The status files where the API has a runtime directory, else Redis (ADR-0041 §5)."""
+    """The status files where the API has a runtime directory or Redis is off, else Redis."""
     if settings.RUNTIME_PATH is not None:
         return FileStatusSource(settings.RUNTIME_PATH, timeout_s=settings.API_STATUS_TIMEOUT_S)
+    if not settings.REDIS_URL.strip():
+        return FileStatusSource(CONTAINER_RUNTIME_PATH, timeout_s=settings.API_STATUS_TIMEOUT_S)
     return RedisStatusSource(settings.REDIS_URL, timeout_s=settings.API_STATUS_TIMEOUT_S)
+
+
+def _log_hub(settings: ApiSettings) -> LogHub:
+    """Build the configured log hub: journald (ADR-0042) or legacy Redis (E-5)."""
+    if settings.resolved_log_source == "journald":
+        return JournaldLogHub(
+            journalctl_bin=settings.JOURNALCTL_BIN,
+            capacity=settings.API_LOG_BUFFER_LINES,
+            max_streams=settings.API_LOG_STREAMS_MAX,
+            heartbeat_s=settings.API_LOG_HEARTBEAT_S,
+        )
+    return LogHub(
+        settings.REDIS_URL,
+        capacity=settings.API_LOG_BUFFER_LINES,
+        max_streams=settings.API_LOG_STREAMS_MAX,
+        heartbeat_s=settings.API_LOG_HEARTBEAT_S,
+    )
 
 
 def _error_fingerprint(exc: BaseException) -> tuple[str, ...]:
@@ -358,12 +399,7 @@ def create_app(
         owns_auth_writer = False
 
     status_source = status_source or _status_source(settings)
-    log_hub = log_hub or LogHub(
-        settings.REDIS_URL,
-        capacity=settings.API_LOG_BUFFER_LINES,
-        max_streams=settings.API_LOG_STREAMS_MAX,
-        heartbeat_s=settings.API_LOG_HEARTBEAT_S,
-    )
+    log_hub = log_hub or _log_hub(settings)
     check_clock = clock_synchronized or clock_is_synchronized
     retry_delays = (
         tuple(fleet_token_retry_delays)
@@ -374,64 +410,83 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        async with ServiceContext(
+        service_ctx = ServiceContext(
             service_name=SERVICE_NAME,
             service_port=settings.API_PORT,
             redis_url=settings.REDIS_URL,
             heartbeat_interval=settings.HEARTBEAT_INTERVAL_S,
             skip_health_server=True,  # Uvicorn serves /healthy on the API port
-        ) as ctx:
+        )
+        # Hold READY=1 until lifespan startup completes (and until Uvicorn binds
+        # the listening socket when launched via StationServer).
+        with _suppress_notify_socket():
+            ctx = await service_ctx.__aenter__()
+        exit_exc: tuple[type[BaseException] | None, BaseException | None, Any] = (
+            None,
+            None,
+            None,
+        )
+        fleet_retry_task: asyncio.Task[None] | None = None
+        retention_task: asyncio.Task[None] | None = None
+        log_hub_started = False
+        try:
             app.state.ctx = ctx
             ctx.health.update_status("main", True, "serving")
-            fleet_retry_task: asyncio.Task[None] | None = None
-            retention_task: asyncio.Task[None] | None = None
-            log_hub_started = False
-            try:
-                await warm_dummy_hash()
-                await log_hub.start()
-                log_hub_started = True
-                fleet_retry_task = await _start_fleet_token_issuance(
+            await warm_dummy_hash()
+            await log_hub.start()
+            log_hub_started = True
+            fleet_retry_task = await _start_fleet_token_issuance(
+                app.state.auth_writers,
+                settings.API_FLEET_TOKEN_PATH,
+                retry_delays=retry_delays,
+                monotonic=monotonic_clock,
+            )
+            app.state.fleet_token_retry_task = fleet_retry_task
+            app.state.retention_cycle_event.clear()
+            retention_task = asyncio.create_task(
+                _retention_loop(
                     app.state.auth_writers,
-                    settings.API_FLEET_TOKEN_PATH,
-                    retry_delays=retry_delays,
-                    monotonic=monotonic_clock,
-                )
-                app.state.fleet_token_retry_task = fleet_retry_task
-                app.state.retention_cycle_event.clear()
-                retention_task = asyncio.create_task(
-                    _retention_loop(
-                        app.state.auth_writers,
-                        interval_s=settings.API_RETENTION_INTERVAL_S,
-                        clock_synchronized=check_clock,
-                        cycle_event=app.state.retention_cycle_event,
-                    ),
-                    name="silvasonic-api-auth-retention",
-                )
-                app.state.retention_task = retention_task
-                logger.info(
-                    "api.ready",
-                    port=settings.API_PORT,
-                    api_version=API_VERSION,
-                    writes_enabled=settings.API_WRITES_ENABLED,
-                )
-                yield
-            finally:
-                for task in (fleet_retry_task, retention_task):
-                    if task is not None and not task.done():
-                        task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await task
-                app.state.fleet_token_retry_task = None
-                app.state.retention_task = None
-                if log_hub_started:
-                    await log_hub.stop()
-                await status_source.close()
-                if owns_engine:
-                    await engine.dispose()
-                if owns_writer and writer is not None:
-                    await writer.dispose()
-                if owns_auth_writer:
-                    await auth_writer.dispose()
+                    interval_s=settings.API_RETENTION_INTERVAL_S,
+                    clock_synchronized=check_clock,
+                    cycle_event=app.state.retention_cycle_event,
+                ),
+                name="silvasonic-api-auth-retention",
+            )
+            app.state.retention_task = retention_task
+            logger.info(
+                "api.ready",
+                port=settings.API_PORT,
+                api_version=API_VERSION,
+                writes_enabled=settings.API_WRITES_ENABLED,
+            )
+            if not getattr(app.state, "defer_sd_notify_ready", False):
+                notify_ready()
+            yield
+        except BaseException:
+            exit_exc = sys.exc_info()
+            raise
+        finally:
+            for task in (fleet_retry_task, retention_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            app.state.fleet_token_retry_task = None
+            app.state.retention_task = None
+            if log_hub_started:
+                await log_hub.stop()
+            await status_source.close()
+            if owns_engine:
+                await engine.dispose()
+            if owns_writer and writer is not None:
+                await writer.dispose()
+            if owns_auth_writer:
+                await auth_writer.dispose()
+            if getattr(app.state, "_sd_notify_stopping_sent", False):
+                with _suppress_notify_socket():
+                    await service_ctx.__aexit__(*exit_exc)
+            else:
+                await service_ctx.__aexit__(*exit_exc)
 
     app = FastAPI(
         title="Silvasonic Station API",
@@ -446,6 +501,8 @@ def create_app(
     app.state.settings = settings
     app.state.status_source = status_source
     app.state.log_hub = log_hub
+    app.state.defer_sd_notify_ready = False
+    app.state._sd_notify_stopping_sent = False
     app.state.host = host or HostProbe()
     app.state.renderer = SpectrogramRenderer()
     app.state.export_slot = ExportSlot()
