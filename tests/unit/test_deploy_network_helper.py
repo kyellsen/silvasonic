@@ -336,22 +336,58 @@ class TestNetworkHelperSystemdUnit:
             _validate_socket_parent(Path("/run/silvasonic/network-helper.sock"))
 
     def test_stopping_helper_leaves_recorder_status_files_untouched(self, tmp_path: Path) -> None:
-        runtime_root = tmp_path / "silvasonic"
+        """L5: stopping the unit must not trigger RuntimeDirectory deletion of status files."""
+
+        def _simulate_unit_stop(
+            unit_sections: dict[str, dict[str, list[str]]],
+            run_root: Path,
+            sock_path: Path,
+        ) -> None:
+            server = UnixSocketServer(sock_path, AsyncMock())
+            asyncio.run(server.stop())
+            service = unit_sections.get("Service", {})
+            preserve_vals = service.get("RuntimeDirectoryPreserve", [])
+            preserve = preserve_vals[-1].strip().lower() if preserve_vals else "no"
+            if preserve not in {"yes", "true", "1"}:
+                for entry in service.get("RuntimeDirectory", []):
+                    for rel in entry.split():
+                        shutil.rmtree(run_root / rel, ignore_errors=True)
+
+        status_payload = '{"service":"recorder","recorder":{"state":"recording"}}\n'
+
+        # Negative control: the pre-rc3 unit with RuntimeDirectory=silvasonic deletes status.json.
+        legacy_unit_file = tmp_path / "legacy.service"
+        legacy_unit_file.write_text(
+            "[Service]\nRuntimeDirectory=silvasonic\nRuntimeDirectoryMode=0755\n",
+            encoding="utf-8",
+        )
+        legacy_run = tmp_path / "legacy_run"
+        legacy_rt = legacy_run / "silvasonic"
+        legacy_rec = legacy_rt / "0869-0389-00000000CAFE"
+        legacy_rec.mkdir(parents=True)
+        legacy_status = legacy_rec / "status.json"
+        legacy_status.write_text(status_payload, encoding="utf-8")
+        legacy_sock = legacy_rt / "network-helper.sock"
+        legacy_sock.write_text("", encoding="utf-8")
+        _simulate_unit_stop(_parse_systemd_unit(legacy_unit_file), legacy_run, legacy_sock)
+        assert not legacy_status.exists()
+        assert not legacy_rt.exists()
+
+        # Shipped unit: stops cleanly without deleting /run/silvasonic or Recorder status files.
+        run_root = tmp_path / "run"
+        runtime_root = run_root / "silvasonic"
         helper_dir = runtime_root / "network-helper"
         recorder_dir = runtime_root / "0869-0389-00000000CAFE"
         helper_dir.mkdir(parents=True)
         recorder_dir.mkdir(parents=True)
 
         status_file = recorder_dir / "status.json"
-        status_payload = '{"service":"recorder","recorder":{"state":"recording"}}\n'
         status_file.write_text(status_payload, encoding="utf-8")
 
         sock_path = helper_dir / "network-helper.sock"
         sock_path.write_text("", encoding="utf-8")
 
-        fake_service = AsyncMock()
-        server = UnixSocketServer(sock_path, fake_service)
-        asyncio.run(server.stop())
+        _simulate_unit_stop(_parse_systemd_unit(_UNIT_PATH), run_root, sock_path)
 
         assert not sock_path.exists()
         assert helper_dir.is_dir()
@@ -382,7 +418,10 @@ class TestNetworkHelperSystemdUnit:
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, proc.stderr or proc.stdout
+        detail = (proc.stderr or proc.stdout).strip()
+        if proc.returncode != 0 and "Read-only file system" in detail:
+            pytest.skip(f"systemd-analyze cannot initialize in read-only sandbox: {detail}")
+        assert proc.returncode == 0, detail
 
     def test_resource_and_oom_limits_protect_recorders(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
