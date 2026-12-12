@@ -79,7 +79,7 @@
 | `SILVASONIC_API_ANALYSIS_REFRESH_S`              | Seconds the analysis reading (alerts, `pending_count`) is reused | `60.0`                         |
 | `SILVASONIC_API_EXPORT_MAX_ROWS`                 | Most detections one export file holds; more is `422 export_too_large` | `250000`              |
 | `SILVASONIC_API_EXPORT_DEADLINE_S`               | Seconds one export may stream; a longer one is aborted         | `600.0`                        |
-| `SILVASONIC_NETWORK_HELPER_SOCKET`               | The network helper's socket (ADR-0048); without it `/network` answers `503 network_unavailable` | `/run/silvasonic/network-helper.sock` |
+| `SILVASONIC_NETWORK_HELPER_SOCKET`               | The network helper's socket (ADR-0048); without it `/network` answers `503 network_unavailable` | `/run/silvasonic-network-helper/network-helper.sock` |
 | `SILVASONIC_API_CONTRACT_PATH`                   | The Station API contract (`openapi.yaml`); the image sets it   | `/app/docs/api/openapi.yaml`   |
 | `SILVASONIC_API_SETUP_CODE_PATH`                 | Setup code file (mode `0600`) read by `POST /api/v1/setup`, `setup_code` and `recover_admin` | unset (`None`)                 |
 | `SILVASONIC_API_TRUSTED_PROXIES`                 | Comma-separated IP addresses or CIDR networks of reverse proxies trusted for `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`; empty trusts no proxy headers; invalid values abort startup with exit code 3 | `""` (empty) |

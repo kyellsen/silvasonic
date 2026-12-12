@@ -93,7 +93,7 @@ PROTOCOL_VERSION: Final = 1
 MAX_MESSAGE_BYTES: Final = 64 * 1024
 
 #: Default path of the helper's socket on the host and in the ``api`` container.
-DEFAULT_SOCKET: Final = Path("/run/silvasonic/network-helper.sock")
+DEFAULT_SOCKET: Final = Path("/run/silvasonic-network-helper/network-helper.sock")
 
 #: The golden messages, ``<op>.<request|response|error>[-<variant>].json``.
 MESSAGES_DIR: Final = Path(__file__).with_name("network_messages")
