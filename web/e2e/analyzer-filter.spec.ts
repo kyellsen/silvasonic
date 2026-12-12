@@ -83,11 +83,58 @@ function waitAll(
   );
 }
 
-test("statistics sends the chosen analyzer to every stats and species request and omits it for all", async ({
+const SUMMARY_BY_ANALYZER: Record<"all" | "birdnet" | "bats", Schemas["StatsSummary"]> = {
+  all: {
+    ...recorded.summary.season,
+    recording_count: 48,
+    recorded_duration_s: 480,
+    detection_count: 142,
+    species_count: 12,
+    new_species_count: 3,
+  },
+  birdnet: {
+    ...recorded.summary.season,
+    recording_count: 48,
+    recorded_duration_s: 480,
+    detection_count: 123,
+    species_count: 10,
+    new_species_count: 2,
+  },
+  bats: {
+    ...recorded.summary.season,
+    recording_count: 48,
+    recorded_duration_s: 480,
+    detection_count: 19,
+    species_count: 2,
+    new_species_count: 1,
+  },
+};
+
+async function routeSummaryByAnalyzer(page: Page): Promise<void> {
+  await page.route("**/api/v1/stats/summary*", async (route) => {
+    const url = new URL(route.request().url());
+    const analyzer = url.searchParams.get("analyzer");
+    const body =
+      analyzer === "bats"
+        ? SUMMARY_BY_ANALYZER.bats
+        : analyzer === "birdnet"
+          ? SUMMARY_BY_ANALYZER.birdnet
+          : SUMMARY_BY_ANALYZER.all;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(body),
+    });
+  });
+}
+
+test("statistics sends the chosen analyzer to summary, stats and species and shows narrowed counts", async ({
   page,
 }) => {
   await playBack(page, TWO_ANALYZERS);
+  await routeSummaryByAnalyzer(page);
   const paths: readonly (string | ExpectedRequest)[] = [
+    "/stats/summary",
     "/stats/detections/timeline",
     "/stats/detections/heatmap",
     "/stats/detections/confidence",
@@ -95,9 +142,12 @@ test("statistics sends the chosen analyzer to every stats and species request an
     { path: "/species", extra: { sort: "detection_count" } },
   ];
 
-  const initial = waitAll(page, [...paths, "/stats/summary"], null);
+  const initial = waitAll(page, paths, null);
   await page.goto("/discover/statistics?range=season");
   await initial;
+  await expect(page.getByTestId("statistics-detections")).toContainText("142");
+  await expect(page.getByTestId("statistics-species")).toContainText("12");
+  await expect(page.getByTestId("statistics-species")).toContainText("New species: 3");
 
   const picker = page.getByTestId("filter-analyzer");
   await expect(picker).toBeVisible();
@@ -107,26 +157,35 @@ test("statistics sends the chosen analyzer to every stats and species request an
   await picker.selectOption("bats");
   await narrowed;
   await expect(page).toHaveURL(/[?&]analyzer=bats\b/);
-  await expect(page.getByTestId("statistics-species-analyzer-note")).toBeVisible();
+  await expect(page.getByTestId("statistics-detections")).toContainText("19");
+  await expect(page.getByTestId("statistics-detections")).not.toContainText("142");
+  await expect(page.getByTestId("statistics-species")).toContainText("2");
+  await expect(page.getByTestId("statistics-species")).toContainText("New species: 1");
 
-  // Reload reproduces the filter from URL state.
+  // Reload reproduces the filter from URL state and keeps the narrowed summary figures.
   const reloaded = waitAll(page, paths, "bats");
   await page.reload();
   await reloaded;
   await expect(picker).toHaveValue("bats");
+  await expect(page.getByTestId("statistics-detections")).toContainText("19");
+  await expect(page.getByTestId("statistics-species")).toContainText("2");
 
-  // Switching back to "all" clears the URL param and sends no analyzer query.
-  const cleared = waitAll(page, [...paths, "/stats/summary"], null);
+  // Switching back to "all" clears the URL param, omits analyzer, and restores unnarrowed totals.
+  const cleared = waitAll(page, paths, null);
   await picker.selectOption("");
   await cleared;
   await expect(page).not.toHaveURL(/[?&]analyzer=/);
+  await expect(page.getByTestId("statistics-detections")).toContainText("142");
+  await expect(page.getByTestId("statistics-species")).toContainText("12");
 });
 
-test("overview sends the chosen analyzer to every stats, detections and species request and omits it for all", async ({
+test("overview sends the chosen analyzer to summary, stats, detections and species and shows narrowed counts", async ({
   page,
 }) => {
   await playBack(page, TWO_ANALYZERS);
+  await routeSummaryByAnalyzer(page);
   const paths = [
+    "/stats/summary",
     "/stats/detections/timeline",
     "/stats/detections/heatmap",
     "/detections",
@@ -136,6 +195,9 @@ test("overview sends the chosen analyzer to every stats, detections and species 
   const initial = waitAll(page, paths, null);
   await page.goto("/?range=season");
   await initial;
+  await expect(page.getByTestId("tile-detections")).toContainText("142");
+  await expect(page.getByTestId("tile-species")).toContainText("12");
+  await expect(page.getByTestId("tile-recorded")).toContainText("48");
 
   const picker = page.getByTestId("filter-analyzer");
   await expect(picker).toBeVisible();
@@ -144,12 +206,18 @@ test("overview sends the chosen analyzer to every stats, detections and species 
   await picker.selectOption("birdnet");
   await narrowed;
   await expect(page).toHaveURL(/[?&]analyzer=birdnet\b/);
-  await expect(page.getByTestId("tile-species-analyzer-note")).toBeVisible();
+  await expect(page.getByTestId("tile-detections")).toContainText("123");
+  await expect(page.getByTestId("tile-detections")).not.toContainText("142");
+  await expect(page.getByTestId("tile-species")).toContainText("10");
+  await expect(page.getByTestId("tile-species")).toContainText("New species: 2");
+  await expect(page.getByTestId("tile-recorded")).toContainText("48");
 
   const cleared = waitAll(page, paths, null);
   await picker.selectOption("");
   await cleared;
   await expect(page).not.toHaveURL(/[?&]analyzer=/);
+  await expect(page.getByTestId("tile-detections")).toContainText("142");
+  await expect(page.getByTestId("tile-species")).toContainText("12");
 });
 
 test("species page sends the chosen analyzer to stats, detections and export and omits it for all", async ({

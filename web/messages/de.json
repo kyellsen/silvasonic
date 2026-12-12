@@ -210,7 +210,6 @@
   "diagnostics_uptime": "Laufzeit",
   "discover_analyzer": "Analyse",
   "discover_analyzer_all": "Alle Analysen",
-  "discover_analyzer_species_note": "Artenzahlen pro Analyse werden noch nicht gemeldet.",
   "discover_confidence": "Mindestkonfidenz",
   "discover_confidence_all": "Alle",
   "discover_confidence_label": "Balkendiagramm der Erkennungen je Zehntel Konfidenz",
