@@ -15,14 +15,17 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import math
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import wave
 import weakref
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -581,3 +584,197 @@ class TestBirdNETMarkerLifecycle:
 
         assert model_runtime.load_engine.call_count == 1
         assert hasattr(birdnet_service, "is_marker_present")
+
+
+@pytest.mark.unit
+class TestBirdNETSubprocessActiveLifecycle:
+    """L3/L4: Subprocess idle-to-active real analysis proves lazy imports & zero HTTP."""
+
+    def test_lifecycle_idle_to_real_analysis_resolves_lazy_imports_without_httpx(
+        self, tmp_path: Path
+    ) -> None:
+        """L3/L4: Fresh subprocess boots idle, activates on marker, runs real analysis & clip."""
+        data_root = tmp_path / "data"
+        (data_root / "config" / "modules").mkdir(parents=True)
+        audio_path = data_root / "recorder" / "mic" / "data" / "processed" / "seg.wav"
+        audio_path.parent.mkdir(parents=True)
+        # Write 3.5 s of 48 kHz mono PCM_16 audio using stdlib only
+        sample_rate = 48_000
+        n_frames = int(3.5 * sample_rate)
+        pcm = struct.pack(
+            f"<{n_frames}h",
+            *(
+                int(12000 * math.sin(2.0 * math.pi * 1000.0 * i / sample_rate))
+                for i in range(n_frames)
+            ),
+        )
+        with wave.open(str(audio_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm)
+
+        report_path = tmp_path / "active_report.json"
+        script = """
+import asyncio, contextlib, json, os, pathlib, sys, uuid
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+FORBIDDEN = (
+    "numpy",
+    "scipy",
+    "soundfile",
+    "soxr",
+    "onnxruntime",
+    "ai_edge_litert",
+    "torch",
+    "httpx",
+)
+HTTP_MODS = ("httpx", "silvasonic.core.enrichment")
+
+def _matching(prefixes):
+    return sorted(
+        m for m in sys.modules
+        if any(m == p or m.startswith(f"{p}.") for p in prefixes)
+    )
+
+from silvasonic.birdnet import service as bn_svc
+from silvasonic.birdnet.service import BirdNETService
+from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
+
+@contextlib.asynccontextmanager
+async def _dummy_session():
+    yield None
+
+async def _main():
+    data_root = pathlib.Path(os.environ["SILVASONIC_DATA_ROOT"])
+    marker = data_root / "config" / "modules" / "birdnet.enabled"
+    svc = BirdNETService()
+    svc.birdnet_config = BirdnetSettings(min_confidence=0.5)
+    svc.station_config = StationSettings(latitude=None, longitude=None)
+    svc._refresh_config = AsyncMock()
+
+    finished = asyncio.Event()
+    recorded_detections = []
+
+    class _FakeTable:
+        labels = ("Turdus merula_Eurasian Blackbird",)
+        names = ["Turdus merula_Eurasian Blackbird"]
+        def by_name(self):
+            return {}
+
+    class _FakeEngine:
+        sample_rate_hz = 48_000
+        window_samples = 144_000
+        def scores(self, chunk, sensitivity):
+            import numpy as np
+            return np.array([0.92], dtype=np.float32)
+
+    rec = MagicMock()
+    rec.id = uuid.UUID("0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f")
+    rec.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
+    rec.processed_path = "mic/data/processed/seg.wav"
+    rec.raw_path = "mic/data/raw/seg.wav"
+    rec.analysis_state = {
+        "birdnet": {"state": "running", "claimed_at": "2026-06-15T06:00:11Z", "attempt": 1}
+    }
+
+    claimed = False
+    async def _claim():
+        nonlocal claimed
+        if claimed:
+            return None
+        claimed = True
+        return rec
+
+    async def _finish(_rec, _state, detections=None):
+        if detections:
+            recorded_detections.extend(detections)
+        finished.set()
+
+    with (
+        patch.object(bn_svc, "verify_files", return_value=None),
+        patch.object(bn_svc, "register_models", new=AsyncMock()),
+        patch.object(bn_svc, "register_species", new=AsyncMock()),
+        patch.object(bn_svc, "count_pending", new=AsyncMock(return_value=0)),
+        patch.object(bn_svc, "get_session", new=_dummy_session),
+        patch.object(svc, "_claim_next_recording", new=_claim),
+        patch.object(svc, "_finish_recording", new=_finish),
+        patch.object(svc, "_previous_segment_path", new=AsyncMock(return_value=None)),
+        patch.object(svc, "_release_exhausted", new=AsyncMock()),
+        patch.object(svc, "_add_missing_common_names", new=AsyncMock()),
+    ):
+        # Inject model stubs directly into module __dict__ without triggering PEP 562 __getattr__
+        bn_svc.__dict__["read_label_table"] = lambda _m, _d: _FakeTable()
+        bn_svc.__dict__["load_engine"] = lambda _m, _d, _t: _FakeEngine()
+        task = asyncio.create_task(svc.run())
+        try:
+            await asyncio.sleep(0.06)
+            idle_forbidden = _matching(FORBIDDEN)
+            marker.write_bytes(b"")
+            await asyncio.wait_for(finished.wait(), timeout=15.0)
+            marker.unlink()
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while asyncio.get_running_loop().time() < deadline:
+                comp = svc.health.get_status()["components"].get("birdnet", {})
+                if comp.get("details") == "idle":
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            svc._shutdown_event.set()
+            await asyncio.wait_for(task, timeout=5.0)
+
+    clip_rel = recorded_detections[0].clip_path if recorded_detections else None
+    clip_file = (svc.clips_dir.parent / clip_rel) if clip_rel else None
+    report = {
+        "idle_forbidden": idle_forbidden,
+        "post_analysis_numpy_loaded": "numpy" in sys.modules,
+        "post_analysis_soundfile_loaded": "soundfile" in sys.modules,
+        "post_analysis_http_modules": _matching(HTTP_MODS),
+        "detection_count": len(recorded_detections),
+        "clip_exists": bool(clip_file and clip_file.is_file()),
+        "clip_size": clip_file.stat().st_size if (clip_file and clip_file.is_file()) else 0,
+    }
+    out = pathlib.Path(os.environ["SILVASONIC_TEST_REPORT_PATH"])
+    out.write_text(json.dumps(report), encoding="utf-8")
+
+asyncio.run(_main())
+"""
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("SILVASONIC_") and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC")
+        }
+        env.update(
+            {
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "SILVASONIC_DATA_ROOT": str(data_root),
+                "SILVASONIC_WORKER_MARKER_REQUIRED": "true",
+                "SILVASONIC_MARKER_POLL_INTERVAL_S": "0.02",
+                "SILVASONIC_POLLING_INTERVAL_S": "0.02",
+                "SILVASONIC_REDIS_URL": "",
+                "SILVASONIC_HEALTH_HTTP_ENABLED": "false",
+                "SILVASONIC_TEST_REPORT_PATH": str(report_path),
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"Subprocess failed:\nstderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+        )
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["idle_forbidden"] == []
+        assert report["post_analysis_numpy_loaded"] is True
+        assert report["post_analysis_soundfile_loaded"] is True
+        assert report["detection_count"] >= 1
+        assert report["clip_exists"] is True
+        assert report["clip_size"] > 0
+        assert report["post_analysis_http_modules"] == []
