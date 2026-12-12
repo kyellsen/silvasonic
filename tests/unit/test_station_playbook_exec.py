@@ -1173,10 +1173,9 @@ class TestStationPlaybookRealExecution:
         assert (
             by_task["Remove the staged native release tarball after installation"]["status"] == "ok"
         )
-        assert (
-            by_task["Stop the running stack before the code under it changes"]["status"]
-            == "changed"
-        )
+        stop_ev = by_task["Stop the running stack before the code under it changes"]
+        assert stop_ev["status"] == "changed"
+        assert stop_ev["msg"] == {"silvasonic_recorder_stale": "bool"}
         assert by_task["Remove surviving legacy FFmpeg Recorder containers"]["status"] == "changed"
         assert (
             by_task["Apply /etc/tmpfiles.d/silvasonic.conf with systemd-tmpfiles"]["status"]
@@ -2078,3 +2077,42 @@ class TestStationPlaybookRealExecution:
             assert ev["status"] == "failed"
             assert ev["failed_when_result"] is True
             assert all(e["task"] != f"sentinel:{case_id}" for e in run.events)
+
+    def test_conditional_probe_evaluates_copied_task_level_vars(
+        self, tmp_path: Path, ansible_engine: AnsibleEnginePreflight
+    ) -> None:
+        """F6: conditional probes must force Ansible to render copied task-level vars."""
+        ansible_playbook = _require_ansible_engine(ansible_engine)
+        indexed = _index_effective_tasks()
+        stop_name = "Stop the running stack before the code under it changes"
+        broken_eff = copy.deepcopy(indexed[stop_name])
+        broken_eff.task["vars"]["silvasonic_recorder_stale"] = (
+            "{{ silvasonic_stale.no_such_attribute.deeper }}"
+        )
+        mutated_index = {**indexed, stop_name: broken_eff}
+
+        play = _make_play(
+            "broken_task_vars",
+            {
+                "silvasonic_has_native_recorder": True,
+                "silvasonic_installed": {"stat": {"exists": True}},
+                "silvasonic_head": {"stdout": _COMMIT_B},
+                "silvasonic_commit": _COMMIT_A,
+                "silvasonic_stale": {"stdout_lines": ["silvasonic-controller"]},
+                "silvasonic_fresh_database": False,
+                "silvasonic_legacy_recorders_before_stop": {"stdout_lines": []},
+                "silvasonic_stack_stop": {"rc": 0},
+            },
+            [_build_conditional_probe_task(mutated_index, stop_name)],
+        )
+        run = _run_harness_playbook(
+            ansible_playbook,
+            tmp_path,
+            "broken_task_vars",
+            [play],
+            tmpdir=ansible_engine.tmpdir,
+        )
+        assert run.returncode != 0, (
+            "Conditional probe did not evaluate copied task-level vars (lazy vars skipped)"
+        )
+        assert run.event(stop_name, play="broken_task_vars")["status"] == "failed"
