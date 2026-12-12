@@ -324,9 +324,27 @@ class TestStage2UnitSetAndDirectives:
             "silvasonic-birdnet.service",
             "silvasonic-bats.service",
             "silvasonic-fleet-agent.service",
-            "silvasonic-network-helper.service",
         }
         assert expected_wants <= wants, f"silvasonic.target Wants= missing {expected_wants - wants}"
+
+    def test_optional_root_network_helper_is_not_unconditionally_started_by_target(self) -> None:
+        """L1: root network-helper must remain opt-in (disable-able via systemctl disable)."""
+        target = _parse_unit(_SYSTEMD_DIR / "silvasonic.target")
+        helper = _parse_unit(_SYSTEMD_DIR / "silvasonic-network-helper.service")
+        wants = set(_tokens(target, "Unit", "Wants"))
+        helper_conditions = [k for k in helper["Unit"] if k.startswith("Condition")]
+
+        assert "silvasonic.target" in _tokens(helper, "Install", "WantedBy"), (
+            "silvasonic-network-helper.service must declare WantedBy=silvasonic.target for opt-in"
+        )
+        assert "silvasonic.target" in _tokens(helper, "Unit", "PartOf"), (
+            "silvasonic-network-helper.service must declare PartOf=silvasonic.target"
+        )
+        if "silvasonic-network-helper.service" in wants:
+            assert helper_conditions, (
+                "L1: static Wants=silvasonic-network-helper.service without a Condition*= "
+                "makes systemctl disable ineffective for the opt-in root Wi-Fi daemon"
+            )
 
     @pytest.mark.parametrize("unit_name", sorted(_STAGE2_PYTHON_SERVICES))
     def test_stage2_python_unit_common_env_and_release_env(self, unit_name: str) -> None:
@@ -709,17 +727,20 @@ class TestPerUnitHardeningAndSlices:
                 assert service.get("WatchdogSec"), f"{name} must set WatchdogSec="
 
     def test_only_recorder_is_in_capture_slice(self) -> None:
-        """Addendum #4: only silvasonic-recorder@.service sits in silvasonic-capture.slice."""
+        """Addendum #4 & L3: only Recorder in capture slice; Stage 2 units stay in system.slice."""
         capture_members: set[str] = set()
         for unit_path in _discovered_service_units():
             unit = _parse_unit(unit_path)
             slices = unit["Service"].get("Slice", [])
-            assert len(slices) == 1, f"{unit_path.name} must declare exactly one Slice="
-            if slices[0] == "silvasonic-capture.slice":
+            if unit_path.name == "silvasonic-recorder@.service":
+                assert slices == ["silvasonic-capture.slice"], (
+                    f"Recorder must sit in silvasonic-capture.slice, got {slices!r}"
+                )
                 capture_members.add(unit_path.name)
             else:
-                assert slices[0] == "silvasonic.slice", (
-                    f"{unit_path.name} must sit in silvasonic.slice, got {slices[0]!r}"
+                assert not slices or slices == ["system.slice"], (
+                    f"L3: {unit_path.name} must use default system.slice rather than inheriting "
+                    f"silvasonic.slice's Stage 1 transitional 1000/1000 weights, got {slices!r}"
                 )
         assert capture_members == {"silvasonic-recorder@.service"}, (
             f"Only Recorder belongs in silvasonic-capture.slice, got {capture_members}"
@@ -1260,6 +1281,33 @@ class TestNativeCaddyfileAndDropin:
         # S3-3: static web root at /opt/silvasonic/current/web.
         assert "root * /opt/silvasonic/current/web" in site_lines
 
+    def test_caddyfile_and_dropin_isolate_admin_api_off_loopback_tcp(self) -> None:
+        """M1: Caddy must not expose its default localhost:2019 TCP admin API to local units."""
+        active = _strip_caddy_comments(_CADDYFILE.read_text(encoding="utf-8"))
+        blocks = _caddy_top_level_blocks(active)
+        global_blocks = [body for header, body in blocks if not header]
+        assert len(global_blocks) == 1
+        admin_lines = [line for line in global_blocks[0] if line.startswith("admin ")]
+        assert len(admin_lines) == 1, (
+            "M1: Caddyfile global block must set `admin` explicitly so Caddy does not bind "
+            f"its default loopback TCP admin API on localhost:2019: {global_blocks[0]!r}"
+        )
+        admin_target = admin_lines[0].split(None, 1)[1].strip()
+        assert admin_target == "unix//run/caddy/admin.sock", (
+            f"M1: expected Unix-socket admin endpoint unix//run/caddy/admin.sock, "
+            f"got {admin_target!r}"
+        )
+
+        dropin = _parse_unit(_CADDY_DROPIN)
+        service = dropin["Service"]
+        assert service.get("RuntimeDirectory") == ["caddy"], (
+            "M1: caddy drop-in must create RuntimeDirectory=caddy for /run/caddy/admin.sock"
+        )
+        assert service.get("RuntimeDirectoryMode") == ["0700"], (
+            "M1: caddy drop-in must set RuntimeDirectoryMode=0700 so only caddy/root can reach "
+            "the admin socket"
+        )
+
     @pytest.mark.parametrize(
         ("scheme", "host_with_port", "forwarded_host", "expected"),
         [
@@ -1335,7 +1383,10 @@ class TestNativeCaddyfileAndDropin:
         }
         service = dropin["Service"]
         assert service.get("EnvironmentFile") == ["-/etc/silvasonic/gateway.env"]
-        assert service.get("Slice") == ["silvasonic.slice"]
+        assert "Slice" not in service or service.get("Slice") == ["system.slice"], (
+            "L3: caddy drop-in must stay in default system.slice rather than inheriting "
+            f"silvasonic.slice's Stage 1 transitional weights, got {service.get('Slice')!r}"
+        )
         assert service.get("ProtectSystem") == ["strict"]
         assert service.get("ProtectHome") == ["yes"]
         assert "/var/lib/caddy" in _tokens(dropin, "Service", "ReadWritePaths"), (
