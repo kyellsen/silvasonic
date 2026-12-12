@@ -2539,15 +2539,16 @@
                         start_path = "already_active"
                     else:
                         changed = True
-                        unit_state = _is_active(unit)
-                        if udev_wants and unit_state not in ("active", "activating", "reloading"):
-                            udev_deadline = time.monotonic() + min(3.0, proof_seconds)
-                            while time.monotonic() < udev_deadline:
-                                time.sleep(min(poll_interval, 0.1))
-                                unit_state = _is_active(unit)
-                                if unit_state in ("active", "activating", "reloading"):
-                                    break
-                        if unit_state in ("active", "activating", "reloading"):
+                        if triggered:
+                            unit_state = _is_active(unit)
+                            if udev_wants and unit_state not in ("active", "activating", "reloading"):
+                                udev_deadline = time.monotonic() + min(3.0, proof_seconds)
+                                while time.monotonic() < udev_deadline:
+                                    time.sleep(min(poll_interval, 0.1))
+                                    unit_state = _is_active(unit)
+                                    if unit_state in ("active", "activating", "reloading"):
+                                        break
+                        if triggered and unit_state in ("active", "activating", "reloading"):
                             start_path = "udev"
                         else:
                             start_proc = subprocess.run(
