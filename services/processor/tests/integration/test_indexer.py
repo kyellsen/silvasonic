@@ -789,3 +789,87 @@ class TestSegmentJournalIntegration:
             assert count == 4
         finally:
             await engine.dispose()
+
+    async def test_restart_suppresses_replayed_cross_run_gap_but_emits_new_offline_gap(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+    ) -> None:
+        """Real SQLite: restart suppresses already-indexed gaps while emitting new offline gaps."""
+        import structlog
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session:
+                await _seed_microphone(session, "ultra-01")
+
+            ws = tmp_path / "ultra-01"
+            raw_dir = ws / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jpath = ws / "journal" / "segments-2027-02-01.jsonl"
+
+            stem_a0 = "2027-02-01T10-00-00Z_10s_aaaa1111_00000000"
+            stem_b0 = "2027-02-01T10-00-25Z_10s_bbbb2222_00000000"
+            (raw_dir / f"{stem_a0}.flac").write_bytes(b"raw-a0")
+            (raw_dir / f"{stem_b0}.flac").write_bytes(b"raw-b0")
+            self._write_journal_entry(
+                jpath,
+                stem=stem_a0,
+                run_id="aaaa1111",
+                sequence=0,
+                started_at="2027-02-01T10:00:00Z",
+                include_processed=False,
+            )
+            self._write_journal_entry(
+                jpath,
+                stem=stem_b0,
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-02-01T10:00:25Z",
+                include_processed=False,
+            )
+
+            # First start: emits the A -> B gap once and indexes both segments
+            async with factory() as session:
+                r1 = await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+            assert r1.new == 2
+            assert len(r1.cross_run_gaps) == 1
+            assert r1.cross_run_gaps[0].gap_s == pytest.approx(15.0)
+
+            # Restart with fresh IndexerState over the same journal: zero replayed gaps/warnings
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    r_restart = await indexer.index_recordings(
+                        session, tmp_path, state=indexer.IndexerState()
+                    )
+            assert r_restart.new == 0
+            assert r_restart.cross_run_gaps == []
+            assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs)
+
+            # New run C0 happens while Processor is stopped; next restart emits ONLY B -> C
+            stem_c0 = "2027-02-01T10-00-45Z_10s_cccc3333_00000000"
+            (raw_dir / f"{stem_c0}.flac").write_bytes(b"raw-c0")
+            self._write_journal_entry(
+                jpath,
+                stem=stem_c0,
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-02-01T10:00:45Z",
+                include_processed=False,
+            )
+            with structlog.testing.capture_logs() as logs_offline:
+                async with factory() as session:
+                    r_offline = await indexer.index_recordings(
+                        session, tmp_path, state=indexer.IndexerState()
+                    )
+            assert r_offline.new == 1
+            assert len(r_offline.cross_run_gaps) == 1
+            assert r_offline.cross_run_gaps[0].prev_run_id == "bbbb2222"
+            assert r_offline.cross_run_gaps[0].run_id == "cccc3333"
+            assert r_offline.cross_run_gaps[0].gap_s == pytest.approx(10.0)
+            warn_events = [e for e in logs_offline if e.get("event") == "indexer.cross_run_gap"]
+            assert len(warn_events) == 1
+            assert warn_events[0]["run_id"] == "cccc3333"
+        finally:
+            await engine.dispose()

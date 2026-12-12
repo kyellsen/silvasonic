@@ -730,3 +730,169 @@ class TestJournalMemoryBounds:
         assert result.new == 1
         assert result.skipped == lines - 1
         assert result.errors == 0
+
+
+@pytest.mark.unit
+class TestCrossRunGapEdgeCases:
+    """F3: Middle-hole completion, late rescue backfill, and restart replay suppression."""
+
+    async def test_middle_hole_completion_does_not_overstate_cross_run_gap(
+        self, tmp_path: Path
+    ) -> None:
+        """Journal ``A0, A2, A1(completed), B0`` measures gap from ``end(A2)``, not ``A1``."""
+        ws = "ultra-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-02-01.jsonl"
+        stem_a0 = "2027-02-01T10-00-00Z_10s_aaaa1111_00000000"
+        stem_a2 = "2027-02-01T10-00-20Z_10s_aaaa1111_00000002"
+        stem_a1 = "2027-02-01T10-00-10Z_10s_aaaa1111_00000001"
+        stem_b0 = "2027-02-01T10-00-35Z_10s_bbbb2222_00000000"
+
+        for stem, run_id, seq, started_at in [
+            (stem_a0, "aaaa1111", 0, "2027-02-01T10:00:00Z"),
+            (stem_a2, "aaaa1111", 2, "2027-02-01T10:00:20Z"),
+            # Middle hole completed out of order after A2
+            (stem_a1, "aaaa1111", 1, "2027-02-01T10:00:10Z"),
+            (stem_b0, "bbbb2222", 0, "2027-02-01T10:00:35.500000Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        state = indexer.IndexerState()
+        session = AsyncMock()
+        result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert len(result.cross_run_gaps) == 1
+        gap = result.cross_run_gaps[0]
+        assert gap.prev_run_id == "aaaa1111"
+        assert gap.run_id == "bbbb2222"
+        assert gap.prev_segment == stem_a2
+        assert gap.segment == stem_b0
+        assert gap.gap_s == pytest.approx(5.5)
+
+    async def test_late_rescue_backfill_for_prior_run_emits_no_spurious_gap(
+        self, tmp_path: Path
+    ) -> None:
+        """Backfilling ``A1`` after ``B0`` started must not emit spurious gaps or disturb ``B``."""
+        ws = "ultra-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-02-01.jsonl"
+        stem_a0 = "2027-02-01T10-00-00Z_10s_aaaa1111_00000000"
+        stem_a2 = "2027-02-01T10-00-20Z_10s_aaaa1111_00000002"
+        stem_b0 = "2027-02-01T10-00-35Z_10s_bbbb2222_00000000"
+        stem_a1 = "2027-02-01T10-00-10Z_10s_aaaa1111_00000001"
+        stem_b1 = "2027-02-01T10-00-45Z_10s_bbbb2222_00000001"
+        stem_c0 = "2027-02-01T10-01-00Z_10s_cccc3333_00000000"
+
+        for stem, run_id, seq, started_at in [
+            (stem_a0, "aaaa1111", 0, "2027-02-01T10:00:00Z"),
+            (stem_a2, "aaaa1111", 2, "2027-02-01T10:00:20Z"),
+            (stem_b0, "bbbb2222", 0, "2027-02-01T10:00:35Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        state = indexer.IndexerState()
+        session = AsyncMock()
+        r1 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert len(r1.cross_run_gaps) == 1
+        assert r1.cross_run_gaps[0].gap_s == pytest.approx(5.0)
+
+        # Late rescue appends A1 for already-superseded run aaaa1111, followed by B1
+        for stem, run_id, seq, started_at in [
+            (stem_a1, "aaaa1111", 1, "2027-02-01T10:00:10Z"),
+            (stem_b1, "bbbb2222", 1, "2027-02-01T10:00:45Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        with structlog.testing.capture_logs() as logs:
+            r2 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert r2.cross_run_gaps == []
+        assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs)
+
+        # Next run C0 measures from end(B1) = 10:00:55Z -> gap = 5.0s
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_c0,
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-02-01T10:01:00Z",
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        r3 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert len(r3.cross_run_gaps) == 1
+        assert r3.cross_run_gaps[0].prev_run_id == "bbbb2222"
+        assert r3.cross_run_gaps[0].prev_segment == stem_b1
+        assert r3.cross_run_gaps[0].gap_s == pytest.approx(5.0)
+
+    async def test_restart_over_already_indexed_segments_suppresses_replayed_gap(
+        self, tmp_path: Path
+    ) -> None:
+        """A fresh IndexerState over already-indexed segments emits zero replayed gap warnings."""
+        ws = "ultra-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-02-01.jsonl"
+        stem_a0 = "2027-02-01T10-00-00Z_10s_aaaa1111_00000000"
+        stem_b0 = "2027-02-01T10-00-25Z_10s_bbbb2222_00000000"
+
+        for stem, run_id, started_at in [
+            (stem_a0, "aaaa1111", "2027-02-01T10:00:00Z"),
+            (stem_b0, "bbbb2222", "2027-02-01T10:00:25Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=0,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        # Simulate DB already holding B0 (even after audio was deleted from disk)
+        existing_res = MagicMock()
+        existing_res.all.return_value = [(f"{ws}/data/raw/{stem_b0}.flac", None, 500000)]
+        session = AsyncMock()
+        session.execute.return_value = existing_res
+
+        fresh_state = indexer.IndexerState()
+        with structlog.testing.capture_logs() as logs:
+            result = await indexer.index_recordings(session, tmp_path, state=fresh_state)
+
+        assert result.cross_run_gaps == []
+        assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs)
