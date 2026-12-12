@@ -1,11 +1,11 @@
 # silvasonic-bats
 
-> **Status:** Partial (since v0.15.0) · **Tier:** 2 (Application, Managed by Controller) · **Instances:** Single · **Port:** 9500
+> **Status:** partial (since v0.15.0; native unit readiness in v0.13.0) · **Tier:** 2 (Application, Managed by Controller) · **Instances:** Single · **Port:** none (native systemd unit; legacy container `/healthy` port `9500` only while `SILVASONIC_HEALTH_HTTP_ENABLED=true`, Ruling E-5)
 >
-> 📋 **Milestone:** [v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)
+> 📋 **Milestone:** [v0.15.0](../../docs/development/milestones/milestone_0_15_0.md) · **Architecture:** [ADR-0042](../../docs/adr/0042-native-units-rust-first.md) (§2.4, §2.5, §2.10)
 
-**AS-IS:** The worker classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip, under the model's row in `analysis_models`. Unit and integration tests cover it. The Controller starts it once its module `bats` is switched on; a new station has it switched off, because its limits are an estimate until it is measured on the reference station ([What is missing](#what-is-missing)).
-**Target:** Started by the Controller like BirdNET, measured on the reference station.
+**AS-IS:** Offline worker that classifies bat calls in the 384 kHz Raw recordings of ultrasonic microphones with BSG-BAT v0.21 on ONNX Runtime. It looks for ultrasonic activity first, records for every recording whether there was any, runs the model only on windows that hold some, and stores one detection per bat pass with its clip and minimal `species` row, under the model's row in `analysis_models`. Supports native systemd readiness under ADR-0042: E-1 presence-only idle activation with lazy ML/numeric imports via `AnalysisWorker` (about `86 MiB` idle RSS once bytecode is precompiled, meeting the `<= 100 MiB` bound; about `103–111 MiB` today when compiling without bytecode caches), `SILVASONIC_DATA_ROOT` path derivation (`<data_root>/models/bats`), `sd_notify` watchdog/readiness, zero listening TCP ports, and strictly offline execution (no `httpx` or `EnrichmentTask`; species portrait fetching lives solely in [`silvasonic-processor`](../processor/README.md)). Legacy container defaults remain active until Wave 7 (Ruling E-5). Unit and integration tests cover it. The module `bats` remains switched off by default on stations until outdoor bat-night trigger calibration and Pi 5 limits are measured ([What is missing](#what-is-missing)).
+**TO-BE:** Runs exclusively as `silvasonic-bats.service` (`Type=notify`, `WatchdogSec=180s`, `PrivateNetwork=yes`, `IPAddressDeny=any`, `SILVASONIC_WORKER_MARKER_REQUIRED=true`, zero TCP ports, no Redis) from a native release build shipping precompiled bytecode (added in a separate package so stations idle at `<= 100 MiB` from first boot) once Wave 7 retires containers and Redis from stations, measured on the reference station.
 
 ---
 
@@ -23,13 +23,14 @@
 
 ---
 
-## 3. Core Responsibilities
+## 3. Core Responsibilities (AS-IS)
 
 ### Inputs
 
 *   **Audio files:** Raw recordings at 384 kHz from the Recorder workspace, mounted **read-only** (Consumer Principle, ADR-0009). The worker never reads the 48 kHz Processed stream and never resamples.
 *   **Database queue:** Recordings without a `bats` entry in `analysis_state`, by Worker Pull (ADR-0018).
 *   **Database configuration:** The `bats` section of the `settings` table (`silvasonic.core.schemas.bats.BatsSettings`), by Snapshot Refresh (ADR-0031): `min_confidence`, `clip_padding_s`, `thread_count`, `processing_order`, `trigger_threshold_db`, `trigger_min_frequency_hz`. A station without that section runs on the defaults. A stored value the model rejects costs only its own field, which keeps its value in use; the worker logs `bats.settings_invalid` with every field at fault, and leaves the row as it is.
+*   **Activation marker (E-1):** When `SILVASONIC_WORKER_MARKER_REQUIRED=true`, `AnalysisWorker` watches presence only of `<data_root>/config/modules/bats.enabled` (polled every `2.0 s`; file contents are never parsed). Absent means healthy `idle` with zero ML/numeric libraries imported.
 
 ### Processing
 
@@ -42,10 +43,9 @@
 
 ### Outputs
 
-*   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a `species` row the first time a species is detected (`category = "bat"`), and the recording's `analysis_state` entry, which says whether the recording holds ultrasonic activity (`ultrasonic_activity`, read by the storage rule).
+*   **Database rows:** `detections` (`analyzer = "bats"`), their hourly counts in `detection_rollups`, a minimal `species` row the first time a species is detected (`category = "bat"`, enriched offline-safely by [`silvasonic-processor`](../processor/README.md)), and the recording's `analysis_state` entry, which says whether the recording holds ultrasonic activity (`ultrasonic_activity`, read by the storage rule).
 *   **Audio clips:** WAV files in the worker's workspace under `clips/`, linked from the detection.
-*   **Species pictures and descriptions:** for each bat species it detected, an English and a German description and a picture from Wikipedia, with source, author and licence in its `species` row and the picture in the workspace under `wiki/img/` ([Species Enrichment](#species-enrichment)).
-*   **Redis heartbeats:** With the backlog, the counters of the analysis and the model (its `analysis_models` id, name, version, SHA-256 of the weights, licence) in the metadata (ADR-0019).
+*   **Runtime status, watchdog & optional Redis heartbeats:** Writes atomic `<runtime_path>/bats/status.json` (`activity` `"idle"` or `"running"`, `version` from `SILVASONIC_RELEASE_VERSION`, backlog, analysis counters, and model provenance) and emits systemd `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`). Optional Redis heartbeats are sent only when `SILVASONIC_REDIS_URL` is non-empty (ADR-0019, ADR-0042).
 
 ---
 
@@ -55,7 +55,8 @@
 | ---------------- | --------------------------------------------------------------------------------------------- |
 | **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle; `thread_count` takes effect at the worker's next start |
 | **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` + its own `analysis_state` entry |
-| **Concurrency**  | Queue Worker — spectrogram, trigger, inference and clip writing run in a thread (`run_in_executor`) |
+| **Concurrency**  | Queue Worker — spectrogram, trigger, inference and clip writing run in a thread (`run_in_executor`); model loads serialized via a lock |
+| **Network**      | Offline — `PrivateNetwork=yes`, `IPAddressDeny=any`; zero outbound HTTP and zero listening TCP ports when `SILVASONIC_HEALTH_HTTP_ENABLED=false` |
 | **State**        | Stateless (clips are output artifacts, not internal state)                                    |
 | **Privileges**   | Rootless                                                                                      |
 | **Resources**    | High — one inference thread; 512 MB and one CPU. About 370 MB at peak and a real-time factor of 0.05 on the workstation; the reference station is not measured |
@@ -66,21 +67,32 @@
 
 ---
 
-## 5. Configuration & Environment
+## 5. Configuration & Environment (AS-IS / TO-BE)
 
-### Infrastructure (.env / Container Variables)
+### Infrastructure (Native `station.env` & Legacy Container Variables)
+*(Paths resolve via `silvasonic.core.paths`: explicit override > `<SILVASONIC_DATA_ROOT>/<subpath>` > legacy `/data/...` or `/app/models` default under Ruling E-5.)*
 
-| Variable / Mount                | Description                                   | Default / Example  |
-| ------------------------------- | --------------------------------------------- | ------------------ |
-| `SILVASONIC_INSTANCE_ID`        | Service instance identifier                   | `bats`             |
-| `SILVASONIC_WORKSPACE_DIR`      | The worker's workspace (clips, read-write)    | `/data/bats`       |
-| `SILVASONIC_RECORDINGS_DIR`     | Recorder workspaces (read-only mount)         | `/data/recorder`   |
-| `SILVASONIC_REDIS_URL`          | Redis connection string                       | `redis://…:6379/0` |
-| `SILVASONIC_BATS_MODEL_DIR`     | Directory with the model's weights            | `/app/models`      |
-| `SILVASONIC_POLLING_INTERVAL_S` | Pause when no recording is waiting            | `2.0`              |
-| `SILVASONIC_DB_RETRY_INTERVAL_S`| Pause after a database error                  | `5.0`              |
-| `${WORKSPACE}/recorder:ro,z`    | All recorder workspaces (read-only)           | —                  |
-| `${WORKSPACE}/bats:z`           | The worker's workspace (clips, read-write)    | —                  |
+| Variable / Mount                    | Description                                                                                 | Default / Native Unit Value                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `SILVASONIC_DATA_ROOT`              | Single station persistent data root (ADR-0042 §2.4); unset keeps `/data/...` and `/app/models` | unset (native: `/var/lib/silvasonic`)          |
+| `SILVASONIC_RUNTIME_PATH`           | Volatile tmpfs root for atomic `<instance_id>/status.json`                                  | unset (native unit: `/run/silvasonic`)         |
+| `SILVASONIC_HEALTH_HTTP_ENABLED`    | Toggle legacy HTTP `/healthy` listener (`false` = zero TCP ports)                           | `true` (native unit: `false`)                  |
+| `SILVASONIC_REDIS_URL`              | Optional Redis heartbeat URL (`""` disables Redis cleanly)                                  | `redis://localhost:6379/0` (native unit: `""`) |
+| `SILVASONIC_RELEASE_VERSION`        | Station release string reported in `status.json`                                            | package version (native: release env)          |
+| `SILVASONIC_INSTANCE_ID`            | Service instance identifier                                                                 | `bats`                                         |
+| `SILVASONIC_WORKSPACE_DIR`          | The worker's workspace (clips, read-write)                                                  | `<data_root>/bats` or `/data/bats`             |
+| `SILVASONIC_RECORDINGS_DIR`         | Recorder workspaces (read-only)                                                             | `<data_root>/recorder` or `/data/recorder`     |
+| `SILVASONIC_BATS_MODEL_DIR`         | Directory with the model's weights (also respects `SILVASONIC_MODELS_DIR/bats`)             | `<data_root>/models/bats` or `/app/models`     |
+| `SILVASONIC_WORKER_MARKER_REQUIRED` | Gate active inference on presence of `<data_root>/config/modules/bats.enabled` (Ruling E-1) | `false` until Wave 7 (native unit: `true`)     |
+| `SILVASONIC_MARKER_POLL_INTERVAL_S` | Poll cadence (seconds) for the presence-only activation marker                              | `2.0`                                          |
+| `SILVASONIC_WORKER_MARKERS_DIR`     | Override directory holding `{analyzer}.enabled` marker files                                | `<data_root>/config/modules`                   |
+| `SILVASONIC_POLLING_INTERVAL_S`     | Pause when no recording is waiting                                                          | `2.0`                                          |
+| `SILVASONIC_DB_RETRY_INTERVAL_S`    | Pause after a database error                                                                | `5.0`                                          |
+| `NOTIFY_SOCKET`, `WATCHDOG_USEC`    | Provided by systemd (`Type=notify`, `WatchdogSec=180s`) for `sd_notify`                     | unset outside systemd (no-op)                  |
+| `${WORKSPACE}/recorder:ro,z`        | Legacy container mount: all recorder workspaces (read-only)                                 | —                                              |
+| `${WORKSPACE}/bats:z`               | Legacy container mount: the worker's workspace (clips, read-write)                          | —                                              |
+
+**TO-BE (Wave 7):** Container defaults (`/data/...`, `/app/models`, `SILVASONIC_HEALTH_HTTP_ENABLED=true`, `SILVASONIC_REDIS_URL=redis://...`, `SILVASONIC_WORKER_MARKER_REQUIRED=false`) are retired once native systemd units are the sole station runtime (ADR-0042 §2.10).
 
 ### Application Settings (Dynamic)
 
@@ -100,11 +112,10 @@
 
 ## 6. Technology Stack
 
-*   **ML runtime:** `onnxruntime` (CPU), one session, no spinning between runs.
-*   **Signal processing:** `numpy` (STFT, mel filter bank, normalisation, trigger). No `librosa`, no `scipy`, no Rust kernel: NumPy's FFT runs the loop natively (ADR-0045).
-*   **Audio I/O:** `soundfile` (read recordings, cut clips).
-*   **Python:** `silvasonic-core` (lifecycle, health, heartbeats, two-phase logging, database), `silvasonic-analysis` (the loop the analysis workers share).
-*   **HTTP:** `httpx`, through `silvasonic-core`'s extra `enrichment` (Wikipedia lookups of the species enrichment).
+*   **ML runtime:** `onnxruntime` (CPU), one session, no spinning between runs — imported lazily only after marker activation.
+*   **Signal processing:** `numpy` (STFT, mel filter bank, normalisation, trigger). No `librosa`, no `scipy`, no Rust kernel: NumPy's FFT runs the loop natively (ADR-0045) — imported lazily when active.
+*   **Audio I/O:** `soundfile` (read recordings, cut clips) — imported lazily when active.
+*   **Python:** `silvasonic-core` (lifecycle, health, `worker_marker`, `sd_notify`, heartbeats, two-phase logging, database), `silvasonic-analysis` (the marker-gated loop the analysis workers share). Zero outbound HTTP dependencies (`httpx` is never imported).
 *   **Model:** BSG-BAT v0.21, checkpoint `r1`, in the ONNX conversion [`tphakala/BSG-BAT`](https://huggingface.co/tphakala/BSG-BAT) — see [Model](#model).
 *   **Base image:** `python:3.14-slim-trixie` (Containerfile).
 
@@ -117,6 +128,7 @@
 *   **Does NOT** resample: a microphone below 384 kHz is not analysed.
 *   **Does NOT** run models under a non-commercial licence (BatDetect2 is opt-in and not built, ADR-0046).
 *   **Does NOT** delete recordings or clips (Janitor's job).
+*   **Does NOT** fetch species portraits or perform outbound HTTP (Processor's job; Bats runs offline under `PrivateNetwork=yes`).
 *   **Does NOT** manage its own container lifecycle (Controller's job).
 *   **Does NOT** provide a UI (Station API and Station app).
 
@@ -261,28 +273,33 @@ A detection stores `analyzer = "bats"`, `model_id` (the model's row in `analysis
 {"min_confidence": 0.5, "window_count": 6, "mean_confidence": 0.83}
 ```
 
-What ADR-0046 asks for with every result (model, version, SHA-256 of the weights, licence) is in the model's row, not repeated in `details`. A species the worker meets for the first time gets a `species` row of the label set `bsg-bat-0-21`, category `bat`; an existing row is never touched.
+What ADR-0046 asks for with every result (model, version, SHA-256 of the weights, licence) is in the model's row, not repeated in `details`. A species the worker meets for the first time gets a `species` row of the label set `bsg-bat-0-21`, category `bat`; an existing row is never touched (`Background` forms no pass and is never registered).
 
-### Species Enrichment
+Species portrait and Wikipedia description enrichment runs exclusively in [`silvasonic-processor`](../processor/README.md) (`silvasonic-processor.service`), which polls un-enriched `species` rows for both `birdnet` and `bats` and writes portraits to `<data_root>/bats/wiki/img/`. Bats itself imports neither `httpx` nor `EnrichmentTask` and makes zero outbound network calls.
 
-Bat species get what bird species get, from the same code (`silvasonic.core.enrichment`, described with BirdNET: [Species Enrichment](../birdnet/README.md#processing) and [Species Enrichment Task](../birdnet/README.md#species-enrichment-task)). The worker runs the enrichment task for its own species (`species.analyzer = "bats"`): started with the analysis loop, seeded from the `species` table, handed the labels of each recording once its result is stored, stopped in teardown. The article is the one of the scientific name the model reports (*Pipistrellus pipistrellus*), in English and German; the picture comes from Wikimedia Commons only, with the author, licence and file page Commons names, and lands in `wiki/img/{species_id}.jpg` of this workspace, where the Station API reads it by the row's analyzer (`GET /species/{id}/image`).
+### E-1 Presence-Only Idle Mode & Lazy Imports (AS-IS)
 
-*   **Never in the analysis loop.** Handing over is a set insert; the lookups run in their own asyncio task. A lookup that hangs, fails or finds Wikipedia unreachable holds up no recording: offline, the species stays queued and the task asks again after a pause of one minute, doubling up to one hour.
-*   **`Background` is never looked up.** It forms no pass, so it gets neither a detection nor a `species` row, and the enricher asks Wikipedia only about a row of this analyzer.
-*   **Network.** The worker reaches Wikipedia and Wikimedia Commons from the station network, as BirdNET does; only the scientific name leaves the station. Without internet the analysis runs as before and a species simply has no description or picture yet.
-*   **Limits.** The queue is in memory and rebuilt from the table at the next start. With both analyzers switched on, each runs its own task, so Wikipedia sees at most two lookups at a time from one station. A species reported by both analyzers has one row, filled by the analyzer that registered it first.
+Under native systemd (ADR-0042 §2.5, Ruling E-1), `silvasonic-bats.service` stays started under `silvasonic.target` while remaining switched off by default on stations until calibrated. `BatsService` inherits `AnalysisWorker`'s marker-gated idle loop (`silvasonic.analysis.worker`, backed by `silvasonic.core.worker_marker`):
+
+*   **Presence-only activation:** When `SILVASONIC_WORKER_MARKER_REQUIRED=true`, the worker checks existence only of `<data_root>/config/modules/bats.enabled` every `2.0 s` (`SILVASONIC_MARKER_POLL_INTERVAL_S`). Marker contents are never read or parsed. While `SILVASONIC_WORKER_MARKER_REQUIRED=false` (default until Wave 7 for E-5), Bats loads its model immediately as before.
+*   **Zero ML/numeric imports & idle RSS (`<= 100 MiB` with bytecode caches):** `bats/{__main__.py,service.py}` defer imports of `numpy`, `soundfile`, `onnxruntime`, `scipy`, `soxr`, `ai_edge_litert`, and `torch` until active analysis begins (`constants.py` supplies pure-Python `SAMPLE_RATE` and `CLIPS_DIR`). While idle without the marker, none of those modules appears in `sys.modules`, `<runtime_path>/bats/status.json` is written atomically with `activity: "idle"` and `version` from `SILVASONIC_RELEASE_VERSION`, `sd_notify` emits `READY=1` and periodic `WATCHDOG=1`, and no TCP socket is bound when `SILVASONIC_HEALTH_HTTP_ENABLED=false`. Resident memory (`VmRSS`) is about `86 MiB` (within the `<= 100 MiB` E-1 bound) when precompiled `.pyc` bytecode caches are present, versus about `103 MiB` compile-only (`~111 MiB` when also writing `.pyc` files) when the interpreter has to compile every imported module at startup because compilation arenas stay resident. Because current release builds do not yet precompile bytecode, fresh installs without `.pyc` caches idle at about `103–111 MiB` today (**TO-BE:** a separate package updates the native release build to ship precompiled bytecode so stations meet the `<= 100 MiB` idle bound from first boot).
+*   **Clean deactivation & model drop:** Removing `bats.enabled` while a recording is being analysed lets that recording finish and commit cleanly (never corrupting a DB claim). Once it finishes, `AnalysisWorker` calls `BatsService.release_model()` (clearing `_model` and `_provenance`), runs `gc.collect()`, and returns to healthy `idle`. Removing the marker during model-load retries or `hold_unhealthy` likewise returns Bats to healthy `idle`.
+*   **Watchdog discipline (`WatchdogSec=180s`):** `health.touch()` is called during marker polling, before `BsgBatModel` weight verification/load and `self_test`, throughout `INIT_RETRY_INTERVAL_S=300s` retry waits (`_wait_or_stop`), and before every analysis step and clip write so `ServiceContext`'s `WATCHDOG=1` stays well inside `WatchdogSec=180s`.
 
 ### Workspace & Path Structure
 
+**Native layout** (`SILVASONIC_DATA_ROOT=/var/lib/silvasonic`; legacy container mounts use `/data/bats`, `/data/recorder`, `/app/models`):
 ```
-/data/bats/                          # own workspace, read-write
-├── clips/
-│   └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
-└── wiki/img/
-    └── {species_id}.jpg             # picture from Wikipedia, one per species
-
-/data/recorder/                      # read-only mount
-└── {workspace_dir}/data/raw/*.wav   # input: 384 kHz
+<data_root>/
+├── bats/                            # own workspace, read-write
+│   ├── clips/
+│   │   └── {recording_id}_{start_ms}_{end_ms}_{Species}.wav
+│   └── wiki/img/                    # written by silvasonic-processor.service
+├── models/bats/                     # pinned bsgbat_v0.21_r1.onnx weights (RO)
+├── config/modules/
+│   └── bats.enabled                 # E-1 presence-only activation marker
+└── recorder/                        # read-only
+    └── {workspace_dir}/data/raw/*.flac | *.wav   # input: 384 kHz
 ```
 
 A clip at 384 kHz and 16 bit is 0.77 MB per second: 1.2 MB with the default padding, however long the pass. When a bat hunts through a whole 10 s segment (7.7 MB), its clip takes about 15 % of the recording; a clip of the whole pass took about 105 %, and as much again for a second species in the same segment.
@@ -321,5 +338,6 @@ Not a condition, each in another one's hands:
 - [ADR-0030: Database Runtime Resilience](../../docs/adr/0030-database-resilience.md) — Soft-Fail Loops
 - [ADR-0031: Runtime Tuning via DB Snapshot Refresh](../../docs/adr/0031-runtime-tuning-snapshot-refresh.md) — Snapshot Refresh
 - [ADR-0037: SQLite as the Station Database](../../docs/adr/0037-sqlite-station-database.md) — short transactions, rollups in the detection's transaction
+- [ADR-0042: Native systemd Units & Rust-First Architecture](../../docs/adr/0042-native-units-rust-first.md) — E-1 idle activation, offline workers, `SILVASONIC_DATA_ROOT`
 - [Model check, December 2026](../../docs/development/research/bsg_bat_check_2026_12.md) — ONNX against PyTorch, NumPy against librosa, one checkpoint or six
 - [Milestone v0.15.0](../../docs/development/milestones/milestone_0_15_0.md)

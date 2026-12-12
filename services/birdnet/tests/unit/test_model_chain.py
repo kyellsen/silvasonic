@@ -33,14 +33,22 @@ TWELVE_K: RunnableModelKey = "birdnet-plus-3.0-12k"
 
 @pytest.fixture
 def memory_max(tmp_path: Path) -> Iterator[Callable[[str], None]]:
-    """The worker's ``memory.max``, as the cgroup file holds it."""
-    path = tmp_path / "memory.max"
+    """The worker's ``memory.max``, as its cgroup v2 unit directory holds it."""
+    proc_cgroup = tmp_path / "proc_cgroup"
+    proc_cgroup.write_text("0::/system.slice/silvasonic-birdnet.service\n", encoding="utf-8")
+    cg_root = tmp_path / "cgroup"
+    unit_dir = cg_root / "system.slice" / "silvasonic-birdnet.service"
+    unit_dir.mkdir(parents=True)
+    path = unit_dir / "memory.max"
     path.write_text("max\n", encoding="ascii")
 
     def set_to(value: str) -> None:
         path.write_text(f"{value}\n", encoding="ascii")
 
-    with patch("silvasonic.birdnet.service.CGROUP_MEMORY_MAX", path):
+    with (
+        patch("silvasonic.birdnet.service.PROC_SELF_CGROUP", proc_cgroup),
+        patch("silvasonic.birdnet.service.CGROUP_ROOT", cg_root),
+    ):
         yield set_to
 
 
@@ -78,7 +86,7 @@ class TestMemoryMax:
         assert memory_max_mib() == mib
 
     def test_no_file_is_no_limit(self, tmp_path: Path) -> None:
-        with patch("silvasonic.birdnet.service.CGROUP_MEMORY_MAX", tmp_path / "absent"):
+        with patch("silvasonic.birdnet.service.PROC_SELF_CGROUP", tmp_path / "absent"):
             assert memory_max_mib() is None
 
 
