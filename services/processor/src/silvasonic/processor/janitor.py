@@ -42,25 +42,31 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import json
 import os
 import shutil
+import stat
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import structlog
+from pydantic import ValidationError
+from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.disk import used_percent, writable_bytes
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
+from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
 from silvasonic.core.schemas.settings import StorageSettings
 from silvasonic.processor.clips import resolve_clip
+from silvasonic.processor.indexer import JOURNAL_SUPPORTED_MAJOR, parse_journal_date
 from silvasonic.processor.modules.janitor_stats import JanitorStats
-from sqlalchemy import TextClause, bindparam, text
+from sqlalchemy import TextClause, bindparam, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -526,6 +532,8 @@ def _finished_segment_files(
     recordings_dir: Path,
     streams_of: dict[str, list[Path]],
     totals: list[int],
+    *,
+    on_progress: Callable[[], None] | None = None,
 ) -> Iterator[_SegmentFile]:
     """Yield every finished segment file, ``{workspace}/data/{stream}/*.{flac,wav}``.
 
@@ -533,8 +541,21 @@ def _finished_segment_files(
     directory that resolves outside ``recordings_dir`` (a symlink) is
     skipped once, as a whole; a file that is a symlink is skipped.  The
     stream directories found are recorded in ``streams_of`` per workspace,
-    and the bytes of all files found are added to ``totals[0]``.
+    and the bytes of all files found are added to ``totals[0]``.  When
+    ``on_progress`` is supplied, it is invoked periodically while the walk
+    advances so a slow cold-cache Panic walk keeps maintenance liveness green.
     """
+    last_progress = time.monotonic()
+
+    def _maybe_touch() -> None:
+        nonlocal last_progress
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if now - last_progress >= 0.1:
+            on_progress()
+            last_progress = now
+
     root = recordings_dir.resolve()
     try:
         with os.scandir(recordings_dir) as listing:
@@ -542,6 +563,7 @@ def _finished_segment_files(
     except OSError:
         return
     for workspace in workspaces:
+        _maybe_touch()
         try:
             with os.scandir(Path(workspace.path) / "data") as listing:
                 streams = [Path(entry.path) for entry in listing if entry.is_dir()]
@@ -561,6 +583,7 @@ def _finished_segment_files(
             streams_of.setdefault(workspace.name, []).append(stream_dir)
             with entries:
                 for entry in entries:
+                    _maybe_touch()
                     if entry.name.endswith(".flac"):
                         stem = entry.name[:-5]
                     elif entry.name.endswith(".wav"):
@@ -609,15 +632,23 @@ def _filesystem_fallback_sync(
     reason: str,
     stop_below_percent: float | None,
     time_budget_s: float,
+    on_progress: Callable[[], None] | None = None,
 ) -> FallbackOutcome:
     """The Panic filesystem fallback, blocking; see :func:`filesystem_fallback`."""
     streams_of: dict[str, list[Path]] = {}
     totals = [0]
+    walk_iter = (
+        _finished_segment_files(recordings_dir, streams_of, totals, on_progress=on_progress)
+        if on_progress is not None
+        else _finished_segment_files(recordings_dir, streams_of, totals)
+    )
     files = heapq.nsmallest(
         batch_size * FALLBACK_MAX_BATCHES * 2,
-        _finished_segment_files(recordings_dir, streams_of, totals),
+        walk_iter,
         key=lambda f: f.mtime,
     )
+    if on_progress is not None:
+        on_progress()
     # One entry per segment, the oldest first by the older of its files
     segments: dict[tuple[str, str], None] = {}
     for f in files:
@@ -651,6 +682,8 @@ def _filesystem_fallback_sync(
     for first in range(0, len(order), batch_size):
         for workspace, stem in order[first : first + batch_size]:
             _unlink_segment(recordings_dir, streams_of.get(workspace, []), stem, outcome)
+        if on_progress is not None:
+            on_progress()
         if stop_below_percent is None:
             break  # one batch
         measured = used_percent(shutil.disk_usage(recordings_dir))
@@ -676,6 +709,7 @@ async def filesystem_fallback(
     reason: str = FALLBACK_DB_UNAVAILABLE,
     stop_below_percent: float | None = None,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> FallbackOutcome:
     """Blind cleanup by mtime, past the database.
 
@@ -707,6 +741,7 @@ async def filesystem_fallback(
         reason: Why the fallback runs, logged when nothing can be deleted.
         stop_below_percent: Disk usage to delete down to; ``None`` deletes one batch.
         time_budget_s: Longest the deleting may take after the first batch.
+        on_progress: Optional callback invoked during the walk and after each batch.
     """
     return await asyncio.to_thread(
         _filesystem_fallback_sync,
@@ -715,6 +750,7 @@ async def filesystem_fallback(
         reason=reason,
         stop_below_percent=stop_below_percent,
         time_budget_s=time_budget_s,
+        on_progress=on_progress,
     )
 
 
@@ -737,7 +773,12 @@ def _rows_without_files(
     ]
 
 
-async def book_fallback_deletions(recordings_dir: Path, paths: Sequence[str]) -> int:
+async def book_fallback_deletions(
+    recordings_dir: Path,
+    paths: Sequence[str],
+    *,
+    on_progress: Callable[[], None] | None = None,
+) -> int:
     """Book the recordings whose files the filesystem fallback removed.
 
     A deleted file may have a row: the Indexer booked it after the empty
@@ -768,6 +809,8 @@ async def book_fallback_deletions(recordings_dir: Path, paths: Sequence[str]) ->
     ).bindparams(bindparam("paths", expanding=True))
     async with get_session() as session:
         for first in range(0, len(paths), _BOOKING_CHUNK):
+            if on_progress is not None:
+                on_progress()
             chunk = list(paths[first : first + _BOOKING_CHUNK])
             rows = [
                 (str(row[0]), row[1], row[2])
@@ -927,6 +970,7 @@ async def _delete_in_batches(
     cloud_sync_active: bool,
     analyzers: Sequence[str],
     time_budget_s: float,
+    on_progress: Callable[[], None] | None = None,
 ) -> None:
     """Delete batches of ``cleanup_batch_files`` recordings, oldest first.
 
@@ -950,6 +994,8 @@ async def _delete_in_batches(
     after: tuple[int, str] | None = None
 
     while True:
+        if on_progress is not None:
+            on_progress()
         limit = batch_size
         if result.mode == RetentionMode.HOUSEKEEPING:
             limit = batch_size - result.recordings_deleted
@@ -1014,6 +1060,7 @@ async def run_cleanup(
     stats: JanitorStats | None = None,
     *,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> JanitorResult:
     """Execute one Janitor cleanup cycle.
 
@@ -1039,6 +1086,7 @@ async def run_cleanup(
         disk_pct: Optional pre-evaluated disk usage percentage
         stats: Two-Phase Logging stats object.
         time_budget_s: Longest a Defensive or Panic cycle keeps deleting.
+        on_progress: Optional callback invoked on each retention batch.
 
     Returns:
         JanitorResult with mode, deletions, and error counts.
@@ -1083,6 +1131,7 @@ async def run_cleanup(
             cloud_sync_active=cloud_sync_active,
             analyzers=analyzers,
             time_budget_s=time_budget_s,
+            on_progress=on_progress,
         )
     except SQLAlchemyError as exc:
         await _rollback_quietly(session)
@@ -1152,6 +1201,7 @@ async def run_cleanup_safe(
     stats: JanitorStats | None = None,
     *,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> JanitorResult:
     """Top-level entry point with DB-failure protection.
 
@@ -1169,6 +1219,7 @@ async def run_cleanup_safe(
         stats: Two-Phase Logging stats object.
         time_budget_s: Longest a Defensive or Panic cycle keeps deleting; the
             filesystem fallback has a budget of its own of the same length.
+        on_progress: Optional callback invoked on each retention or fallback batch.
 
     Returns:
         JanitorResult.
@@ -1191,6 +1242,7 @@ async def run_cleanup_safe(
                 disk_pct=disk_pct,
                 stats=stats,
                 time_budget_s=time_budget_s,
+                on_progress=on_progress,
             )
     except Exception as exc:
         log.error(
@@ -1238,13 +1290,16 @@ async def run_cleanup_safe(
             reason=reason,
             stop_below_percent=settings.emergency_percent,
             time_budget_s=time_budget_s,
+            on_progress=on_progress,
         )
         result.recordings_deleted += outcome.segments
         result.bytes_freed += outcome.bytes_freed
         rows_booked: int | None = 0
         if outcome.deleted_paths:
             try:
-                rows_booked = await book_fallback_deletions(recordings_dir, outcome.deleted_paths)
+                rows_booked = await book_fallback_deletions(
+                    recordings_dir, outcome.deleted_paths, on_progress=on_progress
+                )
             except Exception as exc:
                 # The next Panic pass or the Reconciliation Audit books them
                 rows_booked = None
@@ -1275,4 +1330,993 @@ async def run_cleanup_safe(
         error_type=result.error,
         detail=f"Cleanup failed during {mode.value}; trying again next cycle (no data loss).",
     )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Closed-day segment journal pruning (Ruling E-3, ADR-0042 §2.10)
+# ---------------------------------------------------------------------------
+
+#: Forensic buffer (days) kept before a closed past-day segment journal may be
+#: pruned: only journals with ``UTC date < today_utc - 7 days`` are eligible.
+JOURNAL_RETENTION_BUFFER_DAYS = 7
+
+#: Maximum ``recordings.raw_path`` parameters sent in one ORM lookup batch.
+_JOURNAL_DB_QUERY_CHUNK = 500
+
+
+@dataclass
+class JournalPruneResult:
+    """Outcome of a closed-day segment journal pruning pass (Ruling E-3)."""
+
+    pruned: int = 0
+    kept_within_buffer: int = 0
+    kept_audio_on_disk: int = 0
+    kept_unindexed: int = 0
+    kept_not_deleted: int = 0
+    skipped_foreign: int = 0
+    skipped_unreadable: int = 0
+    skipped_truncated: int = 0
+    errors: int = 0
+    pruned_files: list[str] = field(default_factory=list)
+
+
+#: How often (seconds) an unchanged ``kept_not_deleted`` journal is re-checked
+#: against SQLite.  A file modification invalidates the memo immediately.
+JOURNAL_DB_RECHECK_INTERVAL_S = 3600.0
+
+#: How often (seconds) an unchanged ``kept_unindexed`` journal is re-checked
+#: against SQLite (at most once per 24 h; audio is already gone from disk so
+#: unindexed rows will not appear during normal retention).
+JOURNAL_UNINDEXED_RECHECK_INTERVAL_S = 86400.0
+
+#: Maximum age (seconds) of the per-workspace audio-date cache before re-listing
+#: ``data/{raw,processed}`` even if directory ``mtime_ns`` looks unchanged.
+_AUDIO_DATE_CACHE_MAX_AGE_S = 60.0
+
+#: Safety window (nanoseconds) matching ``IndexerState`` for same-tick mtime races.
+_AUDIO_DATE_RACY_MTIME_NS = 2_000_000_000
+
+_AUDIO_SUFFIXES = (".flac", ".wav")
+
+_JournalRefusalVerdict = Literal[
+    "foreign",
+    "unreadable",
+    "truncated",
+    "kept_unindexed",
+    "kept_not_deleted",
+]
+
+
+@dataclass(slots=True)
+class _WorkspaceAudioDatesCache:
+    """Cached ``YYYY-MM-DD`` dates currently present in ``data/{raw,processed}``."""
+
+    raw_mtime_ns: int | None
+    proc_mtime_ns: int | None
+    listed_wall_ns: int
+    listed_mono: float
+    dates: frozenset[str]
+
+
+@dataclass(slots=True)
+class _JournalMemoEntry:
+    """Memoized refusal verdict for one unchanged ``journal/`` entry."""
+
+    inode: int
+    size: int
+    mtime_ns: int
+    verdict: _JournalRefusalVerdict
+    checked_mono: float
+    warned: bool = True
+
+
+class JournalPruneState:
+    """Process-lifetime memo for :func:`prune_closed_journals`.
+
+    Caches workspace audio-date sets by stream-directory ``mtime_ns`` and
+    per-file refusal verdicts by ``(inode, size, mtime_ns)`` so unchanged
+    kept/refused journals are neither re-parsed nor re-warned on every 60 s
+    Janitor cycle.
+    """
+
+    def __init__(
+        self,
+        db_recheck_interval_s: float = JOURNAL_DB_RECHECK_INTERVAL_S,
+        unindexed_recheck_interval_s: float = JOURNAL_UNINDEXED_RECHECK_INTERVAL_S,
+    ) -> None:
+        """Initialize an empty prune memo with the given DB re-check intervals."""
+        self.db_recheck_interval_s = db_recheck_interval_s
+        self.unindexed_recheck_interval_s = unindexed_recheck_interval_s
+        self._dir_audio_dates: dict[str, _WorkspaceAudioDatesCache] = {}
+        self._file_memos: dict[tuple[str, str], _JournalMemoEntry] = {}
+
+    def memo_matches(
+        self, key: tuple[str, str], st: os.stat_result, now_mono: float
+    ) -> _JournalMemoEntry | None:
+        """Return an active memo for *key* if *st* is unchanged and still fresh."""
+        memo = self._file_memos.get(key)
+        if memo is None:
+            return None
+        if (memo.inode, memo.size, memo.mtime_ns) != (st.st_ino, st.st_size, st.st_mtime_ns):
+            return None
+        if (
+            memo.verdict == "kept_not_deleted"
+            and now_mono - memo.checked_mono >= self.db_recheck_interval_s
+        ):
+            return None
+        if (
+            memo.verdict == "kept_unindexed"
+            and now_mono - memo.checked_mono >= self.unindexed_recheck_interval_s
+        ):
+            return None
+        return memo
+
+    def already_warned(
+        self,
+        key: tuple[str, str],
+        inode: int,
+        size: int,
+        mtime_ns: int,
+        verdict: _JournalRefusalVerdict,
+    ) -> bool:
+        """Return whether the exact same file identity and refusal already logged."""
+        memo = self._file_memos.get(key)
+        return (
+            memo is not None
+            and memo.warned
+            and memo.verdict == verdict
+            and (memo.inode, memo.size, memo.mtime_ns) == (inode, size, mtime_ns)
+        )
+
+    def record_memo(
+        self,
+        key: tuple[str, str],
+        inode: int,
+        size: int,
+        mtime_ns: int,
+        verdict: _JournalRefusalVerdict,
+        now_mono: float,
+    ) -> None:
+        """Store or refresh a refusal memo for *key*."""
+        self._file_memos[key] = _JournalMemoEntry(
+            inode=inode,
+            size=size,
+            mtime_ns=mtime_ns,
+            verdict=verdict,
+            checked_mono=now_mono,
+            warned=True,
+        )
+
+    def forget(self, key: tuple[str, str]) -> None:
+        """Remove a memo entry (for example after the file was pruned)."""
+        self._file_memos.pop(key, None)
+
+    def prune_absent(
+        self, present_workspaces: set[str], present_keys: set[tuple[str, str]]
+    ) -> None:
+        """Drop stale entries for removed workspaces or deleted journal files."""
+        for stale_ws in list(self._dir_audio_dates.keys() - present_workspaces):
+            del self._dir_audio_dates[stale_ws]
+        for stale_key in list(self._file_memos.keys() - present_keys):
+            del self._file_memos[stale_key]
+
+
+def _apply_memo_counter(verdict: _JournalRefusalVerdict, result: JournalPruneResult) -> None:
+    """Increment the matching ``JournalPruneResult`` counter for a memoized verdict."""
+    if verdict == "foreign":
+        result.skipped_foreign += 1
+    elif verdict == "unreadable":
+        result.skipped_unreadable += 1
+    elif verdict == "truncated":
+        result.skipped_truncated += 1
+    elif verdict == "kept_unindexed":
+        result.kept_unindexed += 1
+    elif verdict == "kept_not_deleted":
+        result.kept_not_deleted += 1
+
+
+def _dir_mtime_ns(path: Path) -> int | None:
+    """Return directory ``st_mtime_ns``, or ``None`` if absent or unreadable."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _workspace_audio_dates(
+    workspace: str,
+    ws_path: Path,
+    state: JournalPruneState | None,
+    now_mono: float,
+) -> frozenset[str]:
+    """Return ``YYYY-MM-DD`` date prefixes of audio files currently in ``data/{raw,processed}``.
+
+    Used as a cheap O(1)-per-day short-circuit before reading or parsing closed
+    journals whose day still has audio on disk.  Cached by stream-directory
+    ``mtime_ns`` when *state* is provided.
+    """
+    raw_dir = ws_path / "data" / "raw"
+    proc_dir = ws_path / "data" / "processed"
+    raw_mtime_ns = _dir_mtime_ns(raw_dir)
+    proc_mtime_ns = _dir_mtime_ns(proc_dir)
+
+    if state is not None:
+        cached = state._dir_audio_dates.get(workspace)
+        if (
+            cached is not None
+            and cached.raw_mtime_ns == raw_mtime_ns
+            and cached.proc_mtime_ns == proc_mtime_ns
+            and now_mono - cached.listed_mono < _AUDIO_DATE_CACHE_MAX_AGE_S
+            and (
+                raw_mtime_ns is None
+                or cached.listed_wall_ns - raw_mtime_ns >= _AUDIO_DATE_RACY_MTIME_NS
+            )
+            and (
+                proc_mtime_ns is None
+                or cached.listed_wall_ns - proc_mtime_ns >= _AUDIO_DATE_RACY_MTIME_NS
+            )
+        ):
+            return cached.dates
+
+    listed_wall_ns = time.time_ns()
+    dates: set[str] = set()
+    for stream_dir in (raw_dir, proc_dir):
+        try:
+            names = os.listdir(stream_dir)
+        except OSError:
+            continue
+        for name in names:
+            if len(name) >= 10 and name.endswith(_AUDIO_SUFFIXES):
+                dates.add(name[:10])
+
+    frozen = frozenset(dates)
+    if state is not None:
+        state._dir_audio_dates[workspace] = _WorkspaceAudioDatesCache(
+            raw_mtime_ns=raw_mtime_ns,
+            proc_mtime_ns=proc_mtime_ns,
+            listed_wall_ns=listed_wall_ns,
+            listed_mono=now_mono,
+            dates=frozen,
+        )
+    return frozen
+
+
+@dataclass(frozen=True, slots=True)
+class _JournalCandidate:
+    """A past-day journal file that passed local safety, parse, and disk checks."""
+
+    workspace: str
+    filename: str
+    path: Path
+    rel_path: str
+    inode: int
+    size: int
+    mtime_ns: int
+    raw_paths: tuple[str, ...]
+    audio_paths: tuple[str, ...]
+
+
+def _parse_and_check_closed_journal(
+    raw: bytes,
+    recordings_dir: Path,
+    workspace: str,
+    filename: str,
+    result: JournalPruneResult,
+    *,
+    on_progress: Callable[[], None] | None = None,
+) -> tuple[
+    Literal["ok", "kept_audio_on_disk", "truncated", "unreadable"],
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    """Stream-validate a closed journal and short-circuit on the first audio file on disk.
+
+    Never accumulates ``SegmentJournalEntry`` Pydantic models in memory — each
+    line's model is discarded immediately after extracting its relative paths.
+    Any empty, unterminated, unreadable, malformed, or unsupported-version file
+    is refused and logged — never guessed at, never deleted.
+    """
+    if len(raw) == 0:
+        log.warning(
+            "janitor.journal_truncated",
+            workspace=workspace,
+            file=filename,
+            reason="empty_file",
+        )
+        result.skipped_truncated += 1
+        return ("truncated", (), ())
+    if not raw.endswith(b"\n"):
+        log.warning(
+            "janitor.journal_truncated",
+            workspace=workspace,
+            file=filename,
+            reason="missing_trailing_newline",
+        )
+        result.skipped_truncated += 1
+        return ("truncated", (), ())
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        log.warning(
+            "janitor.journal_unreadable",
+            workspace=workspace,
+            file=filename,
+            error=f"utf8: {exc}",
+        )
+        result.skipped_unreadable += 1
+        return ("unreadable", (), ())
+
+    raw_paths_set: dict[str, None] = {}
+    audio_paths_set: dict[str, None] = {}
+    for line_no, line in enumerate(decoded.splitlines(), start=1):
+        if on_progress is not None and line_no % 2048 == 0:
+            on_progress()
+        stripped = line.strip()
+        if not stripped:
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error="blank_line",
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error=f"json: {exc.msg}",
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+        if not isinstance(data, dict):
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error="expected JSON object",
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+
+        raw_v = data.get("v", 1)
+        if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v < 1:
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error=f"invalid version {raw_v!r}",
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+        if raw_v > JOURNAL_SUPPORTED_MAJOR:
+            log.warning(
+                "janitor.journal_unsupported_version",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                version=raw_v,
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+
+        try:
+            entry = SegmentJournalEntry.model_validate(data)
+        except ValidationError as exc:
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error=str(exc.errors(include_url=False, include_input=False)),
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+
+        raw_stem = entry.files.raw.name.rsplit(".", 1)[0]
+        if raw_stem != entry.segment:
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error="raw filename stem mismatch",
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+        if (
+            entry.files.processed is not None
+            and entry.files.processed.name.rsplit(".", 1)[0] != entry.segment
+        ):
+            log.warning(
+                "janitor.journal_unreadable",
+                workspace=workspace,
+                file=filename,
+                line=line_no,
+                error="processed filename stem mismatch",
+            )
+            result.skipped_unreadable += 1
+            return ("unreadable", (), ())
+
+        raw_rel = f"{workspace}/data/raw/{entry.files.raw.name}"
+        if os.path.lexists(recordings_dir / raw_rel):
+            log.debug(
+                "janitor.journal_kept_audio_on_disk",
+                workspace=workspace,
+                file=filename,
+                reason="referenced_audio_present",
+            )
+            result.kept_audio_on_disk += 1
+            return ("kept_audio_on_disk", (), ())
+        raw_paths_set[raw_rel] = None
+        audio_paths_set[raw_rel] = None
+
+        if entry.files.processed is not None:
+            proc_rel = f"{workspace}/data/processed/{entry.files.processed.name}"
+            if os.path.lexists(recordings_dir / proc_rel):
+                log.debug(
+                    "janitor.journal_kept_audio_on_disk",
+                    workspace=workspace,
+                    file=filename,
+                    reason="referenced_audio_present",
+                )
+                result.kept_audio_on_disk += 1
+                return ("kept_audio_on_disk", (), ())
+            audio_paths_set[proc_rel] = None
+
+    if not raw_paths_set:  # pragma: no cover - non-empty raw with trailing newline has >= 1 line
+        log.warning(
+            "janitor.journal_truncated",
+            workspace=workspace,
+            file=filename,
+            reason="no_entries",
+        )
+        result.skipped_truncated += 1
+        return ("truncated", (), ())
+    return ("ok", tuple(raw_paths_set), tuple(audio_paths_set))
+
+
+def _scan_journal_candidates_sync(
+    recordings_dir: Path,
+    cutoff_date: date,
+    result: JournalPruneResult,
+    *,
+    state: JournalPruneState | None = None,
+    now_mono: float | None = None,
+    on_progress: Callable[[], None] | None = None,
+) -> list[_JournalCandidate]:
+    """Inspect ``<workspace>/journal/`` files; return only eligible closed-day candidates.
+
+    Runs in a worker thread with no database transaction open.  Never deletes
+    any file — neither journals nor audio files.
+    """
+    candidates: list[_JournalCandidate] = []
+    if not recordings_dir.exists():
+        if state is not None:
+            state.prune_absent(set(), set())
+        return candidates
+    root = recordings_dir.resolve()
+    scan_mono = time.monotonic() if now_mono is None else now_mono
+
+    try:
+        with os.scandir(recordings_dir) as listing:
+            workspaces = sorted(
+                (entry.name, Path(entry.path)) for entry in listing if entry.is_dir()
+            )
+    except OSError:
+        return candidates
+
+    present_workspaces: set[str] = set()
+    present_keys: set[tuple[str, str]] = set()
+
+    for workspace, ws_path in workspaces:
+        present_workspaces.add(workspace)
+        jdir = ws_path / "journal"
+        try:
+            jdir_lstat = os.lstat(jdir)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            log.warning("janitor.journal_dir_unreadable", workspace=workspace, error=repr(exc))
+            result.skipped_unreadable += 1
+            continue
+
+        dir_key = (workspace, "")
+        present_keys.add(dir_key)
+        if state is not None:
+            dir_memo = state.memo_matches(dir_key, jdir_lstat, scan_mono)
+            if dir_memo is not None:
+                _apply_memo_counter(dir_memo.verdict, result)
+                continue
+
+        try:
+            jdir_resolved = jdir.resolve()
+        except OSError as exc:
+            log.warning("janitor.journal_dir_unreadable", workspace=workspace, error=repr(exc))
+            result.skipped_unreadable += 1
+            if state is not None:
+                state.record_memo(
+                    dir_key,
+                    jdir_lstat.st_ino,
+                    jdir_lstat.st_size,
+                    jdir_lstat.st_mtime_ns,
+                    "unreadable",
+                    scan_mono,
+                )
+            continue
+        if stat.S_ISLNK(jdir_lstat.st_mode) or not jdir_resolved.is_relative_to(root):
+            log.warning(
+                "janitor.journal_outside_workspace",
+                workspace=workspace,
+                path=str(jdir),
+            )
+            result.skipped_foreign += 1
+            if state is not None:
+                state.record_memo(
+                    dir_key,
+                    jdir_lstat.st_ino,
+                    jdir_lstat.st_size,
+                    jdir_lstat.st_mtime_ns,
+                    "foreign",
+                    scan_mono,
+                )
+            continue
+        if not stat.S_ISDIR(jdir_lstat.st_mode):
+            log.warning(
+                "janitor.journal_foreign_file",
+                workspace=workspace,
+                file="journal",
+                reason="not_a_directory",
+            )
+            result.skipped_foreign += 1
+            if state is not None:
+                state.record_memo(
+                    dir_key,
+                    jdir_lstat.st_ino,
+                    jdir_lstat.st_size,
+                    jdir_lstat.st_mtime_ns,
+                    "foreign",
+                    scan_mono,
+                )
+            continue
+
+        try:
+            with os.scandir(jdir) as listing:
+                dir_entries = sorted(listing, key=lambda e: e.name)
+        except OSError as exc:
+            log.warning("janitor.journal_dir_unreadable", workspace=workspace, error=repr(exc))
+            result.skipped_unreadable += 1
+            continue
+
+        dates_with_audio: frozenset[str] | None = None
+
+        for dirent in dir_entries:
+            fname = dirent.name
+            jpath = Path(dirent.path)
+            entry_key = (workspace, fname)
+            present_keys.add(entry_key)
+
+            try:
+                lstat = os.lstat(jpath)
+            except OSError as exc:
+                log.warning(
+                    "janitor.journal_unreadable",
+                    workspace=workspace,
+                    file=fname,
+                    error=repr(exc),
+                )
+                result.skipped_unreadable += 1
+                continue
+
+            if state is not None:
+                memo = state.memo_matches(entry_key, lstat, scan_mono)
+                if memo is not None:
+                    _apply_memo_counter(memo.verdict, result)
+                    continue
+
+            if stat.S_ISLNK(lstat.st_mode) or not stat.S_ISREG(lstat.st_mode):
+                log.warning(
+                    "janitor.journal_foreign_file",
+                    workspace=workspace,
+                    file=fname,
+                    reason="symlink_or_non_file",
+                )
+                result.skipped_foreign += 1
+                if state is not None:
+                    state.record_memo(
+                        entry_key,
+                        lstat.st_ino,
+                        lstat.st_size,
+                        lstat.st_mtime_ns,
+                        "foreign",
+                        scan_mono,
+                    )
+                continue
+
+            file_date = parse_journal_date(fname)
+            if file_date is None:
+                log.warning(
+                    "janitor.journal_foreign_file",
+                    workspace=workspace,
+                    file=fname,
+                    reason="unexpected_name",
+                )
+                result.skipped_foreign += 1
+                if state is not None:
+                    state.record_memo(
+                        entry_key,
+                        lstat.st_ino,
+                        lstat.st_size,
+                        lstat.st_mtime_ns,
+                        "foreign",
+                        scan_mono,
+                    )
+                continue
+
+            if file_date >= cutoff_date:
+                result.kept_within_buffer += 1
+                continue
+
+            # Cheap audio-date short-circuit: if any audio file for this UTC day
+            # still exists in data/{raw,processed}, skip reading/parsing completely.
+            if dates_with_audio is None:
+                dates_with_audio = _workspace_audio_dates(workspace, ws_path, state, scan_mono)
+                if on_progress is not None:
+                    on_progress()
+            if file_date.isoformat() in dates_with_audio:
+                log.debug(
+                    "janitor.journal_kept_audio_on_disk",
+                    workspace=workspace,
+                    file=fname,
+                    reason="audio_present_for_day",
+                )
+                result.kept_audio_on_disk += 1
+                continue
+
+            if on_progress is not None:
+                on_progress()
+            try:
+                raw = jpath.read_bytes()
+            except OSError as exc:
+                log.warning(
+                    "janitor.journal_unreadable",
+                    workspace=workspace,
+                    file=fname,
+                    error=repr(exc),
+                )
+                result.skipped_unreadable += 1
+                if state is not None:
+                    state.record_memo(
+                        entry_key,
+                        lstat.st_ino,
+                        lstat.st_size,
+                        lstat.st_mtime_ns,
+                        "unreadable",
+                        scan_mono,
+                    )
+                continue
+
+            status, raw_paths, audio_paths = _parse_and_check_closed_journal(
+                raw,
+                recordings_dir,
+                workspace,
+                fname,
+                result,
+                on_progress=on_progress,
+            )
+            if status in ("truncated", "unreadable"):
+                if state is not None:
+                    state.record_memo(
+                        entry_key,
+                        lstat.st_ino,
+                        lstat.st_size,
+                        lstat.st_mtime_ns,
+                        status,
+                        scan_mono,
+                    )
+                continue
+            if status == "kept_audio_on_disk":
+                continue
+
+            candidates.append(
+                _JournalCandidate(
+                    workspace=workspace,
+                    filename=fname,
+                    path=jpath,
+                    rel_path=f"{workspace}/journal/{fname}",
+                    inode=lstat.st_ino,
+                    size=lstat.st_size,
+                    mtime_ns=lstat.st_mtime_ns,
+                    raw_paths=raw_paths,
+                    audio_paths=audio_paths,
+                )
+            )
+
+    if state is not None:
+        state.prune_absent(present_workspaces, present_keys)
+
+    return candidates
+
+
+def _unlink_verified_journals_sync(
+    recordings_dir: Path,
+    verified: Sequence[_JournalCandidate],
+    result: JournalPruneResult,
+    *,
+    state: JournalPruneState | None = None,
+    on_progress: Callable[[], None] | None = None,
+) -> None:
+    """Re-verify stat identity and audio absence, then unlink ONLY journal files."""
+    root = recordings_dir.resolve()
+    for cand in verified:
+        if on_progress is not None:
+            on_progress()
+        try:
+            lstat = os.lstat(cand.path)
+        except FileNotFoundError:
+            if state is not None:
+                state.forget((cand.workspace, cand.filename))
+            continue
+        except OSError as exc:
+            log.warning(
+                "janitor.journal_prune_error",
+                workspace=cand.workspace,
+                file=cand.filename,
+                error=repr(exc),
+            )
+            result.errors += 1
+            continue
+
+        if (
+            not stat.S_ISREG(lstat.st_mode)
+            or not cand.path.resolve().is_relative_to(root)
+            or lstat.st_ino != cand.inode
+            or lstat.st_size != cand.size
+            or lstat.st_mtime_ns != cand.mtime_ns
+        ):
+            log.warning(
+                "janitor.journal_modified_during_prune",
+                workspace=cand.workspace,
+                file=cand.filename,
+            )
+            continue
+
+        if any(os.path.lexists(recordings_dir / rel) for rel in cand.audio_paths):
+            log.debug(
+                "janitor.journal_kept_audio_on_disk",
+                workspace=cand.workspace,
+                file=cand.filename,
+            )
+            result.kept_audio_on_disk += 1
+            continue
+
+        try:
+            cand.path.unlink()
+        except FileNotFoundError:
+            if state is not None:
+                state.forget((cand.workspace, cand.filename))
+            continue
+        except OSError as exc:
+            log.warning(
+                "janitor.journal_prune_error",
+                workspace=cand.workspace,
+                file=cand.filename,
+                error=repr(exc),
+            )
+            result.errors += 1
+            continue
+
+        if state is not None:
+            state.forget((cand.workspace, cand.filename))
+        result.pruned += 1
+        result.pruned_files.append(cand.rel_path)
+        log.info(
+            "janitor.journal_pruned",
+            workspace=cand.workspace,
+            file=cand.filename,
+            segments=len(cand.raw_paths),
+        )
+
+
+async def _verify_and_prune_journal_candidates(
+    session: AsyncSession,
+    recordings_dir: Path,
+    candidates: Sequence[_JournalCandidate],
+    result: JournalPruneResult,
+    *,
+    on_progress: Callable[[], None] | None = None,
+    state: JournalPruneState | None = None,
+    now_mono: float | None = None,
+) -> None:
+    """Verify every segment of each candidate is indexed and deleted, then prune."""
+    verified: list[_JournalCandidate] = []
+    check_mono = time.monotonic() if now_mono is None else now_mono
+    for cand in candidates:
+        if on_progress is not None:
+            on_progress()
+        db_state: dict[str, datetime | None] = {}
+        for i in range(0, len(cand.raw_paths), _JOURNAL_DB_QUERY_CHUNK):
+            chunk = list(cand.raw_paths[i : i + _JOURNAL_DB_QUERY_CHUNK])
+            stmt = select(Recording.raw_path, Recording.deleted_at).where(
+                Recording.raw_path.in_(chunk)
+            )
+            rows = (await session.execute(stmt)).all()
+            for raw_path, deleted_at in rows:
+                db_state[str(raw_path)] = deleted_at
+        # End the read transaction before touching disk (ADR-0037).
+        await session.rollback()
+
+        entry_key = (cand.workspace, cand.filename)
+        unindexed = sum(1 for p in cand.raw_paths if p not in db_state)
+        if unindexed > 0:
+            already = state is not None and state.already_warned(
+                entry_key, cand.inode, cand.size, cand.mtime_ns, "kept_unindexed"
+            )
+            log_fn = log.debug if already else log.warning
+            log_fn(
+                "janitor.journal_kept_unindexed",
+                workspace=cand.workspace,
+                file=cand.filename,
+                unindexed_segments=unindexed,
+            )
+            if state is not None:
+                state.record_memo(
+                    entry_key,
+                    cand.inode,
+                    cand.size,
+                    cand.mtime_ns,
+                    "kept_unindexed",
+                    check_mono,
+                )
+            result.kept_unindexed += 1
+            continue
+
+        still_live = sum(1 for p in cand.raw_paths if db_state[p] is None)
+        if still_live > 0:
+            already = state is not None and state.already_warned(
+                entry_key, cand.inode, cand.size, cand.mtime_ns, "kept_not_deleted"
+            )
+            log_fn = log.debug if already else log.info
+            log_fn(
+                "janitor.journal_kept_not_deleted",
+                workspace=cand.workspace,
+                file=cand.filename,
+                live_segments=still_live,
+            )
+            if state is not None:
+                state.record_memo(
+                    entry_key,
+                    cand.inode,
+                    cand.size,
+                    cand.mtime_ns,
+                    "kept_not_deleted",
+                    check_mono,
+                )
+            result.kept_not_deleted += 1
+            continue
+
+        verified.append(cand)
+
+    if verified:
+        if on_progress is not None:
+            on_progress()
+        await asyncio.to_thread(
+            _unlink_verified_journals_sync,
+            recordings_dir,
+            verified,
+            result,
+            state=state,
+            on_progress=on_progress,
+        )
+
+
+async def prune_closed_journals(
+    session: AsyncSession,
+    recordings_dir: Path,
+    *,
+    now: datetime | None = None,
+    buffer_days: int = JOURNAL_RETENTION_BUFFER_DAYS,
+    on_progress: Callable[[], None] | None = None,
+    state: JournalPruneState | None = None,
+) -> JournalPruneResult:
+    """Prune verified closed past-day segment journals (Ruling E-3, ADR-0042 §2.10).
+
+    A ``<workspace>/journal/segments-YYYY-MM-DD.jsonl`` file is removed **only**
+    when ALL of the following hold:
+
+    1. ``YYYY-MM-DD`` is strictly before ``today_utc - buffer_days`` (default 7).
+    2. The file is a regular non-symlink file inside ``<workspace>/journal/``,
+       readable, non-empty, newline-terminated, and every line is a valid
+       ``v == 1`` :class:`SegmentJournalEntry`.
+    3. Every audio file (``raw`` and optional ``processed``) referenced by the
+       journal is already gone from disk.
+    4. Every segment referenced by the journal exists in ``recordings`` with
+       ``deleted_at IS NOT NULL``.
+
+    Never removes any audio file, today's UTC journal, or any foreign,
+    unreadable, or truncated file.
+    """
+    current_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    cutoff_date = current_utc.date() - timedelta(days=buffer_days)
+    result = JournalPruneResult()
+    now_mono = time.monotonic()
+
+    candidates = await asyncio.to_thread(
+        _scan_journal_candidates_sync,
+        recordings_dir,
+        cutoff_date,
+        result,
+        state=state,
+        now_mono=now_mono,
+        on_progress=on_progress,
+    )
+    if not candidates:
+        return result
+
+    await _verify_and_prune_journal_candidates(
+        session,
+        recordings_dir,
+        candidates,
+        result,
+        on_progress=on_progress,
+        state=state,
+        now_mono=now_mono,
+    )
+    return result
+
+
+async def prune_closed_journals_safe(
+    recordings_dir: Path,
+    *,
+    now: datetime | None = None,
+    buffer_days: int = JOURNAL_RETENTION_BUFFER_DAYS,
+    on_progress: Callable[[], None] | None = None,
+    state: JournalPruneState | None = None,
+) -> JournalPruneResult:
+    """Run :func:`prune_closed_journals`, opening a DB session only when candidates exist."""
+    from silvasonic.core.database.session import get_session
+
+    current_utc = (now or datetime.now(UTC)).astimezone(UTC)
+    cutoff_date = current_utc.date() - timedelta(days=buffer_days)
+    result = JournalPruneResult()
+    now_mono = time.monotonic()
+
+    candidates = await asyncio.to_thread(
+        _scan_journal_candidates_sync,
+        recordings_dir,
+        cutoff_date,
+        result,
+        state=state,
+        now_mono=now_mono,
+        on_progress=on_progress,
+    )
+    if not candidates:
+        return result
+
+    try:
+        async with get_session() as session:
+            await _verify_and_prune_journal_candidates(
+                session,
+                recordings_dir,
+                candidates,
+                result,
+                on_progress=on_progress,
+                state=state,
+                now_mono=now_mono,
+            )
+    except Exception as exc:
+        result.errors += 1
+        log.warning(
+            "janitor.journal_pruning_failed",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
     return result
