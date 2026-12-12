@@ -1379,3 +1379,75 @@ class TestCrossRunGapEdgeCases:
         assert [(g.prev_run_id, g.run_id) for g in result.cross_run_gaps] == [
             ("aaaa1111", "bbbb2222")
         ]
+
+    async def test_backfilled_tail_segment_after_new_run_pins_gap_and_still_indexes(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: Journal order A0, A4, B0, A5 pins A4->B0 gap (no retroactive edit) and indexes A5."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        stem_a0 = "2027-03-01T10-00-00Z_10s_aaaa1111_00000000"
+        stem_a4 = "2027-03-01T10-00-40Z_10s_aaaa1111_00000004"
+        stem_b0 = "2027-03-01T10-01-15Z_10s_bbbb2222_00000000"
+        stem_a5 = "2027-03-01T10-00-50Z_10s_aaaa1111_00000005"
+
+        for stem, run_id, seq, started_at in [
+            (stem_a0, "aaaa1111", 0, "2027-03-01T10:00:00Z"),
+            (stem_a4, "aaaa1111", 4, "2027-03-01T10:00:40Z"),
+            (stem_b0, "bbbb2222", 0, "2027-03-01T10:01:15Z"),
+            # Previous run's final segment A5 is backfilled after B0 was already journaled.
+            (stem_a5, "aaaa1111", 5, "2027-03-01T10:00:50Z"),
+        ]:
+            _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem}.flac")
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        session = _mock_session()
+        state = indexer.IndexerState()
+        with (
+            patch.object(
+                indexer, "extract_metadata", side_effect=AssertionError("must use journal metadata")
+            ),
+            structlog.testing.capture_logs() as logs,
+        ):
+            result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        # Gap is measured from the last segment journaled before B0 (A4 ending 10:00:50Z ->
+        # B0 starting 10:01:15Z = 25.0s, one 10s segment wider than end(A5)->start(B0)) and
+        # is not retroactively rewritten when A5 arrives later.
+        assert len(result.cross_run_gaps) == 1
+        gap = result.cross_run_gaps[0]
+        assert gap.prev_run_id == "aaaa1111"
+        assert gap.run_id == "bbbb2222"
+        assert gap.prev_segment == stem_a4
+        assert gap.segment == stem_b0
+        assert gap.gap_s == pytest.approx(25.0)
+
+        gap_logs = [evt for evt in logs if evt.get("event") == "indexer.cross_run_gap"]
+        assert len(gap_logs) == 1
+        assert gap_logs[0]["prev_segment"] == stem_a4
+        assert gap_logs[0]["segment"] == stem_b0
+        assert gap_logs[0]["gap_s"] == pytest.approx(25.0)
+
+        # A5 is still indexed normally from its journal metadata when its file exists on disk.
+        assert result.new == 4
+        inserted = [
+            _compiled_params(call.args[0])
+            for call in session.execute.call_args_list[2:]
+            if call.args and hasattr(call.args[0], "compile")
+        ]
+        by_raw_path = {params["raw_path"]: params for params in inserted}
+        a5_key = f"{ws}/data/raw/{stem_a5}.flac"
+        assert a5_key in by_raw_path
+        assert by_raw_path[a5_key]["duration_s"] == pytest.approx(10.0)
+        assert by_raw_path[a5_key]["started_at"] == datetime(2027, 3, 1, 10, 0, 50, tzinfo=UTC)
