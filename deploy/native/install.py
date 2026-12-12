@@ -715,16 +715,43 @@ _TAR_STREAM_CHUNK_BYTES = 1024 * 1024
 _MAX_RETAINED_HOST_FILE_BYTES = 4 * 1024 * 1024
 
 
-def _file_size_and_sha256(path: Path) -> tuple[int, str]:
-    """Return ``(size_bytes, sha256_hex)`` for ``path`` using bounded streaming reads."""
+def _file_size_and_sha256(path: Path, *, max_bytes: int | None = None) -> tuple[int, str]:
+    """Return ``(size_bytes, sha256_hex)`` for ``path`` using bounded non-blocking reads."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"file {path} size {st.st_size} exceeds manifest size_bytes {max_bytes}",
+            )
+    except BaseException:
+        os.close(fd)
+        raise
     hasher = hashlib.sha256()
     total = 0
-    with path.open("rb") as fh:
+    with os.fdopen(fd, "rb") as fh:
         while True:
-            chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
+            read_len = _TAR_STREAM_CHUNK_BYTES
+            if max_bytes is not None:
+                remaining = (max_bytes + 1) - total
+                if remaining <= 0:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"file {path} exceeded manifest size_bytes {max_bytes}",
+                    )
+                read_len = min(read_len, remaining)
+            chunk = fh.read(read_len)
             if not chunk:
                 break
             total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"file {path} exceeded manifest size_bytes {max_bytes}",
+                )
             hasher.update(chunk)
     return total, hasher.hexdigest()
 
@@ -1796,7 +1823,11 @@ def _check_existing_model(data_root_dir: Path, asset: _ModelAsset) -> bool:
 
     try:
         try:
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            fd = os.open(
+                filename,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
         except FileNotFoundError:
             return False
         except OSError as exc:
@@ -1808,12 +1839,20 @@ def _check_existing_model(data_root_dir: Path, asset: _ModelAsset) -> bool:
                 EXIT_VERIFICATION, f"cannot read model target {asset.path!r}: {exc}"
             ) from exc
 
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise InstallerError(
+                EXIT_VERIFICATION, f"cannot stat model target {asset.path!r}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise InstallerError(
+                EXIT_VERIFICATION, f"model target {asset.path!r} is not a regular file"
+            )
+
         with os.fdopen(fd, "rb") as handle:
-            st = os.fstat(handle.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise InstallerError(
-                    EXIT_VERIFICATION, f"model target {asset.path!r} is not a regular file"
-                )
             if asset.size_bytes is not None and st.st_size != asset.size_bytes:
                 return False
             digest = hashlib.sha256()
@@ -1846,11 +1885,19 @@ def _archive_filename(archive_url: str) -> str:
     return name
 
 
+def _is_regular_non_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+
+
 def _find_cached_direct(cache_dir: Path | None, asset: _ModelAsset) -> Path | None:
     if cache_dir is None:
         return None
     for candidate in (cache_dir / asset.path, cache_dir / Path(asset.path).name):
-        if candidate.is_file() and not candidate.is_symlink():
+        if _is_regular_non_symlink(candidate):
             return candidate
     return None
 
@@ -1859,41 +1906,109 @@ def _find_cached_archive(cache_dir: Path | None, archive_name: str) -> Path | No
     if cache_dir is None:
         return None
     for candidate in (cache_dir / archive_name, cache_dir / "archives" / archive_name):
-        if candidate.is_file() and not candidate.is_symlink():
+        if _is_regular_non_symlink(candidate):
             return candidate
     return None
 
 
-def _download_https_to_file(url: str, out_fh: Any, *, timeout_s: float) -> tuple[int, str]:
+def _download_https_to_file(
+    url: str,
+    out_fh: Any,
+    *,
+    timeout_s: float,
+    max_bytes: int | None = None,
+) -> tuple[int, str]:
     _validate_model_https_url(url, label="download URL")
     request = urllib.request.Request(url, headers={"User-Agent": "silvasonic-installer/2.0"})
     digest = hashlib.sha256()
     total = 0
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            headers = getattr(response, "headers", None)
+            if max_bytes is not None and headers is not None:
+                cl_raw = headers.get("Content-Length")
+                if cl_raw is not None:
+                    try:
+                        declared = int(str(cl_raw).strip())
+                    except ValueError:
+                        declared = None
+                    if declared is not None and declared > max_bytes:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"declared Content-Length {declared} exceeds manifest size_bytes "
+                            f"{max_bytes} for {url}",
+                        )
             while True:
-                chunk = response.read(_MODEL_CHUNK_BYTES)
+                read_len = _MODEL_CHUNK_BYTES
+                if max_bytes is not None:
+                    remaining = (max_bytes + 1) - total
+                    if remaining <= 0:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"download for {url} exceeded manifest size_bytes {max_bytes}",
+                        )
+                    read_len = min(read_len, remaining)
+                chunk = response.read(read_len)
                 if not chunk:
                     break
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"download for {url} exceeded manifest size_bytes {max_bytes}",
+                    )
                 out_fh.write(chunk)
                 digest.update(chunk)
-                total += len(chunk)
+    except InstallerError:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise InstallerError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
     return total, digest.hexdigest()
 
 
-def _copy_file_to_fh(src: Path, out_fh: Any) -> tuple[int, str]:
+def _copy_file_to_fh(src: Path, out_fh: Any, *, max_bytes: int | None = None) -> tuple[int, str]:
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise InstallerError(EXIT_VERIFICATION, f"cannot open cached model {src}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise InstallerError(EXIT_VERIFICATION, f"cannot stat cached model {src}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise InstallerError(EXIT_VERIFICATION, f"cached model {src} is not a regular file")
+    if max_bytes is not None and st.st_size > max_bytes:
+        os.close(fd)
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"cached model {src} size {st.st_size} exceeds manifest size_bytes {max_bytes}",
+        )
     digest = hashlib.sha256()
     total = 0
-    with src.open("rb") as in_fh:
+    with os.fdopen(fd, "rb") as in_fh:
         while True:
-            chunk = in_fh.read(_MODEL_CHUNK_BYTES)
+            read_len = _MODEL_CHUNK_BYTES
+            if max_bytes is not None:
+                remaining = (max_bytes + 1) - total
+                if remaining <= 0:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"cached model {src} exceeded manifest size_bytes {max_bytes}",
+                    )
+                read_len = min(read_len, remaining)
+            chunk = in_fh.read(read_len)
             if not chunk:
                 break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cached model {src} exceeded manifest size_bytes {max_bytes}",
+                )
             out_fh.write(chunk)
             digest.update(chunk)
-            total += len(chunk)
     return total, digest.hexdigest()
 
 
@@ -1902,7 +2017,7 @@ def _obtain_verified_archive(
     archive_url: str,
     archive_sha256: str | None,
     cache_dir: Path | None,
-    staging_dir: Path,
+    get_staging_dir: Callable[[], Path],
     verified_archives: dict[str, tuple[Path, str | None]],
     timeout_s: float,
 ) -> Path:
@@ -1913,7 +2028,12 @@ def _obtain_verified_archive(
         if archive_sha256 is not None:
             actual_sha = cached_sha
             if actual_sha is None:
-                _, actual_sha = _file_size_and_sha256(cached_path)
+                try:
+                    _, actual_sha = _file_size_and_sha256(cached_path)
+                except OSError as exc:
+                    raise InstallerError(
+                        EXIT_VERIFICATION, f"cannot read model archive {cached_path}: {exc}"
+                    ) from exc
                 verified_archives[archive_url] = (cached_path, actual_sha)
             if actual_sha != archive_sha256:
                 raise InstallerError(
@@ -1928,7 +2048,12 @@ def _obtain_verified_archive(
     if local_cached is not None:
         actual_sha: str | None = None
         if archive_sha256 is not None:
-            _, actual_sha = _file_size_and_sha256(local_cached)
+            try:
+                _, actual_sha = _file_size_and_sha256(local_cached)
+            except OSError as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cannot read cached archive {local_cached}: {exc}"
+                ) from exc
             if actual_sha != archive_sha256:
                 raise InstallerError(
                     EXIT_VERIFICATION,
@@ -1938,7 +2063,7 @@ def _obtain_verified_archive(
         verified_archives[archive_url] = (local_cached, actual_sha)
         return local_cached
 
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = get_staging_dir()
     staged_path = staging_dir / f".dl-{hashlib.sha256(archive_url.encode()).hexdigest()[:16]}.zip"
     try:
         with staged_path.open("wb") as out_fh:
@@ -1960,7 +2085,11 @@ def _obtain_verified_archive(
 
 
 def _verify_archive_member_info(
-    zf: zipfile.ZipFile, member_path: str, archive_label: str
+    zf: zipfile.ZipFile,
+    member_path: str,
+    archive_label: str,
+    *,
+    expected_size_bytes: int | None = None,
 ) -> zipfile.ZipInfo:
     """Resolve an archive member strictly by exact full POSIX path (no basename fallback)."""
     _validate_model_relpath(member_path, label="archive_member")
@@ -1982,7 +2111,58 @@ def _verify_archive_member_info(
             EXIT_VERIFICATION,
             f"refusing symlink archive member {member_path!r} in {archive_label}",
         )
+    if expected_size_bytes is not None and info.file_size > expected_size_bytes:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"archive member {member_path!r} declared size {info.file_size} exceeds manifest "
+            f"size_bytes {expected_size_bytes}",
+        )
     return info
+
+
+def _set_aside_existing_model_in_dir(
+    dir_fd: int,
+    parent_dir: Path,
+    filename: str,
+    asset_path: str,
+) -> tuple[str | None, bool]:
+    """Preserve an existing differing regular model file under a dated name beside it (F7/B6).
+
+    Returns ``(set_aside_name, created_via_link)``.
+    """
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise InstallerError(
+            EXIT_VERIFICATION, f"model target {asset_path!r} is not a regular file"
+        )
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    for seq in range(1000):
+        suffix = f".replaced-{stamp}" if seq == 0 else f".replaced-{stamp}-{seq}"
+        candidate = f"{filename}{suffix}"
+        try:
+            os.link(filename, candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            return candidate, True
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP):
+                try:
+                    os.lstat(candidate, dir_fd=dir_fd)
+                    continue
+                except FileNotFoundError:
+                    os.rename(filename, candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    return candidate, False
+            raise InstallerError(
+                EXIT_ERROR,
+                f"cannot set aside existing model {parent_dir / filename}: {exc}",
+            ) from exc
+    raise InstallerError(
+        EXIT_ERROR,
+        f"cannot allocate unique set-aside filename for existing model {parent_dir / filename}",
+    )
 
 
 def _install_verified_model_file(
@@ -1990,14 +2170,19 @@ def _install_verified_model_file(
     owner: OwnerInfo,
     asset: _ModelAsset,
     stream_writer: Callable[[Any], tuple[int, str]],
-) -> None:
+    *,
+    actions: list[str] | None = None,
+) -> str | None:
     """Atomically stage one verified model file below ``<data_root>/models/``."""
     parts = asset.path.split("/")
     parent_parts, filename = parts[:-1], parts[-1]
     _ensure_data_root_dir_as_owner(data_root_dir, ["models", *parent_parts], owner, mode=0o755)
+    parent_dir = data_root_dir.joinpath("models", *parent_parts)
     dir_fd = _open_dir_chain_nofollow(data_root_dir, ["models", *parent_parts])
     tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     replaced = False
+    set_aside_name: str | None = None
+    linked_set_aside = False
     try:
         tmp_fd = os.open(
             tmp_name,
@@ -2029,7 +2214,16 @@ def _install_verified_model_file(
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
             raise
-        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        set_aside_name, linked_set_aside = _set_aside_existing_model_in_dir(
+            dir_fd, parent_dir, filename, asset.path
+        )
+        try:
+            os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            if set_aside_name is not None and linked_set_aside:
+                with contextlib.suppress(OSError):
+                    os.unlink(set_aside_name, dir_fd=dir_fd)
+            raise
         replaced = True
         with contextlib.suppress(OSError):
             os.fsync(dir_fd)
@@ -2038,6 +2232,12 @@ def _install_verified_model_file(
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=dir_fd)
         os.close(dir_fd)
+    if set_aside_name is not None:
+        set_aside_path = parent_dir / set_aside_name
+        if actions is not None:
+            actions.append(f"set aside {parent_dir / filename} -> {set_aside_path}")
+        return str(set_aside_path)
+    return None
 
 
 def _stage_models(
@@ -2051,7 +2251,7 @@ def _stage_models(
     actions: list[str],
     timeout_s: float = _MODEL_DOWNLOAD_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Verify and atomically stage all Stage 2 ML model assets (stdlib only, R2(c))."""
+    """Verify and atomically stage all Stage 2 ML model assets (stdlib only, R2(c), F5-F7)."""
     assets = _validate_manifest_models(raw_models)
     if not assets:
         return {"skipped_all": False, "fetched": 0, "skipped": 0, "total": 0}
@@ -2060,11 +2260,23 @@ def _stage_models(
     fetched = 0
     skipped = 0
     planned = 0
+    set_aside_paths: list[str] = []
+    staging_dir_holder: list[Path] = []
+    verified_archives: dict[str, tuple[Path, str | None]] = {}
 
-    with tempfile.TemporaryDirectory(prefix="silvasonic-models-") as staging_tmp:
-        staging_dir = Path(staging_tmp)
-        verified_archives: dict[str, tuple[Path, str | None]] = {}
+    def _get_models_archive_staging_dir() -> Path:
+        if staging_dir_holder:
+            return staging_dir_holder[0]
+        _ensure_data_root_dir_as_owner(data_root_dir, ["models"], owner, mode=0o755)
+        models_dir = data_root_dir / "models"
+        created = Path(tempfile.mkdtemp(prefix=".staging-archives-", dir=str(models_dir)))
+        os.chmod(created, 0o700)
+        if os.geteuid() == 0:
+            os.chown(created, owner.uid, owner.gid)
+        staging_dir_holder.append(created)
+        return created
 
+    try:
         for asset in assets:
             if _check_existing_model(data_root_dir, asset):
                 skipped += 1
@@ -2085,7 +2297,20 @@ def _stage_models(
             if asset.archive_url is None:
                 cached = _find_cached_direct(models_cache, asset)
                 if cached is not None:
-                    c_size, c_sha = _file_size_and_sha256(cached)
+                    if asset.size_bytes is not None:
+                        c_st_size = os.lstat(cached).st_size
+                        if c_st_size != asset.size_bytes:
+                            raise InstallerError(
+                                EXIT_VERIFICATION,
+                                f"cached model size mismatch for {asset.path}: "
+                                f"expected {asset.size_bytes} bytes, got {c_st_size} bytes",
+                            )
+                    try:
+                        c_size, c_sha = _file_size_and_sha256(cached, max_bytes=asset.size_bytes)
+                    except OSError as exc:
+                        raise InstallerError(
+                            EXIT_VERIFICATION, f"cannot read cached model {cached}: {exc}"
+                        ) from exc
                     if asset.size_bytes is not None and c_size != asset.size_bytes:
                         raise InstallerError(
                             EXIT_VERIFICATION,
@@ -2099,22 +2324,28 @@ def _stage_models(
                             f"expected {asset.sha256}, got {c_sha}",
                         )
                     actions.append(f"stage model {asset.path} from cache {cached}")
-                    _install_verified_model_file(
+                    sa = _install_verified_model_file(
                         data_root_dir,
                         owner,
                         asset,
-                        lambda out_fh, src=cached: _copy_file_to_fh(src, out_fh),
+                        lambda out_fh, src=cached, lim=asset.size_bytes: _copy_file_to_fh(
+                            src, out_fh, max_bytes=lim
+                        ),
+                        actions=actions,
                     )
                 else:
                     actions.append(f"stage model {asset.path} from {asset.source_url}")
-                    _install_verified_model_file(
+                    sa = _install_verified_model_file(
                         data_root_dir,
                         owner,
                         asset,
-                        lambda out_fh, url=asset.source_url: _download_https_to_file(
-                            url, out_fh, timeout_s=timeout_s
+                        lambda out_fh, url=asset.source_url, lim=asset.size_bytes: (
+                            _download_https_to_file(url, out_fh, timeout_s=timeout_s, max_bytes=lim)
                         ),
+                        actions=actions,
                     )
+                if sa is not None:
+                    set_aside_paths.append(sa)
                 fetched += 1
                 continue
 
@@ -2128,41 +2359,71 @@ def _stage_models(
                 archive_url=asset.archive_url,
                 archive_sha256=asset.archive_sha256,
                 cache_dir=models_cache,
-                staging_dir=staging_dir,
+                get_staging_dir=_get_models_archive_staging_dir,
                 verified_archives=verified_archives,
                 timeout_s=timeout_s,
             )
             try:
                 with zipfile.ZipFile(archive_path, "r") as zf:
-                    info = _verify_archive_member_info(zf, asset.archive_member, archive_path.name)
+                    info = _verify_archive_member_info(
+                        zf,
+                        asset.archive_member,
+                        archive_path.name,
+                        expected_size_bytes=asset.size_bytes,
+                    )
 
                     def _extract_member(
                         out_fh: Any,
                         zip_file: zipfile.ZipFile = zf,
                         zip_info: zipfile.ZipInfo = info,
+                        max_bytes: int | None = asset.size_bytes,
+                        member_label: str = asset.archive_member,
                     ) -> tuple[int, str]:
                         digest = hashlib.sha256()
                         total = 0
                         with zip_file.open(zip_info, "r") as src_fh:
                             while True:
-                                chunk = src_fh.read(_MODEL_CHUNK_BYTES)
+                                read_len = _MODEL_CHUNK_BYTES
+                                if max_bytes is not None:
+                                    remaining = (max_bytes + 1) - total
+                                    if remaining <= 0:
+                                        raise InstallerError(
+                                            EXIT_VERIFICATION,
+                                            f"archive member {member_label!r} exceeded manifest "
+                                            f"size_bytes {max_bytes}",
+                                        )
+                                    read_len = min(read_len, remaining)
+                                chunk = src_fh.read(read_len)
                                 if not chunk:
                                     break
+                                total += len(chunk)
+                                if max_bytes is not None and total > max_bytes:
+                                    raise InstallerError(
+                                        EXIT_VERIFICATION,
+                                        f"archive member {member_label!r} exceeded manifest "
+                                        f"size_bytes {max_bytes}",
+                                    )
                                 out_fh.write(chunk)
                                 digest.update(chunk)
-                                total += len(chunk)
                         return total, digest.hexdigest()
 
                     actions.append(
                         f"stage model {asset.path} from {asset.archive_url} "
                         f"({asset.archive_member})"
                     )
-                    _install_verified_model_file(data_root_dir, owner, asset, _extract_member)
+                    sa = _install_verified_model_file(
+                        data_root_dir, owner, asset, _extract_member, actions=actions
+                    )
+                    if sa is not None:
+                        set_aside_paths.append(sa)
             except zipfile.BadZipFile as exc:
                 raise InstallerError(
                     EXIT_VERIFICATION, f"corrupted model archive {archive_path.name}: {exc}"
                 ) from exc
             fetched += 1
+    finally:
+        for sdir in staging_dir_holder:
+            shutil.rmtree(sdir, ignore_errors=True)
 
     summary: dict[str, Any] = {
         "skipped_all": False,
@@ -2170,6 +2431,8 @@ def _stage_models(
         "skipped": skipped,
         "total": len(assets),
     }
+    if set_aside_paths:
+        summary["set_aside"] = set_aside_paths
     if dry_run:
         summary["planned"] = planned
     return summary
@@ -5324,10 +5587,10 @@ def _cmd_install_unlocked(
             except Exception as rb_exc:
                 rollback_error = str(rb_exc)
         elif current_before is None:
+            target_stopped_fresh = False
             try:
                 managed_fresh_list, _, _, preserved_fresh = _load_managed_host_state(root)
                 active_preserved_fresh: list[str] = []
-                target_stopped_fresh = False
                 if is_stage2 and (
                     stage2_restart_attempted or _is_systemd_unit_active("silvasonic.target")
                 ):
