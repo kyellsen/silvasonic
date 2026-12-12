@@ -362,6 +362,7 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         fake_session.execute = AsyncMock(return_value=empty_res)
 
         with (
+            patch("silvasonic.controller.native_service.configure_logging"),
             patch(
                 "silvasonic.controller.native_service.run_all_seeders",
                 new_callable=AsyncMock,
@@ -464,6 +465,7 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         fake_session.execute = AsyncMock(return_value=empty_res)
 
         with (
+            patch("silvasonic.controller.native_service.configure_logging"),
             patch(
                 "silvasonic.controller.native_service.run_all_seeders",
                 new_callable=AsyncMock,

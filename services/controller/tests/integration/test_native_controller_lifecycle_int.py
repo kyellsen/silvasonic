@@ -68,6 +68,7 @@ class TestNativeControllerLifecycleIntegration:
         svc = NativeControllerService(cfg=cfg, device_scanner=_SingleMicScanner([TEST_MIC]))
 
         with (
+            patch("silvasonic.controller.native_service.configure_logging"),
             patch(
                 "silvasonic.controller.native_service.sd_notify.ready",
                 side_effect=lambda: (notifications.append("READY=1"), True)[1],
