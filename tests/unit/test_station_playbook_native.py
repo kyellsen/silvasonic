@@ -664,6 +664,87 @@ class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
             "station",
         ]
 
+    def test_m1_runtime_dir_recreated_after_legacy_helper_opt_out_before_start(self) -> None:
+        """M1: /run/silvasonic is recreated from tmpfiles after helper stop before stack start."""
+        tasks = _load_play()["tasks"]
+        native_idx, _ = _find_top_task(
+            tasks, "Install or converge the native Recorder release while the old stack records"
+        )
+        nh_remove_idx, _ = _find_top_task(
+            tasks, "Remove the network helper when disabled or absent from the ref"
+        )
+        start_idx, _ = _find_top_task(tasks, "Start the stack")
+        assert native_idx < nh_remove_idx < start_idx
+
+        between = list(_iter_leaf_tasks(tasks[nh_remove_idx + 1 : start_idx]))
+        tmpfiles_tasks = [
+            t
+            for t in between
+            if "ansible.builtin.command" in t
+            and t["ansible.builtin.command"].get("argv")
+            == ["systemd-tmpfiles", "--create", "/etc/tmpfiles.d/silvasonic.conf"]
+        ]
+        assert len(tmpfiles_tasks) == 1, (
+            "Expected a systemd-tmpfiles --create task between removing the network helper "
+            "and starting the stack so a pre-rc3 unit's RuntimeDirectory=silvasonic cannot "
+            "leave /run/silvasonic missing"
+        )
+        recreate_task = tmpfiles_tasks[0]
+        assert recreate_task.get("become") is True
+
+        when_clauses = recreate_task.get("when", [])
+        if isinstance(when_clauses, str):
+            when_clauses = [when_clauses]
+        assert when_clauses
+
+        def _would_run(ctx: dict[str, Any]) -> bool:
+            return all(bool(_eval_expr(str(expr), **ctx)) for expr in when_clauses)
+
+        # Case A (M1): old helper deleted /run/silvasonic -> recreated before start.
+        assert (
+            _would_run(
+                {
+                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": True}},
+                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": False}},
+                    "ansible_facts": {"user_uid": 1000},
+                }
+            )
+            is True
+        )
+        # Case B: /run/silvasonic left root-owned -> fixed before start.
+        assert (
+            _would_run(
+                {
+                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": True}},
+                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": True, "uid": 0}},
+                    "ansible_facts": {"user_uid": 1000},
+                }
+            )
+            is True
+        )
+        # Case C (R5 second play): /run/silvasonic exists and belongs to station user -> skipped.
+        assert (
+            _would_run(
+                {
+                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": True}},
+                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": True, "uid": 1000}},
+                    "ansible_facts": {"user_uid": 1000},
+                }
+            )
+            is False
+        )
+        # Case D: tmpfiles entry absent -> skipped.
+        assert (
+            _would_run(
+                {
+                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": False}},
+                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": False}},
+                    "ansible_facts": {"user_uid": 1000},
+                }
+            )
+            is False
+        )
+
 
 @pytest.mark.unit
 class TestR4RetiredRecorderImagesAndHostPackages:
