@@ -2807,3 +2807,61 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert not (root3 / "etc" / "caddy" / "Caddyfile").exists()
         calls3 = [c["args"] for c in _read_calls(log3) if c["tool"] == "systemctl"]
         assert ["stop", "caddy.service"] in calls3, calls3
+
+    def test_m2_stage1_to_stage1_rollback_ignores_symlinked_db_and_restarts_recorder(
+        self, tmp_path: Path
+    ) -> None:
+        """M2/F2: Stage 1->Stage 1 rollback never opens SQLite DB and keeps base unit behaviour."""
+        root, data_dir = _setup_station_root(tmp_path)
+        other_disk = tmp_path / "other-disk"
+        _create_station_sqlite_db(other_disk / "silvasonic.db", schema_version=1)
+        (data_dir / "database").mkdir(parents=True, exist_ok=True)
+        (data_dir / "database" / "silvasonic.db").symlink_to(other_disk / "silvasonic.db")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        tb1, rel1 = _build_stage2_tarball(tmp_path, version="0.12.0", commit="1" * 40, stage=1)
+        tb2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.12.1",
+            commit="2" * 40,
+            stage=1,
+            extra_files={
+                "deploy/native/systemd/silvasonic-v2-only.service": (
+                    b"[Unit]\nDescription=v2 only\n",
+                    False,
+                )
+            },
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb1)]
+            )[0]
+            == 0
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb2)]
+            )[0]
+            == 0
+        )
+
+        log_file.write_text("", encoding="utf-8")
+        rb_code, rb_out = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+        )
+        assert rb_code == 0, rb_out
+        assert rb_out["ok"] is True
+        assert rb_out["current"] == rel1
+        assert "database_rollback" not in rb_out
+        assert rb_out["restarted_units"] == [rec1]
+
+        calls = _read_calls(log_file)
+        # Zero runuser SQLite reads and zero unexpected systemctl disable calls on Stage 1->1.
+        ru_calls = [c["args"] for c in calls if c["tool"] == "runuser"]
+        assert ru_calls == [], ru_calls
+        sys_calls = [c["args"] for c in calls if c["tool"] == "systemctl"]
+        assert not any(a and a[0] == "disable" for a in sys_calls), sys_calls
+        assert ["restart", rec1] in sys_calls
