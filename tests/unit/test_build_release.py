@@ -715,3 +715,23 @@ class TestCiReleaseJobAndJustfile:
             built_at="2026-12-10T12:00:00Z",
         )
         assert res_arm.tarball_path.is_file()
+
+    def test_stage1_default_manifest_has_no_python_env_artifacts(self, tmp_path: Path) -> None:
+        """Decision D-A: default Stage 1 build emits zero python_env artefacts."""
+        repo, binary = _make_fake_repo(tmp_path)
+        res = build_release.package_release(
+            repo_root=repo,
+            binary_path=binary,
+            arch="arm64",
+            commit="0123456789abcdef0123456789abcdef01234567",
+            output_dir=tmp_path / "out",
+            built_at="2026-12-10T14:00:00Z",
+        )
+        assert res.stage == 1
+        raw_tar = _decompress_tar_zst(res.tarball_path)
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+            mf_fh = tf.extractfile("manifest.json")
+            assert mf_fh is not None
+            manifest = json.loads(mf_fh.read().decode("utf-8"))
+        assert build_release.is_stage2_manifest(manifest) is False
+        assert not any(a["kind"] == "python_env" for a in manifest["artifacts"])
