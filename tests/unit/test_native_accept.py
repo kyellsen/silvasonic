@@ -5056,7 +5056,7 @@ class TestAcceptExitHelper:
         expected_op: str,
         sig: signal.Signals,
     ) -> None:
-        """R9 (R3 #1 / L1): _FaultInterrupted right after _data_root_fs_op must still restore."""
+        """R9/F1: a real signal delivered right after _data_root_fs_op must still restore."""
         spec = importlib.util.spec_from_file_location("silvasonic_accept_r9_red", _ACCEPT_SCRIPT)
         assert spec is not None and spec.loader is not None
         accept_mod = importlib.util.module_from_spec(spec)
@@ -5077,7 +5077,9 @@ class TestAcceptExitHelper:
             result = orig_fs_op(data_root_dir, op, **kwargs)
             if not injected and op.get("op") == expected_op:
                 injected = True
-                raise accept_mod._FaultInterrupted(int(sig))
+                # Queues the real OS signal while pthread_sigmask(SIG_BLOCK) is active;
+                # delivered immediately upon SIG_UNBLOCK to the non-raising _on_signal handler.
+                os.kill(os.getpid(), int(sig))
             return result
 
         monkeypatch.setattr(accept_mod, "_data_root_fs_op", _interrupt_after_mutation)
