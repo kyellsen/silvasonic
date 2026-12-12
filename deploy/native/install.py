@@ -4153,26 +4153,26 @@ def _select_rollback_backup(
     target_max_version: int,
     recorded_backup_path: str | None,
 ) -> Path | None:
-    """Find the verified pre-migration backup suitable for restoring ``<= target_max_version``."""
-    candidates: list[Path] = []
-    if recorded_backup_path:
-        rec_p = Path(recorded_backup_path)
-        if rec_p.parent == db_path.parent and rec_p.is_file() and not rec_p.is_symlink():
-            candidates.append(rec_p)
-    for bp in _list_pre_migration_backups(db_path):
-        if bp not in candidates:
-            candidates.append(bp)
-    for cand in candidates:
-        try:
-            ver = _read_sqlite_user_version(cand, db_owner)
-        except InstallerError:
-            continue
-        if ver <= target_max_version:
-            return cand
+    """Validate the recorded pre-migration backup for restoring ``<= target_max_version`` (F6).
+
+    Refuses to silently substitute an unrecorded older ``.pre-migration-*`` backup when the
+    recorded backup for the release transition is missing or incompatible.
+    """
+    if not recorded_backup_path:
+        return None
+    rec_p = Path(recorded_backup_path)
+    if rec_p.parent != db_path.parent or not rec_p.is_file() or rec_p.is_symlink():
+        return None
+    try:
+        ver = _read_sqlite_user_version(rec_p, db_owner)
+    except InstallerError:
+        return None
+    if ver <= target_max_version:
+        return rec_p
     return None
 
 
-def _maybe_rollback_database(
+def _plan_database_rollback(
     root: Path,
     env: StationEnv,
     owner: OwnerInfo,
@@ -4180,16 +4180,17 @@ def _maybe_rollback_database(
     cur_id: str | None,
     prev_id: str | None,
     prev_manifest: dict[str, Any] | None,
-    target_already_stopped: bool,
-    managed_has_target: bool,
     dry_run: bool,
-    actions: list[str],
     migration_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Non-destructively roll back ``silvasonic.db`` if schema increased above ``prev_id``."""
+    """Read-only pre-flight check deciding whether DB rollback is needed and validating its backup.
+
+    Called before mutating ``current`` or ``/etc`` so a rollback that cannot restore the DB
+    refuses cleanly with the station left completely untouched (R2 F2, F6).
+    """
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     if not db_path.exists() and not db_path.is_symlink():
-        return {"performed": False}
+        return {"needed": False}
 
     effective_mig = migration_record
     if effective_mig is None:
@@ -4213,13 +4214,13 @@ def _maybe_rollback_database(
         if effective_mig is not None and int(effective_mig.get("post_version", 0)) > int(
             effective_mig.get("pre_version", 0)
         ):
-            if managed_has_target and not target_already_stopped:
-                actions.append("run systemctl stop silvasonic.target")
-            actions.append(
-                f"set aside {db_path} and restore backup {effective_mig.get('backup_path')}"
-            )
-            return {"performed": False, "planned": True}
-        return {"performed": False}
+            return {
+                "needed": False,
+                "planned": True,
+                "db_path": db_path,
+                "backup_path": effective_mig.get("backup_path"),
+            }
+        return {"needed": False}
 
     db_owner = _resolve_db_owner(db_path, owner)
     cur_db_ver = _read_sqlite_user_version(db_path, db_owner)
@@ -4233,7 +4234,7 @@ def _maybe_rollback_database(
         target_max_ver = int(effective_mig["pre_version"])
 
     if target_max_ver is None:
-        return {"performed": False, "version": cur_db_ver}
+        return {"needed": False, "version": cur_db_ver}
 
     recorded_bp = (
         str(effective_mig["backup_path"])
@@ -4247,11 +4248,75 @@ def _maybe_rollback_database(
         recorded_backup_path=recorded_bp,
     )
     if backup_path is None:
+        if recorded_bp:
+            raise InstallerError(
+                EXIT_ERROR,
+                f"database schema version {cur_db_ver} exceeds target rollback version "
+                f"{target_max_ver} and recorded pre-migration backup {recorded_bp} is missing "
+                "or incompatible; refusing to restore an unrecorded backup",
+            )
         raise InstallerError(
             EXIT_ERROR,
             f"database schema version {cur_db_ver} exceeds target rollback version "
-            f"{target_max_ver} and no matching pre-migration backup was found in {db_path.parent}",
+            f"{target_max_ver} and no recorded pre-migration backup exists in {db_path.parent}",
         )
+
+    return {
+        "needed": True,
+        "db_path": db_path,
+        "db_owner": db_owner,
+        "cur_db_ver": cur_db_ver,
+        "target_max_ver": target_max_ver,
+        "backup_path": backup_path,
+    }
+
+
+def _maybe_rollback_database(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    cur_id: str | None,
+    prev_id: str | None,
+    prev_manifest: dict[str, Any] | None,
+    target_already_stopped: bool,
+    managed_has_target: bool,
+    dry_run: bool,
+    actions: list[str],
+    migration_record: dict[str, Any] | None = None,
+    precomputed_plan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Non-destructively roll back ``silvasonic.db`` if schema increased above ``prev_id``."""
+    plan = (
+        precomputed_plan
+        if precomputed_plan is not None
+        else _plan_database_rollback(
+            root,
+            env,
+            owner,
+            cur_id=cur_id,
+            prev_id=prev_id,
+            prev_manifest=prev_manifest,
+            dry_run=dry_run,
+            migration_record=migration_record,
+        )
+    )
+    if not plan.get("needed", False):
+        if dry_run and plan.get("planned"):
+            if managed_has_target and not target_already_stopped:
+                actions.append("run systemctl stop silvasonic.target")
+            actions.append(
+                f"set aside {plan['db_path']} and restore backup {plan.get('backup_path')}"
+            )
+            return {"performed": False, "planned": True}
+        if "version" in plan:
+            return {"performed": False, "version": plan["version"]}
+        return {"performed": False}
+
+    db_path: Path = plan["db_path"]
+    db_owner: OwnerInfo = plan["db_owner"]
+    cur_db_ver: int = plan["cur_db_ver"]
+    backup_path: Path = plan["backup_path"]
 
     if managed_has_target and not target_already_stopped:
         actions.append("run systemctl stop silvasonic.target")
@@ -4310,6 +4375,27 @@ def _execute_rollback(
     previous_managed = set(prev_files_rb)
     managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
 
+    needs_db_check = (
+        cur_is_stage2
+        or prev_is_stage2
+        or managed_has_target
+        or migration_record is not None
+        or _load_last_migration_record(root) is not None
+    )
+    # Pre-flight DB rollback validation BEFORE touching systemd, current, or /etc (R2 F2, F6).
+    db_rollback_plan: dict[str, Any] | None = None
+    if needs_db_check:
+        db_rollback_plan = _plan_database_rollback(
+            root,
+            env,
+            owner,
+            cur_id=cur_id,
+            prev_id=prev_id,
+            prev_manifest=prev_manifest,
+            dry_run=dry_run,
+            migration_record=migration_record,
+        )
+
     # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
     # obsolete installer-owned Stage 2 unit files (never pre-existing preserved units, H1/B7).
     # Stage 1 -> Stage 1 rollbacks skip this completely so F2 behaviour stays unchanged (M2).
@@ -4355,13 +4441,6 @@ def _execute_rollback(
         changes_out=rb_apply_changes,
     )
 
-    needs_db_check = (
-        cur_is_stage2
-        or prev_is_stage2
-        or managed_has_target
-        or migration_record is not None
-        or _load_last_migration_record(root) is not None
-    )
     if needs_db_check:
         db_rollback = _maybe_rollback_database(
             root,
@@ -4375,6 +4454,7 @@ def _execute_rollback(
             dry_run=dry_run,
             actions=actions,
             migration_record=migration_record,
+            precomputed_plan=db_rollback_plan,
         )
     else:
         db_rollback = {"performed": False}
