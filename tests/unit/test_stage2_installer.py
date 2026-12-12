@@ -4247,7 +4247,12 @@ class TestStage2RollbackAndDataMonotonicity:
         ver_a, _, rows_a = _read_db_summary(db_a)
         assert ver_a == 1, f"DB stayed migrated at v{ver_a}: {out_a}"
         assert rows_a == [(1, "rv2-m1-auto")]
-        assert len(list(db_a.parent.glob("silvasonic.db.rollback-*"))) == 1
+        main_set_asides_a = [
+            p
+            for p in db_a.parent.glob("silvasonic.db.rollback-*")
+            if not p.name.endswith(("-wal", "-shm"))
+        ]
+        assert len(main_set_asides_a) == 1
         calls_a = [c["args"] for c in _read_calls(log_a) if c["tool"] == "systemctl"]
         assert ["stop", "silvasonic.target"] in calls_a, calls_a
 
@@ -4317,7 +4322,12 @@ class TestStage2RollbackAndDataMonotonicity:
         ver_b, _, rows_b = _read_db_summary(db_b)
         assert ver_b == 1, f"explicit rollback left DB at v{ver_b}: {out_b}"
         assert rows_b == [(1, "rv2-m1-explicit")]
-        assert len(list(db_b.parent.glob("silvasonic.db.rollback-*"))) == 1
+        main_set_asides_b = [
+            p
+            for p in db_b.parent.glob("silvasonic.db.rollback-*")
+            if not p.name.endswith(("-wal", "-shm"))
+        ]
+        assert len(main_set_asides_b) == 1
         calls_b = [c["args"] for c in _read_calls(log_b) if c["tool"] == "systemctl"]
         assert ["stop", "silvasonic.target"] in calls_b, calls_b
 

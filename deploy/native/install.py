@@ -5056,10 +5056,10 @@ def _plan_database_rollback(
     dry_run: bool,
     migration_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Read-only pre-flight check deciding whether DB rollback is needed and validating its backup.
+    """Read-only check deciding whether DB rollback is needed and validating its backup.
 
-    Called before mutating ``current`` or ``/etc`` so a rollback that cannot restore the DB
-    refuses cleanly with the station left completely untouched (R2 F2, F6).
+    Called during step (c) of ``_execute_rollback`` via ``_maybe_rollback_database`` after
+    code and Recorder rollback (D1), strictly validating the recorded pre-migration backup.
     """
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     if not db_path.exists() and not db_path.is_symlink():
@@ -5157,22 +5157,17 @@ def _maybe_rollback_database(
     dry_run: bool,
     actions: list[str],
     migration_record: dict[str, Any] | None = None,
-    precomputed_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Non-destructively roll back ``silvasonic.db`` if schema increased above ``prev_id``."""
-    plan = (
-        precomputed_plan
-        if precomputed_plan is not None
-        else _plan_database_rollback(
-            root,
-            env,
-            owner,
-            cur_id=cur_id,
-            prev_id=prev_id,
-            prev_manifest=prev_manifest,
-            dry_run=dry_run,
-            migration_record=migration_record,
-        )
+    plan = _plan_database_rollback(
+        root,
+        env,
+        owner,
+        cur_id=cur_id,
+        prev_id=prev_id,
+        prev_manifest=prev_manifest,
+        dry_run=dry_run,
+        migration_record=migration_record,
     )
     if not plan.get("needed", False):
         if dry_run and plan.get("planned"):
@@ -5307,6 +5302,7 @@ def _execute_rollback(
     )
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
+    # Record any verification failure without skipping steps (c) DB restore and (d) Stage 2 (M1).
     if target_units is not None:
         units = target_units
     else:
@@ -5314,7 +5310,7 @@ def _execute_rollback(
         units = [
             unit for unit in active_units if not _unit_matches_release(root, env, unit, prev_id)
         ]
-    restarted, failure = _restart_recorders_rolling(
+    restarted, recorder_failure = _restart_recorders_rolling(
         root,
         env,
         units,
@@ -5323,13 +5319,6 @@ def _execute_rollback(
         dry_run=dry_run,
         actions=actions,
     )
-    if failure is not None:
-        unit_name, reason = failure
-        raise InstallerError(
-            EXIT_ERROR,
-            f"rollback verification failed for {unit_name}: {reason}",
-            extra={"failed_unit": unit_name, "failed_check": reason, "restarted_units": restarted},
-        )
 
     # (c) Plan and execute database restore (D1). If it fails, keep Stage 2 services stopped so
     # old Stage 2 code never runs against an unknown/newer schema.
@@ -5415,6 +5404,9 @@ def _execute_rollback(
                 res_rb["database_restored"] = True
             if prev_is_stage2:
                 res_rb["stage2_services_started"] = stage2_services_started
+    if recorder_failure is not None:
+        res_rb["rollback_failed_unit"] = recorder_failure[0]
+        res_rb["rollback_failed_check"] = recorder_failure[1]
     return res_rb
 
 
@@ -5773,6 +5765,17 @@ def _cmd_install_unlocked(
                                 if k in rollback_info
                             }
                             if rollback_info is not None
+                            else {}
+                        ),
+                        **(
+                            {
+                                "rollback_error": (
+                                    f"rollback verification failed for "
+                                    f"{rollback_info['rollback_failed_unit']}: "
+                                    f"{rollback_info['rollback_failed_check']}"
+                                )
+                            }
+                            if rollback_info is not None and "rollback_failed_unit" in rollback_info
                             else {}
                         ),
                         "actions": actions,
@@ -6156,6 +6159,17 @@ def _cmd_install_unlocked(
                     if rollback_info is not None
                     else {}
                 ),
+                **(
+                    {
+                        "rollback_error": (
+                            f"rollback verification failed for "
+                            f"{rollback_info['rollback_failed_unit']}: "
+                            f"{rollback_info['rollback_failed_check']}"
+                        )
+                    }
+                    if rollback_info is not None and "rollback_failed_unit" in rollback_info
+                    else {}
+                ),
                 **({"pruned_backups": pruned_backups} if is_stage2 else {}),
                 **({"warnings": warnings} if warnings else {}),
                 "actions": actions,
@@ -6210,12 +6224,29 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
             actions=actions,
         )
         if info.get("database_restored") is False:
+            rb_extra: dict[str, Any] = {
+                "rolled_back": True,
+                **info,
+                "actions": actions,
+            }
+            if "rollback_failed_unit" in info:
+                rb_extra["failed_unit"] = info["rollback_failed_unit"]
+                rb_extra["failed_check"] = info["rollback_failed_check"]
             raise InstallerError(
                 EXIT_ROLLBACK,
                 f"code rolled back to {info['current']}, but database restore failed: "
                 f"{info.get('database_rollback_error')}",
+                extra=rb_extra,
+            )
+        if "rollback_failed_unit" in info:
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"rollback verification failed for {info['rollback_failed_unit']}: "
+                f"{info['rollback_failed_check']}",
                 extra={
                     "rolled_back": True,
+                    "failed_unit": info["rollback_failed_unit"],
+                    "failed_check": info["rollback_failed_check"],
                     **info,
                     "actions": actions,
                 },
