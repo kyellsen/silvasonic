@@ -54,39 +54,60 @@ class TestPathResolvers:
         # Fallback: start.parent
         assert result == leaf.parent
 
-    def test_get_config_dir(self) -> None:
-        """_get_config_dir returns the root config directory."""
-        _get_config_dir.cache_clear()
+    def test_get_config_dir(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """_get_config_dir returns the root config directory when env var is unset."""
+        monkeypatch.delenv("SILVASONIC_CONFIG_DIR", raising=False)
         result = _get_config_dir()
         assert result.name == "config"
         # The repository root, whatever the checkout is called (a worktree, a clone)
-        assert (result.parent / "compose.yml").is_file() or result.parent == Path("/app")
+        assert (result.parent / "pyproject.toml").is_file() or result.parent == Path("/app")
+
+    def test_get_config_dir_honors_silvasonic_config_dir_without_stale_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """SILVASONIC_CONFIG_DIR takes precedence over /app/config and repo walk-up (E-2)."""
+        first = tmp_path / "release-a" / "share" / "config"
+        second = tmp_path / "release-b" / "share" / "config"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+
+        # Prime default lookup first so a naive @cache would leak across env changes.
+        monkeypatch.delenv("SILVASONIC_CONFIG_DIR", raising=False)
+        default_dir = _get_config_dir()
+
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(first))
+        with patch.object(Path, "is_dir", return_value=True):
+            assert _get_config_dir() == first
+            assert _get_defaults_yml() == first / "defaults.yml"
+            assert _get_profiles_dir() == first / "profiles"
+
+        # Changing the env var updates all three resolvers immediately.
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(second))
+        assert _get_config_dir() == second
+        assert _get_defaults_yml() == second / "defaults.yml"
+        assert _get_profiles_dir() == second / "profiles"
+
+        # Whitespace / unset falls back cleanly without returning the previous env path.
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", "   ")
+        assert _get_config_dir() == default_dir
 
     def test_get_defaults_yml(self) -> None:
         """_get_defaults_yml returns config_dir/defaults.yml."""
-        _get_defaults_yml.cache_clear()
-        try:
-            with patch(
-                "silvasonic.controller.seeder._get_config_dir",
-                return_value=Path("/fake/config"),
-            ):
-                result = _get_defaults_yml()
-            assert result == Path("/fake/config/defaults.yml")
-        finally:
-            _get_defaults_yml.cache_clear()
+        with patch(
+            "silvasonic.controller.seeder._get_config_dir",
+            return_value=Path("/fake/config"),
+        ):
+            result = _get_defaults_yml()
+        assert result == Path("/fake/config/defaults.yml")
 
     def test_get_profiles_dir(self) -> None:
         """_get_profiles_dir returns config_dir/profiles."""
-        _get_profiles_dir.cache_clear()
-        try:
-            with patch(
-                "silvasonic.controller.seeder._get_config_dir",
-                return_value=Path("/fake/config"),
-            ):
-                result = _get_profiles_dir()
-            assert result == Path("/fake/config/profiles")
-        finally:
-            _get_profiles_dir.cache_clear()
+        with patch(
+            "silvasonic.controller.seeder._get_config_dir",
+            return_value=Path("/fake/config"),
+        ):
+            result = _get_profiles_dir()
+        assert result == Path("/fake/config/profiles")
 
 
 # ---------------------------------------------------------------------------

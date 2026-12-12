@@ -4,6 +4,8 @@ All fields read from ``SILVASONIC_*`` environment variables at startup.
 See ``.env.example`` for documentation on each variable.
 """
 
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,6 +17,12 @@ class ControllerSettings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(env_prefix="SILVASONIC_")
+
+    # --- Mode ---
+
+    # Runtime orchestration mode: "container" (legacy Podman/Redis, E-5 default)
+    # or "native" (Stage 2 pure-native config + presence-only worker markers).
+    CONTROLLER_MODE: Literal["container", "native"] = "container"
 
     # --- Service Infrastructure ---
 
