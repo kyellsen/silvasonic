@@ -5443,12 +5443,23 @@ _DEFAULT_FAKE_CGROUP = (
 )
 
 
+_FULL_CLEAN_CACHE_STAT = (
+    "anon 22544384\n"
+    "file 172000000\n"
+    "active_file 12000000\n"
+    "inactive_file 160000000\n"
+    "file_dirty 0\n"
+    "file_writeback 0\n"
+    "shmem 0\n"
+)
+
+
 def _write_fake_cgroup(
     env: _FakeStationEnv,
     *,
     control_group: str = _DEFAULT_FAKE_CGROUP,
     memory_current_text: str | None = "202000000\n",
-    memory_stat_text: str | None = "anon 22544384\nfile 172000000\ninactive_file 172000000\n",
+    memory_stat_text: str | None = _FULL_CLEAN_CACHE_STAT,
     memory_events_text: str | None = "low 0\nhigh 3427\nmax 0\noom 0\noom_kill 0\n",
 ) -> Path:
     """Configure ``ControlGroup`` in fake systemctl and write cgroup v2 files under ``env.root``."""
@@ -5474,17 +5485,30 @@ class TestCgroupStabilityAndMemory:
     """R4 tests for cgroup v2 parsing, process-vs-cache memory verdict, and fallback."""
 
     def test_pure_parse_and_verdict_cache_dominated_passes(self) -> None:
-        """Cache-dominated unit pinned at MemoryHigh passes and reports cgroup stats."""
+        """Clean-cache-dominated unit pinned at MemoryHigh passes and reports cgroup stats."""
         mod = _load_accept_module()
         sample = mod.parse_cgroup_memory(
             "202000000\n",
-            "anon 22544384\nfile 172000000\ninactive_file 172000000\nkernel 4194304\n",
+            (
+                "anon 22544384\n"
+                "file 172000000\n"
+                "active_file 12000000\n"
+                "inactive_file 160000000\n"
+                "file_dirty 0\n"
+                "file_writeback 0\n"
+                "shmem 0\n"
+                "kernel 4194304\n"
+            ),
             "low 0\nhigh 3427\nmax 0\noom 0\noom_kill 0\n",
         )
         assert sample.memory_current == 202_000_000
         assert sample.anon == 22_544_384
         assert sample.file == 172_000_000
-        assert sample.inactive_file == 172_000_000
+        assert sample.active_file == 12_000_000
+        assert sample.inactive_file == 160_000_000
+        assert sample.file_dirty == 0
+        assert sample.file_writeback == 0
+        assert sample.shmem == 0
         assert sample.events_high == 3427
         assert sample.events_oom_kill == 0
 
@@ -5507,18 +5531,25 @@ class TestCgroupStabilityAndMemory:
         assert verdict.non_file == 30_000_000
         assert verdict.anon == 22_544_384
         assert verdict.file == 172_000_000
-        assert verdict.inactive_file == 172_000_000
+        assert verdict.active_file == 12_000_000
+        assert verdict.inactive_file == 160_000_000
+        assert verdict.file_dirty == 0
+        assert verdict.file_writeback == 0
+        assert verdict.shmem == 0
         assert verdict.high_delta == 2478
         assert verdict.oom_kill_delta == 0
 
     def test_pure_verdict_process_dominated_fails_at_80_percent_boundary(self) -> None:
-        """Process-dominated memory fails once non-file memory reaches 80% of MemoryHigh."""
+        """Process-dominated memory fails once non-clean-cache memory reaches 80% of MemoryHigh."""
         mod = _load_accept_module()
         mem_high = 200_000_000  # exact 80% = 160_000_000
 
         just_below = mod.parse_cgroup_memory(
             "169999999\n",
-            "anon 155000000\nfile 10000000\ninactive_file 10000000\n",
+            (
+                "anon 155000000\nfile 10000000\nactive_file 0\n"
+                "inactive_file 10000000\nfile_dirty 0\nfile_writeback 0\nshmem 0\n"
+            ),
             "high 0\noom_kill 0\n",
         )
         v_ok = mod.evaluate_memory_verdict(
@@ -5538,7 +5569,10 @@ class TestCgroupStabilityAndMemory:
 
         at_limit = mod.parse_cgroup_memory(
             "170000000\n",
-            "anon 155000000\nfile 10000000\ninactive_file 10000000\n",
+            (
+                "anon 155000000\nfile 10000000\nactive_file 0\n"
+                "inactive_file 10000000\nfile_dirty 0\nfile_writeback 0\nshmem 0\n"
+            ),
             "high 0\noom_kill 0\n",
         )
         v_fail = mod.evaluate_memory_verdict(
@@ -5563,7 +5597,10 @@ class TestCgroupStabilityAndMemory:
         mod = _load_accept_module()
         sample = mod.parse_cgroup_memory(
             "30000000\n",
-            "anon 20000000\nfile 5000000\ninactive_file 5000000\n",
+            (
+                "anon 20000000\nfile 5000000\nactive_file 0\n"
+                "inactive_file 5000000\nfile_dirty 0\nfile_writeback 0\nshmem 0\n"
+            ),
             "high 0\noom_kill 2\n",
         )
         v_flat = mod.evaluate_memory_verdict(
@@ -5703,10 +5740,17 @@ class TestCgroupStabilityAndMemory:
         assert v_bad_cur.fallback_reason is not None
         assert "memory.current" in v_bad_cur.fallback_reason
 
-        # Missing optional keys (`anon`, `inactive_file`, `high`) -> stays in cgroup mode
+        # Missing optional keys (`anon`, `high`) -> stays in cgroup mode
         minimal = mod.parse_cgroup_memory(
             "202000000\n",
-            "file 172000000\n",
+            (
+                "file 172000000\n"
+                "active_file 12000000\n"
+                "inactive_file 160000000\n"
+                "file_dirty 0\n"
+                "file_writeback 0\n"
+                "shmem 0\n"
+            ),
             "oom_kill 0\n",
         )
         v_min = mod.evaluate_memory_verdict(
@@ -5726,8 +5770,219 @@ class TestCgroupStabilityAndMemory:
         assert v_min.issues == ()
         assert v_min.non_file == 30_000_000
         assert v_min.anon is None
-        assert v_min.inactive_file is None
         assert v_min.high_delta is None
+
+    @pytest.mark.parametrize(
+        "dropped_key",
+        [
+            "file",
+            "inactive_file",
+            "active_file",
+            "file_dirty",
+            "file_writeback",
+            "shmem",
+        ],
+    )
+    def test_c2_missing_any_required_stat_key_falls_back(self, dropped_key: str) -> None:
+        """C2: omitting any of the clean-cache / shmem stat keys triggers fallback."""
+        mod = _load_accept_module()
+        stat_lines = [
+            f"{k} {v}"
+            for k, v in (
+                ("anon", 22_000_000),
+                ("file", 172_000_000),
+                ("active_file", 12_000_000),
+                ("inactive_file", 160_000_000),
+                ("file_dirty", 0),
+                ("file_writeback", 0),
+                ("shmem", 0),
+            )
+            if k != dropped_key
+        ]
+        sample = mod.parse_cgroup_memory(
+            "100000000\n",
+            "\n".join(stat_lines) + "\n",
+            "high 0\noom_kill 0\n",
+        )
+        verdict = mod.evaluate_memory_verdict(
+            sample=sample,
+            cgroup_error=None,
+            before_events_high=0,
+            before_events_oom_kill=0,
+            systemd_mem_current=100_000_000,
+            systemd_mem_current_raw="100000000",
+            systemd_mem_high=192 * 1024 * 1024,
+            systemd_mem_high_raw=str(192 * 1024 * 1024),
+            systemd_result="success",
+            systemd_oom_kills=0,
+        )
+        assert verdict.mode == "fallback"
+        assert verdict.fallback_reason is not None
+        assert dropped_key in verdict.fallback_reason
+
+    def test_c2_file_dirty_near_file_and_writeback_fail(self, tmp_path: Path) -> None:
+        """C2: dirty or writeback segment pages cannot be dropped and fail at 80% of MemoryHigh."""
+        mod = _load_accept_module()
+        mem_high = 192 * 1024 * 1024  # 201_326_592; 80% = 161_061_273.6
+
+        # Pure: 150 MB dirty out of 155 MB file -> clean cache = 5 MB, judged = 180 MB >= 80%.
+        dirty_sample = mod.parse_cgroup_memory(
+            "185000000\n",
+            (
+                "anon 22000000\nfile 155000000\nactive_file 0\n"
+                "inactive_file 155000000\nfile_dirty 150000000\nfile_writeback 0\nshmem 0\n"
+            ),
+            "high 0\noom_kill 0\n",
+        )
+        v_dirty = mod.evaluate_memory_verdict(
+            sample=dirty_sample,
+            cgroup_error=None,
+            before_events_high=0,
+            before_events_oom_kill=0,
+            systemd_mem_current=185_000_000,
+            systemd_mem_current_raw="185000000",
+            systemd_mem_high=mem_high,
+            systemd_mem_high_raw=str(mem_high),
+            systemd_result="success",
+            systemd_oom_kills=0,
+        )
+        assert v_dirty.mode == "cgroup"
+        assert v_dirty.non_file == 180_000_000
+        assert v_dirty.file_dirty == 150_000_000
+        assert any("80%" in issue for issue in v_dirty.issues)
+
+        # Pure: writeback also counts against the budget (dirty 70 MB + writeback 80 MB).
+        wb_sample = mod.parse_cgroup_memory(
+            "185000000\n",
+            (
+                "anon 22000000\nfile 155000000\nactive_file 5000000\n"
+                "inactive_file 150000000\nfile_dirty 70000000\nfile_writeback 80000000\nshmem 0\n"
+            ),
+            "high 0\noom_kill 0\n",
+        )
+        v_wb = mod.evaluate_memory_verdict(
+            sample=wb_sample,
+            cgroup_error=None,
+            before_events_high=0,
+            before_events_oom_kill=0,
+            systemd_mem_current=185_000_000,
+            systemd_mem_current_raw="185000000",
+            systemd_mem_high=mem_high,
+            systemd_mem_high_raw=str(mem_high),
+            systemd_result="success",
+            systemd_oom_kills=0,
+        )
+        assert v_wb.non_file == 180_000_000
+        assert v_wb.file_writeback == 80_000_000
+        assert any("80%" in issue for issue in v_wb.issues)
+
+        # CLI end-to-end: stalled SD card with 150 MB dirty pages fails Check 4.
+        env = _FakeStationEnv(
+            tmp_path,
+            processed_enabled=False,
+            memory_current=185_000_000,
+            memory_high=mem_high,
+        )
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        _write_fake_cgroup(
+            env,
+            memory_current_text="185000000\n",
+            memory_stat_text=(
+                "anon 22000000\nfile 155000000\nactive_file 0\n"
+                "inactive_file 155000000\nfile_dirty 150000000\nfile_writeback 0\nshmem 0\n"
+            ),
+            memory_events_text="low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+        )
+        res = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert_accept_exit(res, 1)
+        stab = _check_map(res.json)["stability_and_memory"]
+        assert stab["ok"] is False, stab
+        inst = stab["instances"][env.instance_id]
+        assert inst["memory_non_file"] == 180_000_000
+        assert inst["file_dirty"] == 150_000_000
+        assert inst["file_writeback"] == 0
+        assert inst["active_file"] == 0
+        assert inst["shmem"] == 0
+
+    def test_c2_shmem_dominated_fails(self, tmp_path: Path) -> None:
+        """C2: shmem counted in cgroup `file` is not clean file cache and fails at 80%."""
+        mod = _load_accept_module()
+        mem_high = 192 * 1024 * 1024  # 201_326_592; 80% = 161_061_273.6
+
+        # In cgroup v2 `file` includes `shmem`, while `active_file`/`inactive_file` do not.
+        shmem_stat = (
+            "anon 22000000\n"
+            "file 160000000\n"
+            "active_file 0\n"
+            "inactive_file 5000000\n"
+            "file_dirty 0\n"
+            "file_writeback 0\n"
+            "shmem 155000000\n"
+        )
+        sample = mod.parse_cgroup_memory("185000000\n", shmem_stat, "high 0\noom_kill 0\n")
+        verdict = mod.evaluate_memory_verdict(
+            sample=sample,
+            cgroup_error=None,
+            before_events_high=0,
+            before_events_oom_kill=0,
+            systemd_mem_current=185_000_000,
+            systemd_mem_current_raw="185000000",
+            systemd_mem_high=mem_high,
+            systemd_mem_high_raw=str(mem_high),
+            systemd_result="success",
+            systemd_oom_kills=0,
+        )
+        assert verdict.mode == "cgroup"
+        assert verdict.non_file == 180_000_000
+        assert verdict.shmem == 155_000_000
+        assert any("80%" in issue for issue in verdict.issues)
+
+        env = _FakeStationEnv(
+            tmp_path,
+            processed_enabled=False,
+            memory_current=185_000_000,
+            memory_high=mem_high,
+        )
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        _write_fake_cgroup(
+            env,
+            memory_current_text="185000000\n",
+            memory_stat_text=shmem_stat,
+            memory_events_text="low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
+        )
+        res = env.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert_accept_exit(res, 1)
+        stab = _check_map(res.json)["stability_and_memory"]
+        assert stab["ok"] is False, stab
+        inst = stab["instances"][env.instance_id]
+        assert inst["memory_non_file"] == 180_000_000
+        assert inst["shmem"] == 155_000_000
 
     def test_accept_cli_cache_dominated_unit_passes_and_reports_cgroup_fields(
         self, tmp_path: Path
@@ -5748,7 +6003,7 @@ class TestCgroupStabilityAndMemory:
         _write_fake_cgroup(
             env,
             memory_current_text=f"{mem_high + 1_000_000}\n",
-            memory_stat_text="anon 22544384\nfile 172000000\ninactive_file 172000000\n",
+            memory_stat_text=_FULL_CLEAN_CACHE_STAT,
             memory_events_text="low 0\nhigh 3427\nmax 0\noom 0\noom_kill 0\n",
         )
 
@@ -5771,7 +6026,11 @@ class TestCgroupStabilityAndMemory:
         assert inst["memory_current"] == mem_high + 1_000_000
         assert inst["anon"] == 22_544_384
         assert inst["file"] == 172_000_000
-        assert inst["inactive_file"] == 172_000_000
+        assert inst["active_file"] == 12_000_000
+        assert inst["inactive_file"] == 160_000_000
+        assert inst["file_dirty"] == 0
+        assert inst["file_writeback"] == 0
+        assert inst["shmem"] == 0
         assert inst["memory_events_high_delta"] == 0
 
     def test_accept_cli_process_dominated_unit_fails_below_memory_high(
@@ -5793,7 +6052,10 @@ class TestCgroupStabilityAndMemory:
         _write_fake_cgroup(
             env,
             memory_current_text="175000000\n",
-            memory_stat_text="anon 162000000\nfile 10000000\ninactive_file 10000000\n",
+            memory_stat_text=(
+                "anon 162000000\nfile 10000000\nactive_file 0\n"
+                "inactive_file 10000000\nfile_dirty 0\nfile_writeback 0\nshmem 0\n"
+            ),
             memory_events_text="low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
         )
 
@@ -5869,7 +6131,10 @@ class TestCgroupStabilityAndMemory:
         cg_dir = _write_fake_cgroup(
             env,
             memory_current_text="200000000\n",
-            memory_stat_text="anon 22000000\nfile 170000000\ninactive_file 170000000\n",
+            memory_stat_text=(
+                "anon 22000000\nfile 170000000\nactive_file 0\n"
+                "inactive_file 170000000\nfile_dirty 0\nfile_writeback 0\nshmem 0\n"
+            ),
             memory_events_text="low 0\nhigh 100\nmax 0\noom 0\noom_kill 0\n",
         )
 
@@ -5978,7 +6243,7 @@ class TestCgroupStabilityAndMemory:
         cg_dir2 = _write_fake_cgroup(
             env2,
             memory_current_text="202000000\n",
-            memory_stat_text="anon 22544384\nfile 172000000\ninactive_file 172000000\n",
+            memory_stat_text=_FULL_CLEAN_CACHE_STAT,
             memory_events_text="low 0\nhigh 949\nmax 0\noom 0\noom_kill 0\n",
         )
         updated_marker2 = tmp_path / "high-rise-ok" / "events-updated.marker"
@@ -6028,6 +6293,6 @@ class TestCgroupStabilityAndMemory:
         assert stab2["ok"] is True, stab2
         inst2 = stab2["instances"][env2.instance_id]
         assert inst2["memory_check_mode"] == "cgroup", inst2
-        assert inst2["inactive_file"] == 172_000_000
+        assert inst2["inactive_file"] == 160_000_000
         assert inst2["memory_events_high_delta"] == 2500
         assert inst2["memory_events_oom_kill_delta"] == 0
