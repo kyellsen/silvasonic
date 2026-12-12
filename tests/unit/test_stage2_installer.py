@@ -2685,6 +2685,112 @@ class TestStage2RollbackAndDataMonotonicity:
         stop_idx = sys_calls.index(["stop", "silvasonic.target"])
         assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :], sys_calls
 
+    def test_r2_f2_rollback_without_usable_backup_refuses_before_flipping_current(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F2: rollback without a usable backup refuses before mutating current or /etc."""
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="r2-f2")
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_v1)]
+            )[0]
+            == 0
+        )
+
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=2,
+            caddyfile_extra="# v2 host file\n",
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_v2)])[0] == 0
+
+        for bp in db_path.parent.glob("silvasonic.db.pre-migration-*"):
+            bp.unlink()
+        etc_v2 = _tree_digest(root / "etc")
+        log_file.write_text("", encoding="utf-8")
+
+        rb_code, rb_out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rb_code != 0, rb_out
+        assert rb_out["ok"] is False
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert _tree_digest(root / "etc") == etc_v2
+        assert _read_db_summary(db_path)[0] == 2
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert sys_calls == [], sys_calls
+
+    def test_r2_f6_rollback_refuses_when_recorded_backup_missing_despite_older_backup(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F6: missing recorded backup refuses rather than silently restoring an older one."""
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="current-v1")
+        # Seed an ancient unrecorded v1 backup from weeks ago.
+        ancient_bp = db_path.with_name("silvasonic.db.pre-migration-20250101T000000Z")
+        _create_station_sqlite_db(ancient_bp, schema_version=1, station_name="ancient-weeks-old")
+
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_v1)]
+            )[0]
+            == 0
+        )
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_v2)])[0] == 0
+
+        # Remove ONLY the recorded pre-migration backup while leaving the ancient one on disk.
+        last_mig = json.loads(
+            (root / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+        )
+        recorded_bp = Path(last_mig["backup_path"])
+        assert recorded_bp.is_file() and recorded_bp != ancient_bp
+        recorded_bp.unlink()
+        assert ancient_bp.is_file()
+
+        etc_v2 = _tree_digest(root / "etc")
+        log_file.write_text("", encoding="utf-8")
+        rb_code, rb_out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rb_code != 0, rb_out
+        assert rb_out["ok"] is False
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert _tree_digest(root / "etc") == etc_v2
+        ver, _, rows = _read_db_summary(db_path)
+        assert ver == 2
+        assert rows == [(1, "current-v1")]
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert sys_calls == [], sys_calls
+
     def test_b6_data_root_files_only_grow_across_install_auto_rollback_and_explicit_rollback(
         self, tmp_path: Path
     ) -> None:
