@@ -7,7 +7,7 @@ name = "silvasonic-processor"
 description = "Data ingestion, metadata indexing, and storage retention for Silvasonic"
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = ["silvasonic-core", "soundfile>=0.12.0"]
+dependencies = ["silvasonic-core[enrichment]", "soundfile>=0.12.0"]
 dynamic = ["version"]
 
 [tool.hatch.version]
