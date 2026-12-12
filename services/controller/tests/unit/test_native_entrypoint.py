@@ -15,6 +15,7 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import signal
@@ -614,11 +615,11 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
 
             await real_wait_for(svc._main(), timeout=5.0)
 
-        # Wait interval must still be capped at half WatchdogSec (5.0 s < 30.0 s reconcile interval).
+        # Wait interval stays capped at half WatchdogSec (5.0 s < 30.0 s reconcile interval).
         assert observed_wait_caps and all(cap == pytest.approx(5.0) for cap in observed_wait_caps)
         # Every completed cycle emitted WATCHDOG=1, so the 7.0 s slow cycle stays below 10.0 s.
         assert watchdog_times == [100.0, 104.0, 111.5]
-        gaps = [b - a for a, b in zip(watchdog_times, watchdog_times[1:], strict=True)]
+        gaps = [b - a for a, b in itertools.pairwise(watchdog_times)]
         assert all(gap < 10.0 for gap in gaps), f"WatchdogSec (10 s) exceeded: {gaps}"
 
     def test_default_mode_dispatches_container_service(
