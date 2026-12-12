@@ -732,6 +732,23 @@ class IndexerState:
                 backfill_run_id=record.run_id,
                 segment=record.segment,
             )
+        elif (
+            wm.tentative is None
+            and wm.clock_synced
+            and record.clock_synced
+            and record.started_at < wm.max_end_at
+        ):
+            # Both runs have NTP-synced clocks, yet this unseen run started before the
+            # active run's high-water end: it is a late rescue backfill (not a clock
+            # regression), even when split across poll cycles or followed by a new run.
+            _record_prior_run(wm, record.run_id)
+            log.debug(
+                "indexer.journal_late_backfill",
+                workspace=workspace,
+                active_run_id=wm.run_id,
+                backfill_run_id=record.run_id,
+                segment=record.segment,
+            )
         else:
             if wm.tentative is not None:
                 # A third unseen run arrived without the old active run returning:
