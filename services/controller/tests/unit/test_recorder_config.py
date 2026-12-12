@@ -924,6 +924,43 @@ class TestRecorderConfigStore:
         assert (config_dir / f"{cfg_b.instance_id}.json").is_file()
         assert (recorder_dir / cfg_b.workspace_name).is_dir()
 
+    def test_sync_overwrite_existing_false_preserves_existing_file_on_content_change(
+        self, tmp_path: Path
+    ) -> None:
+        """K-01: overwrite_existing=False leaves existing configs untouched even if content differs."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+
+        cfg_a_v1 = build_recorder_config(
+            _make_mic("0869-0389-00000000AAAA", workspace_name="mic-a", usb_serial="00000000AAAA"),
+            _make_profile(),
+        )
+        store.sync([cfg_a_v1])
+        path_a = config_dir / f"{cfg_a_v1.instance_id}.json"
+        before_bytes = path_a.read_bytes()
+        before_ino = path_a.stat().st_ino
+
+        # Changed content for mic A, plus brand-new mic B not yet on disk.
+        cfg_a_v2 = cfg_a_v1.model_copy(
+            update={"processing": cfg_a_v1.processing.model_copy(update={"gain_db": 12.0})}
+        )
+        cfg_b = build_recorder_config(
+            _make_mic("0869-0389-00000000BBBB", workspace_name="mic-b", usb_serial="00000000BBBB"),
+            _make_profile(),
+        )
+
+        res = store.sync([cfg_a_v2, cfg_b], remove_orphans=False, overwrite_existing=False)
+        assert res.unchanged == {cfg_a_v1.instance_id}
+        assert res.written == {cfg_b.instance_id}
+        assert path_a.read_bytes() == before_bytes
+        assert path_a.stat().st_ino == before_ino
+        assert json.loads(before_bytes)["revision"] == 1
+
+        # Once overwrite_existing returns to True, mic A updates cleanly to revision 2.
+        res_recover = store.sync([cfg_a_v2, cfg_b], remove_orphans=True, overwrite_existing=True)
+        assert res_recover.written == {cfg_a_v1.instance_id}
+        assert json.loads(path_a.read_text(encoding="utf-8"))["revision"] == 2
+
 
 @pytest.mark.unit
 class TestWorkspaceNamesExtraction:
