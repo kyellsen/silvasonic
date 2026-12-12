@@ -70,3 +70,25 @@ class TestBirdNETOfflineWorker:
 
         assert not hasattr(svc, "enrichment")
         assert not hasattr(svc, "_enrich_species")
+
+    def test_ast_checker_catches_dynamic_lazy_and_importlib_http_imports(
+        self, tmp_path: Path
+    ) -> None:
+        """L4: AST checker catches ``_LAZY_IMPORTS`` and ``importlib.import_module`` HTTP refs."""
+        bad_file = tmp_path / "bad_worker.py"
+        bad_file.write_text(
+            (
+                "import importlib\n"
+                "_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {\n"
+                '    "client": ("httpx", None),\n'
+                '    "task": ("silvasonic.core.enrichment.enrichment_task", "EnrichmentTask"),\n'
+                "}\n"
+                "def f():\n"
+                '    return importlib.import_module("httpx")\n'
+            ),
+            encoding="utf-8",
+        )
+        violations = _find_forbidden_imports(tmp_path)
+        assert any("httpx" in v for v in violations), violations
+        assert any("EnrichmentTask" in v or "enrichment" in v for v in violations), violations
+        assert len(violations) >= 3, violations
