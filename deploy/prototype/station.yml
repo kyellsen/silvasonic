@@ -1657,6 +1657,58 @@
             path: "{{ silvasonic_dir }}/deploy/network-helper/silvasonic-network-helper.service"
           register: silvasonic_network_helper_unit_src
 
+        # C5: if an already-installed pre-rc3 unit declares
+        # RuntimeDirectory=silvasonic, load a temporary
+        # RuntimeDirectoryPreserve=yes drop-in BEFORE overwriting or restarting
+        # it so stopping the old process cannot wipe /run/silvasonic.
+        - name: Check whether an installed network helper unit declares RuntimeDirectory=silvasonic before upgrade
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/grep
+              - -q
+              - -E
+              - "^[[:space:]]*RuntimeDirectory=silvasonic([[:space:]]|$)"
+              - /etc/systemd/system/silvasonic-network-helper.service
+          register: silvasonic_network_helper_upgrade_legacy_runtime
+          when: silvasonic_network_helper_unit_src.stat.exists
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Create the network helper systemd drop-in directory
+          become: true
+          ansible.builtin.file:
+            path: /etc/systemd/system/silvasonic-network-helper.service.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          when: silvasonic_network_helper_unit_src.stat.exists
+
+        - name: Preserve /run/silvasonic before restarting a legacy network helper unit
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/silvasonic-network-helper.service.d/99-preserve-runtime-dir.conf
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              # Temporary drop-in: prevent a legacy RuntimeDirectory=silvasonic unit
+              # from deleting /run/silvasonic when stopped during upgrade.
+              [Service]
+              RuntimeDirectoryPreserve=yes
+          when:
+            - silvasonic_network_helper_unit_src.stat.exists
+            - silvasonic_network_helper_upgrade_legacy_runtime.rc | default(1) == 0
+
+        - name: Reload systemd to apply RuntimeDirectoryPreserve before upgrading the network helper
+          become: true
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when:
+            - silvasonic_network_helper_unit_src.stat.exists
+            - silvasonic_network_helper_upgrade_legacy_runtime.rc | default(1) == 0
+
         - name: Install the network helper systemd unit
           become: true
           ansible.builtin.copy:
@@ -1667,16 +1719,6 @@
             group: root
             mode: "0644"
           register: silvasonic_network_helper_unit
-          when: silvasonic_network_helper_unit_src.stat.exists
-
-        - name: Create the network helper systemd drop-in directory
-          become: true
-          ansible.builtin.file:
-            path: /etc/systemd/system/silvasonic-network-helper.service.d
-            state: directory
-            owner: root
-            group: root
-            mode: "0755"
           when: silvasonic_network_helper_unit_src.stat.exists
 
         # Point ExecStart at the station checkout's .venv and match the socket
@@ -1725,6 +1767,24 @@
               or (silvasonic_network_helper_dropin is changed)
               or (silvasonic_checkout is defined and silvasonic_checkout is changed)
 
+        - name: Remove temporary RuntimeDirectoryPreserve drop-in after network helper upgrade
+          become: true
+          ansible.builtin.file:
+            path: /etc/systemd/system/silvasonic-network-helper.service.d/99-preserve-runtime-dir.conf
+            state: absent
+          register: silvasonic_network_helper_upgrade_preserve_removed
+          when:
+            - silvasonic_network_helper_unit_src.stat.exists
+            - silvasonic_network_helper_upgrade_legacy_runtime.rc | default(1) == 0
+
+        - name: Reload systemd after removing temporary network helper preserve drop-in
+          become: true
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when:
+            - silvasonic_network_helper_unit_src.stat.exists
+            - silvasonic_network_helper_upgrade_preserve_removed is changed
+
     - name: Remove the network helper when disabled or absent from the ref
       when: >-
         (not (silvasonic_network_helper | bool))
@@ -1740,6 +1800,62 @@
           ansible.builtin.stat:
             path: /etc/systemd/system/silvasonic-network-helper.service.d
           register: silvasonic_network_helper_installed_dropin_dir
+
+        # C5: if the installed unit declares RuntimeDirectory=silvasonic (e.g.
+        # v0.9.3), install a temporary RuntimeDirectoryPreserve=yes drop-in and
+        # daemon-reload BEFORE stopping it so systemd does not wipe
+        # /run/silvasonic (including already-running native Recorder status
+        # directories). The drop-in directory is removed together with the unit.
+        - name: Check whether the installed network helper unit declares RuntimeDirectory=silvasonic
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/grep
+              - -q
+              - -E
+              - "^[[:space:]]*RuntimeDirectory=silvasonic([[:space:]]|$)"
+              - /etc/systemd/system/silvasonic-network-helper.service
+          register: silvasonic_network_helper_legacy_runtime
+          when: silvasonic_network_helper_installed_unit.stat.exists
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Ensure network helper drop-in directory exists for RuntimeDirectoryPreserve
+          become: true
+          ansible.builtin.file:
+            path: /etc/systemd/system/silvasonic-network-helper.service.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+          when:
+            - silvasonic_network_helper_installed_unit.stat.exists
+            - silvasonic_network_helper_legacy_runtime.rc | default(1) == 0
+
+        - name: Preserve /run/silvasonic before stopping a legacy network helper unit
+          become: true
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/silvasonic-network-helper.service.d/99-preserve-runtime-dir.conf
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              # Temporary drop-in: prevent a legacy RuntimeDirectory=silvasonic unit
+              # from deleting /run/silvasonic when stopped.
+              [Service]
+              RuntimeDirectoryPreserve=yes
+          register: silvasonic_network_helper_preserve_dropin
+          when:
+            - silvasonic_network_helper_installed_unit.stat.exists
+            - silvasonic_network_helper_legacy_runtime.rc | default(1) == 0
+
+        - name: Reload systemd to apply RuntimeDirectoryPreserve before stopping the network helper
+          become: true
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when:
+            - silvasonic_network_helper_installed_unit.stat.exists
+            - silvasonic_network_helper_legacy_runtime.rc | default(1) == 0
 
         - name: Stop and disable the network helper service
           become: true
@@ -1763,7 +1879,10 @@
             path: /etc/systemd/system/silvasonic-network-helper.service.d
             state: absent
           register: silvasonic_network_helper_dropin_removed
-          when: silvasonic_network_helper_installed_dropin_dir.stat.exists
+          when: >-
+            silvasonic_network_helper_installed_dropin_dir.stat.exists
+            or (silvasonic_network_helper_preserve_dropin is defined
+                and silvasonic_network_helper_preserve_dropin is changed)
 
         - name: Reload systemd after removing the network helper
           become: true
@@ -1853,37 +1972,63 @@
             (silvasonic_legacy_network_helper_cleanup.rc == 0)
             and ((silvasonic_legacy_network_helper_cleanup.stdout | trim) == 'changed')
 
-    # Stopping an older unit that still declared RuntimeDirectory=silvasonic
-    # deletes /run/silvasonic after install.py created it. Re-apply the native
-    # tmpfiles entry before starting the stack whenever the shared runtime
-    # directory is absent or root-owned so both container bind mounts and
-    # native Recorder ReadWritePaths exist without needing a reboot.
+    # Apply the Silvasonic tmpfiles entry unconditionally after the network
+    # helper block (systemd-tmpfiles --create is idempotent). Ensures both
+    # /run/silvasonic (station-owned) and /run/silvasonic-network-helper
+    # (0750 root:<station-group>) exist with their declared ownership and mode
+    # before starting the stack, reporting changed only when tmpfiles actually
+    # created or altered a declared entry.
     - name: Ensure the shared runtime directory exists before starting the stack
-      when: silvasonic_has_native_recorder | bool
       block:
         - name: Check whether the native tmpfiles entry is installed
           ansible.builtin.stat:
             path: /etc/tmpfiles.d/silvasonic.conf
           register: silvasonic_tmpfiles_before_start
 
-        - name: Check whether the shared runtime directory exists
-          ansible.builtin.stat:
-            path: "{{ silvasonic_runtime_path }}"
-          register: silvasonic_runtime_dir_before_start
-
-        - name: Recreate the shared runtime directory from tmpfiles if absent
+        - name: Apply /etc/tmpfiles.d/silvasonic.conf with systemd-tmpfiles
           become: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
           ansible.builtin.command:
             argv:
-              - systemd-tmpfiles
-              - --create
+              - /usr/bin/python3
+              - -I
+              - -c
+              - |
+                import os, pathlib, stat, subprocess, sys
+                conf_path = pathlib.Path(sys.argv[1])
+                def _snapshot():
+                    snap = {}
+                    for raw in conf_path.read_text(encoding="utf-8").splitlines():
+                        line = raw.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        parts = line.split()
+                        if len(parts) < 2:
+                            continue
+                        target = parts[1]
+                        try:
+                            st = os.lstat(target)
+                            snap[target] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid)
+                        except OSError:
+                            snap[target] = None
+                    return snap
+                before = _snapshot()
+                proc = subprocess.run(
+                    ["systemd-tmpfiles", "--create", str(conf_path)],
+                    capture_output=True, text=True, check=False,
+                )
+                if proc.returncode != 0:
+                    sys.stderr.write(proc.stderr or proc.stdout or f"systemd-tmpfiles exited {proc.returncode}\n")
+                    sys.exit(proc.returncode)
+                after = _snapshot()
+                print("changed" if before != after else "unchanged")
               - /etc/tmpfiles.d/silvasonic.conf
-          when:
-            - silvasonic_tmpfiles_before_start.stat.exists
-            - >-
-              (not silvasonic_runtime_dir_before_start.stat.exists)
-              or ((silvasonic_runtime_dir_before_start.stat.uid | default(0)) != (ansible_facts['user_uid'] | int))
-          changed_when: true
+          register: silvasonic_tmpfiles_apply
+          when: silvasonic_tmpfiles_before_start.stat.exists
+          changed_when: >-
+            (silvasonic_tmpfiles_apply.rc == 0)
+            and ((silvasonic_tmpfiles_apply.stdout | trim) == 'changed')
 
     # --- Start --------------------------------------------------------------
 

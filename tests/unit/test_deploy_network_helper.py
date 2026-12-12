@@ -129,6 +129,7 @@ def _simulate_network_helper_tasks(
     repo_unit_exists: bool = True,
     host_unit_exists: bool = False,
     host_dropin_dir_exists: bool = False,
+    legacy_runtime_dir: bool = False,
     unit_changed: bool = False,
     dropin_changed: bool = False,
     checkout_changed: bool = False,
@@ -170,7 +171,10 @@ def _simulate_network_helper_tasks(
             context[register] = {"changed": False, "stat": {"exists": exists}}
         elif "ansible.builtin.copy" in task:
             dest = str(task["ansible.builtin.copy"].get("dest", ""))
-            changed = dropin_changed if ".service.d/" in dest else unit_changed
+            if dest.endswith("/99-preserve-runtime-dir.conf"):
+                changed = legacy_runtime_dir
+            else:
+                changed = dropin_changed if ".service.d/" in dest else unit_changed
             context[register] = {"changed": changed}
         elif "ansible.builtin.file" in task:
             params = task["ansible.builtin.file"]
@@ -179,7 +183,9 @@ def _simulate_network_helper_tasks(
                 if path == _HOST_UNIT_PATH:
                     changed = host_unit_exists
                 elif path == _HOST_DROPIN_DIR:
-                    changed = host_dropin_dir_exists
+                    changed = host_dropin_dir_exists or legacy_runtime_dir
+                elif path.endswith("/99-preserve-runtime-dir.conf"):
+                    changed = legacy_runtime_dir
                 else:
                     changed = False
             else:
@@ -190,6 +196,12 @@ def _simulate_network_helper_tasks(
             context[register] = {
                 "changed": service_started_changed if state == "started" else False
             }
+        elif "ansible.builtin.command" in task:
+            argv_text = " ".join(str(a) for a in task["ansible.builtin.command"].get("argv", []))
+            if "RuntimeDirectory=silvasonic" in argv_text:
+                context[register] = {"changed": False, "rc": 0 if legacy_runtime_dir else 1}
+            else:
+                context[register] = {"changed": False, "rc": 0}
         else:
             context[register] = {"changed": False}
 
@@ -678,7 +690,8 @@ class TestStationPlaybookNetworkHelper:
             (
                 t
                 for t in copy_tasks
-                if str(t["ansible.builtin.copy"].get("dest", "")).startswith(f"{_HOST_DROPIN_DIR}/")
+                if str(t["ansible.builtin.copy"].get("dest", ""))
+                == f"{_HOST_DROPIN_DIR}/10-prototype.conf"
             ),
             None,
         )
@@ -816,3 +829,67 @@ class TestStationPlaybookNetworkHelper:
             os.chdir(saved_cwd)
             s1.close()
             s2.close()
+
+    def test_c5_preserve_dropin_and_reload_precede_stop_and_restart_for_legacy_unit(
+        self,
+    ) -> None:
+        """C5: legacy RuntimeDirectory=silvasonic unit gets RuntimeDirectoryPreserve=yes + reload before stop/restart."""
+        play = _load_station_play()
+
+        # 1. Remove path (helper disabled, pre-rc3 unit installed without prior .service.d):
+        ran_remove = _simulate_network_helper_tasks(
+            play,
+            extra_vars={"silvasonic_network_helper": False},
+            repo_unit_exists=True,
+            host_unit_exists=True,
+            host_dropin_dir_exists=False,
+            legacy_runtime_dir=True,
+        )
+        names_remove = [item.task["name"] for item in ran_remove]
+        preserve_idx = names_remove.index(
+            "Preserve /run/silvasonic before stopping a legacy network helper unit"
+        )
+        reload_idx = names_remove.index(
+            "Reload systemd to apply RuntimeDirectoryPreserve before stopping the network helper"
+        )
+        stop_idx = names_remove.index("Stop and disable the network helper service")
+        rm_unit_idx = names_remove.index("Remove the network helper systemd unit")
+        rm_dropin_idx = names_remove.index("Remove the network helper systemd drop-in directory")
+        assert preserve_idx < reload_idx < stop_idx < rm_unit_idx < rm_dropin_idx
+        assert (
+            "RuntimeDirectoryPreserve=yes"
+            in ran_remove[preserve_idx].task["ansible.builtin.copy"]["content"]
+        )
+        assert (
+            ran_remove[reload_idx].task["ansible.builtin.systemd_service"].get("daemon_reload")
+            is True
+        )
+
+        # 2. Upgrade path (helper enabled, upgrading a pre-rc3 unit):
+        ran_upgrade = _simulate_network_helper_tasks(
+            play,
+            extra_vars={"silvasonic_network_helper": True},
+            repo_unit_exists=True,
+            host_unit_exists=True,
+            host_dropin_dir_exists=True,
+            legacy_runtime_dir=True,
+            unit_changed=True,
+        )
+        names_upgrade = [item.task["name"] for item in ran_upgrade]
+        up_preserve_idx = names_upgrade.index(
+            "Preserve /run/silvasonic before restarting a legacy network helper unit"
+        )
+        up_reload_idx = names_upgrade.index(
+            "Reload systemd to apply RuntimeDirectoryPreserve before upgrading the network helper"
+        )
+        up_restart_idx = names_upgrade.index(
+            "Restart the network helper when its unit or code changed"
+        )
+        up_cleanup_idx = names_upgrade.index(
+            "Remove temporary RuntimeDirectoryPreserve drop-in after network helper upgrade"
+        )
+        assert up_preserve_idx < up_reload_idx < up_restart_idx < up_cleanup_idx
+        assert (
+            "RuntimeDirectoryPreserve=yes"
+            in ran_upgrade[up_preserve_idx].task["ansible.builtin.copy"]["content"]
+        )
