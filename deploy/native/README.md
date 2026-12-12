@@ -46,6 +46,8 @@ CI builds the native Recorder release tarball in `.github/workflows/ci.yml` (`re
   * `deploy/native/**` (systemd units, slice, udev rule, tmpfiles entry, installer, acceptance check)
   * `manifest.json` conforming to [`contracts/release-manifest/schema.json`](../../contracts/release-manifest/schema.json) (no `min_schema_version` in Stage 1)
 
+**Pre-compiled Python bytecode (AS-IS in `scripts/build_venv.py`, TO-BE in Stage 2 release tarballs):** The target Python environment (`python/` and `venv/`) ships pre-compiled PEP 552 `unchecked-hash` `.pyc` bytecode for both the bundled standard library and all installed packages. Because `/opt/silvasonic/releases/<version>+<sha>/` is root-owned and read-only to the unprivileged station user, services cannot populate `__pycache__` at runtime and would otherwise recompile every module on every start; hash-based bytecode ignores file modification times across deterministic tarball packing and `install.py` unpacking without editing `.py` files after compilation. Before finishing, `verify_release_venv` starts the release interpreter in isolated no-write mode (`-I -B -v --check-hash-based-pycs always`), imports `required_imports`, and fails the build if any in-release module is compiled from source at import time or lacks matching `unchecked-hash` bytecode (recorded under `bytecode_verification` in the build JSON summary).
+
 Build a local bench tarball for the host architecture (for example `amd64` on an `x86_64` workstation) without CI:
 
 ```bash
