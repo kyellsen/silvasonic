@@ -1146,12 +1146,294 @@ def _check_recorder_verify(
     return {"name": "recorder_verify", "ok": not issues, "issues": issues, "instances": results}
 
 
+@dataclasses.dataclass(frozen=True)
+class CgroupMemorySample:
+    """Parsed snapshot of a systemd unit's cgroup v2 memory files."""
+
+    memory_current: int | None
+    anon: int | None
+    file: int | None
+    active_file: int | None
+    inactive_file: int | None
+    file_dirty: int | None
+    file_writeback: int | None
+    shmem: int | None
+    events_high: int | None
+    events_oom_kill: int | None
+
+
+@dataclasses.dataclass(frozen=True)
+class MemoryVerdict:
+    """Result of judging a unit's memory footprint against ``MemoryHigh`` and OOM counters."""
+
+    issues: tuple[str, ...]
+    mode: str
+    fallback_reason: str | None
+    memory_current: int | None
+    non_file: int | None
+    anon: int | None
+    file: int | None
+    active_file: int | None
+    inactive_file: int | None
+    file_dirty: int | None
+    file_writeback: int | None
+    shmem: int | None
+    high_delta: int | None
+    oom_kill_delta: int | None
+
+
+def parse_cgroup_uint(text: str) -> int | None:
+    """Parse a single non-negative integer from a cgroup file such as ``memory.current``."""
+    stripped = text.strip()
+    if not stripped or not stripped.isascii() or not stripped.isdigit():
+        return None
+    return int(stripped)
+
+
+def parse_cgroup_kv(text: str) -> dict[str, int]:
+    """Parse ``key value`` integer lines from cgroup ``memory.stat`` or ``memory.events``."""
+    parsed: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        key, raw_val = parts
+        if raw_val.isascii() and raw_val.isdigit():
+            parsed[key] = int(raw_val)
+    return parsed
+
+
+def parse_cgroup_memory(
+    current_text: str,
+    stat_text: str,
+    events_text: str,
+) -> CgroupMemorySample:
+    """Pure parser combining cgroup ``memory.current``, ``memory.stat``, and ``memory.events``."""
+    stat_map = parse_cgroup_kv(stat_text)
+    events_map = parse_cgroup_kv(events_text)
+    return CgroupMemorySample(
+        memory_current=parse_cgroup_uint(current_text),
+        anon=stat_map.get("anon"),
+        file=stat_map.get("file"),
+        active_file=stat_map.get("active_file"),
+        inactive_file=stat_map.get("inactive_file"),
+        file_dirty=stat_map.get("file_dirty"),
+        file_writeback=stat_map.get("file_writeback"),
+        shmem=stat_map.get("shmem"),
+        events_high=events_map.get("high"),
+        events_oom_kill=events_map.get("oom_kill"),
+    )
+
+
+def _counter_rise(before: int | None, after: int | None, *, require_before: bool) -> int | None:
+    """Compute non-negative counter rise across a window (handling cgroup reset on restart)."""
+    if after is None:
+        return None
+    if isinstance(before, int) and not isinstance(before, bool):
+        return after - before if after >= before else after
+    return None if require_before else after
+
+
+def evaluate_memory_verdict(
+    *,
+    sample: CgroupMemorySample | None,
+    cgroup_error: str | None,
+    before_events_high: int | None,
+    before_events_oom_kill: int | None,
+    systemd_mem_current: int | None,
+    systemd_mem_current_raw: str | None,
+    systemd_mem_high: int | None,
+    systemd_mem_high_raw: str | None,
+    systemd_result: str,
+    systemd_oom_kills: int,
+) -> MemoryVerdict:
+    """Judge unit memory from cgroup files, falling back to ``MemoryCurrent < MemoryHigh``.
+
+    When cgroup ``memory.current``, ``memory.stat`` (``file``, ``active_file``,
+    ``inactive_file``, ``file_dirty``, ``file_writeback``, ``shmem``), and
+    ``memory.events:oom_kill`` are available, excludes only clean page cache
+    (``max(0, inactive_file + active_file - file_dirty - file_writeback)``) and
+    fails iff the remaining memory reaches 80% of ``MemoryHigh`` or ``oom_kill``
+    rose during the window (plus systemd's ``Result`` / ``OOMKills``).
+    ``memory.events:high`` delta and the raw stat counters are reported without
+    judgment.
+    """
+    issues: list[str] = []
+    if systemd_result == "oom-kill" or systemd_oom_kills > 0:
+        issues.append(
+            f"OOM kill detected (Result={systemd_result!r}, OOMKills={systemd_oom_kills})"
+        )
+
+    high_delta = (
+        _counter_rise(before_events_high, sample.events_high, require_before=True)
+        if sample is not None
+        else None
+    )
+    oom_kill_delta = (
+        _counter_rise(before_events_oom_kill, sample.events_oom_kill, require_before=False)
+        if sample is not None
+        else None
+    )
+    if oom_kill_delta is not None and oom_kill_delta > 0:
+        after_oom = sample.events_oom_kill if sample is not None else None
+        issues.append(
+            f"cgroup memory.events oom_kill rose by {oom_kill_delta} during window "
+            f"(before={before_events_oom_kill}, after={after_oom})"
+        )
+
+    missing_keys: list[str] = []
+    if sample is not None and cgroup_error is None:
+        if sample.memory_current is None:
+            missing_keys.append("memory.current")
+        if sample.file is None:
+            missing_keys.append("memory.stat:file")
+        if sample.active_file is None:
+            missing_keys.append("memory.stat:active_file")
+        if sample.inactive_file is None:
+            missing_keys.append("memory.stat:inactive_file")
+        if sample.file_dirty is None:
+            missing_keys.append("memory.stat:file_dirty")
+        if sample.file_writeback is None:
+            missing_keys.append("memory.stat:file_writeback")
+        if sample.shmem is None:
+            missing_keys.append("memory.stat:shmem")
+        if sample.events_oom_kill is None:
+            missing_keys.append("memory.events:oom_kill")
+
+    if (
+        sample is not None
+        and cgroup_error is None
+        and not missing_keys
+        and sample.memory_current is not None
+        and sample.file is not None
+        and sample.active_file is not None
+        and sample.inactive_file is not None
+        and sample.file_dirty is not None
+        and sample.file_writeback is not None
+        and sample.shmem is not None
+    ):
+        clean_file_cache = max(
+            0,
+            sample.inactive_file + sample.active_file - sample.file_dirty - sample.file_writeback,
+        )
+        non_file = max(0, sample.memory_current - clean_file_cache)
+        if systemd_mem_high is None:
+            issues.append(f"MemoryHigh unavailable or unbounded ({systemd_mem_high_raw!r})")
+        elif non_file * 5 >= systemd_mem_high * 4:
+            limit_80 = (systemd_mem_high * 4) // 5
+            issues.append(
+                f"non-clean-cache memory ({non_file}) >= 80% of MemoryHigh ({limit_80}, "
+                f"MemoryHigh={systemd_mem_high}, memory.current={sample.memory_current}, "
+                f"clean_file_cache={clean_file_cache}, file={sample.file}, "
+                f"active_file={sample.active_file}, inactive_file={sample.inactive_file}, "
+                f"file_dirty={sample.file_dirty}, file_writeback={sample.file_writeback}, "
+                f"shmem={sample.shmem})"
+            )
+        return MemoryVerdict(
+            issues=tuple(issues),
+            mode="cgroup",
+            fallback_reason=None,
+            memory_current=sample.memory_current,
+            non_file=non_file,
+            anon=sample.anon,
+            file=sample.file,
+            active_file=sample.active_file,
+            inactive_file=sample.inactive_file,
+            file_dirty=sample.file_dirty,
+            file_writeback=sample.file_writeback,
+            shmem=sample.shmem,
+            high_delta=high_delta,
+            oom_kill_delta=oom_kill_delta,
+        )
+
+    if cgroup_error is not None:
+        fallback_reason = f"{cgroup_error}; fell back to MemoryCurrent < MemoryHigh"
+    elif missing_keys:
+        fallback_reason = (
+            f"cgroup missing required key(s) {', '.join(missing_keys)}; "
+            "fell back to MemoryCurrent < MemoryHigh"
+        )
+    else:
+        fallback_reason = "cgroup memory files unavailable; fell back to MemoryCurrent < MemoryHigh"
+
+    if systemd_mem_current is None:
+        issues.append(f"MemoryCurrent unavailable ({systemd_mem_current_raw!r})")
+    if systemd_mem_high is None:
+        issues.append(f"MemoryHigh unavailable or unbounded ({systemd_mem_high_raw!r})")
+    if (
+        systemd_mem_current is not None
+        and systemd_mem_high is not None
+        and systemd_mem_current >= systemd_mem_high
+    ):
+        issues.append(f"MemoryCurrent ({systemd_mem_current}) >= MemoryHigh ({systemd_mem_high})")
+
+    return MemoryVerdict(
+        issues=tuple(issues),
+        mode="fallback",
+        fallback_reason=fallback_reason,
+        memory_current=systemd_mem_current,
+        non_file=None,
+        anon=sample.anon if sample is not None else None,
+        file=sample.file if sample is not None else None,
+        active_file=sample.active_file if sample is not None else None,
+        inactive_file=sample.inactive_file if sample is not None else None,
+        file_dirty=sample.file_dirty if sample is not None else None,
+        file_writeback=sample.file_writeback if sample is not None else None,
+        shmem=sample.shmem if sample is not None else None,
+        high_delta=high_delta,
+        oom_kill_delta=oom_kill_delta,
+    )
+
+
+def _resolve_cgroup_dir(root: Path, control_group: str | None) -> tuple[Path | None, str | None]:
+    """Resolve ``/sys/fs/cgroup<ControlGroup>`` safely below ``root``."""
+    if not control_group or not control_group.strip():
+        return None, "ControlGroup property empty or unavailable"
+    cg = control_group.strip()
+    if not cg.startswith("/") or cg == "/" or "\x00" in cg:
+        return None, f"ControlGroup path invalid ({cg!r})"
+    rel_parts = [p for p in cg.split("/") if p]
+    if not rel_parts or any(p in (".", "..") for p in rel_parts):
+        return None, f"ControlGroup path invalid ({cg!r})"
+    return root / "sys" / "fs" / "cgroup" / Path(*rel_parts), None
+
+
+def _read_cgroup_events(root: Path, control_group: str | None) -> tuple[int | None, int | None]:
+    """Read ``(high, oom_kill)`` from a unit's cgroup ``memory.events`` if readable."""
+    cg_dir, _err = _resolve_cgroup_dir(root, control_group)
+    if cg_dir is None:
+        return None, None
+    try:
+        events_text = (cg_dir / "memory.events").read_text(encoding="utf-8")
+    except OSError:
+        return None, None
+    events_map = parse_cgroup_kv(events_text)
+    return events_map.get("high"), events_map.get("oom_kill")
+
+
+def _read_cgroup_memory(
+    root: Path, control_group: str | None
+) -> tuple[CgroupMemorySample | None, str | None]:
+    """Read ``memory.current``, ``memory.stat``, and ``memory.events`` for ``control_group``."""
+    cg_dir, err = _resolve_cgroup_dir(root, control_group)
+    if cg_dir is None:
+        return None, err
+    try:
+        current_text = (cg_dir / "memory.current").read_text(encoding="utf-8")
+        stat_text = (cg_dir / "memory.stat").read_text(encoding="utf-8")
+        events_text = (cg_dir / "memory.events").read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"cannot read cgroup memory files under {cg_dir}: {exc}"
+    return parse_cgroup_memory(current_text, stat_text, events_text), None
+
+
 def _check_stability_and_memory(
+    root: Path,
     runtime_dir: Path,
     targets: list[RecorderTarget],
     before_snapshots: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], int, dict[str, dict[str, Any]]]:
-    """Check 4: no restart during window, no OOM kill, memory below ``MemoryHigh``."""
+    """Check 4: no restart, no OOM kill, non-clean-cache memory below 80% of MemoryHigh."""
     issues: list[str] = []
     details: dict[str, Any] = {}
     after_snapshots: dict[str, dict[str, Any]] = {}
@@ -1167,17 +1449,22 @@ def _check_stability_and_memory(
 
         props = _systemctl_show(
             target.unit,
-            ["NRestarts", "Result", "MemoryCurrent", "MemoryHigh", "OOMKills"],
+            ["NRestarts", "Result", "MemoryCurrent", "MemoryHigh", "OOMKills", "ControlGroup"],
         )
         after_nrestarts = _parse_int_prop(props.get("NRestarts"))
         result_str = props.get("Result", "")
         mem_current = _parse_int_prop(props.get("MemoryCurrent"))
         mem_high = _parse_int_prop(props.get("MemoryHigh"))
         oom_kills = _parse_int_prop(props.get("OOMKills")) or 0
+        cg_sample, cg_error = _read_cgroup_memory(root, props.get("ControlGroup"))
 
         after_snapshots[target.instance_id] = {
             "start_count": after_start_count if isinstance(after_start_count, int) else None,
             "n_restarts": after_nrestarts,
+            "cgroup_events_high": cg_sample.events_high if cg_sample is not None else None,
+            "cgroup_events_oom_kill": (
+                cg_sample.events_oom_kill if cg_sample is not None else None
+            ),
         }
 
         unit_issues: list[str] = []
@@ -1216,15 +1503,21 @@ def _check_stability_and_memory(
 
         restarts_total += max(sc_delta, nr_delta)
 
-        if result_str == "oom-kill" or oom_kills > 0:
-            unit_issues.append(f"OOM kill detected (Result={result_str!r}, OOMKills={oom_kills})")
-
-        if mem_current is None:
-            unit_issues.append(f"MemoryCurrent unavailable ({props.get('MemoryCurrent')!r})")
-        if mem_high is None:
-            unit_issues.append(f"MemoryHigh unavailable or unbounded ({props.get('MemoryHigh')!r})")
-        if mem_current is not None and mem_high is not None and mem_current >= mem_high:
-            unit_issues.append(f"MemoryCurrent ({mem_current}) >= MemoryHigh ({mem_high})")
+        before_high = before.get("cgroup_events_high")
+        before_oom_kill = before.get("cgroup_events_oom_kill")
+        verdict = evaluate_memory_verdict(
+            sample=cg_sample,
+            cgroup_error=cg_error,
+            before_events_high=before_high if isinstance(before_high, int) else None,
+            before_events_oom_kill=before_oom_kill if isinstance(before_oom_kill, int) else None,
+            systemd_mem_current=mem_current,
+            systemd_mem_current_raw=props.get("MemoryCurrent"),
+            systemd_mem_high=mem_high,
+            systemd_mem_high_raw=props.get("MemoryHigh"),
+            systemd_result=result_str,
+            systemd_oom_kills=oom_kills,
+        )
+        unit_issues.extend(verdict.issues)
 
         details[target.instance_id] = {
             "start_count_before": before_sc,
@@ -1233,8 +1526,20 @@ def _check_stability_and_memory(
             "n_restarts_after": after_nrestarts,
             "result": result_str,
             "oom_kills": oom_kills,
-            "memory_current": mem_current,
+            "memory_current": verdict.memory_current,
             "memory_high": mem_high,
+            "memory_non_file": verdict.non_file,
+            "anon": verdict.anon,
+            "file": verdict.file,
+            "active_file": verdict.active_file,
+            "inactive_file": verdict.inactive_file,
+            "file_dirty": verdict.file_dirty,
+            "file_writeback": verdict.file_writeback,
+            "shmem": verdict.shmem,
+            "memory_events_high_delta": verdict.high_delta,
+            "memory_events_oom_kill_delta": verdict.oom_kill_delta,
+            "memory_check_mode": verdict.mode,
+            "memory_fallback_reason": verdict.fallback_reason,
             "issues": unit_issues,
         }
         issues.extend(f"{target.instance_id}: {msg}" for msg in unit_issues)
@@ -2480,11 +2785,14 @@ def _run_core_round(
         }
         doc, _ = _read_status(runtime_dir, target.instance_id)
         rec = doc.get("recorder") if isinstance(doc, dict) else None
-        props = _systemctl_show(target.unit, ["NRestarts"])
+        props = _systemctl_show(target.unit, ["NRestarts", "ControlGroup"])
+        before_high, before_oom_kill = _read_cgroup_events(root, props.get("ControlGroup"))
         sc = rec.get("start_count") if isinstance(rec, dict) else None
         before_snapshots[target.instance_id] = {
             "start_count": sc if isinstance(sc, int) and not isinstance(sc, bool) else None,
             "n_restarts": _parse_int_prop(props.get("NRestarts")),
+            "cgroup_events_high": before_high,
+            "cgroup_events_oom_kill": before_oom_kill,
         }
 
     live_start_utc = dt.datetime.now(dt.UTC)
@@ -2584,7 +2892,7 @@ def _run_core_round(
     check_3 = _check_recorder_verify(release_dir, targets, verified_paths_by_instance)
     stability_baseline = baseline_snapshots if baseline_snapshots is not None else before_snapshots
     check_4, restarts_delta, after_snapshots = _check_stability_and_memory(
-        runtime_dir, targets, stability_baseline
+        root, runtime_dir, targets, stability_baseline
     )
     check_5 = _check_indexed(
         data_root_dir,
