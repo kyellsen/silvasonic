@@ -115,14 +115,14 @@ class TestOfflineSpeciesRegistration:
         assert _states(pull.finish) == ["done"]
         pull.species.assert_not_called()
 
-    async def test_run_registers_species_offline_with_zero_enrichment_calls(
+    async def test_run_registers_species_offline_with_zero_http_or_enrichment_calls(
         self,
         tmp_path: Path,
         fake_classifier: Any,
         pull: SimpleNamespace,
         calls: Path,
     ) -> None:
-        """Running the worker loop performs zero enrichment task startups or lookups."""
+        """Running the worker loop performs zero outbound HTTP calls or enrichment startups."""
         model = fake_classifier({PIPISTRELLE: 0.9})
         service = _service(tmp_path, model=model)
         answers = iter([_recording()])
@@ -133,10 +133,19 @@ class TestOfflineSpeciesRegistration:
                 service._shutdown_event.set()
             return recording
 
+        def _forbid_http(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("Bats worker must never perform outbound HTTP or enrichment")
+
         pull.claim.side_effect = claim
-        with patch("silvasonic.core.enrichment.enrichment_task.EnrichmentTask.start") as mock_start:
+        with (
+            patch("httpx.AsyncClient", side_effect=_forbid_http),
+            patch("httpx.Client", side_effect=_forbid_http),
+            patch(
+                "silvasonic.core.enrichment.enrichment_task.EnrichmentTask.start",
+                side_effect=_forbid_http,
+            ),
+        ):
             await service.run()
 
-        mock_start.assert_not_called()
         pull.species.assert_awaited_once_with({PIPISTRELLE})
         assert _states(pull.finish) == ["done"]
