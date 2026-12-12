@@ -1089,9 +1089,7 @@ class TestR4RetiredRecorderImagesAndHostPackages:
             tasks,
             "Record whether this ref retires the FFmpeg Recorder container and image",
         )
-        fact_expr = str(
-            fact_task["ansible.builtin.set_fact"]["silvasonic_retires_ffmpeg_recorder"]
-        )
+        fact_expr = str(fact_task["ansible.builtin.set_fact"]["silvasonic_retires_ffmpeg_recorder"])
 
         # Verify under strict-undefined Jinja against real HEAD compose.yml (has image-only redis).
         head_compose = (_ROOT / "compose.yml").read_text(encoding="utf-8")
@@ -2537,7 +2535,7 @@ class TestR12RunbookExecutableCommands:
     def test_l2_runbook_station_status_curl_sends_auth_and_fails_on_401(
         self, tmp_path: Path
     ) -> None:
-        """L2: /api/v1/station/status commands send a viewer Bearer token and fail cleanly on 401."""
+        """L2: /api/v1/station/status commands send Bearer auth and handle 401."""
         openapi = yaml.safe_load((_ROOT / "docs" / "api" / "openapi.yaml").read_text("utf-8"))
         required_role = openapi["paths"]["/station/status"]["get"].get("x-required-role")
         assert required_role == "viewer"
