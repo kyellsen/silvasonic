@@ -582,3 +582,294 @@ class TestTransientDatabaseErrors:
         assert state.broken == set()
         assert (second.new, second.errors) == (2, 0)
         await engine.dispose()
+
+
+@pytest.mark.integration
+class TestSegmentJournalIntegration:
+    """SQLite integration tests for S-1/B-7 segment journal ingestion (R1)."""
+
+    @pytest.fixture(autouse=True)
+    def setup_env(self, monkeypatch: pytest.MonkeyPatch, station_db: Path) -> None:
+        _get_engine.cache_clear()
+        _get_session_factory.cache_clear()
+        monkeypatch.setenv("SILVASONIC_DB_PATH", str(station_db))
+
+    @staticmethod
+    def _write_journal_entry(
+        journal_path: Path,
+        *,
+        stem: str,
+        run_id: str,
+        sequence: int,
+        started_at: str,
+        clock_synced: bool = True,
+        frames_lost_before: int = 0,
+        raw_rate: int = 384000,
+        raw_frames: int = 3840000,
+        raw_size_bytes: int = 3921024,
+        include_processed: bool = True,
+        proc_rate: int = 48000,
+        proc_frames: int = 480000,
+        proc_size_bytes: int = 412000,
+    ) -> None:
+        import json
+
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        files: dict[str, Any] = {
+            "raw": {
+                "name": f"{stem}.flac",
+                "sample_rate_hz": raw_rate,
+                "channels": 1,
+                "frames": raw_frames,
+                "size_bytes": raw_size_bytes,
+                "sha256": "0123456789abcdef" * 4,
+            }
+        }
+        if include_processed:
+            files["processed"] = {
+                "name": f"{stem}.flac",
+                "sample_rate_hz": proc_rate,
+                "channels": 1,
+                "frames": proc_frames,
+                "size_bytes": proc_size_bytes,
+                "sha256": "fedcba9876543210" * 4,
+            }
+        payload = {
+            "v": 1,
+            "segment": stem,
+            "run_id": run_id,
+            "sequence": sequence,
+            "started_at": started_at,
+            "clock_synced": clock_synced,
+            "frames_lost_before": frames_lost_before,
+            "files": files,
+        }
+        with journal_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+    async def test_journal_dual_stream_mixed_fallback_gap_and_idempotent_restart(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Real SQLite: journaled dual-stream + raw-only, mixed fallback, cross-run gap, restart."""
+        import numpy as np
+        import soundfile as sf
+        from silvasonic.core.database.models.recordings import Recording
+        from sqlalchemy import select
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session:
+                await _seed_microphone(session, "ultra-01")
+
+            ws = tmp_path / "ultra-01"
+            raw_dir = ws / "data" / "raw"
+            proc_dir = ws / "data" / "processed"
+            raw_dir.mkdir(parents=True)
+            proc_dir.mkdir(parents=True)
+            jpath = ws / "journal" / "segments-2027-01-01.jsonl"
+
+            # 1. Dual-stream journaled .flac (run aaaa1111, dummy bytes prove no audio decode)
+            stem1 = "2027-01-01T06-30-00Z_10s_aaaa1111_00000000"
+            (raw_dir / f"{stem1}.flac").write_bytes(b"journaled-raw-1")
+            (proc_dir / f"{stem1}.flac").write_bytes(b"journaled-proc-1")
+            self._write_journal_entry(
+                jpath,
+                stem=stem1,
+                run_id="aaaa1111",
+                sequence=0,
+                started_at="2027-01-01T06:30:00Z",
+                raw_rate=384000,
+                raw_frames=3840000,
+                raw_size_bytes=3921024,
+                include_processed=True,
+                proc_size_bytes=412000,
+            )
+
+            # 2. Raw-only journaled .flac from a restarted run bbbb2222 (15.5s gap)
+            stem2 = "2027-01-01T06-30-25Z_10s_bbbb2222_00000000_unsynced"
+            (raw_dir / f"{stem2}.flac").write_bytes(b"journaled-raw-2")
+            self._write_journal_entry(
+                jpath,
+                stem=stem2,
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-01-01T06:30:25.500000Z",
+                clock_synced=False,
+                raw_rate=384000,
+                raw_frames=3840000,
+                raw_size_bytes=3800000,
+                include_processed=False,
+            )
+
+            # 3. Missing-file journal entry -> must NEVER produce a recordings row
+            stem_missing = "2027-01-01T06-30-35Z_10s_bbbb2222_00000001"
+            self._write_journal_entry(
+                jpath,
+                stem=stem_missing,
+                run_id="bbbb2222",
+                sequence=1,
+                started_at="2027-01-01T06:30:35.500000Z",
+                include_processed=False,
+            )
+
+            # 4. Unjournaled legacy .wav + unjournaled rescued .flac in the same workspace
+            stem_wav = "2026-12-01T01-00-00Z_10s_99998888_00000000"
+            _create_wav(raw_dir / f"{stem_wav}.wav", duration_s=1.0, sample_rate_hz=48000)
+            _create_wav(proc_dir / f"{stem_wav}.wav", duration_s=1.0, sample_rate_hz=48000)
+
+            stem_rescued = "2027-01-01T06-29-00Z_10s_77776666_00000000"
+            samples = np.zeros((48000, 1), dtype=np.int16)
+            sf.write(str(raw_dir / f"{stem_rescued}.flac"), samples, 48000, format="FLAC")
+            sf.write(str(proc_dir / f"{stem_rescued}.flac"), samples, 48000, format="FLAC")
+
+            decoded: list[str] = []
+            real_extract = indexer.extract_metadata
+
+            def spy_extract(path: Path) -> indexer.WavMeta:
+                decoded.append(path.name)
+                return real_extract(path)
+
+            monkeypatch.setattr(indexer, "extract_metadata", spy_extract)
+
+            state = indexer.IndexerState()
+            async with factory() as session:
+                r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+            assert r1.new == 4
+            assert r1.errors == 0
+            assert len(r1.cross_run_gaps) == 1
+            assert r1.cross_run_gaps[0].prev_run_id == "aaaa1111"
+            assert r1.cross_run_gaps[0].run_id == "bbbb2222"
+            assert r1.cross_run_gaps[0].gap_s == pytest.approx(15.5)
+            # Journaled files were never decoded by soundfile
+            assert f"{stem1}.flac" not in decoded
+            assert f"{stem2}.flac" not in decoded
+            assert f"{stem_wav}.wav" in decoded
+            assert f"{stem_rescued}.flac" in decoded
+
+            async with factory() as session:
+                rows = (
+                    (await session.execute(select(Recording).order_by(Recording.raw_path)))
+                    .scalars()
+                    .all()
+                )
+            by_raw = {row.raw_path: row for row in rows}
+            assert len(by_raw) == 4
+            assert f"ultra-01/data/raw/{stem_missing}.flac" not in by_raw
+
+            row1 = by_raw[f"ultra-01/data/raw/{stem1}.flac"]
+            assert row1.processed_path == f"ultra-01/data/processed/{stem1}.flac"
+            assert row1.sample_rate_hz == 384000
+            assert row1.duration_s == pytest.approx(10.0)
+            assert row1.raw_size_bytes == 3921024
+            assert row1.processed_size_bytes == 412000
+            assert row1.clock_synced is True
+
+            row2 = by_raw[f"ultra-01/data/raw/{stem2}.flac"]
+            assert row2.processed_path is None
+            assert row2.sample_rate_hz == 384000
+            assert row2.raw_size_bytes == 3800000
+            assert row2.processed_size_bytes == 0
+            assert row2.clock_synced is False
+
+            # Simulated process restart (brand-new IndexerState): strictly idempotent, 0 duplicates
+            fresh_state = indexer.IndexerState()
+            async with factory() as session:
+                r_restart = await indexer.index_recordings(session, tmp_path, state=fresh_state)
+            assert r_restart.new == 0
+            assert r_restart.skipped == 4
+            assert r_restart.errors == 0
+
+            async with factory() as session:
+                count = (await session.execute(text("SELECT COUNT(*) FROM recordings"))).scalar()
+            assert count == 4
+        finally:
+            await engine.dispose()
+
+    async def test_restart_suppresses_replayed_cross_run_gap_but_emits_new_offline_gap(
+        self,
+        station_db: Path,
+        tmp_path: Path,
+    ) -> None:
+        """Real SQLite: restart suppresses already-indexed gaps while emitting new offline gaps."""
+        import structlog
+
+        engine = create_station_engine(station_db)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session:
+                await _seed_microphone(session, "ultra-01")
+
+            ws = tmp_path / "ultra-01"
+            raw_dir = ws / "data" / "raw"
+            raw_dir.mkdir(parents=True)
+            jpath = ws / "journal" / "segments-2027-02-01.jsonl"
+
+            stem_a0 = "2027-02-01T10-00-00Z_10s_aaaa1111_00000000"
+            stem_b0 = "2027-02-01T10-00-25Z_10s_bbbb2222_00000000"
+            (raw_dir / f"{stem_a0}.flac").write_bytes(b"raw-a0")
+            (raw_dir / f"{stem_b0}.flac").write_bytes(b"raw-b0")
+            self._write_journal_entry(
+                jpath,
+                stem=stem_a0,
+                run_id="aaaa1111",
+                sequence=0,
+                started_at="2027-02-01T10:00:00Z",
+                include_processed=False,
+            )
+            self._write_journal_entry(
+                jpath,
+                stem=stem_b0,
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-02-01T10:00:25Z",
+                include_processed=False,
+            )
+
+            # First start: emits the A -> B gap once and indexes both segments
+            async with factory() as session:
+                r1 = await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+            assert r1.new == 2
+            assert len(r1.cross_run_gaps) == 1
+            assert r1.cross_run_gaps[0].gap_s == pytest.approx(15.0)
+
+            # Restart with fresh IndexerState over the same journal: zero replayed gaps/warnings
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    r_restart = await indexer.index_recordings(
+                        session, tmp_path, state=indexer.IndexerState()
+                    )
+            assert r_restart.new == 0
+            assert r_restart.cross_run_gaps == []
+            assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs)
+
+            # New run C0 happens while Processor is stopped; next restart emits ONLY B -> C
+            stem_c0 = "2027-02-01T10-00-45Z_10s_cccc3333_00000000"
+            (raw_dir / f"{stem_c0}.flac").write_bytes(b"raw-c0")
+            self._write_journal_entry(
+                jpath,
+                stem=stem_c0,
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-02-01T10:00:45Z",
+                include_processed=False,
+            )
+            with structlog.testing.capture_logs() as logs_offline:
+                async with factory() as session:
+                    r_offline = await indexer.index_recordings(
+                        session, tmp_path, state=indexer.IndexerState()
+                    )
+            assert r_offline.new == 1
+            assert len(r_offline.cross_run_gaps) == 1
+            assert r_offline.cross_run_gaps[0].prev_run_id == "bbbb2222"
+            assert r_offline.cross_run_gaps[0].run_id == "cccc3333"
+            assert r_offline.cross_run_gaps[0].gap_s == pytest.approx(10.0)
+            warn_events = [e for e in logs_offline if e.get("event") == "indexer.cross_run_gap"]
+            assert len(warn_events) == 1
+            assert warn_events[0]["run_id"] == "cccc3333"
+        finally:
+            await engine.dispose()
