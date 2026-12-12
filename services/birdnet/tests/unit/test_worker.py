@@ -515,12 +515,10 @@ class TestLostClaim:
         detection = SimpleNamespace(label="Turdus merula_Eurasian Blackbird")
         claim = AsyncMock(side_effect=budgeted([_claimed(1), None]))
         finish = AsyncMock(side_effect=ClaimLostError("birdnet", uuid.UUID(int=1)))
-        enrich = AsyncMock()
         with (
             patch.object(service, "_claim_next_recording", new=claim),
             patch.object(service, "_process_recording", new=AsyncMock(return_value=[detection])),
             patch.object(service, "_finish_recording", new=finish),
-            patch.object(service, "_enrich_species", new=enrich),
             patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
             patch.object(service, "_get_allowed_species_mask", return_value=(MagicMock(), False)),
             patch("silvasonic.birdnet.service.register_species", new=AsyncMock()),
@@ -532,7 +530,6 @@ class TestLostClaim:
 
         finish.assert_awaited_once()
         assert claim.await_count == 2
-        enrich.assert_not_awaited()
         assert (service.stats.total_analyzed, service.stats.total_errors) == (0, 0)
         warnings = [call.args[0] for call in log.warning.call_args_list]
         assert "birdnet.claim_lost" in warnings
@@ -583,7 +580,6 @@ class TestDatabaseErrorsDuringAnAnalysis:
             patch.object(service, "_finish_recording", new=finish),
             patch.object(service, "_previous_segment_path", new=AsyncMock(return_value=None)),
             patch.object(service, "_get_allowed_species_mask", return_value=(MagicMock(), False)),
-            patch.object(service, "_enrich_species", new=AsyncMock()),
             patch("silvasonic.birdnet.service.register_species", new=register or AsyncMock()),
             patch("silvasonic.birdnet.service.Path.exists", return_value=True),
         ):

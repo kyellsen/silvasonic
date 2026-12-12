@@ -1,10 +1,12 @@
 """Pictures and descriptions of bat species, against a real station database.
 
-The enrichment task runs as the bat worker runs it, with only the HTTP client
-replaced (``FakeWikimedia``): what Wikipedia and Commons answer is parsed by
-the real code and ends up in the real ``species`` row, the picture in the bat
-workspace, where the Station API reads it by the row's analyzer.  No test
-uses the network.
+Species portrait fetching runs solely in ``silvasonic-processor.service``
+(ADR-0042 §2.10, S6-2).  The first three tests verify that ``species`` rows
+registered by Bats integrate cleanly with core's ``EnrichmentTask`` (which
+Processor runs), with only the HTTP client replaced (``FakeWikimedia``).
+The last test verifies that ``BatsService`` itself runs strictly offline
+(zero HTTP calls) while inserting ``species`` rows that ``labels_to_enrich``
+surfaces for Processor.  No test uses the network.
 """
 
 from __future__ import annotations
@@ -30,7 +32,6 @@ from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.enrichment.wiki_enricher import (
     TEXT_LICENSE,
     TEXT_LICENSE_URL,
-    enrich_if_needed,
     labels_to_enrich,
 )
 from sqlalchemy import select
@@ -131,12 +132,8 @@ class FakeWikimedia:
 
 @contextmanager
 def _real_lookup(wikimedia: FakeWikimedia) -> Generator[None]:
-    """Give the task its real seed and lookup back (conftest fakes both) on a fake client."""
-    with (
-        patch("silvasonic.core.enrichment.enrichment_task.labels_to_enrich", new=labels_to_enrich),
-        patch("silvasonic.core.enrichment.enrichment_task.enrich_if_needed", new=enrich_if_needed),
-        patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=wikimedia),
-    ):
+    """Run core enrichment against ``FakeWikimedia`` without live network I/O."""
+    with patch("silvasonic.core.enrichment.wiki_enricher.httpx.AsyncClient", new=wikimedia):
         yield
 
 
@@ -273,10 +270,10 @@ async def test_each_analyzer_looks_up_only_its_own_species(tmp_path: Path) -> No
 
 
 @pytest.mark.integration
-async def test_worker_analyses_on_while_wikipedia_is_unreachable(
+async def test_worker_registers_species_offline_for_processor_to_enrich(
     tmp_path: Path, station: Any, synth: Any, fake_classifier: Any
 ) -> None:
-    """Offline: every recording is analysed and stored, the species waits for a lookup."""
+    """Offline worker: analyses recordings, inserts species row, makes zero HTTP calls."""
     ultra = await station.microphone("ultra")
     recordings = []
     for name in ("a", "b"):
@@ -299,6 +296,8 @@ async def test_worker_analyses_on_while_wikipedia_is_unreachable(
     ):
         service = BatsService(model=fake_classifier({NOCTULE: 0.9}))
 
+    assert not hasattr(service, "enrichment")
+
     async def analysed() -> int:
         async with get_session() as session:
             return len((await session.execute(select(Detection))).scalars().all())
@@ -307,22 +306,20 @@ async def test_worker_analyses_on_while_wikipedia_is_unreachable(
         worker = asyncio.create_task(service.run())
         try:
             deadline = time.monotonic() + 20.0
-            while await analysed() < 2 or len(wikimedia.requests) < 2:
+            while await analysed() < 2:
                 assert time.monotonic() < deadline, "the worker did not finish in time"
                 assert not worker.done(), "the worker ended"
                 await asyncio.sleep(0.05)
         finally:
             service._shutdown_event.set()
             await asyncio.wait_for(worker, timeout=10)
-            await service.enrichment.stop()
 
-    # Both recordings analysed and stored while every lookup failed
+    # Both recordings analysed and stored with zero outbound HTTP attempts
     for recording_id in recordings:
         assert (await station.state(recording_id))["bats"]["state"] == "done"
+    assert wikimedia.requests == []
     row = await _row("nyctalus-noctula")
     assert row.descriptions == {}
     assert row.image_path is None
-    # Kept for the next lookup, which is not counted against the retry interval
-    assert service.enrichment.pending == (NOCTULE,)
-    assert "nyctalus-noctula" not in wiki_enricher._next_attempt
-    assert len(wikimedia.requests) == 2  # EN and DE once, then the task backs off
+    # Ready for silvasonic-processor.service to enrich
+    assert await labels_to_enrich(ANALYZER) == [NOCTULE]

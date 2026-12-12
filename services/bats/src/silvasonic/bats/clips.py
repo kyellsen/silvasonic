@@ -15,11 +15,9 @@ from pathlib import Path
 
 import soundfile as sf
 import structlog
+from silvasonic.bats.constants import CLIPS_DIR as CLIPS_DIR
 
 log = structlog.get_logger()
-
-#: Directory of the clips inside the worker's workspace; ``clip_path`` starts with it.
-CLIPS_DIR = "clips"
 
 
 def clip_filename(recording_id: uuid.UUID, start_s: float, end_s: float, label: str) -> str:

@@ -1,11 +1,11 @@
 # silvasonic-birdnet
 
-> **Status:** Implemented (since v0.8.0) · **Tier:** 2 (Application, Managed by Controller) · **Instances:** Single · **Port:** 9500
+> **Status:** implemented (since v0.8.0; native unit readiness in v0.13.0) · **Tier:** 2 (Application, Managed by Controller) · **Instances:** Single · **Port:** none (native systemd unit; legacy container `/healthy` port `9500` only while `SILVASONIC_HEALTH_HTTP_ENABLED=true`, Ruling E-5)
 >
-> 📋 **User Stories:** [birdnet.md](../../docs/user_stories/birdnet.md)
+> 📋 **User Stories:** [birdnet.md](../../docs/user_stories/birdnet.md) · **Architecture:** [ADR-0042](../../docs/adr/0042-native-units-rust-first.md) (§2.4, §2.5, §2.6, §2.10)
 
-**AS-IS:** On-device inference service for avian species classification: BirdNET V2.4 on LiteRT by default, BirdNET+ V3.0 on ONNX Runtime (12K in FP32 or FP16, or BNL) when the `model` setting names it or `auto` chooses it (ADR-0046 §5). The image ships every one of them. Automatically analyzes indexed recordings, writes detections to the database, and extracts audio clips of detected bird calls.
-**Target:** Enriched species metadata (i18n, IUCN status), spectrogram overlays, custom model fine-tuning (v1.0.0+).
+**AS-IS:** Offline on-device inference service for avian species classification: BirdNET V2.4 on LiteRT by default, BirdNET+ V3.0 on ONNX Runtime (12K in FP32 or FP16, or BNL) when the `model` setting names it or `auto` chooses it (ADR-0046 §5). Automatically analyzes indexed recordings, writes detections and minimal `species` rows to SQLite, and extracts audio clips of detected bird calls. Supports native systemd readiness under ADR-0042: E-1 presence-only idle activation with lazy ML/numeric imports (about `86 MiB` idle RSS once bytecode is precompiled, meeting the `<= 100 MiB` bound; about `103–111 MiB` today when compiling without bytecode caches), native cgroup v2 `memory.max` hierarchy reading, `SILVASONIC_DATA_ROOT` path derivation (`<data_root>/models/birdnet`), `sd_notify` watchdog/readiness, zero listening TCP ports, and strictly offline execution (no `httpx` or `EnrichmentTask`; species portrait fetching lives solely in [`silvasonic-processor`](../processor/README.md)). Legacy container defaults remain active until Wave 7 (Ruling E-5).
+**TO-BE:** Runs exclusively as `silvasonic-birdnet.service` (`Type=notify`, `WatchdogSec=180s`, `PrivateNetwork=yes`, `IPAddressDeny=any`, `SILVASONIC_WORKER_MARKER_REQUIRED=true`, zero TCP ports, no Redis) from a native release build shipping precompiled bytecode (added in a separate package so stations idle at `<= 100 MiB` from first boot) once Wave 7 retires containers and Redis from stations, plus custom model fine-tuning (v1.0.0+).
 
 ---
 
@@ -25,19 +25,20 @@
 
 ---
 
-## 3. Core Responsibilities
+## 3. Core Responsibilities (AS-IS)
 
 ### Inputs
 
 *   **Audio Files:** Processed recordings (48 kHz) from the Recorder workspace, or the raw file of a raw-only microphone, which is 48 kHz by profile rule (ADR-0011). Mounted **read-only** (Consumer Principle, ADR-0009). A file at another rate is not analysed and its `analysis_state` entry becomes `skipped` with reason `sample_rate_unsupported`. A model that takes another rate (V3.0: 32 kHz) gets the 48 kHz audio resampled by the worker; the Recorder is not touched. The check reads the file itself, not `recordings.sample_rate_hz`, which holds the microphone's native rate.
 *   **Database Queue:** Polls for unanalyzed files via the Worker Pull Pattern (ADR-0018).
 *   **Database Configuration:** Reads the `birdnet` and `station` sections of the `settings` table via Snapshot Refresh (ADR-0031): `model`, `min_confidence`, `sensitivity`, `overlap_s`, `clip_padding_s`, `thread_count`, `processing_order`, and the station's `latitude`/`longitude`.
+*   **Activation Marker (E-1):** When `SILVASONIC_WORKER_MARKER_REQUIRED=true`, watches presence only of `<data_root>/config/modules/birdnet.enabled` (polled every `2.0 s`; file contents are never parsed). Absent means healthy `idle` with zero ML/numeric libraries imported.
 
 ### Processing
 
 *   **Model Choice:** The `model` setting names a model or `auto`: `birdnet-plus-3.0-12k` (FP32, 11 725 classes, the model of V3.0's published quality figure), `birdnet-plus-3.0-12k-fp16` (the same at half the size), `birdnet-plus-3.0-10k-bnl` (pruned, FP16, 10 064 classes), or `birdnet-2.4`, the default until the measurement on the Pi. Each model is a row in `analysis_models` and a set of files checked against their SHA-256 before loading.
     *   **The Controller chooses, the worker follows** (ADR-0020 §2.1). The Controller resolves the setting, sets the worker's memory limit with the model and names it in `SILVASONIC_BIRDNET_MODEL`; another choice recreates the worker, so the worker does not switch models itself. `auto` takes the best of 12K, 12K FP16 and BNL whose limit fits what the default station's budget leaves on the host, V2.4 where none fits; with today's limits that is the 12K model on a 4 GB Pi without the bat worker (1120 MiB left, 1088 taken), V2.4 with it (608 MiB left), the 12K model on an 8 GB Pi. **The limits are estimates** (1.5 times a peak measured on x86_64; V2.4's alone is measured on the Pi): V2.4 512 MiB, BNL 768, 12K and 12K FP16 1088 (`silvasonic.core.schemas.birdnet_models`); so are the thresholds that follow from them, until `scripts/measure_birdnet_models.py` measures them on the Pi. FP16 gets FP32's numbers: on x86_64 ONNX Runtime widens it and it peaked higher (663 against 647 MiB).
-    *   **A model that does not fit or does not load** gives way to the next smaller one, 12K, 12K FP16, BNL, V2.4. The worker compares each model's peak with its own `memory.max` first: a model above it is not loaded at all (`birdnet.model_too_large`, an error where the model was asked for by name). A model that fails to load (files missing, a row in `analysis_models` that differs) is logged once as `birdnet.model_fallback` with the model that runs instead. When no model of the chain fits or loads, the worker holds: it stays up, reports `birdnet` unhealthy with the reason and claims nothing until it is stopped (`SilvaService.hold_unhealthy`). Ending instead would let the Controller, which creates every worker container that is not running, start it again within seconds, and every start reads and hashes the model files; a worker whose heartbeat reports the error is kept (Controller README).
+    *   **A model that does not fit or does not load** gives way to the next smaller one, 12K, 12K FP16, BNL, V2.4. The worker compares each model's peak with its effective cgroup v2 `memory.max` first (resolved from `/proc/self/cgroup` `0::<rel_path>` walking up to `/sys/fs/cgroup/memory.max`, so native systemd unit `MemoryMax=` drop-ins and parent slice caps apply alongside container limits — see [Native Cgroup v2 Memory Limit Reading](#native-cgroup-v2-memory-limit-reading-as-is)): a model above it is not loaded at all (`birdnet.model_too_large`, an error where the model was asked for by name). A model that fails to load (files missing, a row in `analysis_models` that differs) is logged once as `birdnet.model_fallback` with the model that runs instead. When no model of the chain fits or loads, the worker holds: it stays up, reports `birdnet` unhealthy with the reason and claims nothing until it is stopped (`SilvaService.hold_unhealthy`) or its E-1 activation marker is removed. Ending instead would let the Controller or systemd restart it into the same failure within seconds, and every start reads and hashes the model files; a worker whose heartbeat reports the error is kept.
     *   **A worker started without the Controller's variable** (by hand, or by a Controller from before the variable) runs the setting itself, `auto` as the best model whose limit fits its `memory.max`, and loads another model when the setting changes, at the next refresh. The model in use is released first, so only one is in memory. If the new one does not load, the worker steps down its chain (`birdnet.model_change_failed` where none loads, and the worker ends for a fresh process), and the failed value is not tried again until the setting changes.
     *   **A database that cannot take the model's row** (locked, unavailable) says nothing about the model: the worker reports `database_unavailable` and registers the row again after `DB_RETRY_INTERVAL_S` (`birdnet.model_registration_retry`), without failing the model or falling back. Only a row that describes the model differently (`AnalysisModelConflictError`) counts as a model that cannot be loaded.
     *   Which model becomes the Pi's default is decided by a measurement there (milestone v0.9.0).
@@ -45,19 +46,13 @@
 *   **Segment Boundaries:** The Recorder splits audio into segments, which can cut a call in two. When the previous segment of the same microphone ends where the current one starts (within 1 s) and is still on disk, its last 1.5 s are prepended and one extra *seam window* spans the boundary. Its detections belong to the current recording and start up to 1.5 s before it. A gap (Recorder restart, device unplugged) or a deleted predecessor skips the seam window. Cost: one more inference per segment.
 *   **Location Filtering:** Runs the range model of the model in use with station coordinates + week-of-year to generate a species mask, at BirdNET's threshold of 0.03. A class the range model does not know (a V3.0 sound class) is never filtered. Species outside the geographic/seasonal range are excluded from results. The week (BirdNET's 48-week year, four per month) comes from each recording's own timestamp, so a backlog is filtered by the season it was recorded in; masks are cached per week and dropped when the location changes. The range model is loaded for each new week and released once its mask is built, so it holds no memory between weeks.
 *   **Clip Extraction:** Extracts WAV audio clips for each detection (detection time range ± configurable padding).
-*   **Species Enrichment (best effort):** The first time a species is detected, a description (English and German) and a picture are fetched from Wikipedia and stored with the species, so the station can show them offline afterwards. This is the only step that needs internet access; without it a species simply has no description or picture yet. Sound classes that are not species are skipped, and a lookup that found no article or no usable picture is repeated after six hours at the earliest.
-    *   **Never in the analysis loop.** The lookups run in a background task of their own with its own queue ([Species Enrichment Task](#species-enrichment-task)). The loop only hands over the labels it detected, so a station without internet analyses at full speed.
-    *   **Only the scientific name leaves the station**, sent to Wikipedia and Wikimedia Commons; no audio, coordinates or station identity.
-    *   **Attributable content only.** Each description is stored with its article URL and licence (CC BY-SA 4.0). A picture is taken only from Wikimedia Commons, and only with the author, licence and file page Commons reports for it; a language Wikipedia's own uploads (often non-free) are never used. Whoever shows a description or picture shows its attribution with it.
-    *   **Plain text.** Descriptions are stored as text, never as HTML from outside.
-    *   **No database lock during the lookup.** The species row is read in one short transaction and written in another; the network calls happen in between (ADR-0037).
+*   **Offline Species Registration:** Registers detected labels into `species` (`ON CONFLICT DO NOTHING`) and fills missing model common names locally without any network call. Outbound Wikipedia/Wikimedia portrait enrichment is no longer run by BirdNET — it lives solely in [`silvasonic-processor`](../processor/README.md) so analysis workers run strictly offline under `PrivateNetwork=yes` and `IPAddressDeny=any` (ADR-0042 §2.10).
 
 ### Outputs
 
-*   **Database Rows:** Inserts classification results into the database.
+*   **Database Rows:** Inserts classification results, hourly rollups, and minimal `species` rows into SQLite.
 *   **Audio Clips:** Saves WAV clips to the BirdNET workspace (`clips/`), linking the relative file path to the detection record.
-*   **Species Pictures:** Saves one picture per species to the BirdNET workspace (`wiki/img/`), named after the species id and linked from the species record with its source page, author and licence.
-*   **Redis Heartbeats:** Fire-and-forget heartbeats (ADR-0019). Includes backlog size, total analyzed, total detections, and avg inference time in the heartbeat metadata.
+*   **Runtime Status, Watchdog & Optional Redis Heartbeats:** Writes atomic `<runtime_path>/birdnet/status.json` (`activity` `"idle"` or `"running"`, `version` from `SILVASONIC_RELEASE_VERSION`, backlog/counter metadata) and emits systemd `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`). Optional Redis heartbeats are sent only when `SILVASONIC_REDIS_URL` is non-empty (ADR-0019, ADR-0042).
 
 ---
 
@@ -67,7 +62,8 @@
 | ---------------- | -------------------------------------------------------------------------------------- |
 | **Immutable**    | Yes — config at startup + Snapshot Refresh per cycle, restart to reconfigure (ADR-0019) |
 | **DB Access**    | Yes — reads `recordings` + `settings`, writes `detections` + `detection_rollups` + `species` |
-| **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread; Wikipedia lookups in a separate asyncio task |
+| **Concurrency**  | Queue Worker — blocking inference delegated to `run_in_executor` thread; model loads serialized via a lock |
+| **Network**      | Offline — `PrivateNetwork=yes`, `IPAddressDeny=any`; zero outbound HTTP and zero listening TCP ports when `SILVASONIC_HEALTH_HTTP_ENABLED=false` |
 | **State**        | Stateless (clips are output artifacts, not internal state)                             |
 | **Privileges**   | Rootless                                                                               |
 | **Resources**    | High — CPU-intensive inference; memory limit per model, chosen by the Controller with the model (see Model Choice). Peak resident on x86_64, one thread: V2.4 about 280 MiB, V3.0 BNL about 430 MiB, V3.0 12K about 650 MiB |
@@ -78,21 +74,31 @@
 
 ---
 
-## 5. Configuration & Environment
+## 5. Configuration & Environment (AS-IS / TO-BE)
 
-### Infrastructure (.env / Container Variables)
-*(Only list variables/mounts required before the container starts. Never list dynamic DB tuning parameters here).*
+### Infrastructure (Native `station.env` & Legacy Container Variables)
+*(Only list variables/mounts required before the service starts. Never list dynamic DB tuning parameters here. Paths resolve via `silvasonic.core.paths`: explicit override > `<SILVASONIC_DATA_ROOT>/<subpath>` > legacy `/data/...` or `/app/models` default under Ruling E-5.)*
 
-| Variable / Mount                               | Description                             | Default / Example   |
-| ---------------------------------------------- | --------------------------------------- | ------------------- |
-| `SILVASONIC_INSTANCE_ID`                       | Service instance identifier             | `birdnet`           |
-| `SILVASONIC_WORKSPACE_DIR`                     | BirdNET workspace (clips, read-write)   | `/data/birdnet`     |
-| `SILVASONIC_RECORDINGS_DIR`                    | Processed recordings (read-only mount)  | `/data/recorder`    |
-| `SILVASONIC_REDIS_URL`                         | Redis connection string                 | `redis://…:6379/0`  |
-| `SILVASONIC_BIRDNET_MODEL_DIR`                 | Model directory (weights, labels, licences of every pinned model) | `/app/models` |
-| `SILVASONIC_BIRDNET_MODEL`                     | The model the Controller chose with the worker's limit; unset, the `model` setting decides | set by the Controller |
-| `${WORKSPACE}/recorder:ro,z`                   | All recorder workspaces (read-only)     | —                   |
-| `${WORKSPACE}/birdnet:z`                       | BirdNET workspace (clips, read-write)   | —                   |
+| Variable / Mount                               | Description                                                                                         | Default / Native Unit Value                        |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `SILVASONIC_DATA_ROOT`                         | Single station persistent data root (ADR-0042 §2.4); unset keeps `/data/...` and `/app/models`      | unset (native: `/var/lib/silvasonic`)              |
+| `SILVASONIC_RUNTIME_PATH`                      | Volatile tmpfs root for atomic `<instance_id>/status.json`                                          | unset (native unit: `/run/silvasonic`)             |
+| `SILVASONIC_HEALTH_HTTP_ENABLED`               | Toggle legacy HTTP `/healthy` listener (`false` = zero TCP ports)                                   | `true` (native unit: `false`)                      |
+| `SILVASONIC_REDIS_URL`                         | Optional Redis heartbeat URL (`""` disables Redis cleanly)                                          | `redis://localhost:6379/0` (native unit: `""`)     |
+| `SILVASONIC_RELEASE_VERSION`                   | Station release string reported in `status.json`                                                    | package version (native: release env)              |
+| `SILVASONIC_INSTANCE_ID`                       | Service instance identifier                                                                         | `birdnet`                                          |
+| `SILVASONIC_WORKSPACE_DIR`                     | BirdNET workspace (clips, read-write)                                                               | `<data_root>/birdnet` or `/data/birdnet`           |
+| `SILVASONIC_RECORDINGS_DIR`                    | Recorder workspaces (read-only)                                                                     | `<data_root>/recorder` or `/data/recorder`         |
+| `SILVASONIC_BIRDNET_MODEL_DIR`                 | Model directory (weights, labels, licences of every pinned model; also respects `SILVASONIC_MODELS_DIR/birdnet`) | `<data_root>/models/birdnet` or `/app/models`      |
+| `SILVASONIC_BIRDNET_MODEL`                     | Optional pinned model override; unset lets the DB `model` setting + cgroup `memory.max` decide      | unset                                              |
+| `SILVASONIC_WORKER_MARKER_REQUIRED`            | Gate active inference on presence of `<data_root>/config/modules/birdnet.enabled` (Ruling E-1)      | `false` until Wave 7 (native unit: `true`)         |
+| `SILVASONIC_MARKER_POLL_INTERVAL_S`            | Poll cadence (seconds) for the presence-only activation marker                                      | `2.0`                                              |
+| `SILVASONIC_WORKER_MARKERS_DIR`                | Override directory holding `{analyzer}.enabled` marker files                                        | `<data_root>/config/modules`                       |
+| `NOTIFY_SOCKET`, `WATCHDOG_USEC`               | Provided by systemd (`Type=notify`, `WatchdogSec=180s`) for `sd_notify`                             | unset outside systemd (no-op)                      |
+| `${WORKSPACE}/recorder:ro,z`                   | Legacy container mount: all recorder workspaces (read-only)                                         | —                                                  |
+| `${WORKSPACE}/birdnet:z`                       | Legacy container mount: BirdNET workspace (clips, read-write)                                       | —                                                  |
+
+**TO-BE (Wave 7):** Container defaults (`/data/...`, `/app/models`, `SILVASONIC_HEALTH_HTTP_ENABLED=true`, `SILVASONIC_REDIS_URL=redis://...`, `SILVASONIC_WORKER_MARKER_REQUIRED=false`) are retired once native systemd units are the sole station runtime (ADR-0042 §2.10).
 
 ### Application Settings (Dynamic)
 
@@ -103,10 +109,9 @@
 
 ## 6. Technology Stack
 
-*   **ML Runtimes:** `ai-edge-litert` (Google's TFLite successor) for V2.4, `onnxruntime` for V3.0 — no TensorFlow, no `birdnet` package (it brings `pandas`). `soxr` resamples.
-*   **Audio I/O:** `soundfile` (WAV read/write, clip extraction), `numpy` (spectrogram processing, 3-second chunk splitting).
-*   **HTTP:** `httpx` (Wikipedia lookups of the species enrichment), installed as `silvasonic-core`'s extra `enrichment`.
-*   **Python:** `silvasonic-core` (core lifecycle infrastructure, health monitoring, two-phase logging, heartbeats), `structlog` (JSON logging).
+*   **ML Runtimes:** `ai-edge-litert` (Google's TFLite successor) for V2.4, `onnxruntime` for V3.0 — no TensorFlow, no `birdnet` package (it brings `pandas`). `soxr` resamples. All ML/numeric/audio libraries are imported lazily only after activation.
+*   **Audio I/O:** `soundfile` (WAV/FLAC read and clip extraction), `numpy` (chunk splitting and masking) — imported lazily when active.
+*   **Python:** `silvasonic-core` (core lifecycle infrastructure, health monitoring, `worker_marker`, `sd_notify`, two-phase logging, heartbeats), `structlog` (JSON logging). Zero outbound HTTP dependencies (`httpx` is never imported).
 *   **Models:** BirdNET Global 6K V2.4 — FP32 classifier (~30 MB) + FP16 meta-model (~10 MB) + labels file. Models are downloaded at container build time from the `birdnetlib` PyPI wheel. V2.4's common names in 37 more languages (9.5 MB) are the label files of BirdNET-Analyzer v2.4.0, fetched at build time from commit `63871af6` and checked against `v24_common_names.sha256`; a file that differs fails the build. They come with the models and are under the models' licence, CC BY-NC-SA 4.0 (the Analyzer's code is MIT); `BirdNET_GLOBAL_6K_V2.4_NOTICE.txt` in the model directory carries the attribution and the licence, V3.0's `MODEL_LICENSE.txt` its own. The V2.4 wheel is pinned (`birdnetlib` 0.18.1). BirdNET+ V3.0 (Zenodo record 24362980, Apache-2.0) — 12K FP32 (345 MB) and FP16 (174 MB) with the 14K range model, and BNL FP16 (68 MB) with its own range model; pinned in `silvasonic.birdnet.models`. The Containerfile fetches them from Zenodo against `v3_downloads.sha256`, keeps from the two archives the files in `v3_unpacked.sha256`, and checks every pinned model's files before the image is done; a unit test holds the lists equal to the pins. The image grows by about 630 MB. Building the image therefore needs `raw.githubusercontent.com` and `zenodo.org` beside PyPI; a fetch that fails or stalls (V2.4's names: two minutes per file; V3.0: under 10 kB/s for a minute; each retried) fails the BirdNET image build. The dependencies install from `uv.lock` (`uv sync --frozen`).
 *   **Base Image:** `python:3.14-slim-trixie` (Containerfile).
 
@@ -118,7 +123,7 @@
 *   **Does NOT** classify bats (the job of the Bats service).
 *   **Does NOT** persist raw recordings or manage file lifecycle (Processor's job).
 *   **Does NOT** manage its own container lifecycle (Controller's job).
-*   **Does NOT** compress or upload files (Processor Cloud-Sync-Worker's job).
+*   **Does NOT** compress or upload files or fetch species portraits (Processor's job; BirdNET runs offline under `PrivateNetwork=yes`).
 *   **Does NOT** provide a UI (Web-Interface's job — v0.9.0).
 
 ---
@@ -140,38 +145,37 @@ Each detection stores `analyzer = "birdnet"`, `started_at`/`ended_at`, the label
 
 The detections of a recording, their hourly counts in `detection_rollups` and the recording's `analysis_state` entry are written in one transaction (`silvasonic.core.database.rollups.store_detections`): either all three are stored or none. The table is described in the [Database README](../database/README.md).
 
-### Species Enrichment Task
+Species portrait and Wikipedia description enrichment runs exclusively in [`silvasonic-processor`](../processor/README.md) (`silvasonic-processor.service`), which polls un-enriched `species` rows for both `birdnet` and `bats` and writes portraits to `<data_root>/birdnet/wiki/img/`. BirdNET itself imports neither `httpx` nor `EnrichmentTask` and makes zero outbound network calls.
 
-The Wikipedia lookups (`wiki_enricher`) run in one asyncio task beside the analysis loop (`enrichment_task.EnrichmentTask`). The two share an in-memory queue and nothing else. Both modules are in `silvasonic.core.enrichment`, shared with the Bats worker: each analyzer runs its own task for its own species (`species.analyzer`), and keeps their pictures in its own workspace. BirdNET looks up the rows with `analyzer = "birdnet"` only, so a station without BirdNET still gets its bat species described.
+### E-1 Presence-Only Idle Mode & Lazy Imports (AS-IS)
 
-| Aspect       | Behaviour                                                                                                                                                                                                 |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Queue**    | Labels whose species still lacks a description or a picture. Seeded once at start from BirdNET's rows in the `species` table, so what an earlier run could not look up is tried again; afterwards the analysis loop adds the labels of each analysed recording. Adding is a set insert: no I/O, nothing to await. Kept in memory only — a restart rebuilds it from the table. |
-| **Order**    | One species at a time, with a pause between requests (Wikimedia etiquette).                                                                                                                              |
-| **Database** | One short read and at most one short write per lookup, never a transaction across a network call (ADR-0037). A complete species is not queued again while the service runs, an incomplete one (no article, no usable picture) not before six hours have passed: a species detected in every recording costs no read. |
-| **Offline**  | When Wikimedia gives no usable answer (no route, DNS failure, timeout, a server error or a rate limit, from Wikipedia, Commons or the picture download), the lookup does not count: the label goes to the end of the queue and the task pauses, one minute, doubling up to one hour, back to one minute after the first lookup that gets through. Descriptions that came through before Commons or the picture failed are written; otherwise nothing is. One species is given five minutes at most. |
-| **Failures** | Any other error is logged (`wiki_enrichment_failed`) and stays in the task; the label leaves the queue and returns with the next detection of the species or the next start. Analysis never sees it. Should a defect end the task itself, that is logged as `wiki_enrichment_task_ended`; analysis goes on without enrichment until the service restarts.       |
-| **Shutdown** | The task ends with the analysis loop: it is cancelled when the loop returns, is cancelled or crashes, and the service's teardown waits for it.                                                          |
+Under native systemd (ADR-0042 §2.5, Ruling E-1), `silvasonic-birdnet.service` stays started under `silvasonic.target` even when the `birdnet` module is toggled off. `BirdNETService` subclasses `SilvaService` directly and uses `silvasonic.core.worker_marker` without adding a `silvasonic-analysis` dependency:
 
-What a lookup stores and what it refuses to store is described under [Processing](#processing).
+*   **Presence-only activation:** When `SILVASONIC_WORKER_MARKER_REQUIRED=true`, the worker checks existence only of `<data_root>/config/modules/birdnet.enabled` every `2.0 s` (`SILVASONIC_MARKER_POLL_INTERVAL_S`). Marker contents are never read or parsed. While `SILVASONIC_WORKER_MARKER_REQUIRED=false` (default until Wave 7 for E-5), BirdNET loads its model immediately as before.
+*   **Zero ML/numeric imports & idle RSS (`<= 100 MiB` with bytecode caches):** `birdnet/{__main__.py,service.py}` defer imports of `numpy`, `soundfile`, `soxr`, `onnxruntime`, `ai_edge_litert`, `scipy`, and `torch` until active inference begins. While idle without the marker, none of those modules appears in `sys.modules`, `<runtime_path>/birdnet/status.json` is written atomically with `activity: "idle"` and `version` from `SILVASONIC_RELEASE_VERSION`, `sd_notify` emits `READY=1` and periodic `WATCHDOG=1`, and no TCP socket is bound when `SILVASONIC_HEALTH_HTTP_ENABLED=false`. Resident memory (`VmRSS`) is about `86 MiB` (within the `<= 100 MiB` E-1 bound) when precompiled `.pyc` bytecode caches are present, versus about `103 MiB` compile-only (`~111 MiB` when also writing `.pyc` files) when the interpreter has to compile every imported module at startup because compilation arenas stay resident. Because current release builds do not yet precompile bytecode, fresh installs without `.pyc` caches idle at about `103–111 MiB` today (**TO-BE:** a separate package updates the native release build to ship precompiled bytecode so stations meet the `<= 100 MiB` idle bound from first boot).
+*   **Clean deactivation & model drop:** Removing `birdnet.enabled` while a recording is being analysed lets that recording finish and commit cleanly (never corrupting a DB claim). Once it finishes, BirdNET releases its acoustic engine, label table, range model, and cached species masks, calls `gc.collect()`, and returns to healthy `idle`. Removing the marker while held on a model-load failure likewise interrupts the hold and restores healthy `idle`.
+*   **Watchdog discipline (`WatchdogSec=180s`):** `health.touch()` is called during marker polling, before model hash verification and runtime load, during DB retry waits, and before every inference step so `ServiceContext`'s `WATCHDOG=1` stays well inside `WatchdogSec=180s`.
+
+### Native Cgroup v2 Memory Limit Reading (AS-IS)
+
+`memory_max_mib()` in `silvasonic.birdnet.service` reads `/proc/self/cgroup`, extracts the unified cgroup v2 entry (`0::<rel_path>`), and walks from `/sys/fs/cgroup/<rel_path>/memory.max` up through every ancestor slice to `/sys/fs/cgroup/memory.max`, returning the minimum finite integer limit in MiB (or `None` when every ancestor is `max` or unreadable). This works identically for native systemd units (e.g. `/system.slice/silvasonic-birdnet.service` with a 4 GB or 8 GB `MemoryMax=` drop-in), tighter parent slices, and container cgroup namespaces (`0::/`), feeding `best_fitting()` and `fallback_chain()` directly.
 
 ### Workspace & Path Structure
 
-**Container view** (`/data/birdnet` — own workspace, RW):
+**Native layout** (`SILVASONIC_DATA_ROOT=/var/lib/silvasonic`; legacy container mounts use `/data/birdnet`, `/data/recorder`, `/app/models`):
 ```
-/data/birdnet/
-├── clips/
-│   └── {recording_id}_{start_ms}_{end_ms}_{label}.wav
-└── wiki/img/
-    └── {species_id}.jpg           # Picture from Wikipedia, one per species
-```
-
-**Recorder view** (`/data/recorder` — read-only mount):
-```
-/data/recorder/
-└── {workspace_dir}/
-    └── data/processed/
-        └── *.wav                  # Input for inference
+<data_root>/
+├── birdnet/                         # own workspace, read-write
+│   ├── clips/
+│   │   └── {recording_id}_{start_ms}_{end_ms}_{label}.wav
+│   └── wiki/img/                    # written by silvasonic-processor.service
+├── models/birdnet/                  # pinned V2.4 & V3.0 weights and labels (RO)
+├── config/modules/
+│   └── birdnet.enabled              # E-1 presence-only activation marker
+└── recorder/                        # read-only
+    └── {workspace_dir}/
+        └── data/processed/
+            └── *.flac / *.wav       # input for inference
 ```
 
 ### Snapshot Refresh (ADR-0031)
@@ -209,6 +213,7 @@ A database error in the middle of an analysis (reading the previous segment, reg
 - [ADR-0030: Database Runtime Resilience](../../docs/adr/0030-database-resilience.md) — Soft-Fail Loops
 - [ADR-0031: Runtime Tuning via DB Snapshot Refresh](../../docs/adr/0031-runtime-tuning-snapshot-refresh.md) — Snapshot Refresh
 - [ADR-0037: SQLite as the Station Database](../../docs/adr/0037-sqlite-station-database.md) — short transactions, none across a network call
+- [ADR-0042: Native systemd Units & Rust-First Architecture](../../docs/adr/0042-native-units-rust-first.md) — E-1 idle activation, cgroup v2 limits, offline workers, `SILVASONIC_DATA_ROOT`
 - [Glossary](../../docs/glossary.md) — BirdNET, Worker Pull, Detection definitions
 - [User Stories — BirdNET](../../docs/user_stories/birdnet.md) — US-B01 through US-B08
 - [ROADMAP.md](../../ROADMAP.md) — v0.8.0 milestone
