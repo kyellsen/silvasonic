@@ -4,23 +4,34 @@
 Runs as ``root`` on a Silvasonic station with the system Python (3.11+,
 standard library only).  Every filesystem path is scoped under ``--root``
 (default ``/``) and external tools (``systemctl``, ``udevadm``,
-``systemd-tmpfiles``, ``runuser``) are resolved on ``PATH``.
+``systemd-tmpfiles``, ``runuser``, ``caddy``) are resolved on ``PATH``.
 
 Exit codes (also shown in ``--help``):
     0  Success.
-    1  Operational or runtime failure.
+    1  Operational or runtime failure (also outermost JSON error boundary,
+       and failed Stage 2 re-run of the current release with
+       ``rolled_back: false``).
     2  CLI usage error.
-    3  Precondition error (missing or root-owned data root, missing station.env,
-       or no previous release to roll back to).
-    4  Verification error (corrupted tarball, manifest/checksum mismatch, wrong
-       architecture, or binary ``--version`` failure / mismatch).
-    5  Rolling Recorder restart check failed (automatic rollback executed when a
-       previous release existed).
+    3  Precondition error (missing or root-owned data root or database,
+       missing station.env, caddy < 2.8, running containers without
+       ``--containers-stopped``, Stage 1 install over an active Stage 2
+       release, explicit rollback over a newer database without
+       ``--restore-database`` or ``--keep-database``, missing ``zstd`` on
+       Python <3.14, or no previous release to roll back to).
+    4  Verification error (corrupted tarball, manifest/checksum/model mismatch,
+       wrong architecture, or binary ``--version`` / Stage 2 venv import check
+       failure).
+    5  Rollback outcome: rolling Recorder restart check failed (automatic
+       rollback executed when a previous release existed), post-migration
+       schema remained below ``min_schema_version`` (database restored), or
+       database rollback failed (code rolled back, Stage 2 services left
+       stopped).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import dataclasses
 import datetime as dt
@@ -29,23 +40,28 @@ import fcntl
 import grp
 import hashlib
 import importlib
-import io
 import json
 import math
 import os
 import platform
 import pwd
 import re
+import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import time
 import traceback
-from collections.abc import Iterator
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -58,6 +74,31 @@ EXIT_ROLLBACK = 5
 #: release version, and ``/proc/<MainPID>/exe`` to match the target release.
 DEFAULT_CHECK_TIMEOUT_S = 30.0
 
+#: Minimum supported Caddy version for Stage 2 ``basic_auth`` (ADR-0042, F5/B2).
+MIN_CADDY_VERSION: tuple[int, int, int] = (2, 8, 0)
+
+#: Host RAM boundary in MiB separating standard (<= 4 GB) from high-RAM (> 4 GB) stations.
+RAM_CLASS_THRESHOLD_MIB = 4096
+
+#: Per-RAM-class worker drop-in filename (matches ``deploy/native/ram_dropin.py``).
+RAM_DROPIN_FILENAME = "20-silvasonic-ram.conf"
+
+#: Fixed worker memory limits (MemoryHigh MiB, MemoryMax MiB) per host RAM class.
+_STANDARD_RAM_LIMITS: dict[str, tuple[int, int]] = {
+    "silvasonic-birdnet.service": (448, 512),
+    "silvasonic-bats.service": (448, 512),
+}
+_HIGH_RAM_LIMITS: dict[str, tuple[int, int]] = {
+    "silvasonic-birdnet.service": (1024, 1152),
+    "silvasonic-bats.service": (512, 640),
+}
+
+#: Stage 2 venv import verification statement (S11-2 step 2, run with ``-B`` per B4).
+_STAGE2_IMPORT_CHECK_STMT = (
+    "import silvasonic.core, silvasonic.api, silvasonic.controller, "
+    "silvasonic.processor, silvasonic.birdnet, silvasonic.bats"
+)
+
 #: Poll interval while verifying a restarted Recorder unit.
 _CHECK_POLL_S = 0.1
 
@@ -68,6 +109,17 @@ _SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 _CONTRACT_SEMVER_RE = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
+_CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_MEMTOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*(kB|mB|MB|B)?\s*$", re.MULTILINE)
+_MODEL_PATH_SEGMENT = (
+    r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.\.[A-Za-z0-9._+@-]+)"
+)
+_MODEL_RELPATH_RE = re.compile(f"^{_MODEL_PATH_SEGMENT}(?:/{_MODEL_PATH_SEGMENT})*$")
+_HTTPS_URL_RE = re.compile(r"^https://[!-~]+$")
+_MODEL_CHUNK_BYTES = 1024 * 1024
+_MODEL_DOWNLOAD_TIMEOUT_S = 120.0
 _ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
     {
         "binary",
@@ -85,7 +137,15 @@ _ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
 _HOME_PREFIXES = ("/home", "/var/home", "/root", "/run/user")
 _DROPIN_DIR_REL = "etc/systemd/system/silvasonic-recorder@.service.d"
 _DROPIN_FILE_REL = f"{_DROPIN_DIR_REL}/10-silvasonic-station.conf"
+_CREDENTIALS_DIR_REL = "etc/silvasonic/credentials"
+_ENCRYPTION_KEY_REL = f"{_CREDENTIALS_DIR_REL}/encryption-key"
+_JOURNALD_DIR_REL = "etc/systemd/journald.conf.d"
 _MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"
+_PRESERVED_DIR_REL = "opt/silvasonic/preserved-host-files"
+_LAST_MIGRATION_REL = "opt/silvasonic/last-migration.json"
+_DB_BACKUP_KEEP_COUNT = 3
+_DB_PRE_MIGRATION_SUFFIX = ".pre-migration-"
+_DB_PRE_MIGRATION_STAMP_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d+))?$")
 _STATION_ENV_REL = "etc/silvasonic/station.env"
 _RELEASES_REL = "opt/silvasonic/releases"
 _CURRENT_REL = "opt/silvasonic/current"
@@ -99,13 +159,82 @@ _SILVASONIC_OWNED_DIRS: tuple[str, ...] = (
     _DROPIN_DIR_REL,
 )
 
+#: Process-local set of freshly generated secret strings that must never be printed (B5).
+_RUNTIME_SECRETS: set[str] = set()
+
+_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # bcrypt hashes ($2a$, $2b$, $2y$)
+    (re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{20,}"), "<REDACTED>"),
+    # Argon2 hashes
+    (re.compile(r"\$argon2(?:id|i|d)\$[^\s'\",}\]]+"), "<REDACTED>"),
+    # Fleet station tokens
+    (re.compile(r"\bsft_[A-Za-z0-9_-]{6,}\b"), "<REDACTED>"),
+    # 32-byte URL-safe base64 Fernet keys (43 chars + '=')
+    (re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}=(?![A-Za-z0-9_=-])"), "<REDACTED>"),
+    # Bearer tokens
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), r"\1<REDACTED>"),
+    # Secret KEY=VALUE assignments
+    (
+        re.compile(
+            r"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|HASH|CREDENTIAL|"
+            r"API_KEY|ENCRYPTION_KEY|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*([^\s'\",}\]]+)"
+        ),
+        r"\1=<REDACTED>",
+    ),
+    # Embedded URL credentials
+    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1<REDACTED>:<REDACTED>@"),
+)
+
+_MAX_ENV_SCAN_BYTES = 64 * 1024
+_NON_SECRET_LITERAL_STOPWORDS: frozenset[str] = frozenset(
+    {"true", "false", "null", "none", "root", "admin", "silvasonic", "caddy"}
+)
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:PASSWORD|PASSWD|SECRET|TOKEN|HASH|CREDENTIAL|API_KEY|"
+    r"ENCRYPTION_KEY|PRIVATE_KEY|PASSPHRASE|AUTH|SALT|COOKIE|SIGNING|KEY$)"
+)
+_STRUCTURED_INSTALLER_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "encryption_key_path",
+        "pruned_backups",
+        "backup_path",
+        "backup_timestamp",
+        "set_aside_path",
+        "set_aside_wal_path",
+        "set_aside_shm_path",
+        "path",
+        "data_root",
+        "runtime_path",
+        "removed_host_files",
+        "restored_host_files",
+        "restarted_units",
+        "stopped_units",
+        "release_id",
+        "previous_release",
+        "current",
+        "previous",
+        "previous_current",
+        "installed_releases",
+        "command",
+        "error_type",
+        "failed_unit",
+        "station_user",
+    }
+)
+
 _HELP_EPILOG = """exit codes:
   0  success
-  1  operational or runtime failure
+  1  operational or runtime failure (also outermost JSON error boundary, and failed
+     Stage 2 re-run of the current release with rolled_back: false)
   2  CLI usage error
-  3  precondition error (missing/root-owned data root, missing station.env, no previous release)
-  4  verification error (corrupt tarball, manifest mismatch, arch mismatch, binary --version failed)
-  5  rolling Recorder restart check failed (rolled back if a previous release exists)
+  3  precondition error (missing/root-owned data root or database, missing station.env,
+     caddy < 2.8, running containers without --containers-stopped, Stage 1 install over
+     an active Stage 2 release, explicit rollback without --restore-database/--keep-database,
+     missing zstd on Python <3.14, or no previous release)
+  4  verification error (corrupt tarball, manifest/checksum/model mismatch, arch mismatch,
+     binary --version or Stage 2 venv import check failed)
+  5  rollback outcome (rolling Recorder restart check failed, post-migration schema
+     below min_schema_version, or database rollback failed with Stage 2 stopped)
 """
 
 
@@ -117,6 +246,299 @@ class InstallerError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.extra: dict[str, Any] = extra or {}
+
+
+def _collect_credential_secrets(root: Path | None) -> list[str]:
+    """Collect high-confidence secrets (runtime keys and ``credentials/*`` files) (B5)."""
+    found: set[str] = {s for s in _RUNTIME_SECRETS if s}
+    if root is not None:
+        cred_dir = root / _CREDENTIALS_DIR_REL
+        if cred_dir.is_dir() and not cred_dir.is_symlink():
+            try:
+                cred_entries = sorted(cred_dir.iterdir())
+            except OSError:
+                cred_entries = []
+            for entry in cred_entries:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    if entry.stat().st_size > _MAX_ENV_SCAN_BYTES:
+                        continue
+                    raw = entry.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if len(raw) >= 4:
+                    found.add(raw)
+                for raw_line in raw.splitlines():
+                    stripped = raw_line.strip()
+                    if len(stripped) >= 4:
+                        found.add(stripped)
+    return sorted(found, key=len, reverse=True)
+
+
+def _collect_env_secrets(root: Path | None) -> list[str]:
+    """Collect secret strings and env lines from env/credential files under ``root`` (B5)."""
+    found: set[str] = set(_collect_credential_secrets(root))
+    if root is not None:
+        etc_dir = root / "etc" / "silvasonic"
+        if etc_dir.is_dir() and not etc_dir.is_symlink():
+            try:
+                entries = sorted(etc_dir.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if not entry.name.endswith(".env") or entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    if entry.stat().st_size > _MAX_ENV_SCAN_BYTES:
+                        continue
+                    raw = entry.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                is_station_env = entry.name == "station.env"
+                for raw_line in raw.splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    key = line.split("=", 1)[0].strip() if "=" in line else ""
+                    if is_station_env and key in {
+                        "SILVASONIC_DATA_ROOT",
+                        "SILVASONIC_RUNTIME_PATH",
+                    }:
+                        continue
+                    found.add(line)
+                    if "=" in line:
+                        val = line.split("=", 1)[1].strip().strip("'\"")
+                        if len(val) < 4 or val.lower() in _NON_SECRET_LITERAL_STOPWORDS:
+                            continue
+                        is_secret_key = bool(_SECRET_ENV_KEY_RE.search(key))
+                        # Redact bare values ONLY for secret-bearing keys, never non-secret
+                        # usernames or labels like SILVASONIC_GATEWAY_USER=silva (RV2 L1, B5).
+                        if not is_secret_key:
+                            continue
+                        found.add(val)
+
+    return sorted(found, key=len, reverse=True)
+
+
+def _redact_text_with_literals(text: str, literals: list[str]) -> str:
+    result = text
+    for literal in literals:
+        if literal in result:
+            result = result.replace(literal, "<REDACTED>")
+    for pattern, repl in _SECRET_REDACTION_PATTERNS:
+        result = pattern.sub(repl, result)
+    return result
+
+
+def _redact_secrets(text: str, *, root: Path | None = None) -> str:
+    """Scrub env lines, hashes, keys, and tokens from ``text`` before output (B5)."""
+    return _redact_text_with_literals(text, _collect_env_secrets(root))
+
+
+def _redact_json(obj: Any, *, root: Path | None = None) -> Any:
+    """Recursively scrub secrets from JSON output without mangling structured paths (B5, L2)."""
+    full_literals = _collect_env_secrets(root)
+    cred_literals = _collect_credential_secrets(root)
+
+    def _walk(node: Any, *, path_field: bool = False) -> Any:
+        if isinstance(node, str):
+            literals = cred_literals if path_field else full_literals
+            return _redact_text_with_literals(node, literals)
+        if isinstance(node, list):
+            return [_walk(item, path_field=path_field) for item in node]
+        if isinstance(node, tuple):
+            return [_walk(item, path_field=path_field) for item in node]
+        if isinstance(node, dict):
+            return {
+                k: _walk(v, path_field=path_field or (k in _STRUCTURED_INSTALLER_JSON_KEYS))
+                for k, v in node.items()
+            }
+        return node
+
+    return _walk(obj)
+
+
+def is_stage2_manifest(manifest: dict[str, Any]) -> bool:
+    """Return True iff ``manifest`` represents a Stage 2 release (Rule D-A).
+
+    A release is Stage 2 if and only if its manifest lists at least one artifact
+    of kind ``python_env``.
+    """
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list):
+        return False
+    return any(isinstance(entry, dict) and entry.get("kind") == "python_env" for entry in artifacts)
+
+
+def is_stage2_release_dir(release_dir: Path) -> bool:
+    """Return True iff ``release_dir / 'manifest.json'`` describes a Stage 2 release."""
+    manifest_file = release_dir / "manifest.json"
+    if not manifest_file.is_file():
+        return False
+    try:
+        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return False
+    return isinstance(doc, dict) and is_stage2_manifest(doc)
+
+
+def parse_caddy_version(output: str) -> tuple[int, int, int]:
+    """Parse ``caddy version`` output into ``(major, minor, patch)`` (B2).
+
+    Accepts outputs such as ``'v2.6.2'``, ``'v2.8.0'``, or ``'2.10.0 h1:...'``.
+
+    Raises:
+        ValueError: If ``output`` is empty or does not begin with a valid version.
+    """
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        token = line.split()[0]
+        match = _CADDY_VERSION_RE.match(token)
+        if match is None:
+            raise ValueError(f"cannot parse caddy version from {output!r}")
+        return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    raise ValueError(f"cannot parse caddy version from {output!r}")
+
+
+def _check_caddy_version() -> str:
+    """Verify ``caddy`` is on ``PATH`` and at least ``MIN_CADDY_VERSION`` (2.8.0) (B2)."""
+    caddy_bin = shutil.which("caddy")
+    if caddy_bin is None:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "caddy binary not found on PATH; Stage 2 requires Caddy >= 2.8.0 for basic_auth",
+        )
+    proc = _run_tool(["caddy", "version"], check=False, timeout=10.0)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"caddy version check failed: {detail}",
+        )
+    try:
+        parsed = parse_caddy_version(proc.stdout)
+    except ValueError as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"unrecognized caddy version output: {proc.stdout.strip()!r}",
+        ) from exc
+    if parsed < MIN_CADDY_VERSION:
+        found_str = ".".join(str(x) for x in parsed)
+        min_str = ".".join(str(x) for x in MIN_CADDY_VERSION)
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"caddy version {found_str} is older than required minimum {min_str} "
+            "(Stage 2 Caddyfile uses basic_auth, introduced in Caddy 2.8.0)",
+        )
+    return proc.stdout.strip()
+
+
+def _is_systemd_unit_active(unit: str) -> bool:
+    """Return True iff ``systemctl is-active <unit>`` reports ``active``."""
+    proc = _run_tool(["systemctl", "is-active", unit], check=False)
+    return proc.returncode == 0 and proc.stdout.strip() == "active"
+
+
+def _check_no_running_containers(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    current_before: str | None,
+    containers_stopped: bool,
+) -> None:
+    """Refuse Stage 2 install if container API/Controller still runs or isn't attested stopped (B2).
+
+    Performs zero Podman calls as root:
+    - When ``--containers-stopped`` is passed (for example by ``migrate_station.py`` right after
+      ``podman stop``), trusts the caller's attestation even if a residual ``status.json`` from
+      the recently stopped container remains on disk (``heartbeat.py`` does not delete it on stop).
+    - Otherwise:
+      1. Inspects ``<runtime_path>/{api,controller}/status.json`` and
+         ``/run/user/<owner.uid>/silvasonic/{api,controller}/status.json`` under ``root``:
+         a fresh (``<= max(3 * interval_s, 60 s)``) status file with ``health.live`` not False
+         while the corresponding native systemd unit is inactive causes refusal.
+      2. When transitioning from a non-Stage-2 station (existing Stage 1 ``current`` or
+         pre-existing ``silvasonic.db``), requires explicit ``--containers-stopped``.
+    """
+    if containers_stopped:
+        return
+
+    cur_is_stage2 = current_before is not None and is_stage2_release_dir(
+        root / _RELEASES_REL / current_before
+    )
+    native_runtime = under_root(root, env.runtime_path)
+    podman_runtime = under_root(root, f"/run/user/{owner.uid}/silvasonic")
+    # On Stage 2 -> Stage 2 upgrades, env.runtime_path belongs to the native units (which may
+    # be crash-looping/restarting with a fresh status.json during an upgrade to fix them, L4).
+    runtime_dirs = (
+        [podman_runtime]
+        if cur_is_stage2 and podman_runtime != native_runtime
+        else ([] if cur_is_stage2 else [native_runtime, podman_runtime])
+    )
+    now = time.time()
+    seen_dirs: set[Path] = set()
+    for base in runtime_dirs:
+        if base in seen_dirs:
+            continue
+        seen_dirs.add(base)
+        for svc in ("api", "controller"):
+            status_path = base / svc / "status.json"
+            doc, _, _ = read_and_validate_status(status_path)
+            if doc is None:
+                continue
+            interval_raw = doc.get("interval_s")
+            interval_s = float(interval_raw) if isinstance(interval_raw, (int, float)) else 10.0
+            max_age_s = max(3.0 * interval_s, 60.0)
+            age_s = now - float(doc["timestamp"])
+            health = doc.get("health")
+            is_live = not (isinstance(health, dict) and health.get("live") is False)
+            if (
+                age_s <= max_age_s
+                and is_live
+                and not _is_systemd_unit_active(f"silvasonic-{svc}.service")
+            ):
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"container {svc} appears to be running (fresh {status_path} while "
+                    f"silvasonic-{svc}.service is inactive); stop the container stack "
+                    "and re-run with --containers-stopped",
+                )
+
+    existing_stage1 = current_before is not None and not cur_is_stage2
+    existing_db = (under_root(root, env.data_root) / "database" / "silvasonic.db").is_file()
+    if not cur_is_stage2 and (existing_stage1 or existing_db):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "existing non-Stage-2 station detected; stop the container stack (api and "
+            "controller) and re-run with --containers-stopped",
+        )
+
+
+def _check_not_stage1_over_stage2(
+    root: Path,
+    *,
+    is_stage2: bool,
+    current_before: str | None,
+) -> None:
+    """Refuse installing a Stage 1 release over an active Stage 2 ``current`` release (B1).
+
+    A Stage 1 ``install`` must never touch Stage 2 host files or Caddy, nor leave Stage 2
+    services running without unit files on a migrated database. Use ``rollback`` to return
+    cleanly to a previous Stage 1 release or ``uninstall`` first.
+    """
+    if is_stage2 or current_before is None:
+        return
+    if is_stage2_release_dir(root / _RELEASES_REL / current_before):
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"refusing to install Stage 1 release over active Stage 2 release "
+            f"{current_before}; use 'rollback' to return to a previous Stage 1 release "
+            f"(stopping Stage 2 services without restoring the database) or run 'uninstall' first",
+        )
 
 
 def _ensure_dir_mode(target: Path, *, mode: int = 0o755, root: Path | None = None) -> None:
@@ -295,12 +717,12 @@ def read_station_env(root: Path) -> StationEnv:
             f"missing station environment file {env_path}; run 'init-env' first",
         )
     parsed: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    for lineno, raw_line in enumerate(env_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
-            raise InstallerError(EXIT_PRECONDITION, f"malformed line in {env_path}: {raw_line!r}")
+            raise InstallerError(EXIT_PRECONDITION, f"malformed line {lineno} in {env_path}")
         key, value = line.split("=", 1)
         parsed[key.strip()] = value.strip()
 
@@ -323,6 +745,59 @@ def _is_safe_relpath(rel_path: str) -> bool:
     if not rel_path or rel_path.startswith("/") or "\\" in rel_path:
         return False
     return all(part not in ("", ".", "..") for part in rel_path.split("/"))
+
+
+#: Streaming chunk size (bytes) for zstd/tar verification, extraction, and file hashing (L5).
+_TAR_STREAM_CHUNK_BYTES = 1024 * 1024
+
+#: Upper bound on in-memory buffering for ``manifest.json`` and ``deploy/native/`` host files.
+_MAX_RETAINED_HOST_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _file_size_and_sha256(path: Path, *, max_bytes: int | None = None) -> tuple[int, str]:
+    """Return ``(size_bytes, sha256_hex)`` for ``path`` using bounded non-blocking reads."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise InstallerError(
+                EXIT_VERIFICATION,
+                f"file {path} size {st.st_size} exceeds manifest size_bytes {max_bytes}",
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    hasher = hashlib.sha256()
+    total = 0
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            read_len = _TAR_STREAM_CHUNK_BYTES
+            if max_bytes is not None:
+                remaining = (max_bytes + 1) - total
+                if remaining <= 0:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"file {path} exceeded manifest size_bytes {max_bytes}",
+                    )
+                read_len = min(read_len, remaining)
+            chunk = fh.read(read_len)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"file {path} exceeded manifest size_bytes {max_bytes}",
+                )
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
+
+
+def _should_retain_tarball_member(rel_path: str) -> bool:
+    """Return True if a tarball member is small metadata/host-config needed before unpack."""
+    return rel_path == "manifest.json" or rel_path.startswith("deploy/native/")
 
 
 def _decompress_zstd(data: bytes) -> bytes:
@@ -352,52 +827,167 @@ def _decompress_zstd(data: bytes) -> bytes:
     return proc.stdout
 
 
+@contextlib.contextmanager
+def _open_zstd_tar_stream(tarball_path: Path) -> Iterator[tarfile.TarFile]:
+    """Stream-open a ``.tar.zst`` archive using Python 3.14 stdlib or ``zstd -dc`` (L5)."""
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+
+    if stdlib_zstd is not None:
+        zstd_error_cls = getattr(stdlib_zstd, "ZstdError", None)
+        try:
+            with stdlib_zstd.open(tarball_path, "rb") as zfh:
+                with tarfile.open(fileobj=zfh, mode="r|") as tf:
+                    yield tf
+                # Drain any trailing tar padding / zstd frame checksum bytes.
+                while zfh.read(_TAR_STREAM_CHUNK_BYTES):
+                    pass
+        except Exception as exc:
+            if isinstance(exc, InstallerError):
+                raise
+            if zstd_error_cls is not None and isinstance(exc, zstd_error_cls):
+                raise InstallerError(EXIT_VERIFICATION, f"corrupted zstd tarball: {exc}") from exc
+            if isinstance(exc, (tarfile.TarError, EOFError)):
+                raise InstallerError(EXIT_VERIFICATION, f"corrupted tar archive: {exc}") from exc
+            if isinstance(exc, OSError):
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cannot read tarball {tarball_path}: {exc}"
+                ) from exc
+            raise
+        return
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "zstd is required to unpack .tar.zst on Python <3.14; "
+            "install it with: sudo apt-get install -y zstd",
+        )
+    try:
+        proc = subprocess.Popen(
+            [zstd_bin, "-dc", str(tarball_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"cannot launch zstd for {tarball_path}: {exc}"
+        ) from exc
+
+    try:
+        if proc.stdout is None:
+            raise InstallerError(EXIT_VERIFICATION, "zstd stdout pipe unavailable")
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                yield tf
+            while proc.stdout.read(_TAR_STREAM_CHUNK_BYTES):
+                pass
+        except (tarfile.TarError, EOFError) as exc:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            if proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            rc = proc.wait()
+            if rc != 0:
+                err = stderr_bytes.decode("utf-8", "replace").strip()
+                raise InstallerError(EXIT_VERIFICATION, f"corrupted zstd tarball: {err}") from exc
+            raise InstallerError(EXIT_VERIFICATION, f"corrupted tar archive: {exc}") from exc
+
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            err = stderr_bytes.decode("utf-8", "replace").strip()
+            raise InstallerError(EXIT_VERIFICATION, f"corrupted zstd tarball: {err}")
+    finally:
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=5)
+
+
 def _read_and_verify_tarball(
     tarball_path: Path,
 ) -> tuple[dict[str, Any], dict[str, bytes], str]:
-    """Read ``tarball_path``, verify ``manifest.json`` and every file checksum in memory."""
+    """Stream ``tarball_path``, verify ``manifest.json`` and every file checksum in O(1) RAM.
+
+    Returns ``(manifest, host_files, release_id)`` where ``host_files`` retains only
+    ``manifest.json`` and ``deploy/native/**`` bytes needed for conflict checks and
+    ``--dry-run`` previews; all other members are hashed in streaming chunks without
+    buffering the full archive in RAM (L5).
+    """
     if not tarball_path.is_file():
         raise InstallerError(EXIT_VERIFICATION, f"tarball not found: {tarball_path}")
-    try:
-        raw_bytes = tarball_path.read_bytes()
-    except OSError as exc:
-        raise InstallerError(EXIT_VERIFICATION, f"cannot read tarball {tarball_path}: {exc}") from (
-            exc
-        )
 
-    tar_bytes = _decompress_zstd(raw_bytes)
-    files: dict[str, bytes] = {}
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-            for member in tf.getmembers():
-                if member.isdir():
-                    continue
-                if not member.isfile():
-                    raise InstallerError(
-                        EXIT_VERIFICATION,
-                        f"tarball contains unsafe non-regular member: {member.name!r}",
-                    )
-                if not _is_safe_relpath(member.name):
-                    raise InstallerError(
-                        EXIT_VERIFICATION,
-                        f"tarball contains unsafe member path: {member.name!r}",
-                    )
-                if member.name in files:
-                    raise InstallerError(
-                        EXIT_VERIFICATION,
-                        f"tarball contains duplicate member: {member.name!r}",
-                    )
-                fh = tf.extractfile(member)
-                if fh is None:
-                    raise InstallerError(EXIT_VERIFICATION, f"cannot read member {member.name!r}")
-                files[member.name] = fh.read()
-    except tarfile.TarError as exc:
-        raise InstallerError(EXIT_VERIFICATION, f"corrupted tar archive: {exc}") from exc
+    member_digests: dict[str, tuple[int, str]] = {}
+    host_files: dict[str, bytes] = {}
+    with _open_zstd_tar_stream(tarball_path) as tf:
+        for member in tf:
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball contains unsafe non-regular member: {member.name!r}",
+                )
+            if not _is_safe_relpath(member.name):
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball contains unsafe member path: {member.name!r}",
+                )
+            if member.name in member_digests:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball contains duplicate member: {member.name!r}",
+                )
+            fh = tf.extractfile(member)
+            if fh is None:
+                raise InstallerError(EXIT_VERIFICATION, f"cannot read member {member.name!r}")
+            retain = _should_retain_tarball_member(member.name)
+            chunks: list[bytes] = []
+            hasher = hashlib.sha256()
+            total_size = 0
+            while True:
+                chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                hasher.update(chunk)
+                if retain:
+                    if total_size > _MAX_RETAINED_HOST_FILE_BYTES:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball host/metadata member exceeds size limit: {member.name!r}",
+                        )
+                    chunks.append(chunk)
+            member_digests[member.name] = (total_size, hasher.hexdigest())
+            if retain:
+                host_files[member.name] = b"".join(chunks)
 
-    if "manifest.json" not in files:
+    if "manifest.json" not in host_files:
         raise InstallerError(EXIT_VERIFICATION, "manifest.json is missing from tarball")
     try:
-        manifest = json.loads(files["manifest.json"].decode("utf-8"))
+        manifest = json.loads(host_files["manifest.json"].decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InstallerError(EXIT_VERIFICATION, f"invalid manifest.json: {exc}") from exc
     if not isinstance(manifest, dict):
@@ -489,24 +1079,23 @@ def _read_and_verify_tarball(
         if rel in listed:
             raise InstallerError(EXIT_VERIFICATION, f"duplicate artifact path in manifest: {rel!r}")
         listed.add(rel)
-        if rel not in files:
+        if rel not in member_digests:
             raise InstallerError(EXIT_VERIFICATION, f"manifest artifact missing in tarball: {rel}")
-        data = files[rel]
-        if not isinstance(size, int) or isinstance(size, bool) or len(data) != size:
+        actual_size, actual_sha = member_digests[rel]
+        if not isinstance(size, int) or isinstance(size, bool) or actual_size != size:
             raise InstallerError(
                 EXIT_VERIFICATION,
-                f"size mismatch for {rel}: manifest={size}, actual={len(data)}",
+                f"size mismatch for {rel}: manifest={size}, actual={actual_size}",
             )
         if not isinstance(sha, str) or not _SHA256_RE.match(sha):
             raise InstallerError(EXIT_VERIFICATION, f"invalid sha256 for {rel}: {sha!r}")
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != sha:
+        if actual_sha != sha:
             raise InstallerError(
                 EXIT_VERIFICATION,
-                f"sha256 mismatch for {rel}: manifest={sha}, actual={actual}",
+                f"sha256 mismatch for {rel}: manifest={sha}, actual={actual_sha}",
             )
 
-    extra = sorted(set(files) - listed - {"manifest.json"})
+    extra = sorted(set(member_digests) - listed - {"manifest.json"})
     if extra:
         raise InstallerError(
             EXIT_VERIFICATION,
@@ -517,9 +1106,20 @@ def _read_and_verify_tarball(
             EXIT_VERIFICATION,
             "required binary 'bin/silvasonic-recorder' is missing from release manifest",
         )
+    if "min_schema_version" in manifest and manifest["min_schema_version"] is not None:
+        msv = manifest["min_schema_version"]
+        if not isinstance(msv, int) or isinstance(msv, bool) or msv < 1:
+            raise InstallerError(EXIT_VERIFICATION, f"invalid manifest min_schema_version: {msv!r}")
+    if "models" in manifest and manifest["models"] is not None:
+        _validate_manifest_models(manifest["models"])
+    if is_stage2_manifest(manifest) and "venv/bin/python" not in listed:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            "Stage 2 release manifest is missing required 'venv/bin/python'",
+        )
 
     release_id = f"{version}+{commit[:8]}"
-    return manifest, files, release_id
+    return manifest, host_files, release_id
 
 
 def _release_dir_matches_manifest(release_dir: Path, manifest: dict[str, Any]) -> bool:
@@ -537,10 +1137,13 @@ def _release_dir_matches_manifest(release_dir: Path, manifest: dict[str, Any]) -
         target = release_dir / entry["path"]
         if not target.is_file():
             return False
-        data = target.read_bytes()
-        if len(data) != entry["size_bytes"]:
+        try:
+            actual_size, actual_sha = _file_size_and_sha256(target)
+        except OSError as _exc:
             return False
-        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        if actual_size != entry["size_bytes"]:
+            return False
+        if actual_sha != entry["sha256"]:
             return False
     return True
 
@@ -619,6 +1222,70 @@ except (OSError, RuntimeError, ValueError) as exc:
 """
 
 
+_MINIMAL_USER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _minimal_user_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an explicit minimal environment for station-user tools via ``runuser`` (F10)."""
+    env: dict[str, str] = {
+        "PATH": _MINIMAL_USER_PATH,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _pgrp_alive(pgid: int) -> bool:
+    """Return True if any process still exists in process group ``pgid``."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate and reap the entire process group of ``proc`` before reporting timeout (F10)."""
+    pgid = proc.pid
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        proc.poll()
+        if proc.poll() is not None and not _pgrp_alive(pgid):
+            break
+        time.sleep(0.02)
+    if proc.poll() is None or _pgrp_alive(pgid):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        kill_deadline = time.monotonic() + 0.5
+        while time.monotonic() < kill_deadline:
+            proc.poll()
+            if proc.poll() is not None and not _pgrp_alive(pgid):
+                break
+            time.sleep(0.02)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+    if proc.stdout is not None:
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+    if proc.stderr is not None:
+        with contextlib.suppress(OSError):
+            proc.stderr.close()
+
+
 def _run_tool(
     cmd: list[str],
     *,
@@ -627,26 +1294,48 @@ def _run_tool(
     env_extra: dict[str, str] | None = None,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an external command resolved via ``PATH``."""
+    """Run an external command resolved via ``PATH`` in its own process group (F10)."""
     exe = shutil.which(cmd[0])
     if exe is None:
         raise InstallerError(EXIT_ERROR, f"required command not found on PATH: {cmd[0]}")
-    env = dict(os.environ)
-    if env_extra:
-        env.update(env_extra)
-    proc = subprocess.run(
-        [exe, *cmd[1:]],
-        input=input_text,
-        capture_output=True,
+    if cmd[0] == "runuser":
+        env = _minimal_user_env(env_extra)
+    else:
+        env = dict(os.environ)
+        if env_extra:
+            env.update(env_extra)
+    full_cmd = [exe, *cmd[1:]]
+    proc = subprocess.Popen(
+        full_cmd,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
-        timeout=timeout,
-        check=False,
+        start_new_session=True,
     )
-    if check and proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        raise InstallerError(
+            EXIT_ERROR, f"command {' '.join(cmd)} timed out after {timeout}s"
+        ) from exc
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    completed = subprocess.CompletedProcess(
+        args=full_cmd,
+        returncode=proc.returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    if check and completed.returncode != 0:
+        detail = (
+            completed.stderr.strip() or completed.stdout.strip() or f"exit code {proc.returncode}"
+        )
         raise InstallerError(EXIT_ERROR, f"command {' '.join(cmd)} failed: {detail}")
-    return proc
+    return completed
 
 
 def _ensure_data_root_dir_as_owner(
@@ -679,6 +1368,7 @@ def _ensure_data_root_dir_as_owner(
         env_extra = {
             "XDG_RUNTIME_DIR": f"/run/user/{owner.uid}",
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{owner.uid}/bus",
+            "PYTHONDONTWRITEBYTECODE": "1",
         }
         proc = _run_tool(
             [
@@ -688,6 +1378,7 @@ def _ensure_data_root_dir_as_owner(
                 "--",
                 sys.executable,
                 "-I",
+                "-B",
                 "-c",
                 _DATA_ROOT_MKDIR_HELPER,
             ],
@@ -872,6 +1563,8 @@ def _unpack_release(
     release_id: str,
     manifest: dict[str, Any],
     files: dict[str, bytes],
+    *,
+    tarball_path: Path | None = None,
 ) -> Path:
     """Unpack verified release files into ``<root>/opt/silvasonic/releases/<release_id>/``."""
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
@@ -888,21 +1581,102 @@ def _unpack_release(
             f"refusing to replace directory referenced by current/previous in place: {final_dir}",
         )
 
-    exec_paths = {
-        entry["path"] for entry in manifest["artifacts"] if bool(entry.get("executable", False))
+    expected_artifacts: dict[str, tuple[int, str, bool]] = {
+        entry["path"]: (
+            entry["size_bytes"],
+            entry["sha256"],
+            bool(entry.get("executable", False)),
+        )
+        for entry in manifest["artifacts"]
     }
+    exec_paths = {path for path, (_, _, is_exec) in expected_artifacts.items() if is_exec}
+    expected_manifest_bytes = files["manifest.json"]
+    expected_manifest_sha = hashlib.sha256(expected_manifest_bytes).hexdigest()
+
     stage_dir = releases_root / f".staging-{release_id}-{os.getpid()}"
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
 
     try:
         stage_dir.mkdir(mode=0o755)
-        for rel_path in sorted(files):
-            dest = stage_dir / rel_path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(files[rel_path])
-            mode = 0o755 if rel_path in exec_paths else 0o644
-            os.chmod(dest, mode)
+        if tarball_path is not None:
+            extracted: set[str] = set()
+            with _open_zstd_tar_stream(tarball_path) as tf:
+                for member in tf:
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball contains unsafe non-regular member: {member.name!r}",
+                        )
+                    if not _is_safe_relpath(member.name):
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball contains unsafe member path: {member.name!r}",
+                        )
+                    if member.name in extracted:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball contains duplicate member: {member.name!r}",
+                        )
+                    if member.name == "manifest.json":
+                        exp_size = len(expected_manifest_bytes)
+                        exp_sha = expected_manifest_sha
+                        is_exec = False
+                    elif member.name in expected_artifacts:
+                        exp_size, exp_sha, is_exec = expected_artifacts[member.name]
+                    else:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"unlisted file(s) in tarball: {member.name}",
+                        )
+                    fh = tf.extractfile(member)
+                    if fh is None:
+                        raise InstallerError(
+                            EXIT_VERIFICATION, f"cannot read member {member.name!r}"
+                        )
+                    dest = stage_dir / member.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    hasher = hashlib.sha256()
+                    written = 0
+                    with dest.open("wb") as out_fh:
+                        while True:
+                            chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > exp_size:
+                                raise InstallerError(
+                                    EXIT_VERIFICATION,
+                                    f"tarball changed during unpack: size mismatch for "
+                                    f"{member.name} (expected {exp_size})",
+                                )
+                            hasher.update(chunk)
+                            out_fh.write(chunk)
+                    actual_sha = hasher.hexdigest()
+                    if written != exp_size or actual_sha != exp_sha:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball changed during unpack: checksum/size mismatch for "
+                            f"{member.name}",
+                        )
+                    os.chmod(dest, 0o755 if is_exec else 0o644)
+                    extracted.add(member.name)
+            expected_all = set(expected_artifacts) | {"manifest.json"}
+            missing = sorted(expected_all - extracted)
+            if missing:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball changed during unpack; missing: {', '.join(missing)}",
+                )
+        else:
+            for rel_path in sorted(files):
+                dest = stage_dir / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(files[rel_path])
+                mode = 0o755 if rel_path in exec_paths else 0o644
+                os.chmod(dest, mode)
 
         # Ensure root ownership and non-group/world writability on every directory and file.
         is_root = os.geteuid() == 0
@@ -943,7 +1717,11 @@ def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: O
     binary = release_dir / "bin" / "silvasonic-recorder"
     if not binary.is_file():
         raise InstallerError(EXIT_VERIFICATION, f"release binary missing at {binary}")
-    proc = _run_tool(["runuser", "-u", owner.user, "--", str(binary), "--version"], check=False)
+    proc = _run_tool(
+        ["runuser", "-u", owner.user, "--", str(binary), "--version"],
+        check=False,
+        timeout=30.0,
+    )
     stdout = proc.stdout.strip()
     stderr = proc.stderr.strip()
     if proc.returncode != 0:
@@ -962,12 +1740,1482 @@ def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: O
     return stdout
 
 
+def _verify_unpacked_venv_imports(release_dir: Path, owner: OwnerInfo) -> None:
+    """Verify Stage 2 station packages import cleanly with ``-I -B`` as ``owner.user`` (B4, F10)."""
+    venv_python = release_dir / "venv" / "bin" / "python"
+    if not venv_python.is_file():
+        raise InstallerError(EXIT_VERIFICATION, f"release venv python missing at {venv_python}")
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            owner.user,
+            "--",
+            str(venv_python),
+            "-I",
+            "-B",
+            "-c",
+            _STAGE2_IMPORT_CHECK_STMT,
+        ],
+        check=False,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=60.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"unpacked venv failed import check as {owner.user}: {detail}",
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ModelAsset:
+    """Validated ``release-manifest`` v1.1.0 ``ModelAsset`` entry."""
+
+    id: str
+    path: str
+    source_url: str
+    sha256: str
+    license: str
+    size_bytes: int | None = None
+    archive_url: str | None = None
+    archive_sha256: str | None = None
+    archive_member: str | None = None
+
+
+def _validate_model_relpath(raw: object, *, label: str) -> str:
+    if not isinstance(raw, str) or not (1 <= len(raw) <= 512) or not _MODEL_RELPATH_RE.match(raw):
+        raise InstallerError(EXIT_VERIFICATION, f"unsafe or invalid model {label}: {raw!r}")
+    return raw
+
+
+def _validate_model_https_url(raw: object, *, label: str) -> str:
+    if not isinstance(raw, str) or not _HTTPS_URL_RE.match(raw):
+        raise InstallerError(EXIT_VERIFICATION, f"invalid HTTPS model {label}: {raw!r}")
+    return raw
+
+
+def _validate_model_sha256(raw: object, *, label: str) -> str:
+    if not isinstance(raw, str) or not _SHA256_RE.match(raw):
+        raise InstallerError(EXIT_VERIFICATION, f"invalid SHA-256 model {label}: {raw!r}")
+    return raw
+
+
+def _parse_model_asset(entry: object) -> _ModelAsset:
+    """Validate one manifest ``models[]`` dict against ``release-manifest`` v1.1.0."""
+    if not isinstance(entry, dict):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"manifest model entry must be a JSON object, got {type(entry).__name__}",
+        )
+    asset_id = entry.get("id")
+    if not isinstance(asset_id, str) or not (1 <= len(asset_id) <= 128):
+        raise InstallerError(EXIT_VERIFICATION, f"invalid model asset id: {asset_id!r}")
+
+    rel_path = _validate_model_relpath(entry.get("path"), label=f"{asset_id}.path")
+    source_url = _validate_model_https_url(entry.get("source_url"), label=f"{asset_id}.source_url")
+    sha256 = _validate_model_sha256(entry.get("sha256"), label=f"{asset_id}.sha256")
+
+    license_id = entry.get("license")
+    if not isinstance(license_id, str) or not license_id.strip():
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid model asset license for {asset_id}: {license_id!r}"
+        )
+
+    raw_size = entry.get("size_bytes")
+    size_bytes: int | None
+    if raw_size is None:
+        size_bytes = None
+    elif isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 1:
+        size_bytes = raw_size
+    else:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid model asset size_bytes for {asset_id}: {raw_size!r}"
+        )
+
+    raw_archive_url = entry.get("archive_url")
+    raw_archive_sha = entry.get("archive_sha256")
+    raw_archive_member = entry.get("archive_member")
+
+    archive_url = (
+        None
+        if raw_archive_url is None
+        else _validate_model_https_url(raw_archive_url, label=f"{asset_id}.archive_url")
+    )
+    archive_sha256 = (
+        None
+        if raw_archive_sha is None
+        else _validate_model_sha256(raw_archive_sha, label=f"{asset_id}.archive_sha256")
+    )
+    archive_member = (
+        None
+        if raw_archive_member is None
+        else _validate_model_relpath(raw_archive_member, label=f"{asset_id}.archive_member")
+    )
+
+    if (archive_url is None) != (archive_member is None):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"model asset {asset_id!r}: archive_url and archive_member must be set together",
+        )
+    if archive_sha256 is not None and archive_url is None:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"model asset {asset_id!r}: archive_sha256 requires archive_url and archive_member",
+        )
+
+    return _ModelAsset(
+        id=asset_id,
+        path=rel_path,
+        source_url=source_url,
+        sha256=sha256,
+        license=license_id,
+        size_bytes=size_bytes,
+        archive_url=archive_url,
+        archive_sha256=archive_sha256,
+        archive_member=archive_member,
+    )
+
+
+def _validate_manifest_models(raw_models: object) -> list[_ModelAsset]:
+    """Validate the full ``manifest['models']`` list and reject duplicate ids or paths."""
+    if not isinstance(raw_models, list):
+        raise InstallerError(EXIT_VERIFICATION, "manifest models field must be a list")
+    assets: list[_ModelAsset] = []
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
+    for item in raw_models:
+        asset = _parse_model_asset(item)
+        if asset.id in seen_ids:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"duplicate model asset id in manifest: {asset.id!r}"
+            )
+        if asset.path in seen_paths:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"duplicate model asset path in manifest: {asset.path!r}"
+            )
+        seen_ids.add(asset.id)
+        seen_paths.add(asset.path)
+        assets.append(asset)
+    return assets
+
+
+def _open_dir_chain_nofollow(base_dir: Path, rel_parts: list[str]) -> int:
+    """Open ``base_dir / rel_parts`` strictly without following any symlink component."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        cur_fd = os.open(base_dir, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"cannot safely open directory {base_dir}: {exc}"
+        ) from exc
+
+    traversed: list[str] = []
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\x00" in part:
+                raise InstallerError(EXIT_VERIFICATION, f"invalid path component {part!r}")
+            joined = "/".join([*traversed, part])
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"refusing symlink or non-directory component '{joined}' below {base_dir}",
+                    ) from exc
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cannot open '{joined}' below {base_dir}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            traversed.append(part)
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _check_existing_model(data_root_dir: Path, asset: _ModelAsset) -> bool:
+    """Return True iff ``<data_root>/models/<asset.path>`` is a verified regular file."""
+    parts = asset.path.split("/")
+    parent_parts, filename = parts[:-1], parts[-1]
+    try:
+        dir_fd = _open_dir_chain_nofollow(data_root_dir, ["models", *parent_parts])
+    except FileNotFoundError:
+        return False
+
+    try:
+        try:
+            fd = os.open(
+                filename,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"refusing symlink at model target {asset.path!r}"
+                ) from exc
+            raise InstallerError(
+                EXIT_VERIFICATION, f"cannot read model target {asset.path!r}: {exc}"
+            ) from exc
+
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise InstallerError(
+                EXIT_VERIFICATION, f"cannot stat model target {asset.path!r}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise InstallerError(
+                EXIT_VERIFICATION, f"model target {asset.path!r} is not a regular file"
+            )
+
+        with os.fdopen(fd, "rb") as handle:
+            if asset.size_bytes is not None and st.st_size != asset.size_bytes:
+                return False
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = handle.read(_MODEL_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+            if asset.size_bytes is not None and total != asset.size_bytes:
+                return False
+            return digest.hexdigest() == asset.sha256
+    finally:
+        os.close(dir_fd)
+
+
+def _archive_filename(archive_url: str) -> str:
+    parsed = urllib.parse.urlparse(archive_url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if not parts:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"cannot determine archive filename from {archive_url!r}"
+        )
+    name = parts[-2] if parts[-1] == "content" and len(parts) >= 2 else parts[-1]
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise InstallerError(
+            EXIT_VERIFICATION, f"unsafe archive filename {name!r} from {archive_url!r}"
+        )
+    return name
+
+
+def _is_regular_non_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
+
+
+def _find_cached_direct(cache_dir: Path | None, asset: _ModelAsset) -> Path | None:
+    if cache_dir is None:
+        return None
+    for candidate in (cache_dir / asset.path, cache_dir / Path(asset.path).name):
+        if _is_regular_non_symlink(candidate):
+            return candidate
+    return None
+
+
+def _find_cached_archive(cache_dir: Path | None, archive_name: str) -> Path | None:
+    if cache_dir is None:
+        return None
+    for candidate in (cache_dir / archive_name, cache_dir / "archives" / archive_name):
+        if _is_regular_non_symlink(candidate):
+            return candidate
+    return None
+
+
+def _download_https_to_file(
+    url: str,
+    out_fh: Any,
+    *,
+    timeout_s: float,
+    max_bytes: int | None = None,
+) -> tuple[int, str]:
+    _validate_model_https_url(url, label="download URL")
+    request = urllib.request.Request(url, headers={"User-Agent": "silvasonic-installer/2.0"})
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            headers = getattr(response, "headers", None)
+            if max_bytes is not None and headers is not None:
+                cl_raw = headers.get("Content-Length")
+                if cl_raw is not None:
+                    try:
+                        declared = int(str(cl_raw).strip())
+                    except ValueError:
+                        declared = None
+                    if declared is not None and declared > max_bytes:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"declared Content-Length {declared} exceeds manifest size_bytes "
+                            f"{max_bytes} for {url}",
+                        )
+            while True:
+                read_len = _MODEL_CHUNK_BYTES
+                if max_bytes is not None:
+                    remaining = (max_bytes + 1) - total
+                    if remaining <= 0:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"download for {url} exceeded manifest size_bytes {max_bytes}",
+                        )
+                    read_len = min(read_len, remaining)
+                chunk = response.read(read_len)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"download for {url} exceeded manifest size_bytes {max_bytes}",
+                    )
+                out_fh.write(chunk)
+                digest.update(chunk)
+    except InstallerError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise InstallerError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
+    return total, digest.hexdigest()
+
+
+def _copy_file_to_fh(src: Path, out_fh: Any, *, max_bytes: int | None = None) -> tuple[int, str]:
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        raise InstallerError(EXIT_VERIFICATION, f"cannot open cached model {src}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise InstallerError(EXIT_VERIFICATION, f"cannot stat cached model {src}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise InstallerError(EXIT_VERIFICATION, f"cached model {src} is not a regular file")
+    if max_bytes is not None and st.st_size > max_bytes:
+        os.close(fd)
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"cached model {src} size {st.st_size} exceeds manifest size_bytes {max_bytes}",
+        )
+    digest = hashlib.sha256()
+    total = 0
+    with os.fdopen(fd, "rb") as in_fh:
+        while True:
+            read_len = _MODEL_CHUNK_BYTES
+            if max_bytes is not None:
+                remaining = (max_bytes + 1) - total
+                if remaining <= 0:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"cached model {src} exceeded manifest size_bytes {max_bytes}",
+                    )
+                read_len = min(read_len, remaining)
+            chunk = in_fh.read(read_len)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cached model {src} exceeded manifest size_bytes {max_bytes}",
+                )
+            out_fh.write(chunk)
+            digest.update(chunk)
+    return total, digest.hexdigest()
+
+
+def _stream_fh_sha256(fh: Any) -> str:
+    """Compute SHA-256 hex digest of an already-open seekable binary file from offset 0."""
+    fh.seek(0)
+    digest = hashlib.sha256()
+    while True:
+        chunk = fh.read(_MODEL_CHUNK_BYTES)
+        if not chunk:
+            break
+        digest.update(chunk)
+    fh.seek(0)
+    return digest.hexdigest()
+
+
+class _ModelsArchiveStaging:
+    """Root-private, fd-pinned archive staging area under ``<data_root>/models/`` (H1).
+
+    Never ``chown``s the staging directory to the station user; opens ``models/`` and the
+    ``0700`` staging directory with ``O_DIRECTORY | O_NOFOLLOW``, creates archive files via
+    ``dir_fd`` with ``O_CREAT | O_EXCL | O_NOFOLLOW`` (``0600``), and passes verified open
+    file descriptors straight to ``zipfile.ZipFile`` so no path re-open TOCTOU exists.
+    """
+
+    def __init__(self, data_root_dir: Path, owner: OwnerInfo) -> None:
+        self._data_root_dir = data_root_dir
+        self._owner = owner
+        self._models_dir = data_root_dir / "models"
+        self._models_dir_fd: int | None = None
+        self._staging_name: str | None = None
+        self._staging_dir_fd: int | None = None
+        self._staging_dev_ino: tuple[int, int] | None = None
+        self._created_files: list[str] = []
+        self._open_handles: list[Any] = []
+
+    def track_handle(self, fh: Any) -> None:
+        self._open_handles.append(fh)
+
+    def _ensure_ready(self) -> tuple[int, Path]:
+        if self._staging_dir_fd is not None and self._staging_name is not None:
+            return self._staging_dir_fd, self._models_dir / self._staging_name
+        _ensure_data_root_dir_as_owner(self._data_root_dir, ["models"], self._owner, mode=0o755)
+        models_fd = _open_dir_chain_nofollow(self._data_root_dir, ["models"])
+        staging_name: str | None = None
+        sfd: int | None = None
+        try:
+            for _ in range(64):
+                cand = f".staging-archives-{os.getpid()}-{secrets.token_hex(8)}"
+                try:
+                    os.mkdir(cand, 0o700, dir_fd=models_fd)
+                    staging_name = cand
+                    break
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"cannot create model archive staging dir below {self._models_dir}: {exc}",
+                    ) from exc
+            if staging_name is None:
+                raise InstallerError(
+                    EXIT_ERROR,
+                    f"cannot allocate unique archive staging directory below {self._models_dir}",
+                )
+            try:
+                sfd = os.open(
+                    staging_name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=models_fd,
+                )
+            except OSError as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"refusing unsafe model archive staging dir {staging_name!r}: {exc}",
+                ) from exc
+            st = os.fstat(sfd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model archive staging path {staging_name!r} is not a directory",
+                )
+            os.fchmod(sfd, 0o700)
+            st = os.fstat(sfd)
+            if (st.st_mode & 0o777) != 0o700:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model archive staging dir {staging_name!r} mode is not 0700",
+                )
+            if st.st_uid not in (0, os.getuid()):
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model archive staging dir {staging_name!r} has unexpected owner {st.st_uid}",
+                )
+            self._models_dir_fd = models_fd
+            self._staging_name = staging_name
+            self._staging_dir_fd = sfd
+            self._staging_dev_ino = (st.st_dev, st.st_ino)
+            return sfd, self._models_dir / staging_name
+        except BaseException:
+            if sfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(sfd)
+            with contextlib.suppress(OSError):
+                os.close(models_fd)
+            raise
+
+    def open_new_archive(self) -> tuple[Any, str]:
+        sfd, staging_path = self._ensure_ready()
+        for _ in range(64):
+            fname = f".dl-{secrets.token_hex(12)}.zip"
+            display = str(staging_path / fname)
+
+            def _opener(_path: str, _flags: int, *, name: str = fname, dfd: int = sfd) -> int:
+                return os.open(
+                    name,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dfd,
+                )
+
+            try:
+                fh = open(display, "w+b", opener=_opener)  # noqa: SIM115
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cannot create model archive staging file {fname!r}: {exc}",
+                ) from exc
+            self._created_files.append(fname)
+            self._open_handles.append(fh)
+            return fh, fname
+        raise InstallerError(
+            EXIT_ERROR,
+            f"cannot allocate unique archive staging file below {staging_path}",
+        )
+
+    def discard_archive(self, fh: Any, fname: str) -> None:
+        with contextlib.suppress(OSError):
+            fh.close()
+        if fh in self._open_handles:
+            self._open_handles.remove(fh)
+        if self._staging_dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(fname, dir_fd=self._staging_dir_fd)
+        if fname in self._created_files:
+            self._created_files.remove(fname)
+
+    def close_and_cleanup(self) -> None:
+        for fh in list(self._open_handles):
+            with contextlib.suppress(OSError):
+                fh.close()
+        self._open_handles.clear()
+        if self._staging_dir_fd is not None:
+            for fname in list(self._created_files):
+                with contextlib.suppress(OSError):
+                    os.unlink(fname, dir_fd=self._staging_dir_fd)
+            self._created_files.clear()
+            with contextlib.suppress(OSError):
+                os.close(self._staging_dir_fd)
+            self._staging_dir_fd = None
+        if self._models_dir_fd is not None:
+            if self._staging_name is not None and self._staging_dev_ino is not None:
+                try:
+                    st_cur = os.lstat(self._staging_name, dir_fd=self._models_dir_fd)
+                except OSError:
+                    st_cur = None
+                if (
+                    st_cur is not None
+                    and stat.S_ISDIR(st_cur.st_mode)
+                    and not stat.S_ISLNK(st_cur.st_mode)
+                    and (st_cur.st_dev, st_cur.st_ino) == self._staging_dev_ino
+                ):
+                    with contextlib.suppress(OSError):
+                        os.rmdir(self._staging_name, dir_fd=self._models_dir_fd)
+            with contextlib.suppress(OSError):
+                os.close(self._models_dir_fd)
+            self._models_dir_fd = None
+            self._staging_name = None
+            self._staging_dev_ino = None
+
+
+def _obtain_verified_archive(
+    *,
+    archive_url: str,
+    archive_sha256: str | None,
+    cache_dir: Path | None,
+    staging: _ModelsArchiveStaging,
+    verified_archives: dict[str, tuple[Any, str, str | None]],
+    timeout_s: float,
+) -> tuple[Any, str]:
+    """Resolve and verify an archive at most once per ``archive_url`` via open fd (H1)."""
+    cached_entry = verified_archives.get(archive_url)
+    if cached_entry is not None:
+        cached_fh, cached_label, cached_sha = cached_entry
+        if archive_sha256 is not None:
+            actual_sha = cached_sha
+            if actual_sha is None:
+                try:
+                    actual_sha = _stream_fh_sha256(cached_fh)
+                except OSError as exc:
+                    raise InstallerError(
+                        EXIT_VERIFICATION, f"cannot read model archive {cached_label}: {exc}"
+                    ) from exc
+                verified_archives[archive_url] = (cached_fh, cached_label, actual_sha)
+            if actual_sha != archive_sha256:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"archive SHA-256 mismatch for {archive_url}: "
+                    f"expected {archive_sha256}, got {actual_sha}",
+                )
+        cached_fh.seek(0)
+        return cached_fh, cached_label
+
+    archive_name = _archive_filename(archive_url)
+    local_cached = _find_cached_archive(cache_dir, archive_name)
+    if local_cached is not None:
+        try:
+            fd = os.open(
+                local_cached,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
+        except OSError as exc:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"cannot open cached archive {local_cached}: {exc}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cached archive {local_cached} is not a regular file"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        local_fh = os.fdopen(fd, "rb")
+        staging.track_handle(local_fh)
+        actual_sha: str | None = None
+        if archive_sha256 is not None:
+            try:
+                actual_sha = _stream_fh_sha256(local_fh)
+            except OSError as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cannot read cached archive {local_cached}: {exc}"
+                ) from exc
+            if actual_sha != archive_sha256:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cached archive SHA-256 mismatch for {local_cached}: "
+                    f"expected {archive_sha256}, got {actual_sha}",
+                )
+        local_fh.seek(0)
+        verified_archives[archive_url] = (local_fh, local_cached.name, actual_sha)
+        return local_fh, local_cached.name
+
+    out_fh, staged_name = staging.open_new_archive()
+    try:
+        _, downloaded_sha = _download_https_to_file(archive_url, out_fh, timeout_s=timeout_s)
+        out_fh.flush()
+    except BaseException:
+        staging.discard_archive(out_fh, staged_name)
+        raise
+    if archive_sha256 is not None and downloaded_sha != archive_sha256:
+        staging.discard_archive(out_fh, staged_name)
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"downloaded archive SHA-256 mismatch for {archive_url}: "
+            f"expected {archive_sha256}, got {downloaded_sha}",
+        )
+    out_fh.seek(0)
+    verified_archives[archive_url] = (out_fh, archive_name, downloaded_sha)
+    return out_fh, archive_name
+
+
+def _verify_archive_member_info(
+    zf: zipfile.ZipFile,
+    member_path: str,
+    archive_label: str,
+    *,
+    expected_size_bytes: int | None = None,
+) -> zipfile.ZipInfo:
+    """Resolve an archive member strictly by exact full POSIX path (no basename fallback)."""
+    _validate_model_relpath(member_path, label="archive_member")
+    try:
+        info = zf.getinfo(member_path)
+    except KeyError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"exact archive member {member_path!r} not found in {archive_label}",
+        ) from exc
+    if info.filename != member_path or info.is_dir():
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"archive member {member_path!r} in {archive_label} is not a regular file",
+        )
+    unix_mode = info.external_attr >> 16
+    if stat.S_ISLNK(unix_mode):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"refusing symlink archive member {member_path!r} in {archive_label}",
+        )
+    if expected_size_bytes is not None and info.file_size > expected_size_bytes:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"archive member {member_path!r} declared size {info.file_size} exceeds manifest "
+            f"size_bytes {expected_size_bytes}",
+        )
+    return info
+
+
+def _set_aside_existing_model_in_dir(
+    dir_fd: int,
+    parent_dir: Path,
+    filename: str,
+    asset_path: str,
+) -> tuple[str | None, bool]:
+    """Preserve an existing differing regular model file under a dated name beside it (F7/B6).
+
+    Returns ``(set_aside_name, created_via_link)``.
+    """
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise InstallerError(
+            EXIT_VERIFICATION, f"model target {asset_path!r} is not a regular file"
+        )
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    for seq in range(1000):
+        suffix = f".replaced-{stamp}" if seq == 0 else f".replaced-{stamp}-{seq}"
+        candidate = f"{filename}{suffix}"
+        try:
+            os.link(
+                filename,
+                candidate,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+            try:
+                st_cand = os.lstat(candidate, dir_fd=dir_fd)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.unlink(candidate, dir_fd=dir_fd)
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cannot stat set-aside model {parent_dir / candidate}: {exc}",
+                ) from exc
+            if stat.S_ISLNK(st_cand.st_mode) or not stat.S_ISREG(st_cand.st_mode):
+                with contextlib.suppress(OSError):
+                    os.unlink(candidate, dir_fd=dir_fd)
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"model target {asset_path!r} is not a regular file"
+                )
+            return candidate, True
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP):
+                try:
+                    os.lstat(candidate, dir_fd=dir_fd)
+                    continue
+                except FileNotFoundError:
+                    os.rename(filename, candidate, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    return candidate, False
+            raise InstallerError(
+                EXIT_ERROR,
+                f"cannot set aside existing model {parent_dir / filename}: {exc}",
+            ) from exc
+    raise InstallerError(
+        EXIT_ERROR,
+        f"cannot allocate unique set-aside filename for existing model {parent_dir / filename}",
+    )
+
+
+def _install_verified_model_file(
+    data_root_dir: Path,
+    owner: OwnerInfo,
+    asset: _ModelAsset,
+    stream_writer: Callable[[Any], tuple[int, str]],
+    *,
+    actions: list[str] | None = None,
+) -> str | None:
+    """Atomically stage one verified model file below ``<data_root>/models/``."""
+    parts = asset.path.split("/")
+    parent_parts, filename = parts[:-1], parts[-1]
+    _ensure_data_root_dir_as_owner(data_root_dir, ["models", *parent_parts], owner, mode=0o755)
+    parent_dir = data_root_dir.joinpath("models", *parent_parts)
+    dir_fd = _open_dir_chain_nofollow(data_root_dir, ["models", *parent_parts])
+    tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    replaced = False
+    set_aside_name: str | None = None
+    linked_set_aside = False
+    try:
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as out_fh:
+                actual_size, actual_sha = stream_writer(out_fh)
+                if asset.size_bytes is not None and actual_size != asset.size_bytes:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"model size mismatch for {asset.path}: "
+                        f"expected {asset.size_bytes} bytes, got {actual_size} bytes",
+                    )
+                if actual_sha != asset.sha256:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"model SHA-256 mismatch for {asset.path}: "
+                        f"expected {asset.sha256}, got {actual_sha}",
+                    )
+                out_fh.flush()
+                os.fchmod(out_fh.fileno(), 0o644)
+                if os.geteuid() == 0:
+                    os.fchown(out_fh.fileno(), owner.uid, owner.gid)
+                os.fsync(out_fh.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+        set_aside_name, linked_set_aside = _set_aside_existing_model_in_dir(
+            dir_fd, parent_dir, filename, asset.path
+        )
+        try:
+            os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            if set_aside_name is not None and linked_set_aside:
+                with contextlib.suppress(OSError):
+                    os.unlink(set_aside_name, dir_fd=dir_fd)
+            raise
+        replaced = True
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+        os.close(dir_fd)
+    if set_aside_name is not None:
+        set_aside_path = parent_dir / set_aside_name
+        if actions is not None:
+            actions.append(f"set aside {parent_dir / filename} -> {set_aside_path}")
+        return str(set_aside_path)
+    return None
+
+
+def _stage_models(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    raw_models: list[dict[str, Any]],
+    *,
+    models_cache: Path | None,
+    dry_run: bool,
+    actions: list[str],
+    timeout_s: float = _MODEL_DOWNLOAD_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Verify and atomically stage all Stage 2 ML model assets (stdlib only, R2(c), F5-F7)."""
+    assets = _validate_manifest_models(raw_models)
+    if not assets:
+        return {"skipped_all": False, "fetched": 0, "skipped": 0, "total": 0}
+
+    data_root_dir = under_root(root, env.data_root)
+    fetched = 0
+    skipped = 0
+    planned = 0
+    set_aside_paths: list[str] = []
+    staging = _ModelsArchiveStaging(data_root_dir, owner)
+    verified_archives: dict[str, tuple[Any, str, str | None]] = {}
+
+    try:
+        for asset in assets:
+            if _check_existing_model(data_root_dir, asset):
+                skipped += 1
+                continue
+
+            if dry_run:
+                planned += 1
+                if asset.archive_url is None:
+                    actions.append(f"stage model {asset.path} from {asset.source_url}")
+                else:
+                    actions.append(
+                        f"stage model {asset.path} from {asset.archive_url} "
+                        f"({asset.archive_member})"
+                    )
+                continue
+
+            # Dispatch strictly by ``archive_url is None`` — never by URL filename suffix.
+            if asset.archive_url is None:
+                cached = _find_cached_direct(models_cache, asset)
+                if cached is not None:
+                    if asset.size_bytes is not None:
+                        c_st_size = os.lstat(cached).st_size
+                        if c_st_size != asset.size_bytes:
+                            raise InstallerError(
+                                EXIT_VERIFICATION,
+                                f"cached model size mismatch for {asset.path}: "
+                                f"expected {asset.size_bytes} bytes, got {c_st_size} bytes",
+                            )
+                    try:
+                        c_size, c_sha = _file_size_and_sha256(cached, max_bytes=asset.size_bytes)
+                    except OSError as exc:
+                        raise InstallerError(
+                            EXIT_VERIFICATION, f"cannot read cached model {cached}: {exc}"
+                        ) from exc
+                    if asset.size_bytes is not None and c_size != asset.size_bytes:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"cached model size mismatch for {asset.path}: "
+                            f"expected {asset.size_bytes} bytes, got {c_size} bytes",
+                        )
+                    if c_sha != asset.sha256:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"cached model SHA-256 mismatch for {asset.path}: "
+                            f"expected {asset.sha256}, got {c_sha}",
+                        )
+                    actions.append(f"stage model {asset.path} from cache {cached}")
+                    sa = _install_verified_model_file(
+                        data_root_dir,
+                        owner,
+                        asset,
+                        lambda out_fh, src=cached, lim=asset.size_bytes: _copy_file_to_fh(
+                            src, out_fh, max_bytes=lim
+                        ),
+                        actions=actions,
+                    )
+                else:
+                    actions.append(f"stage model {asset.path} from {asset.source_url}")
+                    sa = _install_verified_model_file(
+                        data_root_dir,
+                        owner,
+                        asset,
+                        lambda out_fh, url=asset.source_url, lim=asset.size_bytes: (
+                            _download_https_to_file(url, out_fh, timeout_s=timeout_s, max_bytes=lim)
+                        ),
+                        actions=actions,
+                    )
+                if sa is not None:
+                    set_aside_paths.append(sa)
+                fetched += 1
+                continue
+
+            # Archive-extracted asset: obtain & verify archive once, extract exact member path.
+            if asset.archive_member is None:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model asset {asset.id!r}: archive_member is required with archive_url",
+                )
+            archive_fh, archive_label = _obtain_verified_archive(
+                archive_url=asset.archive_url,
+                archive_sha256=asset.archive_sha256,
+                cache_dir=models_cache,
+                staging=staging,
+                verified_archives=verified_archives,
+                timeout_s=timeout_s,
+            )
+            try:
+                archive_fh.seek(0)
+                with zipfile.ZipFile(archive_fh, "r") as zf:
+                    info = _verify_archive_member_info(
+                        zf,
+                        asset.archive_member,
+                        archive_label,
+                        expected_size_bytes=asset.size_bytes,
+                    )
+
+                    def _extract_member(
+                        out_fh: Any,
+                        zip_file: zipfile.ZipFile = zf,
+                        zip_info: zipfile.ZipInfo = info,
+                        max_bytes: int | None = asset.size_bytes,
+                        member_label: str = asset.archive_member,
+                    ) -> tuple[int, str]:
+                        digest = hashlib.sha256()
+                        total = 0
+                        with zip_file.open(zip_info, "r") as src_fh:
+                            while True:
+                                read_len = _MODEL_CHUNK_BYTES
+                                if max_bytes is not None:
+                                    remaining = (max_bytes + 1) - total
+                                    if remaining <= 0:
+                                        raise InstallerError(
+                                            EXIT_VERIFICATION,
+                                            f"archive member {member_label!r} exceeded manifest "
+                                            f"size_bytes {max_bytes}",
+                                        )
+                                    read_len = min(read_len, remaining)
+                                chunk = src_fh.read(read_len)
+                                if not chunk:
+                                    break
+                                total += len(chunk)
+                                if max_bytes is not None and total > max_bytes:
+                                    raise InstallerError(
+                                        EXIT_VERIFICATION,
+                                        f"archive member {member_label!r} exceeded manifest "
+                                        f"size_bytes {max_bytes}",
+                                    )
+                                out_fh.write(chunk)
+                                digest.update(chunk)
+                        return total, digest.hexdigest()
+
+                    actions.append(
+                        f"stage model {asset.path} from {asset.archive_url} "
+                        f"({asset.archive_member})"
+                    )
+                    sa = _install_verified_model_file(
+                        data_root_dir, owner, asset, _extract_member, actions=actions
+                    )
+                    if sa is not None:
+                        set_aside_paths.append(sa)
+            except zipfile.BadZipFile as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"corrupted model archive {archive_label}: {exc}"
+                ) from exc
+            fetched += 1
+    finally:
+        staging.close_and_cleanup()
+
+    summary: dict[str, Any] = {
+        "skipped_all": False,
+        "fetched": fetched,
+        "skipped": skipped,
+        "total": len(assets),
+    }
+    if set_aside_paths:
+        summary["set_aside"] = set_aside_paths
+    if dry_run:
+        summary["planned"] = planned
+    return summary
+
+
+def _stage_or_skip_models(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    manifest: dict[str, Any],
+    *,
+    models_cache: Path | None,
+    skip_models: bool,
+    dry_run: bool,
+    actions: list[str],
+) -> dict[str, Any]:
+    """Handle Stage 2 model staging or ``--skip-models`` consistently."""
+    raw_models = manifest.get("models")
+    model_list: list[dict[str, Any]] = raw_models if isinstance(raw_models, list) else []
+    if skip_models:
+        if model_list:
+            actions.append(f"skip {len(model_list)} manifest model asset(s) (--skip-models)")
+        return {
+            "skipped_all": True,
+            "fetched": 0,
+            "skipped": len(model_list),
+            "total": len(model_list),
+        }
+    return _stage_models(
+        root,
+        env,
+        owner,
+        model_list,
+        models_cache=models_cache,
+        dry_run=dry_run,
+        actions=actions,
+    )
+
+
 def _protect_home_for_data_root(data_root: str) -> str:
     """Return ``ProtectHome=`` as strict as ``data_root`` allows."""
     for prefix in _HOME_PREFIXES:
         if data_root == prefix or data_root.startswith(prefix + "/"):
             return "read-only"
     return "yes"
+
+
+def _parse_service_section(unit_text: str) -> dict[str, list[str]]:
+    """Parse ``[Service]`` key/value directives from a systemd unit or drop-in."""
+    directives: dict[str, list[str]] = {}
+    in_service = False
+    for raw_line in unit_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line[1:-1] == "Service"
+            continue
+        if in_service and "=" in line:
+            key, value = line.split("=", 1)
+            directives.setdefault(key.strip(), []).append(value.strip())
+    return directives
+
+
+def _rewrite_unit_rw_paths(raw_tokens: list[str], env: StationEnv) -> tuple[list[str], bool]:
+    """Rewrite default ``/var/lib/silvasonic`` and ``/run/silvasonic`` paths using ``env``."""
+    rewritten: list[str] = []
+    mentions_data_root = False
+    data_base = env.data_root.rstrip("/")
+    runtime_base = env.runtime_path.rstrip("/")
+    for token in raw_tokens:
+        clean = token.lstrip("-")
+        if clean == "/var/lib/silvasonic":
+            rewritten.append(env.data_root)
+            mentions_data_root = True
+        elif clean.startswith("/var/lib/silvasonic/"):
+            suffix = clean[len("/var/lib/silvasonic") :]
+            rewritten.append(f"{data_base}{suffix}")
+            mentions_data_root = True
+        elif clean == "/run/silvasonic":
+            rewritten.append(env.runtime_path)
+        elif clean.startswith("/run/silvasonic/"):
+            suffix = clean[len("/run/silvasonic") :]
+            rewritten.append(f"{runtime_base}{suffix}")
+        else:
+            rewritten.append(clean)
+    return rewritten, mentions_data_root
+
+
+def _render_stage2_unit_dropin(
+    unit_name: str,
+    unit_text: str,
+    env: StationEnv,
+    owner: OwnerInfo,
+) -> bytes | None:
+    """Render ``10-silvasonic-station.conf`` for a Stage 2 service unit (B3).
+
+    Substitutes the station user/group (keeping ``User=root``/``Group=root`` on
+    ``silvasonic-network-helper.service`` while overriding its socket group and
+    allowed-users environment variables) and resets/rewrites ``ReadWritePaths=``
+    plus ``ProtectHome=`` whenever ``SILVASONIC_DATA_ROOT`` or
+    ``SILVASONIC_RUNTIME_PATH`` differs from the unit's baked-in defaults.
+    """
+    _ = unit_name
+    svc = _parse_service_section(unit_text)
+    users = svc.get("User", [])
+    groups = svc.get("Group", [])
+    env_entries = svc.get("Environment", [])
+
+    if "silvasonic" in users or "silvasonic" in groups:
+        lines = [
+            "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
+            "[Service]",
+        ]
+        if "silvasonic" in users:
+            lines.append(f"User={owner.user}")
+        if "silvasonic" in groups:
+            lines.append(f"Group={owner.group}")
+
+        orig_tokens: list[str] = []
+        for entry in svc.get("ReadWritePaths", []):
+            orig_tokens.extend(entry.split())
+        if orig_tokens:
+            rewritten, mentions_data_root = _rewrite_unit_rw_paths(orig_tokens, env)
+            orig_clean = [tok.lstrip("-") for tok in orig_tokens]
+            if rewritten != orig_clean:
+                if mentions_data_root:
+                    lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
+                lines.append("ReadWritePaths=")
+                lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+        lines.append("")
+        return "\n".join(lines).encode("utf-8")
+
+    env_overrides: list[str] = []
+    data_base = env.data_root.rstrip("/")
+    for entry in env_entries:
+        if entry == "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP=silvasonic":
+            env_overrides.append(
+                f"Environment=SILVASONIC_NETWORK_HELPER_SOCKET_GROUP={owner.group}"
+            )
+        elif entry == "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic":
+            env_overrides.append(
+                f"Environment=SILVASONIC_NETWORK_HELPER_ALLOWED_USERS={owner.user}"
+            )
+        elif data_base != "/var/lib/silvasonic" and entry.startswith(
+            "SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic/"
+        ):
+            suffix = entry[len("SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic") :]
+            env_overrides.append(
+                f"Environment=SILVASONIC_NETWORK_HELPER_STATE_PATH={data_base}{suffix}"
+            )
+    if env_overrides:
+        lines = [
+            "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
+            "[Service]",
+            *env_overrides,
+        ]
+        orig_tokens = []
+        for entry in svc.get("ReadWritePaths", []):
+            orig_tokens.extend(entry.split())
+        if orig_tokens:
+            rewritten, mentions_data_root = _rewrite_unit_rw_paths(orig_tokens, env)
+            orig_clean = [tok.lstrip("-") for tok in orig_tokens]
+            if rewritten != orig_clean:
+                if mentions_data_root:
+                    lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
+                lines.append("ReadWritePaths=")
+                lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+        lines.append("")
+        return "\n".join(lines).encode("utf-8")
+
+    return None
+
+
+def _parse_meminfo_total_mib(meminfo_text: str) -> int:
+    """Parse ``MemTotal`` from ``/proc/meminfo`` text into whole MiB (matches ``ram_dropin.py``)."""
+    match = _MEMTOTAL_RE.search(meminfo_text)
+    if match is None:
+        raise ValueError("MemTotal line missing or malformed in meminfo")
+    raw_value = int(match.group(1))
+    unit = match.group(2) or "kB"
+    if unit == "kB":
+        total_mib = raw_value // 1024
+    elif unit in {"mB", "MB"}:
+        total_mib = raw_value
+    else:
+        total_mib = raw_value // (1024 * 1024)
+    if total_mib <= 0:
+        raise ValueError(f"MemTotal must be positive, got {raw_value} {unit}")
+    return total_mib
+
+
+def _read_host_mem_total_mib(root: Path) -> int:
+    """Read host total memory in MiB from ``<root>/proc/meminfo`` (fallback ``/proc/meminfo``)."""
+    meminfo_path = root / "proc" / "meminfo"
+    if not meminfo_path.is_file() and root != Path("/") and Path("/proc/meminfo").is_file():
+        meminfo_path = Path("/proc/meminfo")
+    try:
+        raw = meminfo_path.read_text(encoding="utf-8")
+        return _parse_meminfo_total_mib(raw)
+    except (OSError, ValueError) as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION, f"cannot determine host RAM from {meminfo_path}: {exc}"
+        ) from exc
+
+
+def _render_ram_dropin(unit_name: str, limits: tuple[int, int], mem_total_mib: int) -> bytes:
+    """Render one per-RAM-class worker drop-in matching ``deploy/native/ram_dropin.py``."""
+    high_mib, max_mib = limits
+    ram_class = "<= 4096 MiB" if mem_total_mib <= RAM_CLASS_THRESHOLD_MIB else "> 4096 MiB"
+    lines = [
+        "# Managed by silvasonic deploy/native/install.py (ADR-0042 §2.10, B-9).",
+        f"# Unit: {unit_name} (host RAM {mem_total_mib} MiB, {ram_class}).",
+        "[Service]",
+        f"MemoryHigh={high_mib}M",
+        f"MemoryMax={max_mib}M",
+        "",
+    ]
+    return "\n".join(lines).encode("utf-8")
+
+
+def _extract_data_root_subdirs(
+    desired: dict[str, bytes], *, stage2: bool, data_root: str = "/var/lib/silvasonic"
+) -> list[str]:
+    """Return sorted data-root subdirectories named by non-root units in ``desired`` (B3, M1)."""
+    _ = data_root
+    subdirs: set[str] = {"recorder"}
+    if stage2:
+        subdirs.add("models")
+    for rel, content in desired.items():
+        if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
+            continue
+        if "/" in rel.removeprefix("etc/systemd/system/"):
+            continue
+        svc = _parse_service_section(content.decode("utf-8", errors="replace"))
+        if "root" in svc.get("User", []):
+            continue
+        for entry in svc.get("ReadWritePaths", []):
+            for tok in entry.split():
+                clean = tok.lstrip("-")
+                if clean.startswith("/var/lib/silvasonic/"):
+                    rest = clean[len("/var/lib/silvasonic/") :]
+                    first = rest.split("/", 1)[0]
+                    if first and first not in (".", ".."):
+                        subdirs.add(first)
+    return sorted(subdirs)
+
+
+def _extract_root_data_root_subdirs(desired: dict[str, bytes], *, data_root: str) -> list[str]:
+    """Return data-root subdirs for ``User=root`` units under a custom ``data_root`` (M1)."""
+    if data_root.rstrip("/") == "/var/lib/silvasonic":
+        return []
+    subdirs: set[str] = set()
+    for rel, content in desired.items():
+        if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
+            continue
+        if "/" in rel.removeprefix("etc/systemd/system/"):
+            continue
+        svc = _parse_service_section(content.decode("utf-8", errors="replace"))
+        if "root" not in svc.get("User", []):
+            continue
+        for entry in svc.get("ReadWritePaths", []):
+            for tok in entry.split():
+                clean = tok.lstrip("-")
+                if clean.startswith("/var/lib/silvasonic/"):
+                    rest = clean[len("/var/lib/silvasonic/") :]
+                    first = rest.split("/", 1)[0]
+                    if first and first not in (".", ".."):
+                        subdirs.add(first)
+    return sorted(subdirs)
+
+
+def _ensure_root_only_data_subdir(data_root_dir: Path, subdir: str) -> None:
+    """Create ``data_root_dir / subdir`` as ``root:root 0700`` without following symlinks (M1)."""
+    if not subdir or subdir in (".", "..") or "/" in subdir or "\x00" in subdir:
+        raise InstallerError(EXIT_ERROR, f"invalid root-only data subdir {subdir!r}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(data_root_dir, flags)
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_ERROR, f"cannot open data root {data_root_dir} safely: {exc}"
+        ) from exc
+    try:
+        created = False
+        try:
+            os.mkdir(subdir, 0o700, dir_fd=root_fd)
+            created = True
+        except FileExistsError:
+            created = False
+        try:
+            sub_fd = os.open(subdir, flags, dir_fd=root_fd)
+        except OSError as exc:
+            raise InstallerError(
+                EXIT_ERROR,
+                f"refusing symlink or non-directory '{data_root_dir / subdir}' below data root",
+            ) from exc
+        try:
+            if created:
+                os.fchmod(sub_fd, 0o700)
+                if os.geteuid() == 0:
+                    os.fchown(sub_fd, 0, 0)
+            elif os.geteuid() == 0:
+                st = os.fstat(sub_fd)
+                if st.st_uid != 0 or (st.st_mode & 0o077) != 0:
+                    raise InstallerError(
+                        EXIT_PRECONDITION,
+                        f"refusing insecure root-service directory '{data_root_dir / subdir}' "
+                        f"(uid={st.st_uid}, mode={oct(st.st_mode & 0o7777)}); "
+                        "expected root:root 0700",
+                    )
+        finally:
+            os.close(sub_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _is_stale_stage1_dropin_text(text: str, env: StationEnv) -> bool:
+    """Return True iff drop-in text points ReadWritePaths at a home path outside ``data_root``."""
+    current_data = env.data_root.rstrip("/")
+    svc = _parse_service_section(text)
+    tokens: list[str] = []
+    for entry in svc.get("ReadWritePaths", []):
+        tokens.extend(tok.lstrip("-") for tok in entry.split())
+    for tok in tokens:
+        in_home = any(tok == p or tok.startswith(p + "/") for p in _HOME_PREFIXES)
+        in_current_data = tok == current_data or tok.startswith(current_data + "/")
+        if in_home and not in_current_data:
+            return True
+    return False
+
+
+def _is_preserved_stale_stage1_dropin(
+    root: Path,
+    rel_path: str,
+    entry: dict[str, Any],
+    env: StationEnv,
+) -> bool:
+    """Return True iff preserved ``rel_path`` is a Stage 1 drop-in stale against ``env``."""
+    if (
+        not rel_path.startswith(f"{_DROPIN_DIR_REL}/")
+        or not rel_path.endswith(".conf")
+        or Path(rel_path).name == "10-silvasonic-station.conf"
+    ):
+        return False
+    backup_rel = entry.get("backup")
+    if not isinstance(backup_rel, str) or not _is_safe_relpath(backup_rel):
+        return False
+    backup_path = root / backup_rel
+    try:
+        fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return False
+    except OSError:
+        os.close(fd)
+        return False
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            text = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return _is_stale_stage1_dropin_text(text, env)
+
+
+def _find_stale_stage1_recorder_dropins(root: Path, env: StationEnv) -> list[Path]:
+    """Find Stage 1 Recorder drop-ins pointing at legacy home paths differing from ``data_root``."""
+    dropin_dir = root / _DROPIN_DIR_REL
+    if not dropin_dir.is_dir() or dropin_dir.is_symlink():
+        return []
+    stale: list[Path] = []
+    for candidate in sorted(dropin_dir.glob("*.conf")):
+        if candidate.name == "10-silvasonic-station.conf":
+            continue
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _is_stale_stage1_dropin_text(text, env):
+            stale.append(candidate)
+    return stale
+
+
+def _ensure_encryption_key(
+    root: Path,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> tuple[Path, bool]:
+    """Ensure ``<root>/etc/silvasonic/credentials/encryption-key`` exists (0600 root:root, E-4).
+
+    Never overwrites an existing key file; never logs or prints the key value (B5).
+    """
+    cred_dir = root / _CREDENTIALS_DIR_REL
+    key_path = root / _ENCRYPTION_KEY_REL
+    if cred_dir.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credentials dir: {cred_dir}")
+    if key_path.is_symlink():
+        raise InstallerError(EXIT_PRECONDITION, f"refusing symlink credential file: {key_path}")
+    if key_path.exists():
+        if not key_path.is_file():
+            raise InstallerError(
+                EXIT_PRECONDITION, f"encryption-key path is not a regular file: {key_path}"
+            )
+        return key_path, False
+
+    if actions is not None:
+        actions.append(f"generate encryption key {key_path} (mode 0600)")
+    if dry_run:
+        return key_path, True
+
+    _ensure_dir_mode(cred_dir.parent, mode=0o755, root=root)
+    if not cred_dir.exists():
+        os.mkdir(cred_dir, 0o700)
+    os.chmod(cred_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(cred_dir, 0, 0)
+
+    raw_key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+    _RUNTIME_SECRETS.add(raw_key)
+    tmp_path = cred_dir / f".encryption-key.tmp.{os.getpid()}"
+    try:
+        if tmp_path.exists() or tmp_path.is_symlink():
+            tmp_path.unlink()
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.write(fd, raw_key.encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, key_path)
+    finally:
+        if tmp_path.exists() or tmp_path.is_symlink():
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+    return key_path, True
 
 
 def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes:
@@ -1014,63 +3262,486 @@ def _render_tmpfiles(raw_text: str, env: StationEnv, owner: OwnerInfo) -> bytes:
 
 
 def _desired_host_files_from_mapping(
-    files: dict[str, bytes], env: StationEnv, owner: OwnerInfo
+    files: dict[str, bytes],
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    stage2: bool = False,
+    mem_total_mib: int | None = None,
 ) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files from release archive bytes."""
     desired: dict[str, bytes] = {}
-    has_recorder_unit = False
+    stage1_unit_names: set[str] = set()
 
     for rel in sorted(files):
         parts = rel.split("/")
-        if len(parts) != 4 or parts[0] != "deploy" or parts[1] != "native":
+        if len(parts) == 4 and parts[0] == "deploy" and parts[1] == "native":
+            subdir, filename = parts[2], parts[3]
+            if subdir == "systemd":
+                desired[f"etc/systemd/system/{filename}"] = files[rel]
+                stage1_unit_names.add(filename)
+            elif subdir == "udev":
+                desired[f"etc/udev/rules.d/{filename}"] = files[rel]
+            elif subdir == "tmpfiles":
+                text = files[rel].decode("utf-8")
+                desired[f"etc/tmpfiles.d/{filename}"] = _render_tmpfiles(text, env, owner)
+            elif stage2 and subdir == "caddy" and filename == "Caddyfile":
+                desired["etc/caddy/Caddyfile"] = files[rel]
+            elif stage2 and subdir == "journald":
+                desired[f"{_JOURNALD_DIR_REL}/{filename}"] = files[rel]
             continue
-        subdir, filename = parts[2], parts[3]
-        if subdir == "systemd":
-            desired[f"etc/systemd/system/{filename}"] = files[rel]
-            if filename == "silvasonic-recorder@.service":
-                has_recorder_unit = True
-        elif subdir == "udev":
-            desired[f"etc/udev/rules.d/{filename}"] = files[rel]
-        elif subdir == "tmpfiles":
-            text = files[rel].decode("utf-8")
-            desired[f"etc/tmpfiles.d/{filename}"] = _render_tmpfiles(text, env, owner)
 
-    if has_recorder_unit:
-        desired[_DROPIN_FILE_REL] = _render_dropin(env, owner)
+        if not stage2:
+            continue
+
+        if len(parts) == 5 and parts[:3] == ["deploy", "native", "stage2"]:
+            subdir, filename = parts[3], parts[4]
+            if subdir == "systemd":
+                if filename in stage1_unit_names:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"duplicate systemd unit across Stage 1 and Stage 2: {filename}",
+                    )
+                desired[f"etc/systemd/system/{filename}"] = files[rel]
+            elif subdir == "caddy" and filename == "Caddyfile":
+                desired["etc/caddy/Caddyfile"] = files[rel]
+            elif subdir == "journald":
+                desired[f"{_JOURNALD_DIR_REL}/{filename}"] = files[rel]
+        elif len(parts) == 6 and parts[:5] == [
+            "deploy",
+            "native",
+            "stage2",
+            "caddy",
+            "caddy.service.d",
+        ]:
+            desired[f"etc/systemd/system/caddy.service.d/{parts[5]}"] = files[rel]
+        elif len(parts) == 5 and parts[:4] == ["deploy", "native", "caddy", "caddy.service.d"]:
+            desired[f"etc/systemd/system/caddy.service.d/{parts[4]}"] = files[rel]
+
+    for rel in sorted(list(desired)):
+        if not rel.startswith("etc/systemd/system/"):
+            continue
+        unit_name = rel.removeprefix("etc/systemd/system/")
+        if "/" in unit_name:
+            continue
+        if unit_name == "silvasonic-recorder@.service":
+            desired[_DROPIN_FILE_REL] = _render_dropin(env, owner)
+        elif unit_name.endswith(".service"):
+            dropin = _render_stage2_unit_dropin(unit_name, desired[rel].decode("utf-8"), env, owner)
+            if dropin is not None:
+                desired[f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"] = dropin
+
+    if stage2 and mem_total_mib is not None:
+        table = (
+            _STANDARD_RAM_LIMITS if mem_total_mib <= RAM_CLASS_THRESHOLD_MIB else _HIGH_RAM_LIMITS
+        )
+        for worker_unit, limits in table.items():
+            if f"etc/systemd/system/{worker_unit}" in desired:
+                desired[f"etc/systemd/system/{worker_unit}.d/{RAM_DROPIN_FILENAME}"] = (
+                    _render_ram_dropin(worker_unit, limits, mem_total_mib)
+                )
 
     return desired
 
 
-def _desired_host_files(release_dir: Path, env: StationEnv, owner: OwnerInfo) -> dict[str, bytes]:
+def _manifest_artifact_paths(release_dir: Path) -> set[str] | None:
+    """Return the set of paths listed in ``release_dir/manifest.json`` artifacts, or None."""
+    manifest_file = release_dir / "manifest.json"
+    if not manifest_file.is_file():
+        return None
+    try:
+        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    artifacts = doc.get("artifacts")
+    if not isinstance(artifacts, list):
+        return None
+    paths: set[str] = set()
+    for entry in artifacts:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            paths.add(entry["path"])
+    return paths
+
+
+def _desired_host_files(
+    release_dir: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    stage2: bool = False,
+    mem_total_mib: int | None = None,
+) -> dict[str, bytes]:
     """Compute the exact map of relative ``etc/...`` host files for ``release_dir``."""
+    allowed_paths = _manifest_artifact_paths(release_dir)
     files: dict[str, bytes] = {}
+
+    def _collect_dir(rel_dir: str) -> None:
+        src_dir = release_dir / rel_dir
+        if not src_dir.is_dir():
+            return
+        for src in sorted(src_dir.iterdir()):
+            if not src.is_file():
+                continue
+            rel = f"{rel_dir}/{src.name}"
+            if allowed_paths is not None and rel not in allowed_paths:
+                continue
+            files[rel] = src.read_bytes()
+
     for subdir in ("systemd", "udev", "tmpfiles"):
-        src_dir = release_dir / "deploy" / "native" / subdir
-        if src_dir.is_dir():
-            for src in sorted(src_dir.iterdir()):
-                if src.is_file():
-                    files[f"deploy/native/{subdir}/{src.name}"] = src.read_bytes()
-    return _desired_host_files_from_mapping(files, env, owner)
+        _collect_dir(f"deploy/native/{subdir}")
+    if stage2:
+        for rel_dir in (
+            "deploy/native/stage2/systemd",
+            "deploy/native/stage2/caddy",
+            "deploy/native/stage2/caddy/caddy.service.d",
+            "deploy/native/stage2/journald",
+            "deploy/native/caddy",
+            "deploy/native/caddy/caddy.service.d",
+            "deploy/native/journald",
+        ):
+            _collect_dir(rel_dir)
+
+    return _desired_host_files_from_mapping(
+        files, env, owner, stage2=stage2, mem_total_mib=mem_total_mib
+    )
 
 
-def _load_managed_host_state(root: Path) -> tuple[list[str], bool]:
+def _load_managed_host_state(
+    root: Path,
+) -> tuple[list[str], bool, bool, dict[str, dict[str, Any]]]:
     state_path = root / _MANAGED_STATE_REL
     if not state_path.is_file():
-        return [], False
+        return [], False, False, {}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as _exc:
-        return [], False
+        return [], False, False, {}
     if not isinstance(data, dict):
-        return [], False
+        return [], False, False, {}
     files = data.get("files", [])
     safe_files = [str(item) for item in files if isinstance(item, str) and _is_safe_relpath(item)]
-    return safe_files, bool(data.get("reloads_pending", False))
+    raw_preserved = data.get("preserved", {})
+    safe_preserved: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_preserved, dict):
+        for rel_key, entry in raw_preserved.items():
+            if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            backup = entry.get("backup")
+            mode = entry.get("mode", 0o644)
+            if (
+                isinstance(backup, str)
+                and _is_safe_relpath(backup)
+                and isinstance(mode, int)
+                and not isinstance(mode, bool)
+            ):
+                uid_raw = entry.get("uid", 0)
+                gid_raw = entry.get("gid", 0)
+                uid = (
+                    uid_raw
+                    if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
+                    else 0
+                )
+                gid = (
+                    gid_raw
+                    if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
+                    else 0
+                )
+                safe_preserved[rel_key] = {
+                    "backup": backup,
+                    "mode": mode & 0o777,
+                    "uid": uid,
+                    "gid": gid,
+                }
+    return (
+        safe_files,
+        bool(data.get("reloads_pending", False)),
+        bool(data.get("journald_reload_pending", False)),
+        safe_preserved,
+    )
 
 
 def _load_managed_host_files(root: Path) -> list[str]:
-    files, _ = _load_managed_host_state(root)
+    files, _, _, _ = _load_managed_host_state(root)
     return files
+
+
+def _load_preserved_host_files(root: Path) -> dict[str, dict[str, Any]]:
+    _, _, _, preserved = _load_managed_host_state(root)
+    return preserved
+
+
+def _is_stage2_start_pending(root: Path) -> bool:
+    """Return True if ``managed-host-files.json`` marks Stage 2 service start pending (D2)."""
+    state_path = root / _MANAGED_STATE_REL
+    if not state_path.is_file():
+        return False
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as _exc:
+        return False
+    return isinstance(data, dict) and bool(data.get("stage2_start_pending", False))
+
+
+def _set_stage2_start_pending(root: Path, pending: bool) -> None:
+    """Update ``stage2_start_pending`` in ``managed-host-files.json`` for Stage 2 stations (D2)."""
+    state_path = root / _MANAGED_STATE_REL
+    if not state_path.is_file() or state_path.is_symlink():
+        return
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as _exc:
+        return
+    if not isinstance(data, dict):
+        return
+    if data.get("stage2_start_pending") is pending:
+        return
+    data["stage2_start_pending"] = pending
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(state_path, payload, mode=0o644, uid=0, gid=0, root=root)
+
+
+def _is_installer_dropin_rel(rel_path: str) -> bool:
+    return rel_path.endswith(("/10-silvasonic-station.conf", "/20-silvasonic-ram.conf"))
+
+
+def _ensure_preserved_dir(root: Path) -> Path:
+    """Create or tighten ``<root>/opt/silvasonic/preserved-host-files`` to 0700 root:root (F9)."""
+    preserved_dir = root / _PRESERVED_DIR_REL
+    _ensure_dir_mode(preserved_dir.parent, mode=0o755, root=root)
+    try:
+        st: os.stat_result | None = os.lstat(preserved_dir)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise InstallerError(
+                EXIT_ERROR, f"refusing non-directory preserved host dir: {preserved_dir}"
+            )
+    else:
+        os.mkdir(preserved_dir, 0o700)
+    os.chmod(preserved_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(preserved_dir, 0, 0)
+    return preserved_dir
+
+
+def _write_preserved_bytes_strict(
+    dest: Path,
+    content: bytes,
+    *,
+    mode: int,
+    uid: int,
+    gid: int,
+) -> None:
+    """Atomically write ``content`` to ``dest`` keeping ``mode`` and ``uid:gid``, never wider."""
+    clean_mode = mode & 0o777
+    # Create strictly owner-only (at most 0600, never wider than clean_mode) so group/other
+    # permissions are never exposed before fchown sets the original owner (F9).
+    initial_mode = clean_mode & 0o600
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        initial_mode,
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            if os.geteuid() == 0:
+                os.fchown(fh.fileno(), uid, gid)
+            os.fchmod(fh.fileno(), clean_mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _preserve_pre_existing_host_file(
+    root: Path,
+    rel_path: str,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+    allow_dropin: bool = False,
+) -> dict[str, Any] | None:
+    """Snapshot an unmanaged pre-existing file before Stage 2 replaces/removes it (F8, F9)."""
+    if not allow_dropin and _is_installer_dropin_rel(rel_path):
+        return None
+    dest = root / rel_path
+    try:
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    mode = st.st_mode & 0o777
+    uid = st.st_uid
+    gid = st.st_gid
+    backup_rel = f"{_PRESERVED_DIR_REL}/{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()}"
+    if actions is not None:
+        actions.append(f"preserve pre-existing {dest}")
+    if not dry_run:
+        _ensure_preserved_dir(root)
+        _write_preserved_bytes_strict(root / backup_rel, raw, mode=mode, uid=uid, gid=gid)
+    return {"backup": backup_rel, "mode": mode, "uid": uid, "gid": gid}
+
+
+def _restore_preserved_host_file(
+    root: Path,
+    rel_path: str,
+    entry: dict[str, Any],
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> bool:
+    """Restore a previously preserved unmanaged host file back to ``<root>/<rel_path>``."""
+    backup_rel = entry.get("backup")
+    if not isinstance(backup_rel, str) or not _is_safe_relpath(backup_rel):
+        return False
+    backup_path = root / backup_rel
+    try:
+        fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return False
+    except OSError:
+        os.close(fd)
+        return False
+    with os.fdopen(fd, "rb") as fh:
+        raw = b"" if dry_run else fh.read()
+    mode_raw = entry.get("mode")
+    mode = (
+        (mode_raw & 0o777)
+        if isinstance(mode_raw, int) and not isinstance(mode_raw, bool)
+        else (st.st_mode & 0o777)
+    )
+    uid_raw = entry.get("uid")
+    gid_raw = entry.get("gid")
+    uid = (
+        uid_raw
+        if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
+        else st.st_uid
+    )
+    gid = (
+        gid_raw
+        if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
+        else st.st_gid
+    )
+    dest = root / rel_path
+    if actions is not None:
+        actions.append(f"restore pre-existing {dest}")
+    if not dry_run:
+        _ensure_dir_mode(dest.parent, mode=0o755, root=root)
+        _write_preserved_bytes_strict(dest, raw, mode=mode, uid=uid, gid=gid)
+        with contextlib.suppress(OSError):
+            backup_path.unlink()
+    return True
+
+
+def _cleanup_empty_preserved_dir(root: Path, *, dry_run: bool) -> None:
+    preserved_dir = root / _PRESERVED_DIR_REL
+    if not dry_run and preserved_dir.is_dir() and not preserved_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            if not any(preserved_dir.iterdir()):
+                preserved_dir.rmdir()
+
+
+def _reconcile_caddy_after_removal(
+    *,
+    caddy_touched: bool,
+    caddyfile_restored: bool,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> None:
+    """Reload active Caddy onto a restored package Caddyfile, or stop it if none remains (L1)."""
+    if not caddy_touched:
+        return
+    if not _is_systemd_unit_active("caddy.service"):
+        return
+    if caddyfile_restored:
+        if actions is not None:
+            actions.append("run systemctl reload-or-restart caddy.service")
+        if not dry_run:
+            _run_tool(["systemctl", "reload-or-restart", "caddy.service"], check=False)
+    else:
+        if actions is not None:
+            actions.append("run systemctl stop caddy.service")
+        if not dry_run:
+            _run_tool(["systemctl", "stop", "caddy.service"], check=False)
+
+
+def _active_preserved_systemd_units(
+    preserved: dict[str, dict[str, Any]],
+    candidate_rels: list[str] | set[str],
+) -> list[str]:
+    """Return sorted relative paths of preserved top-level units currently active (R2 F7)."""
+    active: list[str] = []
+    for rel in sorted(set(candidate_rels)):
+        if (
+            rel in preserved
+            and _is_top_level_systemd_unit(rel)
+            and _is_systemd_unit_active(Path(rel).name)
+        ):
+            active.append(rel)
+    return active
+
+
+def _restart_restored_preserved_units(
+    active_preserved_rels: list[str],
+    restored_rels: set[str],
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> None:
+    """Restart preserved foreign units that were active before ``silvasonic.target`` stopped."""
+    for rel in active_preserved_rels:
+        if rel not in restored_rels:
+            continue
+        unit_name = Path(rel).name
+        if actions is not None:
+            actions.append(f"run systemctl restart {unit_name}")
+        if not dry_run:
+            _run_tool(["systemctl", "restart", unit_name], check=False)
+
+
+def _is_journald_host_rel(rel_path: str) -> bool:
+    return rel_path.startswith(f"{_JOURNALD_DIR_REL}/")
+
+
+def _is_caddy_host_rel(rel_path: str) -> bool:
+    return rel_path.startswith(("etc/caddy/", "etc/systemd/system/caddy.service.d/"))
+
+
+def _managed_dropin_dirs(paths: set[str]) -> set[str]:
+    dirs: set[str] = set()
+    for rel in paths:
+        if rel.startswith("etc/systemd/system/") and rel.endswith(".conf"):
+            parent = str(Path(rel).parent)
+            if parent.endswith(".d"):
+                dirs.add(parent)
+    return dirs
 
 
 def apply_host_files(
@@ -1082,14 +3753,21 @@ def apply_host_files(
     actions: list[str] | None = None,
     release_id_override: str | None = None,
     source_files: dict[str, bytes] | None = None,
+    stage2: bool | None = None,
+    changes_out: dict[str, Any] | None = None,
+    mark_stage2_start_pending: bool = False,
 ) -> bool:
-    """Apply host files from the release ``current`` points to (P-4).
+    """Apply host files from the release ``current`` points to (P-4, S11-4).
 
     Called identically by ``install`` and ``rollback``: copies systemd units,
-    slices, udev rules, and tmpfiles entries from ``current`` into ``/etc``,
-    removes previously managed host files absent from that release, writes the
-    Recorder drop-in and owner-rendered tmpfiles entry, and reloads systemd,
-    udev, and ``systemd-tmpfiles --create`` (never ``udevadm trigger``).
+    slices, udev rules, tmpfiles entries, and (for Stage 2 releases) Stage 2
+    units, Caddyfile, Caddy/journald drop-ins, station user/data-root drop-ins,
+    and per-RAM-class worker drop-ins from ``current`` into ``/etc``, removes
+    previously managed host files absent from that release (plus stale Stage 1
+    home-path Recorder drop-ins), ensures data-root subdirectories as owner and
+    the fresh Stage 2 encryption key (0600 root:root, never overwriting), and
+    reloads systemd, udev, ``systemd-tmpfiles --create``, and ``systemd-journald``
+    when its drop-in changed (never ``udevadm trigger``).
 
     When ``dry_run=True``, ``release_id_override`` / ``source_files`` let
     ``install`` and ``rollback`` preview the exact target release's actions
@@ -1101,7 +3779,22 @@ def apply_host_files(
         current_id = release_id_override or _read_symlink_release(root, _CURRENT_REL)
         if current_id is None:
             raise InstallerError(EXIT_PRECONDITION, f"{root / _CURRENT_REL} symlink does not exist")
-        desired = _desired_host_files_from_mapping(source_files, env, owner)
+        if stage2 is None:
+            raw_mf = source_files.get("manifest.json")
+            if raw_mf is not None:
+                try:
+                    mf_doc = json.loads(raw_mf.decode("utf-8"))
+                    is_stage2 = isinstance(mf_doc, dict) and is_stage2_manifest(mf_doc)
+                except (UnicodeDecodeError, json.JSONDecodeError) as _exc:
+                    is_stage2 = False
+            else:
+                is_stage2 = False
+        else:
+            is_stage2 = stage2
+        mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
+        desired = _desired_host_files_from_mapping(
+            source_files, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
+        )
     else:
         current_id = (
             release_id_override
@@ -1113,32 +3806,74 @@ def apply_host_files(
         release_dir = root / _RELEASES_REL / current_id
         if not release_dir.is_dir():
             raise InstallerError(EXIT_ERROR, f"current release directory missing: {release_dir}")
-        desired = _desired_host_files(release_dir, env, owner)
-    prev_files, previous_reloads_pending = _load_managed_host_state(root)
+        is_stage2 = is_stage2_release_dir(release_dir) if stage2 is None else stage2
+        mem_total_mib = _read_host_mem_total_mib(root) if is_stage2 else None
+        desired = _desired_host_files(
+            release_dir, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
+        )
+
+    (
+        prev_files,
+        previous_reloads_pending,
+        previous_journald_pending,
+        preserved_before,
+    ) = _load_managed_host_state(root)
     previous_managed = set(prev_files)
     obsolete = sorted(previous_managed - set(desired))
+    updated_preserved: dict[str, dict[str, Any]] = dict(preserved_before)
 
-    # Ensure <data_root>/recorder exists as owner (never mkdir/chown by root; refuse symlinks).
+    # Ensure required data-root subdirectories exist as owner without altering existing ones (B3).
     data_root_dir = under_root(root, env.data_root)
-    recorder_dir = data_root_dir / "recorder"
-    try:
-        rec_st: os.stat_result | None = os.lstat(recorder_dir)
-    except FileNotFoundError:
-        rec_st = None
-    if rec_st is not None:
-        if stat.S_ISLNK(rec_st.st_mode):
-            raise InstallerError(EXIT_ERROR, f"refusing symlink '{recorder_dir}' below data root")
-        if not stat.S_ISDIR(rec_st.st_mode):
-            raise InstallerError(
-                EXIT_ERROR, f"refusing non-directory '{recorder_dir}' below data root"
-            )
-    else:
-        if actions is not None:
-            actions.append(f"mkdir {recorder_dir}")
-        if not dry_run:
-            _ensure_data_root_dir_as_owner(data_root_dir, ["recorder"], owner, mode=0o755)
+    for subdir in _extract_data_root_subdirs(desired, stage2=is_stage2, data_root=env.data_root):
+        target_dir = data_root_dir / subdir
+        try:
+            dir_st: os.stat_result | None = os.lstat(target_dir)
+        except FileNotFoundError:
+            dir_st = None
+        if dir_st is not None:
+            if stat.S_ISLNK(dir_st.st_mode):
+                raise InstallerError(EXIT_ERROR, f"refusing symlink '{target_dir}' below data root")
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise InstallerError(
+                    EXIT_ERROR, f"refusing non-directory '{target_dir}' below data root"
+                )
+        else:
+            if actions is not None:
+                actions.append(f"mkdir {target_dir}")
+            if not dry_run:
+                _ensure_data_root_dir_as_owner(data_root_dir, [subdir], owner, mode=0o755)
 
-    files_to_write: list[tuple[Path, bytes]] = []
+    # Root-service state dirs under a custom data root (e.g. network-helper/) MUST be
+    # root:root 0700 per ADR-0042 §2.4 — never created owned by the station user (M1).
+    for subdir in _extract_root_data_root_subdirs(desired, data_root=env.data_root):
+        target_dir = data_root_dir / subdir
+        try:
+            dir_st = os.lstat(target_dir)
+        except FileNotFoundError:
+            dir_st = None
+        if dir_st is not None:
+            if stat.S_ISLNK(dir_st.st_mode):
+                raise InstallerError(EXIT_ERROR, f"refusing symlink '{target_dir}' below data root")
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise InstallerError(
+                    EXIT_ERROR, f"refusing non-directory '{target_dir}' below data root"
+                )
+            if not dry_run:
+                _ensure_root_only_data_subdir(data_root_dir, subdir)
+        else:
+            if actions is not None:
+                actions.append(f"mkdir {target_dir} (mode 0700 root:root)")
+            if not dry_run:
+                _ensure_root_only_data_subdir(data_root_dir, subdir)
+
+    encryption_key_path: Path | None = None
+    encryption_key_created = False
+    if is_stage2:
+        encryption_key_path, encryption_key_created = _ensure_encryption_key(
+            root, dry_run=dry_run, actions=actions
+        )
+
+    files_to_write: list[tuple[str, Path, bytes]] = []
     for rel_path in sorted(desired):
         dest = root / rel_path
         content = desired[rel_path]
@@ -1150,73 +3885,168 @@ def apply_host_files(
             except OSError as _exc:
                 needs_write = True
         if needs_write:
-            files_to_write.append((dest, content))
+            files_to_write.append((rel_path, dest, content))
 
-    files_to_remove: list[Path] = []
+    files_to_remove: list[tuple[str, Path]] = []
+    files_to_restore: list[tuple[str, dict[str, Any]]] = []
     for rel_path in obsolete:
-        target = root / rel_path
-        if target.exists() or target.is_symlink():
-            files_to_remove.append(target)
+        if rel_path in updated_preserved:
+            files_to_restore.append((rel_path, updated_preserved[rel_path]))
+        else:
+            target = root / rel_path
+            if target.exists() or target.is_symlink():
+                files_to_remove.append((rel_path, target))
 
-    files_changed = bool(files_to_write or files_to_remove)
+    # On rollback to Stage 1, restore preserved files that Stage 2 removed without managing —
+    # EXCEPT preserved Stage 1 Recorder drop-ins that remain stale against the present
+    # station.env: keep those in preserved-host-files and report them in warnings (L1).
+    host_warnings: list[str] = []
+    if not is_stage2:
+        queued_restore = {rel for rel, _ in files_to_restore}
+        for rel_path in sorted(set(updated_preserved) - set(desired)):
+            if rel_path in queued_restore:
+                continue
+            entry = updated_preserved[rel_path]
+            if _is_preserved_stale_stage1_dropin(root, rel_path, entry, env):
+                warn = (
+                    f"kept preserved stale Stage 1 drop-in {rel_path} "
+                    f"(backup: {entry.get('backup')}) out of /etc because it conflicts "
+                    f"with current SILVASONIC_DATA_ROOT={env.data_root}"
+                )
+                host_warnings.append(warn)
+                if actions is not None:
+                    actions.append(f"warning: {warn}")
+                continue
+            files_to_restore.append((rel_path, entry))
+        files_to_restore.sort(key=lambda item: item[0])
+
+    # Preserve any unmanaged pre-existing file (e.g. prototype silvasonic-network-helper.service
+    # or Debian's /etc/caddy/Caddyfile) even when byte-identical to the shipped file (H1, L1, F3).
+    if is_stage2:
+        for rel_path in sorted(desired):
+            if rel_path not in previous_managed and rel_path not in updated_preserved:
+                snap = _preserve_pre_existing_host_file(
+                    root, rel_path, dry_run=dry_run, actions=actions
+                )
+                if snap is not None:
+                    updated_preserved[rel_path] = snap
+
+    stale_stage1_dropins: list[Path] = []
+    if is_stage2:
+        already_removing = {t for _, t in files_to_remove}
+        for stale in _find_stale_stage1_recorder_dropins(root, env):
+            if stale not in already_removing:
+                stale_rel = stale.relative_to(root).as_posix()
+                if stale_rel not in updated_preserved:
+                    snap = _preserve_pre_existing_host_file(
+                        root, stale_rel, dry_run=dry_run, actions=actions, allow_dropin=True
+                    )
+                    if snap is not None:
+                        updated_preserved[stale_rel] = snap
+                stale_stage1_dropins.append(stale)
+
+    obsolete_rels = [r for r, _ in files_to_remove] + [r for r, _ in files_to_restore]
+    journald_changed = any(_is_journald_host_rel(r) for r, _, _ in files_to_write) or any(
+        _is_journald_host_rel(r) for r in obsolete_rels
+    )
+    caddy_changed = any(_is_caddy_host_rel(r) for r, _, _ in files_to_write) or any(
+        _is_caddy_host_rel(r) for r in obsolete_rels
+    )
+
+    files_changed = bool(
+        files_to_write or files_to_remove or files_to_restore or stale_stage1_dropins
+    )
     need_reload = files_changed or previous_reloads_pending
+    need_journald_restart = journald_changed or previous_journald_pending
+    prev_start_pending = _is_stage2_start_pending(root) if is_stage2 else False
+    next_start_pending = (
+        bool(mark_stage2_start_pending or files_changed or prev_start_pending)
+        if is_stage2
+        else False
+    )
 
-    # Record the union of previously managed and desired files (plus reloads_pending) BEFORE
-    # the first write so any rollback, retry, or uninstall knows every host file written and
-    # re-runs pending systemd/udev/tmpfiles reloads after a partial or reload failure.
+    # Record the union of previously managed and desired files (plus reloads_pending and preserved
+    # originals) BEFORE the first write so any rollback, retry, or uninstall knows every host file
+    # written, restores any pre-existing foreign file, and re-runs pending reloads on retry.
+    # Stage 1 keeps its exact base keys and order (never writes stage2_start_pending, D2).
     state_path = root / _MANAGED_STATE_REL
     union_managed = sorted(previous_managed | set(desired))
-    pre_state_payload = (
-        json.dumps(
-            {
-                "release": current_id,
-                "files": union_managed,
-                "reloads_pending": need_reload,
-            },
-            indent=2,
-        )
-        + "\n"
-    ).encode("utf-8")
+    pre_state_obj: dict[str, Any] = {
+        "release": current_id,
+        "files": union_managed,
+        "reloads_pending": need_reload,
+    }
+    if need_journald_restart:
+        pre_state_obj["journald_reload_pending"] = True
+    if is_stage2:
+        pre_state_obj["stage2_start_pending"] = next_start_pending
+    if updated_preserved:
+        pre_state_obj["preserved"] = updated_preserved
+    pre_state_payload = (json.dumps(pre_state_obj, indent=2) + "\n").encode("utf-8")
     if not dry_run and (
         need_reload or not state_path.is_file() or state_path.read_bytes() != pre_state_payload
     ):
         _atomic_write_bytes(state_path, pre_state_payload, mode=0o644, uid=0, gid=0, root=root)
 
-    for dest, content in files_to_write:
+    for _rel_path, dest, content in files_to_write:
         if actions is not None:
             actions.append(f"write {dest}")
         if not dry_run:
             _atomic_write_bytes(dest, content, mode=0o644, uid=0, gid=0, root=root)
 
-    for target in files_to_remove:
+    for _rel_path, target in files_to_remove:
         if actions is not None:
             actions.append(f"remove {target}")
         if not dry_run:
             target.unlink()
 
-    # Remove empty drop-in directory if no drop-in is shipped.
-    dropin_dir = root / _DROPIN_DIR_REL
-    if _DROPIN_FILE_REL not in desired and dropin_dir.is_dir():
-        try:
-            if not any(dropin_dir.iterdir()):
+    restored_rels: set[str] = set()
+    final_preserved = dict(updated_preserved)
+    for rel_path, entry in files_to_restore:
+        if _restore_preserved_host_file(root, rel_path, entry, dry_run=dry_run, actions=actions):
+            restored_rels.add(rel_path)
+            final_preserved.pop(rel_path, None)
+        else:
+            target = root / rel_path
+            if rel_path in previous_managed and (target.exists() or target.is_symlink()):
                 if actions is not None:
-                    actions.append(f"rmdir {dropin_dir}")
+                    actions.append(f"remove {target}")
                 if not dry_run:
-                    dropin_dir.rmdir()
-        except OSError as _exc:
-            pass
+                    target.unlink()
+            final_preserved.pop(rel_path, None)
+    _cleanup_empty_preserved_dir(root, dry_run=dry_run)
 
-    state_payload = (
-        json.dumps(
-            {
-                "release": current_id,
-                "files": sorted(desired),
-                "reloads_pending": False,
-            },
-            indent=2,
-        )
-        + "\n"
-    ).encode("utf-8")
+    for stale in stale_stage1_dropins:
+        if actions is not None:
+            actions.append(f"remove stale Stage 1 drop-in {stale}")
+        if not dry_run:
+            stale.unlink()
+
+    # Remove empty drop-in directories whose managed drop-ins are no longer shipped.
+    desired_dropin_dirs = _managed_dropin_dirs(set(desired)) | _managed_dropin_dirs(restored_rels)
+    candidate_dropin_dirs = _managed_dropin_dirs(previous_managed) | {_DROPIN_DIR_REL}
+    for rel_dir in sorted(candidate_dropin_dirs - desired_dropin_dirs):
+        dropin_dir = root / rel_dir
+        if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+            try:
+                if not any(dropin_dir.iterdir()):
+                    if actions is not None:
+                        actions.append(f"rmdir {dropin_dir}")
+                    if not dry_run:
+                        dropin_dir.rmdir()
+            except OSError as _exc:
+                pass
+
+    final_state_obj: dict[str, Any] = {
+        "release": current_id,
+        "files": sorted(desired),
+        "reloads_pending": False,
+    }
+    if is_stage2:
+        final_state_obj["stage2_start_pending"] = next_start_pending
+    if final_preserved:
+        final_state_obj["preserved"] = final_preserved
+    state_payload = (json.dumps(final_state_obj, indent=2) + "\n").encode("utf-8")
     tmpfiles_entries = sorted(rel for rel in desired if rel.startswith("etc/tmpfiles.d/"))
     if need_reload:
         if actions is not None:
@@ -1224,12 +4054,25 @@ def apply_host_files(
             actions.append("run udevadm control --reload")
             for rel in tmpfiles_entries:
                 actions.append(f"run systemd-tmpfiles --create {root / rel}")
+            if need_journald_restart:
+                actions.append("run systemctl restart systemd-journald")
 
         if not dry_run:
             _run_tool(["systemctl", "daemon-reload"])
             _run_tool(["udevadm", "control", "--reload"])
             for rel in tmpfiles_entries:
                 _run_tool(["systemd-tmpfiles", "--create", str(root / rel)])
+            if need_journald_restart:
+                _run_tool(["systemctl", "restart", "systemd-journald"])
+
+    caddy_removed_or_restored = any(_is_caddy_host_rel(r) for r in obsolete_rels)
+    if not is_stage2 and caddy_removed_or_restored:
+        _reconcile_caddy_after_removal(
+            caddy_touched=True,
+            caddyfile_restored="etc/caddy/Caddyfile" in restored_rels,
+            dry_run=dry_run,
+            actions=actions,
+        )
 
     if not state_path.is_file() or state_path.read_bytes() != state_payload:
         if actions is not None:
@@ -1237,40 +4080,90 @@ def apply_host_files(
         if not dry_run:
             _atomic_write_bytes(state_path, state_payload, mode=0o644, uid=0, gid=0, root=root)
 
+    if changes_out is not None:
+        changes_out["files_changed"] = files_changed
+        changes_out["caddy_changed"] = caddy_changed
+        changes_out["caddyfile_restored"] = "etc/caddy/Caddyfile" in restored_rels
+        changes_out["restored_host_files"] = sorted(restored_rels)
+        changes_out["journald_changed"] = journald_changed
+        changes_out["stage2"] = is_stage2
+        changes_out["mem_total_mib"] = mem_total_mib
+        if encryption_key_path is not None:
+            changes_out["encryption_key_path"] = str(encryption_key_path)
+            changes_out["encryption_key_created"] = encryption_key_created
+        if host_warnings:
+            changes_out["warnings"] = host_warnings
+
     return need_reload
 
 
-def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = None) -> list[str]:
-    """Remove every tracked host file outside ``/opt`` (used by fresh-install cleanup)."""
-    managed = _load_managed_host_files(root)
+def _remove_all_managed_host_files(
+    root: Path,
+    *,
+    actions: list[str] | None = None,
+    restored_out: list[str] | None = None,
+) -> list[str]:
+    """Remove every tracked host file outside ``/opt`` (restoring preserved originals)."""
+    managed, _, _, preserved = _load_managed_host_state(root)
+    managed_set = set(managed)
     removed: list[str] = []
-    for rel in sorted(managed):
+    restored: list[str] = []
+    journald_removed = False
+    for rel in sorted(managed_set | set(preserved)):
+        if rel in preserved and _restore_preserved_host_file(
+            root, rel, preserved[rel], dry_run=False, actions=actions
+        ):
+            restored.append(rel)
+            if _is_journald_host_rel(rel):
+                journald_removed = True
+            continue
+        if rel not in managed_set:
+            continue
         target = root / rel
         if target.exists() or target.is_symlink():
             if actions is not None:
                 actions.append(f"remove {target}")
             removed.append(rel)
+            if _is_journald_host_rel(rel):
+                journald_removed = True
             with contextlib.suppress(OSError):
                 target.unlink()
-    dropin_dir = root / _DROPIN_DIR_REL
-    if dropin_dir.is_dir():
-        with contextlib.suppress(OSError):
-            if not any(dropin_dir.iterdir()):
-                if actions is not None:
-                    actions.append(f"rmdir {dropin_dir}")
-                dropin_dir.rmdir()
+    _cleanup_empty_preserved_dir(root, dry_run=False)
+    for rel_dir in sorted(_managed_dropin_dirs(set(managed)) | {_DROPIN_DIR_REL}):
+        dropin_dir = root / rel_dir
+        if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+            with contextlib.suppress(OSError):
+                if not any(dropin_dir.iterdir()):
+                    if actions is not None:
+                        actions.append(f"rmdir {dropin_dir}")
+                    dropin_dir.rmdir()
     state_path = root / _MANAGED_STATE_REL
     if state_path.exists() or state_path.is_symlink():
         if actions is not None:
             actions.append(f"remove {state_path}")
         with contextlib.suppress(OSError):
             state_path.unlink()
-    if removed:
+    if removed or restored:
         if actions is not None:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
+            if journald_removed:
+                actions.append("run systemctl restart systemd-journald")
         _run_tool(["systemctl", "daemon-reload"], check=False)
         _run_tool(["udevadm", "control", "--reload"], check=False)
+        if journald_removed:
+            _run_tool(["systemctl", "restart", "systemd-journald"], check=False)
+    caddy_touched = any(_is_caddy_host_rel(rel) for rel in removed) or any(
+        _is_caddy_host_rel(rel) for rel in restored
+    )
+    _reconcile_caddy_after_removal(
+        caddy_touched=caddy_touched,
+        caddyfile_restored="etc/caddy/Caddyfile" in restored,
+        dry_run=False,
+        actions=actions,
+    )
+    if restored_out is not None:
+        restored_out.extend(restored)
     return removed
 
 
@@ -1579,6 +4472,1149 @@ def _restart_recorders_rolling(
     return attempted, None
 
 
+def _is_top_level_systemd_unit(rel_path: str) -> bool:
+    """Return True iff ``rel_path`` is a direct unit file under ``etc/systemd/system/``."""
+    prefix = "etc/systemd/system/"
+    if not rel_path.startswith(prefix) or rel_path.endswith(".conf"):
+        return False
+    return "/" not in rel_path[len(prefix) :]
+
+
+_SQLITE_USER_VERSION_HELPER = """
+import json, os, sqlite3, stat, sys, urllib.parse
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_path = req["db_path"]
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"database path is not a regular file: {db_path}")
+    wal_path = db_path + "-wal"
+    has_nonempty_wal = False
+    try:
+        wst = os.lstat(wal_path)
+        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
+    except OSError:
+        has_nonempty_wal = False
+    query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(row[0]) if row is not None else 0
+    finally:
+        conn.close()
+    print(json.dumps({"user_version": version}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+_DB_UNLINK_BACKUPS_HELPER = """
+import json, os, stat, sys
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_dir = req["db_dir"]
+    names = req["names"]
+    dir_fd = os.open(db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    removed = []
+    try:
+        for name in names:
+            if not name or "/" in name or "\\x00" in name or name in (".", ".."):
+                raise ValueError(f"invalid backup filename: {name!r}")
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"refusing non-regular backup file: {name}")
+            os.unlink(name, dir_fd=dir_fd)
+            removed.append(os.path.join(db_dir, name))
+    finally:
+        os.close(dir_fd)
+    print(json.dumps({"removed": removed}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+_DB_RESTORE_HELPER = """
+import contextlib, datetime as dt, json, os, secrets, stat, sys
+
+_CHUNK = 1024 * 1024
+
+def _exists_in_dir(name, dir_fd):
+    try:
+        os.lstat(name, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return False
+
+def _allocate_set_aside(db_name, dir_fd):
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = f"{db_name}.rollback-{stamp}"
+    candidate = base
+    counter = 1
+    while (
+        _exists_in_dir(candidate, dir_fd)
+        or _exists_in_dir(candidate + "-wal", dir_fd)
+        or _exists_in_dir(candidate + "-shm", dir_fd)
+    ):
+        candidate = f"{base}-{counter}"
+        counter += 1
+    return candidate
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_dir = req["db_dir"]
+    db_name = req["db_name"]
+    backup_name = req["backup_name"]
+    for label, val in (("db_name", db_name), ("backup_name", backup_name)):
+        if not val or "/" in val or "\\x00" in val or val in (".", ".."):
+            raise ValueError(f"invalid {label}: {val!r}")
+
+    dir_fd = os.open(db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    tmp_name = f".{db_name}.restore.{os.getpid()}.{secrets.token_hex(4)}"
+    replaced = False
+    try:
+        orig_gid = None
+        orig_mode = 0o644
+        if _exists_in_dir(db_name, dir_fd):
+            st_db_pre = os.lstat(db_name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st_db_pre.st_mode) or not stat.S_ISREG(st_db_pre.st_mode):
+                raise RuntimeError(f"refusing non-regular database file: {db_name}")
+            orig_gid = st_db_pre.st_gid
+            orig_mode = st_db_pre.st_mode & 0o777
+
+        group_preserved = True
+        b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            b_st = os.fstat(b_fd)
+            if not stat.S_ISREG(b_st.st_mode):
+                raise RuntimeError(f"backup is not a regular file: {backup_name}")
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                orig_mode & 0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                with os.fdopen(b_fd, "rb") as src_fh, os.fdopen(tmp_fd, "wb") as dst_fh:
+                    b_fd = -1
+                    tmp_fd = -1
+                    while True:
+                        chunk = src_fh.read(_CHUNK)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+                    if orig_gid is not None and os.fstat(dst_fh.fileno()).st_gid != orig_gid:
+                        try:
+                            os.fchown(dst_fh.fileno(), -1, orig_gid)
+                        except PermissionError:
+                            group_preserved = False
+                    os.fchmod(dst_fh.fileno(), orig_mode)
+                    os.fsync(dst_fh.fileno())
+            finally:
+                if tmp_fd >= 0:
+                    os.close(tmp_fd)
+        finally:
+            if b_fd >= 0:
+                os.close(b_fd)
+
+        set_aside_name = _allocate_set_aside(db_name, dir_fd)
+        if _exists_in_dir(db_name, dir_fd):
+            st_db = os.lstat(db_name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st_db.st_mode) or not stat.S_ISREG(st_db.st_mode):
+                raise RuntimeError(f"refusing non-regular database file: {db_name}")
+            os.rename(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+        set_aside_wal = None
+        set_aside_shm = None
+        for suffix in ("-wal", "-shm"):
+            side = db_name + suffix
+            if _exists_in_dir(side, dir_fd):
+                st_side = os.lstat(side, dir_fd=dir_fd)
+                if stat.S_ISLNK(st_side.st_mode) or not stat.S_ISREG(st_side.st_mode):
+                    raise RuntimeError(f"refusing non-regular SQLite sidecar: {side}")
+                target_side = set_aside_name + suffix
+                os.rename(side, target_side, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                if suffix == "-wal":
+                    set_aside_wal = os.path.join(db_dir, target_side)
+                else:
+                    set_aside_shm = os.path.join(db_dir, target_side)
+
+        os.replace(tmp_name, db_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+
+        print(
+            json.dumps(
+                {
+                    "set_aside_path": os.path.join(db_dir, set_aside_name),
+                    "set_aside_wal_path": set_aside_wal,
+                    "set_aside_shm_path": set_aside_shm,
+                    "restored_from": os.path.join(db_dir, backup_name),
+                    "orig_gid": orig_gid,
+                    "orig_mode": orig_mode,
+                    "group_preserved": group_preserved,
+                }
+            )
+        )
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+        os.close(dir_fd)
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+
+def _resolve_db_owner(db_path: Path, fallback_owner: OwnerInfo) -> OwnerInfo:
+    """Resolve the non-root owner of ``db_path`` from ``lstat().st_uid`` (S11-3)."""
+    try:
+        st = os.lstat(db_path)
+    except OSError as exc:
+        raise InstallerError(EXIT_ERROR, f"cannot stat database file {db_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise InstallerError(
+            EXIT_PRECONDITION, f"refusing symlink or non-regular database file: {db_path}"
+        )
+    if st.st_uid == 0:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"database file {db_path} is owned by root (uid 0); refusing to operate as root",
+        )
+    try:
+        user_name = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        user_name = fallback_owner.user
+    if user_name == "root":
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"database file {db_path} resolves to user 'root'; refusing",
+        )
+    try:
+        group_name = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        group_name = fallback_owner.group
+    return OwnerInfo(uid=st.st_uid, gid=st.st_gid, user=user_name, group=group_name)
+
+
+def _read_sqlite_user_version(db_path: Path, db_owner: OwnerInfo) -> int:
+    """Read ``PRAGMA user_version`` strictly via ``runuser -u <db_owner>`` (never as root)."""
+    payload = json.dumps({"db_path": str(db_path)})
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _SQLITE_USER_VERSION_HELPER,
+        ],
+        check=False,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=30.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"failed to read PRAGMA user_version of {db_path} as {db_owner.user}: {detail}",
+        )
+    try:
+        doc = json.loads(proc.stdout.strip())
+        version = doc["user_version"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"malformed PRAGMA user_version output for {db_path}: {proc.stdout!r}",
+        ) from exc
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise InstallerError(EXIT_ERROR, f"invalid PRAGMA user_version {version!r} for {db_path}")
+    return version
+
+
+def _parse_migrate_events(stdout: str) -> dict[str, Any]:
+    """Extract backup path and version fields from ``silvasonic.core.database.migrate`` JSONL."""
+    info: dict[str, Any] = {}
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as _exc:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        event = rec.get("event")
+        if event == "migrate.backup_written" and isinstance(rec.get("backup"), str):
+            info["backup_path"] = rec["backup"]
+        elif event == "migrate.migrated":
+            if isinstance(rec.get("backup"), str):
+                info["backup_path"] = rec["backup"]
+            if isinstance(rec.get("before"), int):
+                info["before"] = rec["before"]
+            if isinstance(rec.get("version"), int):
+                info["after"] = rec["version"]
+            info["event"] = event
+        elif isinstance(event, str):
+            info.setdefault("event", event)
+    return info
+
+
+def _backup_sort_key(db_name: str, path: Path) -> tuple[int, str, int, int, str]:
+    """Sort ``<db>.pre-migration-*`` newest-first (timestamp, collision counter, mtime, name)."""
+    prefix = f"{db_name}{_DB_PRE_MIGRATION_SUFFIX}"
+    suffix = path.name[len(prefix) :]
+    try:
+        mtime_ns = os.lstat(path).st_mtime_ns
+    except OSError as _exc:
+        mtime_ns = 0
+    match = _DB_PRE_MIGRATION_STAMP_RE.match(suffix)
+    if match is not None:
+        stamp = match.group(1)
+        seq = int(match.group(2)) if match.group(2) is not None else 0
+        return (1, stamp, seq, mtime_ns, path.name)
+    return (0, "", 0, mtime_ns, path.name)
+
+
+def _list_pre_migration_backups(db_path: Path) -> list[Path]:
+    """Return regular ``<db>.pre-migration-*`` backups (excluding ``.partial``), newest first."""
+    prefix = f"{db_path.name}{_DB_PRE_MIGRATION_SUFFIX}"
+    candidates: list[Path] = []
+    if not db_path.parent.is_dir():
+        return candidates
+    for entry in db_path.parent.iterdir():
+        name = entry.name
+        if not name.startswith(prefix) or name.endswith(".partial"):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError as _exc:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        candidates.append(entry)
+    candidates.sort(key=lambda p: _backup_sort_key(db_path.name, p), reverse=True)
+    return candidates
+
+
+def _prune_db_backups(
+    db_path: Path,
+    db_owner: OwnerInfo,
+    *,
+    keep: int = _DB_BACKUP_KEEP_COUNT,
+    protected_backup: Path | None = None,
+    actions: list[str],
+) -> list[str]:
+    """Keep the newest ``keep`` pre-migration backups and unlink older ones as ``db_owner``."""
+    backups = _list_pre_migration_backups(db_path)
+    if len(backups) <= keep:
+        return []
+
+    kept_names: list[str] = []
+    if protected_backup is not None and protected_backup.parent == db_path.parent:
+        for bp in backups:
+            if bp.name == protected_backup.name:
+                kept_names.append(bp.name)
+                break
+    for bp in backups:
+        if len(kept_names) >= keep:
+            break
+        if bp.name not in kept_names:
+            kept_names.append(bp.name)
+    kept_set = set(kept_names)
+
+    to_delete = [bp for bp in backups if bp.name not in kept_set]
+    if not to_delete:
+        return []
+
+    for bp in to_delete:
+        actions.append(f"prune old DB backup {bp}")
+
+    payload = json.dumps({"db_dir": str(db_path.parent), "names": [bp.name for bp in to_delete]})
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _DB_UNLINK_BACKUPS_HELPER,
+        ],
+        check=False,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=30.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"failed to prune old DB backups in {db_path.parent} as {db_owner.user}: {detail}",
+        )
+    try:
+        removed_raw = json.loads(proc.stdout.strip()).get("removed", [])
+        return [str(p) for p in removed_raw]
+    except (json.JSONDecodeError, TypeError) as _exc:
+        return [str(bp) for bp in to_delete]
+
+
+def _load_last_migration_record(root: Path) -> dict[str, Any] | None:
+    path = root / _LAST_MIGRATION_REL
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _save_last_migration_record(root: Path, record: dict[str, Any]) -> None:
+    payload = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(root / _LAST_MIGRATION_REL, payload, mode=0o644, uid=0, gid=0, root=root)
+
+
+def _mark_migration_record_completed(root: Path, record: dict[str, Any]) -> None:
+    """Mark a migration record completed once the installing run passed all checks (D4)."""
+    completed = {
+        **record,
+        "completed": True,
+        "completed_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+    }
+    _save_last_migration_record(root, completed)
+
+
+def _mark_matching_migration_record_completed(root: Path, release_id: str) -> None:
+    """Mark an incomplete on-disk record for ``release_id`` completed after convergence (D4/D5)."""
+    record = _load_last_migration_record(root)
+    if (
+        record is not None
+        and record.get("to_release") == release_id
+        and record.get("completed") is not True
+    ):
+        _mark_migration_record_completed(root, record)
+
+
+def _clear_last_migration_record(root: Path) -> None:
+    path = root / _LAST_MIGRATION_REL
+    if path.exists() or path.is_symlink():
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
+    mf = release_dir / "manifest.json"
+    if not mf.is_file() or mf.is_symlink():
+        return None
+    try:
+        doc = json.loads(mf.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+_DB_MIGRATE_TIMEOUT_S = 900.0  # 600s migrate.py lock wait + 300s backup/migration headroom (L3)
+
+
+def _run_pre_switch_db_migration(
+    root: Path,
+    env: StationEnv,
+    release_dir: Path,
+    release_id: str,
+    current_before: str | None,
+    db_path: Path,
+    fallback_owner: OwnerInfo,
+    min_schema_version: int,
+    *,
+    dry_run: bool,
+    actions: list[str],
+    warnings: list[str],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Run pre-switch DB migration strictly as ``db_owner`` and prune backups > 3 (S11-3, F3)."""
+    if not db_path.exists() and not db_path.is_symlink():
+        return None, []
+
+    db_owner = _resolve_db_owner(db_path, fallback_owner)
+    if dry_run:
+        actions.append(f"read PRAGMA user_version of {db_path} as {db_owner.user}")
+        actions.append(f"run pre-switch database migration for {release_id} as {db_owner.user}")
+        return None, []
+
+    pre_version = _read_sqlite_user_version(db_path, db_owner)
+    actions.append(f"read PRAGMA user_version of {db_path} as {db_owner.user} -> {pre_version}")
+
+    venv_python = release_dir / "venv" / "bin" / "python"
+    if not venv_python.is_file():
+        raise InstallerError(EXIT_VERIFICATION, f"release venv python missing at {venv_python}")
+
+    actions.append(f"run pre-switch database migration for {release_id} as {db_owner.user}")
+    try:
+        proc = _run_tool(
+            [
+                "runuser",
+                "-u",
+                db_owner.user,
+                "--",
+                str(venv_python),
+                "-I",
+                "-B",
+                "-m",
+                "silvasonic.core.database.migrate",
+                "--database",
+                str(db_path),
+            ],
+            check=False,
+            env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+            timeout=_DB_MIGRATE_TIMEOUT_S,
+        )
+    except InstallerError as exc:
+        if "timed out" in str(exc).lower():
+            raise InstallerError(
+                EXIT_ERROR,
+                f"pre-switch database migration timed out for {release_id} after "
+                f"{_DB_MIGRATE_TIMEOUT_S:g}s: {exc}",
+            ) from exc
+        raise
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"pre-switch database migration failed for {release_id} (exit {proc.returncode}): "
+            f"{detail}",
+        )
+
+    events = _parse_migrate_events(proc.stdout)
+    raw_backup = events.get("backup_path")
+    backup_path_str = raw_backup if isinstance(raw_backup, str) and raw_backup else None
+    post_version = _read_sqlite_user_version(db_path, db_owner)
+    actions.append(f"verify PRAGMA user_version of {db_path} as {db_owner.user} -> {post_version}")
+
+    # Persist migration record IMMEDIATELY after migration succeeds, before pruning or later checks,
+    # even if backup_path could not be parsed (Chief F1, F3).
+    record: dict[str, Any] | None = None
+    if post_version > pre_version:
+        record = {
+            "from_release": current_before,
+            "to_release": release_id,
+            "database": str(db_path),
+            "pre_version": pre_version,
+            "post_version": post_version,
+            "backup_path": backup_path_str,
+            "recorded_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+            "completed": False,
+        }
+        _save_last_migration_record(root, record)
+
+    if post_version < min_schema_version:
+        msg = (
+            f"database schema version after migration is {post_version}, "
+            f"below manifest min_schema_version {min_schema_version}"
+        )
+        if record is not None:
+            # D1 / Chief F3: schema moved ahead of the existing release -> restore DB!
+            cur_dir = (root / _RELEASES_REL / current_before) if current_before else None
+            cur_is_stage2 = cur_dir is not None and is_stage2_release_dir(cur_dir)
+            cur_mf = _read_release_manifest_dict(cur_dir) if cur_dir is not None else None
+            managed_now = set(_load_managed_host_files(root))
+            managed_has_target = "etc/systemd/system/silvasonic.target" in managed_now
+            try:
+                db_rb = _maybe_rollback_database(
+                    root,
+                    env,
+                    fallback_owner,
+                    cur_id=release_id,
+                    prev_id=current_before,
+                    prev_manifest=cur_mf,
+                    target_already_stopped=False,
+                    managed_has_target=managed_has_target or cur_is_stage2,
+                    dry_run=False,
+                    actions=actions,
+                    migration_record=record,
+                    allow_disk_record=False,
+                )
+            except Exception as db_exc:
+                if managed_has_target or cur_is_stage2:
+                    actions.append("run systemctl stop silvasonic.target")
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                raise InstallerError(
+                    EXIT_ROLLBACK,
+                    msg,
+                    extra={
+                        "release_id": release_id,
+                        "rolled_back": True,
+                        "database_restored": False,
+                        "database_rollback_error": str(db_exc),
+                        "stage2_services_started": False,
+                        "actions": actions,
+                    },
+                ) from db_exc
+            stage2_started = False
+            stage2_restart_err: str | None = None
+            if cur_is_stage2:
+                try:
+                    _restart_stage2_services(
+                        restart_caddy=False,
+                        dry_run=False,
+                        actions=actions,
+                    )
+                    stage2_started = True
+                except Exception as s2_exc:
+                    stage2_restart_err = str(s2_exc)
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                msg,
+                extra={
+                    "release_id": release_id,
+                    "rolled_back": True,
+                    "database_restored": True,
+                    "database_rollback": db_rb,
+                    "stage2_services_started": stage2_started,
+                    **({"rollback_error": stage2_restart_err} if stage2_restart_err else {}),
+                    "actions": actions,
+                },
+            )
+        raise InstallerError(EXIT_ERROR, msg)
+
+    pruned: list[str] = []
+    if backup_path_str is not None:
+        try:
+            pruned = _prune_db_backups(
+                db_path,
+                db_owner,
+                keep=_DB_BACKUP_KEEP_COUNT,
+                protected_backup=Path(backup_path_str),
+                actions=actions,
+            )
+        except Exception as prune_exc:
+            warn = f"database backup pruning failed: {prune_exc}"
+            warnings.append(warn)
+            actions.append(f"warning: {warn}")
+
+    return record, pruned
+
+
+def _restore_db_from_backup_non_destructive(
+    db_path: Path,
+    backup_path: Path,
+    db_owner: OwnerInfo,
+    *,
+    actions: list[str],
+) -> dict[str, Any]:
+    """Set ``silvasonic.db`` (plus ``-wal``/``-shm``) aside and restore ``backup_path``."""
+    if backup_path.parent != db_path.parent:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"refusing DB backup outside database directory: {backup_path}",
+        )
+    actions.append(f"set aside {db_path} and restore backup {backup_path} as {db_owner.user}")
+    payload = json.dumps(
+        {
+            "db_dir": str(db_path.parent),
+            "db_name": db_path.name,
+            "backup_name": backup_path.name,
+        }
+    )
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _DB_RESTORE_HELPER,
+        ],
+        check=False,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=120.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"non-destructive DB restore failed for {db_path} as {db_owner.user}: {detail}",
+        )
+    try:
+        out: dict[str, Any] = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise InstallerError(
+            EXIT_ERROR, f"malformed DB restore helper output: {proc.stdout!r}"
+        ) from exc
+    # If db_owner was not in orig_gid's supplementary groups, finish restoring group as root (L2).
+    if (
+        out.get("group_preserved") is False
+        and isinstance(out.get("orig_gid"), int)
+        and not isinstance(out.get("orig_gid"), bool)
+        and os.geteuid() == 0
+    ):
+        orig_gid_root: int = out["orig_gid"]
+        raw_mode = out.get("orig_mode")
+        orig_mode_root = (
+            raw_mode & 0o777
+            if isinstance(raw_mode, int) and not isinstance(raw_mode, bool)
+            else 0o644
+        )
+        rfd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            rst = os.fstat(rfd)
+            if not stat.S_ISREG(rst.st_mode) or rst.st_uid != db_owner.uid:
+                raise InstallerError(
+                    EXIT_ERROR,
+                    f"restored database {db_path} changed type or owner before group restore",
+                )
+            os.fchown(rfd, db_owner.uid, orig_gid_root)
+            os.fchmod(rfd, orig_mode_root)
+        finally:
+            os.close(rfd)
+    return out
+
+
+def _select_rollback_backup(
+    db_path: Path,
+    db_owner: OwnerInfo,
+    *,
+    target_max_version: int,
+    recorded_backup_path: str | None,
+) -> Path | None:
+    """Validate the recorded pre-migration backup for restoring ``<= target_max_version`` (F6).
+
+    Refuses to silently substitute an unrecorded older ``.pre-migration-*`` backup when the
+    recorded backup for the release transition is missing or incompatible.
+    """
+    if not recorded_backup_path:
+        return None
+    rec_p = Path(recorded_backup_path)
+    if rec_p.parent != db_path.parent or not rec_p.is_file() or rec_p.is_symlink():
+        return None
+    try:
+        ver = _read_sqlite_user_version(rec_p, db_owner)
+    except InstallerError:
+        return None
+    if ver <= target_max_version:
+        return rec_p
+    return None
+
+
+def _format_backup_timestamp(
+    backup_path: Path | None,
+    record: dict[str, Any] | None = None,
+) -> str | None:
+    """Return an ISO-8601 UTC timestamp string for a pre-migration backup (D5)."""
+    if backup_path is not None and _DB_PRE_MIGRATION_SUFFIX in backup_path.name:
+        suffix = backup_path.name.split(_DB_PRE_MIGRATION_SUFFIX, 1)[1]
+        match = _DB_PRE_MIGRATION_STAMP_RE.match(suffix)
+        if match is not None:
+            try:
+                parsed = dt.datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                    tzinfo=dt.UTC
+                )
+                return parsed.isoformat().replace("+00:00", "Z")
+            except ValueError:
+                pass
+    if record is not None:
+        rec_at = record.get("recorded_at")
+        if isinstance(rec_at, str) and rec_at.strip():
+            return rec_at.strip()
+    if backup_path is not None:
+        try:
+            st = os.lstat(backup_path)
+            if stat.S_ISREG(st.st_mode):
+                return (
+                    dt.datetime.fromtimestamp(st.st_mtime, dt.UTC)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+        except OSError:
+            pass
+    return None
+
+
+def _find_matching_migration_record(
+    root: Path,
+    db_path: Path,
+    cur_id: str | None,
+    prev_id: str | None,
+) -> dict[str, Any] | None:
+    """Load persisted ``last-migration.json`` if it matches ``(db_path, prev_id -> cur_id)``."""
+    persisted = _load_last_migration_record(root)
+    if (
+        persisted is not None
+        and persisted.get("database") == str(db_path)
+        and (cur_id is None or persisted.get("to_release") == cur_id)
+        and (prev_id is None or persisted.get("from_release") in (prev_id, None))
+    ):
+        return persisted
+    return None
+
+
+def _preflight_explicit_rollback_db_choice(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    db_mode: str,
+    dry_run: bool,
+) -> None:
+    """Enforce D5 before any mutation on explicit ``rollback``.
+
+    - Rollback to a Stage 1 release needs neither flag and never restores the DB.
+    - Rollback to a Stage 2 release whose schema is below the live DB's schema:
+      - If the matching migration record is explicitly not completed (``completed is False``),
+        runs D1 without requiring a flag.
+      - If the record is completed (or missing) and neither ``--restore-database`` nor
+        ``--keep-database`` was passed, refuses before any change (exit 3), naming the
+        backup, its date, and both flags.
+    """
+    prev_id = _read_symlink_release(root, _PREVIOUS_REL)
+    if prev_id is None:
+        raise InstallerError(EXIT_PRECONDITION, "no previous release recorded for rollback")
+    prev_dir = root / _RELEASES_REL / prev_id
+    if not prev_dir.is_dir():
+        raise InstallerError(EXIT_PRECONDITION, f"previous release directory missing: {prev_dir}")
+
+    prev_is_stage2 = is_stage2_release_dir(prev_dir)
+    if not prev_is_stage2:
+        if db_mode == "restore":
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"cannot use --restore-database when rolling back to Stage 1 release {prev_id}: "
+                "a native Stage 1 release only manages the Recorder (no database access) and "
+                "rollback to Stage 1 never restores the database; restore a pre-migration "
+                "backup manually if returning to the container stack",
+            )
+        return
+
+    if db_mode in ("restore", "keep"):
+        return
+
+    db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+    if not db_path.exists() and not db_path.is_symlink():
+        return
+
+    cur_id = _read_symlink_release(root, _CURRENT_REL)
+    persisted = _find_matching_migration_record(root, db_path, cur_id, prev_id)
+    if persisted is not None and persisted.get("completed") is False:
+        return
+
+    prev_manifest = _read_release_manifest_dict(prev_dir)
+    prev_min_raw = prev_manifest.get("min_schema_version") if prev_manifest is not None else None
+    prev_min_schema = (
+        prev_min_raw
+        if isinstance(prev_min_raw, int) and not isinstance(prev_min_raw, bool)
+        else None
+    )
+
+    if dry_run:
+        target_max_ver: int | None = None
+        cur_db_ver: int | None = None
+        if persisted is not None and int(persisted.get("post_version", 0)) > int(
+            persisted.get("pre_version", 0)
+        ):
+            cur_db_ver = int(persisted["post_version"])
+            target_max_ver = int(persisted["pre_version"])
+        elif prev_min_schema is not None:
+            db_owner = _resolve_db_owner(db_path, owner)
+            cur_db_ver = _read_sqlite_user_version(db_path, db_owner)
+            if cur_db_ver > prev_min_schema:
+                target_max_ver = prev_min_schema
+    else:
+        db_owner = _resolve_db_owner(db_path, owner)
+        cur_db_ver = _read_sqlite_user_version(db_path, db_owner)
+        target_max_ver = None
+        if prev_min_schema is not None and cur_db_ver > prev_min_schema:
+            target_max_ver = prev_min_schema
+        elif persisted is not None and cur_db_ver > int(persisted.get("pre_version", cur_db_ver)):
+            target_max_ver = int(persisted["pre_version"])
+
+    if target_max_ver is None:
+        return
+
+    recorded_bp = (
+        str(persisted["backup_path"])
+        if persisted is not None and isinstance(persisted.get("backup_path"), str)
+        else None
+    )
+    backup_ts = _format_backup_timestamp(Path(recorded_bp) if recorded_bp else None, persisted)
+    state_desc = (
+        "the migration record is already completed"
+        if persisted is not None
+        else "no incomplete migration record exists"
+    )
+    backup_desc = (
+        f"pre-migration backup {recorded_bp} (date: {backup_ts or 'unknown'})"
+        if recorded_bp
+        else f"no recorded pre-migration backup (date: {backup_ts or 'unknown'})"
+    )
+    raise InstallerError(
+        EXIT_PRECONDITION,
+        f"database schema version {cur_db_ver} is newer than target release {prev_id} "
+        f"(max schema {target_max_ver}) and {state_desc}; {backup_desc}. "
+        "Re-run rollback with --restore-database (sets live database aside and "
+        "restores the backup) or --keep-database (rolls back code and Recorders "
+        "only, leaving target Stage 2 services stopped)",
+        extra={
+            "current_schema_version": cur_db_ver,
+            "target_schema_version": target_max_ver,
+            "backup_path": recorded_bp,
+            "backup_timestamp": backup_ts,
+            "requires_choice": True,
+        },
+    )
+
+
+def _plan_database_rollback(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    cur_id: str | None,
+    prev_id: str | None,
+    prev_manifest: dict[str, Any] | None,
+    dry_run: bool,
+    migration_record: dict[str, Any] | None = None,
+    allow_disk_record: bool = True,
+) -> dict[str, Any]:
+    """Read-only check deciding whether DB rollback is needed and validating its backup.
+
+    Called during step (c) of ``_execute_rollback`` via ``_maybe_rollback_database`` after
+    code and Recorder rollback (D1), strictly validating the recorded pre-migration backup.
+    When ``allow_disk_record=False`` (automatic install rollbacks under D4), uses ONLY the
+    in-memory ``migration_record`` created by this process and never reads disk records.
+    """
+    db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+    if not db_path.exists() and not db_path.is_symlink():
+        return {"needed": False}
+
+    effective_mig = migration_record
+    if effective_mig is None and not allow_disk_record:
+        return {"needed": False}
+    if effective_mig is None and allow_disk_record:
+        effective_mig = _find_matching_migration_record(root, db_path, cur_id, prev_id)
+
+    prev_min_raw = prev_manifest.get("min_schema_version") if prev_manifest is not None else None
+    prev_min_schema = (
+        prev_min_raw
+        if isinstance(prev_min_raw, int) and not isinstance(prev_min_raw, bool)
+        else None
+    )
+
+    if dry_run:
+        if effective_mig is not None and int(effective_mig.get("post_version", 0)) > int(
+            effective_mig.get("pre_version", 0)
+        ):
+            return {
+                "needed": False,
+                "planned": True,
+                "db_path": db_path,
+                "backup_path": effective_mig.get("backup_path"),
+            }
+        return {"needed": False}
+
+    db_owner = _resolve_db_owner(db_path, owner)
+    cur_db_ver = _read_sqlite_user_version(db_path, db_owner)
+
+    target_max_ver: int | None = None
+    if prev_min_schema is not None and cur_db_ver > prev_min_schema:
+        target_max_ver = prev_min_schema
+    elif effective_mig is not None and cur_db_ver > int(
+        effective_mig.get("pre_version", cur_db_ver)
+    ):
+        target_max_ver = int(effective_mig["pre_version"])
+
+    if target_max_ver is None:
+        return {"needed": False, "version": cur_db_ver}
+
+    recorded_bp = (
+        str(effective_mig["backup_path"])
+        if effective_mig is not None and isinstance(effective_mig.get("backup_path"), str)
+        else None
+    )
+    backup_path = _select_rollback_backup(
+        db_path,
+        db_owner,
+        target_max_version=target_max_ver,
+        recorded_backup_path=recorded_bp,
+    )
+    if backup_path is None:
+        if recorded_bp:
+            raise InstallerError(
+                EXIT_ERROR,
+                f"database schema version {cur_db_ver} exceeds target rollback version "
+                f"{target_max_ver} and recorded pre-migration backup {recorded_bp} is missing "
+                "or incompatible; refusing to restore an unrecorded backup",
+            )
+        raise InstallerError(
+            EXIT_ERROR,
+            f"database schema version {cur_db_ver} exceeds target rollback version "
+            f"{target_max_ver} and no recorded pre-migration backup exists in {db_path.parent}",
+        )
+
+    return {
+        "needed": True,
+        "db_path": db_path,
+        "db_owner": db_owner,
+        "cur_db_ver": cur_db_ver,
+        "target_max_ver": target_max_ver,
+        "backup_path": backup_path,
+        "backup_timestamp": _format_backup_timestamp(backup_path, effective_mig),
+    }
+
+
+def _plan_database_keep(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    cur_id: str | None,
+    prev_id: str | None,
+    prev_manifest: dict[str, Any] | None,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Check whether live DB schema exceeds ``prev_id`` under ``--keep-database`` (D5)."""
+    db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+    if not db_path.exists() and not db_path.is_symlink():
+        return {"exceeds_target": False}
+
+    effective_mig = _find_matching_migration_record(root, db_path, cur_id, prev_id)
+    prev_min_raw = prev_manifest.get("min_schema_version") if prev_manifest is not None else None
+    prev_min_schema = (
+        prev_min_raw
+        if isinstance(prev_min_raw, int) and not isinstance(prev_min_raw, bool)
+        else None
+    )
+
+    if dry_run:
+        if effective_mig is not None and int(effective_mig.get("post_version", 0)) > int(
+            effective_mig.get("pre_version", 0)
+        ):
+            return {
+                "exceeds_target": True,
+                "version": int(effective_mig["post_version"]),
+                "target_max_version": int(effective_mig["pre_version"]),
+            }
+        return {"exceeds_target": False}
+
+    db_owner = _resolve_db_owner(db_path, owner)
+    cur_db_ver = _read_sqlite_user_version(db_path, db_owner)
+    target_max_ver: int | None = None
+    if prev_min_schema is not None and cur_db_ver > prev_min_schema:
+        target_max_ver = prev_min_schema
+    elif effective_mig is not None and cur_db_ver > int(
+        effective_mig.get("pre_version", cur_db_ver)
+    ):
+        target_max_ver = int(effective_mig["pre_version"])
+    if target_max_ver is None:
+        return {"exceeds_target": False, "version": cur_db_ver}
+    return {
+        "exceeds_target": True,
+        "version": cur_db_ver,
+        "target_max_version": target_max_ver,
+    }
+
+
+def _maybe_rollback_database(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    cur_id: str | None,
+    prev_id: str | None,
+    prev_manifest: dict[str, Any] | None,
+    target_already_stopped: bool,
+    managed_has_target: bool,
+    dry_run: bool,
+    actions: list[str],
+    migration_record: dict[str, Any] | None = None,
+    allow_disk_record: bool = True,
+) -> dict[str, Any]:
+    """Non-destructively roll back ``silvasonic.db`` if schema increased above ``prev_id``."""
+    plan = _plan_database_rollback(
+        root,
+        env,
+        owner,
+        cur_id=cur_id,
+        prev_id=prev_id,
+        prev_manifest=prev_manifest,
+        dry_run=dry_run,
+        migration_record=migration_record,
+        allow_disk_record=allow_disk_record,
+    )
+    if not plan.get("needed", False):
+        if dry_run and plan.get("planned"):
+            if managed_has_target and not target_already_stopped:
+                actions.append("run systemctl stop silvasonic.target")
+            actions.append(
+                f"set aside {plan['db_path']} and restore backup {plan.get('backup_path')}"
+            )
+            return {"performed": False, "planned": True}
+        if "version" in plan:
+            return {"performed": False, "version": plan["version"]}
+        return {"performed": False}
+
+    db_path: Path = plan["db_path"]
+    db_owner: OwnerInfo = plan["db_owner"]
+    cur_db_ver: int = plan["cur_db_ver"]
+    backup_path: Path = plan["backup_path"]
+
+    if managed_has_target and not target_already_stopped:
+        actions.append("run systemctl stop silvasonic.target")
+        _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+
+    restore_out = _restore_db_from_backup_non_destructive(
+        db_path, backup_path, db_owner, actions=actions
+    )
+    restored_ver = _read_sqlite_user_version(db_path, db_owner)
+    _clear_last_migration_record(root)
+    backup_ts = plan.get("backup_timestamp")
+    return {
+        "performed": True,
+        "from_version": cur_db_ver,
+        "to_version": restored_ver,
+        "backup_path": str(backup_path),
+        **({"backup_timestamp": backup_ts} if backup_ts else {}),
+        "set_aside_path": restore_out["set_aside_path"],
+        **(
+            {"set_aside_wal_path": restore_out["set_aside_wal_path"]}
+            if restore_out.get("set_aside_wal_path")
+            else {}
+        ),
+        **(
+            {"set_aside_shm_path": restore_out["set_aside_shm_path"]}
+            if restore_out.get("set_aside_shm_path")
+            else {}
+        ),
+    }
+
+
 def _execute_rollback(
     root: Path,
     env: StationEnv,
@@ -1590,8 +5626,12 @@ def _execute_rollback(
     actions: list[str],
     restore_previous_on_failure: bool = False,
     previous_before: str | None = None,
+    migration_record: dict[str, Any] | None = None,
+    force_stage2_restart: bool = False,
+    automatic: bool = False,
+    db_mode: str = "auto",
 ) -> dict[str, Any]:
-    """Switch ``current`` to ``previous``, apply host files, and restart ``target_units``."""
+    """Unified code-first rollback (D1, D4, D5): code/host -> Recorders -> DB -> Stage 2."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
     if prev_id is None:
         raise InstallerError(EXIT_PRECONDITION, "no previous release recorded for rollback")
@@ -1600,6 +5640,40 @@ def _execute_rollback(
         raise InstallerError(EXIT_PRECONDITION, f"previous release directory missing: {prev_dir}")
 
     cur_id = _read_symlink_release(root, _CURRENT_REL)
+    cur_is_stage2 = cur_id is not None and is_stage2_release_dir(root / _RELEASES_REL / cur_id)
+    prev_is_stage2 = is_stage2_release_dir(prev_dir)
+    prev_manifest = _read_release_manifest_dict(prev_dir)
+    prev_files_rb, _, _, preserved_rb = _load_managed_host_state(root)
+    previous_managed = set(prev_files_rb)
+    managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
+
+    # D4: Automatic rollbacks restore the DB ONLY when THIS process ran the migration.
+    # D5: Explicit rollback to Stage 1 NEVER reads or restores the database.
+    allow_disk_record = not automatic
+    needs_db_check = migration_record is not None if automatic else prev_is_stage2
+
+    # (a) Flip current to previous and re-apply its host files.
+    # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
+    # obsolete installer-owned Stage 2 unit files (never pre-existing preserved units, H1/B7).
+    # Stage 1 -> Stage 1 rollbacks skip this completely so F2 behaviour stays unchanged (M2).
+    target_stopped = False
+    active_preserved_units: list[str] = []
+    if not prev_is_stage2 and (cur_is_stage2 or managed_has_target):
+        prev_desired_keys = set(_desired_host_files(prev_dir, env, owner, stage2=False))
+        obsolete_managed = sorted(previous_managed - prev_desired_keys)
+        if "etc/systemd/system/silvasonic.target" in obsolete_managed:
+            active_preserved_units = _active_preserved_systemd_units(preserved_rb, obsolete_managed)
+            actions.append("run systemctl stop silvasonic.target")
+            if not dry_run:
+                _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            target_stopped = True
+        for rel in obsolete_managed:
+            if _is_top_level_systemd_unit(rel) and rel not in preserved_rb:
+                unit_name = Path(rel).name
+                actions.append(f"run systemctl disable {unit_name}")
+                if not dry_run:
+                    _run_tool(["systemctl", "disable", unit_name], check=False)
+
     symlink_changed = cur_id != prev_id
     if symlink_changed:
         actions.append(f"switch current -> releases/{prev_id}")
@@ -1614,6 +5688,7 @@ def _execute_rollback(
                 if prev_link.exists() or prev_link.is_symlink():
                     prev_link.unlink()
 
+    rb_apply_changes: dict[str, Any] = {}
     host_changed = apply_host_files(
         root,
         env,
@@ -1621,8 +5696,13 @@ def _execute_rollback(
         dry_run=dry_run,
         actions=actions,
         release_id_override=prev_id if dry_run else None,
+        stage2=prev_is_stage2,
+        changes_out=rb_apply_changes,
+        mark_stage2_start_pending=prev_is_stage2,
     )
 
+    # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1).
+    # Record any verification failure without skipping steps (c) DB restore and (d) Stage 2 (M1).
     if target_units is not None:
         units = target_units
     else:
@@ -1630,7 +5710,7 @@ def _execute_rollback(
         units = [
             unit for unit in active_units if not _unit_matches_release(root, env, unit, prev_id)
         ]
-    restarted, failure = _restart_recorders_rolling(
+    restarted, recorder_failure = _restart_recorders_rolling(
         root,
         env,
         units,
@@ -1639,19 +5719,184 @@ def _execute_rollback(
         dry_run=dry_run,
         actions=actions,
     )
-    if failure is not None:
-        unit_name, reason = failure
+
+    # F2: preserve base Stage 1 exit code (1) and JSON error payload when a pure
+    # Stage 1 -> Stage 1 rollback fails its own Recorder verification (steps c/d are no-ops).
+    pure_stage1_rollback = (
+        not cur_is_stage2 and not prev_is_stage2 and not managed_has_target and not needs_db_check
+    )
+    if pure_stage1_rollback and recorder_failure is not None:
+        unit_name, reason = recorder_failure
         raise InstallerError(
             EXIT_ERROR,
             f"rollback verification failed for {unit_name}: {reason}",
-            extra={"failed_unit": unit_name, "failed_check": reason, "restarted_units": restarted},
+            extra={
+                "failed_unit": unit_name,
+                "failed_check": reason,
+                "restarted_units": restarted,
+            },
         )
-    return {
+
+    # (c) Plan and execute database restore (D1, D4, D5). If restore fails or --keep-database
+    # kept a newer schema, keep Stage 2 services stopped so old code never runs on a newer schema.
+    db_rollback: dict[str, Any] = {"performed": False}
+    db_restore_failed = False
+    db_kept_newer_schema = False
+    db_rollback_error: str | None = None
+    if needs_db_check:
+        if not automatic and db_mode == "keep":
+            try:
+                keep_info = _plan_database_keep(
+                    root,
+                    env,
+                    owner,
+                    cur_id=cur_id,
+                    prev_id=prev_id,
+                    prev_manifest=prev_manifest,
+                    dry_run=dry_run,
+                )
+                if keep_info.get("exceeds_target"):
+                    db_kept_newer_schema = True
+                    db_rollback = {
+                        "performed": False,
+                        "kept": True,
+                        **({"version": keep_info["version"]} if "version" in keep_info else {}),
+                        **(
+                            {"target_max_version": keep_info["target_max_version"]}
+                            if "target_max_version" in keep_info
+                            else {}
+                        ),
+                    }
+                    if (managed_has_target or prev_is_stage2) and not target_stopped:
+                        actions.append("run systemctl stop silvasonic.target")
+                        if not dry_run:
+                            _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                        target_stopped = True
+                else:
+                    db_rollback = {
+                        "performed": False,
+                        "kept": True,
+                        **({"version": keep_info["version"]} if "version" in keep_info else {}),
+                    }
+            except Exception as db_exc:
+                db_restore_failed = True
+                db_rollback_error = str(db_exc)
+                db_rollback = {"performed": False, "error": db_rollback_error}
+                if (managed_has_target or prev_is_stage2) and not target_stopped:
+                    actions.append("run systemctl stop silvasonic.target")
+                    if not dry_run:
+                        _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                    target_stopped = True
+        else:
+            try:
+                db_rollback = _maybe_rollback_database(
+                    root,
+                    env,
+                    owner,
+                    cur_id=cur_id,
+                    prev_id=prev_id,
+                    prev_manifest=prev_manifest,
+                    target_already_stopped=target_stopped,
+                    managed_has_target=managed_has_target or prev_is_stage2,
+                    dry_run=dry_run,
+                    actions=actions,
+                    migration_record=migration_record,
+                    allow_disk_record=allow_disk_record,
+                )
+                if db_rollback.get("performed") and (managed_has_target or prev_is_stage2):
+                    target_stopped = True
+            except Exception as db_exc:
+                db_restore_failed = True
+                db_rollback_error = str(db_exc)
+                db_rollback = {"performed": False, "error": db_rollback_error}
+                if (managed_has_target or prev_is_stage2) and not target_stopped:
+                    actions.append("run systemctl stop silvasonic.target")
+                    if not dry_run:
+                        _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                    target_stopped = True
+    db_changed = bool(db_rollback.get("performed", False))
+
+    # (d) Start previous release's Stage 2 services ONLY when (c) succeeded, no restore needed,
+    # and --keep-database did not leave a newer schema in place. Record any restart failure
+    # without aborting out of _execute_rollback so callers always see the completed code/DB
+    # rollback and exit 5 (RV4 M1).
+    stage2_services_started = False
+    stage2_restart_error: str | None = None
+    stage2_restart_failed_unit: str | None = None
+    if not db_restore_failed and not db_kept_newer_schema:
+        if prev_is_stage2 and (
+            symlink_changed or host_changed or db_changed or force_stage2_restart
+        ):
+            restart_caddy = bool(rb_apply_changes.get("caddy_changed", False)) or (
+                prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest)
+            )
+            try:
+                _restart_stage2_services(
+                    restart_caddy=restart_caddy,
+                    dry_run=dry_run,
+                    actions=actions,
+                )
+                if not dry_run:
+                    _set_stage2_start_pending(root, False)
+                stage2_services_started = True
+            except Exception as s2_exc:
+                stage2_restart_error = str(s2_exc)
+                if isinstance(s2_exc, InstallerError) and isinstance(
+                    s2_exc.extra.get("failed_unit"), str
+                ):
+                    stage2_restart_failed_unit = s2_exc.extra["failed_unit"]
+        elif not prev_is_stage2 and active_preserved_units:
+            _restart_restored_preserved_units(
+                active_preserved_units,
+                set(rb_apply_changes.get("restored_host_files", [])),
+                dry_run=dry_run,
+                actions=actions,
+            )
+    elif not prev_is_stage2 and active_preserved_units:
+        _restart_restored_preserved_units(
+            active_preserved_units,
+            set(rb_apply_changes.get("restored_host_files", [])),
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+    res_rb: dict[str, Any] = {
         "previous_current": cur_id,
         "current": prev_id,
-        "changed": bool(symlink_changed or host_changed or restarted),
+        "changed": bool(
+            symlink_changed or host_changed or db_changed or restarted or stage2_services_started
+        ),
         "restarted_units": restarted,
     }
+    if needs_db_check or db_changed or prev_is_stage2 or managed_has_target:
+        res_rb["database_rollback"] = db_rollback
+        if db_restore_failed:
+            res_rb["database_restored"] = False
+            res_rb["database_rollback_error"] = db_rollback_error
+            res_rb["stage2_services_started"] = False
+        elif db_kept_newer_schema:
+            res_rb["rolled_back"] = True
+            res_rb["database_restored"] = False
+            res_rb["database_rollback_error"] = None
+            res_rb["stage2_services_started"] = False
+        else:
+            if db_changed:
+                res_rb["database_restored"] = True
+                if db_rollback.get("backup_timestamp"):
+                    res_rb["backup_timestamp"] = db_rollback["backup_timestamp"]
+            if prev_is_stage2:
+                res_rb["stage2_services_started"] = stage2_services_started
+    if recorder_failure is not None:
+        res_rb["rollback_failed_unit"] = recorder_failure[0]
+        res_rb["rollback_failed_check"] = recorder_failure[1]
+    if stage2_restart_error is not None:
+        res_rb["stage2_restart_error"] = stage2_restart_error
+        if stage2_restart_failed_unit is not None:
+            res_rb["stage2_restart_failed_unit"] = stage2_restart_failed_unit
+    rb_warnings = list(rb_apply_changes.get("warnings", []))
+    if rb_warnings:
+        res_rb["warnings"] = rb_warnings
+    return res_rb
 
 
 def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
@@ -1699,12 +5944,98 @@ def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _web_bundle_changed(
+    root: Path,
+    previous_release: str | None,
+    new_manifest: dict[str, Any],
+) -> bool:
+    """Return True if the ``web_bundle`` files changed relative to ``previous_release``."""
+    new_web = {
+        str(entry["path"]): str(entry["sha256"])
+        for entry in new_manifest.get("artifacts", [])
+        if isinstance(entry, dict) and entry.get("kind") == "web_bundle"
+    }
+    if previous_release is None:
+        return bool(new_web)
+    prev_mf = root / _RELEASES_REL / previous_release / "manifest.json"
+    if not prev_mf.is_file():
+        return True
+    try:
+        prev_doc = json.loads(prev_mf.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return True
+    if not isinstance(prev_doc, dict):
+        return True
+    prev_web = {
+        str(entry["path"]): str(entry["sha256"])
+        for entry in prev_doc.get("artifacts", [])
+        if isinstance(entry, dict) and entry.get("kind") == "web_bundle"
+    }
+    return prev_web != new_web
+
+
+def _restart_stage2_services(
+    *,
+    restart_caddy: bool,
+    dry_run: bool,
+    actions: list[str],
+    enable_target: bool = True,
+) -> list[str]:
+    """Enable ``silvasonic.target`` (D3) and restart Stage 2 station units in order."""
+    if enable_target:
+        actions.append("run systemctl enable silvasonic.target")
+        if not dry_run:
+            try:
+                _run_tool(["systemctl", "enable", "silvasonic.target"])
+            except InstallerError as exc:
+                raise InstallerError(
+                    exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
+                ) from exc
+    units = ["silvasonic-database-migrate.service", "silvasonic.target"]
+    if restart_caddy:
+        units.append("caddy.service")
+    for unit in units:
+        actions.append(f"run systemctl restart {unit}")
+        if not dry_run:
+            try:
+                _run_tool(["systemctl", "restart", unit])
+            except InstallerError as exc:
+                raise InstallerError(
+                    exc.code, str(exc), extra={**exc.extra, "failed_unit": unit}
+                ) from exc
+    return units
+
+
+def _start_stage2_target(
+    *,
+    dry_run: bool,
+    actions: list[str],
+) -> list[str]:
+    """Enable (D3) and start ``silvasonic.target`` when inactive with a clear marker (D2)."""
+    actions.append("run systemctl enable silvasonic.target")
+    actions.append("run systemctl start silvasonic.target")
+    if not dry_run:
+        try:
+            _run_tool(["systemctl", "enable", "silvasonic.target"])
+            _run_tool(["systemctl", "start", "silvasonic.target"])
+        except InstallerError as exc:
+            raise InstallerError(
+                exc.code, str(exc), extra={**exc.extra, "failed_unit": "silvasonic.target"}
+            ) from exc
+    return ["silvasonic.target"]
+
+
 def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
-    """Verify, unpack, test ``--version``, switch ``current``, apply host files, and restart."""
+    """Verify, unpack, test ``--version``/venv, switch ``current``, apply host files, restart."""
     root: Path = args.root
     dry_run: bool = args.dry_run
     tarball_path: Path = args.tarball
     check_timeout_s: float = args.check_timeout
+    models_cache: Path | None = getattr(args, "models_cache", None)
+    skip_models: bool = bool(getattr(args, "skip_models", False))
+    no_start_target: bool = bool(getattr(args, "no_start_target", False))
+    containers_stopped: bool = bool(getattr(args, "containers_stopped", False))
+    completed_steps: list[str] | None = getattr(args, "_completed_steps", None)
 
     _verify_root_only_writable(tarball_path, label="tarball")
 
@@ -1714,6 +6045,11 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             tarball_path=tarball_path,
             check_timeout_s=check_timeout_s,
             dry_run=True,
+            models_cache=models_cache,
+            skip_models=skip_models,
+            no_start_target=no_start_target,
+            containers_stopped=containers_stopped,
+            actions_out=completed_steps,
         )
 
     lock_path = root / _LOCK_REL
@@ -1724,14 +6060,35 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
                 tarball_path=tarball_path,
                 check_timeout_s=check_timeout_s,
                 dry_run=False,
+                models_cache=models_cache,
+                skip_models=skip_models,
+                no_start_target=no_start_target,
+                containers_stopped=containers_stopped,
+                actions_out=completed_steps,
             )
 
-    # First run on a clean root: verify tarball in memory before creating the lock file
-    # so invalid tarballs leave zero bytes written under --root.
+    # First run on a clean root: verify tarball and Stage 2 preconditions in memory before
+    # creating the lock file so invalid tarballs or unmet preconditions leave zero bytes written.
     env = read_station_env(root)
     owner = resolve_data_root_owner(root, env.data_root)
     manifest, files, release_id = _read_and_verify_tarball(tarball_path)
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
+    current_before_preflight = _read_symlink_release(root, _CURRENT_REL)
+    if is_stage2_manifest(manifest):
+        _check_caddy_version()
+        _check_no_running_containers(
+            root,
+            env,
+            owner,
+            current_before=current_before_preflight,
+            containers_stopped=containers_stopped,
+        )
+    else:
+        _check_not_stage1_over_stage2(
+            root,
+            is_stage2=False,
+            current_before=current_before_preflight,
+        )
 
     with _acquire_install_lock(root):
         return _cmd_install_unlocked(
@@ -1740,6 +6097,11 @@ def cmd_install(args: argparse.Namespace) -> dict[str, Any]:
             check_timeout_s=check_timeout_s,
             dry_run=False,
             preloaded=(env, owner, manifest, files, release_id),
+            models_cache=models_cache,
+            skip_models=skip_models,
+            no_start_target=no_start_target,
+            containers_stopped=containers_stopped,
+            actions_out=completed_steps,
         )
 
 
@@ -1750,8 +6112,13 @@ def _cmd_install_unlocked(
     check_timeout_s: float,
     dry_run: bool,
     preloaded: tuple[StationEnv, OwnerInfo, dict[str, Any], dict[str, bytes], str] | None = None,
+    models_cache: Path | None = None,
+    skip_models: bool = False,
+    no_start_target: bool = False,
+    containers_stopped: bool = False,
+    actions_out: list[str] | None = None,
 ) -> dict[str, Any]:
-    actions: list[str] = []
+    actions: list[str] = actions_out if actions_out is not None else []
 
     if preloaded is not None:
         env, owner, manifest, files, release_id = preloaded
@@ -1760,6 +6127,7 @@ def _cmd_install_unlocked(
         owner = resolve_data_root_owner(root, env.data_root)
         manifest, files, release_id = _read_and_verify_tarball(tarball_path)
 
+    is_stage2 = is_stage2_manifest(manifest)
     current_before = _read_symlink_release(root, _CURRENT_REL)
     previous_before = _read_symlink_release(root, _PREVIOUS_REL)
     release_dir = root / _RELEASES_REL / release_id
@@ -1767,10 +6135,112 @@ def _cmd_install_unlocked(
     # Refuse before unpacking if release_id is already installed with a different manifest.
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
 
+    # Stage 2 / cross-stage preflight checks (B1, B2): always enforce before any mutation.
+    if is_stage2:
+        _check_caddy_version()
+        _check_no_running_containers(
+            root,
+            env,
+            owner,
+            current_before=current_before,
+            containers_stopped=containers_stopped,
+        )
+    else:
+        _check_not_stage1_over_stage2(
+            root,
+            is_stage2=False,
+            current_before=current_before,
+        )
+
+    pruned_backups: list[str] = []
+    warnings: list[str] = []
+
     # Convergence check: same release already at `current` and verified on disk.
     # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
     if current_before == release_id and _release_dir_matches_manifest(release_dir, manifest):
-        host_changed = apply_host_files(root, env, owner, dry_run=dry_run, actions=actions)
+        models_summary_conv: dict[str, Any] | None = None
+        if is_stage2:
+            models_summary_conv = _stage_or_skip_models(
+                root,
+                env,
+                owner,
+                manifest,
+                models_cache=models_cache,
+                skip_models=skip_models,
+                dry_run=dry_run,
+                actions=actions,
+            )
+        prev_start_pending = _is_stage2_start_pending(root) if is_stage2 else False
+        apply_changes: dict[str, Any] = {}
+        host_changed = apply_host_files(
+            root,
+            env,
+            owner,
+            dry_run=dry_run,
+            actions=actions,
+            stage2=is_stage2,
+            changes_out=apply_changes,
+            mark_stage2_start_pending=prev_start_pending,
+        )
+        models_changed = bool(
+            models_summary_conv
+            and (models_summary_conv.get("fetched", 0) or models_summary_conv.get("planned", 0))
+        )
+        if is_stage2 and no_start_target:
+            return {
+                "ok": True,
+                "command": "install",
+                "dry_run": dry_run,
+                "stage": 2,
+                "release_id": release_id,
+                "changed": host_changed or models_changed,
+                "already_current": True,
+                "no_start_target": True,
+                "restarted_units": [],
+                "models": models_summary_conv,
+                "pruned_backups": pruned_backups,
+                **(
+                    {"encryption_key_path": apply_changes["encryption_key_path"]}
+                    if "encryption_key_path" in apply_changes
+                    else {}
+                ),
+                "actions": actions,
+            }
+        started_stage2_conv: list[str] = []
+        if is_stage2:
+            try:
+                if prev_start_pending or host_changed:
+                    restart_caddy_conv = (
+                        True
+                        if prev_start_pending
+                        else bool(apply_changes.get("caddy_changed", False))
+                    )
+                    started_stage2_conv = _restart_stage2_services(
+                        restart_caddy=restart_caddy_conv,
+                        dry_run=dry_run,
+                        actions=actions,
+                    )
+                    if not dry_run:
+                        _set_stage2_start_pending(root, False)
+                elif not _is_systemd_unit_active("silvasonic.target"):
+                    started_stage2_conv = _start_stage2_target(
+                        dry_run=dry_run,
+                        actions=actions,
+                    )
+            except InstallerError as exc:
+                # D4a: A Stage 2 re-run of the current release never rolls back by itself.
+                raise InstallerError(
+                    EXIT_ERROR,
+                    str(exc),
+                    extra={
+                        **exc.extra,
+                        "release_id": release_id,
+                        "stage": 2,
+                        "already_current": True,
+                        "rolled_back": False,
+                        "actions": actions,
+                    },
+                ) from exc
         active_units = _list_active_recorder_units()
         units_to_restart = [
             unit for unit in active_units if not _unit_matches_release(root, env, unit, release_id)
@@ -1787,6 +6257,23 @@ def _cmd_install_unlocked(
             )
             if failure is not None and not dry_run:
                 failed_unit, failed_check = failure
+                if is_stage2:
+                    # D4a: Stage 2 re-run of current release reports failure without rollback;
+                    # current, host files, and database stay as they are.
+                    raise InstallerError(
+                        EXIT_ERROR,
+                        f"recorder check failed for {failed_unit}: {failed_check} "
+                        "(Stage 2 re-run of current release does not auto-roll back)",
+                        extra={
+                            "release_id": release_id,
+                            "stage": 2,
+                            "already_current": True,
+                            "failed_unit": failed_unit,
+                            "failed_check": failed_check,
+                            "rolled_back": False,
+                            "actions": actions,
+                        },
+                    )
                 rolled_back = False
                 rollback_info: dict[str, Any] | None = None
                 if previous_before is not None and previous_before != release_id:
@@ -1806,6 +6293,7 @@ def _cmd_install_unlocked(
                         actions=actions,
                         restore_previous_on_failure=True,
                         previous_before=previous_before,
+                        automatic=True,
                     )
                     rolled_back = True
                 raise InstallerError(
@@ -1817,10 +6305,36 @@ def _cmd_install_unlocked(
                         "failed_check": failed_check,
                         "rolled_back": rolled_back,
                         "rollback": rollback_info,
+                        **(
+                            {
+                                k: rollback_info[k]
+                                for k in (
+                                    "database_restored",
+                                    "database_rollback_error",
+                                    "stage2_services_started",
+                                )
+                                if k in rollback_info
+                            }
+                            if rollback_info is not None
+                            else {}
+                        ),
+                        **(
+                            {
+                                "rollback_error": (
+                                    f"rollback verification failed for "
+                                    f"{rollback_info['rollback_failed_unit']}: "
+                                    f"{rollback_info['rollback_failed_check']}"
+                                )
+                            }
+                            if rollback_info is not None and "rollback_failed_unit" in rollback_info
+                            else {}
+                        ),
                         "actions": actions,
                     },
                 )
-            return {
+            if is_stage2 and not dry_run:
+                _mark_matching_migration_record_completed(root, release_id)
+            res: dict[str, Any] = {
                 "ok": True,
                 "command": "install",
                 "dry_run": dry_run,
@@ -1830,28 +6344,92 @@ def _cmd_install_unlocked(
                 "restarted_units": attempted,
                 "actions": actions,
             }
-        return {
+            if is_stage2:
+                res["stage"] = 2
+                res["models"] = models_summary_conv
+                res["pruned_backups"] = pruned_backups
+                if started_stage2_conv:
+                    res["started_stage2_units"] = started_stage2_conv
+                if "encryption_key_path" in apply_changes:
+                    res["encryption_key_path"] = apply_changes["encryption_key_path"]
+            return res
+        if is_stage2 and not dry_run:
+            _mark_matching_migration_record_completed(root, release_id)
+        res_cur: dict[str, Any] = {
             "ok": True,
             "command": "install",
             "dry_run": dry_run,
             "release_id": release_id,
-            "changed": host_changed,
+            "changed": host_changed or models_changed or bool(started_stage2_conv),
             "already_current": True,
             "restarted_units": [],
             "actions": actions,
         }
+        if is_stage2:
+            res_cur["stage"] = 2
+            res_cur["models"] = models_summary_conv
+            res_cur["pruned_backups"] = pruned_backups
+            if started_stage2_conv:
+                res_cur["started_stage2_units"] = started_stage2_conv
+            if "encryption_key_path" in apply_changes:
+                res_cur["encryption_key_path"] = apply_changes["encryption_key_path"]
+        return res_cur
 
     actions.append(f"unpack {tarball_path} -> {release_dir}")
     actions.append(
         f"verify {release_dir / 'bin' / 'silvasonic-recorder'} --version as {owner.user}"
     )
+    if is_stage2:
+        actions.append(
+            f"verify {release_dir / 'venv' / 'bin' / 'python'} -I -B imports as {owner.user}"
+        )
 
     version_output = ""
     if not dry_run:
-        _unpack_release(root, release_id, manifest, files)
+        _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
-        # Verify systemd is reachable before switching symlinks or modifying /etc/.
+        if is_stage2:
+            _verify_unpacked_venv_imports(release_dir, owner)
+
+    models_summary: dict[str, Any] | None = None
+    if is_stage2:
+        models_summary = _stage_or_skip_models(
+            root,
+            env,
+            owner,
+            manifest,
+            models_cache=models_cache,
+            skip_models=skip_models,
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+    if not dry_run:
+        # Verify systemd is reachable before running DB migrations or switching symlinks.
         _list_active_recorder_units()
+
+    migration_record: dict[str, Any] | None = None
+    min_schema_raw = manifest.get("min_schema_version")
+    if (
+        is_stage2
+        and isinstance(min_schema_raw, int)
+        and not isinstance(min_schema_raw, bool)
+        and min_schema_raw >= 1
+    ):
+        db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+        migration_record, pruned_backups = _run_pre_switch_db_migration(
+            root,
+            env,
+            release_dir,
+            release_id,
+            current_before,
+            db_path,
+            owner,
+            min_schema_raw,
+            dry_run=dry_run,
+            actions=actions,
+            warnings=warnings,
+        )
 
     if current_before is not None and current_before != release_id:
         actions.append(f"switch previous -> releases/{current_before}")
@@ -1863,6 +6441,7 @@ def _cmd_install_unlocked(
         _atomic_symlink(root / _CURRENT_REL, f"releases/{release_id}", root=root)
 
     if dry_run:
+        dry_changes: dict[str, Any] = {}
         apply_host_files(
             root,
             env,
@@ -1871,11 +6450,42 @@ def _cmd_install_unlocked(
             actions=actions,
             release_id_override=release_id,
             source_files=files,
+            stage2=is_stage2,
+            changes_out=dry_changes,
         )
+        if is_stage2 and no_start_target:
+            return {
+                "ok": True,
+                "command": "install",
+                "dry_run": True,
+                "stage": 2,
+                "release_id": release_id,
+                "changed": True,
+                "already_current": False,
+                "no_start_target": True,
+                "restarted_units": [],
+                "models": models_summary,
+                "pruned_backups": pruned_backups,
+                **(
+                    {"encryption_key_path": dry_changes["encryption_key_path"]}
+                    if "encryption_key_path" in dry_changes
+                    else {}
+                ),
+                "actions": actions,
+            }
+        if is_stage2:
+            restart_caddy_dry = bool(
+                dry_changes.get("caddy_changed", False)
+            ) or _web_bundle_changed(root, current_before, manifest)
+            _restart_stage2_services(
+                restart_caddy=restart_caddy_dry,
+                dry_run=True,
+                actions=actions,
+            )
         active_units = _list_active_recorder_units()
         for unit in active_units:
             actions.append(f"restart {unit} and verify release {release_id}")
-        return {
+        dry_res: dict[str, Any] = {
             "ok": True,
             "command": "install",
             "dry_run": True,
@@ -1885,40 +6495,184 @@ def _cmd_install_unlocked(
             "restarted_units": active_units,
             "actions": actions,
         }
+        if is_stage2:
+            dry_res["stage"] = 2
+            dry_res["models"] = models_summary
+            dry_res["pruned_backups"] = pruned_backups
+            dry_res["skip_models"] = skip_models
+            if "encryption_key_path" in dry_changes:
+                dry_res["encryption_key_path"] = dry_changes["encryption_key_path"]
+        return dry_res
 
+    apply_changes_live: dict[str, Any] = {}
+    stage2_restart_attempted = False
+    started_stage2_live: list[str] = []
     try:
-        apply_host_files(root, env, owner, dry_run=False, actions=actions)
+        apply_host_files(
+            root,
+            env,
+            owner,
+            dry_run=False,
+            actions=actions,
+            stage2=is_stage2,
+            changes_out=apply_changes_live,
+            mark_stage2_start_pending=is_stage2,
+        )
+        if is_stage2 and no_start_target:
+            if migration_record is not None:
+                _mark_migration_record_completed(root, migration_record)
+            else:
+                _mark_matching_migration_record_completed(root, release_id)
+            return {
+                "ok": True,
+                "command": "install",
+                "dry_run": False,
+                "stage": 2,
+                "release_id": release_id,
+                "previous_release": current_before,
+                "version_output": version_output,
+                "changed": True,
+                "already_current": False,
+                "no_start_target": True,
+                "restarted_units": [],
+                "models": models_summary,
+                "pruned_backups": pruned_backups,
+                **({"warnings": warnings} if warnings else {}),
+                **(
+                    {"encryption_key_path": apply_changes_live["encryption_key_path"]}
+                    if "encryption_key_path" in apply_changes_live
+                    else {}
+                ),
+                "actions": actions,
+            }
+        if is_stage2:
+            restart_caddy = bool(
+                apply_changes_live.get("caddy_changed", False)
+            ) or _web_bundle_changed(root, current_before, manifest)
+            stage2_restart_attempted = True
+            started_stage2_live = _restart_stage2_services(
+                restart_caddy=restart_caddy,
+                dry_run=False,
+                actions=actions,
+            )
+            _set_stage2_start_pending(root, False)
         active_units = _list_active_recorder_units()
-    except InstallerError as exc:
+    except Exception as exc:
         rolled_back = False
         rollback_error: str | None = None
+        rollback_info_err: dict[str, Any] | None = None
+        d1_extra: dict[str, Any] = {}
+        db_restore_failed_err = False
+        stage2_restart_failed_err = False
         if current_before is not None and current_before != release_id:
             actions.append(f"rollback current -> releases/{current_before}")
-            _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}", root=root)
-            if previous_before is not None and previous_before != current_before:
-                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}", root=root)
-            else:
-                prev_link = root / _PREVIOUS_REL
-                if prev_link.exists() or prev_link.is_symlink():
-                    prev_link.unlink()
             try:
-                apply_host_files(root, env, owner, dry_run=False, actions=actions)
+                rollback_info_err = _execute_rollback(
+                    root,
+                    env,
+                    owner,
+                    target_units=[],
+                    check_timeout_s=check_timeout_s,
+                    dry_run=False,
+                    actions=actions,
+                    restore_previous_on_failure=True,
+                    previous_before=previous_before,
+                    migration_record=migration_record,
+                    force_stage2_restart=stage2_restart_attempted,
+                    automatic=True,
+                )
                 rolled_back = True
-            except InstallerError as rb_exc:
+                for key in (
+                    "database_restored",
+                    "database_rollback_error",
+                    "stage2_services_started",
+                    "backup_timestamp",
+                ):
+                    if key in rollback_info_err:
+                        d1_extra[key] = rollback_info_err[key]
+                if rollback_info_err.get("database_restored") is False:
+                    db_restore_failed_err = True
+                if rollback_info_err.get("stage2_restart_error"):
+                    stage2_restart_failed_err = True
+                    rollback_error = str(rollback_info_err["stage2_restart_error"])
+            except Exception as rb_exc:
+                rolled_back = _read_symlink_release(root, _CURRENT_REL) == current_before
                 rollback_error = str(rb_exc)
         elif current_before is None:
-            cur_link = root / _CURRENT_REL
-            if cur_link.exists() or cur_link.is_symlink():
-                cur_link.unlink()
-            _remove_all_managed_host_files(root, actions=actions)
+            target_stopped_fresh = False
+            try:
+                managed_fresh_list, _, _, preserved_fresh = _load_managed_host_state(root)
+                active_preserved_fresh: list[str] = []
+                if is_stage2 and (
+                    stage2_restart_attempted or _is_systemd_unit_active("silvasonic.target")
+                ):
+                    active_preserved_fresh = _active_preserved_systemd_units(
+                        preserved_fresh, managed_fresh_list
+                    )
+                    actions.append("run systemctl stop silvasonic.target")
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                    target_stopped_fresh = True
+                cur_link = root / _CURRENT_REL
+                if cur_link.exists() or cur_link.is_symlink():
+                    cur_link.unlink()
+                restored_fresh: list[str] = []
+                _remove_all_managed_host_files(root, actions=actions, restored_out=restored_fresh)
+                if active_preserved_fresh:
+                    _restart_restored_preserved_units(
+                        active_preserved_fresh,
+                        set(restored_fresh),
+                        dry_run=False,
+                        actions=actions,
+                    )
+                rolled_back = True
+            except Exception as rb_exc:
+                rollback_error = str(rb_exc)
+            if migration_record is not None:
+                try:
+                    db_rb_fresh = _maybe_rollback_database(
+                        root,
+                        env,
+                        owner,
+                        cur_id=release_id,
+                        prev_id=None,
+                        prev_manifest=None,
+                        target_already_stopped=target_stopped_fresh if rolled_back else False,
+                        managed_has_target=False,
+                        dry_run=False,
+                        actions=actions,
+                        migration_record=migration_record,
+                        allow_disk_record=False,
+                    )
+                    if db_rb_fresh.get("performed"):
+                        d1_extra["database_restored"] = True
+                        d1_extra["database_rollback"] = db_rb_fresh
+                except Exception as db_exc:
+                    db_restore_failed_err = True
+                    d1_extra["database_restored"] = False
+                    d1_extra["database_rollback_error"] = str(db_exc)
+                    d1_extra["stage2_services_started"] = False
+        err_code = (
+            EXIT_ROLLBACK
+            if (db_restore_failed_err or stage2_restart_failed_err)
+            else (exc.code if isinstance(exc, InstallerError) else EXIT_ERROR)
+        )
+        err_extra = (
+            exc.extra
+            if isinstance(exc, InstallerError)
+            else {"original_error_type": type(exc).__name__}
+        )
         raise InstallerError(
-            exc.code,
+            err_code,
             str(exc),
             extra={
-                **exc.extra,
+                **err_extra,
                 "release_id": release_id,
                 "rolled_back": rolled_back,
+                **({"rollback": rollback_info_err} if rollback_info_err is not None else {}),
+                **d1_extra,
                 **({"rollback_error": rollback_error} if rollback_error else {}),
+                **({"pruned_backups": pruned_backups} if is_stage2 else {}),
+                **({"warnings": warnings} if warnings else {}),
                 "actions": actions,
             },
         ) from exc
@@ -1936,19 +6690,44 @@ def _cmd_install_unlocked(
         failed_unit, failed_check = failure
         rolled_back = False
         rollback_info: dict[str, Any] | None = None
+        rollback_err_parts: list[str] = []
         if current_before is not None and current_before != release_id:
-            rollback_info = _execute_rollback(
-                root,
-                env,
-                owner,
-                target_units=attempted,
-                check_timeout_s=check_timeout_s,
-                dry_run=False,
-                actions=actions,
-                restore_previous_on_failure=True,
-                previous_before=previous_before,
-            )
-            rolled_back = True
+            try:
+                rollback_info = _execute_rollback(
+                    root,
+                    env,
+                    owner,
+                    target_units=attempted,
+                    check_timeout_s=check_timeout_s,
+                    dry_run=False,
+                    actions=actions,
+                    restore_previous_on_failure=True,
+                    previous_before=previous_before,
+                    migration_record=migration_record,
+                    automatic=True,
+                )
+                rolled_back = True
+            except Exception as rb_exc:
+                if (
+                    not is_stage2
+                    and isinstance(rb_exc, InstallerError)
+                    and rb_exc.code == EXIT_ERROR
+                ):
+                    # F2: preserve base Stage 1 exit code 1 when rollback's own check fails.
+                    raise
+                rolled_back = _read_symlink_release(root, _CURRENT_REL) == current_before
+                rollback_err_parts.append(str(rb_exc))
+            if rollback_info is not None:
+                if "rollback_failed_unit" in rollback_info:
+                    rollback_err_parts.append(
+                        f"rollback verification failed for "
+                        f"{rollback_info['rollback_failed_unit']}: "
+                        f"{rollback_info['rollback_failed_check']}"
+                    )
+                if rollback_info.get("stage2_restart_error"):
+                    rollback_err_parts.append(
+                        f"Stage 2 restart failed: {rollback_info['stage2_restart_error']}"
+                    )
         raise InstallerError(
             EXIT_ROLLBACK,
             f"recorder check failed for {failed_unit}: {failed_check}",
@@ -1958,11 +6737,33 @@ def _cmd_install_unlocked(
                 "failed_check": failed_check,
                 "rolled_back": rolled_back,
                 "rollback": rollback_info,
+                **(
+                    {
+                        k: rollback_info[k]
+                        for k in (
+                            "database_restored",
+                            "database_rollback_error",
+                            "stage2_services_started",
+                            "backup_timestamp",
+                        )
+                        if k in rollback_info
+                    }
+                    if rollback_info is not None
+                    else {}
+                ),
+                **({"rollback_error": "; ".join(rollback_err_parts)} if rollback_err_parts else {}),
+                **({"pruned_backups": pruned_backups} if is_stage2 else {}),
+                **({"warnings": warnings} if warnings else {}),
                 "actions": actions,
             },
         )
 
-    return {
+    if migration_record is not None:
+        _mark_migration_record_completed(root, migration_record)
+    elif is_stage2:
+        _mark_matching_migration_record_completed(root, release_id)
+
+    final_res: dict[str, Any] = {
         "ok": True,
         "command": "install",
         "dry_run": False,
@@ -1974,19 +6775,46 @@ def _cmd_install_unlocked(
         "restarted_units": attempted,
         "actions": actions,
     }
+    if is_stage2:
+        final_res["stage"] = 2
+        final_res["models"] = models_summary
+        final_res["pruned_backups"] = pruned_backups
+        final_res["skip_models"] = skip_models
+        if started_stage2_live:
+            final_res["started_stage2_units"] = started_stage2_live
+        if warnings:
+            final_res["warnings"] = warnings
+        if "encryption_key_path" in apply_changes_live:
+            final_res["encryption_key_path"] = apply_changes_live["encryption_key_path"]
+    return final_res
 
 
 def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
     """Roll ``current`` back to ``previous``, reapply host files, and restart Recorders."""
     root: Path = args.root
     dry_run: bool = args.dry_run
+    restore_db: bool = bool(getattr(args, "restore_database", False))
+    keep_db: bool = bool(getattr(args, "keep_database", False))
+    db_mode = "restore" if restore_db else ("keep" if keep_db else "auto")
+    completed_steps: list[str] | None = getattr(args, "_completed_steps", None)
+
+    # Pre-lock D5 check when lock file is absent so a refusal writes zero bytes (even no lock).
+    lock_path = root / _LOCK_REL
+    if not dry_run and not lock_path.exists() and not lock_path.is_symlink():
+        env_pre = read_station_env(root)
+        owner_pre = resolve_data_root_owner(root, env_pre.data_root)
+        _preflight_explicit_rollback_db_choice(
+            root, env_pre, owner_pre, db_mode=db_mode, dry_run=False
+        )
+
     lock_cm: contextlib.AbstractContextManager[Any] = (
         contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
     )
     with lock_cm:
         env = read_station_env(root)
         owner = resolve_data_root_owner(root, env.data_root)
-        actions: list[str] = []
+        _preflight_explicit_rollback_db_choice(root, env, owner, db_mode=db_mode, dry_run=dry_run)
+        actions: list[str] = completed_steps if completed_steps is not None else []
         info = _execute_rollback(
             root,
             env,
@@ -1995,7 +6823,58 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
             check_timeout_s=args.check_timeout,
             dry_run=dry_run,
             actions=actions,
+            automatic=False,
+            db_mode=db_mode,
         )
+        if (
+            info.get("database_restored") is False
+            and info.get("database_rollback_error") is not None
+        ):
+            rb_extra: dict[str, Any] = {
+                "rolled_back": True,
+                **info,
+                "actions": actions,
+            }
+            if "rollback_failed_unit" in info:
+                rb_extra["failed_unit"] = info["rollback_failed_unit"]
+                rb_extra["failed_check"] = info["rollback_failed_check"]
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"code rolled back to {info['current']}, but database restore failed: "
+                f"{info.get('database_rollback_error')}",
+                extra=rb_extra,
+            )
+        if "rollback_failed_unit" in info:
+            rb_rec_extra: dict[str, Any] = {
+                "rolled_back": True,
+                "failed_unit": info["rollback_failed_unit"],
+                "failed_check": info["rollback_failed_check"],
+                **info,
+                "actions": actions,
+            }
+            if info.get("stage2_restart_error"):
+                rb_rec_extra["rollback_error"] = info["stage2_restart_error"]
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"rollback verification failed for {info['rollback_failed_unit']}: "
+                f"{info['rollback_failed_check']}",
+                extra=rb_rec_extra,
+            )
+        if info.get("stage2_restart_error"):
+            rb_s2_extra: dict[str, Any] = {
+                "rolled_back": True,
+                "rollback_error": info["stage2_restart_error"],
+                **info,
+                "actions": actions,
+            }
+            if info.get("stage2_restart_failed_unit"):
+                rb_s2_extra["failed_unit"] = info["stage2_restart_failed_unit"]
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"code rolled back to {info['current']}, but Stage 2 service restart failed: "
+                f"{info['stage2_restart_error']}",
+                extra=rb_s2_extra,
+            )
         return {
             "ok": True,
             "command": "rollback",
@@ -2006,26 +6885,41 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
-    """Stop/disable units and remove host files outside ``/opt``; keep releases and data."""
+    """Stop/disable manifest units and remove host files; keep releases, data, foreign units."""
     root: Path = args.root
     dry_run: bool = args.dry_run
+    completed_steps: list[str] | None = getattr(args, "_completed_steps", None)
     lock_cm: contextlib.AbstractContextManager[Any] = (
         contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
     )
     with lock_cm:
-        actions: list[str] = []
+        actions: list[str] = completed_steps if completed_steps is not None else []
+        managed, _, _, preserved = _load_managed_host_state(root)
+        managed_set = set(managed)
 
+        # Query active Recorders BEFORE stopping/removing anything so systemctl list-units
+        # errors abort cleanly with zero host changes (O-8).
         active_units = _list_recorder_units(states="active,activating,reloading")
+
+        stopped_units: list[str] = []
+        active_preserved_units: list[str] = []
+        if "etc/systemd/system/silvasonic.target" in managed_set:
+            active_preserved_units = _active_preserved_systemd_units(preserved, managed_set)
+            actions.append("run systemctl stop silvasonic.target")
+            if not dry_run:
+                _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            stopped_units.append("silvasonic.target")
+
         for unit in active_units:
             actions.append(f"run systemctl stop {unit}")
             if not dry_run:
                 _run_tool(["systemctl", "stop", unit], check=False)
+            stopped_units.append(unit)
 
-        managed = _load_managed_host_files(root)
         unit_names = [
             Path(rel).name
-            for rel in managed
-            if rel.startswith("etc/systemd/system/") and not rel.endswith(".conf")
+            for rel in sorted(managed_set)
+            if _is_top_level_systemd_unit(rel) and rel not in preserved
         ]
         for unit_name in unit_names:
             actions.append(f"run systemctl disable {unit_name}")
@@ -2033,44 +6927,112 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 _run_tool(["systemctl", "disable", unit_name], check=False)
 
         removed: list[str] = []
-        for rel in sorted(managed):
+        restored: list[str] = []
+        journald_removed = False
+        caddy_touched = False
+        for rel in sorted(managed_set | set(preserved)):
+            if _is_caddy_host_rel(rel):
+                caddy_touched = True
+            if rel in preserved and _restore_preserved_host_file(
+                root, rel, preserved[rel], dry_run=dry_run, actions=actions
+            ):
+                restored.append(rel)
+                if _is_journald_host_rel(rel):
+                    journald_removed = True
+                continue
+            if rel not in managed_set:
+                continue
             target = root / rel
             if target.exists() or target.is_symlink():
                 actions.append(f"remove {target}")
                 removed.append(rel)
+                if _is_journald_host_rel(rel):
+                    journald_removed = True
                 if not dry_run:
                     target.unlink()
+        _cleanup_empty_preserved_dir(root, dry_run=dry_run)
 
-        dropin_dir = root / _DROPIN_DIR_REL
-        if dropin_dir.is_dir():
-            actions.append(f"rmdir {dropin_dir}")
-            if not dry_run:
-                with contextlib.suppress(OSError):
-                    dropin_dir.rmdir()
+        restored_dropin_dirs = _managed_dropin_dirs(set(restored))
+        for rel_dir in sorted(_managed_dropin_dirs(managed_set) | {_DROPIN_DIR_REL}):
+            if rel_dir in restored_dropin_dirs:
+                continue
+            dropin_dir = root / rel_dir
+            if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+                try:
+                    # Only remove directory if empty (never disturb foreign drop-ins such as
+                    # caddy.service.d/99-local-admin.conf!).
+                    if dry_run:
+                        remaining_after = [
+                            child
+                            for child in dropin_dir.iterdir()
+                            if f"{rel_dir}/{child.name}" not in managed_set
+                            or f"{rel_dir}/{child.name}" in preserved
+                        ]
+                        if not remaining_after:
+                            actions.append(f"rmdir {dropin_dir}")
+                    elif not any(dropin_dir.iterdir()):
+                        actions.append(f"rmdir {dropin_dir}")
+                        dropin_dir.rmdir()
+                except OSError as _exc:
+                    pass
 
-        state_path = root / _MANAGED_STATE_REL
-        if state_path.exists():
-            actions.append(f"remove {state_path}")
-            if not dry_run:
-                state_path.unlink()
+        for state_rel in (_MANAGED_STATE_REL, _LAST_MIGRATION_REL):
+            state_path = root / state_rel
+            if state_path.exists() or state_path.is_symlink():
+                actions.append(f"remove {state_path}")
+                if not dry_run:
+                    state_path.unlink()
 
-        if removed or active_units:
+        cur_id_un = _read_symlink_release(root, _CURRENT_REL)
+        cur_is_stage2_un = cur_id_un is not None and is_stage2_release_dir(
+            root / _RELEASES_REL / cur_id_un
+        )
+        if cur_is_stage2_un or "etc/systemd/system/silvasonic.target" in managed_set:
+            for link_rel in (_CURRENT_REL, _PREVIOUS_REL):
+                link_path = root / link_rel
+                if link_path.exists() or link_path.is_symlink():
+                    actions.append(f"remove {link_path}")
+                    if not dry_run:
+                        link_path.unlink()
+
+        if removed or restored or stopped_units:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
+            if journald_removed:
+                actions.append("run systemctl restart systemd-journald")
             if not dry_run:
                 _run_tool(["systemctl", "daemon-reload"], check=False)
                 _run_tool(["udevadm", "control", "--reload"], check=False)
+                if journald_removed:
+                    _run_tool(["systemctl", "restart", "systemd-journald"], check=False)
 
-        return {
+        _reconcile_caddy_after_removal(
+            caddy_touched=caddy_touched,
+            caddyfile_restored="etc/caddy/Caddyfile" in restored,
+            dry_run=dry_run,
+            actions=actions,
+        )
+        if active_preserved_units:
+            _restart_restored_preserved_units(
+                active_preserved_units,
+                set(restored),
+                dry_run=dry_run,
+                actions=actions,
+            )
+
+        un_res: dict[str, Any] = {
             "ok": True,
             "command": "uninstall",
             "dry_run": dry_run,
-            "stopped_units": active_units,
+            "stopped_units": stopped_units,
             "removed_host_files": removed,
             "releases_kept": True,
             "data_kept": True,
             "actions": actions,
         }
+        if restored:
+            un_res["restored_host_files"] = restored
+        return un_res
 
 
 def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
@@ -2198,9 +7160,18 @@ def cmd_prune(args: argparse.Namespace) -> dict[str, Any]:
         }
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser whose CLI usage errors flow through the JSON error boundary (L2)."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise InstallerError(EXIT_USAGE, message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI parser for ``deploy/native/install.py``."""
-    parser = argparse.ArgumentParser(
+    parser = _JsonArgumentParser(
         prog="install.py",
         description="Manage Silvasonic native releases under /opt/silvasonic/releases/.",
         epilog=_HELP_EPILOG,
@@ -2245,6 +7216,34 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CHECK_TIMEOUT_S,
         help=f"Seconds to wait per restarted Recorder check (default: {DEFAULT_CHECK_TIMEOUT_S}).",
     )
+    p_inst.add_argument(
+        "--models-cache",
+        type=Path,
+        default=None,
+        help="Local cache directory for Stage 2 ML model files and archives.",
+    )
+    p_inst.add_argument(
+        "--skip-models",
+        action="store_true",
+        help="Skip Stage 2 ML model verification/fetching (for offline testing).",
+    )
+    p_inst.add_argument(
+        "--no-start-target",
+        action="store_true",
+        help=(
+            "Stage 2: return right after applying host files and reloads without "
+            "starting/restarting silvasonic-database-migrate, silvasonic.target, "
+            "caddy.service, or active Recorders."
+        ),
+    )
+    p_inst.add_argument(
+        "--containers-stopped",
+        action="store_true",
+        help=(
+            "Attest that legacy Podman station containers (API/Controller) have been "
+            "stopped before transitioning a station to Stage 2."
+        ),
+    )
     p_inst.set_defaults(func=cmd_install)
 
     p_rb = sub.add_parser(
@@ -2256,6 +7255,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_CHECK_TIMEOUT_S,
         help=f"Seconds to wait per restarted Recorder check (default: {DEFAULT_CHECK_TIMEOUT_S}).",
+    )
+    rb_db_group = p_rb.add_mutually_exclusive_group()
+    rb_db_group.add_argument(
+        "--restore-database",
+        action="store_true",
+        help=(
+            "Explicitly set aside the live database and restore the recorded pre-migration "
+            "backup when rolling back to a Stage 2 release with an older schema (D5)."
+        ),
+    )
+    rb_db_group.add_argument(
+        "--keep-database",
+        action="store_true",
+        help=(
+            "Roll back code and Recorders only while keeping the live database untouched "
+            "and leaving target Stage 2 services stopped (D5)."
+        ),
     )
     p_rb.set_defaults(func=cmd_rollback)
 
@@ -2355,36 +7371,59 @@ def _verify_root_only_writable(path: Path, *, label: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint printing one JSON object to stdout."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    """CLI entrypoint wrapped in one outermost JSON exception boundary (S11-2, B5)."""
+    completed_steps: list[str] = []
+    args: argparse.Namespace | None = None
+    root: Path | None = None
     try:
-        _verify_root_only_writable(Path(__file__), label="install.py")
-        result = args.func(args)
-    except InstallerError as exc:
-        payload: dict[str, Any] = {
-            "ok": False,
-            "command": args.command,
-            "exit_code": exc.code,
-            "error_type": type(exc).__name__,
-            "error": str(exc),
-            **exc.extra,
-        }
-        print(json.dumps(payload, indent=2))
-        return exc.code
+        try:
+            parser = build_parser()
+            args = parser.parse_args(argv)
+            raw_root = getattr(args, "root", None)
+            root = raw_root if isinstance(raw_root, Path) else None
+            args._completed_steps = completed_steps
+            _verify_root_only_writable(Path(__file__), label="install.py")
+            result = args.func(args)
+            rendered = json.dumps(_redact_json(result, root=root), indent=2)
+        except InstallerError as exc:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "command": getattr(args, "command", None),
+                "exit_code": exc.code,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                **exc.extra,
+            }
+            if "completed_steps" not in payload and completed_steps:
+                payload["completed_steps"] = list(completed_steps)
+            rendered_err = json.dumps(_redact_json(payload, root=root), indent=2)
+            print(rendered_err)
+            return exc.code
+        print(rendered)
+        return EXIT_OK
     except Exception as exc:
-        traceback.print_exc(file=sys.stderr)
+        safe_msg = _redact_secrets(str(exc), root=root)
+        safe_tb = _redact_secrets(traceback.format_exc(), root=root)
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"{type(exc).__name__}: {safe_msg}\n")
+        cmd_raw = getattr(args, "command", None)
+        cmd_str = cmd_raw if isinstance(cmd_raw, str) else None
         err_payload: dict[str, Any] = {
             "ok": False,
-            "command": getattr(args, "command", None),
+            "command": cmd_str,
             "exit_code": EXIT_ERROR,
             "error_type": type(exc).__name__,
-            "error": str(exc),
+            "error": safe_msg,
+            "completed_steps": [_redact_secrets(str(step), root=root) for step in completed_steps],
+            "traceback": safe_tb,
         }
-        print(json.dumps(err_payload, indent=2))
+        try:
+            rendered_unhandled = json.dumps(_redact_json(err_payload, root=root), indent=2)
+        except Exception:
+            rendered_unhandled = json.dumps(err_payload, indent=2, default=str)
+        with contextlib.suppress(OSError):
+            print(rendered_unhandled)
         return EXIT_ERROR
-    print(json.dumps(result, indent=2))
-    return EXIT_OK
 
 
 if __name__ == "__main__":
