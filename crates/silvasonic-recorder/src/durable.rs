@@ -1732,12 +1732,13 @@ fn maybe_test_block_sync(path: &Path, directory: bool) {
     }
 }
 
-/// Run-scoped deduplication gate for `segment.cache_advice_failed` warnings (R1).
+/// Per-run (`run_id`) deduplication gate for `segment.cache_advice_failed` warnings (R1, C1).
 ///
 /// A failed `posix_fadvise(POSIX_FADV_DONTNEED)` is never an error of the segment:
-/// emit one warning event per run (carrying the errno), then silence.
+/// emit one warning event per run (carrying `run_id` when known and the errno), then silence.
 #[derive(Debug, Default)]
 pub struct CacheAdviceWarningGate {
+    run_id: Option<String>,
     warned: AtomicBool,
     warnings_emitted: AtomicU64,
 }
@@ -1745,6 +1746,7 @@ pub struct CacheAdviceWarningGate {
 impl CacheAdviceWarningGate {
     pub const fn new_const() -> Self {
         Self {
+            run_id: None,
             warned: AtomicBool::new(false),
             warnings_emitted: AtomicU64::new(0),
         }
@@ -1754,23 +1756,48 @@ impl CacheAdviceWarningGate {
         Arc::new(Self::default())
     }
 
-    /// Emit `segment.cache_advice_failed` at most once for this gate. Returns `true`
+    /// Create a fresh warning gate scoped to one recording session's `run_id` (C1).
+    pub fn for_run(run_id: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            run_id: Some(run_id.into()),
+            warned: AtomicBool::new(false),
+            warnings_emitted: AtomicU64::new(0),
+        })
+    }
+
+    /// Optional `run_id` attached to this gate.
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
+    }
+
+    /// Emit `segment.cache_advice_failed` at most once for this run's gate. Returns `true`
     /// iff this call emitted the warning.
     pub fn warn_once(&self, stream: &str, filename: &str, errno: i32) -> bool {
         if !self.warned.swap(true, Ordering::AcqRel) {
             self.warnings_emitted.fetch_add(1, Ordering::AcqRel);
-            logging::warning(
-                "segment.cache_advice_failed",
-                &[
-                    ("stream", json!(stream)),
-                    ("filename", json!(filename)),
-                    ("errno", json!(errno)),
-                    (
-                        "error",
-                        json!(std::io::Error::from_raw_os_error(errno).to_string()),
-                    ),
-                ],
-            );
+            let err_text = std::io::Error::from_raw_os_error(errno).to_string();
+            if let Some(ref rid) = self.run_id {
+                logging::warning(
+                    "segment.cache_advice_failed",
+                    &[
+                        ("run_id", json!(rid)),
+                        ("stream", json!(stream)),
+                        ("filename", json!(filename)),
+                        ("errno", json!(errno)),
+                        ("error", json!(err_text)),
+                    ],
+                );
+            } else {
+                logging::warning(
+                    "segment.cache_advice_failed",
+                    &[
+                        ("stream", json!(stream)),
+                        ("filename", json!(filename)),
+                        ("errno", json!(errno)),
+                        ("error", json!(err_text)),
+                    ],
+                );
+            }
             true
         } else {
             false
@@ -1913,6 +1940,7 @@ enum MoverTask {
         req: PromoteRequest,
         on_complete: Option<MoverCallback>,
         _run_guard: Option<ActiveRunGuard>,
+        warn_gate: Option<Arc<CacheAdviceWarningGate>>,
     },
     Skip {
         seq: u64,
@@ -1933,12 +1961,25 @@ impl MoverHandle {
         on_complete: Option<MoverCallback>,
         run_guard: Option<ActiveRunGuard>,
     ) {
+        self.enqueue_with_callback_and_gate(req, on_complete, run_guard, None);
+    }
+
+    /// Enqueue a promotion request carrying a per-run [`CacheAdviceWarningGate`] so each
+    /// session (`run_id`) warns at most once on cache-advice failure even across reloads (C1).
+    pub fn enqueue_with_callback_and_gate(
+        &self,
+        req: PromoteRequest,
+        on_complete: Option<MoverCallback>,
+        run_guard: Option<ActiveRunGuard>,
+        warn_gate: Option<Arc<CacheAdviceWarningGate>>,
+    ) {
         let _ = set_target_xattr(&req.src, &req.final_name);
         let mut g = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         g.queue.push_back(MoverTask::Promote {
             req,
             on_complete,
             _run_guard: run_guard,
+            warn_gate,
         });
         self.shared.work_cv.notify_one();
     }
@@ -2128,6 +2169,7 @@ impl DurableMover {
             req,
             on_complete,
             _run_guard: run_guard,
+            warn_gate: None,
         });
         self.shared.work_cv.notify_one();
     }
@@ -2283,8 +2325,9 @@ fn mover_worker_loop(shared: Arc<MoverShared>) {
                 req,
                 on_complete,
                 _run_guard,
+                warn_gate,
             } => {
-                let event = run_sync_first_promote(&shared, req);
+                let event = run_sync_first_promote(&shared, req, warn_gate.as_deref());
                 if let Some(cb) = on_complete.as_ref().or(shared.on_event.as_ref()) {
                     cb(event);
                 }
@@ -2294,9 +2337,14 @@ fn mover_worker_loop(shared: Arc<MoverShared>) {
     }
 }
 
-fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEvent {
+fn run_sync_first_promote(
+    shared: &MoverShared,
+    req: PromoteRequest,
+    warn_gate: Option<&CacheAdviceWarningGate>,
+) -> MoverEvent {
     let started = Instant::now();
     let dst = req.data_dir.join(&req.final_name);
+    let effective_warn_gate = warn_gate.unwrap_or(&shared.cache_advice_warned);
 
     // Step 1 (R1): fsync file in `.buffer/` BEFORE renaming into `data/`, then advise
     // `POSIX_FADV_DONTNEED` on the same synced file descriptor before releasing it.
@@ -2308,7 +2356,7 @@ fn run_sync_first_promote(shared: &MoverShared, req: PromoteRequest) -> MoverEve
             &shared.stream_name,
             &req.final_name,
             &*shared.advise_fn,
-            &shared.cache_advice_warned,
+            effective_warn_gate,
         ),
     };
     if let Err(err) = sync_file_res {
@@ -4251,5 +4299,74 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&data_raw).unwrap().flatten().count(), 3);
         assert!(fs::read_dir(&buf_raw).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn c1_persistent_mover_warns_once_per_run_id_even_when_interleaved() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_workspace(tmp.path()).unwrap();
+        let buf_dir = tmp.path().join(".buffer/raw");
+        let data_dir = tmp.path().join("data/raw");
+
+        let advise_calls = Arc::new(AtomicUsize::new(0));
+        let advise_cb = Arc::clone(&advise_calls);
+        let mut mover = DurableMover::with_advise_fn(
+            "raw",
+            Arc::new(move |_f| {
+                advise_cb.fetch_add(1, Ordering::SeqCst);
+                Err(libc::EINVAL)
+            }),
+            CacheAdviceWarningGate::new(),
+            None,
+        );
+        let handle = mover.handle();
+        let gate_run1 = CacheAdviceWarningGate::for_run("aa440001");
+        let gate_run2 = CacheAdviceWarningGate::for_run("bb440002");
+
+        // Interleave segments from run 1 and run 2 on the same persistent mover.
+        for (idx, (run_id, seq, gate)) in [
+            ("aa440001", 0u64, &gate_run1),
+            ("aa440001", 1u64, &gate_run1),
+            ("bb440002", 0u64, &gate_run2),
+            ("aa440001", 2u64, &gate_run1),
+            ("bb440002", 1u64, &gate_run2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let src = buf_dir.join(format!("{run_id}_{seq:08}.part.flac"));
+            let payload = format!("seg-{idx}");
+            fs::write(&src, payload.as_bytes()).unwrap();
+            let final_name = format!("2026-12-12T10-00-0{idx}Z_1s_{run_id}_{seq:08}.flac");
+            handle.enqueue_with_callback_and_gate(
+                PromoteRequest {
+                    src,
+                    data_dir: data_dir.clone(),
+                    final_name,
+                    size_bytes: payload.len() as u64,
+                    seq,
+                },
+                None,
+                None,
+                Some(Arc::clone(gate)),
+            );
+        }
+        assert!(mover.finish_and_wait_until(Instant::now() + Duration::from_secs(5)));
+
+        assert_eq!(advise_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(gate_run1.run_id(), Some("aa440001"));
+        assert_eq!(gate_run2.run_id(), Some("bb440002"));
+        assert_eq!(
+            gate_run1.warnings_emitted(),
+            1,
+            "run 1 must warn exactly once across its 3 segments"
+        );
+        assert_eq!(
+            gate_run2.warnings_emitted(),
+            1,
+            "run 2 must warn exactly once across its 2 segments"
+        );
+        assert_eq!(mover.failed_syncs(), 0);
+        assert_eq!(fs::read_dir(&data_dir).unwrap().flatten().count(), 5);
     }
 }

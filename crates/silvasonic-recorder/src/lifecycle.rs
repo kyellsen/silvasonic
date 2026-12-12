@@ -471,7 +471,6 @@ pub fn run_lifecycle_with_hooks(
     let mut active_ws: Option<WorkspaceRuntime> = None;
     let mut retained_ws: HashMap<PathBuf, WorkspaceRuntime> = HashMap::new();
     let failed_syncs = FailedSyncSet::new();
-    let cache_advice_warned = CacheAdviceWarningGate::new();
     let shared_exit_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let mut pending_reload: Option<(String, Box<RecorderConfigDoc>)> = None;
     let mut last_standby_wd_ping = Instant::now();
@@ -645,10 +644,7 @@ pub fn run_lifecycle_with_hooks(
                         break EXIT_USAGE_OR_INSTALL;
                     }
                 };
-                let movers = match WorkspaceMovers::try_new(
-                    Arc::clone(&failed_syncs),
-                    Arc::clone(&cache_advice_warned),
-                ) {
+                let movers = match WorkspaceMovers::try_new(Arc::clone(&failed_syncs)) {
                     Ok(m) => m,
                     Err(err) => {
                         drop(opened_capture);
@@ -687,6 +683,7 @@ pub fn run_lifecycle_with_hooks(
         //    neither rescue nor journal completion runs.
         let is_same_ws_reload = is_reload && same_ws;
         let session_run_id = generate_run_id();
+        let session_cache_advice_warned = CacheAdviceWarningGate::for_run(&session_run_id);
 
         // 6. Narrow systemd watchdog to 2 * stall_timeout_s before entering Recording (N-8).
         let rec_wd_usec = (doc.stall_timeout_s * 2.0 * 1_000_000.0).round() as u64;
@@ -796,7 +793,7 @@ pub fn run_lifecycle_with_hooks(
             let seg_dur = session_cfg.segment_duration_s;
             let active_runs_bg = Arc::clone(active_ws.as_ref().unwrap().movers.active_runs());
             let failed_syncs_bg = Arc::clone(&failed_syncs);
-            let cache_advice_warned_bg = Arc::clone(&cache_advice_warned);
+            let cache_advice_warned_bg = Arc::clone(&session_cache_advice_warned);
             let rescue_slot_bg = Arc::clone(&active_ws.as_ref().unwrap().rescue_bg);
             let entry_started_bg = Arc::clone(&active_ws.as_ref().unwrap().entry_recovery_started);
             let counts_bg = journal_counts.clone();
@@ -882,25 +879,26 @@ pub fn run_lifecycle_with_hooks(
                 None
             };
 
-        let (session_mover_handles, session_fatal_slot) = match active_ws
-            .as_mut()
-            .unwrap()
-            .movers
-            .prepare_session(session_cfg.raw_enabled, session_cfg.processed_enabled, None)
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                drop(opened_capture);
-                watcher_done.store(true, Ordering::Release);
-                if let Some(h) = watcher_handle {
-                    join_bounded(h, Duration::from_millis(500));
+        let (session_mover_handles, session_fatal_slot) =
+            match active_ws.as_mut().unwrap().movers.prepare_session(
+                session_cfg.raw_enabled,
+                session_cfg.processed_enabled,
+                None,
+                session_cache_advice_warned,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(opened_capture);
+                    watcher_done.store(true, Ordering::Release);
+                    if let Some(h) = watcher_handle {
+                        join_bounded(h, Duration::from_millis(500));
+                    }
+                    let msg = format!("failed to spawn mover thread: {err}");
+                    logging::error("pipeline.internal_error", &[("error", json!(msg))]);
+                    status.set_stopped(RecorderStatusReason::Crashed, Some(msg));
+                    break EXIT_INTERNAL;
                 }
-                let msg = format!("failed to spawn mover thread: {err}");
-                logging::error("pipeline.internal_error", &[("error", json!(msg))]);
-                status.set_stopped(RecorderStatusReason::Crashed, Some(msg));
-                break EXIT_INTERNAL;
-            }
-        };
+            };
 
         let outcome = run_pipeline_session_with_workspace(
             &session_cfg,
