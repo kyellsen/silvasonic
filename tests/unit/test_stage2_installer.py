@@ -1467,6 +1467,37 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert "SILVASONIC_GATEWAY_USER=silvasonic" not in scrubbed
         assert "sft_secret_fleet_token_999" not in scrubbed
 
+    def test_r2_f4_non_secret_env_value_never_mangles_stage1_or_stage2_json(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 F4/F2: non-secret env values like STATION_LABEL=recorder never mangle JSON."""
+        root, _ = _setup_station_root(tmp_path)
+        rec = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec])
+        _init_station_env(bin_dir, root)
+        (root / "etc" / "silvasonic" / "fleet.env").write_text(
+            "SILVASONIC_FLEET_STATION_LABEL=recorder\n"
+            "SILVASONIC_FLEET_TOKEN=sft_secret_f4_token_999\n",
+            encoding="utf-8",
+        )
+        tb, rel = _build_stage2_tarball(tmp_path, stage=1)
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb)]
+        )
+        assert code == 0, out
+        assert out["release_id"] == rel
+        assert out["restarted_units"] == [rec], out["restarted_units"]
+        assert all("<REDACTED>" not in a for a in out["actions"]), out["actions"]
+
+        # Full env line and secret-key token MUST still be scrubbed if leaked in an error.
+        inst = _load_module("silvasonic_install_r2_f4", _INSTALL_SCRIPT)
+        scrubbed = inst._redact_secrets(
+            "leaked SILVASONIC_FLEET_STATION_LABEL=recorder and sft_secret_f4_token_999",
+            root=root,
+        )
+        assert "SILVASONIC_FLEET_STATION_LABEL=recorder" not in scrubbed
+        assert "sft_secret_f4_token_999" not in scrubbed
+
     def test_l5_streaming_tarball_verify_and_unpack_avoids_holding_full_bundle_in_ram(
         self, tmp_path: Path
     ) -> None:
