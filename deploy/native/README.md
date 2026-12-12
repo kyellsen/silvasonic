@@ -324,3 +324,35 @@ Use this manual procedure if the first rollout must return to `v0.9.3` (containe
        -e silvasonic_ghcr_tag=<prior_tag> \
        -e silvasonic_runtime_path=/run/user/<station_uid>/silvasonic
      ```
+
+---
+
+## Stage 2 Native Units, Gateway, and Host Drop-Ins (TO-BE)
+
+> **Status:** `partial` — authored under `deploy/native/` and verified by static unit tests (`tests/unit/test_native_units.py`) and offline `systemd-analyze verify`; **TO-BE** until installed and proven on a Raspberry Pi 5 station (Debian 13, `aarch64`, systemd 257).
+
+### Stage 2 File Inventory (TO-BE)
+
+| File | Purpose | Status |
+| --- | --- | --- |
+| `systemd/silvasonic.target` | Umbrella station target (`WantedBy=multi-user.target`) pulling in Tier 1 services and E-1 marker-gated analysis workers (`PartOf=silvasonic.target`); never references or blocks `silvasonic-recorder@*`. | `partial` (TO-BE) |
+| `systemd/silvasonic-database-migrate.service` | Unprivileged `Type=oneshot` (`User=silvasonic`, `RemainAfterExit=yes`) schema migration ordered `Before=` all five SQLite DB-client services (`192M/256M`, offline). | `partial` (TO-BE) |
+| `systemd/silvasonic-controller.service` | Native Station Controller (`User=silvasonic`, `SupplementaryGroups=audio`, `Type=notify`, `WatchdogSec=60s`, `128M/160M`, offline, `LoadCredential=encryption-key`). | `partial` (TO-BE) |
+| `systemd/silvasonic-processor.service` | Data Processor — Indexer, Janitor, Cloud-Sync uploader, and sole species portrait fetcher (`User=silvasonic`, `Type=notify`, `WatchdogSec=120s`, `208M/256M`, outbound network, `LoadCredential=encryption-key`, `MemoryDenyWriteExecute=no` for `soundfile`/`cffi`). | `partial` (TO-BE) |
+| `systemd/silvasonic-api.service` | Station API on loopback `127.0.0.1:8000` (`User=silvasonic`, `SupplementaryGroups=systemd-journal`, `Type=notify`, `WatchdogSec=60s`, `192M/256M`, `IPAddressAllow=localhost`, `SILVASONIC_LOG_SOURCE=journald`, `SILVASONIC_API_TRUSTED_PROXIES=127.0.0.1,::1`, uses core `DEFAULT_SOCKET`). | `partial` (TO-BE) |
+| `systemd/silvasonic-birdnet.service` | Offline BirdNET worker (`User=silvasonic`, `Type=notify`, `WatchdogSec=180s`, B-9 backoff/start limit, E-1 marker-gated, `448M/512M` 4 GB base overridden by `ram_dropin.py`, `OOMScoreAdjust=500`, `MemoryDenyWriteExecute=no`). | `partial` (TO-BE) |
+| `systemd/silvasonic-bats.service` | Offline Bats ultrasonic worker (`User=silvasonic`, `Type=notify`, `WatchdogSec=180s`, B-9 backoff/start limit, E-1 marker-gated, `OPENBLAS_NUM_THREADS=1`, `448M/512M` 4 GB base overridden by `ram_dropin.py`, `OOMScoreAdjust=500`, `MemoryDenyWriteExecute=no`). | `partial` (TO-BE) |
+| `systemd/silvasonic-fleet-agent.service` | Optional outbound Fleet status agent gated by `ConditionPathExists=/etc/silvasonic/fleet.env` (`User=silvasonic`, `Type=notify`, `WatchdogSec=120s`, `96M/128M`, `LoadCredential=fleet-token`, no DB or recordings access). | `partial` (TO-BE) |
+| `systemd/silvasonic-network-helper.service` | Stage 2 root host daemon installed by the later Stage 2 installer package (`Type=notify`, `96M/128M`, `OOMScoreAdjust=900`, `AF_UNIX AF_NETLINK`, `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic`). `deploy/network-helper/silvasonic-network-helper.service` remains untouched for the Stage 1 prototype playbook; unit tests enforce parity on socket path, mode, group, state path, and trial timeout. | `partial` (TO-BE) |
+| `caddy/Caddyfile` | Native Station Gateway configuration: `auto_https off`, single configurable listen address (`{$SILVASONIC_GATEWAY_ADDRESS::80}`), `basic_auth`, access logs to `stderr` (journald), `/api/*` reverse proxy to `127.0.0.1:8000` forwarding `X-Forwarded-Proto`/`X-Forwarded-Host`, and static SPA root `/opt/silvasonic/current/web`. | `partial` (TO-BE) |
+| `caddy/caddy.service.d/silvasonic.conf` | Hardening and resource drop-in for Debian's packaged `caddy.service` (`48M/64M`, `OOMScoreAdjust=300`, `EnvironmentFile=-/etc/silvasonic/gateway.env`, `ProtectSystem=strict`, `ProtectHome=yes`, `InaccessiblePaths=/run/dbus/system_bus_socket`, `AmbientCapabilities=CAP_NET_BIND_SERVICE`; no file-based log directory). | `partial` (TO-BE) |
+| `journald/50-silvasonic.conf` | `systemd-journald` drop-in (`Storage=persistent`, `SystemMaxUse=500M`, `SyncIntervalSec=30s`) bounding SD-card log storage and sync cadence. | `partial` (TO-BE) |
+| `tmpfiles/silvasonic.conf` | Extended below Stage 1's `/run/silvasonic` and `/run/silvasonic-network-helper` lines with the six static singleton subdirectories (`/run/silvasonic/{controller,processor,api,birdnet,bats,fleet-agent}`, `0755 silvasonic:silvasonic`). | `partial` (TO-BE) |
+| `ram_dropin.py` | Stdlib-only helper rendering per-RAM-class `20-silvasonic-ram.conf` memory drop-ins for BirdNET and Bats (`<= 4096 MiB`: `448M/512M` and `448M/512M`; `> 4096 MiB`: `1024M/1152M` and `512M/640M`). | `partial` (TO-BE) |
+
+### Gateway, Host Drop-Ins, and 4 GB Memory Budget (TO-BE)
+
+- **Gateway (`caddy/Caddyfile` & `caddy/caddy.service.d/silvasonic.conf`):** Serves plain HTTP today (`auto_https off`) from a single site address (`{$SILVASONIC_GATEWAY_ADDRESS::80}`) with no hardcoded scheme in redirects or headers, forwarding `X-Forwarded-Proto` and `X-Forwarded-Host` to `127.0.0.1:8000` so enabling HTTPS later needs no web rebuild. Gateway credentials live exclusively in `/etc/silvasonic/gateway.env` (`0600 root:root`), and access logs go to `stderr` for `systemd-journald`.
+- **Slice placement:** All Stage 2 service units and the Caddy drop-in sit in `silvasonic.slice`; only `silvasonic-recorder@.service` sits in `silvasonic-capture.slice`.
+- **Per-RAM-class worker drop-ins (`ram_dropin.py`):** Reads `/proc/meminfo` (`MemTotal` in MiB) for the Stage 2 installer (`<= 4096 MiB` -> BirdNET `448M/512M`, Bats `448M/512M`; `> 4096 MiB` -> BirdNET `1024M/1152M`, Bats `512M/640M`).
+- **4 GB Pi 5 steady-state memory budget (ADR-0020):** `64 (Caddy) + 160 (Controller) + 256 (Processor) + 256 (API) + 128 (Fleet-Agent) + 128 (Network-Helper) + 2 × 256 (Recorders) + 512 (BirdNET) + 512 (Bats) = 2528 MiB <= 2560 MiB` (`silvasonic-database-migrate.service` at `256M` is a short-lived oneshot). OOM priority order: Recorder (`-999`) < infrastructure (`300`) < workers (`500`) < network helper (`900`).
