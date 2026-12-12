@@ -69,6 +69,7 @@ const live: NavEntry = {
   icon: Radio,
   area: "silvasonic",
   timeAxis: false,
+  capability: "live_audio",
 };
 const environment: NavEntry = {
   id: "environment",

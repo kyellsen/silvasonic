@@ -3,6 +3,7 @@ import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import {
   budgetPhaseLabel,
+  isAnalyzer,
   isSpeciesCategory,
   moduleLabel,
   speciesGroupLabel,
@@ -15,6 +16,9 @@ describe("the words for the contract's enums", () => {
     expect(moduleLabel("remote_access")).toBe("Remote access");
     expect(moduleLabel("cloud_sync")).toBe("Upload");
     expect(moduleLabel("birdnet")).toBe("BirdNET");
+    expect(isAnalyzer("birdnet")).toBe(true);
+    expect(isAnalyzer("bats")).toBe(true);
+    expect(isAnalyzer("weather")).toBe(false);
   });
 
   it("says that no budget is set", () => {

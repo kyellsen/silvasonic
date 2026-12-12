@@ -211,3 +211,94 @@ test("the app starts and changes page without an error in the page", async ({ pa
   await expect(page.getByTestId("microphone-card").first()).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("live appears in navigation only when the station advertises live_audio", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const nav = page.getByTestId(phone ? "tab-bar" : "menu");
+
+  // Default recorded station lacks `live_audio`: no Live link in navigation.
+  await page.goto("/");
+  await expect(nav).toBeVisible();
+  await expect(nav.getByRole("link", { name: "Live" })).toHaveCount(0);
+
+  // Station advertising `live_audio`: Live appears in menu / tab bar.
+  await page.unrouteAll();
+  await playBack(page, {
+    "/info": { ...recorded.info, capabilities: [...recorded.info.capabilities, "live_audio"] },
+  });
+  await page.reload();
+  await expect(nav.getByRole("link", { name: "Live" })).toBeVisible();
+});
+
+test("header notifications can be narrowed by min_severity", async ({ page }) => {
+  const microphone = recorded.microphones.items[0];
+  const base = {
+    state: "active",
+    subject: null,
+    params: {},
+    raised_at: "2026-12-05T17:32:24Z",
+  };
+  await page.unrouteAll();
+  await playBack(page, {
+    "/alerts": {
+      items: [
+        {
+          ...base,
+          id: "270c9a53-e930-52cb-b2eb-994272c73bf8",
+          code: "recording.stalled",
+          severity: "critical",
+          subject: { type: "microphone", id: microphone?.id },
+        },
+        {
+          ...base,
+          id: "270c9a53-e930-52cb-b2eb-994272c73bf9",
+          code: "storage.warning",
+          severity: "warning",
+          params: { used_percent: 72 },
+        },
+        {
+          ...base,
+          id: "270c9a53-e930-52cb-b2eb-994272c73bfa",
+          code: "update.available",
+          severity: "info",
+        },
+      ],
+      next_cursor: null,
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Notifications: 3 open" }).click();
+  const list = page.getByTestId("alerts");
+  await expect(list.getByRole("listitem")).toHaveCount(3);
+
+  const severity = page.getByTestId("notifications-severity");
+  await expect(severity.getByRole("radio", { name: "All" })).toBeChecked();
+
+  const criticalReq = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === "/api/v1/alerts" && url.searchParams.get("min_severity") === "critical";
+  });
+  await severity.getByText("Critical", { exact: true }).click();
+  await criticalReq;
+  await expect(severity.getByRole("radio", { name: "Critical" })).toBeChecked();
+  await expect(list.getByRole("listitem")).toHaveCount(1);
+  await expect(list.getByRole("listitem").first()).toContainText("A microphone is not recording");
+  // The bell badge still reports all 3 open alerts.
+  await expect(page.getByTestId("notifications-badge")).toHaveText("3");
+
+  const warningReq = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === "/api/v1/alerts" && url.searchParams.get("min_severity") === "warning";
+  });
+  await severity.getByText("Warning+", { exact: true }).click();
+  await warningReq;
+  await expect(severity.getByRole("radio", { name: "Warning+" })).toBeChecked();
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+
+  await severity.getByText("All", { exact: true }).click();
+  await expect(severity.getByRole("radio", { name: "All" })).toBeChecked();
+  await expect(list.getByRole("listitem")).toHaveCount(3);
+  await expect(page.getByTestId("notifications-badge")).toHaveText("3");
+});
