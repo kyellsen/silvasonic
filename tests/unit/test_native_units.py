@@ -242,10 +242,12 @@ def _caddy_top_level_blocks(active: list[str]) -> list[tuple[str, list[str]]]:
     body: list[str] = []
     depth = 0
     for line in active:
-        opens = line.count("{")
-        closes = line.count("}")
+        # Remove inline Caddy placeholders ({$VAR}, {scheme}, {host}, ...) before counting braces.
+        without_placeholders = re.sub(r"\{[^{}\s]+\}", "", line)
+        opens = without_placeholders.count("{")
+        closes = without_placeholders.count("}")
         if depth == 0:
-            header = line.split("{", 1)[0].strip()
+            header = line.removesuffix("{").strip() if opens > closes else line.strip()
             body = []
             depth += opens - closes
             if depth == 0:
