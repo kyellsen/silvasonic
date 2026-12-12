@@ -844,6 +844,46 @@ class TestHarnessPolicyAndScope:
                 f"{key}={child_env[key]!r} must stay inside tmp_path={tmp_path!r}"
             )
 
+    def test_preflight_sets_short_basetemp_tmpdir_instead_of_writing_to_system_tmp(
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """F4: keep ansible multiprocessing AF_UNIX sockets inside basetemp when <= 75 bytes."""
+        env_dump = tmp_path / "preflight_env.json"
+        fake_bin = _write_fake_ansible(
+            tmp_path / "fake-ansible-tmpdir",
+            "import json, os, pathlib, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('ansible-playbook [core 2.22.1-tmp]')\n"
+            "    sys.exit(0)\n"
+            f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
+            "out = pathlib.Path(os.environ['SILVASONIC_HARNESS_RESULTS'])\n"
+            "out.write_text(json.dumps([{'play': 'engine_preflight', 'task': 'preflight_ok', "
+            "'status': 'ok', 'changed': False, 'censored': False, 'msg': 'ok', "
+            "'failed_when_result': None, 'warnings': [], 'deprecations': []}]))\n"
+            "sys.exit(0)\n",
+        )
+        ambient_long = "/invented/" + "x" * 100
+        monkeypatch.setenv("TMPDIR", ambient_long)
+
+        basetemp = tmp_path_factory.getbasetemp()
+        preflight = _run_engine_preflight(tmp_path_factory.mktemp("f4pre"), binary=fake_bin)
+        assert preflight.ok is True
+
+        child_env: dict[str, str] = json.loads(env_dump.read_text(encoding="utf-8"))
+        short_candidate = basetemp / "t"
+        if len(str(short_candidate)) <= 75:
+            assert "TMPDIR" in child_env, (
+                f"Expected TMPDIR under basetemp ({short_candidate}) to avoid /tmp writes"
+            )
+            assert Path(child_env["TMPDIR"]).is_relative_to(basetemp)
+            assert len(child_env["TMPDIR"]) <= 75
+            assert child_env["TMPDIR"] != ambient_long
+        else:
+            assert "TMPDIR" not in child_env
+
     def test_session_header_reports_engine_version_or_missing(
         self,
         tmp_path: Path,
