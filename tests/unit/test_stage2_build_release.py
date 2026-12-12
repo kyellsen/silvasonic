@@ -188,7 +188,7 @@ def _make_stage2_fixture(
 ) -> dict[str, Path]:
     """Create a complete synthetic Stage 2 fixture repository, venv, python, web, and binary."""
     repo = base / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     (repo / "pyproject.toml").write_text(
         '[project]\nname = "silvasonic"\nversion = "0.13.0"\n',
         encoding="utf-8",
@@ -1139,6 +1139,28 @@ class TestStage2MissingArtifactsAndValidation:
                 bytecode_python_executable=Path(sys.executable),
             )
 
+        # 6. pyvenv.cfg pointing to wrong release or host /usr/bin refused
+        fx6 = _make_stage2_fixture(tmp_path / "c6")
+        (fx6["venv_dir"] / "pyvenv.cfg").write_text(
+            "home = /opt/silvasonic/releases/0.13.0+ffffffff/python/bin\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(build_release.ReleaseBuildError, match=r"pyvenv\.cfg"):
+            build_release.package_release(
+                repo_root=fx6["repo"],
+                binary_path=fx6["binary"],
+                arch="amd64",
+                commit=_COMMIT,
+                output_dir=tmp_path / "out6",
+                built_at=_BUILT_AT,
+                stage=2,
+                python_dir=fx6["python_dir"],
+                venv_dir=fx6["venv_dir"],
+                web_dir=fx6["web_dir"],
+                bytecode_required_modules=mods,
+                bytecode_python_executable=Path(sys.executable),
+            )
+
 
 @pytest.mark.unit
 class TestStage2CliAndFallbacks:
@@ -1229,6 +1251,8 @@ class TestStage2CliAndFallbacks:
         )
         assert loaded == sample_models
         assert seen_cmd[0] == str(fx["venv_dir"] / "bin" / "python")
+        assert "-I" in seen_cmd
+        assert "-B" in seen_cmd
         assert "export-manifest" in seen_cmd
 
     def test_stage2_zstd_cli_fallback_compress_and_decompress(
@@ -1272,3 +1296,93 @@ class TestStage2CliAndFallbacks:
         assert sha == hashlib.sha256(b"ZSTD:tar-stream-bytes").hexdigest()
         build_release._decompress_file_zstd(dst_zst, dst_tar)
         assert dst_tar.read_bytes() == b"tar-stream-bytes"
+
+    def test_cli_stage2_build_venv_flag_and_invalid_flag_combinations(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        fx = _make_stage2_fixture(tmp_path)
+        called: dict[str, Any] = {}
+
+        def _fake_build_stage2_venv(**kwargs: Any) -> tuple[Path, Path]:
+            called.update(kwargs)
+            return fx["python_dir"], fx["venv_dir"]
+
+        real_verify_tb = build_release.verify_tarball_bytecode
+
+        def _verify_with_fixture_mods(tarball_path: Path, **kwargs: Any) -> dict[str, Any]:
+            return real_verify_tb(
+                tarball_path,
+                repo_root=kwargs["repo_root"],
+                required_modules=("synth_station", "synth_station.core", "synth_stdlib_mod"),
+                python_executable=Path(sys.executable),
+            )
+
+        monkeypatch.setattr(build_release, "build_stage2_venv", _fake_build_stage2_venv)
+        monkeypatch.setattr(build_release, "verify_tarball_bytecode", _verify_with_fixture_mods)
+
+        code = build_release.main(
+            [
+                "--stage",
+                "2",
+                "--repo-root",
+                str(fx["repo"]),
+                "--arch",
+                "arm64",
+                "--commit",
+                _COMMIT,
+                "--binary",
+                str(fx["binary"]),
+                "--build-venv",
+                "--release-root",
+                str(tmp_path / "relroot"),
+                "--uv-bin",
+                "/usr/local/bin/uv",
+                "--offline",
+                "--web-dir",
+                str(fx["web_dir"]),
+                "--built-at",
+                _BUILT_AT,
+                "--output-dir",
+                str(tmp_path / "out"),
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0, payload
+        assert payload["stage"] == 2
+        assert called["release_root"] == tmp_path / "relroot"
+        assert called["uv_bin"] == "/usr/local/bin/uv"
+        assert called["offline"] is True
+        assert called["arch"] == "arm64"
+
+        # --stage 2 with --allow-missing-r2a-units is refused.
+        code_bad_r2a = build_release.main(["--stage", "2", "--allow-missing-r2a-units"])
+        err_r2a = json.loads(capsys.readouterr().out)
+        assert code_bad_r2a == 1
+        assert err_r2a["ok"] is False
+        assert "--allow-missing-r2a-units" in err_r2a["error"]
+
+        # --stage 2 --build-venv with --python-dir is refused.
+        code_bad_combo = build_release.main(
+            [
+                "--stage",
+                "2",
+                "--repo-root",
+                str(fx["repo"]),
+                "--arch",
+                "arm64",
+                "--commit",
+                _COMMIT,
+                "--binary",
+                str(fx["binary"]),
+                "--build-venv",
+                "--python-dir",
+                str(fx["python_dir"]),
+            ]
+        )
+        err_combo = json.loads(capsys.readouterr().out)
+        assert code_bad_combo == 1
+        assert err_combo["ok"] is False
+        assert "--build-venv" in err_combo["error"]

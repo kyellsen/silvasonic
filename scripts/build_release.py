@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
-"""Build and package a Stage 1 Silvasonic native Recorder release tarball.
+"""Build and package a Stage 1 or Stage 2 Silvasonic native release tarball.
 
 Produces ``silvasonic-<version>+<sha>-linux-<arch>.tar.zst`` for ``arm64`` or
-``amd64`` containing:
+``amd64``.
+
+Stage 1 (default, ``--stage 1``) contains:
 
 * ``bin/silvasonic-recorder`` (release build, ``--locked``, stripped)
 * ``deploy/native/**`` as checked into the repository
 * ``manifest.json`` conforming to ``contracts/release-manifest/schema.json``
+
+Stage 2 (``--stage 2``) adds the full station stack (ADR-0042 §2.8, B-8, E-2):
+
+* ``python/`` and ``venv/`` (including pre-compiled PEP 552 ``__pycache__/*.pyc``)
+* ``web/`` (static SvelteKit SPA from ``web/build``)
+* ``share/openapi.yaml`` and ``share/config/{defaults.yml,profiles/*.yml}``
+* ``release.env`` (``SILVASONIC_RELEASE_VERSION=<version>+<sha>``)
+* ``manifest.json`` v1.1.0 with ``min_schema_version``, ``models``, all 5
+  station contracts, and ``python_env`` artefacts (Decision D-A), verified by
+  running bytecode verification on the unpacked tarball before publishing.
 
 Both the GitHub Actions ``release`` job and ``just release-local`` invoke this
 script.  Standard library only (runs under system Python 3.12+).
@@ -29,12 +41,15 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import traceback
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RELEASE_ROOT = Path("/opt/silvasonic/releases")
 
 #: Tarball architecture token -> ``release-manifest.target_arch`` enum value.
 ARCH_TO_TARGET: dict[str, str] = {
@@ -69,6 +84,15 @@ STAGE1_CONTRACTS: tuple[str, ...] = (
     "service-status",
 )
 
+#: Contracts carried by the Stage 2 full-stack station release.
+STAGE2_CONTRACTS: tuple[str, ...] = (
+    "fleet-report",
+    "recorder-config",
+    "release-manifest",
+    "segment-journal",
+    "service-status",
+)
+
 #: Native deployment files required in a complete Stage 1 release tarball.
 REQUIRED_NATIVE_FILES: tuple[str, ...] = (
     "deploy/native/install.py",
@@ -77,6 +101,32 @@ REQUIRED_NATIVE_FILES: tuple[str, ...] = (
     "deploy/native/systemd/silvasonic-capture.slice",
     "deploy/native/udev/90-silvasonic-recorder.rules",
     "deploy/native/tmpfiles/silvasonic.conf",
+)
+
+#: Files required in a complete Stage 2 full-stack release tarball (S11-1, F1, A2).
+REQUIRED_STAGE2_FILES: tuple[str, ...] = (
+    "bin/silvasonic-recorder",
+    "release.env",
+    "venv/bin/python",
+    "venv/pyvenv.cfg",
+    "web/index.html",
+    "share/openapi.yaml",
+    "share/config/defaults.yml",
+    *REQUIRED_NATIVE_FILES,
+    "deploy/native/ram_dropin.py",
+    "deploy/native/systemd/silvasonic.slice",
+    "deploy/native/stage2/systemd/silvasonic.target",
+    "deploy/native/stage2/systemd/silvasonic-database-migrate.service",
+    "deploy/native/stage2/systemd/silvasonic-controller.service",
+    "deploy/native/stage2/systemd/silvasonic-processor.service",
+    "deploy/native/stage2/systemd/silvasonic-api.service",
+    "deploy/native/stage2/systemd/silvasonic-birdnet.service",
+    "deploy/native/stage2/systemd/silvasonic-bats.service",
+    "deploy/native/stage2/systemd/silvasonic-fleet-agent.service",
+    "deploy/native/stage2/systemd/silvasonic-network-helper.service",
+    "deploy/native/stage2/caddy/Caddyfile",
+    "deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf",
+    "deploy/native/stage2/journald/50-silvasonic.conf",
 )
 
 #: Debian 13 (Trixie) runtime ABI ceiling for ``silvasonic-recorder``.
@@ -123,8 +173,16 @@ _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _SEMVER_BASE_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 _NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 _VER_NEED_RE = re.compile(r"\bName:\s+([A-Z]+)_([0-9][0-9.]*[A-Za-z0-9._]*|PRIVATE)\b")
+_MIGRATION_FILE_RE = re.compile(r"^(?P<number>\d{4})_(?P<name>[a-z0-9]+(?:_[a-z0-9]+)*)\.sql$")
+_PATH_SEGMENT = (
+    r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.\.[A-Za-z0-9._+@-]+)"
+)
+_RELATIVE_PATH_RE = re.compile(f"^{_PATH_SEGMENT}(?:/{_PATH_SEGMENT})*$")
 _SKIPPED_NAMES = frozenset({"__pycache__", ".DS_Store"})
 _SKIPPED_SUFFIXES = (".pyc", ".pyo")
+_CHUNK_BYTES = 1024 * 1024
 
 
 class ReleaseBuildError(RuntimeError):
@@ -143,6 +201,29 @@ class PackageResult:
     tarball_path: Path
     tarball_sha256: str
     artifact_count: int
+    stage: int = 1
+    min_schema_version: int | None = None
+    model_count: int = 0
+
+
+def _import_sibling_script(module_name: str) -> Any:
+    """Import a sibling stdlib-only helper script from ``scripts/``."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    return importlib.import_module(module_name)
+
+
+def is_stage2_manifest(manifest: dict[str, Any]) -> bool:
+    """Return True iff ``manifest`` represents a Stage 2 release (Decision D-A).
+
+    A release is Stage 2 if and only if its manifest lists at least one artefact
+    of kind ``python_env``.
+    """
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list):
+        return False
+    return any(isinstance(entry, dict) and entry.get("kind") == "python_env" for entry in artifacts)
 
 
 def read_workspace_version(repo_root: Path) -> str:
@@ -192,10 +273,14 @@ def resolve_commit(repo_root: Path, commit: str | None) -> str:
     return head_sha
 
 
-def read_contract_versions(repo_root: Path) -> dict[str, str]:
+def read_contract_versions(
+    repo_root: Path,
+    *,
+    contract_names: Sequence[str] = STAGE1_CONTRACTS,
+) -> dict[str, str]:
     """Read semantic contract versions from ``contracts/<name>/schema.json``."""
     versions: dict[str, str] = {}
-    for name in STAGE1_CONTRACTS:
+    for name in contract_names:
         schema_file = repo_root / "contracts" / name / "schema.json"
         if not schema_file.is_file():
             raise ReleaseBuildError(f"missing contract schema: {schema_file}")
@@ -207,16 +292,160 @@ def read_contract_versions(repo_root: Path) -> dict[str, str]:
     return dict(sorted(versions.items()))
 
 
-def classify_artifact_kind(rel_path: str) -> str:
+def read_min_schema_version(repo_root: Path) -> int:
+    """Return the exact integer count of numbered SQL migration files in ``silvasonic-core``."""
+    migrations_dir = (
+        repo_root / "packages" / "core" / "src" / "silvasonic" / "core" / "database" / "migrations"
+    )
+    if not migrations_dir.is_dir():
+        raise ReleaseBuildError(f"missing database migrations directory: {migrations_dir}")
+    sql_files = sorted(p for p in migrations_dir.iterdir() if p.is_file() and p.suffix == ".sql")
+    if not sql_files:
+        raise ReleaseBuildError(f"no SQL migration files found in {migrations_dir}")
+    numbers: list[int] = []
+    for sql_file in sql_files:
+        match = _MIGRATION_FILE_RE.match(sql_file.name)
+        if match is None:
+            raise ReleaseBuildError(
+                f"invalid migration filename {sql_file.name!r} in {migrations_dir} "
+                "(expected NNNN_<name>.sql)"
+            )
+        numbers.append(int(match.group("number")))
+    if sorted(numbers) != list(range(1, len(numbers) + 1)):
+        raise ReleaseBuildError(
+            f"migration files in {migrations_dir} must be numbered 1..{len(numbers)} "
+            f"without gaps, found {sorted(numbers)}"
+        )
+    return len(sql_files)
+
+
+def read_model_assets(
+    *,
+    repo_root: Path,
+    venv_dir: Path | None = None,
+    models_manifest: Path | None = None,
+    models: Sequence[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve and validate ``ModelAsset`` entries for a Stage 2 release manifest."""
+    model_assets_mod = _import_sibling_script("model_assets")
+    model_asset_error = model_assets_mod.ModelAssetError
+
+    raw_entries: list[object]
+    if models is not None:
+        raw_entries = list(models)
+    elif models_manifest is not None:
+        try:
+            specs = model_assets_mod.load_assets_from_manifest(models_manifest)
+        except model_asset_error as exc:
+            raise ReleaseBuildError(f"failed to load --models-manifest: {exc}") from exc
+        raw_entries = [spec.to_dict() for spec in specs]
+    else:
+        try:
+            raw_entries = list(model_assets_mod.export_manifest_dicts(repo_root))
+        except ImportError:
+            if venv_dir is None:
+                raise ReleaseBuildError(
+                    "cannot run model_assets.py export-manifest without silvasonic/pydantic "
+                    "and no venv_dir was provided"
+                ) from None
+            venv_python = venv_dir / "bin" / "python"
+            if not venv_python.exists():
+                raise ReleaseBuildError(
+                    f"missing venv Python for model_assets export: {venv_python}"
+                ) from None
+            repo_script = repo_root / "scripts" / "model_assets.py"
+            script_path = (
+                repo_script
+                if repo_script.is_file()
+                else Path(__file__).resolve().parent / "model_assets.py"
+            )
+            clean_env = {
+                key: val
+                for key, val in os.environ.items()
+                if key not in {"VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME"}
+            }
+            proc = subprocess.run(
+                [
+                    str(venv_python),
+                    "-I",
+                    "-B",
+                    str(script_path),
+                    "export-manifest",
+                    "--repo-root",
+                    str(repo_root),
+                ],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise ReleaseBuildError(
+                    f"model_assets.py export-manifest failed: {detail}"
+                ) from None
+            try:
+                parsed = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise ReleaseBuildError(
+                    f"model_assets.py export-manifest produced invalid JSON: {exc}"
+                ) from exc
+            if not isinstance(parsed, list):
+                raise ReleaseBuildError(
+                    "model_assets.py export-manifest must emit a JSON array of ModelAsset objects"
+                ) from None
+            raw_entries = parsed
+        except model_asset_error as exc:
+            raise ReleaseBuildError(f"model_assets.py export-manifest failed: {exc}") from exc
+
+    validated: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
+    for entry in raw_entries:
+        try:
+            spec = model_assets_mod.parse_asset_dict(entry)
+        except model_asset_error as exc:
+            raise ReleaseBuildError(f"invalid model asset entry: {exc}") from exc
+        if spec.id in seen_ids:
+            raise ReleaseBuildError(f"duplicate model asset id: {spec.id!r}")
+        if spec.path in seen_paths:
+            raise ReleaseBuildError(f"duplicate model asset path: {spec.path!r}")
+        seen_ids.add(spec.id)
+        seen_paths.add(spec.path)
+        validated.append(spec.to_dict())
+
+    if not validated:
+        raise ReleaseBuildError("Stage 2 release requires a non-empty models list")
+    return validated
+
+
+def classify_artifact_kind(rel_path: str, *, stage: int = 1) -> str:
     """Map a release-relative POSIX path to a ``release-manifest`` ``ArtifactKind``."""
     if rel_path.startswith("bin/"):
         return "binary"
+    if rel_path.startswith(("python/", "venv/")):
+        return "python_env"
+    if rel_path.startswith("web/"):
+        return "web_bundle"
+    if rel_path == "share/openapi.yaml":
+        return "contract"
+    if rel_path.startswith("share/config/") or rel_path == "release.env":
+        return "config"
     if rel_path.startswith("deploy/native/systemd/"):
         return "systemd_unit"
     if rel_path.startswith("deploy/native/udev/"):
         return "udev_rule"
     if rel_path.startswith("deploy/native/tmpfiles/"):
         return "tmpfiles_conf"
+    if stage >= 2:
+        if rel_path.startswith("deploy/native/stage2/systemd/"):
+            return "systemd_unit"
+        if rel_path.startswith("deploy/native/stage2/caddy/caddy.service.d/"):
+            return "systemd_unit"
+        if rel_path == "deploy/native/stage2/caddy/Caddyfile":
+            return "config"
+        if rel_path.startswith("deploy/native/stage2/journald/"):
+            return "config"
     return "other"
 
 
@@ -226,6 +455,8 @@ def is_executable_artifact(rel_path: str, source_path: Path) -> bool:
         return True
     if rel_path.startswith("deploy/native/") and rel_path.endswith(".py"):
         return True
+    if rel_path.startswith(("web/", "share/")) or rel_path == "release.env":
+        return False
     return bool(source_path.stat().st_mode & 0o111)
 
 
@@ -458,6 +689,98 @@ def _compress_zstd(raw_bytes: bytes) -> bytes:
     return proc.stdout
 
 
+def _compress_file_zstd(src_path: Path, dst_path: Path) -> str:
+    """Stream-compress ``src_path`` to ``dst_path`` as Zstandard and return its SHA-256."""
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+    digest = hashlib.sha256()
+    if stdlib_zstd is not None:
+        compressor = stdlib_zstd.ZstdCompressor()
+        with src_path.open("rb") as in_fh, dst_path.open("wb") as out_fh:
+            while chunk := in_fh.read(_CHUNK_BYTES):
+                out_chunk: bytes = compressor.compress(chunk)
+                if out_chunk:
+                    out_fh.write(out_chunk)
+                    digest.update(out_chunk)
+            tail: bytes = compressor.flush()
+            if tail:
+                out_fh.write(tail)
+                digest.update(tail)
+        return digest.hexdigest()
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise ReleaseBuildError(
+            "zstd CLI is required to compress .tar.zst on Python <3.14 (install package 'zstd')"
+        )
+    proc = subprocess.run(
+        [zstd_bin, "-q", "-9", "-f", "-o", str(dst_path), str(src_path)],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace")
+        raise ReleaseBuildError(f"zstd compression failed: {err}")
+    with dst_path.open("rb") as out_fh:
+        while chunk := out_fh.read(_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _decompress_file_zstd(src_path: Path, dst_path: Path) -> None:
+    """Stream-decompress a Zstandard file ``src_path`` into ``dst_path``."""
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        try:
+            with stdlib_zstd.open(src_path, "rb") as in_fh, dst_path.open("wb") as out_fh:
+                shutil.copyfileobj(in_fh, out_fh, _CHUNK_BYTES)
+        except Exception as exc:
+            raise ReleaseBuildError(f"zstd decompression failed for {src_path}: {exc}") from exc
+        return
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise ReleaseBuildError(
+            "zstd CLI is required to decompress .tar.zst on Python <3.14 (install package 'zstd')"
+        )
+    proc = subprocess.run(
+        [zstd_bin, "-q", "-d", "-f", "-o", str(dst_path), str(src_path)],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace")
+        raise ReleaseBuildError(f"zstd decompression failed: {err}")
+
+
+def _file_size_and_sha256(path: Path) -> tuple[int, str]:
+    """Stream-compute ``(size_bytes, sha256_hex)`` of a regular file."""
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK_BYTES):
+            digest.update(chunk)
+            total += len(chunk)
+    return total, digest.hexdigest()
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    return child == parent or parent in child.parents
+
+
+def _validate_artifact_path(rel_path: str) -> None:
+    """Ensure ``rel_path`` matches ``release-manifest`` ``ReleaseArtifact.path``."""
+    if not (1 <= len(rel_path) <= 512) or not _RELATIVE_PATH_RE.match(rel_path):
+        raise ReleaseBuildError(
+            f"release artefact path does not conform to release-manifest schema: {rel_path!r}"
+        )
+
+
 def _parse_iso_epoch(timestamp: str) -> int:
     """Parse an RFC 3339 UTC timestamp string into integer Unix epoch seconds."""
     normalized = timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
@@ -485,6 +808,376 @@ def _collect_native_files(repo_root: Path) -> list[tuple[str, Path]]:
     return sorted(collected, key=lambda item: item[0])
 
 
+def _collect_python_env_files(python_dir: Path, venv_dir: Path) -> list[tuple[str, Path]]:
+    """Collect ``python/**`` and ``venv/**`` including ``__pycache__/*.pyc`` (A3).
+
+    In-tree file symlinks are dereferenced into regular file entries so the
+    tarball contains strictly regular files accepted by ``install.py`` and
+    ``fetch_release.py``.  In-tree directory symlinks (such as ``venv/lib64 -> lib``)
+    are skipped after verifying their target stays inside the environment.
+    Any dangling or escaping symlink is refused loudly.
+    """
+    if not python_dir.is_dir():
+        raise ReleaseBuildError(f"missing Stage 2 python directory: {python_dir}")
+    if not venv_dir.is_dir():
+        raise ReleaseBuildError(f"missing Stage 2 venv directory: {venv_dir}")
+
+    allowed_roots = (python_dir.resolve(), venv_dir.resolve())
+    collected: list[tuple[str, Path]] = []
+    counts = {"python": 0, "venv": 0}
+
+    for prefix, root in (("python", python_dir), ("venv", venv_dir)):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dp = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname == ".DS_Store":
+                    continue
+                dentry = dp / dname
+                if dentry.is_symlink():
+                    resolved_dir = dentry.resolve()
+                    if not resolved_dir.exists():
+                        raise ReleaseBuildError(
+                            f"dangling symlink in {prefix}: {dentry} -> {os.readlink(dentry)}"
+                        )
+                    if not any(_is_within(resolved_dir, allowed) for allowed in allowed_roots):
+                        raise ReleaseBuildError(
+                            f"symlink escapes release python/venv tree: {dentry} -> {resolved_dir}"
+                        )
+                    # Do not descend into in-tree directory symlinks (e.g. lib64 -> lib).
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                if fname == ".DS_Store" or fname.endswith(".pyo"):
+                    continue
+                entry = dp / fname
+                rel = f"{prefix}/{entry.relative_to(root).as_posix()}"
+                if entry.is_symlink():
+                    resolved = entry.resolve()
+                    if not resolved.exists():
+                        raise ReleaseBuildError(
+                            f"dangling symlink in {prefix}: {entry} -> {os.readlink(entry)}"
+                        )
+                    if not any(_is_within(resolved, allowed) for allowed in allowed_roots):
+                        raise ReleaseBuildError(
+                            f"symlink escapes release python/venv tree: {entry} -> {resolved}"
+                        )
+                    if resolved.is_dir():
+                        continue
+                    if not resolved.is_file():
+                        raise ReleaseBuildError(
+                            f"non-regular symlink target in {prefix}: {entry} -> {resolved}"
+                        )
+                    collected.append((rel, resolved))
+                    counts[prefix] += 1
+                else:
+                    if not entry.is_file():
+                        raise ReleaseBuildError(f"non-regular file in {prefix}: {entry}")
+                    collected.append((rel, entry))
+                    counts[prefix] += 1
+
+    if counts["python"] == 0:
+        raise ReleaseBuildError(f"Stage 2 python directory is empty: {python_dir}")
+    if counts["venv"] == 0:
+        raise ReleaseBuildError(f"Stage 2 venv directory is empty: {venv_dir}")
+    return sorted(collected, key=lambda item: item[0])
+
+
+def _collect_web_files(web_dir: Path) -> list[tuple[str, Path]]:
+    """Collect static SPA files under ``web_dir`` into ``web/**``."""
+    if not web_dir.is_dir():
+        raise ReleaseBuildError(f"missing Stage 2 static web directory: {web_dir}")
+    collected: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(web_dir, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname in _SKIPPED_NAMES or dname.startswith("."):
+                continue
+            dentry = dp / dname
+            if dentry.is_symlink():
+                raise ReleaseBuildError(f"refusing symlink in static web directory: {dentry}")
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if (
+                fname in _SKIPPED_NAMES
+                or fname.endswith(_SKIPPED_SUFFIXES)
+                or fname.startswith(".")
+            ):
+                continue
+            entry = dp / fname
+            if entry.is_symlink():
+                raise ReleaseBuildError(f"refusing symlink in static web directory: {entry}")
+            if not entry.is_file():
+                continue
+            rel = f"web/{entry.relative_to(web_dir).as_posix()}"
+            collected.append((rel, entry))
+    return sorted(collected, key=lambda item: item[0])
+
+
+def _collect_share_files(repo_root: Path) -> list[tuple[str, Path]]:
+    """Collect ``share/openapi.yaml`` and ``share/config/{defaults.yml,profiles/*.yml}``."""
+    collected: list[tuple[str, Path]] = []
+
+    openapi_src = repo_root / "docs" / "api" / "openapi.yaml"
+    if openapi_src.is_symlink() or not openapi_src.is_file():
+        raise ReleaseBuildError(
+            f"missing required release file share/openapi.yaml (source: {openapi_src})"
+        )
+    collected.append(("share/openapi.yaml", openapi_src))
+
+    defaults_src = repo_root / "config" / "defaults.yml"
+    if defaults_src.is_symlink() or not defaults_src.is_file():
+        raise ReleaseBuildError(
+            f"missing required release file share/config/defaults.yml (source: {defaults_src})"
+        )
+    collected.append(("share/config/defaults.yml", defaults_src))
+
+    profiles_dir = repo_root / "config" / "profiles"
+    if not profiles_dir.is_dir():
+        raise ReleaseBuildError(f"missing required config profiles directory: {profiles_dir}")
+    profile_count = 0
+    for entry in sorted(profiles_dir.iterdir()):
+        if entry.name.startswith(".") or entry.name in _SKIPPED_NAMES:
+            continue
+        if entry.suffix != ".yml":
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            raise ReleaseBuildError(f"refusing non-regular or symlink profile config: {entry}")
+        collected.append((f"share/config/profiles/{entry.name}", entry))
+        profile_count += 1
+    if profile_count == 0:
+        raise ReleaseBuildError(
+            f"missing required profile YAML files under config/profiles/ ({profiles_dir})"
+        )
+    return sorted(collected, key=lambda item: item[0])
+
+
+def _validate_pyvenv_cfg_home(venv_dir: Path, python_dir: Path, release_id: str) -> None:
+    """Verify ``venv/pyvenv.cfg`` ``home`` stays within ``python_dir`` or the canonical release."""
+    cfg_path = venv_dir / "pyvenv.cfg"
+    if not cfg_path.is_file():
+        raise ReleaseBuildError(f"missing required release file(s): venv/pyvenv.cfg ({cfg_path})")
+    home_val: str | None = None
+    for line in cfg_path.read_text(encoding="utf-8").splitlines():
+        key, sep, val = line.partition("=")
+        if sep and key.strip() == "home":
+            home_val = val.strip()
+            break
+    if home_val is None or not home_val:
+        raise ReleaseBuildError(f"venv/pyvenv.cfg has no 'home =' entry: {cfg_path}")
+    home_path = Path(home_val)
+    if not home_path.is_absolute():
+        raise ReleaseBuildError(
+            f"venv/pyvenv.cfg home={home_val!r} must be an absolute path: {cfg_path}"
+        )
+    allowed_python_roots = (
+        python_dir.resolve(),
+        (DEFAULT_RELEASE_ROOT / release_id / "python"),
+    )
+    resolved_home = home_path.resolve() if home_path.exists() else Path(os.path.normpath(home_val))
+    if not any(_is_within(resolved_home, root) for root in allowed_python_roots):
+        raise ReleaseBuildError(
+            f"venv/pyvenv.cfg home={home_val!r} points outside {python_dir} "
+            f"and {DEFAULT_RELEASE_ROOT / release_id / 'python'}"
+        )
+
+
+def _rewrite_unpacked_pyvenv_cfg(unpack_dir: Path) -> None:
+    """Point an unpacked temp copy's ``venv/pyvenv.cfg`` ``home`` at ``unpack_dir/python/bin``."""
+    cfg_path = unpack_dir / "venv" / "pyvenv.cfg"
+    if not cfg_path.is_file():
+        raise ReleaseBuildError(f"unpacked tarball is missing venv/pyvenv.cfg at {cfg_path}")
+    raw_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+    target_home = str((unpack_dir / "python" / "bin").resolve())
+    found_home = False
+    rewritten: list[str] = []
+    for line in raw_lines:
+        key, sep, _val = line.partition("=")
+        if sep and key.strip() == "home":
+            rewritten.append(f"home = {target_home}")
+            found_home = True
+        else:
+            rewritten.append(line)
+    if not found_home:
+        raise ReleaseBuildError(f"unpacked venv/pyvenv.cfg has no 'home =' entry: {cfg_path}")
+    if (unpack_dir / "python" / "bin").is_dir():
+        cfg_path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+
+
+def verify_tarball_bytecode(
+    tarball_path: Path,
+    *,
+    repo_root: Path,
+    required_modules: Sequence[str] | None = None,
+    python_executable: Path | None = None,
+    expected_invalidation_mode: str | None = None,
+) -> dict[str, Any]:
+    """Unpack ``tarball_path`` to a fresh temp dir and prove bytecode loads with zero compilation.
+
+    Runs :func:`build_venv.verify_release_bytecode` strictly on the unpacked
+    tarball tree — never on the source build directory (A3, F3).
+    """
+    build_venv_mod = _import_sibling_script("build_venv")
+    mode = expected_invalidation_mode or str(build_venv_mod.BYTECODE_INVALIDATION_MODE)
+    modules: tuple[str, ...] = (
+        tuple(required_modules)
+        if required_modules is not None
+        else tuple(build_venv_mod.required_imports(repo_root))
+    )
+
+    with tempfile.TemporaryDirectory(prefix="silvasonic-release-verify-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tar_path = tmp_root / "release.tar"
+        unpack_dir = tmp_root / "unpacked"
+        unpack_dir.mkdir(mode=0o755)
+
+        _decompress_file_zstd(tarball_path, tar_path)
+
+        seen_members: set[str] = set()
+        try:
+            with tarfile.open(tar_path, mode="r:") as tf:
+                for member in tf.getmembers():
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise ReleaseBuildError(
+                            f"unpacked tarball contains non-regular member: {member.name!r}"
+                        )
+                    _validate_artifact_path(member.name)
+                    if member.name in seen_members:
+                        raise ReleaseBuildError(
+                            f"unpacked tarball contains duplicate member: {member.name!r}"
+                        )
+                    seen_members.add(member.name)
+                    dest = unpack_dir / member.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(member)
+                    if src_fh is None:
+                        raise ReleaseBuildError(f"cannot read tar member {member.name!r}")
+                    with src_fh, dest.open("wb") as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh, _CHUNK_BYTES)
+                    os.chmod(dest, 0o755 if (member.mode & 0o111) else 0o644)
+        except tarfile.TarError as exc:
+            raise ReleaseBuildError(f"corrupted tar archive {tarball_path}: {exc}") from exc
+
+        _rewrite_unpacked_pyvenv_cfg(unpack_dir)
+
+        extra_sys_path: list[Path] = []
+        if python_executable is None:
+            exe = unpack_dir / "venv" / "bin" / "python"
+        else:
+            exe = python_executable
+            venv_lib = unpack_dir / "venv" / "lib"
+            if venv_lib.is_dir():
+                extra_sys_path.extend(
+                    sorted(p for p in venv_lib.glob("python*/site-packages") if p.is_dir())
+                )
+            py_lib = unpack_dir / "python" / "lib"
+            if py_lib.is_dir():
+                extra_sys_path.extend(sorted(p for p in py_lib.glob("python*") if p.is_dir()))
+
+        try:
+            result: dict[str, Any] = build_venv_mod.verify_release_bytecode(
+                release_dir=unpack_dir,
+                required_modules=modules,
+                expected_invalidation_mode=mode,
+                python_executable=exe,
+                extra_sys_path=tuple(extra_sys_path),
+                check_hash_based_pycs="always",
+                dont_write_bytecode=True,
+            )
+            return result
+        except (build_venv_mod.VenvBuildError, OSError) as exc:
+            raise ReleaseBuildError(
+                f"unpacked tarball bytecode verification failed: {exc}"
+            ) from exc
+
+
+def build_stage2_venv(
+    *,
+    repo_root: Path,
+    release_root: Path,
+    version: str,
+    commit: str,
+    arch: str,
+    uv_bin: str = "uv",
+    offline: bool = False,
+) -> tuple[Path, Path]:
+    """Invoke ``scripts/build_venv.py`` to build and verify ``python/`` and ``venv/``."""
+    build_venv_mod = _import_sibling_script("build_venv")
+    try:
+        paths = build_venv_mod.release_paths(release_root, version, commit)
+        python_version = build_venv_mod.read_python_version(repo_root)
+        build_venv_mod.build_release_venv(
+            repo_root=repo_root,
+            paths=paths,
+            uv_bin=uv_bin,
+            python_version=python_version,
+            offline=offline,
+        )
+        build_venv_mod.verify_release_venv(
+            repo_root=repo_root,
+            paths=paths,
+            expected_arch=arch,
+        )
+    except build_venv_mod.VenvBuildError as exc:
+        raise ReleaseBuildError(f"Stage 2 venv build failed: {exc}") from exc
+    return paths.python_dir, paths.venv_dir
+
+
+def _write_stage2_tarball(
+    *,
+    file_entries: list[tuple[str, Path, int, int, str]],
+    inline_entries: list[tuple[str, bytes, int]],
+    mtime: int,
+    tmp_zst_path: Path,
+) -> str:
+    """Stream a deterministic PAX tar to disk, compress as Zstandard, and return its SHA-256."""
+    all_items: list[tuple[str, str, Any]] = [
+        (rel_path, "file", (src_path, mode, size_bytes, expected_sha))
+        for rel_path, src_path, mode, size_bytes, expected_sha in file_entries
+    ]
+    for rel_path, payload, mode in inline_entries:
+        all_items.append((rel_path, "bytes", (payload, mode)))
+    all_items.sort(key=lambda item: item[0])
+
+    tmp_tar_path = tmp_zst_path.with_name(f"{tmp_zst_path.name}.tar")
+    try:
+        with tarfile.open(tmp_tar_path, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for rel_path, kind, spec in all_items:
+                info = tarfile.TarInfo(name=rel_path)
+                info.mtime = mtime
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                if kind == "bytes":
+                    payload, mode = spec
+                    info.size = len(payload)
+                    info.mode = mode
+                    tf.addfile(info, io.BytesIO(payload))
+                else:
+                    src_path, mode, expected_size, expected_sha = spec
+                    actual_size, actual_sha = _file_size_and_sha256(src_path)
+                    if actual_size != expected_size or actual_sha != expected_sha:
+                        raise ReleaseBuildError(
+                            f"source file changed during packaging: {rel_path} ({src_path})"
+                        )
+                    info.size = expected_size
+                    info.mode = mode
+                    with src_path.open("rb") as src_fh:
+                        tf.addfile(info, src_fh)
+        return _compress_file_zstd(tmp_tar_path, tmp_zst_path)
+    finally:
+        if tmp_tar_path.exists():
+            tmp_tar_path.unlink()
+
+
 def package_release(
     *,
     repo_root: Path,
@@ -494,9 +1187,19 @@ def package_release(
     output_dir: Path,
     built_at: str | None = None,
     target_os: str = "debian-13",
-    required_files: tuple[str, ...] | None = REQUIRED_NATIVE_FILES,
+    required_files: tuple[str, ...] | None = None,
+    stage: int = 1,
+    python_dir: Path | None = None,
+    venv_dir: Path | None = None,
+    web_dir: Path | None = None,
+    models_manifest: Path | None = None,
+    models: Sequence[dict[str, Any]] | None = None,
+    bytecode_required_modules: Sequence[str] | None = None,
+    bytecode_python_executable: Path | None = None,
 ) -> PackageResult:
-    """Pack ``binary_path``, ``deploy/native/**``, and ``manifest.json`` into a ``.tar.zst``."""
+    """Pack a Stage 1 or Stage 2 Silvasonic release bundle into a ``.tar.zst`` tarball."""
+    if stage not in (1, 2):
+        raise ReleaseBuildError(f"unsupported release stage {stage!r}; expected 1 or 2")
     if arch not in ARCH_TO_TARGET:
         expected = sorted(ARCH_TO_TARGET)
         raise ReleaseBuildError(f"unsupported arch {arch!r}; expected one of {expected}")
@@ -521,74 +1224,202 @@ def package_release(
         built_at_str = built_at
     mtime = _parse_iso_epoch(built_at_str)
 
-    contracts = read_contract_versions(repo_root)
+    if stage == 1:
+        effective_required = REQUIRED_NATIVE_FILES if required_files is None else required_files
+        contracts = read_contract_versions(repo_root, contract_names=STAGE1_CONTRACTS)
 
-    # Assemble all packaged files: binary + deploy/native/**
-    entries: dict[str, Path] = {"bin/silvasonic-recorder": binary_path}
-    for rel_path, src_path in _collect_native_files(repo_root):
-        entries[rel_path] = src_path
+        # Assemble all packaged files: binary + deploy/native/**
+        entries: dict[str, Path] = {"bin/silvasonic-recorder": binary_path}
+        for rel_path, src_path in _collect_native_files(repo_root):
+            entries[rel_path] = src_path
 
-    if required_files is not None:
-        missing = [req for req in required_files if req not in entries]
+        missing = [req for req in effective_required if req not in entries]
         if missing:
             raise ReleaseBuildError(f"missing required release file(s): {', '.join(missing)}")
 
-    # Compute manifest artifacts in deterministic sorted path order.
-    artifacts: list[dict[str, Any]] = []
-    file_payloads: list[tuple[str, bytes, int]] = []
-    for rel_path in sorted(entries):
-        src_path = entries[rel_path]
-        data = src_path.read_bytes()
-        executable = is_executable_artifact(rel_path, src_path)
-        mode = 0o755 if executable else 0o644
+        # Compute manifest artifacts in deterministic sorted path order.
+        artifacts: list[dict[str, Any]] = []
+        file_payloads: list[tuple[str, bytes, int]] = []
+        for rel_path in sorted(entries):
+            src_path = entries[rel_path]
+            data = src_path.read_bytes()
+            executable = is_executable_artifact(rel_path, src_path)
+            mode = 0o755 if executable else 0o644
+            artifacts.append(
+                {
+                    "path": rel_path,
+                    "kind": classify_artifact_kind(rel_path, stage=1),
+                    "size_bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "executable": executable,
+                }
+            )
+            file_payloads.append((rel_path, data, mode))
+
+        manifest: dict[str, Any] = {
+            "contract_version": 1,
+            "version": version,
+            "commit": full_commit,
+            "built_at": built_at_str,
+            "target_arch": target_arch,
+            "target_os": target_os,
+            "contracts": contracts,
+            "artifacts": artifacts,
+        }
+        manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        file_payloads.append(("manifest.json", manifest_bytes, 0o644))
+        file_payloads.sort(key=lambda item: item[0])
+
+        # Build deterministic uncompressed tar in memory, then zstd-compress.
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for rel_path, data, mode in file_payloads:
+                info = tarfile.TarInfo(name=rel_path)
+                info.size = len(data)
+                info.mode = mode
+                info.mtime = mtime
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                tf.addfile(info, io.BytesIO(data))
+
+        compressed = _compress_zstd(tar_buf.getvalue())
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        tarball_name = f"silvasonic-{release_id}-linux-{arch}.tar.zst"
+        tarball_path = output_dir / tarball_name
+        tmp_path = output_dir / f".{tarball_name}.tmp.{os.getpid()}"
+        try:
+            tmp_path.write_bytes(compressed)
+            tmp_path.chmod(0o644)
+            os.replace(tmp_path, tarball_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
+
+        return PackageResult(
+            release_id=release_id,
+            version=version,
+            commit=full_commit,
+            arch=arch,
+            target_arch=target_arch,
+            tarball_path=tarball_path,
+            tarball_sha256=hashlib.sha256(compressed).hexdigest(),
+            artifact_count=len(artifacts),
+            stage=1,
+            min_schema_version=None,
+            model_count=0,
+        )
+
+    # --- Stage 2 full-stack station bundle (S11-1, D-A, A1-A4) ---
+    resolved_python_dir = (
+        python_dir if python_dir is not None else DEFAULT_RELEASE_ROOT / release_id / "python"
+    )
+    resolved_venv_dir = (
+        venv_dir if venv_dir is not None else DEFAULT_RELEASE_ROOT / release_id / "venv"
+    )
+    resolved_web_dir = web_dir if web_dir is not None else repo_root / "web" / "build"
+
+    contracts = read_contract_versions(repo_root, contract_names=STAGE2_CONTRACTS)
+    min_schema_version = read_min_schema_version(repo_root)
+    model_entries = read_model_assets(
+        repo_root=repo_root,
+        venv_dir=resolved_venv_dir,
+        models_manifest=models_manifest,
+        models=models,
+    )
+
+    stage2_entries: dict[str, Path] = {"bin/silvasonic-recorder": binary_path}
+    for rel_path, src_path in _collect_native_files(repo_root):
+        stage2_entries[rel_path] = src_path
+    for rel_path, src_path in _collect_python_env_files(resolved_python_dir, resolved_venv_dir):
+        stage2_entries[rel_path] = src_path
+    for rel_path, src_path in _collect_web_files(resolved_web_dir):
+        stage2_entries[rel_path] = src_path
+    for rel_path, src_path in _collect_share_files(repo_root):
+        stage2_entries[rel_path] = src_path
+
+    release_env_bytes = f"SILVASONIC_RELEASE_VERSION={release_id}\n".encode()
+    inline_artifacts: dict[str, bytes] = {"release.env": release_env_bytes}
+
+    all_artifact_paths = set(stage2_entries) | set(inline_artifacts)
+    effective_required = REQUIRED_STAGE2_FILES if required_files is None else required_files
+    missing = [req for req in effective_required if req not in all_artifact_paths]
+    if missing:
+        raise ReleaseBuildError(f"missing required release file(s): {', '.join(missing)}")
+
+    _validate_pyvenv_cfg_home(resolved_venv_dir, resolved_python_dir, release_id)
+    venv_python_src = stage2_entries.get("venv/bin/python")
+    if venv_python_src is not None and not os.access(venv_python_src, os.X_OK):
+        raise ReleaseBuildError(f"venv/bin/python is not executable: {venv_python_src}")
+
+    for rel_path in sorted(all_artifact_paths):
+        _validate_artifact_path(rel_path)
+
+    artifacts = []
+    file_entries: list[tuple[str, Path, int, int, str]] = []
+    inline_entries: list[tuple[str, bytes, int]] = []
+    for rel_path in sorted(all_artifact_paths):
+        if rel_path in inline_artifacts:
+            data = inline_artifacts[rel_path]
+            size_bytes = len(data)
+            sha256 = hashlib.sha256(data).hexdigest()
+            executable = False
+            mode = 0o644
+            inline_entries.append((rel_path, data, mode))
+        else:
+            src_path = stage2_entries[rel_path]
+            size_bytes, sha256 = _file_size_and_sha256(src_path)
+            executable = is_executable_artifact(rel_path, src_path)
+            mode = 0o755 if executable else 0o644
+            file_entries.append((rel_path, src_path, mode, size_bytes, sha256))
         artifacts.append(
             {
                 "path": rel_path,
-                "kind": classify_artifact_kind(rel_path),
-                "size_bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
+                "kind": classify_artifact_kind(rel_path, stage=2),
+                "size_bytes": size_bytes,
+                "sha256": sha256,
                 "executable": executable,
             }
         )
-        file_payloads.append((rel_path, data, mode))
 
-    manifest: dict[str, Any] = {
+    manifest = {
         "contract_version": 1,
         "version": version,
         "commit": full_commit,
         "built_at": built_at_str,
         "target_arch": target_arch,
         "target_os": target_os,
+        "min_schema_version": min_schema_version,
         "contracts": contracts,
         "artifacts": artifacts,
+        "models": model_entries,
     }
+    if not is_stage2_manifest(manifest):
+        raise ReleaseBuildError("Stage 2 release manifest must contain python_env artefacts")
+
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    file_payloads.append(("manifest.json", manifest_bytes, 0o644))
-    file_payloads.sort(key=lambda item: item[0])
-
-    # Build deterministic uncompressed tar in memory, then zstd-compress.
-    tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
-        for rel_path, data, mode in file_payloads:
-            info = tarfile.TarInfo(name=rel_path)
-            info.size = len(data)
-            info.mode = mode
-            info.mtime = mtime
-            info.uid = 0
-            info.gid = 0
-            info.uname = "root"
-            info.gname = "root"
-            tf.addfile(info, io.BytesIO(data))
-
-    compressed = _compress_zstd(tar_buf.getvalue())
+    inline_entries.append(("manifest.json", manifest_bytes, 0o644))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     tarball_name = f"silvasonic-{release_id}-linux-{arch}.tar.zst"
     tarball_path = output_dir / tarball_name
     tmp_path = output_dir / f".{tarball_name}.tmp.{os.getpid()}"
     try:
-        tmp_path.write_bytes(compressed)
+        tarball_sha256 = _write_stage2_tarball(
+            file_entries=file_entries,
+            inline_entries=inline_entries,
+            mtime=mtime,
+            tmp_zst_path=tmp_path,
+        )
         tmp_path.chmod(0o644)
+        verify_tarball_bytecode(
+            tmp_path,
+            repo_root=repo_root,
+            required_modules=bytecode_required_modules,
+            python_executable=bytecode_python_executable,
+        )
         os.replace(tmp_path, tarball_path)
     finally:
         if tmp_path.exists():
@@ -601,8 +1432,11 @@ def package_release(
         arch=arch,
         target_arch=target_arch,
         tarball_path=tarball_path,
-        tarball_sha256=hashlib.sha256(compressed).hexdigest(),
+        tarball_sha256=tarball_sha256,
         artifact_count=len(artifacts),
+        stage=2,
+        min_schema_version=min_schema_version,
+        model_count=len(model_entries),
     )
 
 
@@ -616,9 +1450,22 @@ def _default_arch() -> str:
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for ``scripts/build_release.py``."""
     parser = argparse.ArgumentParser(
-        description="Build and pack a Silvasonic native Recorder release tarball (.tar.zst).",
+        description="Build and pack a Silvasonic native release tarball (.tar.zst).",
         epilog=_HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--stage",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="Release stage: 1 = Stage 1 Recorder-only (default), 2 = Stage 2 full station bundle.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=PROJECT_ROOT,
+        help="Repository root containing pyproject.toml, contracts/, config/, and deploy/native/.",
     )
     parser.add_argument(
         "--arch",
@@ -644,6 +1491,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use a pre-built silvasonic-recorder binary instead of running cargo build.",
     )
     parser.add_argument(
+        "--release-root",
+        type=Path,
+        default=None,
+        help=(
+            f"Stage 2 parent directory for <version>+<sha>/{{python,venv}} "
+            f"(default: {DEFAULT_RELEASE_ROOT})."
+        ),
+    )
+    parser.add_argument(
+        "--python-dir",
+        type=Path,
+        default=None,
+        help="Stage 2 pre-built standalone python/ directory.",
+    )
+    parser.add_argument(
+        "--venv-dir",
+        type=Path,
+        default=None,
+        help="Stage 2 pre-built station venv/ directory.",
+    )
+    parser.add_argument(
+        "--build-venv",
+        action="store_true",
+        help="Stage 2: run scripts/build_venv.py to build python/ and venv/ before packaging.",
+    )
+    parser.add_argument(
+        "--uv-bin",
+        default="uv",
+        help="Stage 2: path or name of the uv binary passed to scripts/build_venv.py.",
+    )
+    parser.add_argument(
+        "--web-dir",
+        type=Path,
+        default=None,
+        help="Stage 2 static SvelteKit build directory (defaults to <repo-root>/web/build).",
+    )
+    parser.add_argument(
+        "--models-manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Stage 2 JSON file containing exported ModelAsset entries "
+            "(defaults to scripts/model_assets.py export-manifest)."
+        ),
+    )
+    parser.add_argument(
         "--built-at",
         default=None,
         help="Explicit UTC RFC 3339 build timestamp (for deterministic builds).",
@@ -651,7 +1544,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--offline",
         action="store_true",
-        help="Pass --offline to cargo build.",
+        help="Pass --offline to cargo build (and scripts/build_venv.py when --build-venv is set).",
     )
     parser.add_argument(
         "--jobs",
@@ -679,7 +1572,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-missing-r2a-units",
         action="store_true",
-        help="Allow packaging when R2a's systemd/udev/tmpfiles files are not in the tree yet.",
+        help="Stage 1 only: allow packaging when R2a's systemd/udev/tmpfiles files are absent.",
     )
     return parser
 
@@ -688,16 +1581,37 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning exit code 0 on success and 1 on error."""
     args = build_parser().parse_args(argv)
     try:
+        if args.stage == 1:
+            stage2_flags = [
+                flag
+                for flag, val in (
+                    ("--release-root", args.release_root),
+                    ("--python-dir", args.python_dir),
+                    ("--venv-dir", args.venv_dir),
+                    ("--web-dir", args.web_dir),
+                    ("--models-manifest", args.models_manifest),
+                    ("--build-venv", args.build_venv or None),
+                )
+                if val is not None
+            ]
+            if stage2_flags:
+                raise ReleaseBuildError(
+                    f"Stage 2 option(s) {', '.join(stage2_flags)} require --stage 2"
+                )
+        elif args.allow_missing_r2a_units:
+            raise ReleaseBuildError("--allow-missing-r2a-units is only valid with --stage 1")
+
+        repo_root: Path = args.repo_root
         arch = args.arch or _default_arch()
-        version = read_workspace_version(PROJECT_ROOT)
-        commit = resolve_commit(PROJECT_ROOT, args.commit)
+        version = read_workspace_version(repo_root)
+        commit = resolve_commit(repo_root, args.commit)
         release_id = f"{version}+{commit[:8]}"
 
         if args.binary is not None:
             binary_path = args.binary
         else:
             binary_path = build_recorder_binary(
-                repo_root=PROJECT_ROOT,
+                repo_root=repo_root,
                 release_id=release_id,
                 arch=arch,
                 offline=args.offline,
@@ -709,23 +1623,62 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_debian13_abi:
             verify_debian13_abi(binary_path, expected_arch=arch)
 
-        required: tuple[str, ...] = (
-            (
-                "deploy/native/install.py",
-                "deploy/native/accept_recorder.py",
+        if args.stage == 1:
+            required: tuple[str, ...] | None = (
+                (
+                    "deploy/native/install.py",
+                    "deploy/native/accept_recorder.py",
+                )
+                if args.allow_missing_r2a_units
+                else REQUIRED_NATIVE_FILES
             )
-            if args.allow_missing_r2a_units
-            else REQUIRED_NATIVE_FILES
-        )
-        result = package_release(
-            repo_root=PROJECT_ROOT,
-            binary_path=binary_path,
-            arch=arch,
-            commit=commit,
-            output_dir=args.output_dir,
-            built_at=args.built_at,
-            required_files=required,
-        )
+            result = package_release(
+                repo_root=repo_root,
+                binary_path=binary_path,
+                arch=arch,
+                commit=commit,
+                output_dir=args.output_dir,
+                built_at=args.built_at,
+                required_files=required,
+                stage=1,
+            )
+        else:
+            release_root = args.release_root or DEFAULT_RELEASE_ROOT
+            python_dir = args.python_dir
+            venv_dir = args.venv_dir
+            if args.build_venv:
+                if python_dir is not None or venv_dir is not None:
+                    raise ReleaseBuildError(
+                        "--build-venv cannot be combined with --python-dir or --venv-dir"
+                    )
+                python_dir, venv_dir = build_stage2_venv(
+                    repo_root=repo_root,
+                    release_root=release_root,
+                    version=version,
+                    commit=commit,
+                    arch=arch,
+                    uv_bin=args.uv_bin,
+                    offline=args.offline,
+                )
+            else:
+                if python_dir is None:
+                    python_dir = release_root / release_id / "python"
+                if venv_dir is None:
+                    venv_dir = release_root / release_id / "venv"
+
+            result = package_release(
+                repo_root=repo_root,
+                binary_path=binary_path,
+                arch=arch,
+                commit=commit,
+                output_dir=args.output_dir,
+                built_at=args.built_at,
+                stage=2,
+                python_dir=python_dir,
+                venv_dir=venv_dir,
+                web_dir=args.web_dir,
+                models_manifest=args.models_manifest,
+            )
     except ReleaseBuildError as exc:
         print(
             json.dumps(
@@ -754,22 +1707,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "release_id": result.release_id,
-                "version": result.version,
-                "commit": result.commit,
-                "arch": result.arch,
-                "target_arch": result.target_arch,
-                "tarball_path": str(result.tarball_path),
-                "tarball_sha256": result.tarball_sha256,
-                "artifact_count": result.artifact_count,
-            },
-            indent=2,
-        )
-    )
+    output_payload: dict[str, Any] = {
+        "ok": True,
+        "release_id": result.release_id,
+        "version": result.version,
+        "commit": result.commit,
+        "arch": result.arch,
+        "target_arch": result.target_arch,
+        "tarball_path": str(result.tarball_path),
+        "tarball_sha256": result.tarball_sha256,
+        "artifact_count": result.artifact_count,
+    }
+    if result.stage == 2:
+        output_payload["stage"] = 2
+        output_payload["min_schema_version"] = result.min_schema_version
+        output_payload["model_count"] = result.model_count
+    print(json.dumps(output_payload, indent=2))
     return 0
 
 
