@@ -1064,6 +1064,18 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                 env = _service_env(effective)
                 assert env["SILVASONIC_NETWORK_HELPER_SOCKET_GROUP"] == exp_group
                 assert env["SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"] == exp_user
+                assert svc["ProtectHome"][-1] == expect_protect_home
+                if expect_rw_rewrite:
+                    assert env["SILVASONIC_NETWORK_HELPER_STATE_PATH"] == (
+                        f"{data_root}/network-helper/last_trial.json"
+                    )
+                    rw_lines = parsed_dropin["Service"].get("ReadWritePaths", [])
+                    assert "" in rw_lines, f"{unit_name}: drop-in must reset ReadWritePaths="
+                    final_rw = rw_lines[-1].split()
+                    assert f"{data_root}/network-helper" in final_rw
+                    assert "/run/silvasonic-network-helper" in final_rw
+                    assert not any(p.startswith("/var/lib/silvasonic/") for p in final_rw)
+                    assert (data_dir / "network-helper").is_dir()
             else:
                 assert svc["User"][-1] == exp_user
                 assert svc["Group"][-1] == exp_group
