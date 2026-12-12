@@ -11,11 +11,17 @@
 # `SILVASONIC_DEVICE_ID=<id>` on stdout only when the identifier matches
 # ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$. Refused devices print nothing to stdout and
 # therefore start no systemd unit.
+#
+# The USB bus check uses positive SUBSYSTEMS=="usb" because parent-chain keys
+# match as soon as any device in the chain satisfies them, so SUBSYSTEMS!="usb"
+# would match the sound card itself (subsystem "sound") and skip every card.
 
 ACTION!="add|change", GOTO="silvasonic_recorder_end"
 SUBSYSTEM!="sound", GOTO="silvasonic_recorder_end"
 KERNEL!="card[0-9]*", GOTO="silvasonic_recorder_end"
-SUBSYSTEMS!="usb", GOTO="silvasonic_recorder_end"
+SUBSYSTEMS=="usb", GOTO="silvasonic_recorder_usb"
+GOTO="silvasonic_recorder_end"
+LABEL="silvasonic_recorder_usb"
 ENV{SOUND_INITIALIZED}!="1", GOTO="silvasonic_recorder_end"
 
 IMPORT{program}="/opt/silvasonic/current/bin/silvasonic-recorder udev-identify"
