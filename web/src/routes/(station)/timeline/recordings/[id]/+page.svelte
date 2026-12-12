@@ -20,6 +20,8 @@ import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import ExportMenu from "#lib/discover/ExportMenu.svelte";
+import { recordingListFilter } from "#lib/discover/export.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatDuration, formatSampleRate } from "#lib/format/duration.ts";
 import { formatDateTimeFull } from "#lib/format/time.ts";
@@ -32,7 +34,9 @@ import { player } from "#lib/shell/player.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
 import { station } from "#lib/shell/station.svelte.ts";
 import Spectrogram from "#lib/spectrogram/Spectrogram.svelte";
-import { audioGone, audioOf } from "#lib/timeline/audio.ts";
+import { audioGone, audioOf, downloadableStreams } from "#lib/timeline/audio.ts";
+import DownloadLink from "#lib/timeline/DownloadLink.svelte";
+import { MediaDownloader } from "#lib/timeline/download.svelte.ts";
 import { WAVEFORM_MAX_BYTES, waveformPlan } from "#lib/waveform/plan.ts";
 import { stretchesOf } from "#lib/waveform/regions.ts";
 import Waveform from "#lib/waveform/Waveform.svelte";
@@ -43,19 +47,22 @@ const PAGE_SIZE = 100;
 
 const recording = new Query<Schemas["Recording"]>();
 const listing = new Listing<Schemas["Detection"]>();
+const downloader = new MediaDownloader();
 
 let id = $derived(page.params.id ?? "");
 
 $effect(() => {
   const recording_id = id;
+  const filter = recordingListFilter(recording_id);
   untrack(() => {
+    downloader.reset();
     void recording.load((signal) =>
       call(api.GET("/recordings/{recording_id}", { params: { path: { recording_id } }, signal })),
     );
     void listing.load((cursor, signal) =>
       call(
         api.GET("/detections", {
-          params: { query: { recording_id, sort: "started_at", limit: PAGE_SIZE, cursor } },
+          params: { query: { ...filter, sort: "started_at", limit: PAGE_SIZE, cursor } },
           signal,
         }),
       ),
@@ -74,6 +81,7 @@ $effect(() =>
 $effect(() => () => {
   recording.abort();
   listing.abort();
+  downloader.reset();
 });
 
 let detections = $derived(listing.state.kind === "ok" ? listing.state.data.items : []);
@@ -115,9 +123,11 @@ function pick(detection: Schemas["Detection"]): void {
   {#snippet children(data)}
     {@const src = audioOf(data)}
     {@const gone = audioGone(data)}
+    {@const streams = downloadableStreams(data)}
+    {@const microphoneName = station.microphoneName(data.microphone_id)}
     <PageHead title={formatDateTimeFull(new Date(data.started_at), i18n.locale, range.zone)}>
-      {#if station.microphoneName(data.microphone_id)}
-        <p class="text-lg text-muted-foreground">{station.microphoneName(data.microphone_id)}</p>
+      {#if microphoneName}
+        <p class="text-lg text-muted-foreground">{microphoneName}</p>
       {/if}
     </PageHead>
 
@@ -126,9 +136,42 @@ function pick(detection: Schemas["Detection"]): void {
         {#if src}
           {@const plan = waveformPlan(data, src)}
           <div class="space-y-4">
-            <Button onclick={() => listen(data, src, 0)}>
-              <Play aria-hidden="true" />{m.recording_play()}
-            </Button>
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <Button onclick={() => listen(data, src, 0)}>
+                  <Play aria-hidden="true" />{m.recording_play()}
+                </Button>
+                {#each streams as stream (stream.kind)}
+                  <DownloadLink
+                    {downloader}
+                    key={stream.kind}
+                    url={stream.url}
+                    label={stream.kind === "raw"
+                      ? m.recording_download_raw()
+                      : m.recording_download_processed()}
+                    testid={`recording-download-${stream.kind}`}
+                  />
+                {/each}
+              </div>
+              {#if downloader.busy}
+                <p
+                  class="text-xs text-muted-foreground"
+                  role="status"
+                  data-testid="recording-download-status"
+                >
+                  {m.media_download_preparing()}
+                </p>
+              {/if}
+              {#if downloader.error}
+                <p
+                  class="text-sm text-danger-text"
+                  role="alert"
+                  data-testid="recording-download-error"
+                >
+                  {downloader.error}
+                </p>
+              {/if}
+            </div>
             <!-- Indented by the spectrogram's frequency axis, so both share one time axis. -->
             <div class="ml-[2.375rem]">
               {#if plan.kind === "draw"}
@@ -167,6 +210,13 @@ function pick(detection: Schemas["Detection"]): void {
 
       <div class="grid gap-3.5 lg:grid-cols-2">
         <Panel title={m.recording_page_detections()}>
+          {#snippet action()}
+            <ExportMenu
+              query={recordingListFilter(data.id)}
+              note={m.recording_export_note()}
+              testid="recording-export"
+            />
+          {/snippet}
           <QueryView state={listing.state} lines={3}>
             {#snippet children(rows)}
               {#if rows.items.length === 0}
