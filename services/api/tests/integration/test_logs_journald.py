@@ -553,8 +553,11 @@ while True:
             # Clear PATH after start(): reconnect must still work via cached absolute path.
             monkeypatch.setenv("PATH", "")
             crash_first.write_text("go", encoding="utf-8")
+            async with asyncio.timeout(DEADLINE_S):
+                await hub.wait_available(False)
+                await hub.wait_available()
             await _wait_for_condition(
-                lambda: any(e.line.message == "start-2" for e in hub.recent())
+                lambda: hub.available and any(e.line.message == "start-2" for e in hub.recent())
             )
         finally:
             await hub.stop()
