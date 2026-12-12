@@ -2456,6 +2456,202 @@ class TestStage2ModelStaging:
         assert len(set_asides) == 1, f"expected dated set-aside beside model, got {set_asides}"
         assert set_asides[0].read_bytes() == old_bytes
 
+    def test_rv1_h1_archive_staging_stays_root_owned_0700_and_refuses_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """RV1 H1: archive staging never chowns dir to station user and refuses symlink swaps."""
+        inst = _load_module("silvasonic_install_rv1_h1", _INSTALL_SCRIPT)
+        archive_url = "https://example.invalid/files/birdnet.zip"
+        member_bytes = b"VERIFIED-ARCHIVE-MODEL-H1"
+        arc_path, arc_sha = _make_zip_file(
+            tmp_path / "src" / "birdnet.zip", {"pkg/model.tflite": member_bytes}
+        )
+        arc_bytes = arc_path.read_bytes()
+
+        class _ArcResp(io.BytesIO):
+            def __init__(self, payload: bytes) -> None:
+                super().__init__(payload)
+                self.headers: dict[str, str] = {"Content-Length": str(len(payload))}
+
+            def __enter__(self) -> _ArcResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        asset = {
+            "id": "birdnet-h1",
+            "path": "birdnet/model.tflite",
+            "source_url": archive_url,
+            "sha256": hashlib.sha256(member_bytes).hexdigest(),
+            "license": "CC-BY-NC-SA-4.0",
+            "size_bytes": len(member_bytes),
+            "archive_url": archive_url,
+            "archive_sha256": arc_sha,
+            "archive_member": "pkg/model.tflite",
+        }
+
+        # Subcase A: Under root (geteuid() == 0), staging dir is NEVER chowned to station user,
+        # predictable symlink attacks fail, and archive file uses O_CREAT|O_EXCL|O_NOFOLLOW 0600.
+        ca = tmp_path / "case_a"
+        ca.mkdir()
+        root_a, data_a = _setup_station_root(ca)
+        (data_a / "models").mkdir(parents=True, exist_ok=True)
+        bin_a, _, _ = _install_fake_tools(ca, root=root_a)
+        monkeypatch.setenv("PATH", f"{bin_a}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        victim = ca / "victim-root-file.conf"
+        victim.write_text("ORIGINAL ROOT-OWNED CONTENT\n", encoding="utf-8")
+        env_a = inst.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+        owner_a = inst.OwnerInfo(uid=os.getuid(), gid=os.getgid(), user="station", group="station")
+
+        orig_open = os.open
+        chowned_staging: list[str] = []
+        dl_opens: list[tuple[int, int, int | None]] = []
+
+        def _spy_chown(path: Any, uid: int, gid: int, **kw: Any) -> None:
+            p = Path(str(path))
+            if p.name.startswith(".staging-archives-"):
+                chowned_staging.append(str(p))
+                pred = f".dl-{hashlib.sha256(archive_url.encode()).hexdigest()[:16]}.zip"
+                (p / pred).symlink_to(victim)
+
+        def _spy_fchown(fd: int, uid: int, gid: int) -> None:
+            return None
+
+        def _spy_open(path: Any, flags: int, mode: int = 0o777, **kw: Any) -> int:
+            if isinstance(path, (str, os.PathLike)) and str(path).startswith(".dl-"):
+                dl_opens.append((flags, mode, kw.get("dir_fd")))
+            return orig_open(path, flags, mode, **kw)
+
+        monkeypatch.setattr(inst.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(inst.os, "chown", _spy_chown)
+        monkeypatch.setattr(inst.os, "fchown", _spy_fchown)
+        monkeypatch.setattr(inst.os, "open", _spy_open)
+        monkeypatch.setattr(inst.urllib.request, "urlopen", lambda *a, **k: _ArcResp(arc_bytes))
+
+        res_a = inst._stage_models(
+            root_a, env_a, owner_a, [asset], models_cache=None, dry_run=False, actions=[]
+        )
+        assert res_a["fetched"] == 1
+        assert not chowned_staging, (
+            f"staging dir must never be chowned to station: {chowned_staging}"
+        )
+        assert victim.read_text(encoding="utf-8") == "ORIGINAL ROOT-OWNED CONTENT\n"
+        assert dl_opens, "archive file must be created via os.open(..., dir_fd=...)"
+        required_flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        for flags, mode, dir_fd in dl_opens:
+            assert (flags & required_flags) == required_flags, oct(flags)
+            assert mode == 0o600, oct(mode)
+            assert dir_fd is not None
+        assert (data_a / "models" / "birdnet" / "model.tflite").read_bytes() == member_bytes
+        assert not list((data_a / "models").glob(".staging-archives-*"))
+
+        # Subcase B: Station user swaps .staging-archives-* for a symlink right after mkdir.
+        cb = tmp_path / "case_b"
+        cb.mkdir()
+        root_b, data_b = _setup_station_root(cb)
+        (data_b / "models").mkdir(parents=True, exist_ok=True)
+        bin_b, _, _ = _install_fake_tools(cb, root=root_b)
+        monkeypatch.setenv("PATH", f"{bin_b}{os.pathsep}{os.environ.get('PATH', '')}")
+        victim_dir_b = cb / "victim-dir-b"
+        victim_dir_b.mkdir()
+
+        orig_mkdir = os.mkdir
+
+        def _swap_staging_mkdir(path: Any, mode: int = 0o777, **kw: Any) -> None:
+            orig_mkdir(path, mode, **kw)
+            name = Path(str(path)).name
+            if name.startswith(".staging-archives-"):
+                target_in_models = data_b / "models" / name
+                target_in_models.rmdir()
+                target_in_models.symlink_to(victim_dir_b)
+
+        monkeypatch.setattr(inst.os, "open", orig_open)
+        monkeypatch.setattr(inst.os, "mkdir", _swap_staging_mkdir)
+        with pytest.raises(inst.InstallerError) as exc_b:
+            inst._stage_models(
+                root_b, env_a, owner_a, [asset], models_cache=None, dry_run=False, actions=[]
+            )
+        assert exc_b.value.code == inst.EXIT_VERIFICATION
+        assert list(victim_dir_b.iterdir()) == []
+
+        # Subcase C: Station user replaces <data_root>/models with a symlink to victim_dir.
+        monkeypatch.setattr(inst.os, "mkdir", orig_mkdir)
+        cc = tmp_path / "case_c"
+        cc.mkdir()
+        root_c, data_c = _setup_station_root(cc)
+        bin_c, _, _ = _install_fake_tools(cc, root=root_c)
+        monkeypatch.setenv("PATH", f"{bin_c}{os.pathsep}{os.environ.get('PATH', '')}")
+        victim_dir_c = cc / "victim-dir-c"
+        victim_dir_c.mkdir()
+        (data_c / "models").symlink_to(victim_dir_c)
+        with pytest.raises(inst.InstallerError):
+            inst._stage_models(
+                root_c, env_a, owner_a, [asset], models_cache=None, dry_run=False, actions=[]
+            )
+        assert list(victim_dir_c.iterdir()) == []
+
+    def test_rv1_l5_model_set_aside_link_uses_nofollow_and_refuses_swapped_symlink(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """RV1 L5: set-aside os.link uses follow_symlinks=False and never links a symlink target."""
+        inst = _load_module("silvasonic_install_rv1_l5", _INSTALL_SCRIPT)
+
+        # Subcase A: normal regular file uses os.link(..., follow_symlinks=False).
+        dir_a = tmp_path / "normal"
+        dir_a.mkdir()
+        (dir_a / "model.onnx").write_bytes(b"OLD-MODEL")
+        orig_link = os.link
+        seen_follow: list[Any] = []
+
+        def _spy_link(*args: Any, **kwargs: Any) -> None:
+            seen_follow.append(kwargs.get("follow_symlinks"))
+            orig_link(*args, **kwargs)
+
+        monkeypatch.setattr(inst.os, "link", _spy_link)
+        fd_a = os.open(dir_a, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            name_a, via_link = inst._set_aside_existing_model_in_dir(
+                fd_a, dir_a, "model.onnx", "bats/model.onnx"
+            )
+        finally:
+            os.close(fd_a)
+        assert name_a is not None and via_link is True
+        assert seen_follow == [False], f"os.link must pass follow_symlinks=False, got {seen_follow}"
+
+        # Subcase B: symlink swapped in right after lstat must NOT hard-link the victim target.
+        monkeypatch.setattr(inst.os, "link", orig_link)
+        dir_b = tmp_path / "race"
+        dir_b.mkdir()
+        victim = tmp_path / "root-secret.conf"
+        victim.write_bytes(b"ROOT-SECRET-DATA")
+        assert victim.stat().st_nlink == 1
+        target_b = dir_b / "model.onnx"
+        target_b.write_bytes(b"OLD-MODEL")
+
+        orig_lstat = os.lstat
+        swapped = {"done": False}
+
+        def _race_lstat(path: Any, **kwargs: Any) -> os.stat_result:
+            st = orig_lstat(path, **kwargs)
+            if not swapped["done"] and str(path) == "model.onnx":
+                swapped["done"] = True
+                target_b.unlink()
+                target_b.symlink_to(victim)
+            return st
+
+        monkeypatch.setattr(inst.os, "lstat", _race_lstat)
+        fd_b = os.open(dir_b, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            with pytest.raises(inst.InstallerError) as exc_b:
+                inst._set_aside_existing_model_in_dir(fd_b, dir_b, "model.onnx", "bats/model.onnx")
+        finally:
+            os.close(fd_b)
+        assert exc_b.value.code == inst.EXIT_VERIFICATION
+        assert victim.stat().st_nlink == 1, "root victim file was hard-linked into models/!"
+        assert list(dir_b.glob("model.onnx.replaced-*")) == []
+
 
 def _create_station_sqlite_db(
     db_path: Path,
