@@ -4675,6 +4675,344 @@ class TestStage2RollbackAndDataMonotonicity:
         calls_b = [c["args"] for c in _read_calls(log_b) if c["tool"] == "systemctl"]
         assert ["stop", "silvasonic.target"] in calls_b, calls_b
 
+    def test_c4_f1_d4_d4a_stage2_rerun_with_unhealthy_recorder_never_rolls_back_or_reverts_db(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 F1 / D4 & D4a: Stage 2 re-run never rolls back or reverts DB from stale record."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        # Case A: Upgrade v1 -> v2 succeeds (marks record completed), row written later,
+        # re-run of v2 sees an unhealthy Recorder -> reports failure, rolled_back=False,
+        # exit 1, current/etc/DB/row untouched, zero .rollback-* set-aside files.
+        ca = tmp_path / "case_a"
+        ca.mkdir()
+        root, data_dir = _setup_station_root(ca)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="before-upgrade")
+        bin_dir, log_file, state_file = _install_fake_tools(ca, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            ca,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code_up, out_up = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_v2)]
+        )
+        assert code_up == 0, out_up
+
+        # Weeks later, new station data is written into the live v2 database.
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("INSERT INTO stations (id, name) VALUES (2, 'written-after-upgrade')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Simulate rec1 drifting unhealthy / mismatched so re-run attempts restart & fails check.
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        rec_pid = st["units"][rec1]["pid"]
+        stale_exe = root / "proc" / str(rec_pid) / "exe"
+        stale_exe.unlink()
+        stale_exe.symlink_to(
+            root
+            / "opt"
+            / "silvasonic"
+            / "releases"
+            / "0.13.0+11111111"
+            / "bin"
+            / "silvasonic-recorder"
+        )
+        st["fail_modes"][rec1] = "wrong_version"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        etc_before = _tree_digest(root / "etc")
+        log_file.write_text("", encoding="utf-8")
+        code_re, out_re = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "0.5", str(tb_v2)]
+        )
+        assert code_re == 1, out_re
+        assert out_re["ok"] is False
+        assert out_re["failed_unit"] == rec1
+        assert out_re["rolled_back"] is False
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+        assert _tree_digest(root / "etc") == etc_before
+        ver, _, rows = _read_db_summary(db_path)
+        assert ver == 2, f"re-run reverted DB schema to v{ver}!"
+        assert (2, "written-after-upgrade") in rows, f"post-upgrade row lost: {rows}"
+        assert not list(db_path.parent.glob("silvasonic.db.rollback-*"))
+        # Migration record from the earlier green upgrade must stay marked completed (D4).
+        mig_path = root / "opt" / "silvasonic" / "last-migration.json"
+        assert mig_path.is_file()
+        mig_doc = json.loads(mig_path.read_text(encoding="utf-8"))
+        assert mig_doc.get("completed") is True, mig_doc
+
+        # Case B: Failed D2 start on a Stage 2 re-run also reports failed_unit + rolled_back=False,
+        # exit 1, and leaves current, host files, and DB untouched.
+        cb = tmp_path / "case_b"
+        cb.mkdir()
+        root_b, data_b = _setup_station_root(cb)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="case-b-init")
+        bin_b, _, state_b = _install_fake_tools(cb, root=root_b)
+        _init_station_env(bin_b, root_b)
+
+        tb_b1, _ = _build_stage2_tarball(
+            cb,
+            version="0.13.0",
+            commit="3" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_b, ["--root", str(root_b), "install", "--containers-stopped", str(tb_b1)]
+            )[0]
+            == 0
+        )
+        tb_b2, rel_b2 = _build_stage2_tarball(
+            cb,
+            version="0.14.0",
+            commit="4" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_b, ["--root", str(root_b), "install", "--no-start-target", str(tb_b2)]
+            )[0]
+            == 0
+        )
+        conn_b = sqlite3.connect(db_b)
+        try:
+            conn_b.execute("INSERT INTO stations (id, name) VALUES (2, 'row-before-d2-fail')")
+            conn_b.commit()
+        finally:
+            conn_b.close()
+
+        st_b = json.loads(state_b.read_text(encoding="utf-8"))
+        st_b["fail_cmds"] = {"restart silvasonic.target": (1, "target start boom")}
+        state_b.write_text(json.dumps(st_b), encoding="utf-8")
+
+        code_b, out_b = _run_installer(bin_b, ["--root", str(root_b), "install", str(tb_b2)])
+        assert code_b == 1, out_b
+        assert out_b["ok"] is False
+        assert out_b["failed_unit"] == "silvasonic.target"
+        assert out_b["rolled_back"] is False
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_b2
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2
+        assert (2, "row-before-d2-fail") in rows_b
+        assert not list(db_b.parent.glob("silvasonic.db.rollback-*"))
+
+    def test_c4_f1_d4_failing_fresh_upgrade_uses_only_current_run_migration_not_stale_record(
+        self, tmp_path: Path
+    ) -> None:
+        """C4 F1 / D4: automatic rollback uses only this process's migration, never disk records."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        # Case A: Completed record from v1->v2 sits on disk; v2->v3 has NO schema migration and
+        # fails Recorder check -> auto-rollback restores v2 code/services, NEVER touches DB.
+        ca = tmp_path / "no_mig_v3"
+        ca.mkdir()
+        root_a, data_a = _setup_station_root(ca)
+        db_a = data_a / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_a, schema_version=1, station_name="v1-orig")
+        bin_a, _, state_a = _install_fake_tools(ca, root=root_a, active_units=[rec1])
+        _init_station_env(bin_a, root_a)
+
+        tb_a1, _ = _build_stage2_tarball(
+            ca,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_a,
+                [
+                    "--root",
+                    str(root_a),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_a1),
+                ],
+            )[0]
+            == 0
+        )
+        tb_a2, rel_a2 = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_a, ["--root", str(root_a), "install", "--check-timeout", "3", str(tb_a2)]
+            )[0]
+            == 0
+        )
+        conn_a = sqlite3.connect(db_a)
+        try:
+            conn_a.execute("INSERT INTO stations (id, name) VALUES (2, 'v2-live-row')")
+            conn_a.commit()
+        finally:
+            conn_a.close()
+
+        tb_a3, rel_a3 = _build_stage2_tarball(
+            ca,
+            version="0.15.0",
+            commit="3" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        # Seed a stale disk record written by another run targeting rel_a3 -> D4 forbids any
+        # automatic rollback from reading or acting on a disk record another run wrote!
+        mig_a_path = root_a / "opt" / "silvasonic" / "last-migration.json"
+        orig_mig_a = json.loads(mig_a_path.read_text(encoding="utf-8"))
+        foreign_rec = {
+            **orig_mig_a,
+            "from_release": rel_a2,
+            "to_release": rel_a3,
+            "completed": True,
+        }
+        mig_a_path.write_text(json.dumps(foreign_rec, indent=2) + "\n", encoding="utf-8")
+
+        st_a = json.loads(state_a.read_text(encoding="utf-8"))
+        st_a["fail_modes"][rec1] = "wrong_version"
+        state_a.write_text(json.dumps(st_a), encoding="utf-8")
+
+        code_a3, out_a3 = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--check-timeout", "0.5", str(tb_a3)]
+        )
+        assert code_a3 == 5, out_a3
+        assert out_a3["rolled_back"] is True
+        assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel_a2
+        ver_a, _, rows_a = _read_db_summary(db_a)
+        assert ver_a == 2, f"auto-rollback restored DB from foreign disk record to v{ver_a}!"
+        assert (2, "v2-live-row") in rows_a
+        assert not list(db_a.parent.glob("silvasonic.db.rollback-*"))
+        assert orig_mig_a.get("completed") is True, orig_mig_a
+        assert json.loads(mig_a_path.read_text(encoding="utf-8"))["completed"] is True
+
+        # Case B: Completed v1->v2 record sits on disk; v2->v3 migrates 2->3 and fails Recorder
+        # check -> auto-rollback restores ONLY this run's v2 backup (not older v1 backup!).
+        cb = tmp_path / "mig_v3"
+        cb.mkdir()
+        root_b, data_b = _setup_station_root(cb)
+        db_b = data_b / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_b, schema_version=1, station_name="v1-orig")
+        bin_b, _, state_b = _install_fake_tools(cb, root=root_b, active_units=[rec1])
+        _init_station_env(bin_b, root_b)
+
+        tb_b1, _ = _build_stage2_tarball(
+            cb,
+            version="0.13.0",
+            commit="4" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_b,
+                [
+                    "--root",
+                    str(root_b),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_b1),
+                ],
+            )[0]
+            == 0
+        )
+        tb_b2, rel_b2 = _build_stage2_tarball(
+            cb,
+            version="0.14.0",
+            commit="5" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_b, ["--root", str(root_b), "install", "--check-timeout", "3", str(tb_b2)]
+            )[0]
+            == 0
+        )
+        v1_backup = json.loads(
+            (root_b / "opt" / "silvasonic" / "last-migration.json").read_text(encoding="utf-8")
+        )["backup_path"]
+        conn_b = sqlite3.connect(db_b)
+        try:
+            conn_b.execute("INSERT INTO stations (id, name) VALUES (2, 'v2-kept-data')")
+            conn_b.commit()
+        finally:
+            conn_b.close()
+
+        tb_b3, _ = _build_stage2_tarball(
+            cb,
+            version="0.15.0",
+            commit="6" * 40,
+            stage=2,
+            min_schema_version=3,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=3),
+        )
+        st_b = json.loads(state_b.read_text(encoding="utf-8"))
+        st_b["fail_modes"][rec1] = "wrong_version"
+        state_b.write_text(json.dumps(st_b), encoding="utf-8")
+
+        code_b3, out_b3 = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--check-timeout", "0.5", str(tb_b3)]
+        )
+        assert code_b3 == 5, out_b3
+        assert out_b3["rolled_back"] is True
+        assert out_b3["database_restored"] is True
+        assert out_b3["rollback"]["database_rollback"]["backup_path"] != v1_backup
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel_b2
+        ver_b, _, rows_b = _read_db_summary(db_b)
+        assert ver_b == 2, f"expected v2 restored, got v{ver_b}"
+        assert (2, "v2-kept-data") in rows_b
+
 
 @pytest.mark.unit
 class TestStage2UninstallAndStage1RollbackOwnership:
