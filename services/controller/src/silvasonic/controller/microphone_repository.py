@@ -10,8 +10,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from silvasonic.controller.container_spec import generate_workspace_name
 from silvasonic.controller.device_scanner import DeviceInfo
+from silvasonic.controller.workspace_names import generate_workspace_name
 from silvasonic.core.database.models.system import Microphone
 from sqlalchemy import select
 
@@ -130,6 +130,11 @@ def _hardware_facts(device_info: DeviceInfo) -> dict[str, Any]:
         "usb_serial": device_info.usb_serial,
         "usb_bus_path": device_info.usb_bus_path,
     }
+
+
+def mark_microphone_disconnected(microphone: Microphone) -> None:
+    """Transition a connected microphone row to ``disconnected`` after grace expiry."""
+    microphone.connection_state = "disconnected"
 
 
 async def upsert_microphone(

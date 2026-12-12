@@ -406,3 +406,70 @@ class TestUnknownCards:
         component = health.get_status()["components"]["device_scan"]
         assert component["healthy"] is False
         assert component["details"] == "cards not identified: [2]"
+
+    async def test_unknown_cards_preserves_orphan_config_until_known_again(
+        self, tmp_path: Path
+    ) -> None:
+        """L2 / K-01: in container mode too, unknown_cards pauses orphan config removal."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        store.write_if_changed(RECORDER_CFG)
+        store.write_if_changed(OTHER_CFG)
+
+        unknown = ScanResult(
+            devices=[], unknown_cards=[2], errors={2: "card2: USB device went away"}
+        )
+        loop = _loop([unknown, unknown, ScanResult(devices=[DEVICE])], config_dir)
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        with _world(loop, []):
+            await loop._run_cycle_once()
+            await loop._run_cycle_once()
+            assert (config_dir / f"{MIC_ID}.json").is_file()
+            assert (config_dir / f"{OTHER_ID}.json").is_file()
+            rec_held = health.get_status()["components"]["recorders"]
+            assert rec_held["healthy"] is False
+            assert "changes held: unidentified card 2" in rec_held["details"]
+
+            # Once no card is unknown, the disabled/unlisted mic's config is removed.
+            await loop._run_cycle_once()
+
+        assert (config_dir / f"{MIC_ID}.json").is_file()
+        assert not (config_dir / f"{OTHER_ID}.json").exists()
+        assert "changes held" not in health.get_status()["components"]["recorders"]["details"]
+
+    @pytest.mark.parametrize("fault", ["scan_error", "unknown_cards"])
+    async def test_scan_fault_never_overwrites_existing_recorder_config(
+        self, fault: str, tmp_path: Path
+    ) -> None:
+        """M1 / L2 / K-01: container mode also keeps existing configs untouched on scan fault."""
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir)
+        store.write_if_changed(RECORDER_CFG)
+        cfg_path = config_dir / f"{MIC_ID}.json"
+        before_bytes = cfg_path.read_bytes()
+        before_ino = cfg_path.stat().st_ino
+
+        changed_cfg = RECORDER_CFG.model_copy(
+            update={"processing": RECORDER_CFG.processing.model_copy(update={"gain_db": 15.0})}
+        )
+        fault_outcome: DeviceScanError | ScanResult = (
+            UNREADABLE
+            if fault == "scan_error"
+            else ScanResult(devices=[], unknown_cards=[2], errors={2: "card2: vanished"})
+        )
+        loop = _loop(
+            [fault_outcome, ScanResult(devices=[DEVICE])], config_dir, recorders=[changed_cfg]
+        )
+
+        with _world(loop, []):
+            await loop._run_cycle_once()
+            assert cfg_path.read_bytes() == before_bytes
+            assert cfg_path.stat().st_ino == before_ino
+            assert json.loads(cfg_path.read_text(encoding="utf-8"))["revision"] == 1
+
+            await loop._run_cycle_once()
+            updated = json.loads(cfg_path.read_text(encoding="utf-8"))
+            assert updated["revision"] == 2
+            assert updated["processing"]["gain_db"] == 15.0

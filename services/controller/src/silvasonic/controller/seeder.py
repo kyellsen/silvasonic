@@ -9,6 +9,7 @@ All use INSERT ON CONFLICT DO NOTHING — existing user values are never overwri
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, date, datetime
 from functools import cache
 from pathlib import Path
@@ -21,6 +22,7 @@ from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.ids import uuid7
+from silvasonic.core.paths import CONFIG_DIR_ENV
 from silvasonic.core.schemas.cloud_sync import validate_rclone_config
 from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileSchema
 from silvasonic.core.schemas.settings import (
@@ -50,8 +52,8 @@ def _find_service_root(start: Path = Path(__file__).resolve()) -> Path:
 
 
 @cache
-def _get_config_dir() -> Path:
-    """Resolve config directory (handles Docker /app/config and local dev)."""
+def _resolve_default_config_dir() -> Path:
+    """Resolve fallback config directory (Docker ``/app/config`` or repo walk-up)."""
     if Path("/app/config").is_dir():
         return Path("/app/config")
 
@@ -63,12 +65,18 @@ def _get_config_dir() -> Path:
     return start.parent / "config"  # Fallback
 
 
-@cache
+def _get_config_dir() -> Path:
+    """Resolve config dir: ``SILVASONIC_CONFIG_DIR`` > ``/app/config`` > repo walk-up (E-2)."""
+    env_dir = os.environ.get(CONFIG_DIR_ENV, "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return _resolve_default_config_dir()
+
+
 def _get_defaults_yml() -> Path:
     return _get_config_dir() / "defaults.yml"
 
 
-@cache
 def _get_profiles_dir() -> Path:
     return _get_config_dir() / "profiles"
 

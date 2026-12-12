@@ -1,0 +1,79 @@
+# Silvasonic Data Processor (Indexer, Janitor, Cloud-Sync Uploader, Species Portraits)
+# (ADR-0042 §2.1, §2.10).
+#
+# Sole unit that fetches species portraits over the internet alongside outbound
+# Cloud-Sync (rclone). Opens no listening TCP port.
+
+[Unit]
+Description=Silvasonic Data Processor
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+PartOf=silvasonic.target
+Requires=silvasonic-database-migrate.service
+After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service silvasonic-controller.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=120s
+Restart=on-failure
+RestartSec=5s
+
+User=silvasonic
+Group=silvasonic
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
+Environment=SILVASONIC_HEALTH_HTTP_ENABLED=false
+Environment=SILVASONIC_REDIS_URL=
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=-/etc/silvasonic/station.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+# E-4: Only Controller and Processor receive the Fernet encryption key.
+LoadCredential=encryption-key:/etc/silvasonic/credentials/encryption-key
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.processor
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; raised to 208M/256M for observed
+# baseline RSS + portraits/uploads while keeping the 4 GB total at 2528 MiB <= 2560 MiB).
+MemoryHigh=208M
+MemoryMax=256M
+CPUWeight=80
+CPUQuota=100%
+IOWeight=80
+OOMScoreAdjust=300
+Nice=5
+
+# Baseline non-root hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+# MemoryDenyWriteExecute=no is required for soundfile/cffi dynamic FFI closures.
+MemoryDenyWriteExecute=no
+# Outbound network only: Cloud-Sync (rclone) and sole species portrait fetcher.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/var/lib/silvasonic/database /var/lib/silvasonic/recorder /var/lib/silvasonic/processor /var/lib/silvasonic/birdnet /var/lib/silvasonic/bats /run/silvasonic/processor
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-processor
+
+[Install]
+WantedBy=silvasonic.target

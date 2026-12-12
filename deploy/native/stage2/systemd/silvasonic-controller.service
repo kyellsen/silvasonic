@@ -1,0 +1,81 @@
+# Silvasonic native Station Controller (ADR-0042 §2.5, §2.10).
+#
+# Scans USB audio devices, enrolls microphones, seeds factory defaults, and
+# writes recorder-config files and worker activation markers. Never talks to
+# systemd or D-Bus and never restarts other units.
+
+[Unit]
+Description=Silvasonic Station Controller
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+PartOf=silvasonic.target
+Requires=silvasonic-database-migrate.service
+After=local-fs.target sound.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=60s
+Restart=on-failure
+RestartSec=5s
+
+User=silvasonic
+Group=silvasonic
+SupplementaryGroups=audio
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
+Environment=SILVASONIC_CONFIG_DIR=/opt/silvasonic/current/share/config
+Environment=SILVASONIC_CONTROLLER_MODE=native
+Environment=SILVASONIC_HEALTH_HTTP_ENABLED=false
+Environment=SILVASONIC_REDIS_URL=
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=-/etc/silvasonic/station.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+# E-4: Only Controller and Processor receive the Fernet encryption key.
+LoadCredential=encryption-key:/etc/silvasonic/credentials/encryption-key
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.controller
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10)
+MemoryHigh=128M
+MemoryMax=160M
+CPUWeight=100
+CPUQuota=100%
+IOWeight=100
+OOMScoreAdjust=300
+Nice=0
+
+# Baseline non-root hardening (offline local USB/DB/config files only)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/var/lib/silvasonic/database /var/lib/silvasonic/config /var/lib/silvasonic/controller /var/lib/silvasonic/recorder /run/silvasonic/controller
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-controller
+
+[Install]
+WantedBy=silvasonic.target
