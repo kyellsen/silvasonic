@@ -5314,7 +5314,7 @@
 <td><code>caddy:caddy</code></td>
 <td><code>Type=notify</code>, system package unit</td>
 <td><code>WantedBy=multi-user.target</code>; <code>After=network-online.target silvasonic-api.service</code></td>
-<td><strong>R:</strong> <code>/etc/caddy/Caddyfile</code>, <code>/opt/silvasonic/current/web</code> (plus <code>EnvironmentFile=-/etc/silvasonic/station.env</code> read by systemd PID 1 as root for Gateway bind settings without adding <code>caddy</code> to group <code>silvasonic</code>) · <strong>RW:</strong> <code>/var/lib/caddy</code>, <code>/var/log/caddy</code></td>
+<td><strong>R:</strong> <code>/etc/caddy/Caddyfile</code>, <code>/opt/silvasonic/current/web</code> (plus <code>EnvironmentFile=-/etc/silvasonic/gateway.env</code>, <code>0600 root:root</code>, read by systemd PID 1 as root for Gateway credentials and bind settings without adding <code>caddy</code> to group <code>silvasonic</code>) · <strong>RW:</strong> <code>/var/lib/caddy</code> (no <code>/var/log/caddy</code>: access logs write to stderr and are kept by <code>systemd-journald</code>)</td>
 <td><code>48M</code> / <code>64M</code> / <code>CPUWeight=50</code> / <code>CPUQuota=50%</code> / <code>IOWeight=50</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
 <td><strong>Reaches: LAN/internet (inbound) + local host</strong> — <strong>only unit facing the network</strong> (<code>:80</code>, later <code>:443</code> if ADR-0035 is accepted), reverse-proxying <code>/api/*</code> → <code>127.0.0.1:8000</code>. <code>AmbientCapabilities=CAP_NET_BIND_SERVICE</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>, <code>ProtectHome=yes</code>, <code>ProtectSystem=strict</code></td>
 </tr>
