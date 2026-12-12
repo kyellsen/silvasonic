@@ -10,8 +10,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from silvasonic.controller.container_spec import generate_workspace_name
 from silvasonic.controller.device_scanner import DeviceInfo
+from silvasonic.controller.workspace_names import generate_workspace_name
 from silvasonic.core.database.models.system import Microphone
 from sqlalchemy import select
 
