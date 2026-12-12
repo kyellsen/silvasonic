@@ -128,6 +128,14 @@ _STRIPPED_ENV_VARS: tuple[str, ...] = (
     "SILVASONIC_RECORDER_TEST_FAST_MOCK",
     "SILVASONIC_RECORDER_TEST_SYSFS_ROOT",
     "SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 )
 
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
@@ -1281,6 +1289,18 @@ class NativeStationHarness:
         """``(username, password)`` tuple for authenticating against native Caddy."""
         return self._gateway_credentials.auth
 
+    def http_client(
+        self,
+        *,
+        via_caddy: bool = False,
+        authenticated: bool = True,
+        timeout: float = 10.0,
+    ) -> httpx.Client:
+        """Return a loopback ``httpx.Client`` with ``trust_env=False`` (ignores ambient proxies)."""
+        base_url = self.caddy_url if via_caddy else self.api_url
+        auth = self.gateway_auth if (via_caddy and authenticated) else None
+        return httpx.Client(base_url=base_url, auth=auth, timeout=timeout, trust_env=False)
+
     def register_secret(self, value: str) -> None:
         """Register *value* so :meth:`format_logs` never prints it."""
         if value and value not in self._redacted_secrets:
@@ -1662,7 +1682,7 @@ class NativeStationHarness:
                 msg = f"caddy exited early (rc={rc}):\n{proc.logs()}"
                 raise RuntimeError(msg)
             try:
-                resp = httpx.get(url, timeout=2.0)
+                resp = httpx.get(url, timeout=2.0, trust_env=False)
                 if resp.status_code < 500:
                     return
             except httpx.HTTPError:
