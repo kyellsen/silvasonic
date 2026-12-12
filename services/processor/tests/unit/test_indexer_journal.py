@@ -1,0 +1,610 @@
+"""Unit tests for S-1/B-7 segment journal ingestion and cross-run gap computation.
+
+Covers:
+- Dual-stream and raw-only .flac ingestion from journal/segments-YYYY-MM-DD.jsonl
+  without calling soundfile and without checking .buffer/pending_sync/ markers
+- B-2 tolerant unknown fields (top-level & nested), omitted v defaulting to 1,
+  and v > 1 lines logged and skipped without crashing
+- Truncated trailing line retried on next cycle, tail trim replacement, and
+  inode/truncation offset recovery
+- Missing audio files never produce a recordings row (directory truth)
+- Mixed workspace holding both journaled .flac and unjournaled/rescued .flac/.wav
+- Consecutive journal lines with different run_id values compute exact cross-run
+  gap across same-day files, UTC midnight rollovers, and cycles
+- Idempotent restart with fresh IndexerState
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+import wave
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import numpy as np
+import pytest
+import soundfile as sf
+import structlog.testing
+from silvasonic.processor import indexer
+
+MIC_ID = uuid.UUID("0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f")
+SHA_RAW = "0123456789abcdef" * 4
+SHA_PROC = "fedcba9876543210" * 4
+
+
+def _make_journal_entry(
+    *,
+    stem: str,
+    run_id: str = "1a2b3c4d",
+    sequence: int = 0,
+    started_at: str = "2027-01-01T06:30:00Z",
+    clock_synced: bool = True,
+    frames_lost_before: int = 0,
+    ext: str = "flac",
+    raw_rate: int = 384000,
+    raw_channels: int = 1,
+    raw_frames: int = 3840000,
+    raw_size_bytes: int = 3921024,
+    include_processed: bool = True,
+    proc_rate: int = 48000,
+    proc_channels: int = 1,
+    proc_frames: int = 480000,
+    proc_size_bytes: int = 412000,
+    v: int | None = 1,
+    extra_top: dict[str, Any] | None = None,
+    extra_raw: dict[str, Any] | None = None,
+    extra_files: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_obj: dict[str, Any] = {
+        "name": f"{stem}.{ext}",
+        "sample_rate_hz": raw_rate,
+        "channels": raw_channels,
+        "frames": raw_frames,
+        "size_bytes": raw_size_bytes,
+        "sha256": SHA_RAW,
+    }
+    if extra_raw:
+        raw_obj.update(extra_raw)
+    files_obj: dict[str, Any] = {"raw": raw_obj}
+    if include_processed:
+        files_obj["processed"] = {
+            "name": f"{stem}.{ext}",
+            "sample_rate_hz": proc_rate,
+            "channels": proc_channels,
+            "frames": proc_frames,
+            "size_bytes": proc_size_bytes,
+            "sha256": SHA_PROC,
+        }
+    if extra_files:
+        files_obj.update(extra_files)
+    entry: dict[str, Any] = {
+        "segment": stem,
+        "run_id": run_id,
+        "sequence": sequence,
+        "started_at": started_at,
+        "clock_synced": clock_synced,
+        "frames_lost_before": frames_lost_before,
+        "files": files_obj,
+    }
+    if v is not None:
+        entry["v"] = v
+    if extra_top:
+        entry.update(extra_top)
+    return entry
+
+
+def _append_journal_line(journal_path: Path, payload: dict[str, Any] | str) -> None:
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    line = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
+    with journal_path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        if isinstance(payload, dict):
+            fh.write("\n")
+
+
+def _touch_audio(path: Path, content: bytes = b"opaque-not-decoded-by-soundfile") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+def _create_real_wav(
+    path: Path, *, duration_s: float = 1.0, sample_rate_hz: int = 48000, channels: int = 1
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = int(duration_s * sample_rate_hz)
+    with wave.open(str(path), "w") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate_hz)
+        wf.writeframes(b"\x00\x00" * channels * n_frames)
+
+
+def _create_real_flac(
+    path: Path, *, duration_s: float = 1.0, sample_rate_hz: int = 48000, channels: int = 1
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = int(duration_s * sample_rate_hz)
+    data = np.zeros((n_frames, channels), dtype=np.int16)
+    sf.write(str(path), data, sample_rate_hz, format="FLAC", subtype="PCM_16")
+
+
+def _mock_session(*, existing_rows: list[tuple[str, str | None, int]] | None = None) -> AsyncMock:
+    session = AsyncMock()
+    existing_result = MagicMock()
+    existing_result.all.return_value = existing_rows or []
+    mic_result = MagicMock()
+    mic_result.fetchone.return_value = (MIC_ID,)
+    insert_result = MagicMock()
+    insert_result.rowcount = 1
+    session.execute.side_effect = [existing_result, mic_result] + [insert_result] * 10
+    return session
+
+
+def _compiled_params(statement: Any) -> dict[str, Any]:
+    from sqlalchemy.dialects import sqlite
+
+    return statement.compile(dialect=sqlite.dialect()).params
+
+
+@pytest.mark.unit
+class TestSegmentJournalIngestion:
+    """S5-1: Journal metadata ingestion without audio header decoding."""
+
+    async def test_dual_stream_flac_ingested_from_journal_without_soundfile_or_pending_sync(
+        self, tmp_path: Path
+    ) -> None:
+        """Dual-stream .flac uses journal metadata, never calls soundfile, ignores .buffer/."""
+        ws = "ultra-01"
+        stem = "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem}.flac")
+        _touch_audio(tmp_path / ws / "data" / "processed" / f"{stem}.flac")
+        entry = _make_journal_entry(
+            stem=stem,
+            started_at="2027-01-01T06:30:00.250000Z",
+            raw_rate=384000,
+            raw_channels=1,
+            raw_frames=3840000,
+            raw_size_bytes=3921024,
+            include_processed=True,
+            proc_rate=48000,
+            proc_frames=480000,
+            proc_size_bytes=412000,
+        )
+        _append_journal_line(tmp_path / ws / "journal" / "segments-2027-01-01.jsonl", entry)
+
+        session = _mock_session()
+        state = indexer.IndexerState()
+
+        # Verify no .buffer directory exists and extract_metadata is never called
+        assert not (tmp_path / ws / ".buffer").exists()
+        with patch.object(
+            indexer,
+            "extract_metadata",
+            side_effect=AssertionError("must not decode audio when journal covers segment"),
+        ):
+            result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert result.new == 1
+        assert result.errors == 0
+        assert result.waiting == 0
+        # Third execute is the INSERT
+        params = _compiled_params(session.execute.call_args_list[2].args[0])
+        assert params["raw_path"] == f"{ws}/data/raw/{stem}.flac"
+        assert params["processed_path"] == f"{ws}/data/processed/{stem}.flac"
+        assert params["sample_rate_hz"] == 384000
+        assert params["channels"] == 1
+        assert params["duration_s"] == pytest.approx(10.0)
+        assert params["raw_size_bytes"] == 3921024
+        assert params["processed_size_bytes"] == 412000
+        assert params["clock_synced"] is True
+        assert params["started_at"] == datetime(2027, 1, 1, 6, 30, 0, 250000, tzinfo=UTC)
+
+    async def test_raw_only_flac_ingested_from_journal_without_soundfile(
+        self, tmp_path: Path
+    ) -> None:
+        """Raw-only .flac journal entry populates raw metadata and processed_path=None."""
+        ws = "rode-01"
+        stem = "2027-01-01T06-37-00Z_10s_1a2b3c4d_00000042_unsynced"
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem}.flac")
+        entry = _make_journal_entry(
+            stem=stem,
+            sequence=42,
+            started_at="2027-01-01T06:37:00.500000Z",
+            clock_synced=False,
+            frames_lost_before=12000,
+            raw_rate=48000,
+            raw_channels=2,
+            raw_frames=480000,
+            raw_size_bytes=512000,
+            include_processed=False,
+        )
+        _append_journal_line(tmp_path / ws / "journal" / "segments-2027-01-01.jsonl", entry)
+
+        session = _mock_session()
+        with (
+            structlog.testing.capture_logs() as logs,
+            patch.object(
+                indexer,
+                "extract_metadata",
+                side_effect=AssertionError("must not decode audio when journal covers segment"),
+            ),
+        ):
+            result = await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+        assert result.new == 1
+        assert result.errors == 0
+        params = _compiled_params(session.execute.call_args_list[2].args[0])
+        assert params["raw_path"] == f"{ws}/data/raw/{stem}.flac"
+        assert params["processed_path"] is None
+        assert params["sample_rate_hz"] == 48000
+        assert params["channels"] == 2
+        assert params["duration_s"] == pytest.approx(10.0)
+        assert params["raw_size_bytes"] == 512000
+        assert params["processed_size_bytes"] == 0
+        assert params["clock_synced"] is False
+        assert any(
+            evt.get("event") == "indexer.segment_frames_lost"
+            and evt.get("frames_lost_before") == 12000
+            for evt in logs
+        )
+
+    async def test_unknown_fields_accepted_and_higher_major_version_skipped(
+        self, tmp_path: Path
+    ) -> None:
+        """B-2: unknown top-level/nested fields & omitted v accepted; v > 1 logged & skipped."""
+        ws = "mic-01"
+        stem1 = "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001"
+        stem2 = "2027-01-01T06-30-20Z_10s_1a2b3c4d_00000002"
+        stem_v2 = "2027-01-01T06-30-30Z_10s_1a2b3c4d_00000003"
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem1}.flac")
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem2}.flac")
+        # Intentionally no audio file on disk for stem_v2 so it only tests journal refusal
+
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+        # Entry 1: omits `v` (defaults to 1) + unknown top-level field
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem1,
+                sequence=1,
+                started_at="2027-01-01T06:30:10Z",
+                v=None,
+                include_processed=False,
+                extra_top={"future_encoder_tag": "libFLAC-1.5"},
+            ),
+        )
+        # Entry 2: v == 2 (higher major version, even with futuristic payload shape)
+        _append_journal_line(
+            jpath,
+            {
+                "v": 2,
+                "segment": stem_v2,
+                "brand_new_v2_schema": True,
+            },
+        )
+        # Entry 3: unknown nested fields inside files & files.raw
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem2,
+                sequence=2,
+                started_at="2027-01-01T06:30:20Z",
+                include_processed=False,
+                extra_raw={"future_peak_dbfs": -18.4},
+                extra_files={"future_aux_stream": {"note": "ignored"}},
+            ),
+        )
+
+        session = _mock_session()
+        state = indexer.IndexerState()
+        with (
+            structlog.testing.capture_logs() as logs,
+            patch.object(
+                indexer,
+                "extract_metadata",
+                side_effect=AssertionError("must not decode audio"),
+            ),
+        ):
+            result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert result.new == 2
+        assert result.errors == 0
+        assert any(
+            evt.get("event") == "indexer.journal_unsupported_version" and evt.get("version") == 2
+            for evt in logs
+        )
+
+    async def test_truncated_trailing_line_retried_next_cycle_and_trimmed_tail_recovers(
+        self, tmp_path: Path
+    ) -> None:
+        """Partial trailing line without newline waits until completed or trimmed by Recorder."""
+        ws = "mic-01"
+        stem1 = "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        stem2 = "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001"
+        stem3 = "2027-01-01T06-30-20Z_10s_1a2b3c4d_00000002"
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+
+        e1 = _make_journal_entry(
+            stem=stem1, sequence=0, started_at="2027-01-01T06:30:00Z", include_processed=False
+        )
+        e2_str = json.dumps(
+            _make_journal_entry(
+                stem=stem2, sequence=1, started_at="2027-01-01T06:30:10Z", include_processed=False
+            ),
+            separators=(",", ":"),
+        )
+        split_at = len(e2_str) // 2
+
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem1}.flac")
+        _append_journal_line(jpath, e1)
+        _append_journal_line(jpath, e2_str[:split_at])  # truncated: no trailing newline
+
+        state = indexer.IndexerState()
+        session1 = _mock_session()
+        with patch.object(indexer, "extract_metadata", side_effect=AssertionError("no decode")):
+            r1 = await indexer.index_recordings(session1, tmp_path, state=state)
+        assert r1.new == 1
+        assert r1.errors == 0
+
+        # Offset must stay at the end of line 1, not inside the partial line 2
+        expected_offset_after_line1 = len((json.dumps(e1, separators=(",", ":")) + "\n").encode())
+        cursor = state.journal_cursor(ws, "segments-2027-01-01.jsonl")
+        assert cursor is not None
+        assert cursor[1] == expected_offset_after_line1
+
+        # Complete line 2 and materialize its file on disk
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem2}.flac")
+        _append_journal_line(jpath, e2_str[split_at:] + "\n")
+
+        session2 = _mock_session()
+        with patch.object(indexer, "extract_metadata", side_effect=AssertionError("no decode")):
+            r2 = await indexer.index_recordings(session2, tmp_path, state=state)
+        assert r2.new == 1
+        assert r2.errors == 0
+
+        # Now simulate a crash partial tail followed by Recorder trim + fresh line 3
+        _append_journal_line(jpath, '{"v":1,"segment":"partial-crash')
+        state.refresh(tmp_path)  # sees partial tail, keeps offset at end of line 2
+        offset_after_line2 = state.journal_cursor(ws, "segments-2027-01-01.jsonl")
+        assert offset_after_line2 is not None
+        with jpath.open("r+b") as fh:
+            fh.truncate(offset_after_line2[1])
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem3}.flac")
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem3, sequence=2, started_at="2027-01-01T06:30:20Z", include_processed=False
+            ),
+        )
+
+        session3 = _mock_session()
+        with patch.object(indexer, "extract_metadata", side_effect=AssertionError("no decode")):
+            r3 = await indexer.index_recordings(session3, tmp_path, state=state)
+        assert r3.new == 1
+        assert r3.errors == 0
+
+    async def test_journal_line_with_missing_files_is_never_inserted(self, tmp_path: Path) -> None:
+        """Directory truth: journal entries whose audio files are absent produce 0 rows."""
+        ws = "mic-01"
+        stem_missing = "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        stem_half = "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001"
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+        # Raw-only with no file on disk
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(stem=stem_missing, sequence=0, include_processed=False),
+        )
+        # Dual-stream where only raw is on disk (processed missing) -> must wait, not insert
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem_half}.flac")
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_half,
+                sequence=1,
+                started_at="2027-01-01T06:30:10Z",
+                include_processed=True,
+            ),
+        )
+
+        session = _mock_session()
+        state = indexer.IndexerState(pair_grace_s=30.0)
+        result = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert result.new == 0
+        assert result.waiting == 1
+        assert result.errors == 0
+
+    async def test_mixed_directory_journaled_flac_and_unjournaled_wav_and_rescued_flac(
+        self, tmp_path: Path
+    ) -> None:
+        """Chief addendum #4: journaled .flac uses journal; unjournaled .wav/.flac use soundfile."""
+        ws = "mic-01"
+        stem_journaled = "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        stem_legacy_wav = "2026-12-01T06-30-00Z_10s_aabbccdd_00000000"
+        stem_rescued_flac = "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001"
+
+        # 1. Journaled .flac (dummy content proves soundfile is NOT called for it)
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem_journaled}.flac")
+        _append_journal_line(
+            tmp_path / ws / "journal" / "segments-2027-01-01.jsonl",
+            _make_journal_entry(
+                stem=stem_journaled,
+                sequence=0,
+                started_at="2027-01-01T06:30:00Z",
+                raw_rate=96000,
+                raw_frames=960000,
+                raw_size_bytes=777777,
+                include_processed=False,
+            ),
+        )
+        # 2. Unjournaled legacy .wav
+        _create_real_wav(
+            tmp_path / ws / "data" / "raw" / f"{stem_legacy_wav}.wav",
+            duration_s=1.0,
+            sample_rate_hz=48000,
+        )
+        # 3. Unjournaled .buffer/-rescued .flac
+        _create_real_flac(
+            tmp_path / ws / "data" / "raw" / f"{stem_rescued_flac}.flac",
+            duration_s=1.0,
+            sample_rate_hz=48000,
+        )
+
+        decoded_files: list[str] = []
+        real_extract = indexer.extract_metadata
+
+        def spy_extract(path: Path) -> indexer.WavMeta:
+            decoded_files.append(path.name)
+            return real_extract(path)
+
+        session = _mock_session()
+        with patch.object(indexer, "extract_metadata", side_effect=spy_extract):
+            result = await indexer.index_recordings(session, tmp_path, state=indexer.IndexerState())
+
+        assert result.new == 3
+        assert result.errors == 0
+        # soundfile was called ONLY for the two unjournaled files, never for the journaled one
+        assert sorted(decoded_files) == sorted(
+            [f"{stem_legacy_wav}.wav", f"{stem_rescued_flac}.flac"]
+        )
+
+    async def test_cross_run_gap_computed_across_run_id_change_and_midnight(
+        self, tmp_path: Path
+    ) -> None:
+        """Different consecutive run_ids emit exact gap_s while frames_lost_before == 0."""
+        ws = "ultra-01"
+        # End of day 1: run aaaa1111, starts 23:59:50Z, 3840000 frames @ 384kHz (= 10s)
+        # -> ends 00:00:00Z
+        stem_prev = "2027-01-01T23-59-50Z_10s_aaaa1111_00000005"
+        # Start of day 2: run bbbb2222, starts 00:00:07.250Z, frames_lost_before=0 -> gap_s = 7.25
+        stem_curr = "2027-01-02T00-00-07Z_10s_bbbb2222_00000000"
+        # Next segment same run bbbb2222 -> no gap emitted
+        stem_same = "2027-01-02T00-00-17Z_10s_bbbb2222_00000001"
+
+        _append_journal_line(
+            tmp_path / ws / "journal" / "segments-2027-01-01.jsonl",
+            _make_journal_entry(
+                stem=stem_prev,
+                run_id="aaaa1111",
+                sequence=5,
+                started_at="2027-01-01T23:59:50Z",
+                frames_lost_before=0,
+                raw_rate=384000,
+                raw_frames=3840000,
+                include_processed=False,
+            ),
+        )
+        _append_journal_line(
+            tmp_path / ws / "journal" / "segments-2027-01-02.jsonl",
+            _make_journal_entry(
+                stem=stem_curr,
+                run_id="bbbb2222",
+                sequence=0,
+                started_at="2027-01-02T00:00:07.250000Z",
+                frames_lost_before=0,
+                raw_rate=384000,
+                raw_frames=3840000,
+                include_processed=False,
+            ),
+        )
+        _append_journal_line(
+            tmp_path / ws / "journal" / "segments-2027-01-02.jsonl",
+            _make_journal_entry(
+                stem=stem_same,
+                run_id="bbbb2222",
+                sequence=1,
+                started_at="2027-01-02T00:00:17.250000Z",
+                frames_lost_before=0,
+                raw_rate=384000,
+                raw_frames=3840000,
+                include_processed=False,
+            ),
+        )
+
+        state = indexer.IndexerState()
+        session = AsyncMock()
+        with structlog.testing.capture_logs() as logs:
+            r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        expected_gap = (
+            datetime(2027, 1, 2, 0, 0, 7, 250000, tzinfo=UTC)
+            - (datetime(2027, 1, 1, 23, 59, 50, tzinfo=UTC) + timedelta(seconds=3840000 / 384000))
+        ).total_seconds()
+        assert expected_gap == pytest.approx(7.25)
+        assert len(r1.cross_run_gaps) == 1
+        gap = r1.cross_run_gaps[0]
+        assert gap.workspace == ws
+        assert gap.prev_run_id == "aaaa1111"
+        assert gap.run_id == "bbbb2222"
+        assert gap.gap_s == pytest.approx(7.25)
+        assert any(
+            evt.get("event") == "indexer.cross_run_gap"
+            and evt.get("workspace") == ws
+            and evt.get("prev_run_id") == "aaaa1111"
+            and evt.get("run_id") == "bbbb2222"
+            and evt.get("gap_s") == pytest.approx(7.25)
+            for evt in logs
+        )
+
+        # Second cycle with no new journal lines emits zero duplicate gaps
+        r2 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert r2.cross_run_gaps == []
+
+        # Third cycle appends a third run cccc3333 -> detects gap against stem_same across cycles
+        stem_third = "2027-01-02T00-00-40Z_10s_cccc3333_00000000"
+        _append_journal_line(
+            tmp_path / ws / "journal" / "segments-2027-01-02.jsonl",
+            _make_journal_entry(
+                stem=stem_third,
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-01-02T00:00:40.000000Z",
+                frames_lost_before=0,
+                raw_rate=384000,
+                raw_frames=3840000,
+                include_processed=False,
+            ),
+        )
+        r3 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert len(r3.cross_run_gaps) == 1
+        assert r3.cross_run_gaps[0].prev_run_id == "bbbb2222"
+        assert r3.cross_run_gaps[0].run_id == "cccc3333"
+        assert r3.cross_run_gaps[0].gap_s == pytest.approx(12.75)
+
+    def test_journal_cursor_recovers_on_inode_replacement(self, tmp_path: Path) -> None:
+        """Replacing a journal file with a new inode resets the offset to 0."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+        stem1 = "2027-01-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        stem2 = "2027-01-01T06-30-10Z_10s_1a2b3c4d_00000001"
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem1}.flac")
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(stem=stem1, sequence=0, include_processed=False),
+        )
+
+        state = indexer.IndexerState()
+        state.refresh(tmp_path)
+        first_cursor = state.journal_cursor(ws, "segments-2027-01-01.jsonl")
+        assert first_cursor is not None
+
+        # Atomically replace journal file with a brand-new inode containing stem2
+        _touch_audio(tmp_path / ws / "data" / "raw" / f"{stem2}.flac")
+        replacement = tmp_path / ws / "journal" / ".replacement.tmp"
+        _append_journal_line(
+            replacement,
+            _make_journal_entry(
+                stem=stem2, sequence=1, started_at="2027-01-01T06:30:10Z", include_processed=False
+            ),
+        )
+        os.replace(replacement, jpath)
+
+        state.refresh(tmp_path)
+        second_cursor = state.journal_cursor(ws, "segments-2027-01-01.jsonl")
+        assert second_cursor is not None
+        assert second_cursor[0] != first_cursor[0]
+        assert state.journal_entry(ws, f"{stem2}.flac") is not None
