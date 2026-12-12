@@ -184,12 +184,40 @@ _MAX_PRIOR_RUN_IDS = 64
 
 
 @dataclass(slots=True)
+class _SavedRun:
+    """High-water snapshot of a single Recorder run."""
+
+    run_id: str
+    max_sequence: int
+    max_end_at: datetime
+    latest_segment: str
+    clock_synced: bool
+
+
+@dataclass(slots=True)
+class _TentativeRun:
+    """Earlier-timestamped unseen run held until we see whether the active run resumes.
+
+    If the active run writes another line in the same refresh batch
+    (``E0, B0, A0, A1, B1``), the tentative run was a late rescue backfill and
+    is discarded into ``prior_runs`` without emitting a spurious gap.  If a
+    third run arrives or the refresh finishes without the active run returning
+    (clock regression on power cut: ``A5, B0`` or ``A5, B0, B800, C0``), the
+    tentative run is promoted and its cross-run gap is emitted.
+    """
+
+    run: _SavedRun
+    pending_gap: _PendingCrossRunGap
+
+
+@dataclass(slots=True)
 class _RunWatermark:
     """High-water mark of the active run plus bounded superseded run IDs.
 
     Prevents out-of-order middle-hole completion lines (``A0, A2, A1, B0``)
-    from pulling a run's end timestamp backwards, and prevents late rescue
-    backfills for already-superseded runs from emitting spurious gaps.
+    from pulling a run's end timestamp backwards, distinguishes late rescue
+    backfills (where the active run resumes) from genuine clock regressions
+    (where the old run never returns), and bounds ``prior_runs`` to O(1) RAM.
     """
 
     run_id: str
@@ -198,6 +226,16 @@ class _RunWatermark:
     latest_segment: str
     clock_synced: bool
     prior_runs: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    tentative: _TentativeRun | None = None
+    earlier_promoted_from: _SavedRun | None = None
+
+
+def _record_prior_run(wm: _RunWatermark, run_id: str) -> None:
+    """Record *run_id* in *wm*'s bounded superseded-run set."""
+    wm.prior_runs[run_id] = None
+    wm.prior_runs.move_to_end(run_id)
+    while len(wm.prior_runs) > _MAX_PRIOR_RUN_IDS:
+        wm.prior_runs.popitem(last=False)
 
 
 #: Maximum number of queued intra-run frame-loss alerts held between ``refresh``
@@ -566,6 +604,36 @@ class IndexerState:
         )
         return not in_known
 
+    def _promote_tentative(self, wm: _RunWatermark, *, remember_prev: bool) -> None:
+        """Commit a held earlier-timestamped candidate run as the new active run."""
+        tentative = wm.tentative
+        if tentative is None:
+            return
+        wm.tentative = None
+        self._pending_cross_run_gaps.append(tentative.pending_gap)
+        if remember_prev:
+            wm.earlier_promoted_from = _SavedRun(
+                run_id=wm.run_id,
+                max_sequence=wm.max_sequence,
+                max_end_at=wm.max_end_at,
+                latest_segment=wm.latest_segment,
+                clock_synced=wm.clock_synced,
+            )
+        else:
+            wm.earlier_promoted_from = None
+        _record_prior_run(wm, wm.run_id)
+        wm.run_id = tentative.run.run_id
+        wm.max_sequence = tentative.run.max_sequence
+        wm.max_end_at = tentative.run.max_end_at
+        wm.latest_segment = tentative.run.latest_segment
+        wm.clock_synced = tentative.run.clock_synced
+
+    def _flush_tentative_runs(self) -> None:
+        """Promote any tentative earlier-timestamped runs whose prior run did not resume."""
+        for wm in self._run_watermarks.values():
+            if wm.tentative is not None:
+                self._promote_tentative(wm, remember_prev=True)
+
     def _record_journal_entry(
         self, workspace: str, entry: SegmentJournalEntry | _JournalRecord
     ) -> None:
@@ -593,11 +661,55 @@ class IndexerState:
                 clock_synced=record.clock_synced,
             )
         elif record.run_id == wm.run_id:
+            if wm.tentative is not None:
+                # The active run wrote again after an earlier-timestamped unseen run:
+                # that proves the tentative run was a late rescue backfill, not a restart.
+                _record_prior_run(wm, wm.tentative.run.run_id)
+                log.debug(
+                    "indexer.journal_late_backfill",
+                    workspace=workspace,
+                    active_run_id=wm.run_id,
+                    backfill_run_id=wm.tentative.run.run_id,
+                    segment=wm.tentative.run.latest_segment,
+                )
+                wm.tentative = None
             if (record.sequence, entry_end) > (wm.max_sequence, wm.max_end_at):
                 wm.max_sequence = record.sequence
                 wm.max_end_at = entry_end
                 wm.latest_segment = record.segment
                 wm.clock_synced = record.clock_synced
+        elif wm.tentative is not None and record.run_id == wm.tentative.run.run_id:
+            if (record.sequence, entry_end) > (
+                wm.tentative.run.max_sequence,
+                wm.tentative.run.max_end_at,
+            ):
+                wm.tentative.run.max_sequence = record.sequence
+                wm.tentative.run.max_end_at = entry_end
+                wm.tentative.run.latest_segment = record.segment
+                wm.tentative.run.clock_synced = record.clock_synced
+        elif (
+            wm.earlier_promoted_from is not None
+            and record.run_id == wm.earlier_promoted_from.run_id
+            and record.sequence > wm.earlier_promoted_from.max_sequence
+        ):
+            # Cross-cycle recovery: the run superseded by an earlier-timestamped backfill
+            # at the end of a previous cycle resumed with a higher sequence.
+            _record_prior_run(wm, wm.run_id)
+            wm.prior_runs.pop(record.run_id, None)
+            prev_saved = wm.earlier_promoted_from
+            wm.earlier_promoted_from = None
+            wm.run_id = prev_saved.run_id
+            wm.max_sequence = record.sequence
+            wm.max_end_at = entry_end
+            wm.latest_segment = record.segment
+            wm.clock_synced = record.clock_synced
+            log.debug(
+                "indexer.journal_late_backfill",
+                workspace=workspace,
+                active_run_id=wm.run_id,
+                backfill_run_id=next(reversed(wm.prior_runs)),
+                segment=record.segment,
+            )
         elif record.run_id in wm.prior_runs:
             # Late rescue backfill for an already-superseded run: keep the active
             # run's high-water mark intact and emit no spurious cross-run gap.
@@ -608,24 +720,11 @@ class IndexerState:
                 backfill_run_id=record.run_id,
                 segment=record.segment,
             )
-        elif record.started_at < wm.max_end_at and not (
-            not wm.clock_synced and record.clock_synced
-        ):
-            # Late rescue backfill of an earlier run that wrote zero journal lines
-            # before the active run started (journal.rs:750-756): mark it as a
-            # prior run without replacing the active run's high-water mark.
-            wm.prior_runs[record.run_id] = None
-            wm.prior_runs.move_to_end(record.run_id)
-            while len(wm.prior_runs) > _MAX_PRIOR_RUN_IDS:
-                wm.prior_runs.popitem(last=False)
-            log.debug(
-                "indexer.journal_late_backfill",
-                workspace=workspace,
-                active_run_id=wm.run_id,
-                backfill_run_id=record.run_id,
-                segment=record.segment,
-            )
         else:
+            if wm.tentative is not None:
+                # A third unseen run arrived without the old active run returning:
+                # commit the tentative run first (e.g. A5 -> B0 -> B800 -> C0).
+                self._promote_tentative(wm, remember_prev=False)
             gap_s = (record.started_at - wm.max_end_at).total_seconds()
             gap = CrossRunGap(
                 workspace=workspace,
@@ -635,22 +734,34 @@ class IndexerState:
                 segment=record.segment,
                 gap_s=gap_s,
             )
-            self._pending_cross_run_gaps.append(
-                _PendingCrossRunGap(
-                    gap=gap,
-                    curr_raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
-                    check_db_replay=self._reading_initial_journal,
-                )
+            pending_gap = _PendingCrossRunGap(
+                gap=gap,
+                curr_raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
+                check_db_replay=self._reading_initial_journal,
             )
-            wm.prior_runs[wm.run_id] = None
-            wm.prior_runs.move_to_end(wm.run_id)
-            while len(wm.prior_runs) > _MAX_PRIOR_RUN_IDS:
-                wm.prior_runs.popitem(last=False)
-            wm.run_id = record.run_id
-            wm.max_sequence = record.sequence
-            wm.max_end_at = entry_end
-            wm.latest_segment = record.segment
-            wm.clock_synced = record.clock_synced
+            if record.started_at < wm.max_end_at:
+                # Could be a clock regression (power cut without RTC) OR a late backfill
+                # of an unseen earlier run: hold tentatively until the active run either
+                # resumes (backfill) or does not return (genuine clock regression).
+                wm.tentative = _TentativeRun(
+                    run=_SavedRun(
+                        run_id=record.run_id,
+                        max_sequence=record.sequence,
+                        max_end_at=entry_end,
+                        latest_segment=record.segment,
+                        clock_synced=record.clock_synced,
+                    ),
+                    pending_gap=pending_gap,
+                )
+            else:
+                self._pending_cross_run_gaps.append(pending_gap)
+                _record_prior_run(wm, wm.run_id)
+                wm.earlier_promoted_from = None
+                wm.run_id = record.run_id
+                wm.max_sequence = record.sequence
+                wm.max_end_at = entry_end
+                wm.latest_segment = record.segment
+                wm.clock_synced = record.clock_synced
 
         if record.frames_lost_before > 0:
             if len(self._pending_frames_lost) >= _MAX_PENDING_FRAMES_LOST:
@@ -807,6 +918,7 @@ class IndexerState:
 
                 self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
 
+        self._flush_tentative_runs()
         for stale_key in self._journal_cursors.keys() - present_journals:
             del self._journal_cursors[stale_key]
 
