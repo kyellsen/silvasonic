@@ -67,6 +67,7 @@ def test_native_station_app_on_the_stack(
             base_url=native_station.caddy_url,
             auth=native_station.gateway_auth,
             timeout=10,
+            trust_env=False,
         ) as http:
             assert http.get("/api/v1/station").status_code == 200
             recording = f"/api/v1/recordings/{seeded.recording}"
