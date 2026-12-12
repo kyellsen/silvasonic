@@ -237,8 +237,10 @@ class TestWatchdogTouchCadence:
         assert reconciled == 2
         assert touches >= 2
 
-    async def test_upload_worker_touches_health_during_batch(self, tmp_path: Path) -> None:
-        """UploadWorker calls health.touch() for every uploaded file in a batch."""
+    async def test_standalone_upload_worker_defaults_on_progress_to_health_touch(
+        self, tmp_path: Path
+    ) -> None:
+        """Standalone UploadWorker (without injected on_progress) defaults to health.touch()."""
         from contextlib import asynccontextmanager
 
         raw_file = tmp_path / "mic-01" / "data" / "raw" / "seg1.flac"
@@ -300,6 +302,28 @@ class TestWatchdogTouchCadence:
 
         assert ok is True
         assert health.touch.call_count >= 2
+
+    async def test_processor_service_wires_upload_worker_without_health_touch(self) -> None:
+        """L5: ProcessorService passes a no-op on_progress so uploads never refresh liveness."""
+        svc = self._make_liveness_service(liveness_timeout=1.0)
+        svc._ctx.health = MagicMock(spec=HealthMonitor)
+        svc._ctx.health._liveness_timeout = 1.0
+        svc._shutdown_event.set()
+
+        with (
+            patch("silvasonic.processor.upload_worker.UploadWorker") as worker_cls,
+            patch("silvasonic.processor.__main__.EnrichmentTask") as enrichment,
+            patch("silvasonic.processor.__main__.get_session"),
+        ):
+            worker_cls.return_value.run = AsyncMock()
+            enrichment.for_analyzers.return_value.stop = AsyncMock()
+            await svc.run()
+
+        worker_cls.assert_called_once()
+        on_progress = worker_cls.call_args.kwargs["on_progress"]
+        before_calls = svc._ctx.health.touch.call_count
+        on_progress()
+        assert svc._ctx.health.touch.call_count == before_calls
 
     async def test_wait_for_shutdown_touching_chunks_long_sleeps(self) -> None:
         """ProcessorService._wait_for_shutdown_touching touches health periodically."""
