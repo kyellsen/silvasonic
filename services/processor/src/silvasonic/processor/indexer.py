@@ -200,11 +200,28 @@ class _RunWatermark:
     prior_runs: OrderedDict[str, None] = field(default_factory=OrderedDict)
 
 
+#: Maximum number of queued intra-run frame-loss alerts held between ``refresh``
+#: and ``index_recordings`` so even a pathological journal stays memory-bounded.
+_MAX_PENDING_FRAMES_LOST = 4096
+
+
 class _PendingCrossRunGap(NamedTuple):
     """Cross-run gap queued during ``refresh()`` for emission in ``index_recordings()``."""
 
     gap: CrossRunGap
     curr_raw_path: str
+    check_db_replay: bool
+
+
+class _PendingFramesLost(NamedTuple):
+    """Intra-run frame-loss alert queued during ``refresh()`` for DB-replay filtering."""
+
+    workspace: str
+    segment: str
+    run_id: str
+    sequence: int
+    frames_lost_before: int
+    raw_path: str
     check_db_replay: bool
 
 
@@ -218,6 +235,18 @@ def _log_cross_run_gap(gap: CrossRunGap) -> None:
         prev_segment=gap.prev_segment,
         segment=gap.segment,
         gap_s=gap.gap_s,
+    )
+
+
+def _log_frames_lost(item: _PendingFramesLost) -> None:
+    """Emit the structured warning for a genuinely new intra-run frame-loss alert."""
+    log.warning(
+        "indexer.segment_frames_lost",
+        workspace=item.workspace,
+        segment=item.segment,
+        run_id=item.run_id,
+        sequence=item.sequence,
+        frames_lost_before=item.frames_lost_before,
     )
 
 
@@ -343,6 +372,22 @@ def _parse_journal_line(
                 ),
             )
             return None
+    try:
+        _ = entry.started_at + timedelta(
+            seconds=entry.files.raw.frames / entry.files.raw.sample_rate_hz
+        )
+        if entry.files.processed is not None:
+            _ = entry.started_at + timedelta(
+                seconds=entry.files.processed.frames / entry.files.processed.sample_rate_hz
+            )
+    except (OverflowError, ValueError) as exc:
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error=f"duration overflow: {exc}",
+        )
+        return None
     return _JournalRecord.from_entry(entry)
 
 
@@ -498,6 +543,8 @@ class IndexerState:
         self._run_watermarks: dict[str, _RunWatermark] = {}
         #: Cross-run gaps observed during the most recent refresh(es), awaiting emission.
         self._pending_cross_run_gaps: list[_PendingCrossRunGap] = []
+        #: Intra-run frame-loss alerts observed during refresh(es), awaiting replay check.
+        self._pending_frames_lost: list[_PendingFramesLost] = []
         #: True while streaming a journal file with no prior cursor (initial cold scan).
         self._reading_initial_journal: bool = False
 
@@ -524,7 +571,18 @@ class IndexerState:
     ) -> None:
         """Process a parsed journal entry: update cross-run gap state and bounded cache."""
         record = entry if isinstance(entry, _JournalRecord) else _JournalRecord.from_entry(entry)
-        entry_end = record.started_at + timedelta(seconds=record.raw_frames / record.raw_rate_hz)
+        try:
+            entry_end = record.started_at + timedelta(
+                seconds=record.raw_frames / record.raw_rate_hz
+            )
+        except (OverflowError, ValueError) as exc:
+            log.warning(
+                "indexer.journal_line_invalid",
+                workspace=workspace,
+                segment=record.segment,
+                error=f"duration overflow: {exc}",
+            )
+            return
         wm = self._run_watermarks.get(workspace)
         if wm is None:
             self._run_watermarks[workspace] = _RunWatermark(
@@ -595,13 +653,18 @@ class IndexerState:
             wm.clock_synced = record.clock_synced
 
         if record.frames_lost_before > 0:
-            log.warning(
-                "indexer.segment_frames_lost",
-                workspace=workspace,
-                segment=record.segment,
-                run_id=record.run_id,
-                sequence=record.sequence,
-                frames_lost_before=record.frames_lost_before,
+            if len(self._pending_frames_lost) >= _MAX_PENDING_FRAMES_LOST:
+                del self._pending_frames_lost[0]
+            self._pending_frames_lost.append(
+                _PendingFramesLost(
+                    workspace=workspace,
+                    segment=record.segment,
+                    run_id=record.run_id,
+                    sequence=record.sequence,
+                    frames_lost_before=record.frames_lost_before,
+                    raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
+                    check_db_replay=self._reading_initial_journal,
+                )
             )
 
         key = record.raw_name
@@ -829,6 +892,22 @@ class IndexerState:
         """Return ``(inode, byte_offset)`` tracked for a daily journal file, or ``None``."""
         cursor = self._journal_cursors.get((workspace, journal_filename))
         return (cursor.inode, cursor.offset) if cursor is not None else None
+
+    def _peek_pending_cross_run_gaps(self) -> list[_PendingCrossRunGap]:
+        """Return queued cross-run gap records without clearing them yet."""
+        return list(self._pending_cross_run_gaps)
+
+    def _clear_pending_cross_run_gaps(self) -> None:
+        """Clear queued cross-run gap records once DB replay checking has succeeded."""
+        self._pending_cross_run_gaps.clear()
+
+    def _peek_pending_frames_lost(self) -> list[_PendingFramesLost]:
+        """Return queued frame-loss alerts without clearing them yet."""
+        return list(self._pending_frames_lost)
+
+    def _clear_pending_frames_lost(self) -> None:
+        """Clear queued frame-loss alerts once DB replay checking has succeeded."""
+        self._pending_frames_lost.clear()
 
     def _drain_pending_cross_run_gaps(self) -> list[_PendingCrossRunGap]:
         """Return and clear pending cross-run gap records (with DB-replay flags)."""
@@ -1247,21 +1326,28 @@ async def index_recordings(
     result = IndexResult()
     state = state if state is not None else IndexerState()
     await asyncio.to_thread(state.refresh, recordings_dir)
-    pending_gaps = state._drain_pending_cross_run_gaps()
+    pending_gaps = state._peek_pending_cross_run_gaps()
+    pending_frames_lost = state._peek_pending_frames_lost()
     if state.on_progress is not None:
         state.on_progress()
     segments = state.segments()
-    replay_gap_paths = [item.curr_raw_path for item in pending_gaps if item.check_db_replay]
-    if not segments and not replay_gap_paths:
+    replay_paths = [item.curr_raw_path for item in pending_gaps if item.check_db_replay] + [
+        item.raw_path for item in pending_frames_lost if item.check_db_replay
+    ]
+    if not segments and not replay_paths:
+        state._clear_pending_cross_run_gaps()
+        state._clear_pending_frames_lost()
         for item in pending_gaps:
             _log_cross_run_gap(item.gap)
             result.cross_run_gaps.append(item.gap)
+        for fl_item in pending_frames_lost:
+            _log_frames_lost(fl_item)
         return result
 
     lookup_paths = [segment.raw_path for segment in segments]
-    if replay_gap_paths:
+    if replay_paths:
         seen_lookup = set(lookup_paths)
-        for path in replay_gap_paths:
+        for path in replay_paths:
             if path not in seen_lookup:
                 lookup_paths.append(path)
                 seen_lookup.add(path)
@@ -1270,6 +1356,11 @@ async def index_recordings(
     # Release the read transaction: metadata extraction below must not hold the database write
     # lock (ADR-0037).  Nothing was written.
     await session.rollback()
+
+    # Clear pending journal alerts only after the DB existence check succeeds so a
+    # transient DB error (e.g. "database is locked") never drops them (L2).
+    state._clear_pending_cross_run_gaps()
+    state._clear_pending_frames_lost()
 
     for item in pending_gaps:
         if item.check_db_replay and item.curr_raw_path in existing:
@@ -1285,6 +1376,19 @@ async def index_recordings(
             continue
         _log_cross_run_gap(item.gap)
         result.cross_run_gaps.append(item.gap)
+
+    for fl_item in pending_frames_lost:
+        if fl_item.check_db_replay and fl_item.raw_path in existing:
+            log.debug(
+                "indexer.segment_frames_lost_replayed",
+                workspace=fl_item.workspace,
+                segment=fl_item.segment,
+                run_id=fl_item.run_id,
+                sequence=fl_item.sequence,
+                frames_lost_before=fl_item.frames_lost_before,
+            )
+            continue
+        _log_frames_lost(fl_item)
 
     if not segments:
         return result
