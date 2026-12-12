@@ -3,9 +3,10 @@
 Runs the actual ``ansible-playbook`` engine on generated harness plays against
 ``localhost`` with ``connection: local``, ``become: false``, and no network, keeping
 ``ANSIBLE_HOME``, ``ANSIBLE_LOCAL_TEMP``, ``ANSIBLE_REMOTE_TEMP``, ``ANSIBLE_CONFIG``,
-and ``ANSIBLE_CALLBACK_PLUGINS`` inside each test's ``tmp_path`` (without overriding
-``TMPDIR`` so Python's multiprocessing ``AF_UNIX`` RPC socket never exceeds Linux's
-108-byte ``sun_path`` limit on Python <3.14).
+and ``ANSIBLE_CALLBACK_PLUGINS`` inside each test's ``tmp_path``. ``TMPDIR`` is set to a
+short session directory (``<basetemp>/t``) inside pytest's basetemp whenever its path fits
+within Linux's 75-byte safe ``AF_UNIX`` ``sun_path`` ceiling on Python <3.14, and omitted
+otherwise.
 
 Every tested task and conditional is taken directly from the parsed
 ``deploy/prototype/station.yml`` by task name (never copied text), covering:
@@ -15,7 +16,8 @@ Every tested task and conditional is taken directly from the parsed
   cut-over guard, legacy Recorder cleanup, runtime directory/tmpfiles, masked stack
   start reporting, USB recording proof, retired image cleanup, and end-of-play summary).
 
-When ``ansible-playbook`` is absent from ``PATH``, tests skip with a stated reason unless
+When ``ansible-playbook`` is absent from ``PATH`` or fails its once-per-session startup
+preflight before executing any task, real-engine tests skip with a stated reason unless
 ``SILVASONIC_REQUIRE_NATIVE_TOOLS=1`` is set, in which case they fail.
 """
 
