@@ -123,6 +123,34 @@ async def test_on_demand_loader_calls(tmp_path: Path, workspaces: int) -> None:
         assert len(state._journal_entries.get(ws, ())) == 0
 
 
+class _NoOpSession:
+    """Minimal async session stub that avoids AsyncMock retaining every SQLAlchemy AST."""
+
+    def __init__(self, n_segments: int) -> None:
+        self._batches = (n_segments + 999) // 1000
+        self._calls = 0
+        self._empty = MagicMock()
+        self._empty.all.return_value = []
+        self._mic = MagicMock()
+        self._mic.fetchone.return_value = (MIC_ID,)
+        self._ins = MagicMock()
+        self._ins.rowcount = 1
+
+    async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> Any:
+        self._calls += 1
+        if self._calls <= self._batches:
+            return self._empty
+        if "microphones" in str(stmt):
+            return self._mic
+        return self._ins
+
+    async def rollback(self) -> None:
+        pass
+
+    async def commit(self) -> None:
+        pass
+
+
 @pytest.mark.unit
 async def test_on_demand_cache_stays_memory_bounded_across_multi_day_backlog(
     tmp_path: Path,
@@ -150,13 +178,14 @@ async def test_on_demand_cache_stays_memory_bounded_across_multi_day_backlog(
             )
         return real(recordings_dir, workspace, day_str, wanted_names)
 
+    session: Any = _NoOpSession(total)
     tracemalloc.start()
     try:
         with (
             patch.object(indexer, "_load_journal_records_for_day", side_effect=spy),
             patch.object(indexer, "extract_metadata", side_effect=AssertionError("no decode")),
         ):
-            result = await indexer.index_recordings(_session(total), tmp_path, state=state)
+            result = await indexer.index_recordings(session, tmp_path, state=state)
         _current_b, peak_b = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -166,6 +195,6 @@ async def test_on_demand_cache_stays_memory_bounded_across_multi_day_backlog(
     assert len(loaded_keys) <= 4, f"reloaded day journals: {len(loaded_keys)}"
     assert len(loaded_keys) == len(set(loaded_keys))
     # Memory stays strictly bounded (single-day cache + capped per-workspace journal cache)
-    assert peak_b < 25 * 1024 * 1024, f"peak traced memory {peak_b / (1024 * 1024):.1f} MiB"
+    assert peak_b < 12 * 1024 * 1024, f"peak traced memory {peak_b / (1024 * 1024):.1f} MiB"
     for ws in ("mic-01", "mic-02"):
         assert len(state._journal_entries.get(ws, ())) == 0
