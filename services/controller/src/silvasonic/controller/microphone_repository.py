@@ -132,6 +132,11 @@ def _hardware_facts(device_info: DeviceInfo) -> dict[str, Any]:
     }
 
 
+def mark_microphone_disconnected(microphone: Microphone) -> None:
+    """Transition a connected microphone row to ``disconnected`` after grace expiry."""
+    microphone.connection_state = "disconnected"
+
+
 async def upsert_microphone(
     device_info: DeviceInfo,
     session: AsyncSession,

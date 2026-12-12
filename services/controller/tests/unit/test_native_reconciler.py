@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from silvasonic.controller.device_scanner import DeviceInfo, DeviceScanError, ScanResult
+from silvasonic.controller.device_scanner import DeviceScanError, ScanResult
 from silvasonic.controller.native_reconciler import (
     CycleAbortedError,
     MicrophoneStateEvaluator,
@@ -337,7 +337,7 @@ class TestNativeReconciliationLoop:
         )
         with patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session:
             mock_get_session.return_value.__aenter__ = AsyncMock(return_value=bad_session)
-            mock_get_session.return_value.__aexit__ = AsyncMock()
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
             with pytest.raises(CycleAbortedError):
                 await loop._reconcile_once()
 
@@ -388,7 +388,7 @@ class TestNativeReconciliationLoop:
         session = _session_with_modules(["birdnet"])
         with patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session:
             mock_get_session.return_value.__aenter__ = AsyncMock(return_value=session)
-            mock_get_session.return_value.__aexit__ = AsyncMock()
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
             # Cycle 1: DeviceScanError -> OTHER_ID config kept on disk.
             await loop._run_cycle_once()
             assert (config_dir / f"{DEVICE_ID}.json").is_file()
@@ -427,16 +427,14 @@ class TestNativeReconciliationLoop:
 
         with patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session:
             mock_get_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
-            mock_get_session.return_value.__aexit__ = AsyncMock()
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
             with pytest.raises(CycleAbortedError):
                 await loop._reconcile_once()
 
         assert (config_dir / f"{DEVICE_ID}.json").is_file()
         assert (markers_dir / "birdnet.enabled").is_file()
 
-    @pytest.mark.parametrize(
-        "state", list(BROKEN_RUNTIME_CASES), ids=list(BROKEN_RUNTIME_CASES)
-    )
+    @pytest.mark.parametrize("state", list(BROKEN_RUNTIME_CASES), ids=list(BROKEN_RUNTIME_CASES))
     async def test_broken_status_files_never_remove_configs_or_markers(
         self, state: str, tmp_path: Path
     ) -> None:
@@ -522,7 +520,7 @@ class TestNativeReconciliationLoop:
             mock_get_session.return_value.__aenter__ = AsyncMock(
                 return_value=_session_with_modules([])
             )
-            mock_get_session.return_value.__aexit__ = AsyncMock()
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
             task = asyncio.create_task(loop._run_cycle_once())
             await entered.wait()
             await asyncio.sleep(0.05)
