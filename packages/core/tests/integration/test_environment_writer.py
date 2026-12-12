@@ -8,6 +8,7 @@ import multiprocessing as mp
 import random
 import sqlite3
 import time
+import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,7 @@ from silvasonic.core.schemas.environment import (
     Aggregation,
     FetchRecord,
     ObservationBatch,
+    ObservationQuality,
     ObservationSeries,
     ObservationSource,
     ObservationValue,
@@ -62,6 +64,64 @@ def _concurrent_writer_worker(
         out.put(waits)
     finally:
         conn.close()
+
+
+def _clock_shifted_process_writer(
+    db_path: str,
+    clock_offset_s: float,
+    observations_payload: list[tuple[str, float, ObservationQuality]],
+    window_from_iso: str,
+    window_to_iso: str,
+    out: Any,
+) -> None:
+    """Separate OS process writing one provider batch with an optional wall-clock offset."""
+    real_time_ns = time.time_ns
+    if clock_offset_s != 0.0:
+        offset_ns = int(clock_offset_s * 1_000_000_000)
+
+        def shifted_time_ns() -> int:
+            return real_time_ns() + offset_ns
+
+        time.time_ns = shifted_time_ns
+
+    async def _run() -> tuple[str, int, int]:
+        engine = create_station_engine(db_path)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            w_from = datetime.fromisoformat(window_from_iso)
+            w_to = datetime.fromisoformat(window_to_iso)
+            obs = [
+                ObservationValue(
+                    observed_at=datetime.fromisoformat(ts_iso),
+                    value=value,
+                    quality=quality,
+                )
+                for ts_iso, value, quality in observations_payload
+            ]
+            batch = ObservationBatch(
+                source=_provider_source(provider_id="FX-PROC-CLOCK"),
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=obs,
+                    )
+                ],
+                fetch=_fetch(w_from, w_to, row_count=len(obs)),
+            )
+            result = await write_observation_batch(factory, batch, pause_s=0.0)
+            assert result.fetch_id is not None
+            return (result.fetch_id.hex, result.rows_inserted, result.rows_deleted)
+        finally:
+            await engine.dispose()
+
+    try:
+        out.put(asyncio.run(_run()))
+    finally:
+        if clock_offset_s != 0.0:
+            time.time_ns = real_time_ns
 
 
 @pytest.fixture
@@ -2369,3 +2429,257 @@ class TestShortChunkedTransactions:
         assert actual == expected
         assert fk_issues == []
         assert interrupted == 0
+
+
+@pytest.mark.integration
+class TestFetchOrderingAndSuperseding:
+    """Fetches of one source follow write-lock order; overlapping older fetches stop (P3)."""
+
+    async def test_sequential_replacement_ignores_backward_clock_uuid7(
+        self,
+        writer_db: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two sequential batches on one window: second sorts first via patched uuid7 (P3, F1)."""
+        path, _, factory = writer_db
+        t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+        t10 = t0 + timedelta(minutes=10)
+        t20 = t0 + timedelta(minutes=20)
+        t30 = t0 + timedelta(minutes=30)
+        source = _provider_source(provider_id="FX-F1-CLOCK")
+
+        # Two valid RFC 9562 UUIDv7s where the second sorts strictly before the first.
+        high_ts_ms = (int(time.time() * 1000) + 7_200_000) & ((1 << 48) - 1)
+        low_ts_ms = (int(time.time() * 1000) - 7_200_000) & ((1 << 48) - 1)
+        high_id = uuid.UUID(int=(high_ts_ms << 80) | (0x7 << 76) | (0b10 << 62) | 0x101)
+        low_id = uuid.UUID(int=(low_ts_ms << 80) | (0x7 << 76) | (0b10 << 62) | 0x202)
+        assert low_id < high_id
+
+        first_batch = ObservationBatch(
+            source=source,
+            series=[
+                ObservationSeries(
+                    quantity="wind_speed",
+                    unit="m/s",
+                    aggregation="mean",
+                    interval_s=600,
+                    observations=[
+                        ObservationValue(observed_at=t10, value=1.0, quality="unchecked"),
+                        ObservationValue(observed_at=t20, value=9.0, quality="unchecked"),
+                    ],
+                )
+            ],
+            fetch=_fetch(t0, t30, row_count=2),
+        )
+        second_batch = ObservationBatch(
+            source=source,
+            series=[
+                ObservationSeries(
+                    quantity="wind_speed",
+                    unit="m/s",
+                    aggregation="mean",
+                    interval_s=600,
+                    observations=[
+                        ObservationValue(observed_at=t10, value=2.0, quality="checked"),
+                    ],
+                )
+            ],
+            fetch=_fetch(t0, t30, row_count=1),
+        )
+
+        # First batch: source and series get fresh ids; fetch gets high_id.
+        real_uuid7 = env_writer.uuid7
+        first_calls = 0
+
+        def first_uuid7() -> uuid.UUID:
+            nonlocal first_calls
+            first_calls += 1
+            return high_id if first_calls == 3 else real_uuid7()
+
+        monkeypatch.setattr(env_writer, "uuid7", first_uuid7)
+        res1 = await write_observation_batch(factory, first_batch, pause_s=0.0)
+        assert res1.fetch_id == high_id
+
+        # Second batch: source and series already exist; uuid7 returns low_id (< high_id).
+        monkeypatch.setattr(env_writer, "uuid7", lambda: low_id)
+        res2 = await write_observation_batch(factory, second_batch, pause_s=0.0)
+
+        assert res2.fetch_id is not None
+        assert res2.fetch_id > high_id
+        assert res2.fetch_id.version == 7
+        assert res2.fetch_id.variant == uuid.RFC_4122
+        assert res2.rows_inserted == 1
+        assert res2.rows_deleted == 1
+
+        rows = _snapshot(path)["environment_observations"]
+        assert [(r["observed_at"], r["value"], r["quality"], r["fetch_id"]) for r in rows] == [
+            (to_epoch_us(t10), 2.0, "checked", res2.fetch_id.hex)
+        ]
+        fetches = {
+            r["id"]: (r["outcome"], r["row_count"]) for r in _snapshot(path)["environment_fetches"]
+        }
+        assert fetches == {
+            high_id.hex: ("success", 2),
+            res2.fetch_id.hex: ("success", 1),
+        }
+
+    async def test_older_overlapping_fetch_is_superseded_and_does_not_reinsert_retracted_row(
+        self, tmp_path: Path
+    ) -> None:
+        """Review probe for F2: older holds 12:10+12:20, newer holds 12:10 only (P3, F2)."""
+        path = tmp_path / "f2_retract.db"
+        engine_a = create_station_engine(path)
+        engine_b = create_station_engine(path)
+        factory_a = async_sessionmaker(engine_a, class_=AsyncSession, expire_on_commit=False)
+        factory_b = async_sessionmaker(engine_b, class_=AsyncSession, expire_on_commit=False)
+        try:
+            t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+            t10 = t0 + timedelta(minutes=10)
+            t20 = t0 + timedelta(minutes=20)
+            t30 = t0 + timedelta(minutes=30)
+            source = _provider_source(provider_id="FX-F2-RETRACT")
+
+            older = ObservationBatch(
+                source=source,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t10, value=1.0, quality="unchecked"),
+                            ObservationValue(observed_at=t20, value=1.0, quality="unchecked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t0, t30, row_count=2),
+            )
+            newer = ObservationBatch(
+                source=source,
+                series=[
+                    ObservationSeries(
+                        quantity="wind_speed",
+                        unit="m/s",
+                        aggregation="mean",
+                        interval_s=600,
+                        observations=[
+                            ObservationValue(observed_at=t10, value=2.0, quality="checked"),
+                        ],
+                    )
+                ],
+                fetch=_fetch(t0, t30, row_count=1),
+            )
+
+            tx_count = 0
+            newer_result: env_writer.WriteResult | None = None
+
+            @asynccontextmanager
+            async def interleaved_older() -> AsyncGenerator[AsyncSession]:
+                nonlocal tx_count, newer_result
+                async with factory_a() as session:
+                    yield session
+                tx_count += 1
+                # Run the newer batch to completion right after the older batch's first tx.
+                if tx_count == 1 and newer_result is None:
+                    newer_result = await write_observation_batch(factory_b, newer, pause_s=0.0)
+
+            older_result = await write_observation_batch(
+                cast(async_sessionmaker[AsyncSession], interleaved_older),
+                older,
+                pause_s=0.0,
+            )
+            assert newer_result is not None
+            assert older_result.fetch_id is not None
+            assert newer_result.fetch_id is not None
+            assert older_result.rows_inserted == 0
+            assert older_result.rows_deleted == 0
+
+            snap = _snapshot(path)
+            obs = [
+                (r["observed_at"], r["value"], r["quality"], r["fetch_id"])
+                for r in snap["environment_observations"]
+            ]
+            # 12:20 must be gone; only 12:10 from the newer fetch remains.
+            assert obs == [(to_epoch_us(t10), 2.0, "checked", newer_result.fetch_id.hex)]
+
+            fetches = {
+                r["id"]: (r["outcome"], r["row_count"], r["error_message"])
+                for r in snap["environment_fetches"]
+            }
+            assert fetches[older_result.fetch_id.hex] == ("superseded", 0, None)
+            assert fetches[newer_result.fetch_id.hex] == ("success", 1, None)
+        finally:
+            await engine_a.dispose()
+            await engine_b.dispose()
+
+    async def test_three_processes_first_clock_two_hours_ahead_each_replaces_previous(
+        self, tmp_path: Path
+    ) -> None:
+        """Three real OS processes on one DB; first clock +2 h; each replaces prior (P3)."""
+        path = tmp_path / "three_procs_clock.db"
+        engine = create_station_engine(path)
+        try:
+            async with engine.connect():
+                pass
+        finally:
+            await engine.dispose()
+
+        t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+        t10 = t0 + timedelta(minutes=10)
+        t20 = t0 + timedelta(minutes=20)
+        t30 = t0 + timedelta(minutes=30)
+
+        ctx = mp.get_context("spawn")
+
+        def run_proc(
+            clock_offset_s: float,
+            observations: list[tuple[datetime, float, ObservationQuality]],
+        ) -> tuple[str, int, int]:
+            out = ctx.Queue()
+            payload = [(ts.isoformat(), val, qual) for ts, val, qual in observations]
+            proc = ctx.Process(
+                target=_clock_shifted_process_writer,
+                args=(str(path), clock_offset_s, payload, t0.isoformat(), t30.isoformat(), out),
+            )
+            proc.start()
+            proc.join(timeout=30)
+            assert proc.exitcode == 0, f"worker process exited with {proc.exitcode}"
+            return cast(tuple[str, int, int], out.get(timeout=5))
+
+        # Process 1: wall clock 2 hours ahead.
+        f1_hex, ins1, del1 = run_proc(7200.0, [(t10, 1.0, "unchecked"), (t20, 10.0, "unchecked")])
+        assert (ins1, del1) == (2, 0)
+        assert [
+            (r["observed_at"], r["value"]) for r in _snapshot(path)["environment_observations"]
+        ] == [(to_epoch_us(t10), 1.0), (to_epoch_us(t20), 10.0)]
+
+        # Process 2: real wall clock (2 hours behind Process 1); updates 12:10 and retracts 12:20.
+        f2_hex, ins2, del2 = run_proc(0.0, [(t10, 2.0, "checked")])
+        assert f2_hex > f1_hex
+        assert (ins2, del2) == (1, 1)
+        assert [
+            (r["observed_at"], r["value"]) for r in _snapshot(path)["environment_observations"]
+        ] == [(to_epoch_us(t10), 2.0)]
+
+        # Process 3: real wall clock (still behind Process 1 and 2); replaces with 3.0 and 30.0.
+        f3_hex, ins3, del3 = run_proc(0.0, [(t10, 3.0, "checked"), (t20, 30.0, "checked")])
+        assert f3_hex > f2_hex > f1_hex
+        assert (ins3, del3) == (2, 0)
+        assert [
+            (r["observed_at"], r["value"]) for r in _snapshot(path)["environment_observations"]
+        ] == [(to_epoch_us(t10), 3.0), (to_epoch_us(t20), 30.0)]
+
+        for hex_id in (f1_hex, f2_hex, f3_hex):
+            parsed = uuid.UUID(hex=hex_id)
+            assert parsed.version == 7
+            assert parsed.variant == uuid.RFC_4122
+
+        fetches = {
+            r["id"]: (r["outcome"], r["row_count"]) for r in _snapshot(path)["environment_fetches"]
+        }
+        assert fetches == {
+            f1_hex: ("success", 2),
+            f2_hex: ("success", 1),
+            f3_hex: ("success", 2),
+        }
