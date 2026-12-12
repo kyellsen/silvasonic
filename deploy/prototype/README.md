@@ -12,7 +12,7 @@ Installs one git ref of this repository on a Raspberry Pi and measures what it c
 
 ## Install a Ref
 
-> **Never pass `--diff` when running `station.yml` against a station.** Tasks that read or write `~/silvasonic/.env` and `/etc/silvasonic/station.env` set `no_log: true` and `diff: false`, and keeping `--diff` off avoids leaking any other host configuration into terminal logs.
+> **Never pass `--diff` when running `station.yml` against a station.** Tasks that write `~/silvasonic/.env` set `no_log: true` and `diff: false`, and tasks that inspect `.env` or manage `/etc/silvasonic/station.env` set `no_log: true`; keeping `--diff` off avoids leaking any other host configuration into terminal logs.
 
 For any ref that carries `deploy/native/install.py` (every commit from the native Recorder cut-over onward), fetch and verify the matching arm64 release tarball on the control machine first, then pass its path in `silvasonic_release_tarball`:
 

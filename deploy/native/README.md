@@ -160,7 +160,7 @@ python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 2
 
 Runbook for cutting a Raspberry Pi 5 station (Debian 13, arm64, systemd 257) over from the containerized FFmpeg Recorder (`v0.9.3`) to the native Rust Recorder (`silvasonic-recorder@<id>.service`). Examples below use invented identifiers (`station@station-bench-01.local`, `0869-0389-00000000CAFE`, `ultramic-384-evo-cafe`).
 
-> **Never pass `--diff` when running `ansible-playbook` against a station.** Every task in `station.yml` that reads or writes `~/silvasonic/.env` or `/etc/silvasonic/station.env` sets `no_log: true` and `diff: false`; omitting `--diff` ensures no other station configuration leaks into terminal logs.
+> **Never pass `--diff` when running `ansible-playbook` against a station.** Tasks in `station.yml` that write `~/silvasonic/.env` set `no_log: true` and `diff: false`, and tasks that inspect `.env` or manage `/etc/silvasonic/station.env` set `no_log: true`; omitting `--diff` ensures no other station configuration leaks into terminal logs.
 
 ### 1. Commands in Order
 
@@ -251,7 +251,7 @@ python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --soak 24
 | --- | --- |
 | **8,640 journal lines and FLAC files per full UTC day per enabled stream** | `DAY=$(date -u -d yesterday +%Y-%m-%d); wc -l ~/silvasonic-data/recorder/<workspace>/journal/segments-${DAY}.jsonl && find ~/silvasonic-data/recorder/<workspace>/data/raw -name "${DAY}T*.flac" \| wc -l` |
 | **0 short or missing segments** (except planned restarts) | `python3 ~/measure_station.py --workspace ~/silvasonic-data --audio-loss-since "$(date -d '24 hours ago' +%s)"` |
-| **`.buffer/` and `data/recovered/` empty** | `find ~/silvasonic-data/recorder -path '*/.buffer/*' -o -path '*/data/recovered/*'` (must print nothing) |
+| **No stale files in `.buffer/` and `data/recovered/` empty** (while recording, `.buffer/<stream>/` always holds the current open `.part.flac` — never delete `.buffer/` on a live station) | `find ~/silvasonic-data/recorder \( -path '*/.buffer/*' -type f -mmin +2 \) -o \( -path '*/data/recovered/*' -type f \)` (must print nothing) |
 | **`verify --config` exits 0** (pre-cut-over WAV files are reported as `unjournaled_files`, not errors) | `/opt/silvasonic/current/bin/silvasonic-recorder verify --config ~/silvasonic-data/config/recorder/0869-0389-00000000CAFE.json ~/silvasonic-data/recorder/ultramic-384-evo-cafe` |
 | **0 restarts** (`NRestarts=0`, unchanged `start_count`) | `systemctl show -p NRestarts 'silvasonic-recorder@*.service' && head -n 1 /run/silvasonic/*/start_count` |
 | **`recordings` DB rows match journal lines** after the 10-minute index grace | `python3 -I /opt/silvasonic/current/deploy/native/accept_recorder.py --window 120` (`indexed.ok == true`) |
@@ -283,7 +283,7 @@ Use this manual procedure if the first rollout must return to `v0.9.3` (containe
    rm -rf ~/silvasonic-data/config/recorder
    ```
 
-2. **Schema caveat (`main` is schema 5, `v0.9.3` is schema 4):** there is no automatic downgrade of SQLite migrations. Before starting `v0.9.3`, set the schema-5 database aside and restore the dated pre-migration backup written during step 3 of the rollout (`silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ>`, logged in `migrate.backup_written`), deleting any `-wal` and `-shm` files:
+2. **Schema caveat (`main` is schema 5, `v0.9.3` is schema 4):** there is no automatic downgrade of SQLite migrations. Before starting `v0.9.3`, set the schema-5 database aside and restore the dated pre-migration backup written during Step 2 (by `station.yml`'s preflight database migration task, `silvasonic.db.pre-migration-<YYYYMMDDTHHMMSSZ>`, logged in `migrate.backup_written`), deleting any `-wal` and `-shm` files:
 
    ```bash
    ls -lt ~/silvasonic-data/database/silvasonic.db*
