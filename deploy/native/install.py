@@ -3060,7 +3060,24 @@ def _load_managed_host_state(
                 and isinstance(mode, int)
                 and not isinstance(mode, bool)
             ):
-                safe_preserved[rel_key] = {"backup": backup, "mode": mode & 0o777}
+                uid_raw = entry.get("uid", 0)
+                gid_raw = entry.get("gid", 0)
+                uid = (
+                    uid_raw
+                    if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
+                    else 0
+                )
+                gid = (
+                    gid_raw
+                    if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
+                    else 0
+                )
+                safe_preserved[rel_key] = {
+                    "backup": backup,
+                    "mode": mode & 0o777,
+                    "uid": uid,
+                    "gid": gid,
+                }
     return (
         safe_files,
         bool(data.get("reloads_pending", False)),
@@ -3113,30 +3130,100 @@ def _is_installer_dropin_rel(rel_path: str) -> bool:
     return rel_path.endswith(("/10-silvasonic-station.conf", "/20-silvasonic-ram.conf"))
 
 
+def _ensure_preserved_dir(root: Path) -> Path:
+    """Create or tighten ``<root>/opt/silvasonic/preserved-host-files`` to 0700 root:root (F9)."""
+    preserved_dir = root / _PRESERVED_DIR_REL
+    _ensure_dir_mode(preserved_dir.parent, mode=0o755, root=root)
+    try:
+        st: os.stat_result | None = os.lstat(preserved_dir)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise InstallerError(
+                EXIT_ERROR, f"refusing non-directory preserved host dir: {preserved_dir}"
+            )
+    else:
+        os.mkdir(preserved_dir, 0o700)
+    os.chmod(preserved_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(preserved_dir, 0, 0)
+    return preserved_dir
+
+
+def _write_preserved_bytes_strict(
+    dest: Path,
+    content: bytes,
+    *,
+    mode: int,
+    uid: int,
+    gid: int,
+) -> None:
+    """Atomically write ``content`` to ``dest`` keeping ``mode`` and ``uid:gid``, never wider."""
+    clean_mode = mode & 0o777
+    # Create strictly owner-only (at most 0600, never wider than clean_mode) so group/other
+    # permissions are never exposed before fchown sets the original owner (F9).
+    initial_mode = clean_mode & 0o600
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        initial_mode,
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+            if os.geteuid() == 0:
+                os.fchown(fh.fileno(), uid, gid)
+            os.fchmod(fh.fileno(), clean_mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def _preserve_pre_existing_host_file(
     root: Path,
     rel_path: str,
     *,
     dry_run: bool,
     actions: list[str] | None,
+    allow_dropin: bool = False,
 ) -> dict[str, Any] | None:
-    """Snapshot an unmanaged pre-existing file before Stage 2 replaces it (H1, L1)."""
-    if _is_installer_dropin_rel(rel_path):
+    """Snapshot an unmanaged pre-existing file before Stage 2 replaces/removes it (F8, F9)."""
+    if not allow_dropin and _is_installer_dropin_rel(rel_path):
         return None
     dest = root / rel_path
-    if not dest.is_file() or dest.is_symlink():
+    try:
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
         return None
     try:
-        raw = dest.read_bytes()
-        mode = dest.stat().st_mode & 0o777
-    except OSError as _exc:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
         return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    mode = st.st_mode & 0o777
+    uid = st.st_uid
+    gid = st.st_gid
     backup_rel = f"{_PRESERVED_DIR_REL}/{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()}"
     if actions is not None:
         actions.append(f"preserve pre-existing {dest}")
     if not dry_run:
-        _atomic_write_bytes(root / backup_rel, raw, mode=0o644, uid=0, gid=0, root=root)
-    return {"backup": backup_rel, "mode": mode}
+        _ensure_preserved_dir(root)
+        _write_preserved_bytes_strict(root / backup_rel, raw, mode=mode, uid=uid, gid=gid)
+    return {"backup": backup_rel, "mode": mode, "uid": uid, "gid": gid}
 
 
 def _restore_preserved_host_file(
@@ -3152,14 +3239,44 @@ def _restore_preserved_host_file(
     if not isinstance(backup_rel, str) or not _is_safe_relpath(backup_rel):
         return False
     backup_path = root / backup_rel
-    if not backup_path.is_file() or backup_path.is_symlink():
+    try:
+        fd = os.open(backup_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
         return False
-    mode = int(entry.get("mode", 0o644)) & 0o777
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return False
+    except OSError:
+        os.close(fd)
+        return False
+    with os.fdopen(fd, "rb") as fh:
+        raw = b"" if dry_run else fh.read()
+    mode_raw = entry.get("mode")
+    mode = (
+        (mode_raw & 0o777)
+        if isinstance(mode_raw, int) and not isinstance(mode_raw, bool)
+        else (st.st_mode & 0o777)
+    )
+    uid_raw = entry.get("uid")
+    gid_raw = entry.get("gid")
+    uid = (
+        uid_raw
+        if isinstance(uid_raw, int) and not isinstance(uid_raw, bool) and uid_raw >= 0
+        else st.st_uid
+    )
+    gid = (
+        gid_raw
+        if isinstance(gid_raw, int) and not isinstance(gid_raw, bool) and gid_raw >= 0
+        else st.st_gid
+    )
     dest = root / rel_path
     if actions is not None:
         actions.append(f"restore pre-existing {dest}")
     if not dry_run:
-        _atomic_write_bytes(dest, backup_path.read_bytes(), mode=mode, uid=0, gid=0, root=root)
+        _ensure_dir_mode(dest.parent, mode=0o755, root=root)
+        _write_preserved_bytes_strict(dest, raw, mode=mode, uid=uid, gid=gid)
         with contextlib.suppress(OSError):
             backup_path.unlink()
     return True
@@ -3402,6 +3519,15 @@ def apply_host_files(
             if target.exists() or target.is_symlink():
                 files_to_remove.append((rel_path, target))
 
+    # On rollback to Stage 1, also restore preserved files that Stage 2 removed without managing
+    # (e.g. stale Stage 1 Recorder drop-ins, F8). Stage 2 -> Stage 2 keeps them preserved.
+    if not is_stage2:
+        queued_restore = {rel for rel, _ in files_to_restore}
+        for rel_path in sorted(set(updated_preserved) - set(desired)):
+            if rel_path not in queued_restore:
+                files_to_restore.append((rel_path, updated_preserved[rel_path]))
+        files_to_restore.sort(key=lambda item: item[0])
+
     # Preserve any unmanaged pre-existing file (e.g. prototype silvasonic-network-helper.service
     # or Debian's /etc/caddy/Caddyfile) even when byte-identical to the shipped file (H1, L1, F3).
     if is_stage2:
@@ -3418,6 +3544,13 @@ def apply_host_files(
         already_removing = {t for _, t in files_to_remove}
         for stale in _find_stale_stage1_recorder_dropins(root, env):
             if stale not in already_removing:
+                stale_rel = stale.relative_to(root).as_posix()
+                if stale_rel not in updated_preserved:
+                    snap = _preserve_pre_existing_host_file(
+                        root, stale_rel, dry_run=dry_run, actions=actions, allow_dropin=True
+                    )
+                    if snap is not None:
+                        updated_preserved[stale_rel] = snap
                 stale_stage1_dropins.append(stale)
 
     obsolete_rels = [r for r, _ in files_to_remove] + [r for r, _ in files_to_restore]
@@ -3483,7 +3616,7 @@ def apply_host_files(
             final_preserved.pop(rel_path, None)
         else:
             target = root / rel_path
-            if target.exists() or target.is_symlink():
+            if rel_path in previous_managed and (target.exists() or target.is_symlink()):
                 if actions is not None:
                     actions.append(f"remove {target}")
                 if not dry_run:
@@ -3498,7 +3631,7 @@ def apply_host_files(
             stale.unlink()
 
     # Remove empty drop-in directories whose managed drop-ins are no longer shipped.
-    desired_dropin_dirs = _managed_dropin_dirs(set(desired))
+    desired_dropin_dirs = _managed_dropin_dirs(set(desired)) | _managed_dropin_dirs(restored_rels)
     candidate_dropin_dirs = _managed_dropin_dirs(previous_managed) | {_DROPIN_DIR_REL}
     for rel_dir in sorted(candidate_dropin_dirs - desired_dropin_dirs):
         dropin_dir = root / rel_dir
@@ -3578,16 +3711,19 @@ def _remove_all_managed_host_files(
 ) -> list[str]:
     """Remove every tracked host file outside ``/opt`` (restoring preserved originals)."""
     managed, _, _, preserved = _load_managed_host_state(root)
+    managed_set = set(managed)
     removed: list[str] = []
     restored: list[str] = []
     journald_removed = False
-    for rel in sorted(managed):
+    for rel in sorted(managed_set | set(preserved)):
         if rel in preserved and _restore_preserved_host_file(
             root, rel, preserved[rel], dry_run=False, actions=actions
         ):
             restored.append(rel)
             if _is_journald_host_rel(rel):
                 journald_removed = True
+            continue
+        if rel not in managed_set:
             continue
         target = root / rel
         if target.exists() or target.is_symlink():
@@ -5832,7 +5968,7 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
         restored: list[str] = []
         journald_removed = False
         caddy_touched = False
-        for rel in sorted(managed_set):
+        for rel in sorted(managed_set | set(preserved)):
             if _is_caddy_host_rel(rel):
                 caddy_touched = True
             if rel in preserved and _restore_preserved_host_file(
@@ -5841,6 +5977,8 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 restored.append(rel)
                 if _is_journald_host_rel(rel):
                     journald_removed = True
+                continue
+            if rel not in managed_set:
                 continue
             target = root / rel
             if target.exists() or target.is_symlink():
@@ -5852,7 +5990,10 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                     target.unlink()
         _cleanup_empty_preserved_dir(root, dry_run=dry_run)
 
+        restored_dropin_dirs = _managed_dropin_dirs(set(restored))
         for rel_dir in sorted(_managed_dropin_dirs(managed_set) | {_DROPIN_DIR_REL}):
+            if rel_dir in restored_dropin_dirs:
+                continue
             dropin_dir = root / rel_dir
             if dropin_dir.is_dir() and not dropin_dir.is_symlink():
                 try:
