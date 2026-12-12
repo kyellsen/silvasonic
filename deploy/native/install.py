@@ -5046,13 +5046,17 @@ def _run_pre_switch_db_migration(
                     },
                 ) from db_exc
             stage2_started = False
+            stage2_restart_err: str | None = None
             if cur_is_stage2:
-                _restart_stage2_services(
-                    restart_caddy=False,
-                    dry_run=False,
-                    actions=actions,
-                )
-                stage2_started = True
+                try:
+                    _restart_stage2_services(
+                        restart_caddy=False,
+                        dry_run=False,
+                        actions=actions,
+                    )
+                    stage2_started = True
+                except Exception as s2_exc:
+                    stage2_restart_err = str(s2_exc)
             raise InstallerError(
                 EXIT_ROLLBACK,
                 msg,
@@ -5062,6 +5066,7 @@ def _run_pre_switch_db_migration(
                     "database_restored": True,
                     "database_rollback": db_rb,
                     "stage2_services_started": stage2_started,
+                    **({"rollback_error": stage2_restart_err} if stage2_restart_err else {}),
                     "actions": actions,
                 },
             )
@@ -5738,8 +5743,12 @@ def _execute_rollback(
     db_changed = bool(db_rollback.get("performed", False))
 
     # (d) Start previous release's Stage 2 services ONLY when (c) succeeded, no restore needed,
-    # and --keep-database did not leave a newer schema in place.
+    # and --keep-database did not leave a newer schema in place. Record any restart failure
+    # without aborting out of _execute_rollback so callers always see the completed code/DB
+    # rollback and exit 5 (RV4 M1).
     stage2_services_started = False
+    stage2_restart_error: str | None = None
+    stage2_restart_failed_unit: str | None = None
     if not db_restore_failed and not db_kept_newer_schema:
         if prev_is_stage2 and (
             symlink_changed or host_changed or db_changed or force_stage2_restart
@@ -5747,14 +5756,21 @@ def _execute_rollback(
             restart_caddy = bool(rb_apply_changes.get("caddy_changed", False)) or (
                 prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest)
             )
-            _restart_stage2_services(
-                restart_caddy=restart_caddy,
-                dry_run=dry_run,
-                actions=actions,
-            )
-            if not dry_run:
-                _set_stage2_start_pending(root, False)
-            stage2_services_started = True
+            try:
+                _restart_stage2_services(
+                    restart_caddy=restart_caddy,
+                    dry_run=dry_run,
+                    actions=actions,
+                )
+                if not dry_run:
+                    _set_stage2_start_pending(root, False)
+                stage2_services_started = True
+            except Exception as s2_exc:
+                stage2_restart_error = str(s2_exc)
+                if isinstance(s2_exc, InstallerError) and isinstance(
+                    s2_exc.extra.get("failed_unit"), str
+                ):
+                    stage2_restart_failed_unit = s2_exc.extra["failed_unit"]
         elif not prev_is_stage2 and active_preserved_units:
             _restart_restored_preserved_units(
                 active_preserved_units,
@@ -5799,6 +5815,10 @@ def _execute_rollback(
     if recorder_failure is not None:
         res_rb["rollback_failed_unit"] = recorder_failure[0]
         res_rb["rollback_failed_check"] = recorder_failure[1]
+    if stage2_restart_error is not None:
+        res_rb["stage2_restart_error"] = stage2_restart_error
+        if stage2_restart_failed_unit is not None:
+            res_rb["stage2_restart_failed_unit"] = stage2_restart_failed_unit
     rb_warnings = list(rb_apply_changes.get("warnings", []))
     if rb_warnings:
         res_rb["warnings"] = rb_warnings
@@ -6463,6 +6483,7 @@ def _cmd_install_unlocked(
         rollback_info_err: dict[str, Any] | None = None
         d1_extra: dict[str, Any] = {}
         db_restore_failed_err = False
+        stage2_restart_failed_err = False
         if current_before is not None and current_before != release_id:
             actions.append(f"rollback current -> releases/{current_before}")
             try:
@@ -6485,12 +6506,17 @@ def _cmd_install_unlocked(
                     "database_restored",
                     "database_rollback_error",
                     "stage2_services_started",
+                    "backup_timestamp",
                 ):
                     if key in rollback_info_err:
                         d1_extra[key] = rollback_info_err[key]
                 if rollback_info_err.get("database_restored") is False:
                     db_restore_failed_err = True
+                if rollback_info_err.get("stage2_restart_error"):
+                    stage2_restart_failed_err = True
+                    rollback_error = str(rollback_info_err["stage2_restart_error"])
             except Exception as rb_exc:
+                rolled_back = _read_symlink_release(root, _CURRENT_REL) == current_before
                 rollback_error = str(rb_exc)
         elif current_before is None:
             target_stopped_fresh = False
@@ -6547,7 +6573,7 @@ def _cmd_install_unlocked(
                     d1_extra["stage2_services_started"] = False
         err_code = (
             EXIT_ROLLBACK
-            if db_restore_failed_err
+            if (db_restore_failed_err or stage2_restart_failed_err)
             else (exc.code if isinstance(exc, InstallerError) else EXIT_ERROR)
         )
         err_extra = (
@@ -6584,21 +6610,37 @@ def _cmd_install_unlocked(
         failed_unit, failed_check = failure
         rolled_back = False
         rollback_info: dict[str, Any] | None = None
+        rollback_err_parts: list[str] = []
         if current_before is not None and current_before != release_id:
-            rollback_info = _execute_rollback(
-                root,
-                env,
-                owner,
-                target_units=attempted,
-                check_timeout_s=check_timeout_s,
-                dry_run=False,
-                actions=actions,
-                restore_previous_on_failure=True,
-                previous_before=previous_before,
-                migration_record=migration_record,
-                automatic=True,
-            )
-            rolled_back = True
+            try:
+                rollback_info = _execute_rollback(
+                    root,
+                    env,
+                    owner,
+                    target_units=attempted,
+                    check_timeout_s=check_timeout_s,
+                    dry_run=False,
+                    actions=actions,
+                    restore_previous_on_failure=True,
+                    previous_before=previous_before,
+                    migration_record=migration_record,
+                    automatic=True,
+                )
+                rolled_back = True
+            except Exception as rb_exc:
+                rolled_back = _read_symlink_release(root, _CURRENT_REL) == current_before
+                rollback_err_parts.append(str(rb_exc))
+            if rollback_info is not None:
+                if "rollback_failed_unit" in rollback_info:
+                    rollback_err_parts.append(
+                        f"rollback verification failed for "
+                        f"{rollback_info['rollback_failed_unit']}: "
+                        f"{rollback_info['rollback_failed_check']}"
+                    )
+                if rollback_info.get("stage2_restart_error"):
+                    rollback_err_parts.append(
+                        f"Stage 2 restart failed: {rollback_info['stage2_restart_error']}"
+                    )
         raise InstallerError(
             EXIT_ROLLBACK,
             f"recorder check failed for {failed_unit}: {failed_check}",
@@ -6615,23 +6657,14 @@ def _cmd_install_unlocked(
                             "database_restored",
                             "database_rollback_error",
                             "stage2_services_started",
+                            "backup_timestamp",
                         )
                         if k in rollback_info
                     }
                     if rollback_info is not None
                     else {}
                 ),
-                **(
-                    {
-                        "rollback_error": (
-                            f"rollback verification failed for "
-                            f"{rollback_info['rollback_failed_unit']}: "
-                            f"{rollback_info['rollback_failed_check']}"
-                        )
-                    }
-                    if rollback_info is not None and "rollback_failed_unit" in rollback_info
-                    else {}
-                ),
+                **({"rollback_error": "; ".join(rollback_err_parts)} if rollback_err_parts else {}),
                 **({"pruned_backups": pruned_backups} if is_stage2 else {}),
                 **({"warnings": warnings} if warnings else {}),
                 "actions": actions,
@@ -6723,17 +6756,35 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
                 extra=rb_extra,
             )
         if "rollback_failed_unit" in info:
+            rb_rec_extra: dict[str, Any] = {
+                "rolled_back": True,
+                "failed_unit": info["rollback_failed_unit"],
+                "failed_check": info["rollback_failed_check"],
+                **info,
+                "actions": actions,
+            }
+            if info.get("stage2_restart_error"):
+                rb_rec_extra["rollback_error"] = info["stage2_restart_error"]
             raise InstallerError(
                 EXIT_ROLLBACK,
                 f"rollback verification failed for {info['rollback_failed_unit']}: "
                 f"{info['rollback_failed_check']}",
-                extra={
-                    "rolled_back": True,
-                    "failed_unit": info["rollback_failed_unit"],
-                    "failed_check": info["rollback_failed_check"],
-                    **info,
-                    "actions": actions,
-                },
+                extra=rb_rec_extra,
+            )
+        if info.get("stage2_restart_error"):
+            rb_s2_extra: dict[str, Any] = {
+                "rolled_back": True,
+                "rollback_error": info["stage2_restart_error"],
+                **info,
+                "actions": actions,
+            }
+            if info.get("stage2_restart_failed_unit"):
+                rb_s2_extra["failed_unit"] = info["stage2_restart_failed_unit"]
+            raise InstallerError(
+                EXIT_ROLLBACK,
+                f"code rolled back to {info['current']}, but Stage 2 service restart failed: "
+                f"{info['stage2_restart_error']}",
+                extra=rb_s2_extra,
             )
         return {
             "ok": True,
