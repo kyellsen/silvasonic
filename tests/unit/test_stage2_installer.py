@@ -1076,6 +1076,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                     assert "/run/silvasonic-network-helper" in final_rw
                     assert not any(p.startswith("/var/lib/silvasonic/") for p in final_rw)
                     assert (data_dir / "network-helper").is_dir()
+                    assert ((data_dir / "network-helper").stat().st_mode & 0o777) == 0o700
             else:
                 assert svc["User"][-1] == exp_user
                 assert svc["Group"][-1] == exp_group
@@ -1089,6 +1090,74 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                             f"{unit_name}: expected path under {data_root}, got {final_rw}"
                         )
                         assert not any(p.startswith("/var/lib/silvasonic/") for p in final_rw)
+
+    def test_m1_network_helper_dir_created_root_0700_never_via_station_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1/ADR-0042 §2.4: custom data-root network-helper/ is root:root 0700."""
+        inst = _load_module("silvasonic_install_m1", _INSTALL_SCRIPT)
+        data_root = "/home/station_alpha/silvasonic-data"
+        root, data_dir = _setup_station_root(tmp_path, data_root=data_root)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        owner = inst.resolve_data_root_owner(root, data_root)
+        env = inst.StationEnv(data_root=data_root, runtime_path="/run/silvasonic")
+
+        helper_unit = (
+            _NATIVE_DIR / "stage2" / "systemd" / "silvasonic-network-helper.service"
+        ).read_bytes()
+        desired = {"etc/systemd/system/silvasonic-network-helper.service": helper_unit}
+        owner_subdirs = inst._extract_data_root_subdirs(desired, stage2=True, data_root=data_root)
+        assert "network-helper" not in owner_subdirs, owner_subdirs
+
+        # Run apply_host_files with simulated root (geteuid=0) and spied fchown/owner-mkdir:
+        # network-helper MUST NOT use _ensure_data_root_dir_as_owner and MUST be 0700 root:root.
+        owner_calls: list[list[str]] = []
+        fchown_calls: list[tuple[int, int]] = []
+        real_owner_mkdir = inst._ensure_data_root_dir_as_owner
+
+        def _spy_owner_mkdir(
+            base: Path, rel_parts: list[str], own: Any, *, mode: int = 0o755
+        ) -> None:
+            owner_calls.append(list(rel_parts))
+            if "network-helper" in rel_parts:
+                raise AssertionError("network-helper must never be created as station user")
+            real_owner_mkdir(base, rel_parts, own, mode=mode)
+
+        def _spy_fchown(fd: int, uid: int, gid: int) -> None:
+            _ = fd
+            fchown_calls.append((uid, gid))
+
+        def _spy_chown(path: Any, uid: int, gid: int) -> None:
+            _ = (path, uid, gid)
+
+        source_files: dict[str, bytes] = {
+            "deploy/native/stage2/systemd/silvasonic-network-helper.service": helper_unit,
+        }
+        for subdir in ("systemd", "udev", "tmpfiles"):
+            for src in sorted((_NATIVE_DIR / subdir).iterdir()):
+                if src.is_file():
+                    source_files[f"deploy/native/{subdir}/{src.name}"] = src.read_bytes()
+
+        with monkeypatch.context() as mp:
+            mp.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+            mp.setattr(inst, "_ensure_data_root_dir_as_owner", _spy_owner_mkdir)
+            mp.setattr(os, "geteuid", lambda: 0)
+            mp.setattr(os, "fchown", _spy_fchown)
+            mp.setattr(os, "chown", _spy_chown)
+            inst.apply_host_files(
+                root,
+                env,
+                owner,
+                release_id_override="0.14.0+11111111",
+                source_files=source_files,
+                stage2=True,
+            )
+
+        nh_dir = data_dir / "network-helper"
+        assert nh_dir.is_dir()
+        assert (nh_dir.stat().st_mode & 0o777) == 0o700
+        assert ["network-helper"] not in owner_calls
+        assert (0, 0) in fchown_calls, fchown_calls
 
     def test_stale_stage1_recorder_dropin_removed_and_station_dropin_rewritten(
         self, tmp_path: Path
