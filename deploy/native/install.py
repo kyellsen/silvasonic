@@ -2020,6 +2020,7 @@ def _render_stage2_unit_dropin(
         return "\n".join(lines).encode("utf-8")
 
     env_overrides: list[str] = []
+    data_base = env.data_root.rstrip("/")
     for entry in env_entries:
         if entry == "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP=silvasonic":
             env_overrides.append(
@@ -2029,13 +2030,31 @@ def _render_stage2_unit_dropin(
             env_overrides.append(
                 f"Environment=SILVASONIC_NETWORK_HELPER_ALLOWED_USERS={owner.user}"
             )
+        elif data_base != "/var/lib/silvasonic" and entry.startswith(
+            "SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic/"
+        ):
+            suffix = entry[len("SILVASONIC_NETWORK_HELPER_STATE_PATH=/var/lib/silvasonic") :]
+            env_overrides.append(
+                f"Environment=SILVASONIC_NETWORK_HELPER_STATE_PATH={data_base}{suffix}"
+            )
     if env_overrides:
         lines = [
             "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
             "[Service]",
             *env_overrides,
-            "",
         ]
+        orig_tokens = []
+        for entry in svc.get("ReadWritePaths", []):
+            orig_tokens.extend(entry.split())
+        if orig_tokens:
+            rewritten, mentions_data_root = _rewrite_unit_rw_paths(orig_tokens, env)
+            orig_clean = [tok.lstrip("-") for tok in orig_tokens]
+            if rewritten != orig_clean:
+                if mentions_data_root:
+                    lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
+                lines.append("ReadWritePaths=")
+                lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+        lines.append("")
         return "\n".join(lines).encode("utf-8")
 
     return None
@@ -2088,18 +2107,21 @@ def _render_ram_dropin(unit_name: str, limits: tuple[int, int], mem_total_mib: i
     return "\n".join(lines).encode("utf-8")
 
 
-def _extract_data_root_subdirs(desired: dict[str, bytes], *, stage2: bool) -> list[str]:
-    """Return sorted data-root subdirectories named by non-root units in ``desired`` (B3)."""
+def _extract_data_root_subdirs(
+    desired: dict[str, bytes], *, stage2: bool, data_root: str = "/var/lib/silvasonic"
+) -> list[str]:
+    """Return sorted data-root subdirectories named by units in ``desired`` (B3)."""
     subdirs: set[str] = {"recorder"}
     if stage2:
         subdirs.add("models")
+    custom_data_root = data_root.rstrip("/") != "/var/lib/silvasonic"
     for rel, content in desired.items():
         if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
             continue
         if "/" in rel.removeprefix("etc/systemd/system/"):
             continue
         svc = _parse_service_section(content.decode("utf-8", errors="replace"))
-        if "root" in svc.get("User", []):
+        if "root" in svc.get("User", []) and not custom_data_root:
             continue
         for entry in svc.get("ReadWritePaths", []):
             for tok in entry.split():
@@ -2507,7 +2529,7 @@ def apply_host_files(
 
     # Ensure required data-root subdirectories exist as owner without altering existing ones (B3).
     data_root_dir = under_root(root, env.data_root)
-    for subdir in _extract_data_root_subdirs(desired, stage2=is_stage2):
+    for subdir in _extract_data_root_subdirs(desired, stage2=is_stage2, data_root=env.data_root):
         target_dir = data_root_dir / subdir
         try:
             dir_st: os.stat_result | None = os.lstat(target_dir)
