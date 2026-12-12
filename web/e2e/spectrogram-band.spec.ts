@@ -9,6 +9,8 @@ const ULTRASONIC = recorded.recordings.today.items.find(
   (item) => item.sample_rate_hz > 300_000 && item.raw.available,
 ) as Schemas["Recording"];
 
+// Real payload shape produced by every current analyzer (no per-detection
+// frequency bounds in `details`): drawn as a top-edge time-span marker.
 const BIRD_DET: Schemas["Detection"] = {
   ...(recorded.detections.today.items[0] as Schemas["Detection"]),
   id: "01a2474d-2dff-7f46-9f1c-a94fdfad4297",
@@ -20,6 +22,10 @@ const BIRD_DET: Schemas["Detection"] = {
   details: {},
 };
 
+// Future payload shape once an analyzer reports per-detection frequency bounds
+// (`min_frequency_hz`/`max_frequency_hz`): no current analyzer writes these
+// keys, so this fixture exercises the bounded frequency-box rendering, clipping
+// and out-of-band hiding.
 const BAT_DET: Schemas["Detection"] = {
   ...BIRD_DET,
   id: "01a2474d-2dff-7f46-9f1c-a94fdfad4298",
@@ -94,13 +100,23 @@ test("recording page changes spectrogram band via presets and free values, updat
   await page.goto(`/timeline/recordings/${ULTRASONIC.id}`);
   const spectrogram = page.getByTestId("spectrogram");
   await expect(spectrogram).toHaveAttribute("data-state", "ok");
-  // Default 384 kHz recording starts at 0-150 kHz with both detections visible.
+  // Default 384 kHz recording starts at 0-150 kHz: unbounded detection is a
+  // top-edge time marker, bounded detection is a frequency box.
   await expect(spectrogram.getByTestId("spectrogram-preset-full")).toBeVisible();
   await expect(spectrogram.getByTestId("spectrogram-preset-ultrasonic")).toBeVisible();
   await expect(spectrogram.getByTestId("spectrogram-preset-audible")).toBeVisible();
   await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(2);
+  await expect(spectrogram.locator(`[data-detection-id="${BIRD_DET.id}"]`)).toHaveAttribute(
+    "data-shape",
+    "marker",
+  );
+  await expect(spectrogram.locator(`[data-detection-id="${BAT_DET.id}"]`)).toHaveAttribute(
+    "data-shape",
+    "box",
+  );
 
-  // Ultrasonic preset (9-150 kHz): updates request, axis ticks, and clips bird detection.
+  // Ultrasonic preset (9-150 kHz): updates request and axis ticks; unbounded
+  // detection remains a top-edge time marker (never falsely clipped to a band).
   const ultrasonicRes = waitSpectrogram(page, ULTRASONIC.id, { min: "9000", max: "150000" });
   await spectrogram.getByTestId("spectrogram-preset-ultrasonic").click();
   await ultrasonicRes;
@@ -115,29 +131,37 @@ test("recording page changes spectrogram band via presets and free values, updat
     "56",
     "9",
   ]);
-  await expect(spectrogram.locator(`[data-detection-id="${BIRD_DET.id}"]`)).toHaveAttribute(
-    "data-clipped-bottom",
-    "true",
-  );
+  const birdMarker = spectrogram.locator(`[data-detection-id="${BIRD_DET.id}"]`);
+  await expect(birdMarker).toHaveAttribute("data-shape", "marker");
+  await expect(birdMarker).not.toHaveAttribute("data-clipped-bottom", "true");
 
-  // Free values (30-120 kHz): hides bird detection (0-24 kHz) completely, keeps bat detection
-  // mapped accurately inside [30, 120] kHz (40-80 kHz -> top 44.44%, height 44.44%).
+  // Free values (30-120 kHz): unbounded detection stays a top-edge time marker;
+  // bounded bat detection maps accurately inside [30, 120] kHz (40-80 kHz -> top 44.44%, height 44.44%).
   const customRes = waitSpectrogram(page, ULTRASONIC.id, { min: "30000", max: "120000" });
   await spectrogram.getByTestId("spectrogram-min-freq").fill("30");
   await spectrogram.getByTestId("spectrogram-max-freq").fill("120");
   await spectrogram.getByTestId("spectrogram-band-apply").click();
   await customRes;
   await expect(spectrogram).toHaveAttribute("data-state", "ok");
-  await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(1);
+  await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(2);
+  await expect(birdMarker).toHaveAttribute("data-shape", "marker");
   const batBox = spectrogram.locator(`[data-detection-id="${BAT_DET.id}"]`);
-  await expect(batBox).toBeVisible();
+  await expect(batBox).toHaveAttribute("data-shape", "box");
   const batGeometry = await batBox.evaluate((el) => ({
     top: Number.parseFloat(el.style.top),
     height: Number.parseFloat(el.style.height),
   }));
   expect(batGeometry.top).toBeCloseTo((40 / 90) * 100, 1);
   expect(batGeometry.height).toBeCloseTo((40 / 90) * 100, 1);
-  await expect(spectrogram.locator(`[data-detection-id="${BIRD_DET.id}"]`)).toHaveCount(0);
+
+  // Audible preset (0-24 kHz): hides the bounded bat detection (40-80 kHz)
+  // completely while keeping the unbounded top-edge time marker visible.
+  const audibleRes = waitSpectrogram(page, ULTRASONIC.id, { min: null, max: "24000" });
+  await spectrogram.getByTestId("spectrogram-preset-audible").click();
+  await audibleRes;
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.locator(`[data-detection-id="${BAT_DET.id}"]`)).toHaveCount(0);
+  await expect(birdMarker).toHaveAttribute("data-shape", "marker");
 
   // Full band preset (0-192 kHz): omits both defaults, axis runs from 192 down to 0.
   const fullRes = waitSpectrogram(page, ULTRASONIC.id, { min: null, max: null });

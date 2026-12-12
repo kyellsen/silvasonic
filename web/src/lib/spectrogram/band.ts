@@ -38,8 +38,9 @@ export type BandValidation =
   | { ok: true; band: FrequencyBand }
   | { ok: false; field: "min" | "max" | "range"; code: BandIssueCode; maxKhz?: number };
 
-/** A detection projected onto the spectrogram's time (x) and frequency (y) plane, in percent. */
+/** A detection with explicit frequency bounds, projected onto the time (x) and frequency (y) plane. */
 export interface DetectionBox {
+  kind: "box";
   id: string;
   detection: Schemas["Detection"];
   leftPct: number;
@@ -49,6 +50,18 @@ export interface DetectionBox {
   clippedTop: boolean;
   clippedBottom: boolean;
 }
+
+/** A detection without frequency bounds, drawn as a time-span marker at the top edge of the plot. */
+export interface DetectionTimeMarker {
+  kind: "marker";
+  id: string;
+  detection: Schemas["Detection"];
+  leftPct: number;
+  widthPct: number;
+}
+
+/** One detection overlay on the spectrogram: a frequency box when bounded, else a top-edge time marker. */
+export type DetectionOverlay = DetectionBox | DetectionTimeMarker;
 
 /** Integer Nyquist frequency of a stream (`rate // 2`, matching the Station API). */
 export function nyquistOf(sampleRateHz: number): number {
@@ -168,15 +181,13 @@ function readNumber(record: Record<string, unknown> | undefined, key: string): n
 }
 
 /**
- * Frequency span of a detection in Hz: explicit bounds from `detection.details`
- * when present (`min_frequency_hz`/`max_frequency_hz` or `low_freq_hz`/`high_freq_hz`),
- * otherwise the analyzer's operating band (`birdnet`: 0–24 kHz, `bats`: 9–150 kHz,
- * unknown analyzer: full stream band).
+ * Explicit frequency span of a detection in Hz from `detection.details`
+ * (`min_frequency_hz`/`max_frequency_hz` or `low_freq_hz`/`high_freq_hz`),
+ * or null when the detection carries no per-detection frequency bounds.
  */
 export function detectionFrequencyBand(
-  detection: Pick<Schemas["Detection"], "analyzer" | "details">,
-  nyquistHz: number,
-): FrequencyBand {
+  detection: Pick<Schemas["Detection"], "details">,
+): FrequencyBand | null {
   const details = detection.details;
   const pairs: readonly [string, string][] = [
     ["min_frequency_hz", "max_frequency_hz"],
@@ -189,32 +200,39 @@ export function detectionFrequencyBand(
       return { minHz: low, maxHz: high };
     }
   }
-  if (detection.analyzer === "birdnet") {
-    return { minHz: 0, maxHz: Math.min(nyquistHz, AUDIBLE_TOP_HZ) };
-  }
-  if (detection.analyzer === "bats") {
-    return { minHz: ULTRASONIC_MIN_HZ, maxHz: BAT_TOP_HZ };
-  }
-  return { minHz: 0, maxHz: nyquistHz };
+  return null;
 }
 
 /**
  * Projects detections onto the spectrogram's `[0..duration_s] x [band.minHz..band.maxHz]`
- * plane. Detections completely outside `band` are omitted (never drawn at a wrong place);
- * detections partially overlapping `band` are clipped cleanly to `[0%, 100%]`.
+ * plane. Detections with explicit frequency bounds become boxes (clipped to `[0%, 100%]`
+ * or omitted when completely outside `band`). Detections without frequency bounds become
+ * time-span markers at the top edge of the plot, never claiming a frequency extent the
+ * analyzer did not report.
  */
-export function projectDetectionBoxes(
+export function projectDetectionOverlays(
   detections: readonly Schemas["Detection"][],
   recording: Pick<Schemas["Recording"], "id" | "duration_s">,
   band: FrequencyBand,
-  nyquistHz: number,
-): DetectionBox[] {
+): DetectionOverlay[] {
   const duration = recording.duration_s;
   if (!(duration > 0) || !(band.maxHz > band.minHz)) return [];
 
-  const boxes: DetectionBox[] = [];
+  const overlays: DetectionOverlay[] = [];
   for (const stretch of stretchesOf(detections, recording)) {
-    const freq = detectionFrequencyBand(stretch.detection, nyquistHz);
+    const leftPct = (stretch.start / duration) * 100;
+    const widthPct = ((stretch.end - stretch.start) / duration) * 100;
+    const freq = detectionFrequencyBand(stretch.detection);
+    if (freq === null) {
+      overlays.push({
+        kind: "marker",
+        id: stretch.id,
+        detection: stretch.detection,
+        leftPct,
+        widthPct,
+      });
+      continue;
+    }
     if (freq.maxHz <= band.minHz || freq.minHz >= band.maxHz) continue;
 
     const clippedLow = Math.max(freq.minHz, band.minHz);
@@ -224,16 +242,17 @@ export function projectDetectionBoxes(
     const heightFraction = bottomFraction - topFraction;
     if (!(heightFraction > 0)) continue;
 
-    boxes.push({
+    overlays.push({
+      kind: "box",
       id: stretch.id,
       detection: stretch.detection,
-      leftPct: (stretch.start / duration) * 100,
-      widthPct: ((stretch.end - stretch.start) / duration) * 100,
+      leftPct,
+      widthPct,
       topPct: topFraction * 100,
       heightPct: heightFraction * 100,
       clippedTop: freq.maxHz > band.maxHz,
       clippedBottom: freq.minHz < band.minHz,
     });
   }
-  return boxes;
+  return overlays;
 }
