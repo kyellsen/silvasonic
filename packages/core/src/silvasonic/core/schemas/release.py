@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from .analysis_models import SHA256_PATTERN
 
@@ -62,6 +62,9 @@ _PATH_SEGMENT = (
 #: Avoids lookarounds so both Python/JSON Schema and Rust regex engines accept it.
 RELATIVE_PATH_PATTERN = f"^{_PATH_SEGMENT}(?:/{_PATH_SEGMENT})*$"
 
+#: Strict HTTPS URL without whitespace or control characters (printable ASCII).
+HTTPS_URL_PATTERN = r"^https://[!-~]+$"
+
 
 class ReleaseArtifact(BaseModel):
     """One file included in ``/opt/silvasonic/releases/<version>+<sha>/``."""
@@ -87,6 +90,27 @@ class ReleaseArtifact(BaseModel):
 class ModelAsset(BaseModel):
     """A pinned ML model asset fetched into ``<data_root>/models/`` at install time."""
 
+    model_config = ConfigDict(
+        json_schema_extra={
+            "anyOf": [
+                {
+                    "properties": {
+                        "archive_url": {"type": "null"},
+                        "archive_member": {"type": "null"},
+                        "archive_sha256": {"type": "null"},
+                    }
+                },
+                {
+                    "required": ["archive_url", "archive_member"],
+                    "properties": {
+                        "archive_url": {"type": "string"},
+                        "archive_member": {"type": "string"},
+                    },
+                },
+            ]
+        }
+    )
+
     id: str = Field(min_length=1, max_length=128, description="Stable model asset identifier")
     path: str = Field(
         min_length=1,
@@ -95,13 +119,20 @@ class ModelAsset(BaseModel):
         description="Target path relative to <data_root>/models/",
     )
     source_url: str = Field(
-        pattern=r"^https://[!-~]+$",
+        pattern=HTTPS_URL_PATTERN,
         description=(
             "Pinned HTTPS URL fetched during station installation "
-            "(printable ASCII without whitespace or newlines)"
+            "(printable ASCII without whitespace or newlines; equals archive_url for "
+            "archive-extracted assets)"
         ),
     )
-    size_bytes: int = Field(ge=1, description="Expected downloaded file size in bytes")
+    size_bytes: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional expected file size in bytes (omitted or null when only sha256 is pinned)"
+        ),
+    )
     sha256: str = Field(
         pattern=SHA256_PATTERN,
         description="Expected SHA-256 hex digest (64 lowercase hex digits)",
@@ -110,6 +141,45 @@ class ModelAsset(BaseModel):
         min_length=1,
         description="SPDX licence identifier of the model asset (ADR-0046)",
     )
+    archive_url: str | None = Field(
+        default=None,
+        pattern=HTTPS_URL_PATTERN,
+        description=(
+            "Optional HTTPS URL of the .zip/.whl archive containing this asset "
+            "(must be set together with archive_member; source_url holds the same URL)"
+        ),
+    )
+    archive_sha256: str | None = Field(
+        default=None,
+        pattern=SHA256_PATTERN,
+        description=(
+            "Optional expected SHA-256 hex digest of the archive at archive_url "
+            "(64 lowercase hex digits)"
+        ),
+    )
+    archive_member: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=512,
+        pattern=RELATIVE_PATH_PATTERN,
+        description=(
+            "Exact relative POSIX member path inside the archive at archive_url "
+            "(must be set together with archive_url)"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_archive_fields(self) -> ModelAsset:
+        """Require ``archive_url`` and ``archive_member`` to be set together."""
+        has_url = self.archive_url is not None
+        has_member = self.archive_member is not None
+        if has_url != has_member:
+            msg = "archive_url and archive_member must be set together"
+            raise ValueError(msg)
+        if self.archive_sha256 is not None and not has_url:
+            msg = "archive_sha256 requires both archive_url and archive_member"
+            raise ValueError(msg)
+        return self
 
 
 class ReleaseManifest(BaseModel):
