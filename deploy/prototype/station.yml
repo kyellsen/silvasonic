@@ -1321,6 +1321,7 @@
                  and (silvasonic_supports_keep_tier2.rc | default(1) == 0))
              else ['just', 'stop'] }}
         chdir: "{{ silvasonic_dir }}"
+      register: silvasonic_stack_stop
       when: >-
         silvasonic_installed.stat.exists
         and (silvasonic_head.stdout != silvasonic_commit
@@ -1328,14 +1329,64 @@
              or (silvasonic_legacy_recorders_before_stop.stdout_lines | default([]) | length) > 0
              or silvasonic_fresh_database | bool)
       changed_when: true
-      failed_when: false
+      failed_when: >-
+        (silvasonic_has_native_recorder | bool)
+        and ((silvasonic_legacy_recorders_before_stop.stdout_lines | default([]) | length) > 0)
+        and ((silvasonic_stack_stop.rc | default(0)) != 0)
 
-    # After the stop and before the new stack starts, no legacy FFmpeg Recorder
-    # container may survive: one left behind would hold the ALSA sound card and
-    # keep the native Recorder unit stuck in standby(device_busy).
+    # After the stop and before the new stack starts, no old Controller may
+    # keep running (it could re-spawn legacy Recorder containers while setup
+    # runs) and no legacy FFmpeg Recorder container may survive (it would hold
+    # the ALSA sound card and block the native Recorder in device_busy).
     - name: Ensure no legacy FFmpeg Recorder container survives before the new stack starts
       when: silvasonic_has_native_recorder | bool
       block:
+        - name: Check whether an old Controller container is still running after stack stop
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import subprocess, sys
+                project, commit = sys.argv[1], sys.argv[2]
+                want_proc = subprocess.run(
+                    [
+                        "podman", "image", "inspect", "--format", "{{ '{{' }}.Id{{ '}}' }}",
+                        f"localhost/{project}_controller:{commit}",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                want_id = want_proc.stdout.strip() if want_proc.returncode == 0 else ""
+                ps = subprocess.run(
+                    [
+                        "podman", "ps", "--no-trunc", "--format",
+                        '{{ '{{' }}.ID{{ '}}' }}\t{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.ImageID{{ '}}' }}\t{{ '{{' }}.Label "io.silvasonic.service"{{ '}}' }}',
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                for line in ps.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 3:
+                        continue
+                    cid, name, img_id = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                    svc = parts[3].strip() if len(parts) >= 4 else ""
+                    if (svc == "controller" or name == "silvasonic-controller") and img_id != want_id:
+                        print(f"{name} ({cid[:12]})")
+              - "{{ silvasonic_project }}"
+              - "{{ silvasonic_commit }}"
+          register: silvasonic_old_controller_after_stop
+          changed_when: false
+          check_mode: false
+
+        - name: Refuse to continue while an old Controller container is still running
+          ansible.builtin.assert:
+            that:
+              - silvasonic_old_controller_after_stop.stdout_lines | length == 0
+            fail_msg: >-
+              Old Controller container(s) remained running after stack stop and
+              could recreate legacy FFmpeg Recorder containers:
+              {{ silvasonic_old_controller_after_stop.stdout_lines | join(', ') }}
+
         - name: Find any remaining legacy FFmpeg Recorder containers
           ansible.builtin.command:
             argv:
@@ -1673,6 +1724,50 @@
           - "localhost/{{ silvasonic_project }}_{{ item }}:latest"
       loop: "{{ silvasonic_images.keys() | list }}"
       changed_when: true
+
+    # Repeat the zero-survivor check directly before starting the new stack so
+    # nothing spawned during checkout or `just setup` can hold a sound card.
+    - name: Verify no legacy FFmpeg Recorder container survives immediately before starting the stack
+      when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Re-check for any legacy FFmpeg Recorder container immediately before start
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import subprocess
+                proc = subprocess.run(
+                    [
+                        "podman", "ps", "-a", "--no-trunc", "--format",
+                        '{{ '{{' }}.ID{{ '}}' }}\t{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Label "io.silvasonic.service"{{ '}}' }}',
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    cid, name = parts[0].strip(), parts[1].strip()
+                    svc = parts[2].strip() if len(parts) >= 3 else ""
+                    if (
+                        svc == "recorder"
+                        or name == "silvasonic-recorder"
+                        or name.startswith("silvasonic-recorder-")
+                    ):
+                        print(f"{name} ({cid[:12]})")
+          register: silvasonic_legacy_recorders_pre_start
+          changed_when: false
+          check_mode: false
+
+        - name: Refuse to start the stack if a legacy Recorder container reappeared
+          ansible.builtin.assert:
+            that:
+              - silvasonic_legacy_recorders_pre_start.stdout_lines | length == 0
+            fail_msg: >-
+              Legacy FFmpeg Recorder container(s) present immediately before
+              starting the new stack:
+              {{ silvasonic_legacy_recorders_pre_start.stdout_lines | join(', ') }}
 
     - name: Start the stack
       ansible.builtin.command:
