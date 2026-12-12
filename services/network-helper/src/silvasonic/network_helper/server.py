@@ -105,13 +105,13 @@ def resolve_group_gid(group: str | int) -> int:
 
 
 def _validate_socket_parent(socket_path: Path) -> None:
-    """Validate the socket's immediate parent directory without modifying it (ADR-0042 §2.4).
+    """Validate the socket's immediate parent directory without modifying it.
 
     When running as ``root`` (``euid == 0``), the parent directory (e.g.
-    ``/run/silvasonic/network-helper``, created ``0750 root:silvasonic-net`` by
-    ``tmpfiles.d``) must already exist as a real directory owned by ``root``;
-    the daemon never creates or ``chmod``s parent directories, and does not
-    depend on who owns ancestor directories such as ``/run/silvasonic``.
+    ``/run/silvasonic-network-helper``, created ``0750 root:<group>`` by
+    ``tmpfiles.d``, separate from station-owned ``/run/silvasonic``) must
+    already exist as a real directory owned by ``root`` and not group- or
+    world-writable; the daemon never creates or ``chmod``s parent directories.
 
     When running unprivileged (development and container-free tests), an
     existing parent must be a real directory owned by the current user; a
@@ -211,12 +211,14 @@ class UnixSocketServer:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         bound = False
         try:
-            sock.bind(str(self.socket_path))
-            bound = True
-            os.chmod(self.socket_path, 0o600)
+            old_umask = os.umask(0o777 & ~(self.socket_mode & 0o777))
+            try:
+                sock.bind(str(self.socket_path))
+                bound = True
+            finally:
+                os.umask(old_umask)
             if gid is not None:
-                os.chown(self.socket_path, -1, gid)
-            os.chmod(self.socket_path, self.socket_mode)
+                os.chown(self.socket_path, -1, gid, follow_symlinks=False)
             self._server = await asyncio.start_unix_server(
                 self._handle_connection,
                 sock=sock,

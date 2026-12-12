@@ -438,6 +438,36 @@ class TestStationPathsConsistency:
         missing = [rel for rel in mounted if not (workspace / rel).is_dir()]
         assert missing == [], f"compose() did not create workspace bind sources: {missing}"
 
+    def test_prepare_network_helper_dir_uses_default_when_accessible_and_falls_back_on_dev(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C4: uses /run/silvasonic-network-helper on stations, user-owned empty dir on dev."""
+        import compose as compose_mod
+
+        monkeypatch.delenv(compose_mod.NETWORK_HELPER_DIR_VAR, raising=False)
+        fake_station_dir = tmp_path / "run_helper"
+        fake_station_dir.mkdir(mode=0o750)
+        with (
+            patch("compose.DEFAULT_NETWORK_HELPER_DIR", fake_station_dir),
+            patch("compose.load_env_value", return_value=None),
+        ):
+            chosen = compose_mod.prepare_network_helper_dir(tmp_path / "rt")
+        assert chosen == fake_station_dir
+        assert os.environ[compose_mod.NETWORK_HELPER_DIR_VAR] == str(fake_station_dir)
+
+        monkeypatch.delenv(compose_mod.NETWORK_HELPER_DIR_VAR, raising=False)
+        missing_station_dir = tmp_path / "does_not_exist"
+        dev_rt = tmp_path / "xdg" / "silvasonic"
+        dev_rt.mkdir(parents=True)
+        with (
+            patch("compose.DEFAULT_NETWORK_HELPER_DIR", missing_station_dir),
+            patch("compose.load_env_value", return_value=None),
+        ):
+            fallback = compose_mod.prepare_network_helper_dir(dev_rt)
+        assert fallback == tmp_path / "xdg" / "silvasonic-network-helper"
+        assert fallback.is_dir()
+        assert os.environ[compose_mod.NETWORK_HELPER_DIR_VAR] == str(fallback)
+
     def test_unmakeable_workspace_dir_does_not_stop_compose_down(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

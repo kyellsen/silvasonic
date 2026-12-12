@@ -38,6 +38,8 @@ OVERRIDE_FILE = "compose.override.yml"
 RUNTIME_VAR = "SILVASONIC_RUNTIME_PATH"
 DEFAULT_RUNTIME_PATH = Path("/run/silvasonic")
 RUNTIME_SUBDIRS = ("processor", "api", "fleet-agent")
+NETWORK_HELPER_DIR_VAR = "SILVASONIC_NETWORK_HELPER_DIR"
+DEFAULT_NETWORK_HELPER_DIR = Path("/run/silvasonic-network-helper")
 WORKSPACE_VAR = "SILVASONIC_WORKSPACE_PATH"
 WORKSPACE_DIRS_FILE = Path(__file__).resolve().parent / "workspace_dirs.txt"
 
@@ -194,6 +196,66 @@ def prepare_runtime_dir() -> Path:
     return configured
 
 
+def prepare_network_helper_dir(runtime_dir: Path | None = None) -> Path:
+    """Export ``SILVASONIC_NETWORK_HELPER_DIR`` for ``compose.yml``'s API socket mount.
+
+    On a station, ``deploy/native/tmpfiles/silvasonic.conf`` creates
+    ``/run/silvasonic-network-helper`` (``0750 root:<station-group>``) as a
+    separate root-owned top-level directory. When that directory exists and is
+    traversable by the current user, it is mounted as-is. On development hosts
+    where ``tmpfiles.d`` has not created it, an empty user-owned directory is
+    prepared beside the runtime directory so Podman never fails to start
+    ``silvasonic-api`` over a missing bind source.
+    """
+    explicit = os.environ.get(NETWORK_HELPER_DIR_VAR) or load_env_value(NETWORK_HELPER_DIR_VAR)
+    if explicit:
+        chosen = Path(explicit).expanduser()
+        if not chosen.exists():
+            try:
+                chosen.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError as exc:
+                print_error(f"Network helper directory {chosen} cannot be made: {exc}")
+        os.environ[NETWORK_HELPER_DIR_VAR] = str(chosen)
+        return chosen
+
+    try:
+        info = DEFAULT_NETWORK_HELPER_DIR.lstat()
+    except OSError:
+        info = None
+    if (
+        info is not None
+        and stat.S_ISDIR(info.st_mode)
+        and os.access(DEFAULT_NETWORK_HELPER_DIR, os.R_OK | os.X_OK)
+    ):
+        os.environ[NETWORK_HELPER_DIR_VAR] = str(DEFAULT_NETWORK_HELPER_DIR)
+        return DEFAULT_NETWORK_HELPER_DIR
+
+    candidates: list[Path] = []
+    if runtime_dir is not None and runtime_dir.parent != Path("/run"):
+        candidates.append(runtime_dir.parent / "silvasonic-network-helper")
+    xdg_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_dir:
+        candidates.append(Path(xdg_dir) / "silvasonic-network-helper")
+    candidates.extend(
+        [
+            Path(tempfile.gettempdir()) / f"silvasonic-network-helper-{os.getuid()}",
+            PROJECT_ROOT / ".tmp" / "network-helper",
+        ]
+    )
+    for candidate in candidates:
+        try:
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _require_own_directory(candidate)
+            candidate.chmod(0o700)
+        except OSError:
+            continue
+        os.environ[NETWORK_HELPER_DIR_VAR] = str(candidate)
+        return candidate
+
+    os.environ[NETWORK_HELPER_DIR_VAR] = str(DEFAULT_NETWORK_HELPER_DIR)
+    return DEFAULT_NETWORK_HELPER_DIR
+
+
 def load_workspace_dirs() -> list[str]:
     """Load relative workspace subdirectory paths from ``workspace_dirs.txt``."""
     if not WORKSPACE_DIRS_FILE.is_file():
@@ -273,7 +335,8 @@ def compose(*args: str, check: bool = True, quiet: bool = False) -> int:
     db_viewer_run = (env_db_viewer or env_file_db_viewer or "true").lower() in ("true", "1", "yes")
 
     prepare_workspace_dirs()
-    prepare_runtime_dir()
+    rt_dir = prepare_runtime_dir()
+    prepare_network_helper_dir(rt_dir)
 
     profiles = []
     if db_viewer_run:

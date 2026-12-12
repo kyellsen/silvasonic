@@ -272,13 +272,16 @@ class _StaticRecorders(MicrophoneStateEvaluator):
         configs: list[RecorderConfig],
         *,
         failed_ids: frozenset[str] = frozenset(),
+        awaiting_ids: Any = frozenset(),
     ) -> None:
         super().__init__()
         self._configs = configs
         self._failed_ids = failed_ids
+        self._awaiting_ids = awaiting_ids
 
     async def evaluate(self, session: Any) -> list[RecorderConfig]:
         self.failed_hardware_ids = self._failed_ids
+        self.awaiting_workspace_ids = self._awaiting_ids
         return list(self._configs)
 
 
@@ -801,3 +804,44 @@ class TestReconcilerNeverCallsPodmanForRecorder:
             e for e in logs if e["event"] == "reconciler.legacy_recorder_containers_gone"
         ]
         assert len(gone_events) == 1
+
+    async def test_reconciler_reads_awaiting_workspace_ids_directly(self, tmp_path: Path) -> None:
+        """R11 (F2): awaiting_workspace_ids is read directly (non-set iterables preserved)."""
+        config_dir = tmp_path / "config" / "recorder"
+        runtime_dir = tmp_path / "runtime"
+        mgr = MagicMock()
+        mgr.list_managed.return_value = []
+        mgr.sync_state.return_value = set()
+
+        health = HealthMonitor()
+        loop = ReconciliationLoop(
+            mgr,
+            hardware_evaluator=_StaticRecorders(
+                [],
+                failed_ids=frozenset({INSTANCE_A}),
+                awaiting_ids=(INSTANCE_A,),
+            ),
+            sys_evaluator=_NoWorkers(),
+            recorder_config_store=RecorderConfigStore(config_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+            redis_url=None,
+        )
+        loop.set_health(health)
+
+        with (
+            patch("silvasonic.controller.reconciler.get_session") as mock_session,
+            patch(
+                "silvasonic.controller.reconciler.asyncio.to_thread",
+                new_callable=AsyncMock,
+                side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+            ),
+        ):
+            mock_session.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+            mock_session.return_value.__aexit__ = AsyncMock()
+            await loop._reconcile_once()
+
+        status = health.get_status()["components"]["recorders"]
+        assert status["healthy"] is False
+        assert f"{INSTANCE_A}: awaiting_workspace_name" in status["details"]
+        assert f"{INSTANCE_A}: config_invalid" not in status["details"]

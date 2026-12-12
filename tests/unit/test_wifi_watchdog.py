@@ -683,6 +683,21 @@ class TestWifiWatchdogDecisions:
         assert not any("up" in cmd for cmd, _ in fake.calls)
         assert not any("connection" in cmd for cmd, _ in fake.calls)
 
+        # Even across a second tick well past the 3-minute grace window, radio off makes no attempt.
+        assert (
+            mod.run_tick(
+                state_file,
+                nmcli_runner=fake,
+                clock=lambda: 900.0,
+                wall_clock=lambda: 1700000900.0,
+                emit=logs.append,
+            )
+            == 0
+        )
+        assert logs == []
+        assert not any("up" in cmd for cmd, _ in fake.calls)
+        assert not any("connection" in cmd for cmd, _ in fake.calls)
+
     @pytest.mark.parametrize(
         "dev_state",
         [
@@ -2458,6 +2473,13 @@ class TestWifiWatchdogSystemdUnits:
 
         exec_start = unit.get("Service", "ExecStart")
         assert exec_start == f"/usr/bin/python3 {_HOST_SCRIPT_PATH}"
+
+    def test_service_unit_documents_radio_off_switch_and_device_disconnect_behavior(self) -> None:
+        raw_text = _SERVICE_PATH.read_text(encoding="utf-8")
+        assert "silvasonic_wifi: false" in raw_text
+        assert "nmcli radio wifi off" in raw_text
+        assert "device-level disconnect" in raw_text
+        assert "reconnected on purpose" in raw_text
 
     def test_timer_unit_schedule_and_isolation(self) -> None:
         unit = _parse_unit(_TIMER_PATH)
