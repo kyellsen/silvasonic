@@ -2189,6 +2189,7 @@ def _run_fault_config_remove(
 
     entered_standby = False
     finalised = False
+    config_reappeared = False
     interrupted_signum: int | None = None
 
     if is_main_thread:
@@ -2229,16 +2230,28 @@ def _run_fault_config_remove(
                 finalised = True
             if entered_standby and finalised:
                 break
+            if not entered_standby and os.path.lexists(target.config_path):
+                config_reappeared = True
+                break
             time.sleep(0.05)
 
-        if not entered_standby:
+        if config_reappeared:
             issues.append(
-                f"recorder did not enter standby(no_config) within {timeout_s:.1f}s after removal"
+                f"{target.config_path.name} reappeared on disk before recorder entered "
+                "standby(no_config) (a running Controller rewrites removed configs within ~1s); "
+                "stop the Controller before running --fault config-remove"
             )
-        if not finalised:
-            issues.append(
-                f"open segment was not finalised to journal within {timeout_s:.1f}s after removal"
-            )
+        else:
+            if not entered_standby:
+                issues.append(
+                    f"recorder did not enter standby(no_config) within {timeout_s:.1f}s "
+                    "after removal"
+                )
+            if not finalised:
+                issues.append(
+                    f"open segment was not finalised to journal within {timeout_s:.1f}s "
+                    "after removal"
+                )
     except _FaultInterrupted as exc:
         interrupted_signum = exc.signum
     finally:
@@ -2263,26 +2276,28 @@ def _run_fault_config_remove(
     if interrupted_signum is not None:
         raise SystemExit(128 + interrupted_signum)
 
-    deadline = time.monotonic() + timeout_s
-    resumed = False
-    while time.monotonic() < deadline:
-        doc, _ = _read_status(runtime_dir, target.instance_id)
-        rec = doc.get("recorder") if isinstance(doc, dict) else None
-        if isinstance(rec, dict) and rec.get("state") == "recording":
-            resumed = True
-            break
-        time.sleep(0.05)
+    if not config_reappeared:
+        deadline = time.monotonic() + timeout_s
+        resumed = False
+        while time.monotonic() < deadline:
+            doc, _ = _read_status(runtime_dir, target.instance_id)
+            rec = doc.get("recorder") if isinstance(doc, dict) else None
+            if isinstance(rec, dict) and rec.get("state") == "recording":
+                resumed = True
+                break
+            time.sleep(0.05)
 
-    if not resumed:
-        issues.append(
-            f"recorder did not resume recording within {timeout_s:.1f}s after config restore"
-        )
+        if not resumed:
+            issues.append(
+                f"recorder did not resume recording within {timeout_s:.1f}s after config restore"
+            )
 
     return {
         "name": "fault_config_remove",
         "ok": not issues,
         "instance_id": target.instance_id,
         "finalised": finalised,
+        "config_reappeared": config_reappeared,
         "issues": issues,
     }
 
