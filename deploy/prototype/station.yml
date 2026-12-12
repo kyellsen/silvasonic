@@ -12,8 +12,10 @@
 # `-e silvasonic_release_tarball=...`). The play proves every plugged USB
 # capture microphone reaches active + recording within
 # silvasonic_recorder_proof_seconds (default 120) before removing retired
-# FFmpeg Recorder images; pass -e silvasonic_require_recording=false on a bench
-# host to turn a recording proof failure into a warning.
+# FFmpeg Recorder images; a microphone switched off in the station's settings
+# appears here as standby (no_config), and passing
+# -e silvasonic_require_recording=false turns a recording proof failure into a
+# warning on a bench host.
 #
 # Note: --check does not prove a cut-over (stack stop, legacy survivor
 # assertions, stack start, and the recording proof are skipped in check mode).
@@ -58,8 +60,10 @@
     silvasonic_recorder_proof_seconds: 120
     # When true (default), fail the play before removing retired FFmpeg
     # Recorder images if any plugged USB capture card is refused by
-    # udev-identify or fails to reach recording. Set to false on a bench host
-    # to emit a warning instead of failing.
+    # udev-identify or fails to reach recording. A microphone switched off in
+    # the station's settings appears here as standby (no_config); pass
+    # -e silvasonic_require_recording=false to emit a warning instead of
+    # failing on a bench host.
     silvasonic_require_recording: true
     # Never set by the play itself. With true, the database is set aside under
     # a dated name and the stack starts with an empty one; without it no
@@ -2615,7 +2619,12 @@
 
         - name: Fail if any plugged USB capture microphone is not recording
           ansible.builtin.fail:
-            msg: "{{ silvasonic_recorder_proof_result.failures | join('\n') }}"
+            msg: >-
+              {{ (silvasonic_recorder_proof_result.failures
+                  + ["A microphone switched off in the station's settings appears here as "
+                     ~ "standby (no_config); pass -e silvasonic_require_recording=false "
+                     ~ "to turn this failure into a warning."])
+                 | join('\n') }}
           when:
             - not ansible_check_mode
             - silvasonic_require_recording | bool
