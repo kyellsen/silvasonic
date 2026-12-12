@@ -356,6 +356,50 @@ class TestBaseline:
                 "license, label_set) VALUES ('x', 'a', 'n', '1', 'ABC', 'CC0-1.0', 'l')",
                 "analysis_models_weights_sha256_hex",
             ),
+            (
+                "INSERT INTO environment_sources (kind, provider, provider_id, name) "
+                "VALUES ('satellite', 'fx', 'FX-1', 'Bad Kind')",
+                "environment_sources_kind_known",
+            ),
+            (
+                "INSERT INTO environment_sources (kind, provider, provider_id, name, latitude) "
+                "VALUES ('sensor', 'local', 's1', 'Half Pos', 0.0)",
+                "environment_sources_position_pair",
+            ),
+            (
+                "INSERT INTO environment_series "
+                "(source_id, quantity, unit, aggregation, interval_s) "
+                "VALUES ('s1', 'air_temperature', 'Cel', 'instant', 600)",
+                "environment_series_aggregation_interval",
+            ),
+            (
+                "INSERT INTO environment_series "
+                "(source_id, quantity, unit, aggregation, interval_s) "
+                "VALUES ('s1', 'wind_speed', 'm/s', 'mean', NULL)",
+                "environment_series_aggregation_interval",
+            ),
+            (
+                "INSERT INTO environment_fetches (source_id, window_from_at, window_to_at, "
+                "adapter, adapter_version, library, library_version, row_count, outcome) "
+                "VALUES ('s1', 200, 100, 'a', '1', 'l', '1', 0, 'success')",
+                "environment_fetches_window_order",
+            ),
+            (
+                "INSERT INTO environment_fetches (source_id, window_from_at, window_to_at, "
+                "adapter, adapter_version, library, library_version, row_count, outcome) "
+                "VALUES ('s1', 100, 200, 'a', '1', 'l', '1', 0, 'unknown')",
+                "environment_fetches_outcome_known",
+            ),
+            (
+                "INSERT INTO environment_observations (series_id, observed_at, value, quality) "
+                "VALUES ('ser1', 100, 10.0, 'good')",
+                "environment_observations_quality_known",
+            ),
+            (
+                "INSERT INTO environment_observations (series_id, observed_at, value, quality) "
+                "VALUES ('ser1', 100, 1e999, 'unchecked')",
+                "environment_observations_value_finite",
+            ),
         ],
     )
     def test_violated_check_reports_its_name(
@@ -365,6 +409,80 @@ class TestBaseline:
         expected = rf"CHECK constraint failed: {constraint}$"
         with pytest.raises(sqlite3.IntegrityError, match=expected):
             connection.execute(statement)
+
+    def test_environment_series_uniqueness_handles_null_interval_and_height(
+        self, connection: sqlite3.Connection
+    ) -> None:
+        """Two instant or heightless series for the same source and quantity are refused."""
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(
+            "INSERT INTO environment_sources (id, kind, provider, provider_id, name) "
+            "VALUES ('src1', 'sensor', 'local', 'i2c-1', 'Local Sensor')"
+        )
+        connection.execute(
+            "INSERT INTO environment_series "
+            "(id, source_id, quantity, unit, aggregation, interval_s, height_m) "
+            "VALUES ('ser1', 'src1', 'air_temperature', 'Cel', 'instant', NULL, NULL)"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+            connection.execute(
+                "INSERT INTO environment_series "
+                "(id, source_id, quantity, unit, aggregation, interval_s, height_m) "
+                "VALUES ('ser2', 'src1', 'air_temperature', 'Cel', 'instant', NULL, NULL)"
+            )
+        # Distinct height_m is allowed, then duplicating that row is refused too.
+        connection.execute(
+            "INSERT INTO environment_series "
+            "(id, source_id, quantity, unit, aggregation, interval_s, height_m) "
+            "VALUES ('ser3', 'src1', 'air_temperature', 'Cel', 'instant', NULL, 2.0)"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+            connection.execute("UPDATE environment_series SET height_m = NULL WHERE id = 'ser3'")
+
+    def test_environment_observation_reads_use_indexes(
+        self, connection: sqlite3.Connection
+    ) -> None:
+        """Both §2.4 read shapes seek directly on the WITHOUT ROWID primary key B-tree."""
+        from silvasonic.core.database.models.base import Base
+        from silvasonic.core.database.models.environment import EnvironmentObservation
+
+        assert EnvironmentObservation.__tablename__ == "environment_observations"
+        ddl = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'environment_observations'"
+        ).fetchone()[0]
+        assert "STRICT, WITHOUT ROWID" in ddl
+        table = Base.metadata.tables["environment_observations"]
+        assert table.dialect_options["sqlite"]["with_rowid"] is False
+
+        unused = connection.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'ix_environment_sources_kind'"
+        ).fetchone()
+        assert unused is None
+
+        latest_plan = " ".join(
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT observed_at, value, quality FROM environment_observations "
+                "WHERE series_id = 'ser1' ORDER BY observed_at DESC LIMIT 1"
+            )
+        )
+        assert "SEARCH environment_observations USING PRIMARY KEY" in latest_plan
+        assert "TEMP B-TREE" not in latest_plan
+
+        range_plan = " ".join(
+            row[3]
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT observed_at, value, quality FROM environment_observations "
+                "WHERE series_id = 'ser1' AND observed_at >= 100 AND observed_at < 200 "
+                "ORDER BY observed_at ASC"
+            )
+        )
+        assert "SEARCH environment_observations USING PRIMARY KEY" in range_plan
+        assert "TEMP B-TREE" not in range_plan
 
     def test_every_table_is_strict(self, connection: sqlite3.Connection) -> None:
         """SQLite rejects a value of the wrong type in every table."""
