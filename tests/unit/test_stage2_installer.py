@@ -996,6 +996,62 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert not pyc_files, f"B4: installer wrote .pyc into release dir: {pyc_files}"
         assert not pycache_dirs, f"B4: installer created __pycache__ in release dir: {pycache_dirs}"
 
+    def test_rv1_l1_b4_venv_import_check_prevents_pyc_without_env_var(self, tmp_path: Path) -> None:
+        """RV1 L1/B4: -B alone prevents .pyc creation even when PYTHONDONTWRITEBYTECODE is unset."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        # Strip PYTHONDONTWRITEBYTECODE inside fake runuser so only -B can prevent .pyc writes.
+        runuser_path = bin_dir / "runuser"
+        runuser_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"log_file = Path({str(log_file)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log_file.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool': 'runuser', 'args': args}) + '\\n')\n"
+            "if '--' not in args:\n"
+            "    sys.exit(2)\n"
+            "cmd = args[args.index('--') + 1 :]\n"
+            "env = dict(os.environ)\n"
+            "env.pop('PYTHONDONTWRITEBYTECODE', None)\n"
+            "proc = subprocess.run(cmd, env=env, check=False)\n"
+            "sys.exit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        runuser_path.chmod(0o755)
+        _init_station_env(bin_dir, root)
+
+        tb, rel_id = _build_stage2_tarball(tmp_path / "tb", stage=2, commit="e" * 40)
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 0, out
+        venv_calls = [
+            c["args"]
+            for c in _read_calls(log_file)
+            if c["tool"] == "runuser" and any("venv/bin/python" in a for a in c["args"])
+        ]
+        assert venv_calls and "-B" in venv_calls[0], venv_calls
+
+        rel_dir = root / "opt" / "silvasonic" / "releases" / rel_id
+        assert list(rel_dir.rglob("*.pyc")) == []
+        assert [p for p in rel_dir.rglob("__pycache__") if p.is_dir()] == []
+
+        # Control check: running the same venv python WITHOUT -B and WITHOUT the env var DOES
+        # create .pyc files in rel_dir, proving the assertion above catches a missing -B.
+        env_no_b = dict(os.environ)
+        env_no_b.pop("PYTHONDONTWRITEBYTECODE", None)
+        ctrl = subprocess.run(
+            [str(rel_dir / "venv" / "bin" / "python"), "-I", "-c", "import silvasonic.core"],
+            env=env_no_b,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ctrl.returncode == 0, ctrl.stderr
+        assert list(rel_dir.rglob("*.pyc")), "control without -B must produce .pyc bytecode"
+
     @pytest.mark.parametrize(
         ("mem_mib", "expected_birdnet", "expected_bats"),
         [
@@ -3434,7 +3490,7 @@ class TestStage2RollbackAndDataMonotonicity:
         stop_idx = sys_calls.index(["stop", "silvasonic.target"])
         assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :], sys_calls
 
-    def test_r2_f2_rollback_without_usable_backup_refuses_before_flipping_current(
+    def test_d1_rollback_without_usable_backup_flips_code_and_stops_stage2(
         self, tmp_path: Path
     ) -> None:
         """D1 (superseding R2 F2): rollback rolls back code + Recorder, stops Stage 2, exits 5."""
@@ -3509,7 +3565,7 @@ class TestStage2RollbackAndDataMonotonicity:
             for a in sys_calls[stop_idx + 1 :]
         ), sys_calls
 
-    def test_r2_f6_rollback_refuses_when_recorded_backup_missing_despite_older_backup(
+    def test_d1_f6_rollback_missing_recorded_backup_flips_code_never_restores_ancient_db(
         self, tmp_path: Path
     ) -> None:
         """D1 + F6: missing recorded backup rolls back code/Recorder, never restores ancient DB."""
