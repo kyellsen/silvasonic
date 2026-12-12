@@ -572,15 +572,34 @@ state_file = Path({str(systemctl_state)!r})
 args = sys.argv[1:]
 is_user = "--user" in args
 clean_args = [a for a in args if a != "--user"]
+state = json.loads(state_file.read_text(encoding="utf-8"))
+root = Path(state["root"])
+cur_link = root / "opt" / "silvasonic" / "current"
+managed_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+pending_marker = None
+if managed_path.is_file():
+    try:
+        pending_marker = json.loads(managed_path.read_text(encoding="utf-8")).get(
+            "stage2_start_pending"
+        )
+    except Exception:
+        pending_marker = None
 with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{
         "tool": "systemctl",
         "args": args,
         "xdg": os.environ.get("XDG_RUNTIME_DIR"),
         "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+        "has_encryption_key": (
+            root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+        ).is_file(),
+        "has_gateway_env": (root / "etc" / "silvasonic" / "gateway.env").is_file(),
+        "new_data_exists": (
+            root / "var" / "lib" / "silvasonic" / "database" / "silvasonic.db"
+        ).is_file(),
+        "stage2_start_pending": pending_marker,
+        "current_release": cur_link.resolve().name if cur_link.exists() else None,
     }}) + "\\n")
-
-state = json.loads(state_file.read_text(encoding="utf-8"))
 cmd_key = " ".join(args)
 if cmd_key in state.get("fail_once_cmds", {{}}):
     rc, msg = state["fail_once_cmds"].pop(cmd_key)
@@ -1702,5 +1721,343 @@ class TestMigrateCheck:
                 "station_user_and_audio_group",
             }.issubset(names)
             assert _tree_digest(fx.root) == before
+        finally:
+            fx.close()
+
+
+def _forward_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
+    return [
+        "--root",
+        str(fx.root),
+        "--old-repo",
+        fx.old_repo_host,
+        "forward",
+        "--tarball",
+        str(fx.stage2_tarball),
+        "--check-timeout",
+        "5",
+        *extra,
+    ]
+
+
+def _snapshot_tree_files(base: Path) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    for p in sorted(base.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            out[p.relative_to(base).as_posix()] = p.read_bytes()
+    return out
+
+
+@pytest.mark.unit
+class TestMigrateForwardAndFleet:
+    """R2 & R3: ``forward`` happy path against real ``install.py``, users, and fleet modes."""
+
+    def test_forward_happy_path_order_runuser_files_and_marker(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            before_data_files = _snapshot_tree_files(fx.old_data_dir)
+            code, out, _stderr = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+            assert out["ok"] is True
+            assert out["command"] == "forward"
+            assert out["dry_run"] is False
+            assert out["recording"] is True
+            assert out["failed_step"] is None
+            assert isinstance(out["recording_gap_s"], (int, float))
+            assert out["recording_gap_s"] >= 0.0
+            assert len(out["completed_steps"]) == 13
+            assert out["completed_steps"][-1] == "verify_stage2"
+
+            calls = _read_calls(fx.log_file)
+
+            # Every systemctl --user and podman call went through runuser with XDG/DBUS env.
+            expected_xdg = f"/run/user/{fx.container_uid}"
+            expected_dbus = f"unix:path=/run/user/{fx.container_uid}/bus"
+            user_sc_calls = [c for c in calls if c["tool"] == "systemctl" and "--user" in c["args"]]
+            podman_calls = [c for c in calls if c["tool"] == "podman"]
+            assert user_sc_calls, calls
+            assert podman_calls, calls
+            for c in [*user_sc_calls, *podman_calls]:
+                assert c["xdg"] == expected_xdg, c
+                assert c["dbus"] == expected_dbus, c
+            runuser_calls = [c for c in calls if c["tool"] == "runuser"]
+            assert any(
+                a[:2] == ["-u", fx.container_user]
+                and "systemctl" in a
+                and "--user" in a
+                and "disable" in a
+                for a in (c["args"] for c in runuser_calls)
+            )
+            assert any(
+                a[:2] == ["-u", fx.container_user] and "podman" in a and "stop" in a
+                for a in (c["args"] for c in runuser_calls)
+            )
+            # SQLite snapshot (VACUUM INTO) ran through runuser.
+            assert any(
+                a[:2] == ["-u", fx.container_user] and any("VACUUM INTO" in tok for tok in a)
+                for a in (c["args"] for c in runuser_calls)
+            )
+
+            # Exact ordering from call log:
+            # 1. containers stopped before VACUUM INTO snapshot
+            idx_disable = next(
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "systemctl" and "--user" in c["args"] and "disable" in c["args"]
+            )
+            idx_podman_stop = next(
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "podman" and c["args"][:1] == ["stop"]
+            )
+            idx_vacuum = next(
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "runuser" and any("VACUUM INTO" in tok for tok in c["args"])
+            )
+            assert idx_disable < idx_podman_stop < idx_vacuum
+
+            # 2. credentials written BEFORE Recorder stop, and Recorder stop BEFORE rename.
+            idx_rec_stop = next(
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "systemctl" and c["args"] == ["stop", _TEST_RECORDER_UNIT]
+            )
+            rec_stop_entry = calls[idx_rec_stop]
+            assert rec_stop_entry["has_encryption_key"] is True
+            assert rec_stop_entry["has_gateway_env"] is True
+            assert rec_stop_entry["new_data_exists"] is False
+            assert idx_vacuum < idx_rec_stop
+
+            # 3. First install (--no-start-target --containers-stopped) ran BEFORE Recorder start,
+            #    setting stage2_start_pending=True and switching current to Stage 2.
+            idx_rec_start = next(
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "systemctl" and c["args"] == ["start", _TEST_RECORDER_UNIT]
+            )
+            rec_start_entry = calls[idx_rec_start]
+            assert idx_rec_stop < idx_rec_start
+            assert rec_start_entry["new_data_exists"] is True
+            assert rec_start_entry["current_release"] == fx.stage2_release
+            assert rec_start_entry["stage2_start_pending"] is True
+
+            # 4. Recorder start BEFORE second install's silvasonic.target restart.
+            idx_target_restart = next(
+                i
+                for i, c in enumerate(calls)
+                if c["tool"] == "systemctl" and c["args"] == ["restart", "silvasonic.target"]
+            )
+            assert idx_rec_start < idx_target_restart
+
+            # useradd created silvasonic system user.
+            useradd_calls = [c["args"] for c in calls if c["tool"] == "useradd"]
+            assert len(useradd_calls) == 1
+            assert "--system" in useradd_calls[0]
+            assert "--no-create-home" in useradd_calls[0]
+            assert "/var/lib/silvasonic" in useradd_calls[0]
+            assert useradd_calls[0][-1] == "silvasonic"
+
+            # Data tree at /var/lib/silvasonic holds every pre-existing file byte-identical.
+            new_data_dir = fx.root / "var" / "lib" / "silvasonic"
+            assert new_data_dir.is_dir()
+            assert not fx.old_data_dir.exists()
+            for rel, content in before_data_files.items():
+                assert (new_data_dir / rel).read_bytes() == content, rel
+
+            # Encryption key equals unwrapped value; installer generated no other.
+            enc_file = fx.root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+            assert enc_file.read_text(encoding="utf-8") == _TEST_ENCRYPTION_KEY
+            assert (enc_file.stat().st_mode & 0o777) == 0o600
+            assert (enc_file.parent.stat().st_mode & 0o777) == 0o700
+
+            # gateway.env holds unwrapped hash without quotes and no Stage 1 port 8080.
+            gw_file = fx.root / "etc" / "silvasonic" / "gateway.env"
+            gw_text = gw_file.read_text(encoding="utf-8")
+            assert (gw_file.stat().st_mode & 0o777) == 0o600
+            assert f"SILVASONIC_GATEWAY_PASSWORD_HASH={_TEST_GATEWAY_HASH}\n" in gw_text
+            assert "'" not in gw_text and '"' not in gw_text
+            assert "SILVASONIC_GATEWAY_ADDRESS" not in gw_text
+            assert "8080" not in gw_text
+
+            # station.env holds allowlisted keys unquoted and none of the excluded keys.
+            st_env_file = fx.root / "etc" / "silvasonic" / "station.env"
+            st_env_text = st_env_file.read_text(encoding="utf-8")
+            assert (st_env_file.stat().st_mode & 0o777) == 0o640
+            assert "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n" in st_env_text
+            assert "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n" in st_env_text
+            assert "SILVASONIC_API_WRITES_ENABLED=true\n" in st_env_text
+            assert "SILVASONIC_ARCHIVE_BUDGET_BYTES=1250000000000\n" in st_env_text
+            assert "SILVASONIC_ARCHIVE_BUDGET_START=2027-01-01\n" in st_env_text
+            assert "SILVASONIC_ARCHIVE_BUDGET_END=2027-03-31\n" in st_env_text
+            for forbidden in (
+                "SILVASONIC_REDIS_",
+                "SILVASONIC_HW_PRIMARY_PROFILE",
+                "SILVASONIC_HW_SECONDARY_PROFILE",
+                "SILVASONIC_GATEWAY_",
+                "SILVASONIC_FLEET_",
+                "SILVASONIC_ENCRYPTION_KEY",
+                "SILVASONIC_CLOUD_REMOTE_",
+            ):
+                assert forbidden not in st_env_text, forbidden
+
+            # Both leftovers moved into state directory.
+            state_dir = fx.root / "etc" / "silvasonic" / "stage2-migration"
+            assert (state_dir.stat().st_mode & 0o777) == 0o700
+            assert not (fx.root / _LEFTOVER_JOURNALD_REL).exists()
+            assert not (fx.root / _LEFTOVER_NETHELPER_DROPIN_REL).exists()
+            leftover_backups = list((state_dir / "leftovers").iterdir())
+            assert len(leftover_backups) == 2
+
+            # Installer pending marker is cleared.
+            managed = json.loads(
+                (fx.root / "opt" / "silvasonic" / "managed-host-files.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert managed.get("stage2_start_pending") is False
+
+            # state.json is 0600 and completed; snapshot exists beside old_data.
+            state_file = state_dir / "state.json"
+            assert (state_file.stat().st_mode & 0o777) == 0o600
+            state_doc = json.loads(state_file.read_text(encoding="utf-8"))
+            assert state_doc["status"] == "completed"
+            snap_path = Path(state_doc["snapshot_path"])
+            assert snap_path.is_file()
+            assert snap_path.parent == fx.old_data_dir.parent
+
+            # R3 no-fleet check: neither fleet.env nor fleet-token exists.
+            assert not (fx.root / "etc" / "silvasonic" / "fleet.env").exists()
+            assert not (fx.root / "etc" / "silvasonic" / "credentials" / "fleet-token").exists()
+        finally:
+            fx.close()
+
+    def test_forward_when_login_user_already_is_station_user(self, tmp_path: Path) -> None:
+        fx = _setup_stage1_station(tmp_path)
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx, "--station-user", fx.container_user))
+            assert code == 0, out
+            calls = _read_calls(fx.log_file)
+            assert not any(c["tool"] == "useradd" for c in calls)
+            state_doc = json.loads(
+                (fx.root / "etc" / "silvasonic" / "stage2-migration" / "state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert state_doc["created_station_user"] is False
+            assert state_doc["ownership_changed"] is False
+        finally:
+            fx.close()
+
+    def test_forward_preserves_existing_target_network_helper_and_reenables_unit(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            network_helper_enabled=True,
+            network_helper_active=True,
+            pre_existing_target_network_helper=True,
+        )
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx, "--gateway-address", ":8443"))
+            assert code == 0, out
+            nh_dir = fx.root / "var" / "lib" / "silvasonic" / "network-helper"
+            assert (nh_dir / "last_trial.json").read_text(encoding="utf-8") == '{"trial": 1}\n'
+            assert (nh_dir.stat().st_mode & 0o777) == 0o700
+
+            gw_text = (fx.root / "etc" / "silvasonic" / "gateway.env").read_text(encoding="utf-8")
+            assert "SILVASONIC_GATEWAY_ADDRESS=:8443\n" in gw_text
+
+            calls = _read_calls(fx.log_file)
+            assert any(
+                c["tool"] == "systemctl"
+                and c["args"] == ["reenable", "silvasonic-network-helper.service"]
+                for c in calls
+            )
+            assert any(
+                c["tool"] == "systemctl"
+                and c["args"] == ["restart", "silvasonic-network-helper.service"]
+                for c in calls
+            )
+        finally:
+            fx.close()
+
+    def test_forward_with_fleet_writes_fleet_env_and_token_with_strict_modes(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(
+            tmp_path,
+            extra_env_lines=[
+                'SILVASONIC_FLEET_URL="https://fleet.example.invalid"',
+                f"SILVASONIC_FLEET_TOKEN='{_TEST_FLEET_TOKEN}'",
+                "SILVASONIC_FLEET_REPORT_INTERVAL_S=120",
+                "SILVASONIC_FLEET_ALLOW_HTTP=false",
+            ],
+        )
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 0, out
+
+            fleet_env = fx.root / "etc" / "silvasonic" / "fleet.env"
+            fleet_token = fx.root / "etc" / "silvasonic" / "credentials" / "fleet-token"
+            assert fleet_env.is_file()
+            assert fleet_token.is_file()
+            assert (fleet_env.stat().st_mode & 0o777) == 0o640
+            assert (fleet_token.stat().st_mode & 0o777) == 0o600
+
+            env_text = fleet_env.read_text(encoding="utf-8")
+            assert "SILVASONIC_FLEET_URL=https://fleet.example.invalid\n" in env_text
+            assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=120\n" in env_text
+            assert "SILVASONIC_FLEET_ALLOW_HTTP=false\n" in env_text
+            assert _TEST_FLEET_TOKEN not in env_text
+            assert fleet_token.read_text(encoding="utf-8") == _TEST_FLEET_TOKEN
+
+            # Token appears in NO other file under etc/ or opt/.
+            for root_sub in (fx.root / "etc", fx.root / "opt"):
+                for p in root_sub.rglob("*"):
+                    if not p.is_file() or p.is_symlink() or p == fleet_token:
+                        continue
+                    assert _TEST_FLEET_TOKEN not in p.read_text(
+                        encoding="utf-8", errors="replace"
+                    ), p
+        finally:
+            fx.close()
+
+    def test_step13_fails_without_rollback_when_controller_never_reconciles(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, controller_reconcile_mode="never_reconcile")
+        try:
+            code, out, _ = fx.run_migrate(
+                [
+                    "--root",
+                    str(fx.root),
+                    "--old-repo",
+                    fx.old_repo_host,
+                    "forward",
+                    "--tarball",
+                    str(fx.stage2_tarball),
+                    "--check-timeout",
+                    "0.5",
+                ]
+            )
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "verify_stage2"
+            assert out["recording"] is True
+            assert (fx.root / "var" / "lib" / "silvasonic").is_dir()
+        finally:
+            fx.close()
+
+    def test_step13_fails_without_rollback_when_recorder_config_missing_after_reconcile(
+        self, tmp_path: Path
+    ) -> None:
+        fx = _setup_stage1_station(tmp_path, controller_reconcile_mode="delete_config")
+        try:
+            code, out, _ = fx.run_migrate(_forward_argv(fx))
+            assert code == 1, out
+            assert out["ok"] is False
+            assert out["failed_step"] == "verify_stage2"
+            assert out["recording"] is True
         finally:
             fx.close()
