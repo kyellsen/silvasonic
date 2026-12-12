@@ -5720,6 +5720,23 @@ def _execute_rollback(
         actions=actions,
     )
 
+    # F2: preserve base Stage 1 exit code (1) and JSON error payload when a pure
+    # Stage 1 -> Stage 1 rollback fails its own Recorder verification (steps c/d are no-ops).
+    pure_stage1_rollback = (
+        not cur_is_stage2 and not prev_is_stage2 and not managed_has_target and not needs_db_check
+    )
+    if pure_stage1_rollback and recorder_failure is not None:
+        unit_name, reason = recorder_failure
+        raise InstallerError(
+            EXIT_ERROR,
+            f"rollback verification failed for {unit_name}: {reason}",
+            extra={
+                "failed_unit": unit_name,
+                "failed_check": reason,
+                "restarted_units": restarted,
+            },
+        )
+
     # (c) Plan and execute database restore (D1, D4, D5). If restore fails or --keep-database
     # kept a newer schema, keep Stage 2 services stopped so old code never runs on a newer schema.
     db_rollback: dict[str, Any] = {"performed": False}
@@ -6691,6 +6708,13 @@ def _cmd_install_unlocked(
                 )
                 rolled_back = True
             except Exception as rb_exc:
+                if (
+                    not is_stage2
+                    and isinstance(rb_exc, InstallerError)
+                    and rb_exc.code == EXIT_ERROR
+                ):
+                    # F2: preserve base Stage 1 exit code 1 when rollback's own check fails.
+                    raise
                 rolled_back = _read_symlink_release(root, _CURRENT_REL) == current_before
                 rollback_err_parts.append(str(rb_exc))
             if rollback_info is not None:
