@@ -147,7 +147,7 @@ test("statistics sends the chosen analyzer to summary, stats and species and sho
   await initial;
   await expect(page.getByTestId("statistics-detections")).toContainText("142");
   await expect(page.getByTestId("statistics-species")).toContainText("12");
-  await expect(page.getByTestId("statistics-species")).toContainText("New species: 3");
+  await expect(page.getByTestId("statistics-species")).toContainText("New: 3");
 
   const picker = page.getByTestId("filter-analyzer");
   await expect(picker).toBeVisible();
@@ -160,7 +160,7 @@ test("statistics sends the chosen analyzer to summary, stats and species and sho
   await expect(page.getByTestId("statistics-detections")).toContainText("19");
   await expect(page.getByTestId("statistics-detections")).not.toContainText("142");
   await expect(page.getByTestId("statistics-species")).toContainText("2");
-  await expect(page.getByTestId("statistics-species")).toContainText("New species: 1");
+  await expect(page.getByTestId("statistics-species")).toContainText("New: 1");
 
   // Reload reproduces the filter from URL state and keeps the narrowed summary figures.
   const reloaded = waitAll(page, paths, "bats");
@@ -209,7 +209,7 @@ test("overview sends the chosen analyzer to summary, stats, detections and speci
   await expect(page.getByTestId("tile-detections")).toContainText("123");
   await expect(page.getByTestId("tile-detections")).not.toContainText("142");
   await expect(page.getByTestId("tile-species")).toContainText("10");
-  await expect(page.getByTestId("tile-species")).toContainText("New species: 2");
+  await expect(page.getByTestId("tile-species")).toContainText("New: 2");
   await expect(page.getByTestId("tile-recorded")).toContainText("48");
 
   const cleared = waitAll(page, paths, null);
