@@ -394,6 +394,8 @@ class ReconciliationCore:
         self._missing_microphones: dict[str, float] = {}
         # USB-Audio cards the last scan could not identify (logged on change)
         self._unknown_cards: list[int] = []
+        # USB-Audio cards refused by INSTANCE_ID_PATTERN: card index -> reason
+        self._refused_cards: dict[int, str] = {}
         # Why the card list could not be read in the last cycle, or None
         # (logged on change; no Recorder is stopped while it is set)
         self._scan_error: str | None = None
@@ -478,10 +480,16 @@ class ReconciliationCore:
                 False,
                 f"card list unreadable, no Recorder stopped: {self._scan_error}",
             )
-        elif self._unknown_cards:
-            healthy, details = False, f"cards not identified: {self._unknown_cards}"
         else:
-            healthy, details = True, "ok"
+            issues: list[str] = []
+            if self._unknown_cards:
+                issues.append(f"cards not identified: {self._unknown_cards}")
+            for card_idx, reason in sorted(self._refused_cards.items()):
+                issues.append(f"card {card_idx} refused: {reason}")
+            if issues:
+                healthy, details = False, "; ".join(issues)
+            else:
+                healthy, details = True, "ok"
         self._health.update_status("device_scan", healthy, details, required=False)
 
     def _log_scan_change(self) -> bool:
@@ -668,6 +676,7 @@ class ReconciliationCore:
 
         scan = await self._to_thread(self._scanner.scan)
         devices = scan.devices
+        scan_health_changed = False
         if scan.unknown_cards != self._unknown_cards:
             self._unknown_cards = list(scan.unknown_cards)
             logged = self._log_scan_change()
@@ -680,15 +689,25 @@ class ReconciliationCore:
                 )
             elif logged:
                 log.info("reconciler.cards_known_again", changes=self._scan_changes)
+            scan_health_changed = True
+
+        new_refused = {
+            idx: scan.refused_reasons.get(idx, "invalid identity") for idx in scan.refused_cards
+        }
+        if new_refused != self._refused_cards:
+            self._refused_cards = new_refused
+            scan_health_changed = True
+
+        if scan_health_changed:
             self._report_scan()
 
         async with self._get_session() as session:
             await self._upsert_detected_devices(devices, session)
             if not scan.unknown_cards:
-                await self._mark_disconnected_microphones(
-                    {d.stable_device_id for d in devices},
-                    session,
+                present_ids = {d.stable_device_id for d in devices} | set(
+                    scan.refused_device_ids.values()
                 )
+                await self._mark_disconnected_microphones(present_ids, session)
             await session.commit()
 
         return len(devices)

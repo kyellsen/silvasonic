@@ -47,6 +47,23 @@ def _describe_instance_id_rejection(candidate: str) -> tuple[str, str | None]:
     return "candidate_not_in_instance_id_pattern", None
 
 
+def _format_refusal_reason(
+    reason: str,
+    offending_char: str | None,
+    *,
+    has_serial: bool,
+) -> str:
+    """Format a human-readable refusal reason for ``device_scan`` health details."""
+    target = "serial" if has_serial else "device id"
+    if reason == "invalid_character" and offending_char is not None:
+        return f"invalid character {offending_char!r} in {target}"
+    if reason == "invalid_leading_char" and offending_char is not None:
+        return f"invalid leading character {offending_char!r} in {target}"
+    if reason == "exceeds_max_length":
+        return f"device id exceeds {_MAX_INSTANCE_ID_LEN} characters"
+    return reason
+
+
 # ---------------------------------------------------------------------------
 # DeviceInfo — internal model (not a DB model)
 # ---------------------------------------------------------------------------
@@ -248,8 +265,11 @@ class ScanResult:
     errors: dict[int, str] = field(default_factory=dict)
     #: ALSA indexes of USB-Audio cards refused because their derived id fails INSTANCE_ID_PATTERN.
     refused_cards: list[int] = field(default_factory=list)
-    #: Why each of ``refused_cards`` was refused, by ALSA index.
+    #: Human-readable reason each of ``refused_cards`` was refused, by ALSA index.
     refused_reasons: dict[int, str] = field(default_factory=dict)
+    #: Derived candidate ``hardware_id`` of each refused card, by ALSA index (so
+    #: an existing DB row for a plugged-in refused card is not marked disconnected).
+    refused_device_ids: dict[int, str] = field(default_factory=dict)
 
 
 class DeviceScanner:
@@ -326,9 +346,10 @@ class DeviceScanner:
             except ValueError:
                 reason, offending_char = _describe_instance_id_rejection(candidate)
                 result.refused_cards.append(index)
-                result.refused_reasons[index] = (
-                    f"{reason}: {offending_char!r}" if offending_char is not None else reason
+                result.refused_reasons[index] = _format_refusal_reason(
+                    reason, offending_char, has_serial=bool(usb.serial)
                 )
+                result.refused_device_ids[index] = candidate
                 current_refused[index] = candidate
                 if self._refused_cards.get(index) != candidate:
                     log_fields: dict[str, object] = {
