@@ -18,6 +18,7 @@
 # or station IP). Override via SILVASONIC_GATEWAY_ADDRESS in gateway.env.
 {$SILVASONIC_GATEWAY_ADDRESS::80} {
     # Per-installation login from /etc/silvasonic/gateway.env.
+    # Requires Caddy >= 2.8.0 (`basic_auth` replaced `basicauth` in Caddy 2.8.0).
     basic_auth /* {
         {$SILVASONIC_GATEWAY_USER:admin} {$SILVASONIC_GATEWAY_PASSWORD_HASH}
     }
