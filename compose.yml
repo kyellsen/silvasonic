@@ -306,7 +306,7 @@ services:
       SILVASONIC_API_RECORDINGS_PATH: /data/recorder
       SILVASONIC_API_STORAGE_PATH: /data/recorder
       SILVASONIC_RUNTIME_PATH: /run/silvasonic
-      SILVASONIC_NETWORK_HELPER_SOCKET: /run/silvasonic/network-helper/network-helper.sock
+      SILVASONIC_NETWORK_HELPER_SOCKET: /run/silvasonic-network-helper/network-helper.sock
     ports:
       - "${SILVASONIC_INTERNAL_BIND_ADDRESS:-127.0.0.1}:${SILVASONIC_API_PORT:-8000}:8000"
     volumes:
@@ -325,6 +325,11 @@ services:
       # /station/status and /modules; its own subdirectory read-write.
       - ${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:ro,z
       - ${SILVASONIC_RUNTIME_PATH}/api:/run/silvasonic/api:z
+      # Network helper socket directory: separate root-owned top-level
+      # /run/silvasonic-network-helper on stations (ADR-0048); scripts/compose.py
+      # points SILVASONIC_NETWORK_HELPER_DIR at an empty per-user directory on
+      # dev machines where tmpfiles.d has not created it.
+      - ${SILVASONIC_NETWORK_HELPER_DIR:-/run/silvasonic-network-helper}:/run/silvasonic-network-helper:ro,z
     depends_on:
       database-migrate:
         condition: service_completed_successfully

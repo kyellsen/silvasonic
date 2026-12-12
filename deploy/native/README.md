@@ -13,7 +13,7 @@
 | `systemd/silvasonic-recorder@.service` | Hardened, network-isolated systemd template unit for native audio capture using raw `%i`, `Type=notify`, narrowed `WatchdogSec=60s`, `ExecStopPost=` (`record-stop`), and ADR-0020 QoS limits. | Final (Stage 1 drop-in overrides `User=`, `Group=`, `ReadWritePaths=`, `ProtectHome=`) |
 | `systemd/silvasonic-capture.slice` | Capture cgroup slice (`CPUWeight=1000`, `IOWeight=1000`) holding `silvasonic-recorder@.service` instances inside `silvasonic.slice`. | Transitional (Stage 2 revisits slice layout after container exit) |
 | `systemd/silvasonic.slice` | Top-level parent slice under `-.slice` (`CPUWeight=1000`, `IOWeight=1000`) so `silvasonic-capture.slice` competes directly with `user.slice` and `system.slice`. | Transitional (Stage 2 revisits slice weights once all services leave `user.slice`) |
-| `tmpfiles/silvasonic.conf` | Creates `/run/silvasonic` (`0755 silvasonic:silvasonic`) and `/run/silvasonic/network-helper` (`0750 root:silvasonic`) without `RuntimeDirectory=` so stopping any unit never deletes sibling status files or sockets. | Final (Stage 1 installer substitutes station user/group while keeping `root` on `network-helper`) |
+| `tmpfiles/silvasonic.conf` | Creates `/run/silvasonic` (`0755 silvasonic:silvasonic`) and `/run/silvasonic-network-helper` (`0750 root:silvasonic`) without `RuntimeDirectory=` so `/run/silvasonic` keeps one owner and stopping any unit never deletes sibling status files or sockets. | Final (Stage 1 installer substitutes station user/group while keeping `root` on `/run/silvasonic-network-helper`) |
 
 ### `silvasonic-recorder@.service`
 
