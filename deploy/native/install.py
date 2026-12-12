@@ -1582,6 +1582,7 @@ def _verify_unpacked_venv_imports(release_dir: Path, owner: OwnerInfo) -> None:
             "--",
             str(venv_python),
             "-B",
+            "-P",
             "-c",
             _STAGE2_IMPORT_CHECK_STMT,
         ],
@@ -1813,19 +1814,6 @@ def _check_existing_model(data_root_dir: Path, asset: _ModelAsset) -> bool:
             return digest.hexdigest() == asset.sha256
     finally:
         os.close(dir_fd)
-
-
-def _file_size_and_sha256(path: Path) -> tuple[int, str]:
-    digest = hashlib.sha256()
-    total = 0
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_MODEL_CHUNK_BYTES)
-            if not chunk:
-                break
-            digest.update(chunk)
-            total += len(chunk)
-    return total, digest.hexdigest()
 
 
 def _archive_filename(archive_url: str) -> str:
@@ -3275,6 +3263,15 @@ def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = No
         _run_tool(["udevadm", "control", "--reload"], check=False)
         if journald_removed:
             _run_tool(["systemctl", "restart", "systemd-journald"], check=False)
+    caddy_touched = any(_is_caddy_host_rel(rel) for rel in removed) or any(
+        _is_caddy_host_rel(rel) for rel in restored
+    )
+    _reconcile_caddy_after_removal(
+        caddy_touched=caddy_touched,
+        caddyfile_restored="etc/caddy/Caddyfile" in restored,
+        dry_run=False,
+        actions=actions,
+    )
     return removed
 
 
@@ -4041,6 +4038,7 @@ def _run_pre_switch_db_migration(
             "--",
             str(venv_python),
             "-B",
+            "-P",
             "-m",
             "silvasonic.core.database.migrate",
             "--database",
@@ -4901,6 +4899,7 @@ def _cmd_install_unlocked(
         return dry_res
 
     apply_changes_live: dict[str, Any] = {}
+    stage2_restart_attempted = False
     try:
         apply_host_files(
             root,
@@ -4937,25 +4936,26 @@ def _cmd_install_unlocked(
             restart_caddy = bool(
                 apply_changes_live.get("caddy_changed", False)
             ) or _web_bundle_changed(root, current_before, manifest)
+            stage2_restart_attempted = True
             _restart_stage2_services(
                 restart_caddy=restart_caddy,
                 dry_run=False,
                 actions=actions,
             )
         active_units = _list_active_recorder_units()
-    except InstallerError as exc:
+    except Exception as exc:
         rolled_back = False
         rollback_error: str | None = None
         if current_before is not None and current_before != release_id:
             actions.append(f"rollback current -> releases/{current_before}")
-            _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}", root=root)
-            if previous_before is not None and previous_before != current_before:
-                _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}", root=root)
-            else:
-                prev_link = root / _PREVIOUS_REL
-                if prev_link.exists() or prev_link.is_symlink():
-                    prev_link.unlink()
             try:
+                _atomic_symlink(root / _CURRENT_REL, f"releases/{current_before}", root=root)
+                if previous_before is not None and previous_before != current_before:
+                    _atomic_symlink(root / _PREVIOUS_REL, f"releases/{previous_before}", root=root)
+                else:
+                    prev_link = root / _PREVIOUS_REL
+                    if prev_link.exists() or prev_link.is_symlink():
+                        prev_link.unlink()
                 prev_dir = root / _RELEASES_REL / current_before
                 prev_is_stage2 = is_stage2_release_dir(prev_dir)
                 prev_mf = _read_release_manifest_dict(prev_dir)
@@ -4965,11 +4965,19 @@ def _cmd_install_unlocked(
                     actions.append("run systemctl stop silvasonic.target")
                     _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
                     target_stopped_on_err = True
-                apply_host_files(
-                    root, env, owner, dry_run=False, actions=actions, stage2=prev_is_stage2
+                rb_apply_changes: dict[str, Any] = {}
+                host_changed_rb = apply_host_files(
+                    root,
+                    env,
+                    owner,
+                    dry_run=False,
+                    actions=actions,
+                    stage2=prev_is_stage2,
+                    changes_out=rb_apply_changes,
                 )
+                db_rb_info: dict[str, Any] = {"performed": False}
                 if migration_record is not None:
-                    _maybe_rollback_database(
+                    db_rb_info = _maybe_rollback_database(
                         root,
                         env,
                         owner,
@@ -4983,34 +4991,59 @@ def _cmd_install_unlocked(
                         actions=actions,
                         migration_record=migration_record,
                     )
-                rolled_back = True
-            except InstallerError as rb_exc:
-                rollback_error = str(rb_exc)
-        elif current_before is None:
-            cur_link = root / _CURRENT_REL
-            if cur_link.exists() or cur_link.is_symlink():
-                cur_link.unlink()
-            _remove_all_managed_host_files(root, actions=actions)
-            if migration_record is not None:
-                with contextlib.suppress(InstallerError):
-                    _maybe_rollback_database(
-                        root,
-                        env,
-                        owner,
-                        cur_id=release_id,
-                        prev_id=None,
-                        prev_manifest=None,
-                        target_already_stopped=False,
-                        managed_has_target=False,
+                if prev_is_stage2 and (
+                    stage2_restart_attempted
+                    or bool(db_rb_info.get("performed", False))
+                    or host_changed_rb
+                ):
+                    restart_caddy_rb = bool(rb_apply_changes.get("caddy_changed", False)) or (
+                        prev_mf is not None and _web_bundle_changed(root, release_id, prev_mf)
+                    )
+                    _restart_stage2_services(
+                        restart_caddy=restart_caddy_rb,
                         dry_run=False,
                         actions=actions,
-                        migration_record=migration_record,
                     )
+                rolled_back = True
+            except Exception as rb_exc:
+                rollback_error = str(rb_exc)
+        elif current_before is None:
+            try:
+                if is_stage2 and stage2_restart_attempted:
+                    actions.append("run systemctl stop silvasonic.target")
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                cur_link = root / _CURRENT_REL
+                if cur_link.exists() or cur_link.is_symlink():
+                    cur_link.unlink()
+                _remove_all_managed_host_files(root, actions=actions)
+                if migration_record is not None:
+                    with contextlib.suppress(InstallerError):
+                        _maybe_rollback_database(
+                            root,
+                            env,
+                            owner,
+                            cur_id=release_id,
+                            prev_id=None,
+                            prev_manifest=None,
+                            target_already_stopped=stage2_restart_attempted,
+                            managed_has_target=False,
+                            dry_run=False,
+                            actions=actions,
+                            migration_record=migration_record,
+                        )
+            except Exception as rb_exc:
+                rollback_error = str(rb_exc)
+        err_code = exc.code if isinstance(exc, InstallerError) else EXIT_ERROR
+        err_extra = (
+            exc.extra
+            if isinstance(exc, InstallerError)
+            else {"original_error_type": type(exc).__name__}
+        )
         raise InstallerError(
-            exc.code,
+            err_code,
             str(exc),
             extra={
-                **exc.extra,
+                **err_extra,
                 "release_id": release_id,
                 "rolled_back": rolled_back,
                 **({"rollback_error": rollback_error} if rollback_error else {}),
