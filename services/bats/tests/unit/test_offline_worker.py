@@ -21,8 +21,33 @@ _FORBIDDEN_MODULES = ("httpx", "silvasonic.core.enrichment")
 _FORBIDDEN_NAMES = frozenset({"httpx", "EnrichmentTask", "wiki_enricher"})
 
 
+def _matches_forbidden(value: str) -> bool:
+    """Return True if *value* names a forbidden HTTP or enrichment module/symbol."""
+    if value in _FORBIDDEN_NAMES:
+        return True
+    return any(value == mod or value.startswith(f"{mod}.") for mod in _FORBIDDEN_MODULES)
+
+
+def _lazy_imports_value(node: ast.AST) -> ast.expr | None:
+    """Return the RHS expression when *node* assigns ``_LAZY_IMPORTS``, else ``None``."""
+    if isinstance(node, ast.AnnAssign):
+        if isinstance(node.target, ast.Name) and node.target.id == "_LAZY_IMPORTS":
+            return node.value
+        return None
+    if isinstance(node, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id == "_LAZY_IMPORTS" for t in node.targets
+    ):
+        return node.value
+    return None
+
+
 def _find_forbidden_imports(src_root: Path) -> list[str]:
-    """Return ``<file>:<symbol>`` for any HTTP or enrichment import under *src_root*."""
+    """Return ``<file>:<symbol>`` for any HTTP or enrichment import under *src_root*.
+
+    Inspects static ``import`` / ``from ... import`` statements, dynamic
+    ``importlib.import_module(...)`` / ``__import__(...)`` calls with literal
+    module names, and string constants inside ``_LAZY_IMPORTS`` tables.
+    """
     py_files = sorted(src_root.rglob("*.py"))
     assert py_files, f"No Python files found under {src_root}"
 
@@ -33,18 +58,40 @@ def _find_forbidden_imports(src_root: Path) -> list[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if any(
-                        alias.name == mod or alias.name.startswith(f"{mod}.")
-                        for mod in _FORBIDDEN_MODULES
-                    ):
+                    if _matches_forbidden(alias.name):
                         violations.append(f"{rel}:{alias.name}")
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
-                if any(module == mod or module.startswith(f"{mod}.") for mod in _FORBIDDEN_MODULES):
+                if _matches_forbidden(module):
                     violations.append(f"{rel}:{module}")
                 for alias in node.names:
                     if alias.name in _FORBIDDEN_NAMES:
                         violations.append(f"{rel}:{module}.{alias.name}")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                func_name = (
+                    func.attr
+                    if isinstance(func, ast.Attribute)
+                    else func.id
+                    if isinstance(func, ast.Name)
+                    else ""
+                )
+                if func_name in ("import_module", "__import__") and node.args:
+                    first = node.args[0]
+                    if (
+                        isinstance(first, ast.Constant)
+                        and isinstance(first.value, str)
+                        and _matches_forbidden(first.value)
+                    ):
+                        violations.append(f"{rel}:{func_name}({first.value})")
+            elif (lazy_val := _lazy_imports_value(node)) is not None:
+                for sub in ast.walk(lazy_val):
+                    if (
+                        isinstance(sub, ast.Constant)
+                        and isinstance(sub.value, str)
+                        and _matches_forbidden(sub.value)
+                    ):
+                        violations.append(f"{rel}:_LAZY_IMPORTS:{sub.value}")
     return violations
 
 
