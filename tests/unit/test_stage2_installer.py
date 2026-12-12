@@ -802,7 +802,7 @@ class TestStage2DetectionAndPreflightRefusals:
     def test_stage2_refuses_running_container_api_or_controller_before_any_change(
         self, tmp_path: Path, running_svc: str
     ) -> None:
-        """B2: fresh non-systemd api/controller status aborts even with --containers-stopped."""
+        """B2: fresh non-systemd api/controller status aborts unless --containers-stopped."""
         root, _ = _setup_station_root(tmp_path)
         bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
         _init_station_env(bin_dir, root)
@@ -828,19 +828,53 @@ class TestStage2DetectionAndPreflightRefusals:
 
         code, out = _run_installer(
             bin_dir,
-            [
-                "--root",
-                str(root),
-                "install",
-                "--skip-models",
-                "--containers-stopped",
-                str(tb),
-            ],
+            ["--root", str(root), "install", "--skip-models", str(tb)],
         )
         assert code == 3, out
         assert out["ok"] is False
         assert running_svc in out["error"].lower()
         assert _tree_digest(root) == before
+
+    def test_l3_b2_containers_stopped_allows_residual_status_json_after_recent_stop(
+        self, tmp_path: Path
+    ) -> None:
+        """L3/B2: --containers-stopped overrides residual status.json left after podman stop."""
+        root, data_dir = _setup_station_root(tmp_path)
+        _create_station_sqlite_db(data_dir / "database" / "silvasonic.db", schema_version=1)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        # heartbeat.py leaves status.json on disk when a container is stopped.
+        st_dir = root / "run" / "silvasonic" / "api"
+        st_dir.mkdir(parents=True)
+        (st_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "api",
+                    "instance_id": "api",
+                    "timestamp": time.time() - 20,
+                    "interval_s": 10.0,
+                    "health": {"status": "ok", "live": True, "components": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2, min_schema_version=None)
+
+        # Without --containers-stopped: still refused (exit 3).
+        code_no_flag, _ = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code_no_flag == 3
+
+        # With --containers-stopped: proceeds immediately without waiting 60 s.
+        code_ok, out_ok = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb)],
+        )
+        assert code_ok == 0, out_ok
+        assert out_ok["ok"] is True
 
     def test_stage1_to_stage2_upgrade_requires_containers_stopped_flag(
         self, tmp_path: Path
@@ -1388,6 +1422,42 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert marker_hash not in captured.err
         assert marker_user not in captured.out
         assert marker_user not in captured.err
+
+    def test_l2_b5_redaction_keeps_non_secret_paths_and_identifiers_intact(
+        self, tmp_path: Path
+    ) -> None:
+        """L2/B5: non-secret env values like 'silvasonic' or data paths must not mangle JSON."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        (root / "etc" / "silvasonic" / "gateway.env").write_text(
+            "SILVASONIC_GATEWAY_USER=silvasonic\n"
+            "SILVASONIC_GATEWAY_PASSWORD_HASH=$2a$14$AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef\n",
+            encoding="utf-8",
+        )
+        (root / "etc" / "silvasonic" / "fleet.env").write_text(
+            "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
+            "SILVASONIC_FLEET_TOKEN=sft_secret_fleet_token_999\n",
+            encoding="utf-8",
+        )
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 0, out
+        key_path = root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+        assert out["encryption_key_path"] == str(key_path), out["encryption_key_path"]
+        assert "<REDACTED>" not in out["encryption_key_path"]
+        assert all("<REDACTED>" not in a for a in out["actions"]), out["actions"]
+
+        # Verbatim env line and actual secrets are still scrubbed if leaked in an error.
+        inst = _load_module("silvasonic_install_l2", _INSTALL_SCRIPT)
+        scrubbed = inst._redact_secrets(
+            "leaked SILVASONIC_GATEWAY_USER=silvasonic and sft_secret_fleet_token_999",
+            root=root,
+        )
+        assert "SILVASONIC_GATEWAY_USER=silvasonic" not in scrubbed
+        assert "sft_secret_fleet_token_999" not in scrubbed
 
 
 def _make_zip_file(dest: Path, members: dict[str, bytes]) -> tuple[Path, str]:
@@ -2271,6 +2341,73 @@ class TestStage2RollbackAndDataMonotonicity:
         assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :], sys_calls
         assert sys_calls.count(["restart", rec1]) == 2
         assert ["restart", rec2] not in sys_calls
+
+    def test_l4_s11_3_pruned_backups_reported_in_json_when_install_later_rolls_back(
+        self, tmp_path: Path
+    ) -> None:
+        """L4/S11-3: pruned_backups is included in JSON error output if install later rolls back."""
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="l4-prune-rb")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        tb1, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb1),
+                ],
+            )[0]
+            == 0
+        )
+
+        old_paths: list[Path] = []
+        for idx, stamp in enumerate(
+            ("20260101T000000Z", "20260102T000000Z", "20260103T000000Z", "20260104T000000Z")
+        ):
+            bp = db_path.with_name(f"silvasonic.db.pre-migration-{stamp}")
+            shutil.copy2(db_path, bp)
+            ts = 1_700_000_000 + idx * 100
+            os.utime(bp, (ts, ts))
+            old_paths.append(bp)
+
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec1] = "wrong_version"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+
+        tb2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "0.5", str(tb2)]
+        )
+        assert code2 == 5, out2
+        assert out2["ok"] is False
+        assert out2["rolled_back"] is True
+        assert "pruned_backups" in out2, sorted(out2)
+        assert sorted(out2["pruned_backups"]) == sorted([str(old_paths[0]), str(old_paths[1])])
 
     def test_r3_explicit_rollback_after_schema_upgrade_restores_db_non_destructively(
         self, tmp_path: Path
