@@ -20,6 +20,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -844,20 +845,23 @@ while True:
         engine = create_station_engine(tmp_path / "unused.db", read_only=True)
         app = create_app(settings, engine=engine)
         try:
-            async with app.router.lifespan_context(app):
-                assert isinstance(app.state.log_hub, JournaldLogHub)
-                async with asyncio.timeout(DEADLINE_S):
-                    await app.state.log_hub.wait_available()
-                await _wait_for_condition(
-                    lambda: any(
-                        e.line.message == "lifespan-journal-line"
-                        for e in app.state.log_hub.recent()
+            # Prevent ServiceContext.setup() from enabling structlog's global
+            # cache_logger_on_first_use=True across subsequent tests in the session.
+            with patch("silvasonic.core.service_context.configure_logging"):
+                async with app.router.lifespan_context(app):
+                    assert isinstance(app.state.log_hub, JournaldLogHub)
+                    async with asyncio.timeout(DEADLINE_S):
+                        await app.state.log_hub.wait_available()
+                    await _wait_for_condition(
+                        lambda: any(
+                            e.line.message == "lifespan-journal-line"
+                            for e in app.state.log_hub.recent()
+                        )
                     )
-                )
-                resp = await get(app, "/api/v1/logs")
-                assert resp.status_code == 200
-                assert [i["message"] for i in resp.json()["items"]] == ["lifespan-journal-line"]
-                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    resp = await get(app, "/api/v1/logs")
+                    assert resp.status_code == 200
+                    assert [i["message"] for i in resp.json()["items"]] == ["lifespan-journal-line"]
+                    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
 
             # Lifespan shutdown must have terminated and reaped the journalctl child.
             _assert_pid_reaped(child_pid)
