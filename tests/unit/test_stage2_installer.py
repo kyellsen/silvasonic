@@ -2051,6 +2051,79 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert "SILVASONIC_GATEWAY_USER=data" not in proc_b.stdout
         assert "SILVASONIC_GATEWAY_USER=data" not in proc_b.stderr
 
+    def test_rv3_l1_json_boundary_covers_result_serialization_and_broken_pipe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """RV3 L1 / S11-2: outermost JSON boundary covers result redaction, dumps, and stdout."""
+        inst = _load_module("silvasonic_install_rv3_l1", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        secret_hash = "$2a$14$Rv3BoundarySecretHash0123456789ABCDEFabcdef12345"
+        (root / "etc" / "silvasonic").mkdir(parents=True, exist_ok=True)
+        (root / "etc" / "silvasonic" / "gateway.env").write_text(
+            f"SILVASONIC_GATEWAY_PASSWORD_HASH={secret_hash}\n", encoding="utf-8"
+        )
+
+        # Case A: Non-JSON-serializable value in a command's success result.
+        with monkeypatch.context() as mp:
+            mp.setattr(inst, "cmd_status", lambda _args: {"ok": True, "bad": object()})
+            capsys.readouterr()
+            rc_a = inst.main(["--root", str(root), "status"])
+            cap_a = capsys.readouterr()
+        assert rc_a == inst.EXIT_ERROR
+        out_a = json.loads(cap_a.out)
+        assert out_a["ok"] is False
+        assert out_a["exit_code"] == inst.EXIT_ERROR
+        assert out_a["command"] == "status"
+        assert out_a["error_type"] == "TypeError"
+        assert "traceback" in out_a
+        assert "TypeError" in cap_a.err
+
+        # Case B: Non-JSON-serializable value inside InstallerError.extra.
+        def _raise_bad_extra(_args: Any) -> dict[str, Any]:
+            raise inst.InstallerError(
+                inst.EXIT_PRECONDITION, "bad extra payload", extra={"bad": object()}
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst, "cmd_status", _raise_bad_extra)
+            capsys.readouterr()
+            rc_b = inst.main(["--root", str(root), "status"])
+            cap_b = capsys.readouterr()
+        assert rc_b == inst.EXIT_ERROR
+        out_b = json.loads(cap_b.out)
+        assert out_b["ok"] is False
+        assert out_b["error_type"] == "TypeError"
+
+        # Case C: Exception raised during _redact_json still produces redacted JSON and stderr.
+        def _boom_redact(_obj: Any, *, root: Path | None = None) -> Any:
+            raise RuntimeError(f"redaction failed near {secret_hash}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst, "cmd_status", lambda _args: {"ok": True})
+            mp.setattr(inst, "_redact_json", _boom_redact)
+            capsys.readouterr()
+            rc_c = inst.main(["--root", str(root), "status"])
+            cap_c = capsys.readouterr()
+        assert rc_c == inst.EXIT_ERROR
+        out_c = json.loads(cap_c.out)
+        assert out_c["ok"] is False
+        assert out_c["error_type"] == "RuntimeError"
+        assert secret_hash not in cap_c.out
+        assert secret_hash not in cap_c.err
+
+        # Case D: BrokenPipeError on stdout is caught without leaking a raw Python traceback.
+        def _broken_write(_text: str) -> int:
+            raise BrokenPipeError("broken stdout pipe")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst, "cmd_status", lambda _args: {"ok": True})
+            capsys.readouterr()
+            mp.setattr(sys.stdout, "write", _broken_write)
+            rc_d = inst.main(["--root", str(root), "status"])
+        cap_d = capsys.readouterr()
+        assert rc_d == inst.EXIT_ERROR
+        assert "BrokenPipeError" in cap_d.err
+
 
 def _make_zip_file(dest: Path, members: dict[str, bytes]) -> tuple[Path, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
