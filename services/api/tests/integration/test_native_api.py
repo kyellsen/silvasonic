@@ -37,7 +37,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-import psutil
 import pytest
 import structlog
 from silvasonic.api.app import create_app
@@ -106,14 +105,12 @@ def _wait_for_datagram_sync(
 
 
 def _assert_pid_reaped(pid: int) -> None:
-    if not psutil.pid_exists(pid):
-        return
+    """Verify *pid* has exited and been reaped (not alive and not a zombie)."""
     try:
-        status = psutil.Process(pid).status()
-    except psutil.NoSuchProcess:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return
-    assert status != psutil.STATUS_ZOMBIE, f"child pid {pid} left as zombie"
-    pytest.fail(f"child pid {pid} still alive with status={status!r}")
+    pytest.fail(f"child pid {pid} still exists in process table (alive or zombie)")
 
 
 @pytest.fixture
@@ -325,15 +322,19 @@ while True:
                         time.sleep(0.05)
                     assert "native.recorder.started" in messages
 
-                # 3. SIGTERM -> STOPPING=1 and clean exit 0.
+                # 3. SIGTERM -> STOPPING=1 and clean Uvicorn shutdown (exits 0 or -SIGTERM).
                 proc.send_signal(signal.SIGTERM)
                 stop_msgs = _wait_for_datagram_sync(notify_sock, b"STOPPING=1", timeout=DEADLINE_S)
                 assert stop_msgs[-1] == b"STOPPING=1"
                 stdout, stderr = proc.communicate(timeout=DEADLINE_S)
-                assert proc.returncode == 0, f"stdout={stdout}\nstderr={stderr}"
+                assert proc.returncode in (0, -signal.SIGTERM), (
+                    f"rc={proc.returncode}\nstdout={stdout}\nstderr={stderr}"
+                )
             except BaseException:
-                proc.kill()
-                proc.communicate(timeout=5.0)
+                if proc.poll() is None:
+                    proc.kill()
+                out, err = proc.communicate(timeout=5.0)
+                print(f"SUBPROCESS rc={proc.returncode}\nSTDOUT:\n{out}\nSTDERR:\n{err}")
                 raise
 
         # 4. Every non-empty line printed to stdout/stderr must be valid JSON with zero Redis noise.

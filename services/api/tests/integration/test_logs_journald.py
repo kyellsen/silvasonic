@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import httpx
-import psutil
 import pytest
 import yaml
 from fastapi import FastAPI
@@ -128,16 +127,12 @@ def _write_executable(path: Path, body: str) -> Path:
 
 
 def _assert_pid_reaped(pid: int) -> None:
-    """Verify *pid* is gone (not running and not a zombie)."""
-    if not psutil.pid_exists(pid):
-        return
+    """Verify *pid* has exited and been reaped (not alive and not a zombie)."""
     try:
-        proc = psutil.Process(pid)
-        status = proc.status()
-    except psutil.NoSuchProcess:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return
-    assert status != psutil.STATUS_ZOMBIE, f"child pid {pid} left as zombie"
-    pytest.fail(f"child pid {pid} still alive with status={status!r}")
+    pytest.fail(f"child pid {pid} still exists in process table (alive or zombie)")
 
 
 async def _wait_for_condition(predicate: Any, *, timeout_s: float = DEADLINE_S) -> None:
