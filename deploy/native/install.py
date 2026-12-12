@@ -43,9 +43,14 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import traceback
-from collections.abc import Iterator
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +102,15 @@ _CONTRACT_SEMVER_RE = re.compile(
 )
 _CADDY_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _MEMTOTAL_RE = re.compile(r"^MemTotal:\s*(\d+)\s*(kB|mB|MB|B)?\s*$", re.MULTILINE)
+_MODEL_PATH_SEGMENT = (
+    r"(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*"
+    r"|\.\.[A-Za-z0-9._+@-]+)"
+)
+_MODEL_RELPATH_RE = re.compile(f"^{_MODEL_PATH_SEGMENT}(?:/{_MODEL_PATH_SEGMENT})*$")
+_HTTPS_URL_RE = re.compile(r"^https://[!-~]+$")
+_MODEL_CHUNK_BYTES = 1024 * 1024
+_MODEL_DOWNLOAD_TIMEOUT_S = 120.0
 _ALLOWED_ARTIFACT_KINDS: frozenset[str] = frozenset(
     {
         "binary",
@@ -452,7 +466,7 @@ def _ensure_dir_mode(target: Path, *, mode: int = 0o755, root: Path | None = Non
 
 
 @contextlib.contextmanager
-def _acquire_install_lock(root: Path) -> Iterator[Path]:
+def _acquire_install_lock(root: Path) -> Generator[Path]:
     """Hold one exclusive non-blocking lock outside the data root for the whole run."""
     lock_path = root / _LOCK_REL
     _ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
@@ -816,6 +830,8 @@ def _read_and_verify_tarball(
         msv = manifest["min_schema_version"]
         if not isinstance(msv, int) or isinstance(msv, bool) or msv < 1:
             raise InstallerError(EXIT_VERIFICATION, f"invalid manifest min_schema_version: {msv!r}")
+    if "models" in manifest and manifest["models"] is not None:
+        _validate_manifest_models(manifest["models"])
     if is_stage2_manifest(manifest) and "venv/bin/python" not in listed:
         raise InstallerError(
             EXIT_VERIFICATION,
@@ -1294,6 +1310,615 @@ def _verify_unpacked_venv_imports(release_dir: Path, owner: OwnerInfo) -> None:
             EXIT_VERIFICATION,
             f"unpacked venv failed import check as {owner.user}: {detail}",
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ModelAsset:
+    """Validated ``release-manifest`` v1.1.0 ``ModelAsset`` entry."""
+
+    id: str
+    path: str
+    source_url: str
+    sha256: str
+    license: str
+    size_bytes: int | None = None
+    archive_url: str | None = None
+    archive_sha256: str | None = None
+    archive_member: str | None = None
+
+
+def _validate_model_relpath(raw: object, *, label: str) -> str:
+    if not isinstance(raw, str) or not (1 <= len(raw) <= 512) or not _MODEL_RELPATH_RE.match(raw):
+        raise InstallerError(EXIT_VERIFICATION, f"unsafe or invalid model {label}: {raw!r}")
+    return raw
+
+
+def _validate_model_https_url(raw: object, *, label: str) -> str:
+    if not isinstance(raw, str) or not _HTTPS_URL_RE.match(raw):
+        raise InstallerError(EXIT_VERIFICATION, f"invalid HTTPS model {label}: {raw!r}")
+    return raw
+
+
+def _validate_model_sha256(raw: object, *, label: str) -> str:
+    if not isinstance(raw, str) or not _SHA256_RE.match(raw):
+        raise InstallerError(EXIT_VERIFICATION, f"invalid SHA-256 model {label}: {raw!r}")
+    return raw
+
+
+def _parse_model_asset(entry: object) -> _ModelAsset:
+    """Validate one manifest ``models[]`` dict against ``release-manifest`` v1.1.0."""
+    if not isinstance(entry, dict):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"manifest model entry must be a JSON object, got {type(entry).__name__}",
+        )
+    asset_id = entry.get("id")
+    if not isinstance(asset_id, str) or not (1 <= len(asset_id) <= 128):
+        raise InstallerError(EXIT_VERIFICATION, f"invalid model asset id: {asset_id!r}")
+
+    rel_path = _validate_model_relpath(entry.get("path"), label=f"{asset_id}.path")
+    source_url = _validate_model_https_url(entry.get("source_url"), label=f"{asset_id}.source_url")
+    sha256 = _validate_model_sha256(entry.get("sha256"), label=f"{asset_id}.sha256")
+
+    license_id = entry.get("license")
+    if not isinstance(license_id, str) or not license_id.strip():
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid model asset license for {asset_id}: {license_id!r}"
+        )
+
+    raw_size = entry.get("size_bytes")
+    size_bytes: int | None
+    if raw_size is None:
+        size_bytes = None
+    elif isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 1:
+        size_bytes = raw_size
+    else:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"invalid model asset size_bytes for {asset_id}: {raw_size!r}"
+        )
+
+    raw_archive_url = entry.get("archive_url")
+    raw_archive_sha = entry.get("archive_sha256")
+    raw_archive_member = entry.get("archive_member")
+
+    archive_url = (
+        None
+        if raw_archive_url is None
+        else _validate_model_https_url(raw_archive_url, label=f"{asset_id}.archive_url")
+    )
+    archive_sha256 = (
+        None
+        if raw_archive_sha is None
+        else _validate_model_sha256(raw_archive_sha, label=f"{asset_id}.archive_sha256")
+    )
+    archive_member = (
+        None
+        if raw_archive_member is None
+        else _validate_model_relpath(raw_archive_member, label=f"{asset_id}.archive_member")
+    )
+
+    if (archive_url is None) != (archive_member is None):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"model asset {asset_id!r}: archive_url and archive_member must be set together",
+        )
+    if archive_sha256 is not None and archive_url is None:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"model asset {asset_id!r}: archive_sha256 requires archive_url and archive_member",
+        )
+
+    return _ModelAsset(
+        id=asset_id,
+        path=rel_path,
+        source_url=source_url,
+        sha256=sha256,
+        license=license_id,
+        size_bytes=size_bytes,
+        archive_url=archive_url,
+        archive_sha256=archive_sha256,
+        archive_member=archive_member,
+    )
+
+
+def _validate_manifest_models(raw_models: object) -> list[_ModelAsset]:
+    """Validate the full ``manifest['models']`` list and reject duplicate ids or paths."""
+    if not isinstance(raw_models, list):
+        raise InstallerError(EXIT_VERIFICATION, "manifest models field must be a list")
+    assets: list[_ModelAsset] = []
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
+    for item in raw_models:
+        asset = _parse_model_asset(item)
+        if asset.id in seen_ids:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"duplicate model asset id in manifest: {asset.id!r}"
+            )
+        if asset.path in seen_paths:
+            raise InstallerError(
+                EXIT_VERIFICATION, f"duplicate model asset path in manifest: {asset.path!r}"
+            )
+        seen_ids.add(asset.id)
+        seen_paths.add(asset.path)
+        assets.append(asset)
+    return assets
+
+
+def _open_dir_chain_nofollow(base_dir: Path, rel_parts: list[str]) -> int:
+    """Open ``base_dir / rel_parts`` strictly without following any symlink component."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        cur_fd = os.open(base_dir, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"cannot safely open directory {base_dir}: {exc}"
+        ) from exc
+
+    traversed: list[str] = []
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\x00" in part:
+                raise InstallerError(EXIT_VERIFICATION, f"invalid path component {part!r}")
+            joined = "/".join([*traversed, part])
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"refusing symlink or non-directory component '{joined}' below {base_dir}",
+                    ) from exc
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cannot open '{joined}' below {base_dir}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+            traversed.append(part)
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _check_existing_model(data_root_dir: Path, asset: _ModelAsset) -> bool:
+    """Return True iff ``<data_root>/models/<asset.path>`` is a verified regular file."""
+    parts = asset.path.split("/")
+    parent_parts, filename = parts[:-1], parts[-1]
+    try:
+        dir_fd = _open_dir_chain_nofollow(data_root_dir, ["models", *parent_parts])
+    except FileNotFoundError:
+        return False
+
+    try:
+        try:
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"refusing symlink at model target {asset.path!r}"
+                ) from exc
+            raise InstallerError(
+                EXIT_VERIFICATION, f"cannot read model target {asset.path!r}: {exc}"
+            ) from exc
+
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"model target {asset.path!r} is not a regular file"
+                )
+            if asset.size_bytes is not None and st.st_size != asset.size_bytes:
+                return False
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = handle.read(_MODEL_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+            if asset.size_bytes is not None and total != asset.size_bytes:
+                return False
+            return digest.hexdigest() == asset.sha256
+    finally:
+        os.close(dir_fd)
+
+
+def _file_size_and_sha256(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_MODEL_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+    return total, digest.hexdigest()
+
+
+def _archive_filename(archive_url: str) -> str:
+    parsed = urllib.parse.urlparse(archive_url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if not parts:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"cannot determine archive filename from {archive_url!r}"
+        )
+    name = parts[-2] if parts[-1] == "content" and len(parts) >= 2 else parts[-1]
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise InstallerError(
+            EXIT_VERIFICATION, f"unsafe archive filename {name!r} from {archive_url!r}"
+        )
+    return name
+
+
+def _find_cached_direct(cache_dir: Path | None, asset: _ModelAsset) -> Path | None:
+    if cache_dir is None:
+        return None
+    for candidate in (cache_dir / asset.path, cache_dir / Path(asset.path).name):
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _find_cached_archive(cache_dir: Path | None, archive_name: str) -> Path | None:
+    if cache_dir is None:
+        return None
+    for candidate in (cache_dir / archive_name, cache_dir / "archives" / archive_name):
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _download_https_to_file(url: str, out_fh: Any, *, timeout_s: float) -> tuple[int, str]:
+    _validate_model_https_url(url, label="download URL")
+    request = urllib.request.Request(url, headers={"User-Agent": "silvasonic-installer/2.0"})
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            while True:
+                chunk = response.read(_MODEL_CHUNK_BYTES)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+                digest.update(chunk)
+                total += len(chunk)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise InstallerError(EXIT_ERROR, f"model download failed for {url}: {exc}") from exc
+    return total, digest.hexdigest()
+
+
+def _copy_file_to_fh(src: Path, out_fh: Any) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    total = 0
+    with src.open("rb") as in_fh:
+        while True:
+            chunk = in_fh.read(_MODEL_CHUNK_BYTES)
+            if not chunk:
+                break
+            out_fh.write(chunk)
+            digest.update(chunk)
+            total += len(chunk)
+    return total, digest.hexdigest()
+
+
+def _obtain_verified_archive(
+    *,
+    archive_url: str,
+    archive_sha256: str | None,
+    cache_dir: Path | None,
+    staging_dir: Path,
+    verified_archives: dict[str, tuple[Path, str | None]],
+    timeout_s: float,
+) -> Path:
+    """Resolve and verify an archive at most once per ``archive_url``."""
+    cached_entry = verified_archives.get(archive_url)
+    if cached_entry is not None:
+        cached_path, cached_sha = cached_entry
+        if archive_sha256 is not None:
+            actual_sha = cached_sha
+            if actual_sha is None:
+                _, actual_sha = _file_size_and_sha256(cached_path)
+                verified_archives[archive_url] = (cached_path, actual_sha)
+            if actual_sha != archive_sha256:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"archive SHA-256 mismatch for {archive_url}: "
+                    f"expected {archive_sha256}, got {actual_sha}",
+                )
+        return cached_path
+
+    archive_name = _archive_filename(archive_url)
+    local_cached = _find_cached_archive(cache_dir, archive_name)
+    if local_cached is not None:
+        actual_sha: str | None = None
+        if archive_sha256 is not None:
+            _, actual_sha = _file_size_and_sha256(local_cached)
+            if actual_sha != archive_sha256:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"cached archive SHA-256 mismatch for {local_cached}: "
+                    f"expected {archive_sha256}, got {actual_sha}",
+                )
+        verified_archives[archive_url] = (local_cached, actual_sha)
+        return local_cached
+
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = staging_dir / f".dl-{hashlib.sha256(archive_url.encode()).hexdigest()[:16]}.zip"
+    try:
+        with staged_path.open("wb") as out_fh:
+            _, downloaded_sha = _download_https_to_file(archive_url, out_fh, timeout_s=timeout_s)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staged_path.unlink()
+        raise
+    if archive_sha256 is not None and downloaded_sha != archive_sha256:
+        with contextlib.suppress(OSError):
+            staged_path.unlink()
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"downloaded archive SHA-256 mismatch for {archive_url}: "
+            f"expected {archive_sha256}, got {downloaded_sha}",
+        )
+    verified_archives[archive_url] = (staged_path, downloaded_sha)
+    return staged_path
+
+
+def _verify_archive_member_info(
+    zf: zipfile.ZipFile, member_path: str, archive_label: str
+) -> zipfile.ZipInfo:
+    """Resolve an archive member strictly by exact full POSIX path (no basename fallback)."""
+    _validate_model_relpath(member_path, label="archive_member")
+    try:
+        info = zf.getinfo(member_path)
+    except KeyError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"exact archive member {member_path!r} not found in {archive_label}",
+        ) from exc
+    if info.filename != member_path or info.is_dir():
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"archive member {member_path!r} in {archive_label} is not a regular file",
+        )
+    unix_mode = info.external_attr >> 16
+    if stat.S_ISLNK(unix_mode):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"refusing symlink archive member {member_path!r} in {archive_label}",
+        )
+    return info
+
+
+def _install_verified_model_file(
+    data_root_dir: Path,
+    owner: OwnerInfo,
+    asset: _ModelAsset,
+    stream_writer: Callable[[Any], tuple[int, str]],
+) -> None:
+    """Atomically stage one verified model file below ``<data_root>/models/``."""
+    parts = asset.path.split("/")
+    parent_parts, filename = parts[:-1], parts[-1]
+    _ensure_data_root_dir_as_owner(data_root_dir, ["models", *parent_parts], owner, mode=0o755)
+    dir_fd = _open_dir_chain_nofollow(data_root_dir, ["models", *parent_parts])
+    tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    replaced = False
+    try:
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(tmp_fd, "wb") as out_fh:
+                actual_size, actual_sha = stream_writer(out_fh)
+                if asset.size_bytes is not None and actual_size != asset.size_bytes:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"model size mismatch for {asset.path}: "
+                        f"expected {asset.size_bytes} bytes, got {actual_size} bytes",
+                    )
+                if actual_sha != asset.sha256:
+                    raise InstallerError(
+                        EXIT_VERIFICATION,
+                        f"model SHA-256 mismatch for {asset.path}: "
+                        f"expected {asset.sha256}, got {actual_sha}",
+                    )
+                out_fh.flush()
+                os.fchmod(out_fh.fileno(), 0o644)
+                if os.geteuid() == 0:
+                    os.fchown(out_fh.fileno(), owner.uid, owner.gid)
+                os.fsync(out_fh.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+        os.close(dir_fd)
+
+
+def _stage_models(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    raw_models: list[dict[str, Any]],
+    *,
+    models_cache: Path | None,
+    dry_run: bool,
+    actions: list[str],
+    timeout_s: float = _MODEL_DOWNLOAD_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Verify and atomically stage all Stage 2 ML model assets (stdlib only, R2(c))."""
+    assets = _validate_manifest_models(raw_models)
+    if not assets:
+        return {"skipped_all": False, "fetched": 0, "skipped": 0, "total": 0}
+
+    data_root_dir = under_root(root, env.data_root)
+    fetched = 0
+    skipped = 0
+    planned = 0
+
+    with tempfile.TemporaryDirectory(prefix="silvasonic-models-") as staging_tmp:
+        staging_dir = Path(staging_tmp)
+        verified_archives: dict[str, tuple[Path, str | None]] = {}
+
+        for asset in assets:
+            if _check_existing_model(data_root_dir, asset):
+                skipped += 1
+                continue
+
+            if dry_run:
+                planned += 1
+                if asset.archive_url is None:
+                    actions.append(f"stage model {asset.path} from {asset.source_url}")
+                else:
+                    actions.append(
+                        f"stage model {asset.path} from {asset.archive_url} "
+                        f"({asset.archive_member})"
+                    )
+                continue
+
+            # Dispatch strictly by ``archive_url is None`` — never by URL filename suffix.
+            if asset.archive_url is None:
+                cached = _find_cached_direct(models_cache, asset)
+                if cached is not None:
+                    c_size, c_sha = _file_size_and_sha256(cached)
+                    if asset.size_bytes is not None and c_size != asset.size_bytes:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"cached model size mismatch for {asset.path}: "
+                            f"expected {asset.size_bytes} bytes, got {c_size} bytes",
+                        )
+                    if c_sha != asset.sha256:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"cached model SHA-256 mismatch for {asset.path}: "
+                            f"expected {asset.sha256}, got {c_sha}",
+                        )
+                    actions.append(f"stage model {asset.path} from cache {cached}")
+                    _install_verified_model_file(
+                        data_root_dir,
+                        owner,
+                        asset,
+                        lambda out_fh, src=cached: _copy_file_to_fh(src, out_fh),
+                    )
+                else:
+                    actions.append(f"stage model {asset.path} from {asset.source_url}")
+                    _install_verified_model_file(
+                        data_root_dir,
+                        owner,
+                        asset,
+                        lambda out_fh, url=asset.source_url: _download_https_to_file(
+                            url, out_fh, timeout_s=timeout_s
+                        ),
+                    )
+                fetched += 1
+                continue
+
+            # Archive-extracted asset: obtain & verify archive once, extract exact member path.
+            if asset.archive_member is None:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"model asset {asset.id!r}: archive_member is required with archive_url",
+                )
+            archive_path = _obtain_verified_archive(
+                archive_url=asset.archive_url,
+                archive_sha256=asset.archive_sha256,
+                cache_dir=models_cache,
+                staging_dir=staging_dir,
+                verified_archives=verified_archives,
+                timeout_s=timeout_s,
+            )
+            try:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    info = _verify_archive_member_info(zf, asset.archive_member, archive_path.name)
+
+                    def _extract_member(
+                        out_fh: Any,
+                        zip_file: zipfile.ZipFile = zf,
+                        zip_info: zipfile.ZipInfo = info,
+                    ) -> tuple[int, str]:
+                        digest = hashlib.sha256()
+                        total = 0
+                        with zip_file.open(zip_info, "r") as src_fh:
+                            while True:
+                                chunk = src_fh.read(_MODEL_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                out_fh.write(chunk)
+                                digest.update(chunk)
+                                total += len(chunk)
+                        return total, digest.hexdigest()
+
+                    actions.append(
+                        f"stage model {asset.path} from {asset.archive_url} "
+                        f"({asset.archive_member})"
+                    )
+                    _install_verified_model_file(data_root_dir, owner, asset, _extract_member)
+            except zipfile.BadZipFile as exc:
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"corrupted model archive {archive_path.name}: {exc}"
+                ) from exc
+            fetched += 1
+
+    summary: dict[str, Any] = {
+        "skipped_all": False,
+        "fetched": fetched,
+        "skipped": skipped,
+        "total": len(assets),
+    }
+    if dry_run:
+        summary["planned"] = planned
+    return summary
+
+
+def _stage_or_skip_models(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    manifest: dict[str, Any],
+    *,
+    models_cache: Path | None,
+    skip_models: bool,
+    dry_run: bool,
+    actions: list[str],
+) -> dict[str, Any]:
+    """Handle Stage 2 model staging or ``--skip-models`` consistently."""
+    raw_models = manifest.get("models")
+    model_list: list[dict[str, Any]] = raw_models if isinstance(raw_models, list) else []
+    if skip_models:
+        if model_list:
+            actions.append(f"skip {len(model_list)} manifest model asset(s) (--skip-models)")
+        return {
+            "skipped_all": True,
+            "fetched": 0,
+            "skipped": len(model_list),
+            "total": len(model_list),
+        }
+    return _stage_models(
+        root,
+        env,
+        owner,
+        model_list,
+        models_cache=models_cache,
+        dry_run=dry_run,
+        actions=actions,
+    )
 
 
 def _protect_home_for_data_root(data_root: str) -> str:
@@ -2641,7 +3266,6 @@ def _cmd_install_unlocked(
     containers_stopped: bool = False,
     actions_out: list[str] | None = None,
 ) -> dict[str, Any]:
-    _ = models_cache
     actions: list[str] = actions_out if actions_out is not None else []
 
     if preloaded is not None:
@@ -2675,6 +3299,18 @@ def _cmd_install_unlocked(
     # Convergence check: same release already at `current` and verified on disk.
     # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
     if current_before == release_id and _release_dir_matches_manifest(release_dir, manifest):
+        models_summary_conv: dict[str, Any] | None = None
+        if is_stage2:
+            models_summary_conv = _stage_or_skip_models(
+                root,
+                env,
+                owner,
+                manifest,
+                models_cache=models_cache,
+                skip_models=skip_models,
+                dry_run=dry_run,
+                actions=actions,
+            )
         apply_changes: dict[str, Any] = {}
         host_changed = apply_host_files(
             root,
@@ -2685,6 +3321,10 @@ def _cmd_install_unlocked(
             stage2=is_stage2,
             changes_out=apply_changes,
         )
+        models_changed = bool(
+            models_summary_conv
+            and (models_summary_conv.get("fetched", 0) or models_summary_conv.get("planned", 0))
+        )
         if is_stage2 and no_start_target:
             return {
                 "ok": True,
@@ -2692,10 +3332,11 @@ def _cmd_install_unlocked(
                 "dry_run": dry_run,
                 "stage": 2,
                 "release_id": release_id,
-                "changed": host_changed,
+                "changed": host_changed or models_changed,
                 "already_current": True,
                 "no_start_target": True,
                 "restarted_units": [],
+                "models": models_summary_conv,
                 "pruned_backups": pruned_backups,
                 **(
                     {"encryption_key_path": apply_changes["encryption_key_path"]}
@@ -2771,6 +3412,7 @@ def _cmd_install_unlocked(
             }
             if is_stage2:
                 res["stage"] = 2
+                res["models"] = models_summary_conv
                 res["pruned_backups"] = pruned_backups
                 if "encryption_key_path" in apply_changes:
                     res["encryption_key_path"] = apply_changes["encryption_key_path"]
@@ -2780,13 +3422,14 @@ def _cmd_install_unlocked(
             "command": "install",
             "dry_run": dry_run,
             "release_id": release_id,
-            "changed": host_changed,
+            "changed": host_changed or models_changed,
             "already_current": True,
             "restarted_units": [],
             "actions": actions,
         }
         if is_stage2:
             res_cur["stage"] = 2
+            res_cur["models"] = models_summary_conv
             res_cur["pruned_backups"] = pruned_backups
             if "encryption_key_path" in apply_changes:
                 res_cur["encryption_key_path"] = apply_changes["encryption_key_path"]
@@ -2807,6 +3450,21 @@ def _cmd_install_unlocked(
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
         if is_stage2:
             _verify_unpacked_venv_imports(release_dir, owner)
+
+    models_summary: dict[str, Any] | None = None
+    if is_stage2:
+        models_summary = _stage_or_skip_models(
+            root,
+            env,
+            owner,
+            manifest,
+            models_cache=models_cache,
+            skip_models=skip_models,
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+    if not dry_run:
         # Verify systemd is reachable before switching symlinks or modifying /etc/.
         _list_active_recorder_units()
 
@@ -2843,6 +3501,7 @@ def _cmd_install_unlocked(
                 "already_current": False,
                 "no_start_target": True,
                 "restarted_units": [],
+                "models": models_summary,
                 "pruned_backups": pruned_backups,
                 **(
                     {"encryption_key_path": dry_changes["encryption_key_path"]}
@@ -2875,6 +3534,7 @@ def _cmd_install_unlocked(
         }
         if is_stage2:
             dry_res["stage"] = 2
+            dry_res["models"] = models_summary
             dry_res["pruned_backups"] = pruned_backups
             dry_res["skip_models"] = skip_models
             if "encryption_key_path" in dry_changes:
@@ -2905,6 +3565,7 @@ def _cmd_install_unlocked(
                 "already_current": False,
                 "no_start_target": True,
                 "restarted_units": [],
+                "models": models_summary,
                 "pruned_backups": pruned_backups,
                 **(
                     {"encryption_key_path": apply_changes_live["encryption_key_path"]}
@@ -3010,6 +3671,7 @@ def _cmd_install_unlocked(
     }
     if is_stage2:
         final_res["stage"] = 2
+        final_res["models"] = models_summary
         final_res["pruned_backups"] = pruned_backups
         final_res["skip_models"] = skip_models
         if "encryption_key_path" in apply_changes_live:
