@@ -1770,6 +1770,42 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                 actual_sha.update(chunk)
         assert actual_sha.hexdigest() == large_sha
 
+    def test_rv1_l2_cli_usage_error_emits_single_json_with_exit_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """RV1 L2: CLI usage errors return exit code 2 with one valid JSON object on stdout."""
+        inst = _load_module("silvasonic_install_rv1_l2", _INSTALL_SCRIPT)
+        capsys.readouterr()
+        rc = inst.main(["install"])
+        captured = capsys.readouterr()
+        assert rc == inst.EXIT_USAGE == 2
+        payload = json.loads(captured.out.strip())
+        assert payload["ok"] is False
+        assert payload["exit_code"] == 2
+        assert "tarball" in payload["error"].lower()
+
+        # Subprocess invocation with unknown option also prints one JSON object on stdout.
+        proc_bad = subprocess.run(
+            [sys.executable, str(_INSTALL_SCRIPT), "--root", str(tmp_path), "--bogus-flag"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 2
+        bad_payload = json.loads(proc_bad.stdout.strip())
+        assert bad_payload["ok"] is False
+        assert bad_payload["exit_code"] == 2
+
+        # --help continues to print human-readable help and exit 0.
+        proc_help = subprocess.run(
+            [sys.executable, str(_INSTALL_SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_help.returncode == 0
+        assert "exit codes" in proc_help.stdout.lower()
+
 
 def _make_zip_file(dest: Path, members: dict[str, bytes]) -> tuple[Path, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -3852,7 +3888,7 @@ class TestStage2RollbackAndDataMonotonicity:
         )
         log1.write_text("", encoding="utf-8")
         code1, out1 = _run_installer(bin1, ["--root", str(root1), "install", str(tb1_v2)])
-        assert code1 != 0, out1
+        assert code1 == 5, out1
         assert (root1 / "opt" / "silvasonic" / "current").resolve().name == rel1_v1
         assert _read_db_summary(db1)[0] == 1, "DB left at v2 while v1 code stayed active"
         assert out1["database_restored"] is True, out1
@@ -3896,6 +3932,39 @@ class TestStage2RollbackAndDataMonotonicity:
         assert out2["database_restored"] is False, out2
         assert out2["database_rollback_error"], out2
         assert out2["stage2_services_started"] is False, out2
+
+        # Case C: no migration bumped schema (post == pre == 1 < min 3) -> plain EXIT_ERROR (1).
+        c3 = tmp_path / "case3"
+        c3.mkdir()
+        root3, data3 = _setup_station_root(c3)
+        db3 = data3 / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db3, schema_version=1, station_name="c3-f3d")
+        bin3, _, _ = _install_fake_tools(c3, root=root3)
+        _init_station_env(bin3, root3)
+        tb3_v1, rel3_v1 = _build_stage2_tarball(
+            c3,
+            version="0.13.0",
+            commit="1" * 40,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin3, ["--root", str(root3), "install", "--containers-stopped", str(tb3_v1)]
+            )[0]
+            == 0
+        )
+        tb3_v2, _ = _build_stage2_tarball(
+            c3,
+            version="0.14.0",
+            commit="2" * 40,
+            min_schema_version=3,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        code3, out3 = _run_installer(bin3, ["--root", str(root3), "install", str(tb3_v2)])
+        assert code3 == 1, out3
+        assert (root3 / "opt" / "silvasonic" / "current").resolve().name == rel3_v1
+        assert "database_restored" not in out3, out3
         calls2 = [c["args"] for c in _read_calls(log2) if c["tool"] == "systemctl"]
         assert ["stop", "silvasonic.target"] in calls2, calls2
 
