@@ -2,8 +2,9 @@
 
 Runs the actual ``ansible-playbook`` engine on generated harness plays against
 ``localhost`` with ``connection: local``, ``become: false``, and no network, keeping
-``ANSIBLE_HOME``, ``ANSIBLE_LOCAL_TEMP``, ``ANSIBLE_REMOTE_TEMP``, and ``TMPDIR`` inside
-each test's ``tmp_path``.
+``ANSIBLE_HOME``, ``ANSIBLE_LOCAL_TEMP`` and ``ANSIBLE_REMOTE_TEMP`` inside each test's
+``tmp_path``, and ``TMPDIR`` too where that path is short enough for the engine's local
+socket (see ``_engine_tmpdir``).
 
 Every tested task and conditional is taken directly from the parsed
 ``deploy/prototype/station.yml`` by task name (never copied text), covering:
@@ -300,6 +301,23 @@ def _build_step(
     return _build_conditional_probe_task(indexed, name, preserve_register=preserve_register)
 
 
+# The engine starts a ``multiprocessing`` manager whose AF_UNIX socket lies under the
+# temporary directory, as ``<TMPDIR>/pymp-XXXXXXXX/listener-XXXXXXXX``. The kernel limits
+# such a path to 107 bytes. Python 3.13 and later fall back to the system default when
+# ``TMPDIR`` is too long; Python 3.12 does not, and the engine then ends before it reads a
+# play with "Local RPC server did not start" — as on a CI runner whose ansible-core runs on
+# Python 3.12 below a ``tmp_path`` of some 130 bytes.
+_AF_UNIX_PATH_MAX = 107
+_ENGINE_SOCKET_SUFFIX = len("/pymp-XXXXXXXX/listener-XXXXXXXX")
+
+
+def _engine_tmpdir(candidate: Path) -> str | None:
+    """Return ``candidate`` as the engine's ``TMPDIR``, or ``None`` when it is too long."""
+    if len(os.fsencode(candidate)) + _ENGINE_SOCKET_SUFFIX > _AF_UNIX_PATH_MAX:
+        return None
+    return str(candidate)
+
+
 def _run_harness_playbook(
     ansible_playbook: str,
     tmp_path: Path,
@@ -327,7 +345,6 @@ def _run_harness_playbook(
         "ANSIBLE_HOME": str(ansible_home),
         "ANSIBLE_LOCAL_TEMP": str(local_tmp),
         "ANSIBLE_REMOTE_TEMP": str(remote_tmp),
-        "TMPDIR": str(proc_tmp),
         "XDG_CACHE_HOME": str(xdg_cache),
         "ANSIBLE_CALLBACK_PLUGINS": str(cb_dir),
         "ANSIBLE_CALLBACKS_ENABLED": "harness_recorder",
@@ -337,6 +354,9 @@ def _run_harness_playbook(
         "ANSIBLE_RETRY_FILES_ENABLED": "false",
         "SILVASONIC_HARNESS_RESULTS": str(results_path),
     }
+    engine_tmpdir = _engine_tmpdir(proc_tmp)
+    if engine_tmpdir is not None:
+        env["TMPDIR"] = engine_tmpdir
     proc = subprocess.run(
         [
             ansible_playbook,
@@ -498,6 +518,22 @@ class TestHarnessPolicyAndScope:
         monkeypatch.setenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", "1")
         with pytest.raises(pytest.fail.Exception, match="SILVASONIC_REQUIRE_NATIVE_TOOLS=1"):
             _require_ansible_playbook()
+
+    def test_engine_tmpdir_is_only_set_where_the_socket_path_fits(self) -> None:
+        short = Path("/tmp/pytest-of-user/pytest-0/popen-gw0/test_x0/run/tmp")
+        assert _engine_tmpdir(short) == str(short)
+
+        longest_fitting = Path("/" + "a" * (_AF_UNIX_PATH_MAX - _ENGINE_SOCKET_SUFFIX - 1))
+        assert _engine_tmpdir(longest_fitting) == str(longest_fitting)
+        assert _engine_tmpdir(Path(str(longest_fitting) + "a")) is None
+
+        # The kind of path the CI run had that could not start the engine.
+        runner = Path(
+            "/tmp/pytest-of-runner/pytest-0/popen-gw0/"
+            "test_non_native_ref_transition_ref_and_bench_warning_paths0/"
+            "non-native-ref/tmp"
+        )
+        assert _engine_tmpdir(runner) is None
 
     def test_scope_covers_every_preflight_and_native_task_and_preserves_no_log(self) -> None:
         indexed = _index_effective_tasks()
