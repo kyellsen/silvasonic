@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +23,8 @@ from silvasonic.test_utils.process_harness import (
     MAX_UNIX_SOCKET_PATH_BYTES,
     REQUIRE_NATIVE_TOOLS_ENV,
     NativeStationHarness,
+    NotifySocketReceiver,
+    allocate_ephemeral_port,
     generate_gateway_credentials,
     listening_tcp_endpoints,
     listening_tcp_ports,
@@ -102,6 +107,45 @@ class TestNotifySocket:
             assert proc.has_notified("READY=1")
             assert proc.has_notified("WATCHDOG=1")
             assert proc.has_notified("STOPPING=1")
+
+    def test_concurrent_drain_does_not_kill_receiver_thread(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Calling ``has_state``/``drain`` under traffic never kills the receiver thread (M1)."""
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            sock_path = harness.allocate_socket_path("race.sock")
+            receiver = NotifySocketReceiver(sock_path)
+            stop_sender = threading.Event()
+
+            def _spam_datagrams() -> None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+                    while not stop_sender.is_set():
+                        try:
+                            client.sendto(b"WATCHDOG=1", str(sock_path))
+                        except OSError:
+                            break
+                        time.sleep(0.0005)
+
+            sender = threading.Thread(target=_spam_datagrams, daemon=True)
+            sender.start()
+            try:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
+                    receiver.drain()
+                    receiver.has_state("NEVER_SENT=1")
+                stop_sender.set()
+                sender.join(timeout=2.0)
+
+                assert receiver._thread.is_alive(), "NotifySocketReceiver thread died during drain"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+                    client.sendto(b"READY=1", str(sock_path))
+                assert receiver.wait_for("READY=1", timeout=1.0) == "READY=1"
+            finally:
+                stop_sender.set()
+                sender.join(timeout=2.0)
+                receiver.close()
 
 
 @pytest.mark.unit
@@ -225,6 +269,54 @@ class TestFakeJournalctl:
             assert len(resumed_lines) == 1
             assert "controller.after_cursor" in resumed_lines[0]["MESSAGE"]
 
+    def test_backlog_orders_by_timestamp_across_units_and_preserves_realtime_ts(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """``-n 1`` returns the newest line across units by timestamp, not by filename (L6)."""
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            older_ts = "2026-12-12T10:00:01.000000Z"
+            newer_ts = "2026-12-12T10:00:02.000000Z"
+            newer_us = int(datetime.fromisoformat(newer_ts).astimezone(UTC).timestamp() * 1_000_000)
+
+            # Processor sorts alphabetically AFTER controller, but carries an OLDER timestamp.
+            (harness.logs_dir / "silvasonic-processor.service.stdout.log").write_text(
+                json.dumps({"event": "processor.older", "level": "info", "timestamp": older_ts})
+                + "\n",
+                encoding="utf-8",
+            )
+            (harness.logs_dir / "silvasonic-controller.service.stdout.log").write_text(
+                json.dumps({"event": "controller.newer", "level": "info", "timestamp": newer_ts})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            result = subprocess.run(
+                [
+                    str(harness.fake_journalctl_path),
+                    "--output=json",
+                    "-n",
+                    "1",
+                    "--no-pager",
+                    "-u",
+                    "silvasonic-controller.service",
+                    "-u",
+                    "silvasonic-processor.service",
+                ],
+                env=_child_env_minimal(),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr
+            lines = [json.loads(line) for line in result.stdout.splitlines() if line]
+            assert len(lines) == 1
+            assert lines[0]["_SYSTEMD_UNIT"] == "silvasonic-controller.service"
+            assert "controller.newer" in lines[0]["MESSAGE"]
+            assert int(lines[0]["__REALTIME_TIMESTAMP"]) == newer_us
+
 
 @pytest.mark.unit
 class TestStatusFileReadiness:
@@ -310,6 +402,25 @@ class TestConcurrentHarnesses:
                     con.close()
                 assert version == SCHEMA_VERSION
 
+    def test_ephemeral_ports_stay_reserved_until_released(
+        self, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        """Reserved ``api_port``/``caddy_port`` cannot be stolen before service startup (L5)."""
+        with NativeStationHarness(
+            tmp_path / "station", basetemp=tmp_path_factory.getbasetemp()
+        ) as harness:
+            for port in (harness.api_port, harness.caddy_port):
+                with (
+                    socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe,
+                    pytest.raises(OSError),
+                ):
+                    probe.bind(("127.0.0.1", port))
+
+            released_api = harness.release_port("api")
+            assert released_api == harness.api_port
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", released_api))
+
 
 @pytest.mark.unit
 class TestTeardownAndLeakPrevention:
@@ -375,10 +486,14 @@ class TestTeardownAndLeakPrevention:
         harness.write_credential("fleet-token", secret_token)
         creds = harness.gateway_credentials
 
-        assert creds.username not in repr(creds)
-        assert creds.password not in repr(creds)
-        assert creds.username not in str(creds)
-        assert creds.password not in str(creds)
+        username_in_repr = creds.username in repr(creds)
+        password_in_repr = creds.password in repr(creds)
+        username_in_str = creds.username in str(creds)
+        password_in_str = creds.password in str(creds)
+        assert not username_in_repr, "gateway username appeared in repr(creds)"
+        assert not password_in_repr, "gateway password appeared in repr(creds)"
+        assert not username_in_str, "gateway username appeared in str(creds)"
+        assert not password_in_str, "gateway password appeared in str(creds)"
 
         script = textwrap.dedent(
             """
@@ -409,9 +524,25 @@ class TestTeardownAndLeakPrevention:
         assert station_root.exists()
         assert not socket_dir.exists()
         assert "SENTINEL_DIAGNOSTIC_LINE" in captured.err
-        assert creds.username not in captured.err
-        assert creds.password not in captured.err
-        assert secret_token not in captured.err
+        user_in_err = creds.username in captured.err
+        pass_in_err = creds.password in captured.err
+        token_in_err = secret_token in captured.err
+        assert not user_in_err, "gateway username leaked into stderr logs"
+        assert not pass_in_err, "gateway password leaked into stderr logs"
+        assert not token_in_err, "credential token leaked into stderr logs"
+
+        # L3: kept on-disk log files must also be scrubbed of credentials and secrets.
+        disk_logs = "\n".join(
+            log_file.read_text(encoding="utf-8", errors="replace")
+            for log_file in (station_root / "logs").glob("*.log")
+        )
+        assert "SENTINEL_DIAGNOSTIC_LINE" in disk_logs
+        user_on_disk = creds.username in disk_logs
+        pass_on_disk = creds.password in disk_logs
+        token_on_disk = secret_token in disk_logs
+        assert not user_on_disk, "gateway username leaked into on-disk log file"
+        assert not pass_on_disk, "gateway password leaked into on-disk log file"
+        assert not token_on_disk, "credential token leaked into on-disk log file"
 
 
 @pytest.mark.unit
@@ -496,6 +627,12 @@ class TestBytecodeCacheAndBaseEnv:
             assert env["OPENBLAS_NUM_THREADS"] == "1"
             assert env["SILVASONIC_RELEASE_VERSION"] == harness.release_version
 
+            # L7: isolate API under test from the host's real network-helper socket.
+            nh_sock = env["SILVASONIC_NETWORK_HELPER_SOCKET"]
+            assert nh_sock != "/run/silvasonic-network-helper/network-helper.sock"
+            assert Path(nh_sock).is_relative_to(harness.socket_dir)
+            assert len(nh_sock.encode("utf-8")) <= MAX_UNIX_SOCKET_PATH_BYTES
+
 
 @pytest.mark.unit
 class TestCaddyfileRenderingAndToolSwitch:
@@ -518,7 +655,8 @@ class TestCaddyfileRenderingAndToolSwitch:
             assert "bind 127.0.0.1" in rendered
             assert "{$SILVASONIC_GATEWAY_USER:admin}" in rendered
             assert "{$SILVASONIC_GATEWAY_PASSWORD_HASH}" in rendered
-            assert harness.gateway_credentials.password not in rendered
+            password_in_caddyfile = harness.gateway_credentials.password in rendered
+            assert not password_in_caddyfile, "gateway password appeared in rendered Caddyfile"
 
             rendered_off = harness.render_caddyfile(
                 web_root=web_dir,
@@ -617,14 +755,15 @@ class TestListeningTcpPorts:
             idle_proc.wait_for_notify("READY=1", timeout=5.0)
             assert listening_tcp_ports(idle_proc.pid) == set()
 
+            listen_port = allocate_ephemeral_port()
             srv_proc = harness.start_command(
                 "listener",
                 [sys.executable, "-c", listen_script],
-                extra_env={"LISTEN_PORT": str(harness.api_port)},
+                extra_env={"LISTEN_PORT": str(listen_port)},
             )
             srv_proc.wait_for_notify("READY=1", timeout=5.0)
-            assert listening_tcp_ports(srv_proc.pid) == {harness.api_port}
-            assert listening_tcp_endpoints(srv_proc.pid) == {("127.0.0.1", harness.api_port)}
+            assert listening_tcp_ports(srv_proc.pid) == {listen_port}
+            assert listening_tcp_endpoints(srv_proc.pid) == {("127.0.0.1", listen_port)}
 
 
 @pytest.mark.unit
