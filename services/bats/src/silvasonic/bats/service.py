@@ -17,7 +17,7 @@ from silvasonic.bats.detections import build_detection, clip_bounds_s
 from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelFileError
 from silvasonic.bats.selftest import SelfTestError, self_test
 from silvasonic.bats.settings import BatsEnvSettings
-from silvasonic.bats.species import ANALYZER, label_species_id, register_species
+from silvasonic.bats.species import ANALYZER, register_species
 from silvasonic.bats.spectrogram import SAMPLE_RATE
 from silvasonic.bats.stats import BatsStats
 from silvasonic.core.database.analysis_models import (
@@ -30,7 +30,6 @@ from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.pull import count_pending, mark_skipped
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_read_session, get_session
-from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, REASON_SAMPLE_RATE_UNSUPPORTED
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
@@ -125,12 +124,6 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         self._provenance: AnalysisModelInfo | None = None
         self._backlog_pending = 0
         self._housekeeping_due = 0.0
-
-        # Pictures and descriptions of the bat species: Wikipedia lookups in a
-        # task of their own, never in the analysis loop
-        self.enrichment = EnrichmentTask(
-            Path(env_settings.WORKSPACE_DIR), ANALYZER, label_species_id
-        )
 
     def get_extra_meta(self) -> dict[str, Any]:
         """Add backlog, counters and the model's provenance to the heartbeat."""
@@ -323,7 +316,7 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
     def after_finish(
         self, recording: Recording, outcome: AnalysisOutcome, elapsed_s: float
     ) -> None:
-        """Count the stored result and hand its species to the enrichment."""
+        """Count the stored result."""
         # The entries this worker stores are its own (see ``analyse``)
         state = cast(BatsAnalysisState, outcome.state)
         self.stats.record_analyzed(
@@ -333,8 +326,6 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
             state.windows,
             state.windows_active,
         )
-        # Handing over returns at once: no I/O, and nothing from the lookup comes back here
-        self.enrichment.enqueue(detection.label for detection in outcome.detections)
 
     async def _register_model(self, info: AnalysisModelInfo) -> None:
         """Register the model's row, waiting out a database that is not available.
@@ -360,13 +351,6 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                 await self._wait_or_stop(self.env_settings.DB_RETRY_INTERVAL_S)
                 if self._shutdown_event.is_set():
                     raise
-
-    async def _teardown(self) -> None:
-        """Stop the enrichment task, then the shared infrastructure."""
-        try:
-            await self.enrichment.stop()
-        finally:
-            await super()._teardown()
 
     async def ready_model(self) -> Classifier | None:
         """Open the model and register its row; ``None`` once stopped without one.
@@ -424,7 +408,7 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                 )
 
     async def on_ready(self, model: Classifier) -> None:
-        """Note the model, clean up after killed clip writes, start the enrichment."""
+        """Note the model and clean up after killed clip writes."""
         self._provenance = model.provenance
         log.info("bats.model_ready", **model_meta(model.provenance))
         try:
@@ -432,4 +416,3 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         except Exception as e:
             # Housekeeping: the files wait for the next start
             log.warning("bats.partial_clip_cleanup_failed", error=str(e))
-        self.enrichment.start()
