@@ -1673,6 +1673,101 @@ class TestClosedJournalPruning:
         assert jpath.exists()
         assert any(evt.get("event") == "janitor.journal_modified_during_prune" for evt in logs)
 
+    @pytest.mark.parametrize(
+        ("case_id", "content"),
+        [
+            (
+                "blank_line",
+                _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000") + "\n",
+            ),
+            (
+                "non_object_json",
+                _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000") + "[1, 2]\n",
+            ),
+            (
+                "invalid_v_zero",
+                _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000", v=0),
+            ),
+            (
+                "invalid_v_string",
+                _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000").replace(
+                    '"v":1', '"v":"1"'
+                ),
+            ),
+            (
+                "invalid_v_bool",
+                _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000").replace(
+                    '"v":1', '"v":true'
+                ),
+            ),
+            (
+                "schema_validation_error",
+                '{"v":1,"segment":"2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"}\n',
+            ),
+            (
+                "raw_stem_mismatch",
+                _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000").replace(
+                    '"2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000.flac"',
+                    '"2026-12-01T06-30-10Z_10s_1a2b3c4d_00000001.flac"',
+                    1,
+                ),
+            ),
+            (
+                "processed_stem_mismatch",
+                _journal_line(
+                    "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000", include_processed=True
+                ).replace(
+                    '"processed":{"name":"2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000.flac"',
+                    '"processed":{"name":"2026-12-01T06-30-10Z_10s_1a2b3c4d_00000001.flac"',
+                ),
+            ),
+        ],
+    )
+    async def test_refuses_malformed_or_mismatched_journal_lines(
+        self, tmp_path: Path, case_id: str, content: str
+    ) -> None:
+        """L4 / Addendum 3: Blank, non-object, bad-version, invalid, or mismatched lines refuse."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(content, encoding="utf-8")
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0, case_id
+        assert result.skipped_unreadable == 1, case_id
+        assert jpath.exists(), case_id
+        session.execute.assert_not_awaited()
+        assert any(evt.get("event") == "janitor.journal_unreadable" for evt in logs), case_id
+
+    async def test_refuses_regular_file_at_journal_dir_path(self, tmp_path: Path) -> None:
+        """L4 / Addendum 3: A regular file named 'journal' is left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws_dir = tmp_path / "mic-01"
+        ws_dir.mkdir(parents=True)
+        journal_file = ws_dir / "journal"
+        journal_file.write_text("not a directory\n", encoding="utf-8")
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_foreign == 1
+        assert journal_file.is_file()
+        session.execute.assert_not_awaited()
+        assert any(
+            evt.get("event") == "janitor.journal_foreign_file"
+            and evt.get("reason") == "not_a_directory"
+            for evt in logs
+        )
+
 
 class TestClosedJournalPruningEfficiency:
     """F2: Closed-day journal pruning skips audio-present days and memoizes unchanged refusals."""
