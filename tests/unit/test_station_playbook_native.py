@@ -1137,6 +1137,9 @@ class TestR4RetiredRecorderImagesAndHostPackages:
         c9_ws_when = _find_leaf_task(
             tasks, "Ensure the station workspace exists for the native Recorder installer"
         )["when"]
+        d3_proof_fail = _find_leaf_task(
+            tasks, "Fail if any plugged USB capture microphone is not recording"
+        )["ansible.builtin.fail"]["msg"]
 
         cases: dict[str, dict[str, Any]] = {
             "c8_head": {
@@ -1170,6 +1173,17 @@ class TestR4RetiredRecorderImagesAndHostPackages:
                 "vars": {
                     "silvasonic_native_state": {"converged": True},
                     "silvasonic_workspace_for_native": {"skipped": True},
+                },
+            },
+            "d3_proof_fail": {
+                "expr": str(d3_proof_fail),
+                "vars": {
+                    "silvasonic_recorder_proof_result": {
+                        "failures": [
+                            f"card1: unit=active, status=standby, reason=no_config — "
+                            f"This station is not recording on {_INVENTED_ID_1}."
+                        ]
+                    }
                 },
             },
         }
@@ -1208,6 +1222,8 @@ class TestR4RetiredRecorderImagesAndHostPackages:
             assert results["c8_v093"] is False
         assert "missing data root" in results["c6_init_fail"]
         assert "InventedPass_9f8a" not in results["c7_start_fail"]
+        assert "-e silvasonic_require_recording=false" in results["d3_proof_fail"]
+        assert "standby (no_config)" in results["d3_proof_fail"]
         assert "Gateway login: <hidden>" in results["c7_start_fail"]
         assert results["c9_ws_skipped_stat"] is False
 
@@ -1944,8 +1960,10 @@ class TestC2RecordingProof:
         assert play_vars.get("silvasonic_require_recording") is True
 
         header = "\n".join(_PLAYBOOK.read_text(encoding="utf-8").splitlines()[:80])
-        assert "silvasonic_require_recording" in header
+        assert "-e silvasonic_require_recording=false" in header
         assert "silvasonic_recorder_proof_seconds" in header
+        assert "standby (no_config)" in header
+        assert "switched off" in header
 
         start_idx, _ = _find_top_task(tasks, "Start the stack")
         boot_idx, _ = _find_top_task(tasks, "Enable the unit that starts the stack at boot")
@@ -2190,6 +2208,9 @@ class TestC2RecordingProof:
         assert self._when_matches(warn_task, ctx_strict) is False
         fail_msg = _render_str(str(fail_task["ansible.builtin.fail"]["msg"]), **ctx_strict)
         assert f"This station is not recording on {_INVENTED_ID_1}." in fail_msg
+        assert "-e silvasonic_require_recording=false" in fail_msg
+        assert "standby (no_config)" in fail_msg
+        assert "switched off" in fail_msg
 
         # Bench switch off (silvasonic_require_recording=False): green with warning.
         ctx_bench = {
