@@ -28,7 +28,7 @@ import {
   nyquistOf,
   type PresetId,
   presetsFor,
-  projectDetectionBoxes,
+  projectDetectionOverlays,
   validateBandInput,
 } from "./band.ts";
 import { colourise, greyToDbfs, type Levels, levelsOf, ramp, ticks } from "./colour.ts";
@@ -96,7 +96,7 @@ let rows = $derived(
   Math.min(800, Math.max(100, Math.round(height * (globalThis.devicePixelRatio ?? 1)))),
 );
 
-let boxes = $derived(projectDetectionBoxes(detections, recording, band, nyquist));
+let overlays = $derived(projectDetectionOverlays(detections, recording, band));
 
 // The image is asked for at the width it is shown at, in steps, so that a
 // panel dragged a little wider does not read it again.
@@ -304,25 +304,40 @@ const PHASE_TEXT: Record<Exclude<Phase, "ok">, () => string> = {
         >
           <canvas bind:this={canvas} class="block size-full"></canvas>
         </div>
-        {#if phase === "ok" && boxes.length > 0}
+        {#if phase === "ok" && overlays.length > 0}
           <div class="pointer-events-none absolute inset-0" aria-hidden="true">
-            {#each boxes as box (box.id)}
-              <div
-                class="absolute border {selected === box.id
-                  ? 'border-primary bg-primary/20'
-                  : 'border-area/80 bg-area/10'}"
-                style:left="{box.leftPct}%"
-                style:width="{box.widthPct}%"
-                style:top="{box.topPct}%"
-                style:height="{box.heightPct}%"
-                style:border-top-style={box.clippedTop ? "dashed" : "solid"}
-                style:border-bottom-style={box.clippedBottom ? "dashed" : "solid"}
-                data-testid="spectrogram-detection"
-                data-detection-id={box.id}
-                data-selected={selected === box.id ? "true" : undefined}
-                data-clipped-top={box.clippedTop ? "true" : undefined}
-                data-clipped-bottom={box.clippedBottom ? "true" : undefined}
-              ></div>
+            {#each overlays as overlay (overlay.id)}
+              {#if overlay.kind === "box"}
+                <div
+                  class="absolute border {selected === overlay.id
+                    ? 'border-primary bg-primary/20'
+                    : 'border-area/80 bg-area/10'}"
+                  style:left="{overlay.leftPct}%"
+                  style:width="{overlay.widthPct}%"
+                  style:top="{overlay.topPct}%"
+                  style:height="{overlay.heightPct}%"
+                  style:border-top-style={overlay.clippedTop ? "dashed" : "solid"}
+                  style:border-bottom-style={overlay.clippedBottom ? "dashed" : "solid"}
+                  data-testid="spectrogram-detection"
+                  data-shape="box"
+                  data-detection-id={overlay.id}
+                  data-selected={selected === overlay.id ? "true" : undefined}
+                  data-clipped-top={overlay.clippedTop ? "true" : undefined}
+                  data-clipped-bottom={overlay.clippedBottom ? "true" : undefined}
+                ></div>
+              {:else}
+                <div
+                  class="absolute top-0 h-1.5 min-w-0.5 rounded-b-xs {selected === overlay.id
+                    ? 'bg-primary'
+                    : 'bg-area/85'}"
+                  style:left="{overlay.leftPct}%"
+                  style:width="{overlay.widthPct}%"
+                  data-testid="spectrogram-detection"
+                  data-shape="marker"
+                  data-detection-id={overlay.id}
+                  data-selected={selected === overlay.id ? "true" : undefined}
+                ></div>
+              {/if}
             {/each}
           </div>
         {/if}
