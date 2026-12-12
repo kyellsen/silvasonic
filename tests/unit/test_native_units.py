@@ -606,7 +606,9 @@ class TestPerUnitHardeningAndSlices:
             assert "RuntimeDirectoryPreserve" not in service
             assert "0.0.0.0" not in raw, f"{name} must never bind 0.0.0.0"
             assert "PYTHONPYCACHEPREFIX" not in raw, f"{name} must never set PYTHONPYCACHEPREFIX"
-            assert "silvasonic-net" not in raw, f"{name} must not use removed group silvasonic-net"
+            assert not re.search(r"(?<![A-Za-z0-9_-])silvasonic-net(?![A-Za-z0-9_-])", raw), (
+                f"{name} must not use removed group silvasonic-net"
+            )
             assert "/run/silvasonic/network-helper" not in raw, (
                 f"{name} must not reference legacy /run/silvasonic/network-helper"
             )
@@ -1130,7 +1132,7 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
     def test_tmpfiles_preserves_stage1_lines_and_covers_all_runtime_rw_paths(self) -> None:
         raw = _TMPFILES_CONF.read_text(encoding="utf-8")
         assert "/run/silvasonic/network-helper" not in raw
-        assert "silvasonic-net" not in raw
+        assert not re.search(r"(?<![A-Za-z0-9_-])silvasonic-net(?![A-Za-z0-9_-])", raw)
 
         lines = [
             line.strip()

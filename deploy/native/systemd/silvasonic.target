@@ -1,0 +1,14 @@
+# Silvasonic Stage 2 station services umbrella target (ADR-0042 §2.2, §2.10).
+#
+# Aggregates Tier 1 daemons and E-1 marker-gated analysis workers so
+# `systemctl restart/stop silvasonic.target` propagates via PartOf=.
+# Audio capture units stay strictly independent of this target (udev-activated,
+# zero control-plane dependency; ADR-0042 §2.3).
+
+[Unit]
+Description=Silvasonic Station Services
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+Wants=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service silvasonic-fleet-agent.service silvasonic-network-helper.service
+
+[Install]
+WantedBy=multi-user.target
