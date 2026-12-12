@@ -2889,6 +2889,40 @@ def _reconcile_caddy_after_removal(
             _run_tool(["systemctl", "stop", "caddy.service"], check=False)
 
 
+def _active_preserved_systemd_units(
+    preserved: dict[str, dict[str, Any]],
+    candidate_rels: list[str] | set[str],
+) -> list[str]:
+    """Return sorted relative paths of preserved top-level units currently active (R2 F7)."""
+    active: list[str] = []
+    for rel in sorted(set(candidate_rels)):
+        if (
+            rel in preserved
+            and _is_top_level_systemd_unit(rel)
+            and _is_systemd_unit_active(Path(rel).name)
+        ):
+            active.append(rel)
+    return active
+
+
+def _restart_restored_preserved_units(
+    active_preserved_rels: list[str],
+    restored_rels: set[str],
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> None:
+    """Restart preserved foreign units that were active before ``silvasonic.target`` stopped."""
+    for rel in active_preserved_rels:
+        if rel not in restored_rels:
+            continue
+        unit_name = Path(rel).name
+        if actions is not None:
+            actions.append(f"run systemctl restart {unit_name}")
+        if not dry_run:
+            _run_tool(["systemctl", "restart", unit_name], check=False)
+
+
 def _is_journald_host_rel(rel_path: str) -> bool:
     return rel_path.startswith(f"{_JOURNALD_DIR_REL}/")
 
@@ -3060,9 +3094,9 @@ def apply_host_files(
                 files_to_remove.append((rel_path, target))
 
     # Preserve any unmanaged pre-existing file (e.g. prototype silvasonic-network-helper.service
-    # or Debian's /etc/caddy/Caddyfile) before Stage 2 overwrites it (H1, L1).
+    # or Debian's /etc/caddy/Caddyfile) even when byte-identical to the shipped file (H1, L1, F3).
     if is_stage2:
-        for rel_path, _dest, _content in files_to_write:
+        for rel_path in sorted(desired):
             if rel_path not in previous_managed and rel_path not in updated_preserved:
                 snap = _preserve_pre_existing_host_file(
                     root, rel_path, dry_run=dry_run, actions=actions
@@ -3205,6 +3239,7 @@ def apply_host_files(
         changes_out["files_changed"] = files_changed
         changes_out["caddy_changed"] = caddy_changed
         changes_out["caddyfile_restored"] = "etc/caddy/Caddyfile" in restored_rels
+        changes_out["restored_host_files"] = sorted(restored_rels)
         changes_out["journald_changed"] = journald_changed
         changes_out["stage2"] = is_stage2
         changes_out["mem_total_mib"] = mem_total_mib
@@ -3215,7 +3250,12 @@ def apply_host_files(
     return need_reload
 
 
-def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = None) -> list[str]:
+def _remove_all_managed_host_files(
+    root: Path,
+    *,
+    actions: list[str] | None = None,
+    restored_out: list[str] | None = None,
+) -> list[str]:
     """Remove every tracked host file outside ``/opt`` (restoring preserved originals)."""
     managed, _, _, preserved = _load_managed_host_state(root)
     removed: list[str] = []
@@ -3272,6 +3312,8 @@ def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = No
         dry_run=False,
         actions=actions,
     )
+    if restored_out is not None:
+        restored_out.extend(restored)
     return removed
 
 
@@ -4400,10 +4442,12 @@ def _execute_rollback(
     # obsolete installer-owned Stage 2 unit files (never pre-existing preserved units, H1/B7).
     # Stage 1 -> Stage 1 rollbacks skip this completely so F2 behaviour stays unchanged (M2).
     target_stopped = False
+    active_preserved_units: list[str] = []
     if not prev_is_stage2 and (cur_is_stage2 or managed_has_target):
         prev_desired_keys = set(_desired_host_files(prev_dir, env, owner, stage2=False))
         obsolete_managed = sorted(previous_managed - prev_desired_keys)
         if "etc/systemd/system/silvasonic.target" in obsolete_managed:
+            active_preserved_units = _active_preserved_systemd_units(preserved_rb, obsolete_managed)
             actions.append("run systemctl stop silvasonic.target")
             if not dry_run:
                 _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
@@ -4466,6 +4510,13 @@ def _execute_rollback(
         )
         _restart_stage2_services(
             restart_caddy=restart_caddy,
+            dry_run=dry_run,
+            actions=actions,
+        )
+    elif not prev_is_stage2 and active_preserved_units:
+        _restart_restored_preserved_units(
+            active_preserved_units,
+            set(rb_apply_changes.get("restored_host_files", [])),
             dry_run=dry_run,
             actions=actions,
         )
@@ -5039,9 +5090,14 @@ def _cmd_install_unlocked(
                 prev_dir = root / _RELEASES_REL / current_before
                 prev_is_stage2 = is_stage2_release_dir(prev_dir)
                 prev_mf = _read_release_manifest_dict(prev_dir)
-                managed_now = set(_load_managed_host_files(root))
+                managed_now_list, _, _, preserved_now = _load_managed_host_state(root)
+                managed_now = set(managed_now_list)
                 target_stopped_on_err = False
+                active_preserved_err: list[str] = []
                 if not prev_is_stage2 and "etc/systemd/system/silvasonic.target" in managed_now:
+                    active_preserved_err = _active_preserved_systemd_units(
+                        preserved_now, managed_now
+                    )
                     actions.append("run systemctl stop silvasonic.target")
                     _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
                     target_stopped_on_err = True
@@ -5084,18 +5140,31 @@ def _cmd_install_unlocked(
                         dry_run=False,
                         actions=actions,
                     )
+                elif not prev_is_stage2 and active_preserved_err:
+                    _restart_restored_preserved_units(
+                        active_preserved_err,
+                        set(rb_apply_changes.get("restored_host_files", [])),
+                        dry_run=False,
+                        actions=actions,
+                    )
                 rolled_back = True
             except Exception as rb_exc:
                 rollback_error = str(rb_exc)
         elif current_before is None:
             try:
+                managed_fresh_list, _, _, preserved_fresh = _load_managed_host_state(root)
+                active_preserved_fresh: list[str] = []
                 if is_stage2 and stage2_restart_attempted:
+                    active_preserved_fresh = _active_preserved_systemd_units(
+                        preserved_fresh, managed_fresh_list
+                    )
                     actions.append("run systemctl stop silvasonic.target")
                     _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
                 cur_link = root / _CURRENT_REL
                 if cur_link.exists() or cur_link.is_symlink():
                     cur_link.unlink()
-                _remove_all_managed_host_files(root, actions=actions)
+                restored_fresh: list[str] = []
+                _remove_all_managed_host_files(root, actions=actions, restored_out=restored_fresh)
                 if migration_record is not None:
                     with contextlib.suppress(InstallerError):
                         _maybe_rollback_database(
@@ -5111,6 +5180,13 @@ def _cmd_install_unlocked(
                             actions=actions,
                             migration_record=migration_record,
                         )
+                if active_preserved_fresh:
+                    _restart_restored_preserved_units(
+                        active_preserved_fresh,
+                        set(restored_fresh),
+                        dry_run=False,
+                        actions=actions,
+                    )
             except Exception as rb_exc:
                 rollback_error = str(rb_exc)
         err_code = exc.code if isinstance(exc, InstallerError) else EXIT_ERROR
@@ -5243,7 +5319,9 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
         active_units = _list_recorder_units(states="active,activating,reloading")
 
         stopped_units: list[str] = []
+        active_preserved_units: list[str] = []
         if "etc/systemd/system/silvasonic.target" in managed_set:
+            active_preserved_units = _active_preserved_systemd_units(preserved, managed_set)
             actions.append("run systemctl stop silvasonic.target")
             if not dry_run:
                 _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
@@ -5334,6 +5412,13 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
             dry_run=dry_run,
             actions=actions,
         )
+        if active_preserved_units:
+            _restart_restored_preserved_units(
+                active_preserved_units,
+                set(restored),
+                dry_run=dry_run,
+                actions=actions,
+            )
 
         un_res: dict[str, Any] = {
             "ok": True,
