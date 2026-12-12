@@ -2055,6 +2055,7 @@ def _run_fault_config_change(
     orig_rev = int(original_doc["revision"])
     bumped_rev = orig_rev + 1
     issues: list[str] = []
+    may_have_written = False
     written = False
     restored_file = False
 
@@ -2074,12 +2075,19 @@ def _run_fault_config_change(
     try:
         updated = dict(original_doc)
         updated["revision"] = bumped_rev
-        _atomic_write_text(
-            target.config_path,
-            json.dumps(updated, indent=2) + "\n",
-            data_root_dir=target.data_root_dir,
-        )
-        written = True
+        may_have_written = True
+        if is_main_thread:
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled_signals)
+        try:
+            _atomic_write_text(
+                target.config_path,
+                json.dumps(updated, indent=2) + "\n",
+                data_root_dir=target.data_root_dir,
+            )
+            written = True
+        finally:
+            if is_main_thread:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, handled_signals)
 
         deadline = time.monotonic() + timeout_s
         applied = False
@@ -2107,7 +2115,13 @@ def _run_fault_config_change(
             for sig in handled_signals:
                 signal.signal(sig, signal.SIG_IGN)
         try:
-            if written and not restored_file:
+            needs_restore = written
+            if not needs_restore and may_have_written:
+                try:
+                    needs_restore = _read_config_text(target.config_path) != original_text
+                except (OSError, RuntimeError) as _exc:
+                    needs_restore = True
+            if needs_restore and not restored_file:
                 _atomic_write_text(
                     target.config_path, original_text, data_root_dir=target.data_root_dir
                 )
@@ -2162,6 +2176,7 @@ def _run_fault_config_remove(
     ts = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
     aside_name = f"{target.config_path.name}.accept-fault.{ts}.{secrets.token_hex(6)}"
     aside_path = target.config_path.parent / aside_name
+    may_have_moved = False
     moved_aside = False
     restored_file = False
 
@@ -2182,13 +2197,20 @@ def _run_fault_config_remove(
             signal.signal(sig, _on_signal)
 
     try:
-        aside_path = _rename_data_root_file(
-            target.config_path,
-            aside_name,
-            data_root_dir=target.data_root_dir,
-            allow_replace=False,
-        )
-        moved_aside = True
+        may_have_moved = True
+        if is_main_thread:
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled_signals)
+        try:
+            aside_path = _rename_data_root_file(
+                target.config_path,
+                aside_name,
+                data_root_dir=target.data_root_dir,
+                allow_replace=False,
+            )
+            moved_aside = True
+        finally:
+            if is_main_thread:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, handled_signals)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
@@ -2224,7 +2246,8 @@ def _run_fault_config_remove(
             for sig in handled_signals:
                 signal.signal(sig, signal.SIG_IGN)
         try:
-            if moved_aside and not restored_file:
+            needs_restore = moved_aside or (may_have_moved and os.path.lexists(aside_path))
+            if needs_restore and not restored_file:
                 _rename_data_root_file(
                     aside_path,
                     target.config_path.name,
