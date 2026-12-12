@@ -21,11 +21,10 @@ from collections.abc import Iterable
 
 import numpy as np
 import numpy.typing as npt
+from silvasonic.bats.constants import SAMPLE_RATE as SAMPLE_RATE
 
 type FloatArray = npt.NDArray[np.float32]
 
-#: The only sample rate the model's spectrogram is defined for.
-SAMPLE_RATE = 384_000
 N_FFT = 1024
 HOP = 768
 N_MELS = 128

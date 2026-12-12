@@ -47,9 +47,9 @@ def loop_wait() -> Iterator[Callable[..., AsyncMock]]:
 
 @pytest.fixture(autouse=True)
 def no_cgroup_limit(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """No ``memory.max`` unless a test writes one: the host's cgroup is not the worker's."""
-    absent = tmp_path_factory.mktemp("cgroup") / "memory.max"
-    with patch("silvasonic.birdnet.service.CGROUP_MEMORY_MAX", absent):
+    """No cgroup limit unless a test sets one: the host's cgroup is not the worker's."""
+    absent = tmp_path_factory.mktemp("cgroup") / "proc_cgroup"
+    with patch("silvasonic.birdnet.service.PROC_SELF_CGROUP", absent):
         yield
 
 
