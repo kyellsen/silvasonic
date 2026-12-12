@@ -2166,6 +2166,7 @@ class TestC2RecordingProof:
         res2 = json.loads(proc2.stdout)
         assert res2["ok"] is True
         assert res2["changed"] is False
+        assert res2["cards"][0]["triggered"] is True
         assert res2["cards"][0]["start_path"] == "already_active"
         assert res2["cards"][0]["udev_wants"] is True
         assert any("already active" in line for line in res2["summary_lines"])
@@ -2696,6 +2697,7 @@ class TestC2RecordingProof:
         assert res["ok"] is True
         assert res["changed"] is False
         card = res["cards"][0]
+        assert card["triggered"] is True
         assert card["start_path"] == "already_active"
         assert card["udev_wants"] is False
         assert card["udev_wants_error"] is not None
@@ -2708,6 +2710,226 @@ class TestC2RecordingProof:
             in logged
         )
         assert f"udevadm info --query=property --path={sound_dir / 'card1'}" in logged
+        assert "systemctl start" not in logged
+
+    def test_d1_direct_start_with_udev_wants_true_reports_boot_and_replug_summary(
+        self, tmp_path: Path
+    ) -> None:
+        """D1: already-plugged card with want present and stopped unit starts directly cleanly."""
+        script, _proof_task, _fail_task, _warn_task = self._proof_script_and_tasks()
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(0, True, True)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        runtime_dir.mkdir()
+        state_file = tmp_path / "unit_active"
+        calls_log = tmp_path / "calls.log"
+        rec_status = runtime_dir / _INVENTED_ID_1 / "status.json"
+        rec_payload = json.dumps(
+            {
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": _INVENTED_ID_1,
+                "version": _RELEASE_A,
+                "timestamp": 1700000000.0,
+                "recorder": {
+                    "state": "recording",
+                    "config_revision": 1,
+                    "segments_promoted": 2,
+                },
+            },
+            separators=(",", ":"),
+        )
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            f"#!/bin/sh\necho 'SILVASONIC_DEVICE_ID={_INVENTED_ID_1}'\n",
+        )
+        _write_fake_tool(
+            fake_bin,
+            "udevadm",
+            "#!/bin/sh\n"
+            f'echo "udevadm $*" >> "{calls_log}"\n'
+            'if [ "$1" = "info" ]; then\n'
+            "  echo 'SOUND_INITIALIZED=1'\n"
+            f"  echo 'SYSTEMD_WANTS=silvasonic-recorder@{_INVENTED_ID_1}.service'\n"
+            "  echo 'TAGS=:seat:systemd:'\n"
+            "  exit 0\n"
+            "fi\n"
+            # Change trigger on an already-active device unit does not re-start a stopped unit.
+            "exit 0\n",
+        )
+        unit_line = f"silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            f'echo "systemctl $*" >> "{calls_log}"\n'
+            'case "$1" in\n'
+            "  is-active)\n"
+            f'    if [ -f "{state_file}" ]; then echo active; exit 0; fi\n'
+            "    echo inactive; exit 3 ;;\n"
+            "  start)\n"
+            f'    touch "{state_file}"\n'
+            f'    mkdir -p "{rec_status.parent}"\n'
+            f"    printf '%s' '{rec_payload}' > \"{rec_status}\"\n"
+            "    exit 0 ;;\n"
+            "  list-units)\n"
+            f'    if [ -f "{state_file}" ]; then echo "{unit_line}"; fi\n'
+            "    exit 0 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.12",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True
+        assert res["changed"] is True
+        assert len(res["cards"]) == 1
+        card = res["cards"][0]
+        assert card["triggered"] is True
+        assert card["started_directly"] is True
+        assert card["start_path"] == "direct"
+        assert card["udev_wants"] is True
+        assert card["udev_wants_error"] is None
+        expected_phrase = (
+            "started directly by the play; the udev database holds the want, "
+            "so a boot or a replug starts it"
+        )
+        assert expected_phrase in card["summary_line"]
+        assert any(expected_phrase in line for line in res["summary_lines"])
+        logged = calls_log.read_text(encoding="utf-8")
+        assert f"systemctl start silvasonic-recorder@{_INVENTED_ID_1}.service" in logged
+
+    def test_l2_grace_poll_waits_for_third_is_active_call_after_trigger(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: grace poll catches udev activation on the 3rd is-active call after trigger."""
+        script, _proof_task, _fail_task, _warn_task = self._proof_script_and_tasks()
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(0, True, True)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        runtime_dir.mkdir()
+        triggered_marker = tmp_path / "triggered"
+        after_trigger_count = tmp_path / "after_trigger_is_active.count"
+        started_marker = tmp_path / "started_directly"
+        calls_log = tmp_path / "calls.log"
+        rec_status = runtime_dir / _INVENTED_ID_1 / "status.json"
+        rec_payload = json.dumps(
+            {
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": _INVENTED_ID_1,
+                "version": _RELEASE_A,
+                "timestamp": 1700000000.0,
+                "recorder": {
+                    "state": "recording",
+                    "config_revision": 1,
+                    "segments_promoted": 1,
+                },
+            },
+            separators=(",", ":"),
+        )
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            f"#!/bin/sh\necho 'SILVASONIC_DEVICE_ID={_INVENTED_ID_1}'\n",
+        )
+        _write_fake_tool(
+            fake_bin,
+            "udevadm",
+            "#!/bin/sh\n"
+            f'echo "udevadm $*" >> "{calls_log}"\n'
+            'if [ "$1" = "trigger" ]; then\n'
+            f'  touch "{triggered_marker}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'if [ "$1" = "info" ]; then\n'
+            "  echo 'SOUND_INITIALIZED=1'\n"
+            f"  echo 'SYSTEMD_WANTS=silvasonic-recorder@{_INVENTED_ID_1}.service'\n"
+            "  echo 'TAGS=:seat:systemd:'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        unit_line = f"silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            f'echo "systemctl $*" >> "{calls_log}"\n'
+            'case "$1" in\n'
+            "  is-active)\n"
+            f'    if [ -f "{started_marker}" ]; then echo active; exit 0; fi\n'
+            f'    if [ ! -f "{triggered_marker}" ]; then echo inactive; exit 3; fi\n'
+            "    n=0\n"
+            f'    if [ -f "{after_trigger_count}" ]; then n=$(cat "{after_trigger_count}"); fi\n'
+            "    n=$((n + 1))\n"
+            f'    echo "$n" > "{after_trigger_count}"\n'
+            '    if [ "$n" -ge 3 ]; then\n'
+            f'      mkdir -p "{rec_status.parent}"\n'
+            f"      printf '%s' '{rec_payload}' > \"{rec_status}\"\n"
+            "      echo active; exit 0\n"
+            "    fi\n"
+            "    echo inactive; exit 3 ;;\n"
+            "  start)\n"
+            f'    touch "{started_marker}"\n'
+            f'    mkdir -p "{rec_status.parent}"\n'
+            f"    printf '%s' '{rec_payload}' > \"{rec_status}\"\n"
+            "    exit 0 ;;\n"
+            "  list-units)\n"
+            f'    echo "{unit_line}"; exit 0 ;;\n'
+            "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "1.0",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True
+        assert res["changed"] is True
+        assert len(res["cards"]) == 1
+        card = res["cards"][0]
+        assert card["triggered"] is True
+        assert card["started_directly"] is False
+        assert card["start_path"] == "udev"
+        assert card["udev_wants"] is True
+        assert int(after_trigger_count.read_text(encoding="utf-8").strip()) >= 3
+        logged = calls_log.read_text(encoding="utf-8")
         assert "systemctl start" not in logged
 
 
