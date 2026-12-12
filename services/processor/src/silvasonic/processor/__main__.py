@@ -197,8 +197,18 @@ class ProcessorService(SilvaService):
             log.exception("processor.indexer_error")
             self.health.update_status("indexer", False, "error")
 
+    async def _run_journal_pruning(self) -> None:
+        """Prune closed past-day segment journals past the 7-day forensic buffer (E-3)."""
+        try:
+            await janitor.prune_closed_journals_safe(
+                self._recordings_dir,
+                on_progress=self.health.touch,
+            )
+        except Exception:
+            log.exception("processor.journal_pruning_error")
+
     async def _run_janitor_cycle(self, stats: JanitorStats) -> None:
-        """Run one Janitor cycle: file retention, then detection retention."""
+        """Run one Janitor cycle: file retention, journal pruning, then detection retention."""
         try:
             jr = await janitor.run_cleanup_safe(self._recordings_dir, self._settings, stats=stats)
             self._disk_usage_percent = jr.disk_usage_percent
@@ -218,6 +228,7 @@ class ProcessorService(SilvaService):
         except Exception:
             log.exception("processor.janitor_error")
             self.health.update_status("janitor", False, "error")
+        await self._run_journal_pruning()
         await self._run_detection_retention(stats)
 
     async def _run_maintenance_once(self, now: float) -> None:
