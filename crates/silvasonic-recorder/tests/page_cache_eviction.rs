@@ -1,18 +1,21 @@
 //! Integration tests proving post-sync page-cache eviction (R2) and cache-advice
 //! failure injection (R3) for the native Rust Recorder.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
 use silvasonic_recorder::durable::{
-    init_workspace, rescue_orphans_with_duration, set_target_xattr,
+    fsync_path, init_workspace, rescue_orphans_with_duration, set_target_xattr, SyncFn,
 };
 use silvasonic_recorder::ffi_flac::FlacEncoder;
 use silvasonic_recorder::pipeline::{run_pipeline_session_with_options, PipelineOutcome};
@@ -228,7 +231,7 @@ fn r2_live_pipeline_evicts_page_cache_for_raw_and_processed_segments() {
         workspace: ws.clone(),
         mock_source: true,
         fast_mock: true,
-        mock_file: Some(wav_path),
+        mock_file: Some(wav_path.clone()),
         sample_rate_hz: sr,
         capture_channels: 1,
         output_channels: 1,
@@ -281,6 +284,89 @@ fn r2_live_pipeline_evicts_page_cache_for_raw_and_processed_segments() {
             resident,
             0,
             "R2: expected 0 resident pages after promotion for {stream} segment ({size_bytes} B, {total} pages), got {resident} resident pages"
+        );
+    }
+
+    // C3 positive control: using the existing zero-product-cost `sync_fn` hook on a second
+    // live pipeline workspace in the same disk directory, confirm that the closed `.part.flac`
+    // segment pages ARE resident after `sync_all()` and BEFORE `fsync_path` gives the advice,
+    // and drop to 0 pages once `fsync_path` runs.
+    let ws_ctrl = tmp.path().join("ws-live-control");
+    init_workspace(&ws_ctrl).expect("init control workspace");
+    let before_counts: Arc<Mutex<Vec<(String, Result<(usize, usize), String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let before_cb = Arc::clone(&before_counts);
+    let sync_hook: SyncFn = Arc::new(move |path: &Path, is_dir: bool| {
+        if !is_dir {
+            let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("sync {}: {e}", path.display()))?;
+            drop(file);
+            let res = count_resident_pages(path);
+            let label = path.display().to_string();
+            before_cb.lock().unwrap().push((label, res));
+        }
+        fsync_path(path, is_dir)
+    });
+    let cfg_ctrl = RecorderConfig {
+        workspace: ws_ctrl.clone(),
+        mock_file: Some(wav_path),
+        ..cfg
+    };
+    let status_ctrl = Arc::new(StatusTracker::new("0869-0389-00000000C002".to_string(), 1));
+    let stats_ctrl = Arc::new(RecordingStats::new(300.0, 300.0));
+    let stop_ctrl = Arc::new(AtomicBool::new(false));
+    let outcome_ctrl = run_pipeline_session_with_options(
+        &cfg_ctrl,
+        &status_ctrl,
+        &stats_ctrl,
+        &stop_ctrl,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        None,
+        Some("aa110002".to_string()),
+        Some(sync_hook),
+    );
+    assert_eq!(outcome_ctrl, PipelineOutcome::CleanStop);
+
+    let recorded = before_counts.lock().unwrap().clone();
+    assert_eq!(
+        recorded.len(),
+        2,
+        "C3: expected pre-advice mincore observations for both raw and processed, got {recorded:?}"
+    );
+    for (label, res) in recorded {
+        let (resident_before, total_before) = match res {
+            Ok(counts) => counts,
+            Err(reason) => {
+                skip_or_fail(&reason);
+                return;
+            }
+        };
+        assert!(
+            resident_before > 0,
+            "C3 positive control: expected > 0 resident pages after sync_all() before advice for {label} ({total_before} pages), got 0"
+        );
+    }
+    for stream in ["raw", "processed"] {
+        let promoted = single_promoted_file(&ws_ctrl.join("data").join(stream));
+        let (resident_after, total_after) = match count_resident_pages(&promoted) {
+            Ok(counts) => counts,
+            Err(reason) => {
+                skip_or_fail(&reason);
+                return;
+            }
+        };
+        assert_eq!(
+            resident_after,
+            0,
+            "C3: expected 0 resident pages after advice for {stream} ({total_after} pages), got {resident_after}"
         );
     }
 }
@@ -356,6 +442,28 @@ fn r2_rescue_evicts_page_cache_for_valid_and_reencoded_segments() {
     partial.truncate(cut);
     fs::write(&reencode_part, &partial).unwrap();
     let _ = set_target_xattr(&reencode_part, reencode_target);
+
+    // C3 positive control: sync both orphans WITHOUT advice and verify their pages ARE
+    // resident before rescue runs (proving the host/filesystem retains clean synced pages).
+    for (label, orphan) in [
+        ("pre-rescue-valid-raw", &valid_part),
+        ("pre-rescue-reencoded-processed", &reencode_part),
+    ] {
+        let f = File::open(orphan).expect("open orphan for positive-control sync");
+        f.sync_all().expect("sync orphan without advice");
+        drop(f);
+        let (resident_before, total_before) = match count_resident_pages(orphan) {
+            Ok(counts) => counts,
+            Err(reason) => {
+                skip_or_fail(&reason);
+                return;
+            }
+        };
+        assert!(
+            resident_before > 0,
+            "C3 positive control: expected > 0 resident pages after sync_all() before rescue for {label} ({total_before} pages), got 0"
+        );
+    }
 
     let report = rescue_orphans_with_duration(&ws, Some(duration_s));
     assert_eq!(report.rescue_io_errors, 0, "report={report:?}");
@@ -532,5 +640,212 @@ fn r3_injected_cache_advice_failure_warns_once_promotes_all_and_keeps_error_coun
         status_doc["meta"]["recording"]["failed_syncs"].as_u64(),
         Some(0),
         "R3: status failed_syncs must remain 0: {status_doc}"
+    );
+}
+
+#[test]
+fn c1_two_runs_in_one_process_warn_once_per_run_id() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&base).expect("create CARGO_TARGET_TMPDIR");
+    let tmp = tempfile::tempdir_in(&base).expect("create tempdir below CARGO_TARGET_TMPDIR");
+
+    let data_root = tmp.path().join("data_root");
+    let runtime_dir = tmp.path().join("runtime");
+    let instance_id = "0869-0389-00000000F002";
+    let ws_name = "ws-fadvise-two-runs";
+    let cfg_dir = data_root.join("config/recorder");
+    let ws = data_root.join("recorder").join(ws_name);
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+    init_workspace(&ws).unwrap();
+
+    let cfg_path = cfg_dir.join(format!("{instance_id}.json"));
+    let write_cfg = |revision: u64, gain_db: f64| {
+        let cfg_doc = serde_json::json!({
+            "contract_version": 1,
+            "revision": revision,
+            "instance_id": instance_id,
+            "profile_slug": "test_mic",
+            "workspace_name": ws_name,
+            "device": {"kind": "alsa", "alsa_device": "hw:0,0"},
+            "audio": {"sample_rate_hz": 48000, "channels": 1, "sample_format": "S16LE"},
+            "processing": {"gain_db": gain_db},
+            "stream": {
+                "raw_enabled": true,
+                "processed_enabled": true,
+                "segment_duration_s": 1
+            },
+            "output_format": "flac",
+            "heartbeat_interval_s": 1.0
+        });
+        let tmp_cfg = cfg_dir.join(format!(".{instance_id}.rev{revision}.tmp"));
+        fs::write(&tmp_cfg, serde_json::to_string_pretty(&cfg_doc).unwrap()).unwrap();
+        fs::rename(&tmp_cfg, &cfg_path).unwrap();
+    };
+    write_cfg(1, 0.0);
+
+    let child = Command::new(bin_path())
+        .args([
+            "run",
+            "--instance",
+            instance_id,
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &runtime_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+        .env(
+            "SILVASONIC_RECORDER_TEST_FADVISE_ERRNO",
+            libc::EINVAL.to_string(),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn silvasonic-recorder for C1 two-run test");
+
+    let raw_dir = ws.join("data/raw");
+    let extract_run_ids = |dir: &Path| -> HashSet<String> {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stem = name.strip_suffix(".flac")?;
+                let core = stem.strip_suffix("_unsynced").unwrap_or(stem);
+                let parts: Vec<&str> = core.split('_').collect();
+                (parts.len() == 4).then(|| parts[2].to_string())
+            })
+            .collect()
+    };
+    let count_for_run = |dir: &Path, run_id: &str| -> usize {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(&format!("_{run_id}_"))
+            })
+            .count()
+    };
+
+    // Wait for Run 1 to promote at least 2 raw segments.
+    let deadline1 = Instant::now() + Duration::from_secs(12);
+    let run1_id = loop {
+        let runs = extract_run_ids(&raw_dir);
+        if let Some(r1) = runs.iter().next() {
+            if count_for_run(&raw_dir, r1) >= 2 {
+                break r1.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline1,
+            "C1: timed out waiting for Run 1 to promote 2 segments"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    // Trigger an in-process config reload -> starts Run 2 with a new `run_id` in the same process.
+    write_cfg(2, 3.0);
+
+    // Wait for Run 2 to promote at least 2 raw segments.
+    let deadline2 = Instant::now() + Duration::from_secs(12);
+    let run2_id = loop {
+        let runs = extract_run_ids(&raw_dir);
+        if let Some(r2) = runs.iter().find(|r| r.as_str() != run1_id.as_str()) {
+            if count_for_run(&raw_dir, r2) >= 2 {
+                break r2.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "C1: timed out waiting for Run 2 after config reload (seen runs={runs:?})"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    // SAFETY: `child.id()` is the live PID of our spawned child process; sending SIGTERM requests clean exit.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().expect("wait child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "C1: expected clean exit 0 on SIGTERM (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad json ({e}): {l}")))
+        .collect();
+
+    let started_runs: Vec<&str> = events
+        .iter()
+        .filter(|e| e["event"] == "pipeline.starting")
+        .filter_map(|e| e["run_id"].as_str())
+        .collect();
+    assert_eq!(
+        started_runs,
+        vec![run1_id.as_str(), run2_id.as_str()],
+        "C1: expected exactly 2 runs in one process: {started_runs:?}"
+    );
+
+    let advice_warnings: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["event"] == "segment.cache_advice_failed")
+        .collect();
+    assert_eq!(
+        advice_warnings.len(),
+        2,
+        "C1: expected exactly 2 segment.cache_advice_failed warnings (1 per run_id), got {}:\n{stdout}",
+        advice_warnings.len()
+    );
+    let warned_runs: Vec<Option<&str>> = advice_warnings
+        .iter()
+        .map(|w| w["run_id"].as_str())
+        .collect();
+    assert_eq!(
+        warned_runs,
+        vec![Some(run1_id.as_str()), Some(run2_id.as_str())],
+        "C1: expected one warning per run_id, got {advice_warnings:?}"
+    );
+    for w in &advice_warnings {
+        assert_eq!(w["level"], "warning");
+        assert_eq!(w["errno"].as_i64(), Some(i64::from(libc::EINVAL)));
+    }
+
+    let summary = events
+        .iter()
+        .find(|e| e["event"] == "recording.final_summary")
+        .unwrap_or_else(|| panic!("missing recording.final_summary:\n{stdout}"));
+    assert_eq!(summary["total_errors"].as_u64(), Some(0));
+    assert_eq!(
+        summary["pending_errors_since_last_summary"].as_u64(),
+        Some(0)
+    );
+
+    let status_doc: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(runtime_dir.join(instance_id).join("status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status_doc["recorder"]["start_count"].as_u64(),
+        Some(1),
+        "C1: both runs must happen in one process (start_count == 1): {status_doc}"
+    );
+    assert_eq!(
+        status_doc["meta"]["recording"]["failed_syncs"].as_u64(),
+        Some(0)
     );
 }
