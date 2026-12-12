@@ -1,0 +1,45 @@
+{
+  "contract_version": 1,
+  "version": "0.13.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "built_at": "2026-12-18T12:00:00Z",
+  "target_arch": "aarch64",
+  "target_os": "debian-13",
+  "min_schema_version": 5,
+  "contracts": {
+    "recorder-config": "1.0.0",
+    "service-status": "1.0.0",
+    "segment-journal": "1.0.0",
+    "release-manifest": "1.1.0",
+    "fleet-report": "1.0.0"
+  },
+  "artifacts": [
+    {
+      "path": "bin/silvasonic-recorder",
+      "kind": "binary",
+      "size_bytes": 3842048,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "executable": true
+    }
+  ],
+  "models": [
+    {
+      "id": "birdnet-v2.4-labels-de",
+      "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
+      "source_url": "https://raw.githubusercontent.com/birdnet-team/BirdNET-Analyzer/63871af6de567e1f12b86d2b7dec9f2d31aad90f/birdnet_analyzer/labels/V2.4/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
+      "sha256": "57c1cad5221ea12d993e76274b2d74a965a143893d96ba2c3473b3b060047b84",
+      "license": "CC-BY-NC-SA-4.0"
+    },
+    {
+      "id": "birdnet-v3.0-geomodel-14k-fp32",
+      "path": "birdnet/BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx",
+      "source_url": "https://zenodo.org/api/records/24362980/files/BirdNET+_Geomodel_V3.0.5_Global_14K.zip/content",
+      "size_bytes": 15280275,
+      "sha256": "d10a2e3194a7ad36776dc15128f6301ff3ea6dc7b2b880769aa2fd51c4904cc3",
+      "license": "Apache-2.0",
+      "archive_url": "https://zenodo.org/api/records/24362980/files/BirdNET+_Geomodel_V3.0.5_Global_14K.zip/content",
+      "archive_sha256": "3c1a7c36cc998596fa71688e0eab4fc3b08a663546feaa03c503b1ee1fefb41c",
+      "archive_member": "BirdNET+_Geomodel_V3.0.5_Global_14K/BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx"
+    }
+  ]
+}
