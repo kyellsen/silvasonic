@@ -1076,6 +1076,68 @@ class TestStage2DetectionAndPreflightRefusals:
         assert _tree_digest(root) == digest_nolock
         assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
 
+    def test_rev2_l1_stage1_over_stage2_refusal_message_and_uninstall_unblocks_stage1(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L1: refusal matches D5 (no DB restore claim) and uninstall unblocks Stage 1."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_s2_v1, rel_s2_v1 = _build_stage2_tarball(
+            tmp_path, version="0.13.0", commit="1" * 40, stage=2
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                ["--root", str(root), "install", "--skip-models", str(tb_s2_v1)],
+            )[0]
+            == 0
+        )
+        tb_s2_v2, rel_s2_v2 = _build_stage2_tarball(
+            tmp_path, version="0.14.0", commit="2" * 40, stage=2
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                ["--root", str(root), "install", "--skip-models", str(tb_s2_v2)],
+            )[0]
+            == 0
+        )
+        tb_s1, rel_s1 = _build_stage2_tarball(tmp_path, version="0.15.0", commit="3" * 40, stage=1)
+
+        # Case A: Active Stage 2 refusal must not promise a database restore on Stage 1 rollback.
+        code_ref, out_ref = _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1)])
+        assert code_ref == 3, out_ref
+        err_lower = out_ref["error"].lower()
+        assert "with database restore" not in err_lower, out_ref
+        assert "uninstall" in err_lower, out_ref
+
+        # Case B: --dry-run uninstall leaves current/previous untouched.
+        digest_before_dry = _tree_digest(root)
+        code_ud, out_ud = _run_installer(bin_dir, ["--root", str(root), "--dry-run", "uninstall"])
+        assert code_ud == 0, out_ud
+        assert _tree_digest(root) == digest_before_dry
+
+        # Case C: Live uninstall removes Stage 2 active links while keeping release directories,
+        # and a subsequent Stage 1 install succeeds cleanly with no stale Stage 2 previous link.
+        code_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert code_un == 0, out_un
+        assert out_un["releases_kept"] is True
+        assert (root / "opt" / "silvasonic" / "releases" / rel_s2_v1).is_dir()
+        assert (root / "opt" / "silvasonic" / "releases" / rel_s2_v2).is_dir()
+        assert not (root / "opt" / "silvasonic" / "current").exists()
+        assert not (root / "opt" / "silvasonic" / "current").is_symlink()
+        assert not (root / "opt" / "silvasonic" / "previous").exists()
+        assert not (root / "opt" / "silvasonic" / "previous").is_symlink()
+
+        code_s1, out_s1 = _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1)])
+        assert code_s1 == 0, out_s1
+        assert out_s1["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_s1
+        assert not (root / "opt" / "silvasonic" / "previous").exists()
+        assert not (root / "opt" / "silvasonic" / "previous").is_symlink()
+
 
 @pytest.mark.unit
 class TestStage2InstallHostFilesDropinsAndBoundary:
