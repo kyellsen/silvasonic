@@ -868,88 +868,16 @@
           loop: "{{ silvasonic_missing_services }}"
           changed_when: true
 
-    # --- Database -----------------------------------------------------------
-
-    # The migration step of the new ref runs against the database while the
-    # stack of the earlier ref still runs, and the stack is stopped only once
-    # the step has succeeded. A database the new code refuses therefore costs
-    # no recording: the play fails here and the station keeps running as it
-    # was. The step takes the write lock and writes its own backup beside the
-    # database before it changes anything (ADR-0039).
-    - name: Check whether the station has a database
-      ansible.builtin.stat:
-        path: "{{ silvasonic_database }}"
-      register: silvasonic_database_file
-
-    # A ref from before ADR-0039 has no migration step to run.
-    - name: Check whether the ref has a migration step
-      delegate_to: localhost
-      ansible.builtin.command:
-        argv:
-          - git
-          - cat-file
-          - -e
-          - "{{ silvasonic_commit }}:packages/core/src/silvasonic/core/database/migrate.py"
-        chdir: "{{ silvasonic_control_checkout }}"
-      register: silvasonic_has_migrate
-      changed_when: false
-      failed_when: false
-
-    # It runs beside recording Recorders, so it gets the limits compose.yml
-    # gives the service (ADR-0020). --replace: a container of this name left
-    # behind by an interrupted run must not fail the next one.
-    - name: Migrate the database with the new images while the old stack runs
-      ansible.builtin.command:
-        argv:
-          - podman
-          - run
-          - --rm
-          - --replace
-          - --name
-          - silvasonic-database-migrate-preflight
-          - --network
-          - none
-          - --memory
-          - 256m
-          - --cpus
-          - "0.5"
-          - --oom-score-adj
-          - "300"
-          - --volume
-          - "{{ silvasonic_database | dirname }}:/data/database:z"
-          - "localhost/{{ silvasonic_project }}_database-migrate:{{ silvasonic_commit }}"
-          - silvasonic.core.database.migrate
-      register: silvasonic_migrate
-      when:
-        - silvasonic_database_file.stat.exists
-        - silvasonic_has_migrate.rc == 0
-        - not silvasonic_fresh_database | bool
-      changed_when: silvasonic_migrate.rc == 0
-      failed_when: false
-
-    - name: Stop here if the migration step did not succeed
-      ansible.builtin.fail:
-        msg: >-
-          The migration step of {{ silvasonic_commit[:12] }} ended with exit code
-          {{ silvasonic_migrate.rc }}
-          ({{ silvasonic_migrate_exits[silvasonic_migrate.rc] | default('not a code the step documents') }}).
-          The running stack was not touched and `latest` still points at the
-          earlier images. To start this ref with an empty database instead,
-          run again with -e silvasonic_fresh_database=true.
-          Output of the step:
-          {{ (silvasonic_migrate.stdout_lines + silvasonic_migrate.stderr_lines) | join(' | ') }}
-      when:
-        - silvasonic_migrate is not skipped
-        - silvasonic_migrate.rc != 0
-
     # --- Native Recorder ----------------------------------------------------
 
-    # Installed while the old stack still records (ADR-0042, ADR-0051): a unit
-    # without a config file stands by in no_config without opening ALSA, and an
-    # installer or ABI verification failure aborts before the running stack
-    # stops. A second play of the same converged commit skips staging and
-    # installation completely so no tarball is reinstalled and no Recorder
-    # restarts; an upgrade runs through install.py's own rolling restart logic.
+    # Installed before the database migration while the old stack still records
+    # (ADR-0042, ADR-0051): a release installed without a config file stands by
+    # in no_config without opening ALSA, whereas a failure in install.py after a
+    # schema-4-to-5 migration would leave v0.9.3 unable to boot its Controller
+    # on the next restart. A second play of the same converged commit skips
+    # staging and installation completely so no tarball is reinstalled and no
+    # Recorder restarts; an upgrade runs through install.py's own rolling
+    # restart logic.
     - name: Install or converge the native Recorder release while the old stack records
       when: silvasonic_has_native_recorder | bool
       block:
@@ -1232,6 +1160,82 @@
             state: absent
           when: not (silvasonic_native_state.converged | bool)
           changed_when: false
+
+    # --- Database -----------------------------------------------------------
+
+    # The migration step of the new ref runs against the database only after
+    # the native Recorder install has succeeded and while the stack of the
+    # earlier ref still runs; the stack is stopped only once the migration has
+    # succeeded. A database the new code refuses therefore costs no recording:
+    # the play fails here and the station keeps running as it was (any newly
+    # installed native release without a config stands by). The step takes the
+    # write lock and writes its own backup beside the database before it
+    # changes anything (ADR-0039).
+    - name: Check whether the station has a database
+      ansible.builtin.stat:
+        path: "{{ silvasonic_database }}"
+      register: silvasonic_database_file
+
+    # A ref from before ADR-0039 has no migration step to run.
+    - name: Check whether the ref has a migration step
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - git
+          - cat-file
+          - -e
+          - "{{ silvasonic_commit }}:packages/core/src/silvasonic/core/database/migrate.py"
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_has_migrate
+      changed_when: false
+      failed_when: false
+
+    # It runs beside recording Recorders, so it gets the limits compose.yml
+    # gives the service (ADR-0020). --replace: a container of this name left
+    # behind by an interrupted run must not fail the next one.
+    - name: Migrate the database with the new images while the old stack runs
+      ansible.builtin.command:
+        argv:
+          - podman
+          - run
+          - --rm
+          - --replace
+          - --name
+          - silvasonic-database-migrate-preflight
+          - --network
+          - none
+          - --memory
+          - 256m
+          - --cpus
+          - "0.5"
+          - --oom-score-adj
+          - "300"
+          - --volume
+          - "{{ silvasonic_database | dirname }}:/data/database:z"
+          - "localhost/{{ silvasonic_project }}_database-migrate:{{ silvasonic_commit }}"
+          - silvasonic.core.database.migrate
+      register: silvasonic_migrate
+      when:
+        - silvasonic_database_file.stat.exists
+        - silvasonic_has_migrate.rc == 0
+        - not silvasonic_fresh_database | bool
+      changed_when: silvasonic_migrate.rc == 0
+      failed_when: false
+
+    - name: Stop here if the migration step did not succeed
+      ansible.builtin.fail:
+        msg: >-
+          The migration step of {{ silvasonic_commit[:12] }} ended with exit code
+          {{ silvasonic_migrate.rc }}
+          ({{ silvasonic_migrate_exits[silvasonic_migrate.rc] | default('not a code the step documents') }}).
+          The running stack was not touched and `latest` still points at the
+          earlier images. To start this ref with an empty database instead,
+          run again with -e silvasonic_fresh_database=true.
+          Output of the step:
+          {{ (silvasonic_migrate.stdout_lines + silvasonic_migrate.stderr_lines) | join(' | ') }}
+      when:
+        - silvasonic_migrate is not skipped
+        - silvasonic_migrate.rc != 0
 
     - name: Check whether a stack from an earlier ref is installed
       ansible.builtin.stat:
