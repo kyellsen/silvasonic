@@ -15,7 +15,6 @@ StartLimitBurst=5
 StartLimitIntervalSec=600s
 
 [Service]
-Slice=silvasonic.slice
 Type=notify
 NotifyAccess=main
 WatchdogSec=180s

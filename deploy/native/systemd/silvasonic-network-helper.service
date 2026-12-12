@@ -15,7 +15,6 @@ After=NetworkManager.service dbus.service systemd-tmpfiles-setup.service
 Wants=NetworkManager.service
 
 [Service]
-Slice=silvasonic.slice
 Type=notify
 NotifyAccess=main
 Restart=on-failure
