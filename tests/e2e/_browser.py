@@ -122,7 +122,7 @@ def _partial_container_logs(container: DockerContainer) -> str:
 
 
 def run_playwright(
-    network: Network,
+    network: Network | None,
     base_url: str,
     credentials: tuple[str, str],
     seeded: dict[str, str],
@@ -130,11 +130,12 @@ def run_playwright(
     timeout_s: float,
     *,
     extra_hosts: Mapping[str, str] | None = None,
+    network_mode: str | None = None,
 ) -> BrowserRun:
-    """Run the stack's specs in the Playwright image on ``network``; wait for its end.
+    """Run the stack's specs in the Playwright image on ``network`` or ``network_mode``.
 
     Args:
-        network: The stack's network; the gateway answers there at ``base_url``.
+        network: The stack's container network; pass ``None`` when ``network_mode`` is set.
         base_url: The gateway as the browser reaches it.
         credentials: The gateway's test login (``httpCredentials``).
         seeded: The ids the seed wrote, handed to the specs as JSON.
@@ -142,7 +143,13 @@ def run_playwright(
         timeout_s: How long the run may take before it counts as hung.
         extra_hosts: Optional fixed ``/etc/hosts`` entries (``--add-host``),
             e.g. pinning the gateway alias to its live address on ``network``.
+        network_mode: Optional container network mode (e.g. ``"host"`` for native
+            loopback stacks); mutually exclusive with ``network``.
     """
+    if (network is None) == (network_mode is None):
+        msg = "Pass exactly one of network or network_mode to run_playwright"
+        raise ValueError(msg)
+
     user, password = credentials
     results.chmod(0o777)  # container root is the host user under rootless Podman
     kwargs: dict[str, object] = {
@@ -153,6 +160,8 @@ def run_playwright(
         "security_opt": ["label=disable"],
         "working_dir": "/work",
     }
+    if network_mode is not None:
+        kwargs["network_mode"] = network_mode
     if extra_hosts:
         kwargs["extra_hosts"] = dict(extra_hosts)
     browser = (
@@ -166,8 +175,11 @@ def run_playwright(
         .with_env("SILVASONIC_E2E_PASSWORD", password)
         .with_env("SILVASONIC_E2E_SEED", json.dumps(seeded))
         .with_env("SILVASONIC_E2E_RESULTS", "/results")
-        .with_network(network)
-        .with_command(["node", "node_modules/@playwright/test/cli.js", "test", "--config", CONFIG])
+    )
+    if network is not None:
+        browser = browser.with_network(network)
+    browser = browser.with_command(
+        ["node", "node_modules/@playwright/test/cli.js", "test", "--config", CONFIG]
     )
     browser.start()
     try:
