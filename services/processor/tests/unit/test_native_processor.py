@@ -312,3 +312,152 @@ class TestWatchdogTouchCadence:
             await svc._wait_for_shutdown_touching(0.06)
 
         assert svc._ctx.health.touch.call_count >= 2
+
+    @staticmethod
+    def _make_liveness_service(*, liveness_timeout: float = 0.25) -> Any:
+        import time
+
+        svc: Any = ProcessorService.__new__(ProcessorService)
+        svc._ctx = MagicMock()
+        svc._ctx.health = HealthMonitor(liveness_timeout=liveness_timeout)
+        svc._env_config = MagicMock(
+            PROCESSOR_LOG_STARTUP_S=0,
+            PROCESSOR_LOG_SUMMARY_INTERVAL_S=300,
+        )
+        svc._settings = StorageSettings().model_copy(
+            update={"cleanup_interval_s": 0.05, "index_interval_s": 0.01}
+        )
+        svc._shutdown_event = asyncio.Event()
+        svc._recordings_dir = Path("/data/recorder")
+        svc._total_indexed = 0
+        svc._last_indexed_at = None
+        svc._reconciled_count = 0
+        svc._indexer_state = indexer.IndexerState()
+        svc._disk_usage_percent = 0.0
+        svc._janitor_mode = RetentionMode.IDLE.value
+        svc._files_deleted_total = 0
+        svc._cloud_sync_fallback = False
+        svc._last_cleanup_at = None
+        svc._maintenance_task = None
+        svc._last_wal_checkpoint_at = time.monotonic()
+        svc._refresh_config = AsyncMock()
+        svc._run_reconciliation_audit_once = AsyncMock()
+        svc._run_detection_retention = AsyncMock()
+        svc._run_wal_checkpoint = AsyncMock()
+        svc._run_journal_pruning = AsyncMock()
+        return svc
+
+    async def test_hung_indexer_turns_liveness_red_while_maintenance_and_upload_run(
+        self,
+    ) -> None:
+        """M2: A wedged Indexer must turn ``health.is_live()`` False despite background tasks."""
+        import contextlib
+
+        svc = self._make_liveness_service(liveness_timeout=0.25)
+        never = asyncio.Event()
+        hung = asyncio.Event()
+        calls = 0
+
+        async def hanging_index(*_: object, **__: object) -> indexer.IndexResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return indexer.IndexResult()
+            hung.set()
+            await never.wait()
+            return indexer.IndexResult()
+
+        async def active_upload_loop(worker_self: Any) -> None:
+            on_progress = getattr(worker_self, "_on_progress", None)
+            while not svc._shutdown_event.is_set():
+                if callable(on_progress):
+                    on_progress()
+                else:
+                    svc.health.touch()
+                await asyncio.sleep(0.02)
+
+        cleanup = AsyncMock(
+            return_value=janitor.JanitorResult(mode=RetentionMode.IDLE, disk_usage_percent=1.0)
+        )
+        with (
+            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.01),
+            patch("silvasonic.processor.upload_worker.UploadWorker.run", active_upload_loop),
+            patch("silvasonic.processor.__main__.EnrichmentTask") as enrichment,
+            patch("silvasonic.processor.__main__.get_session"),
+            patch("silvasonic.processor.__main__.indexer.index_recordings", hanging_index),
+            patch("silvasonic.processor.__main__.janitor.run_cleanup_safe", cleanup),
+        ):
+            enrichment.for_analyzers.return_value.stop = AsyncMock()
+            task = asyncio.create_task(svc.run())
+            try:
+                await asyncio.wait_for(hung.wait(), timeout=2.0)
+                await asyncio.sleep(0.7)  # > 2.5x liveness_timeout while Indexer is hung
+                live = svc.health.is_live()
+            finally:
+                svc._shutdown_event.set()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        assert live is False, "hung Indexer must turn HealthMonitor.is_live() False"
+
+    async def test_hung_maintenance_turns_liveness_red_while_progressing_pass_stays_live(
+        self,
+    ) -> None:
+        """M2: Progressing Janitor pass stays live; hung Janitor turns ``is_live()`` False."""
+        import contextlib
+
+        svc = self._make_liveness_service(liveness_timeout=0.25)
+        never = asyncio.Event()
+        slow_done = asyncio.Event()
+        hung = asyncio.Event()
+        calls = 0
+
+        async def slow_then_hanging_cleanup(
+            *_args: Any, on_progress: Any = None, **_kwargs: Any
+        ) -> janitor.JanitorResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Legitimate long pass > liveness_timeout that touches on_progress each batch
+                for _ in range(7):
+                    if callable(on_progress):
+                        on_progress()
+                    await asyncio.sleep(0.05)
+                slow_done.set()
+                return janitor.JanitorResult(mode=RetentionMode.DEFENSIVE, disk_usage_percent=82.0)
+            hung.set()
+            await never.wait()
+            return janitor.JanitorResult(mode=RetentionMode.IDLE, disk_usage_percent=1.0)
+
+        with (
+            patch("silvasonic.processor.__main__.MAINTENANCE_TICK_S", 0.01),
+            patch("silvasonic.processor.upload_worker.UploadWorker") as worker,
+            patch("silvasonic.processor.__main__.EnrichmentTask") as enrichment,
+            patch("silvasonic.processor.__main__.get_session"),
+            patch(
+                "silvasonic.processor.__main__.indexer.index_recordings",
+                AsyncMock(return_value=indexer.IndexResult()),
+            ),
+            patch(
+                "silvasonic.processor.__main__.janitor.run_cleanup_safe",
+                slow_then_hanging_cleanup,
+            ),
+        ):
+            worker.return_value.run = AsyncMock()
+            enrichment.for_analyzers.return_value.stop = AsyncMock()
+            task = asyncio.create_task(svc.run())
+            try:
+                await asyncio.wait_for(slow_done.wait(), timeout=2.0)
+                live_during_progress = svc.health.is_live()
+                await asyncio.wait_for(hung.wait(), timeout=2.0)
+                await asyncio.sleep(0.75)  # > 2.5x liveness_timeout after maintenance hangs
+                live_after_hang = svc.health.is_live()
+            finally:
+                svc._shutdown_event.set()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        assert live_during_progress is True
+        assert live_after_hang is False, "hung Janitor must turn HealthMonitor.is_live() False"
