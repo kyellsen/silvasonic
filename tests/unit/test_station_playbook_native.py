@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from typing import Any
 import build_release
 import compose
 import jinja2
+import measure_station
 import pytest
 import yaml
 
@@ -40,6 +42,7 @@ import install as native_install
 _ROOT = Path(__file__).resolve().parents[2]
 _PLAYBOOK = _ROOT / "deploy" / "prototype" / "station.yml"
 _TMPFILES = _ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
+_NATIVE_README = _ROOT / "deploy" / "native" / "README.md"
 _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
 _VERSION = "0.9.4"
@@ -1382,3 +1385,86 @@ class TestR7EndOfPlayNativeRecorderSummary:
         )
         # Ensure stat import is exercised for regular-file check coverage.
         assert stat.S_ISREG((rec_dir / "status.json").stat().st_mode)
+
+
+@pytest.mark.unit
+class TestR12RunbookExecutableCommands:
+    """Machine-checkable execution of runbook commands in ``deploy/native/README.md``."""
+
+    def test_l1_runbook_status_json_oneliners_tolerate_non_recorder_status_files(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: every status.json python3 one-liner tolerates api/controller status files."""
+        readme = _NATIVE_README.read_text(encoding="utf-8")
+        snippets = re.findall(
+            r"python3 -c '([^'\n]+/run/silvasonic/\*/status\.json[^'\n]*)'", readme
+        )
+        assert len(snippets) >= 3, f"Expected >= 3 status.json one-liners, found {len(snippets)}"
+
+        rt = tmp_path / "run_silvasonic"
+        (rt / "api").mkdir(parents=True)
+        (rt / "api" / "status.json").write_text(
+            json.dumps({"service": "api", "contract_version": 1, "meta": None}),
+            encoding="utf-8",
+        )
+        (rt / "controller").mkdir(parents=True)
+        (rt / "controller" / "status.json").write_text(
+            json.dumps({"service": "controller", "contract_version": 1, "meta": {}}),
+            encoding="utf-8",
+        )
+        (rt / _INVENTED_ID_1).mkdir(parents=True)
+        (rt / _INVENTED_ID_1 / "status.json").write_text(
+            (
+                _ROOT
+                / "contracts"
+                / "service-status"
+                / "examples"
+                / "valid_recorder_rust_recording.json"
+            ).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+        for code in snippets:
+            rewritten = code.replace("/run/silvasonic", str(rt))
+            proc = subprocess.run(
+                [sys.executable, "-c", rewritten],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"Runbook snippet failed:\n{code}\nstderr:\n{proc.stderr}"
+            assert _INVENTED_ID_1 in proc.stdout, (
+                f"Runbook snippet produced no output for Recorder:\n{code}\nstdout:\n{proc.stdout}"
+            )
+            assert "api/status.json" not in proc.stdout
+            assert "controller/status.json" not in proc.stdout
+
+    def test_l2_runbook_24h_flac_find_pattern_matches_real_segment_filenames(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: the 24 h FLAC count find pattern matches real SEGMENT_RE segment names."""
+        readme = _NATIVE_README.read_text(encoding="utf-8")
+        matches = re.findall(r'find [^\n`]+/data/raw -name "([^"]+\.flac)"', readme)
+        assert len(matches) == 1, f"Expected 1 FLAC find pattern in runbook, found {matches}"
+        pattern = matches[0]
+
+        seg_today = "2026-12-11T00-00-00Z_10s_run1_00000000.flac"
+        seg_other = "2026-12-10T23-59-50Z_10s_run1_00000000.flac"
+        assert measure_station.SEGMENT_RE.match(seg_today) is not None
+        assert measure_station.SEGMENT_RE.match(seg_other) is not None
+
+        raw_dir = tmp_path / "data" / "raw"
+        raw_dir.mkdir(parents=True)
+        (raw_dir / seg_today).write_bytes(b"fLaC")
+        (raw_dir / seg_other).write_bytes(b"fLaC")
+
+        proc = subprocess.run(
+            ["bash", "-c", f'DAY=2026-12-11; find "{raw_dir}" -name "{pattern}"'],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        found = [Path(line).name for line in proc.stdout.splitlines() if line.strip()]
+        assert found == [seg_today], (
+            f"Runbook pattern {pattern!r} matched {found!r}, expected {[seg_today]!r}"
+        )
