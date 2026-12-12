@@ -307,6 +307,91 @@ class TestRunAllSeedersIntegration:
         assert modules == {"birdnet": True, "bats": False, "cloud_sync": False}
         assert user_count == 0, "fresh seeding must create zero users (ADR-0034)"
 
+    async def test_run_all_seeders_honors_silvasonic_config_dir(
+        self,
+        tmp_path: Path,
+        station_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """run_all_seeders() loads defaults.yml and profiles/*.yml from SILVASONIC_CONFIG_DIR."""
+        from silvasonic.controller.seeder import run_all_seeders
+
+        custom_cfg = tmp_path / "external-release" / "share" / "config"
+        custom_profiles = custom_cfg / "profiles"
+        custom_profiles.mkdir(parents=True)
+        (custom_cfg / "defaults.yml").write_text(
+            """
+station:
+  name: "External Release Station"
+  latitude: null
+  longitude: null
+recording:
+  auto_enrollment: false
+  max_microphones: 3
+""",
+            encoding="utf-8",
+        )
+        (custom_profiles / "external_mic.yml").write_text(
+            """
+schema_version: "2.0"
+slug: external_mic
+name: External Release Mic
+description: Loaded strictly from SILVASONIC_CONFIG_DIR.
+audio:
+  sample_rate_hz: 48000
+  channels: 1
+  sample_format: S16LE
+processing:
+  gain_db: 0.0
+stream:
+  raw_enabled: true
+  processed_enabled: true
+  segment_duration_s: 10
+""",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(custom_cfg))
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        engine = create_station_engine(station_db)
+        session_factory = async_sessionmaker(
+            engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+
+        failed = await run_all_seeders(session_factory)
+
+        async with session_factory() as session:
+            station_row = await session.get(SettingsSection, "station")
+            recording_row = await session.get(SettingsSection, "recording")
+            slugs = list(
+                (await session.execute(text("SELECT slug FROM microphone_profiles")))
+                .scalars()
+                .all()
+            )
+
+        await engine.dispose()
+
+        assert failed == []
+        assert station_row is not None
+        assert station_row.value["name"] == "External Release Station"
+        assert recording_row is not None
+        assert recording_row.value["auto_enrollment"] is False
+        assert recording_row.value["max_microphones"] == 3
+        assert slugs == ["external_mic"]
+
 
 @pytest.mark.integration
 class TestRunAllSeedersCloudSync:
