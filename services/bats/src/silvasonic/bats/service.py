@@ -4,21 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from silvasonic.analysis.worker import AnalysisOutcome, AnalysisWorker
-from silvasonic.bats.analysis import RecordingAnalysis, analysis_steps
-from silvasonic.bats.clips import CLIPS_DIR, clip_filename, remove_partial_clips, write_clip
-from silvasonic.bats.detections import build_detection, clip_bounds_s
-from silvasonic.bats.model import LABELS, BsgBatModel, Classifier, ModelFileError
-from silvasonic.bats.selftest import SelfTestError, self_test
+from silvasonic.bats.constants import CLIPS_DIR, SAMPLE_RATE
 from silvasonic.bats.settings import BatsEnvSettings
-from silvasonic.bats.species import ANALYZER, label_species_id, register_species
-from silvasonic.bats.spectrogram import SAMPLE_RATE
+from silvasonic.bats.species import ANALYZER, register_species
 from silvasonic.bats.stats import BatsStats
 from silvasonic.core.database.analysis_models import (
     AnalysisModelConflictError,
@@ -30,7 +27,6 @@ from silvasonic.core.database.models.system import SettingsSection
 from silvasonic.core.database.pull import count_pending, mark_skipped
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_read_session, get_session
-from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import CLAIM_LEASE, REASON_SAMPLE_RATE_UNSUPPORTED
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
@@ -39,7 +35,56 @@ from silvasonic.core.service import HOLD_TOUCH_INTERVAL_S
 from sqlalchemy import ColumnElement, select
 from sqlalchemy.exc import SQLAlchemyError
 
+if TYPE_CHECKING:
+    from silvasonic.bats.analysis import RecordingAnalysis
+    from silvasonic.bats.model import Classifier
+
 log = structlog.get_logger()
+
+# Lazy ML/numeric/audio imports (ADR-0042 §2.5, Ruling E-1): while idle without
+# its activation marker, Bats keeps numpy, soundfile, and onnxruntime completely
+# out of ``sys.modules``.  PEP 562 ``__getattr__`` preserves module attribute
+# patching in unit/integration tests.
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "analysis_steps": ("silvasonic.bats.analysis", "analysis_steps"),
+    "clip_filename": ("silvasonic.bats.clips", "clip_filename"),
+    "remove_partial_clips": ("silvasonic.bats.clips", "remove_partial_clips"),
+    "write_clip": ("silvasonic.bats.clips", "write_clip"),
+    "build_detection": ("silvasonic.bats.detections", "build_detection"),
+    "clip_bounds_s": ("silvasonic.bats.detections", "clip_bounds_s"),
+    "BsgBatModel": ("silvasonic.bats.model", "BsgBatModel"),
+    "LABELS": ("silvasonic.bats.model", "LABELS"),
+    "ModelFileError": ("silvasonic.bats.model", "ModelFileError"),
+    "SelfTestError": ("silvasonic.bats.selftest", "SelfTestError"),
+    "self_test": ("silvasonic.bats.selftest", "self_test"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazy ML/numeric/audio dependency, honouring module-level test patches."""
+    if name in globals():
+        return globals()[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(importlib.import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _permanent_init_errors() -> tuple[type[Exception], ...]:
+    """Return permanent model-init error types lazily (avoiding eager NumPy import)."""
+    return (_lazy("ModelFileError"), _lazy("SelfTestError"), AnalysisModelConflictError)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "PERMANENT_INIT_ERRORS":
+        return _permanent_init_errors()
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 #: Section of the ``settings`` table the worker reads.
 SETTINGS_SECTION = "bats"
@@ -48,10 +93,6 @@ SKIP_BATCH = 500
 #: Seconds between two rounds of marking skipped recordings and counting the
 #: backlog. Both read every recording that has no entry of this analyzer yet.
 HOUSEKEEPING_INTERVAL_S = 30.0
-#: Errors at start that every later attempt in the same container meets
-#: again: weights that are not the pinned file, arithmetic that misses the
-#: golden values, a model row that describes the model differently.
-PERMANENT_INIT_ERRORS = (ModelFileError, SelfTestError, AnalysisModelConflictError)
 #: Seconds between two attempts to start after any other error, such as a
 #: read error of the weights. The backlog loses nothing by the wait, and
 #: every attempt reads the 83 MB weights from the disk the Recorder writes to.
@@ -89,7 +130,7 @@ def model_meta(info: AnalysisModelInfo) -> dict[str, str]:
     }
 
 
-class BatsService(AnalysisWorker[Classifier, BatsStats]):
+class BatsService(AnalysisWorker["Classifier", BatsStats]):
     """Bat analysis worker: pulls ultrasonic recordings and stores bat passes.
 
     Reads the Raw stream of microphones that record at 384 kHz, looks for
@@ -122,15 +163,10 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         # Snapshot Refresh: monitor the worker's tuning (ADR-0031)
         self._config_sections = [SETTINGS_SECTION]
         self._model = model
+        self._model_load_lock = threading.Lock()
         self._provenance: AnalysisModelInfo | None = None
         self._backlog_pending = 0
         self._housekeeping_due = 0.0
-
-        # Pictures and descriptions of the bat species: Wikipedia lookups in a
-        # task of their own, never in the analysis loop
-        self.enrichment = EnrichmentTask(
-            Path(env_settings.WORKSPACE_DIR), ANALYZER, label_species_id
-        )
 
     def get_extra_meta(self) -> dict[str, Any]:
         """Add backlog, counters and the model's provenance to the heartbeat."""
@@ -174,6 +210,11 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
             )
         self.bats_config = config
 
+    def _load_model_serialized(self, model_dir: Path, threads: int) -> Classifier:
+        """Open weights inside a process-wide lock so rapid E-1 toggles never overlap."""
+        with self._model_load_lock:
+            return cast("Classifier", _lazy("BsgBatModel")(model_dir, threads))
+
     async def _open_model(self) -> Classifier:
         """Return the classifier.
 
@@ -187,10 +228,12 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         """
         if self._model is None:
             loop = asyncio.get_running_loop()
+            self.health.touch()
             model = await loop.run_in_executor(
-                None, BsgBatModel, self.model_dir, self.bats_config.thread_count
+                None, self._load_model_serialized, self.model_dir, self.bats_config.thread_count
             )
-            result = await loop.run_in_executor(None, self_test, model)
+            self.health.touch()
+            result = await loop.run_in_executor(None, _lazy("self_test"), model)
             log.info(
                 "bats.self_test_passed",
                 segment_deviation=result.segment_deviation,
@@ -212,7 +255,7 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         modified_before = time.time() - CLAIM_LEASE.total_seconds()
         loop = asyncio.get_running_loop()
         removed = await loop.run_in_executor(
-            None, remove_partial_clips, self.clips_dir, modified_before
+            None, _lazy("remove_partial_clips"), self.clips_dir, modified_before
         )
         if removed:
             log.info("bats.partial_clips_removed", count=removed)
@@ -253,26 +296,31 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         """
         config = self.bats_config
         loop = asyncio.get_running_loop()
-        steps = analysis_steps(audio_path, model, config)
+        steps = _lazy("analysis_steps")(audio_path, model, config)
         analysis: RecordingAnalysis | None = None
         while analysis is None:
             self.health.touch()
             analysis = await loop.run_in_executor(None, next, steps)
 
+        labels = _lazy("LABELS")
+        clip_bounds_fn = _lazy("clip_bounds_s")
+        clip_filename_fn = _lazy("clip_filename")
+        write_clip_fn = _lazy("write_clip")
+        build_detection_fn = _lazy("build_detection")
         detections: list[Detection] = []
         for bat_pass in analysis.passes:
-            clip_start_s, clip_end_s = clip_bounds_s(
+            clip_start_s, clip_end_s = clip_bounds_fn(
                 bat_pass, analysis.duration_s, config.clip_padding_s
             )
-            name = clip_filename(
-                recording.id, clip_start_s, clip_end_s, LABELS[bat_pass.label_index]
+            name = clip_filename_fn(
+                recording.id, clip_start_s, clip_end_s, labels[bat_pass.label_index]
             )
             self.health.touch()
             written = await loop.run_in_executor(
-                None, write_clip, audio_path, self.clips_dir / name, clip_start_s, clip_end_s
+                None, write_clip_fn, audio_path, self.clips_dir / name, clip_start_s, clip_end_s
             )
             detections.append(
-                build_detection(
+                build_detection_fn(
                     recording_id=recording.id,
                     recording_started_at=recording.started_at,
                     duration_s=analysis.duration_s,
@@ -323,7 +371,7 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
     def after_finish(
         self, recording: Recording, outcome: AnalysisOutcome, elapsed_s: float
     ) -> None:
-        """Count the stored result and hand its species to the enrichment."""
+        """Count the stored result."""
         # The entries this worker stores are its own (see ``analyse``)
         state = cast(BatsAnalysisState, outcome.state)
         self.stats.record_analyzed(
@@ -333,8 +381,6 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
             state.windows,
             state.windows_active,
         )
-        # Handing over returns at once: no I/O, and nothing from the lookup comes back here
-        self.enrichment.enqueue(detection.label for detection in outcome.detections)
 
     async def _register_model(self, info: AnalysisModelInfo) -> None:
         """Register the model's row, waiting out a database that is not available.
@@ -361,13 +407,6 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                 if self._shutdown_event.is_set():
                     raise
 
-    async def _teardown(self) -> None:
-        """Stop the enrichment task, then the shared infrastructure."""
-        try:
-            await self.enrichment.stop()
-        finally:
-            await super()._teardown()
-
     async def ready_model(self) -> Classifier | None:
         """Open the model and register its row; ``None`` once stopped without one.
 
@@ -384,6 +423,9 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         frames hold the model as well; the event loop and the executor let go
         of them as soon as the wait first yields.
         """
+        if self.env_settings.WORKER_MARKER_REQUIRED:
+            await self._refresh_config()
+        permanent_errors = _permanent_init_errors()
         while True:
             self.health.update_status("bats", True, "loading model")
             model: Classifier | None = None
@@ -393,7 +435,11 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                 # Results are stored only under a row that describes this model (ADR-0046)
                 await self._register_model(model.provenance)
                 return model
-            except PERMANENT_INIT_ERRORS as e:
+            except asyncio.CancelledError:
+                del model
+                self._model = None
+                raise
+            except permanent_errors as e:
                 permanent, reason = True, str(e)
                 log.error("bats.init_failed", error=reason)
             except Exception as e:
@@ -408,6 +454,11 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
             await self._wait_or_stop(INIT_RETRY_INTERVAL_S)
             if self._shutdown_event.is_set():
                 return None
+
+    async def release_model(self) -> None:
+        """Release loaded classifier and provenance before returning to idle (Ruling E-1)."""
+        self._model = None
+        self._provenance = None
 
     async def _wait_or_stop(self, seconds: float) -> None:
         """Wait *seconds* or until stopped, touching the liveness watchdog meanwhile."""
@@ -424,7 +475,7 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
                 )
 
     async def on_ready(self, model: Classifier) -> None:
-        """Note the model, clean up after killed clip writes, start the enrichment."""
+        """Note the model and clean up after killed clip writes."""
         self._provenance = model.provenance
         log.info("bats.model_ready", **model_meta(model.provenance))
         try:
@@ -432,4 +483,3 @@ class BatsService(AnalysisWorker[Classifier, BatsStats]):
         except Exception as e:
             # Housekeeping: the files wait for the next start
             log.warning("bats.partial_clip_cleanup_failed", error=str(e))
-        self.enrichment.start()

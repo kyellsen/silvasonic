@@ -1150,7 +1150,6 @@ class TestRunHandlesRecordings:
         assert [call.args for call in log.warning.call_args_list] == [("bats.claim_lost",)]
         stats = service.stats
         assert (stats.total_analyzed, stats.total_hits, stats.total_errors) == (0, 0, 0)
-        assert service.enrichment.pending == ()
         (detection,) = pull.finish.await_args.args[3]
         assert detection.clip_path is not None
         assert (tmp_path / "bats" / detection.clip_path).is_file()
