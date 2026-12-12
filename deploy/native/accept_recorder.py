@@ -1752,6 +1752,24 @@ def _rename_data_root_file(
     return path.parent / dst_name
 
 
+def _unlink_data_root_file(
+    path: Path,
+    *,
+    data_root_dir: Path | None = None,
+    runner: SqliteOwnerRunner | None = None,
+) -> None:
+    base_dir, dir_parts, filename = _resolve_base_and_parts(path, data_root_dir)
+    _data_root_fs_op(
+        base_dir,
+        {
+            "op": "unlink_file",
+            "dir_parts": dir_parts,
+            "filename": filename,
+        },
+        runner=runner,
+    )
+
+
 class _FaultInterrupted(BaseException):
     """Raised by temporary signal handlers so fault cleanup restores station state."""
 
@@ -2055,6 +2073,7 @@ def _run_fault_config_change(
     orig_rev = int(original_doc["revision"])
     bumped_rev = orig_rev + 1
     issues: list[str] = []
+    may_have_written = False
     written = False
     restored_file = False
 
@@ -2074,12 +2093,19 @@ def _run_fault_config_change(
     try:
         updated = dict(original_doc)
         updated["revision"] = bumped_rev
-        _atomic_write_text(
-            target.config_path,
-            json.dumps(updated, indent=2) + "\n",
-            data_root_dir=target.data_root_dir,
-        )
-        written = True
+        may_have_written = True
+        if is_main_thread:
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled_signals)
+        try:
+            _atomic_write_text(
+                target.config_path,
+                json.dumps(updated, indent=2) + "\n",
+                data_root_dir=target.data_root_dir,
+            )
+            written = True
+        finally:
+            if is_main_thread:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, handled_signals)
 
         deadline = time.monotonic() + timeout_s
         applied = False
@@ -2107,7 +2133,13 @@ def _run_fault_config_change(
             for sig in handled_signals:
                 signal.signal(sig, signal.SIG_IGN)
         try:
-            if written and not restored_file:
+            needs_restore = written
+            if not needs_restore and may_have_written:
+                try:
+                    needs_restore = _read_config_text(target.config_path) != original_text
+                except (OSError, RuntimeError) as _exc:
+                    needs_restore = True
+            if needs_restore and not restored_file:
                 _atomic_write_text(
                     target.config_path, original_text, data_root_dir=target.data_root_dir
                 )
@@ -2162,6 +2194,7 @@ def _run_fault_config_remove(
     ts = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
     aside_name = f"{target.config_path.name}.accept-fault.{ts}.{secrets.token_hex(6)}"
     aside_path = target.config_path.parent / aside_name
+    may_have_moved = False
     moved_aside = False
     restored_file = False
 
@@ -2174,6 +2207,7 @@ def _run_fault_config_remove(
 
     entered_standby = False
     finalised = False
+    config_reappeared = False
     interrupted_signum: int | None = None
 
     if is_main_thread:
@@ -2182,13 +2216,20 @@ def _run_fault_config_remove(
             signal.signal(sig, _on_signal)
 
     try:
-        aside_path = _rename_data_root_file(
-            target.config_path,
-            aside_name,
-            data_root_dir=target.data_root_dir,
-            allow_replace=False,
-        )
-        moved_aside = True
+        may_have_moved = True
+        if is_main_thread:
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled_signals)
+        try:
+            aside_path = _rename_data_root_file(
+                target.config_path,
+                aside_name,
+                data_root_dir=target.data_root_dir,
+                allow_replace=False,
+            )
+            moved_aside = True
+        finally:
+            if is_main_thread:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, handled_signals)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
@@ -2207,16 +2248,28 @@ def _run_fault_config_remove(
                 finalised = True
             if entered_standby and finalised:
                 break
+            if not entered_standby and os.path.lexists(target.config_path):
+                config_reappeared = True
+                break
             time.sleep(0.05)
 
-        if not entered_standby:
+        if config_reappeared:
             issues.append(
-                f"recorder did not enter standby(no_config) within {timeout_s:.1f}s after removal"
+                f"{target.config_path.name} reappeared on disk before recorder entered "
+                "standby(no_config) (a running Controller rewrites removed configs within ~1s); "
+                "stop the Controller before running --fault config-remove"
             )
-        if not finalised:
-            issues.append(
-                f"open segment was not finalised to journal within {timeout_s:.1f}s after removal"
-            )
+        else:
+            if not entered_standby:
+                issues.append(
+                    f"recorder did not enter standby(no_config) within {timeout_s:.1f}s "
+                    "after removal"
+                )
+            if not finalised:
+                issues.append(
+                    f"open segment was not finalised to journal within {timeout_s:.1f}s "
+                    "after removal"
+                )
     except _FaultInterrupted as exc:
         interrupted_signum = exc.signum
     finally:
@@ -2224,13 +2277,24 @@ def _run_fault_config_remove(
             for sig in handled_signals:
                 signal.signal(sig, signal.SIG_IGN)
         try:
-            if moved_aside and not restored_file:
-                _rename_data_root_file(
-                    aside_path,
-                    target.config_path.name,
-                    data_root_dir=target.data_root_dir,
-                    allow_replace=True,
-                )
+            needs_restore = moved_aside or (may_have_moved and os.path.lexists(aside_path))
+            if needs_restore and not restored_file:
+                keep_reappeared = False
+                if config_reappeared and os.path.lexists(target.config_path):
+                    try:
+                        current_doc = json.loads(_read_config_text(target.config_path))
+                        keep_reappeared = isinstance(current_doc, dict)
+                    except (OSError, RuntimeError, ValueError) as _exc:
+                        keep_reappeared = False
+                if keep_reappeared:
+                    _unlink_data_root_file(aside_path, data_root_dir=target.data_root_dir)
+                else:
+                    _rename_data_root_file(
+                        aside_path,
+                        target.config_path.name,
+                        data_root_dir=target.data_root_dir,
+                        allow_replace=True,
+                    )
                 restored_file = True
         finally:
             if is_main_thread:
@@ -2240,26 +2304,28 @@ def _run_fault_config_remove(
     if interrupted_signum is not None:
         raise SystemExit(128 + interrupted_signum)
 
-    deadline = time.monotonic() + timeout_s
-    resumed = False
-    while time.monotonic() < deadline:
-        doc, _ = _read_status(runtime_dir, target.instance_id)
-        rec = doc.get("recorder") if isinstance(doc, dict) else None
-        if isinstance(rec, dict) and rec.get("state") == "recording":
-            resumed = True
-            break
-        time.sleep(0.05)
+    if not config_reappeared:
+        deadline = time.monotonic() + timeout_s
+        resumed = False
+        while time.monotonic() < deadline:
+            doc, _ = _read_status(runtime_dir, target.instance_id)
+            rec = doc.get("recorder") if isinstance(doc, dict) else None
+            if isinstance(rec, dict) and rec.get("state") == "recording":
+                resumed = True
+                break
+            time.sleep(0.05)
 
-    if not resumed:
-        issues.append(
-            f"recorder did not resume recording within {timeout_s:.1f}s after config restore"
-        )
+        if not resumed:
+            issues.append(
+                f"recorder did not resume recording within {timeout_s:.1f}s after config restore"
+            )
 
     return {
         "name": "fault_config_remove",
         "ok": not issues,
         "instance_id": target.instance_id,
         "finalised": finalised,
+        "config_reappeared": config_reappeared,
         "issues": issues,
     }
 

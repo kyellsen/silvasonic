@@ -46,7 +46,106 @@ _PYPROJECT_DEFAULT_TIMEOUT_S = float(
     ]["timeout"]
 )
 _DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
+_DEFAULT_SIGKILL_RESTART_DELAY_S = 5.0
 _FAULT_BUDGET_HEADROOM_S = 10.0
+
+_MUTATION_HOOK_BOOTSTRAP = """
+import importlib.util, os, sys
+from pathlib import Path
+
+script_path = Path(sys.argv[1])
+hook_op = os.environ["SILVASONIC_TEST_HOOK_OP"]
+marker_path = Path(os.environ["SILVASONIC_TEST_HOOK_MARKER"])
+
+spec = importlib.util.spec_from_file_location("silvasonic_accept_hooked", script_path)
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+
+orig_fs_op = mod._data_root_fs_op
+signalled = False
+
+def _hooked_fs_op(data_root_dir, op, **kwargs):
+    global signalled
+    res = orig_fs_op(data_root_dir, op, **kwargs)
+    if not signalled and op.get("op") == hook_op:
+        signalled = True
+        tmp = marker_path.with_suffix(".tmp")
+        tmp.write_text(hook_op, encoding="utf-8")
+        os.replace(tmp, marker_path)
+    return res
+
+mod._data_root_fs_op = _hooked_fs_op
+sys.exit(mod.main(sys.argv[2:]))
+""".strip()
+
+
+def _parse_systemd_duration_s(
+    raw: str, *, default: float = _DEFAULT_SIGKILL_RESTART_DELAY_S
+) -> float:
+    """Parse systemd duration strings (``2s``, ``500ms``, ``1min``) matching accept_recorder.py."""
+    text = raw.strip().lower()
+    if not text:
+        return default
+    for suffix, scale in (("ms", 0.001), ("us", 1e-6), ("min", 60.0), ("s", 1.0)):
+        if text.endswith(suffix):
+            num = text[: -len(suffix)].strip()
+            try:
+                return float(num) * scale
+            except ValueError:
+                return default
+    try:
+        return float(text)
+    except ValueError:
+        return default
+
+
+def _read_max_restart_delay_s(root: Path) -> float:
+    """Return the max ``RestartUSec`` in ``root.parent/systemctl-state.json`` (default 5.0 s)."""
+    state_file = root.parent / "systemctl-state.json"
+    delays: list[float] = []
+    if state_file.is_file():
+        try:
+            doc = json.loads(state_file.read_text(encoding="utf-8"))
+        except OSError, json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict):
+            for unit_info in doc.values():
+                if isinstance(unit_info, dict) and isinstance(unit_info.get("RestartUSec"), str):
+                    delays.append(_parse_systemd_duration_s(unit_info["RestartUSec"]))
+    return max(delays) if delays else _DEFAULT_SIGKILL_RESTART_DELAY_S
+
+
+def _spawn_accept_with_mutation_hook(
+    env: _FakeStationEnv,
+    argv: list[str],
+    *,
+    hook_op: str,
+    ready_marker: Path,
+) -> subprocess.Popen[str]:
+    """Spawn ``accept_recorder.py`` with a deterministic hook firing after ``hook_op`` returns."""
+    proc_env = {
+        **os.environ,
+        "PATH": f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "SILVASONIC_TEST_HOOK_OP": hook_op,
+        "SILVASONIC_TEST_HOOK_MARKER": str(ready_marker),
+    }
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _MUTATION_HOOK_BOOTSTRAP,
+            str(_ACCEPT_SCRIPT),
+            "--root",
+            str(env.root),
+            *argv,
+        ],
+        env=proc_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
 
 
 def _read_max_segment_duration_s(root: Path) -> float:
@@ -81,7 +180,7 @@ class _FaultTimeoutBudgetTracker:
         """Compute and accumulate the worst-case fault wait for one invocation."""
         if "--soak" in argv:
             return 0.0
-        fault_timeout = _DEFAULT_CONFIG_FAULT_TIMEOUT_S
+        fault_timeout_override: float | None = None
         root_path: Path | None = None
         faults: list[str] = []
         has_usb_unbind = False
@@ -91,11 +190,11 @@ class _FaultTimeoutBudgetTracker:
             tok = argv[i]
             if tok == "--fault-timeout" and i + 1 < len(argv):
                 with contextlib.suppress(ValueError):
-                    fault_timeout = float(argv[i + 1])
+                    fault_timeout_override = float(argv[i + 1])
                 i += 2
             elif tok.startswith("--fault-timeout="):
                 with contextlib.suppress(ValueError):
-                    fault_timeout = float(tok.split("=", 1)[1])
+                    fault_timeout_override = float(tok.split("=", 1)[1])
                 i += 1
             elif tok == "--root" and i + 1 < len(argv):
                 root_path = Path(argv[i + 1])
@@ -119,14 +218,27 @@ class _FaultTimeoutBudgetTracker:
             return 0.0
 
         seg_dur = _read_max_segment_duration_s(root_path) if root_path is not None else 10.0
+        config_wait = (
+            fault_timeout_override
+            if fault_timeout_override is not None
+            else _DEFAULT_CONFIG_FAULT_TIMEOUT_S
+        )
+        restart_delay = (
+            _read_max_restart_delay_s(root_path)
+            if root_path is not None
+            else _DEFAULT_SIGKILL_RESTART_DELAY_S
+        )
+        sigkill_restart_wait = (
+            fault_timeout_override if fault_timeout_override is not None else restart_delay + 10.0
+        )
         call_wait = 0.0
         for kind in faults:
             if kind in ("config-change", "config-remove"):
-                call_wait += 2.0 * fault_timeout
+                call_wait += 2.0 * config_wait
             elif kind == "sigkill":
-                call_wait += fault_timeout + seg_dur + 10.0
+                call_wait += sigkill_restart_wait + seg_dur + 10.0
         if has_usb_unbind:
-            call_wait += 2.0 * fault_timeout
+            call_wait += 2.0 * config_wait
 
         self.worst_case_wait_s += call_wait
         self.recorded_calls.append((list(argv), call_wait))
@@ -3439,16 +3551,10 @@ class TestNativeAcceptRecorder:
                 [f"{env_sig.workspace_name}/data/raw/{es['files']['raw']['name']}"],
             )
             orig_sig_text = env_sig.config_file.read_text(encoding="utf-8")
-            sig_env = {
-                **os.environ,
-                "PATH": f"{env_sig.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-            }
-            proc_sig = subprocess.Popen(
+            ready_marker = tmp_path / f"sig-{sig.name}" / "mutation-ready.marker"
+            proc_sig = _spawn_accept_with_mutation_hook(
+                env_sig,
                 [
-                    sys.executable,
-                    str(_ACCEPT_SCRIPT),
-                    "--root",
-                    str(env_sig.root),
                     "--window",
                     "0",
                     "--window-start",
@@ -3460,21 +3566,17 @@ class TestNativeAcceptRecorder:
                     "--fault-timeout",
                     "20",
                 ],
-                env=sig_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                hook_op="rename_file",
+                ready_marker=ready_marker,
             )
             sig_out = ""
             sig_err = ""
             try:
                 deadline = time.monotonic() + 15.0
-                while time.monotonic() < deadline and env_sig.config_file.exists():
-                    time.sleep(0.02)
+                while time.monotonic() < deadline and not ready_marker.exists():
+                    time.sleep(0.01)
+                assert ready_marker.exists(), "mutation hook did not fire for config-remove"
                 assert not env_sig.config_file.exists()
-                # Settle past accept_recorder.py's os.replace -> moved_aside=True window
-                # (R3 script race at accept_recorder.py:2185-2191) before signalling.
-                time.sleep(0.25)
                 proc_sig.send_signal(sig)
                 sig_out, sig_err = proc_sig.communicate(timeout=15)
             finally:
@@ -3751,16 +3853,10 @@ class TestNativeAcceptRecorder:
                 [f"{env_sig.workspace_name}/data/raw/{es['files']['raw']['name']}"],
             )
             orig_sig_text = env_sig.config_file.read_text(encoding="utf-8")
-            sig_env = {
-                **os.environ,
-                "PATH": f"{env_sig.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-            }
-            proc_sig = subprocess.Popen(
+            ready_marker = tmp_path / f"cfg-change-{sig.name}" / "mutation-ready.marker"
+            proc_sig = _spawn_accept_with_mutation_hook(
+                env_sig,
                 [
-                    sys.executable,
-                    str(_ACCEPT_SCRIPT),
-                    "--root",
-                    str(env_sig.root),
                     "--window",
                     "0",
                     "--window-start",
@@ -3772,29 +3868,20 @@ class TestNativeAcceptRecorder:
                     "--fault-timeout",
                     "20",
                 ],
-                env=sig_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                hook_op="write_file",
+                ready_marker=ready_marker,
             )
             sig_out = ""
             sig_err = ""
             try:
                 deadline = time.monotonic() + 15.0
-                bumped_seen = False
-                while time.monotonic() < deadline:
-                    try:
-                        cur_doc = json.loads(env_sig.config_file.read_text(encoding="utf-8"))
-                        if cur_doc.get("revision") == 2:
-                            bumped_seen = True
-                            break
-                    except OSError, json.JSONDecodeError:
-                        pass
-                    time.sleep(0.02)
-                assert bumped_seen, "config revision was not bumped to 2 during fault"
-                # Settle past accept_recorder.py's os.replace -> written=True window
-                # (R3 script race at accept_recorder.py:2077-2082) before signalling.
-                time.sleep(0.25)
+                while time.monotonic() < deadline and not ready_marker.exists():
+                    time.sleep(0.01)
+                assert ready_marker.exists(), "mutation hook did not fire for config-change"
+                cur_doc = json.loads(env_sig.config_file.read_text(encoding="utf-8"))
+                assert cur_doc.get("revision") == 2, (
+                    f"config revision was not bumped to 2 during fault: {cur_doc}"
+                )
                 proc_sig.send_signal(sig)
                 sig_out, sig_err = proc_sig.communicate(timeout=15)
             finally:
@@ -4706,34 +4793,133 @@ class TestAcceptExitHelper:
         assert stalled[0] is True, "expected the background worker thread to be stalled"
 
     @pytest.mark.timeout(240)
-    def test_signal_restore_tests_settle_after_config_mutation_before_signalling(
+    def test_signal_restore_tests_use_deterministic_hook_without_sleep(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Review-2 M1: signal tests wait past os.replace before signalling accept_recorder."""
-        real_send_signal = subprocess.Popen.send_signal
-        recorded: list[tuple[str, float]] = []
+        """R9 (L1): f6 and o7 signal via the deterministic post-mutation hook, never a sleep."""
+        real_spawn = _spawn_accept_with_mutation_hook
+        real_sleep = time.sleep
+        hook_ops: list[str] = []
+        long_sleeps: list[float] = []
 
-        def _spy_send_signal(self_proc: subprocess.Popen[Any], sig: int) -> None:
-            if sig in (signal.SIGTERM, signal.SIGHUP):
-                args = self_proc.args
-                assert isinstance(args, list)
-                root_path = Path(str(args[args.index("--root") + 1]))
-                cfg_dir = root_path / "var" / "lib" / "silvasonic" / "config" / "recorder"
-                delta_s = time.time() - cfg_dir.stat().st_mtime
-                recorded.append((signal.Signals(sig).name, delta_s))
-            real_send_signal(self_proc, sig)
+        def _spy_spawn(
+            env: _FakeStationEnv,
+            argv: list[str],
+            *,
+            hook_op: str,
+            ready_marker: Path,
+        ) -> subprocess.Popen[str]:
+            hook_ops.append(hook_op)
+            return real_spawn(env, argv, hook_op=hook_op, ready_marker=ready_marker)
 
-        monkeypatch.setattr(subprocess.Popen, "send_signal", _spy_send_signal)
+        def _spy_sleep(seconds: float) -> None:
+            if seconds >= 0.1:
+                long_sleeps.append(seconds)
+            real_sleep(seconds)
+
+        monkeypatch.setattr(sys.modules[__name__], "_spawn_accept_with_mutation_hook", _spy_spawn)
+        monkeypatch.setattr(time, "sleep", _spy_sleep)
         suite = TestNativeAcceptRecorder()
         suite.test_review_f6_fault_config_change_restores_original_config_on_signal(tmp_path / "f6")
         suite.test_o7_fault_config_remove_moves_aside_on_disk_and_restores_on_signal(
             tmp_path / "o7", monkeypatch
         )
 
-        assert len(recorded) == 4, recorded
-        too_early = [(name, d) for name, d in recorded if d < 0.15]
-        assert too_early == [], (
-            f"signals sent too soon after config os.replace (risks M1 flag window): {too_early}"
+        assert hook_ops == ["write_file", "write_file", "rename_file", "rename_file"], hook_ops
+        assert long_sleeps == [], f"unexpected wall-clock settle sleep(s) in f6/o7: {long_sleeps}"
+
+    @pytest.mark.timeout(150)
+    def test_l2_torn_status_write_injection_cannot_break_config_fault_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R9 (L2): holding a 30 ms write window never exposes torn status.json or races faults."""
+        main_thread = threading.current_thread()
+        real_write_bytes = Path.write_bytes
+        real_write_text = Path.write_text
+        real_write_status = _FakeStationEnv.write_status
+        worker_status_writes = 0
+
+        def _slow_write_bytes(self_path: Path, data: bytes) -> int:
+            if threading.current_thread() is not main_thread:
+                with self_path.open("wb") as fh:
+                    time.sleep(0.03)
+                    return fh.write(data)
+            return real_write_bytes(self_path, data)
+
+        def _slow_write_text(
+            self_path: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            if threading.current_thread() is not main_thread:
+                encoded = data.encode(encoding or "utf-8", errors or "strict")
+                with self_path.open("wb") as fh:
+                    time.sleep(0.03)
+                    fh.write(encoded)
+                return len(data)
+            return real_write_text(
+                self_path, data, encoding=encoding, errors=errors, newline=newline
+            )
+
+        def _counting_write_status(self_env: _FakeStationEnv, *args: Any, **kwargs: Any) -> None:
+            nonlocal worker_status_writes
+            if threading.current_thread() is not main_thread:
+                worker_status_writes += 1
+            real_write_status(self_env, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_bytes", _slow_write_bytes)
+        monkeypatch.setattr(Path, "write_text", _slow_write_text)
+        monkeypatch.setattr(_FakeStationEnv, "write_status", _counting_write_status)
+
+        # 1. Direct concurrent-reader probe: a worker holding write_status open for 30 ms must
+        #    never let a reader observe an empty/truncated status.json (fails immediately if
+        #    write_status regresses to non-atomic Path.write_text/write_bytes).
+        probe_env = _FakeStationEnv(tmp_path / "probe", processed_enabled=False)
+        stop_reader = threading.Event()
+        torn_reads: list[str] = []
+        reads_seen = 0
+
+        def _reader() -> None:
+            nonlocal reads_seen
+            while not stop_reader.is_set():
+                try:
+                    raw = probe_env.status_file.read_bytes()
+                    json.loads(raw.decode("utf-8"))
+                    reads_seen += 1
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    torn_reads.append(f"{type(exc).__name__}: {exc}")
+
+        def _writer() -> None:
+            for rev in (2, 3, 4):
+                probe_env.write_status(
+                    version=probe_env.release_id,
+                    state="recording",
+                    start_count=1,
+                    config_revision=rev,
+                )
+
+        reader_thread = threading.Thread(target=_reader)
+        writer_thread = threading.Thread(target=_writer)
+        reader_thread.start()
+        writer_thread.start()
+        writer_thread.join(timeout=10.0)
+        stop_reader.set()
+        reader_thread.join(timeout=10.0)
+        assert not writer_thread.is_alive()
+        assert reads_seen > 0
+        assert torn_reads == [], f"observed torn status.json reads: {torn_reads[:5]}"
+
+        # 2. Full config-change + config-remove test under the same 30 ms write-window injection:
+        #    passes cleanly and only rewrites status.json on actual transitions.
+        worker_status_writes = 0
+        TestNativeAcceptRecorder().test_fault_config_change_and_remove_restore_config(
+            tmp_path / "e2e"
+        )
+        assert 1 <= worker_status_writes <= 6, (
+            f"watcher wrote status.json {worker_status_writes} times "
+            "(expected transition-only <= 6)"
         )
 
     @pytest.mark.timeout(90)
@@ -4801,6 +4987,139 @@ class TestAcceptExitHelper:
         t_ok = tracker_cls(effective_timeout_s=90.0)
         t_ok.record_argv(["--root", str(env.root), "--fault", "sigkill", "--fault-timeout", "5"])
         t_ok.assert_within_budget("ok_case")
+
+        # 6. L4: --fault sigkill without --fault-timeout uses RestartUSec + 10 s (12 s for "2s"),
+        #    not the 5 s config-fault default (12 + 30 + 10 = 52 s wait + 10 s headroom = 62 s).
+        t_sigkill_def = tracker_cls(effective_timeout_s=55.0)
+        sigkill_wait = t_sigkill_def.record_argv(["--root", str(env.root), "--fault", "sigkill"])
+        assert sigkill_wait >= 12.0 + 30.0 + 10.0, sigkill_wait
+        with pytest.raises(AssertionError, match=r"55\.0s"):
+            t_sigkill_def.assert_within_budget("sigkill_default_case")
+
+    @pytest.mark.parametrize(
+        ("fault_kind", "expected_op"),
+        [
+            ("config-remove", "rename_file"),
+            ("config-change", "write_file"),
+        ],
+    )
+    @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+    def test_r9_signal_right_after_config_mutation_restores_config(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fault_kind: str,
+        expected_op: str,
+        sig: signal.Signals,
+    ) -> None:
+        """R9 (R3 #1 / L1): _FaultInterrupted right after _data_root_fs_op must still restore."""
+        spec = importlib.util.spec_from_file_location("silvasonic_accept_r9_red", _ACCEPT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        env = _FakeStationEnv(tmp_path / f"{fault_kind}-{sig.name}", processed_enabled=False)
+        target = accept_mod._load_targets(env.data_root, None)[0]
+        orig_text = target.config_path.read_text(encoding="utf-8")
+
+        orig_fs_op = accept_mod._data_root_fs_op
+        injected = False
+
+        def _interrupt_after_mutation(
+            data_root_dir: Path, op: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
+            nonlocal injected
+            result = orig_fs_op(data_root_dir, op, **kwargs)
+            if not injected and op.get("op") == expected_op:
+                injected = True
+                raise accept_mod._FaultInterrupted(int(sig))
+            return result
+
+        monkeypatch.setattr(accept_mod, "_data_root_fs_op", _interrupt_after_mutation)
+        monkeypatch.setenv("PATH", f"{env.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        runtime_dir = env.root / "run" / "silvasonic"
+        with pytest.raises(SystemExit) as exc_info:
+            if fault_kind == "config-remove":
+                accept_mod._run_fault_config_remove(runtime_dir, target, timeout_s=5.0)
+            else:
+                accept_mod._run_fault_config_change(runtime_dir, target, timeout_s=5.0)
+
+        assert injected is True
+        assert exc_info.value.code == 128 + int(sig)
+        assert target.config_path.is_file(), f"config missing after {sig.name} on {fault_kind}"
+        assert target.config_path.read_text(encoding="utf-8") == orig_text, (
+            f"config not restored byte-for-byte after {sig.name} on {fault_kind}"
+        )
+        leftovers = [p for p in target.config_path.parent.iterdir() if ".accept-fault." in p.name]
+        assert leftovers == [], f"leftover aside files after {sig.name}: {leftovers}"
+
+    @pytest.mark.timeout(90)
+    def test_r10_fault_config_remove_fails_fast_when_controller_rewrites_file(
+        self, tmp_path: Path
+    ) -> None:
+        """R10: config reappearing before standby(no_config) fails fast naming the Controller."""
+        env = _FakeStationEnv(tmp_path, processed_enabled=False)
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        entry = _write_segment(env.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env.db_path, [f"{env.workspace_name}/data/raw/{entry['files']['raw']['name']}"]
+        )
+        original_text = env.config_file.read_text(encoding="utf-8")
+        rewritten_doc = json.loads(original_text)
+        rewritten_doc["revision"] = int(rewritten_doc["revision"]) + 1
+        rewritten_bytes = (json.dumps(rewritten_doc, indent=2) + "\n").encode("utf-8")
+
+        stop_controller = threading.Event()
+        rewrote = threading.Event()
+
+        def _fake_controller() -> None:
+            while not stop_controller.is_set():
+                if not env.config_file.exists():
+                    _atomic_write_bytes(env.config_file, rewritten_bytes)
+                    rewrote.set()
+                    return
+                stop_controller.wait(0.01)
+
+        ctl_thread = threading.Thread(target=_fake_controller)
+        ctl_thread.start()
+        started = time.monotonic()
+        try:
+            res = env.run_accept(
+                [
+                    "--window",
+                    "0",
+                    "--window-start",
+                    "2026-12-10T12:00:00Z",
+                    "--window-end",
+                    "2026-12-10T12:00:10Z",
+                    "--fault",
+                    "config-remove",
+                    "--fault-timeout",
+                    "20",
+                ]
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            stop_controller.set()
+            ctl_thread.join(timeout=5.0)
+
+        assert rewrote.is_set(), "fake Controller never observed the removed config"
+        assert_accept_exit(res, 1)
+        assert elapsed < 10.0, f"expected fast failure, not 20 s timeout (took {elapsed:.2f}s)"
+        chk = _check_map(res.json)["fault_config_remove"]
+        assert chk["ok"] is False
+        assert chk["config_reappeared"] is True
+        joined = "\n".join(chk["issues"])
+        assert "reappeared" in joined
+        assert "Controller" in joined
+        assert "stop the Controller" in joined
+        assert "within 20.0s" not in joined
+        # L3: keep the Controller's newer revision instead of overwriting it with older revision N.
+        assert json.loads(env.config_file.read_text(encoding="utf-8")) == rewritten_doc
+        leftovers = [p for p in env.config_file.parent.iterdir() if ".accept-fault." in p.name]
+        assert leftovers == [], leftovers
 
     def test_config_remove_no_finalise_test_rejects_failure_without_not_finalised_issue(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

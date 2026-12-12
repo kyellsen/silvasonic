@@ -9,14 +9,28 @@ up any installed unit when disabled or downgraded to a ref without the unit.
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
+import os
+import shutil
+import stat
+import subprocess
+import sys
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from silvasonic.api.settings import ApiSettings
 from silvasonic.core.schemas import network
+from silvasonic.network_helper.server import (
+    SocketParentError,
+    UnixSocketServer,
+    _validate_socket_parent,
+)
 
 from tests.unit._station_playbook import (
     REPO_ROOT as _REPO_ROOT,
@@ -35,6 +49,9 @@ from tests.unit._station_playbook import (
 )
 
 _UNIT_PATH = _REPO_ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_TMPFILES_PATH = _REPO_ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
+_INSTALLER_PATH = _REPO_ROOT / "deploy" / "native" / "install.py"
+_COMPOSE_PATH = _REPO_ROOT / "compose.yml"
 
 _HOST_UNIT_PATH = "/etc/systemd/system/silvasonic-network-helper.service"
 _HOST_DROPIN_DIR = "/etc/systemd/system/silvasonic-network-helper.service.d"
@@ -113,6 +130,7 @@ def _simulate_network_helper_tasks(
     repo_unit_exists: bool = True,
     host_unit_exists: bool = False,
     host_dropin_dir_exists: bool = False,
+    legacy_runtime_dir: bool = False,
     unit_changed: bool = False,
     dropin_changed: bool = False,
     checkout_changed: bool = False,
@@ -154,7 +172,10 @@ def _simulate_network_helper_tasks(
             context[register] = {"changed": False, "stat": {"exists": exists}}
         elif "ansible.builtin.copy" in task:
             dest = str(task["ansible.builtin.copy"].get("dest", ""))
-            changed = dropin_changed if ".service.d/" in dest else unit_changed
+            if dest.endswith("/99-preserve-runtime-dir.conf"):
+                changed = legacy_runtime_dir
+            else:
+                changed = dropin_changed if ".service.d/" in dest else unit_changed
             context[register] = {"changed": changed}
         elif "ansible.builtin.file" in task:
             params = task["ansible.builtin.file"]
@@ -163,7 +184,9 @@ def _simulate_network_helper_tasks(
                 if path == _HOST_UNIT_PATH:
                     changed = host_unit_exists
                 elif path == _HOST_DROPIN_DIR:
-                    changed = host_dropin_dir_exists
+                    changed = host_dropin_dir_exists or legacy_runtime_dir
+                elif path.endswith("/99-preserve-runtime-dir.conf"):
+                    changed = legacy_runtime_dir
                 else:
                     changed = False
             else:
@@ -174,6 +197,12 @@ def _simulate_network_helper_tasks(
             context[register] = {
                 "changed": service_started_changed if state == "started" else False
             }
+        elif "ansible.builtin.command" in task:
+            argv_text = " ".join(str(a) for a in task["ansible.builtin.command"].get("argv", []))
+            if "RuntimeDirectory=silvasonic" in argv_text:
+                context[register] = {"changed": False, "rc": 0 if legacy_runtime_dir else 1}
+            else:
+                context[register] = {"changed": False, "rc": 0}
         else:
             context[register] = {"changed": False}
 
@@ -218,14 +247,205 @@ def _assert_full_uninstall_ran(ran: list[_EffectiveTask]) -> None:
 
 @pytest.mark.unit
 class TestNetworkHelperSystemdUnit:
-    def test_socket_path_matches_core_schema(self) -> None:
+    def test_unit_does_not_claim_runtime_directory_and_uses_helper_subdir(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
+        service = unit["Service"]
         env = _unit_env(unit)
 
+        assert "RuntimeDirectory" not in service
+        assert "RuntimeDirectoryMode" not in service
+        assert "RuntimeDirectoryPreserve" not in service
         assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == str(network.DEFAULT_SOCKET)
-        assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == "/run/silvasonic/network-helper.sock"
-        assert unit["Service"]["RuntimeDirectory"] == ["silvasonic"]
+        assert (
+            env["SILVASONIC_NETWORK_HELPER_SOCKET"]
+            == "/run/silvasonic-network-helper/network-helper.sock"
+        )
         assert env["SILVASONIC_NETWORK_HELPER_SOCKET_MODE"] == "0660"
+
+    def test_l4_api_container_socket_path_matches_network_helper_unit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4/D1: compose.yml wires the API container to the exact socket path and core default."""
+        unit_env = _unit_env(_parse_systemd_unit(_UNIT_PATH))
+        unit_socket = unit_env["SILVASONIC_NETWORK_HELPER_SOCKET"]
+
+        compose_doc = yaml.safe_load(_COMPOSE_PATH.read_text(encoding="utf-8"))
+        api_service = compose_doc["services"]["api"]
+        api_env = api_service.get("environment", {})
+        assert isinstance(api_env, dict)
+        assert str(api_env["SILVASONIC_NETWORK_HELPER_SOCKET"]) == str(network.DEFAULT_SOCKET)
+
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_SOCKET", raising=False)
+        assert str(ApiSettings().NETWORK_HELPER_SOCKET) == str(network.DEFAULT_SOCKET)
+        if "SILVASONIC_NETWORK_HELPER_SOCKET" in api_env:
+            monkeypatch.setenv(
+                "SILVASONIC_NETWORK_HELPER_SOCKET",
+                str(api_env["SILVASONIC_NETWORK_HELPER_SOCKET"]),
+            )
+        effective_api_socket = str(ApiSettings().NETWORK_HELPER_SOCKET)
+        assert effective_api_socket == unit_socket, (
+            f"API container dials {effective_api_socket!r}, "
+            f"but network-helper unit binds {unit_socket!r}"
+        )
+        assert any(
+            str(v).startswith("${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:")
+            for v in api_service.get("volumes", [])
+        )
+        assert any(
+            str(v).startswith(
+                "${SILVASONIC_NETWORK_HELPER_DIR:-/run/silvasonic-network-helper}"
+                ":/run/silvasonic-network-helper:"
+            )
+            for v in api_service.get("volumes", [])
+        )
+
+    def test_tmpfiles_owns_runtime_root_and_root_owned_helper_subdir(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        lines = [
+            line.strip()
+            for line in _TMPFILES_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "d /run/silvasonic 0755 silvasonic silvasonic -" in lines
+        assert "d /run/silvasonic-network-helper 0750 root silvasonic -" in lines
+        assert not any("/run/silvasonic/network-helper" in line for line in lines)
+
+        spec = importlib.util.spec_from_file_location("silvasonic_install_r8", _INSTALLER_PATH)
+        assert spec is not None and spec.loader is not None
+        install_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = install_mod
+        spec.loader.exec_module(install_mod)
+
+        station_env = install_mod.StationEnv(
+            data_root="/home/station/silvasonic-data",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(uid=1000, gid=1000, user="station", group="station")
+        rendered = install_mod._render_tmpfiles(
+            _TMPFILES_PATH.read_text(encoding="utf-8"), station_env, owner
+        ).decode("utf-8")
+        rendered_lines = [
+            line.strip()
+            for line in rendered.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "d /run/silvasonic 0755 station station -" in rendered_lines
+        assert "d /run/silvasonic-network-helper 0750 root station -" in rendered_lines
+
+        # Simulate root-daemon socket parent hardening against the tmpfiles layout:
+        # /run/silvasonic belongs to station (uid 1000, 0755), while
+        # /run/silvasonic-network-helper is a top-level root-owned dir (uid 0, 0750).
+        fake_stats = {
+            Path("/run/silvasonic"): os.stat_result(
+                (stat.S_IFDIR | 0o755, 0, 0, 2, 1000, 1000, 0, 0, 0, 0)
+            ),
+            Path("/run/silvasonic-network-helper"): os.stat_result(
+                (stat.S_IFDIR | 0o750, 0, 0, 2, 0, 1000, 0, 0, 0, 0)
+            ),
+        }
+
+        def _fake_lstat(path: Path | str) -> os.stat_result:
+            key = Path(path)
+            if key in fake_stats:
+                return fake_stats[key]
+            raise FileNotFoundError(key)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+
+        # Top-level helper dir succeeds as root; station-owned /run/silvasonic is refused.
+        _validate_socket_parent(Path("/run/silvasonic-network-helper/network-helper.sock"))
+        with pytest.raises(SocketParentError, match="non-root-owned"):
+            _validate_socket_parent(Path("/run/silvasonic/network-helper.sock"))
+
+    def test_stopping_helper_leaves_recorder_status_files_untouched(self, tmp_path: Path) -> None:
+        """L5: stopping the unit must not trigger RuntimeDirectory deletion of status files."""
+
+        def _simulate_unit_stop(
+            unit_sections: dict[str, dict[str, list[str]]],
+            run_root: Path,
+            sock_path: Path,
+        ) -> None:
+            server = UnixSocketServer(sock_path, AsyncMock())
+            asyncio.run(server.stop())
+            service = unit_sections.get("Service", {})
+            preserve_vals = service.get("RuntimeDirectoryPreserve", [])
+            preserve = preserve_vals[-1].strip().lower() if preserve_vals else "no"
+            if preserve not in {"yes", "true", "1"}:
+                for entry in service.get("RuntimeDirectory", []):
+                    for rel in entry.split():
+                        shutil.rmtree(run_root / rel, ignore_errors=True)
+
+        status_payload = '{"service":"recorder","recorder":{"state":"recording"}}\n'
+
+        # Negative control: the pre-rc3 unit with RuntimeDirectory=silvasonic deletes status.json.
+        legacy_unit_file = tmp_path / "legacy.service"
+        legacy_unit_file.write_text(
+            "[Service]\nRuntimeDirectory=silvasonic\nRuntimeDirectoryMode=0755\n",
+            encoding="utf-8",
+        )
+        legacy_run = tmp_path / "legacy_run"
+        legacy_rt = legacy_run / "silvasonic"
+        legacy_rec = legacy_rt / "0869-0389-00000000CAFE"
+        legacy_rec.mkdir(parents=True)
+        legacy_status = legacy_rec / "status.json"
+        legacy_status.write_text(status_payload, encoding="utf-8")
+        legacy_sock = legacy_rt / "network-helper.sock"
+        legacy_sock.write_text("", encoding="utf-8")
+        _simulate_unit_stop(_parse_systemd_unit(legacy_unit_file), legacy_run, legacy_sock)
+        assert not legacy_status.exists()
+        assert not legacy_rt.exists()
+
+        # Shipped unit: stops cleanly without deleting /run/silvasonic or Recorder status files.
+        run_root = tmp_path / "run"
+        runtime_root = run_root / "silvasonic"
+        helper_dir = run_root / "silvasonic-network-helper"
+        recorder_dir = runtime_root / "0869-0389-00000000CAFE"
+        helper_dir.mkdir(parents=True)
+        recorder_dir.mkdir(parents=True)
+
+        status_file = recorder_dir / "status.json"
+        status_file.write_text(status_payload, encoding="utf-8")
+
+        sock_path = helper_dir / "network-helper.sock"
+        sock_path.write_text("", encoding="utf-8")
+
+        _simulate_unit_stop(_parse_systemd_unit(_UNIT_PATH), run_root, sock_path)
+
+        assert not sock_path.exists()
+        assert helper_dir.is_dir()
+        assert runtime_root.is_dir()
+        assert status_file.is_file()
+        assert status_file.read_text(encoding="utf-8") == status_payload
+
+    def test_unit_passes_systemd_analyze_verify(self, tmp_path: Path) -> None:
+        systemd_analyze = shutil.which("systemd-analyze")
+        if systemd_analyze is None:
+            pytest.skip("systemd-analyze not installed")
+        unit_copy = tmp_path / _UNIT_PATH.name
+        shutil.copy2(_UNIT_PATH, unit_copy)
+        # Provide stub units so offline verification checks our directives without host units.
+        for stub in (
+            "NetworkManager.service",
+            "dbus.service",
+            "systemd-tmpfiles-setup.service",
+            "multi-user.target",
+        ):
+            (tmp_path / stub).write_text(
+                f"[Unit]\nDescription=Stub {stub}\nDefaultDependencies=no\n",
+                encoding="utf-8",
+            )
+        proc = subprocess.run(
+            [systemd_analyze, "verify", "--recursive-errors=no", str(unit_copy)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        detail = (proc.stderr or proc.stdout).strip()
+        if proc.returncode != 0 and "Read-only file system" in detail:
+            pytest.skip(f"systemd-analyze cannot initialize in read-only sandbox: {detail}")
+        assert proc.returncode == 0, detail
 
     def test_resource_and_oom_limits_protect_recorders(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
@@ -239,7 +459,9 @@ class TestNetworkHelperSystemdUnit:
     def test_unit_installs_for_multi_user_and_orders_after_network_manager(self) -> None:
         unit = _parse_systemd_unit(_UNIT_PATH)
 
-        assert "NetworkManager.service" in unit["Unit"]["After"][0].split()
+        after_tokens = unit["Unit"]["After"][0].split()
+        assert "NetworkManager.service" in after_tokens
+        assert "systemd-tmpfiles-setup.service" in after_tokens
         assert "NetworkManager.service" in unit["Unit"]["Wants"][0].split()
         assert unit["Service"]["User"] == ["root"]
         assert any("silvasonic.network_helper" in cmd for cmd in unit["Service"]["ExecStart"])
@@ -472,7 +694,8 @@ class TestStationPlaybookNetworkHelper:
             (
                 t
                 for t in copy_tasks
-                if str(t["ansible.builtin.copy"].get("dest", "")).startswith(f"{_HOST_DROPIN_DIR}/")
+                if str(t["ansible.builtin.copy"].get("dest", ""))
+                == f"{_HOST_DROPIN_DIR}/10-prototype.conf"
             ),
             None,
         )
@@ -532,3 +755,143 @@ class TestStationPlaybookNetworkHelper:
         assert nh_indices
         assert min(nh_indices) > setup_idx
         assert max(nh_indices) < start_idx
+
+    def test_c4_leftover_cleanup_removes_only_root_owned_legacy_paths(self, tmp_path: Path) -> None:
+        """C4: leftover cleanup removes only root-owned legacy paths, never symlinks/user files."""
+        import socket as socket_mod
+
+        tasks = [item.task for item in _network_helper_tasks(_station_effective_tasks())]
+        cleanup_task = next(
+            t
+            for t in tasks
+            if t.get("name")
+            == "Remove root-owned leftover network-helper paths under /run/silvasonic"
+        )
+        assert cleanup_task.get("become") is True
+        argv = cleanup_task["ansible.builtin.command"]["argv"]
+        assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
+        script = argv[3]
+
+        # 1. Symlinks and non-root-owned entries are untouched (when uid != 0 on disk).
+        root_user = tmp_path / "user_owned"
+        rt_user = root_user / "run" / "silvasonic"
+        (rt_user / "network-helper").mkdir(parents=True)
+        outside = tmp_path / "outside_dir"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        (rt_user / "network-helper.sock").symlink_to(outside / "keep.txt")
+
+        res_user = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(root_user)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_user.stdout.strip() == "unchanged"
+        assert (rt_user / "network-helper").is_dir()
+        assert (rt_user / "network-helper.sock").is_symlink()
+        assert (outside / "keep.txt").is_file()
+
+        # 2. Root-owned legacy directory (with inner socket) and socket are removed;
+        # sibling Recorder status directory stays intact.
+        root_legacy = tmp_path / "root_owned"
+        rt_legacy = root_legacy / "run" / "silvasonic"
+        legacy_dir = rt_legacy / "network-helper"
+        legacy_dir.mkdir(parents=True)
+        rec_dir = rt_legacy / "0869-0389-00000000CAFE"
+        rec_dir.mkdir(parents=True)
+        (rec_dir / "status.json").write_text("{}", encoding="utf-8")
+
+        s1 = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        s2 = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        saved_cwd = os.getcwd()
+        try:
+            os.chdir(rt_legacy)
+            s1.bind("network-helper.sock")
+            os.chdir(legacy_dir)
+            s2.bind("network-helper.sock")
+            os.chdir(saved_cwd)
+            # Simulate root ownership (uid == 0) in unprivileged unit test.
+            sim_script = (
+                script.replace("st.st_uid == 0", f"st.st_uid == {os.getuid()}")
+                .replace("dst.st_uid == 0", f"dst.st_uid == {os.getuid()}")
+                .replace("inner_st.st_uid == 0", f"inner_st.st_uid == {os.getuid()}")
+            )
+            res_root = subprocess.run(
+                [sys.executable, "-I", "-c", sim_script, str(root_legacy)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert res_root.stdout.strip() == "changed"
+            assert not legacy_dir.exists()
+            assert not (rt_legacy / "network-helper.sock").exists()
+            assert (rec_dir / "status.json").is_file()
+        finally:
+            os.chdir(saved_cwd)
+            s1.close()
+            s2.close()
+
+    def test_c5_preserve_dropin_and_reload_precede_stop_and_restart_for_legacy_unit(
+        self,
+    ) -> None:
+        """C5: legacy RuntimeDirectory=silvasonic gets RuntimeDirectoryPreserve=yes before stop."""
+        play = _load_station_play()
+
+        # 1. Remove path (helper disabled, pre-rc3 unit installed without prior .service.d):
+        ran_remove = _simulate_network_helper_tasks(
+            play,
+            extra_vars={"silvasonic_network_helper": False},
+            repo_unit_exists=True,
+            host_unit_exists=True,
+            host_dropin_dir_exists=False,
+            legacy_runtime_dir=True,
+        )
+        names_remove = [item.task["name"] for item in ran_remove]
+        preserve_idx = names_remove.index(
+            "Preserve /run/silvasonic before stopping a legacy network helper unit"
+        )
+        reload_idx = names_remove.index(
+            "Reload systemd to apply RuntimeDirectoryPreserve before stopping the network helper"
+        )
+        stop_idx = names_remove.index("Stop and disable the network helper service")
+        rm_unit_idx = names_remove.index("Remove the network helper systemd unit")
+        rm_dropin_idx = names_remove.index("Remove the network helper systemd drop-in directory")
+        assert preserve_idx < reload_idx < stop_idx < rm_unit_idx < rm_dropin_idx
+        assert (
+            "RuntimeDirectoryPreserve=yes"
+            in ran_remove[preserve_idx].task["ansible.builtin.copy"]["content"]
+        )
+        assert (
+            ran_remove[reload_idx].task["ansible.builtin.systemd_service"].get("daemon_reload")
+            is True
+        )
+
+        # 2. Upgrade path (helper enabled, upgrading a pre-rc3 unit):
+        ran_upgrade = _simulate_network_helper_tasks(
+            play,
+            extra_vars={"silvasonic_network_helper": True},
+            repo_unit_exists=True,
+            host_unit_exists=True,
+            host_dropin_dir_exists=True,
+            legacy_runtime_dir=True,
+            unit_changed=True,
+        )
+        names_upgrade = [item.task["name"] for item in ran_upgrade]
+        up_preserve_idx = names_upgrade.index(
+            "Preserve /run/silvasonic before restarting a legacy network helper unit"
+        )
+        up_reload_idx = names_upgrade.index(
+            "Reload systemd to apply RuntimeDirectoryPreserve before upgrading the network helper"
+        )
+        up_restart_idx = names_upgrade.index(
+            "Restart the network helper when its unit or code changed"
+        )
+        up_cleanup_idx = names_upgrade.index(
+            "Remove temporary RuntimeDirectoryPreserve drop-in after network helper upgrade"
+        )
+        assert up_preserve_idx < up_reload_idx < up_restart_idx < up_cleanup_idx
+        assert (
+            "RuntimeDirectoryPreserve=yes"
+            in ran_upgrade[up_preserve_idx].task["ansible.builtin.copy"]["content"]
+        )
