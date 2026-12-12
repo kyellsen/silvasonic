@@ -1641,3 +1641,123 @@ class TestCrossRunGapEdgeCases:
         r2 = await indexer.index_recordings(session, tmp_path, state=state)
         assert [(g.prev_run_id, g.run_id) for g in r2.cross_run_gaps] == [("bbbb2222", "cccc3333")]
         assert r2.cross_run_gaps[0].gap_s == pytest.approx(40.0)
+
+    async def test_synced_reload_with_small_overlap_is_a_new_run(self, tmp_path: Path) -> None:
+        """M1: Synced quick restart/reload within 2.5 s timeline drift advances watermark to B."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+        state = indexer.IndexerState()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        session = AsyncMock()
+        session.execute.return_value = empty_res
+
+        # Run A: nominal 08:00:00 .. 08:00:30; config reload starts synced run B at 08:00:29.5
+        for stem, run_id, seq, started_at in [
+            ("2027-01-01T08-00-00Z_10s_aaaa1111_00000000", "aaaa1111", 0, "2027-01-01T08:00:00Z"),
+            ("2027-01-01T08-00-10Z_10s_aaaa1111_00000001", "aaaa1111", 1, "2027-01-01T08:00:10Z"),
+            ("2027-01-01T08-00-20Z_10s_aaaa1111_00000002", "aaaa1111", 2, "2027-01-01T08:00:20Z"),
+            (
+                "2027-01-01T08-00-29Z_10s_bbbb2222_00000000",
+                "bbbb2222",
+                0,
+                "2027-01-01T08:00:29.500000Z",
+            ),
+            (
+                "2027-01-01T08-00-39Z_10s_bbbb2222_00000001",
+                "bbbb2222",
+                1,
+                "2027-01-01T08:00:39.500000Z",
+            ),
+            (
+                "2027-01-01T08-00-49Z_10s_bbbb2222_00000002",
+                "bbbb2222",
+                2,
+                "2027-01-01T08:00:49.500000Z",
+            ),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+        r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        # Later run C starts at 12:00:00; gap must measure from B's end (08:00:59.5), not A's.
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-01-01T12-00-00Z_10s_cccc3333_00000000",
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-01-01T12:00:00Z",
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        r2 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert [(g.prev_run_id, g.run_id) for g in r1.cross_run_gaps] == [("aaaa1111", "bbbb2222")]
+        assert r1.cross_run_gaps[0].gap_s == pytest.approx(-0.5)
+        assert [(g.prev_run_id, g.run_id) for g in r2.cross_run_gaps] == [("bbbb2222", "cccc3333")]
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(4 * 3600 - 59.5)
+
+    async def test_synced_restart_after_large_backward_step_promotes_once_run_overtakes_watermark(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: Even a synced restart > 2.5 s behind promotes once a later segment passes A's end."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+        state = indexer.IndexerState()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        session = AsyncMock()
+        session.execute.return_value = empty_res
+
+        # Run A ends 08:00:30; synced run B starts at 08:00:20 (10 s backward step), then B1 ends
+        # at 08:00:40 (> A's end).
+        for stem, run_id, seq, started_at in [
+            ("2027-01-01T08-00-20Z_10s_aaaa1111_00000002", "aaaa1111", 2, "2027-01-01T08:00:20Z"),
+            ("2027-01-01T08-00-20Z_10s_bbbb2222_00000000", "bbbb2222", 0, "2027-01-01T08:00:20Z"),
+            ("2027-01-01T08-00-30Z_10s_bbbb2222_00000001", "bbbb2222", 1, "2027-01-01T08:00:30Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+        r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-01-01T12-00-00Z_10s_cccc3333_00000000",
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-01-01T12:00:00Z",
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        r2 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert [(g.prev_run_id, g.run_id) for g in r1.cross_run_gaps] == [("aaaa1111", "bbbb2222")]
+        assert r1.cross_run_gaps[0].gap_s == pytest.approx(-10.0)
+        assert [(g.prev_run_id, g.run_id) for g in r2.cross_run_gaps] == [("bbbb2222", "cccc3333")]
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(4 * 3600 - 40.0)
