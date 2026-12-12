@@ -2016,6 +2016,48 @@ class TestStationPlaybookRealExecution:
                 },
                 "changed",
             ),
+            (
+                "legacy_nh_helper_enabled_with_native_and_root_sock_triggers_cleanup",
+                "Remove root-owned leftover network-helper paths under /run/silvasonic",
+                {
+                    "silvasonic_network_helper": True,
+                    "silvasonic_has_native_recorder": True,
+                    "silvasonic_legacy_network_helper_dir": {"stat": {"exists": False}},
+                    "silvasonic_legacy_network_helper_sock": {
+                        "stat": {"exists": True, "issock": True, "islnk": False, "uid": 0}
+                    },
+                    "silvasonic_legacy_network_helper_cleanup": {"rc": 0, "stdout": "changed\n"},
+                },
+                "changed",
+            ),
+            (
+                "legacy_nh_helper_enabled_non_native_skips_cleanup",
+                "Remove root-owned leftover network-helper paths under /run/silvasonic",
+                {
+                    "silvasonic_network_helper": True,
+                    "silvasonic_has_native_recorder": False,
+                    "silvasonic_legacy_network_helper_dir": {
+                        "stat": {"exists": True, "isdir": True, "islnk": False, "uid": 0}
+                    },
+                    "silvasonic_legacy_network_helper_sock": {"stat": {"exists": False}},
+                    "silvasonic_legacy_network_helper_cleanup": {"rc": 0, "stdout": "changed\n"},
+                },
+                "skipped",
+            ),
+            (
+                "legacy_nh_non_root_socket_skips_cleanup",
+                "Remove root-owned leftover network-helper paths under /run/silvasonic",
+                {
+                    "silvasonic_network_helper": False,
+                    "silvasonic_has_native_recorder": True,
+                    "silvasonic_legacy_network_helper_dir": {"stat": {"exists": False}},
+                    "silvasonic_legacy_network_helper_sock": {
+                        "stat": {"exists": True, "issock": True, "islnk": False, "uid": 1000}
+                    },
+                    "silvasonic_legacy_network_helper_cleanup": {"rc": 0, "stdout": "unchanged\n"},
+                },
+                "skipped",
+            ),
         ]
 
         failing_cond_cases: list[tuple[str, str, dict[str, Any]]] = [
