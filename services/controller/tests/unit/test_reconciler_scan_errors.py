@@ -437,7 +437,7 @@ class TestUnknownCards:
     async def test_scan_fault_never_overwrites_existing_recorder_config(
         self, fault: str, tmp_path: Path
     ) -> None:
-        """M1 / L2 / K-01: container mode also preserves existing configs from overwrite on fault."""
+        """M1 / L2 / K-01: container mode also keeps existing configs untouched on scan fault."""
         config_dir = tmp_path / "config" / "recorder"
         store = RecorderConfigStore(config_dir)
         store.write_if_changed(RECORDER_CFG)

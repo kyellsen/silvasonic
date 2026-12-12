@@ -927,7 +927,7 @@ class TestRecorderConfigStore:
     def test_sync_overwrite_existing_false_preserves_existing_file_on_content_change(
         self, tmp_path: Path
     ) -> None:
-        """K-01: overwrite_existing=False leaves existing configs untouched even if content differs."""
+        """K-01: overwrite_existing=False keeps existing files untouched when content differs."""
         config_dir = tmp_path / "config" / "recorder"
         store = RecorderConfigStore(config_dir)
 
@@ -941,8 +941,9 @@ class TestRecorderConfigStore:
         before_ino = path_a.stat().st_ino
 
         # Changed content for mic A, plus brand-new mic B not yet on disk.
+        new_gain = cfg_a_v1.processing.gain_db + 6.0
         cfg_a_v2 = cfg_a_v1.model_copy(
-            update={"processing": cfg_a_v1.processing.model_copy(update={"gain_db": 12.0})}
+            update={"processing": cfg_a_v1.processing.model_copy(update={"gain_db": new_gain})}
         )
         cfg_b = build_recorder_config(
             _make_mic("0869-0389-00000000BBBB", workspace_name="mic-b", usb_serial="00000000BBBB"),

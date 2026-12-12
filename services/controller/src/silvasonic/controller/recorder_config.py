@@ -393,13 +393,17 @@ class RecorderConfigStore:
         *,
         preserve_ids: frozenset[str] = frozenset(),
         remove_orphans: bool = True,
+        overwrite_existing: bool = True,
     ) -> ConfigSyncResult:
         """Reconcile the directory so it holds exactly *desired* (plus *preserve_ids*).
 
         When *desired* is empty and ``config_dir`` does not exist yet, nothing is
         created on disk.  When *remove_orphans* is ``False`` (e.g. hardware scan
-        failed), existing files are never removed.  Per-microphone I/O failures
-        are isolated so other microphones are still written or removed.
+        failed), existing files are never removed.  When *overwrite_existing* is
+        ``False`` (or an ID is in *preserve_ids*), existing files on disk are
+        never overwritten even if the desired config differs (K-01).
+        Per-microphone I/O failures are isolated so other microphones are still
+        written or removed.
         """
         desired_list = list(desired)
         if not desired_list and not self._config_dir.is_dir():
@@ -418,6 +422,11 @@ class RecorderConfigStore:
         for cfg in desired_list:
             desired_ids.add(cfg.instance_id)
             try:
+                if (not overwrite_existing or cfg.instance_id in preserve_ids) and self.config_path(
+                    cfg.instance_id
+                ).exists():
+                    unchanged.add(cfg.instance_id)
+                    continue
                 if self.write_if_changed(cfg):
                     written.add(cfg.instance_id)
                 else:
