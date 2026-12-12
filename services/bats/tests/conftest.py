@@ -3,16 +3,14 @@
 The tests never load the real model: ``FakeClassifier`` answers every window
 with fixed probabilities and counts the windows it was asked about. Audio is
 synthetic: white noise at 384 kHz, with short frequency-modulated sweeps
-where a test needs ultrasonic activity. No test reaches Wikipedia:
-``enrichment_io`` fakes the species enrichment's ways out.
+where a test needs ultrasonic activity. The bat worker is strictly offline
+(species portrait enrichment runs solely in ``silvasonic-processor.service``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -20,31 +18,7 @@ import soundfile as sf
 from silvasonic.bats.model import LABELS
 from silvasonic.bats.species import ANALYZER, LABEL_SET
 from silvasonic.bats.spectrogram import SAMPLE_RATE, FloatArray
-from silvasonic.core.enrichment.wiki_enricher import WikiEnrichmentResult
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
-
-
-@pytest.fixture(autouse=True)
-def enrichment_io() -> Iterator[SimpleNamespace]:
-    """The background enrichment task reaches neither database nor network.
-
-    Every test that runs the worker's loop starts the real task; only its two
-    ways out are faked: ``seed`` (the read of the ``species`` table) finds
-    nothing, ``lookup`` (``enrich_if_needed``) settles every label at once.
-    A test changes ``side_effect`` / ``return_value`` to script them, or
-    patches the real functions back in to test the lookup itself.
-    """
-    with (
-        patch(
-            "silvasonic.core.enrichment.enrichment_task.labels_to_enrich",
-            new=AsyncMock(return_value=[]),
-        ) as seed,
-        patch(
-            "silvasonic.core.enrichment.enrichment_task.enrich_if_needed",
-            new=AsyncMock(return_value=WikiEnrichmentResult(settled=True)),
-        ) as lookup,
-    ):
-        yield SimpleNamespace(seed=seed, lookup=lookup)
 
 
 class FakeClassifier:
