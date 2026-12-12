@@ -1468,3 +1468,58 @@ class TestR12RunbookExecutableCommands:
         assert found == [seg_today], (
             f"Runbook pattern {pattern!r} matched {found!r}, expected {[seg_today]!r}"
         )
+
+    def test_m1_runbook_buffer_and_recovered_find_tolerates_active_part_files(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: the 24 h .buffer/recovered check stays silent on active .part.flac files."""
+        readme = _NATIVE_README.read_text(encoding="utf-8")
+        matches = re.findall(r"`(find ~/silvasonic-data/recorder [^`\n]*\.buffer[^`\n]*)`", readme)
+        assert len(matches) == 1, f"Expected 1 .buffer/recovered find command, found {matches}"
+        raw_cmd = matches[0]
+
+        rec_root = tmp_path / "recorder"
+        ws = rec_root / "ultramic-384-evo-cafe"
+        buf_raw = ws / ".buffer" / "raw"
+        buf_proc = ws / ".buffer" / "processed"
+        recovered = ws / "data" / "recovered"
+        buf_raw.mkdir(parents=True)
+        buf_proc.mkdir(parents=True)
+        recovered.mkdir(parents=True)
+
+        # Healthy active recording: one fresh open .part.flac per enabled stream, recovered empty.
+        active_raw = buf_raw / "run1_00000001.part.flac"
+        active_proc = buf_proc / "run1_00000001.part.flac"
+        active_raw.write_bytes(b"fLaC-active")
+        active_proc.write_bytes(b"fLaC-active")
+
+        cmd = raw_cmd.replace("~/silvasonic-data/recorder", f'"{rec_root}"')
+        healthy = subprocess.run(
+            ["bash", "-c", cmd],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        healthy_lines = [line for line in healthy.stdout.splitlines() if line.strip()]
+        assert healthy_lines == [], (
+            f"Healthy active recording printed unexpected lines:\n{healthy.stdout}"
+        )
+
+        # Unhealthy station: one stale .part.flac (>2 min old) and one rescued file in recovered/.
+        stale_part = buf_raw / "run1_00000000.part.flac"
+        stale_part.write_bytes(b"fLaC-stale")
+        old_ts = stale_part.stat().st_mtime - 600
+        os.utime(stale_part, (old_ts, old_ts))
+        rescued = recovered / "2026-12-11T00-00-00Z_10s_run1_00000000.flac"
+        rescued.write_bytes(b"fLaC-rescued")
+
+        unhealthy = subprocess.run(
+            ["bash", "-c", cmd],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        unhealthy_paths = {
+            Path(line).resolve() for line in unhealthy.stdout.splitlines() if line.strip()
+        }
+        assert unhealthy_paths == {stale_part.resolve(), rescued.resolve()}
