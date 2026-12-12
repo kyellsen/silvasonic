@@ -788,6 +788,69 @@ class TestStationUserRenderingViaInstaller:
                 assert out[3] == owner.user, f"User column not substituted on {orig[1]}: {out}"
             assert out[4] == owner.group, f"Group column not substituted on {orig[1]}: {out}"
 
+    def _render_stage2_via_installer(self, module_suffix: str) -> tuple[Any, dict[str, bytes]]:
+        install_mod = _load_module_by_path(f"silvasonic_install_s2_3_{module_suffix}", _INSTALL_PY)
+        env = install_mod.StationEnv(
+            data_root="/var/lib/silvasonic",
+            runtime_path="/run/silvasonic",
+        )
+        owner = install_mod.OwnerInfo(
+            uid=2042,
+            gid=2042,
+            user="station_alpha",
+            group="station_alpha_grp",
+        )
+        source_files: dict[str, bytes] = {}
+        for unit_path in sorted(_SYSTEMD_DIR.iterdir()):
+            if unit_path.is_file():
+                source_files[f"deploy/native/systemd/{unit_path.name}"] = unit_path.read_bytes()
+        source_files["deploy/native/tmpfiles/silvasonic.conf"] = _TMPFILES_CONF.read_bytes()
+        desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
+        return owner, desired
+
+    def test_addendum3_installer_preserves_root_paths_and_unit_names(self) -> None:
+        """L2 / Addendum #3: rendering via install.py never alters root, paths, or unit names."""
+        _owner, desired = self._render_stage2_via_installer("invariants")
+
+        for unit_name in sorted(_EXPECTED_STAGE2_UNITS):
+            host_rel = f"etc/systemd/system/{unit_name}"
+            assert host_rel in desired
+            rendered_text = desired[host_rel].decode("utf-8")
+            raw_source = (_SYSTEMD_DIR / unit_name).read_text(encoding="utf-8")
+
+            for prefix in (
+                "/var/lib/silvasonic",
+                "/run/silvasonic",
+                "/opt/silvasonic",
+                "/etc/silvasonic",
+            ):
+                if prefix in raw_source:
+                    assert prefix in rendered_text, (
+                        f"{unit_name}: system path {prefix!r} was altered by install.py"
+                    )
+            for referenced in re.findall(
+                r"silvasonic-[a-z0-9@-]+\.(?:service|target|slice)", raw_source
+            ):
+                assert referenced in rendered_text, (
+                    f"{unit_name}: referenced unit name {referenced!r} was altered by install.py"
+                )
+
+            if unit_name in _ROOT_SERVICE_EXCEPTIONS:
+                effective = _parse_unit_text(rendered_text)
+                dropin_prefix = f"etc/systemd/system/{unit_name}.d/"
+                for rel in sorted(desired):
+                    if rel.startswith(dropin_prefix) and rel.endswith(".conf"):
+                        parsed_dropin = _parse_unit_text(desired[rel].decode("utf-8"))
+                        for section, directives in parsed_dropin.items():
+                            for key, values in directives.items():
+                                effective[section][key].extend(values)
+                assert effective["Service"]["User"][-1] == "root", (
+                    f"{unit_name}: User=root must stay root"
+                )
+                assert effective["Service"]["Group"][-1] == "root", (
+                    f"{unit_name}: Group=root must stay root"
+                )
+
     @pytest.mark.xfail(
         strict=True,
         reason=(
@@ -800,25 +863,7 @@ class TestStationUserRenderingViaInstaller:
         self,
     ) -> None:
         """Addendum #3: rendering every Stage 2 unit via install.py substitutes user/group."""
-        install_mod = _load_module_by_path("silvasonic_install_s2_3_units", _INSTALL_PY)
-        env = install_mod.StationEnv(
-            data_root="/var/lib/silvasonic",
-            runtime_path="/run/silvasonic",
-        )
-        owner = install_mod.OwnerInfo(
-            uid=2042,
-            gid=2042,
-            user="station_alpha",
-            group="station_alpha_grp",
-        )
-
-        source_files: dict[str, bytes] = {}
-        for unit_path in sorted(_SYSTEMD_DIR.iterdir()):
-            if unit_path.is_file():
-                source_files[f"deploy/native/systemd/{unit_path.name}"] = unit_path.read_bytes()
-        source_files["deploy/native/tmpfiles/silvasonic.conf"] = _TMPFILES_CONF.read_bytes()
-
-        desired = install_mod._desired_host_files_from_mapping(source_files, env, owner)
+        owner, desired = self._render_stage2_via_installer("units")
 
         unchanged: list[str] = []
         for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
@@ -841,8 +886,6 @@ class TestStationUserRenderingViaInstaller:
 
             svc = effective["Service"]
             if unit_name in _ROOT_SERVICE_EXCEPTIONS:
-                assert svc["User"][-1] == "root", f"{unit_name}: User=root must stay root"
-                assert svc["Group"][-1] == "root", f"{unit_name}: Group=root must stay root"
                 eff_env = _service_env(effective)
                 if eff_env.get("SILVASONIC_NETWORK_HELPER_SOCKET_GROUP") != owner.group:
                     unchanged.append(
@@ -859,21 +902,6 @@ class TestStationUserRenderingViaInstaller:
                     unchanged.append(f"{host_rel}: User={svc['User'][-1]}")
                 if svc["Group"][-1] != owner.group:
                     unchanged.append(f"{host_rel}: Group={svc['Group'][-1]}")
-
-            # No system path or unit name may be rewritten when substituting user/group.
-            raw_source = (_SYSTEMD_DIR / unit_name).read_text(encoding="utf-8")
-            for prefix in (
-                "/var/lib/silvasonic",
-                "/run/silvasonic",
-                "/opt/silvasonic",
-                "/etc/silvasonic",
-            ):
-                if prefix in raw_source:
-                    assert prefix in rendered_text
-            for referenced in re.findall(
-                r"silvasonic-[a-z0-9@-]+\.(?:service|target|slice)", raw_source
-            ):
-                assert referenced in rendered_text
 
         assert not unchanged, "Stage 2 user/group positions not substituted:\n" + "\n".join(
             unchanged
@@ -1165,6 +1193,7 @@ class TestSystemdAnalyzeVerify:
             "ProtectSystem=full\n"
             "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE\n"
             "ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile\n"
+            "ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force\n"
             "[Install]\nWantedBy=multi-user.target\n",
             encoding="utf-8",
         )
@@ -1309,23 +1338,63 @@ class TestNativeCaddyfileAndDropin:
         )
 
     @pytest.mark.parametrize(
-        ("scheme", "host_with_port", "forwarded_host", "expected"),
+        ("scheme", "hostname", "port"),
         [
-            ("http", "station.local:8080", "station.local", False),
-            ("http", "station.local:8080", "station.local:8080", True),
-            ("https", "station.local:8443", "station.local", False),
-            ("https", "station.local:8443", "station.local:8443", True),
+            ("http", "station.local", None),
+            ("https", "station.local", None),
+            ("http", "station.local", 8080),
+            ("https", "station.local", 8443),
         ],
     )
-    def test_api_origin_check_requires_port_in_forwarded_host(
+    def test_caddyfile_forwarded_headers_satisfy_api_origin_check(
         self,
         scheme: str,
-        host_with_port: str,
-        forwarded_host: str,
-        expected: bool,
+        hostname: str,
+        port: int | None,
     ) -> None:
-        """M1: API CSRF origin check rejects same-origin POSTs when forwarded host drops port."""
-        origin = f"{scheme}://{host_with_port}"
+        """M1 & L5: evaluate Caddyfile header_up directives against API CSRF origin check."""
+        active = _strip_caddy_comments(_CADDYFILE.read_text(encoding="utf-8"))
+        blocks = _caddy_top_level_blocks(active)
+        site_lines = next(body for header, body in blocks if header)
+
+        header_up: dict[str, str] = {}
+        in_api_proxy = False
+        for line in site_lines:
+            if line.startswith("reverse_proxy 127.0.0.1:8000"):
+                in_api_proxy = True
+                continue
+            if in_api_proxy:
+                if line == "}":
+                    break
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[0] == "header_up":
+                    header_up[parts[1].lower()] = parts[2]
+
+        assert "x-forwarded-proto" in header_up, "Caddyfile missing header_up X-Forwarded-Proto"
+        assert "x-forwarded-host" in header_up, "Caddyfile missing header_up X-Forwarded-Host"
+
+        host_header = f"{hostname}:{port}" if port is not None else hostname
+        # Caddy v2 placeholder semantics: {host}/{http.request.host} strips port;
+        # {hostport}/{http.request.hostport} preserves host[:port].
+        placeholders = {
+            "{scheme}": scheme,
+            "{http.request.scheme}": scheme,
+            "{host}": hostname,
+            "{http.request.host}": hostname,
+            "{hostport}": host_header,
+            "{http.request.hostport}": host_header,
+        }
+
+        def _eval_caddy_expr(expr: str) -> str:
+            if expr.startswith("{") and expr.endswith("}"):
+                assert expr in placeholders, f"Unhandled Caddy placeholder in Caddyfile: {expr!r}"
+                return placeholders[expr]
+            return expr
+
+        forwarded_proto = _eval_caddy_expr(header_up["x-forwarded-proto"])
+        forwarded_host = _eval_caddy_expr(header_up["x-forwarded-host"])
+
+        origin = f"{scheme}://{host_header}"
         api_env = _service_env(_parse_unit(_SYSTEMD_DIR / "silvasonic-api.service"))
         trusted = parse_trusted_proxies(api_env["SILVASONIC_API_TRUSTED_PROXIES"])
         app = SimpleNamespace(
@@ -1336,9 +1405,9 @@ class TestNativeCaddyfileAndDropin:
             "method": "POST",
             "path": "/api/v1/auth/login",
             "headers": [
-                (b"host", host_with_port.encode("ascii")),
+                (b"host", host_header.encode("ascii")),
                 (b"origin", origin.encode("ascii")),
-                (b"x-forwarded-proto", scheme.encode("ascii")),
+                (b"x-forwarded-proto", forwarded_proto.encode("ascii")),
                 (b"x-forwarded-host", forwarded_host.encode("ascii")),
             ],
             "client": ("127.0.0.1", 41000),
@@ -1347,7 +1416,10 @@ class TestNativeCaddyfileAndDropin:
             "app": app,
         }
         req = Request(scope)
-        assert api_middleware._origin_matches_request(origin, req) is expected
+        assert api_middleware._origin_matches_request(origin, req) is True, (
+            f"Caddyfile header_up ({header_up}) produced X-Forwarded-Proto={forwarded_proto!r}, "
+            f"X-Forwarded-Host={forwarded_host!r}, rejected for Origin={origin!r}"
+        )
 
     def test_caddyfile_passes_caddy_validate_when_installed(self) -> None:
         caddy_bin = shutil.which("caddy")
