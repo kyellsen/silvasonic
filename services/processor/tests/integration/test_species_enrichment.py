@@ -248,7 +248,42 @@ class TestProcessorSpeciesEnrichment:
         assert "pipistrelle" in by_id["pipistrellus-pipistrellus"].descriptions["en"].lower()
         assert "zwergfledermaus" in by_id["pipistrellus-pipistrellus"].descriptions["de"].lower()
 
-        # Zero cross-service imports of birdnet or bats
+        # Zero cross-service imports of birdnet or bats (AST check works regardless of PYTHONPATH)
+        import ast
+
+        import silvasonic.processor as processor_pkg
+
+        pkg_root = Path(processor_pkg.__file__).resolve().parent
+        py_files = sorted(pkg_root.rglob("*.py"))
+        assert py_files
+        forbidden_prefixes = ("silvasonic.birdnet", "silvasonic.bats")
+        forbidden_imports: list[str] = []
+        for py_file in py_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if any(
+                            alias.name == p or alias.name.startswith(f"{p}.")
+                            for p in forbidden_prefixes
+                        ):
+                            forbidden_imports.append(f"{py_file.name}:{alias.name}")
+                elif (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module
+                    and (
+                        any(
+                            node.module == p or node.module.startswith(f"{p}.")
+                            for p in forbidden_prefixes
+                        )
+                        or (
+                            node.module == "silvasonic"
+                            and any(a.name in ("birdnet", "bats") for a in node.names)
+                        )
+                    )
+                ):
+                    forbidden_imports.append(f"{py_file.name}:{node.module}")
+        assert forbidden_imports == []
         assert "silvasonic.birdnet" not in sys.modules
         assert "silvasonic.bats" not in sys.modules
         # Enrichment task stopped cleanly on shutdown
