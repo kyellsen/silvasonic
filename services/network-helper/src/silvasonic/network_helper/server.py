@@ -13,6 +13,7 @@ import contextlib
 import grp
 import os
 import socket
+import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,13 +71,102 @@ class PeerPolicy:
         return not (self.allowed_gids is not None and creds.gid not in self.allowed_gids)
 
 
+class SocketSetupError(OSError):
+    """Base error for Unix socket setup and hardening failures."""
+
+
+class SocketParentError(SocketSetupError):
+    """Raised when the socket parent directory or existing path fails hardening checks."""
+
+
+class UnknownSocketGroupError(SocketSetupError, KeyError):
+    """Raised when ``SILVASONIC_NETWORK_HELPER_SOCKET_GROUP`` names an unknown group."""
+
+    def __init__(self, group: str) -> None:
+        """Store the unknown group name with a human-readable message."""
+        self.group = group
+        OSError.__init__(self, f"Unknown socket group: {group!r}")
+
+    def __str__(self) -> str:
+        """Return the human-readable error message without ``KeyError`` quoting."""
+        return OSError.__str__(self)
+
+
 def resolve_group_gid(group: str | int) -> int:
     """Resolve a group name or numeric GID string to an integer GID."""
     if isinstance(group, int):
         return group
     if group.isdigit():
         return int(group)
-    return grp.getgrnam(group).gr_gid
+    try:
+        return grp.getgrnam(group).gr_gid
+    except KeyError as exc:
+        raise UnknownSocketGroupError(group) from exc
+
+
+def _validate_socket_parent(socket_path: Path) -> None:
+    """Validate the socket's immediate parent directory without modifying it (ADR-0042 §2.4).
+
+    When running as ``root`` (``euid == 0``), the parent directory (e.g.
+    ``/run/silvasonic/network-helper``, created ``0750 root:silvasonic-net`` by
+    ``tmpfiles.d``) must already exist as a real directory owned by ``root``;
+    the daemon never creates or ``chmod``s parent directories, and does not
+    depend on who owns ancestor directories such as ``/run/silvasonic``.
+
+    When running unprivileged (development and container-free tests), an
+    existing parent must be a real directory owned by the current user; a
+    missing parent is created only beneath an existing directory owned by the
+    current user.
+    """
+    parent = socket_path.parent
+    euid = os.geteuid()
+
+    try:
+        st = os.lstat(parent)
+    except FileNotFoundError:
+        if euid == 0:
+            raise SocketParentError(
+                f"Socket parent directory does not exist (refusing to create as root): {parent}"
+            ) from None
+        ancestor = parent.parent
+        while True:
+            try:
+                anc_st = os.lstat(ancestor)
+                break
+            except FileNotFoundError:
+                if ancestor == ancestor.parent:
+                    raise SocketParentError(
+                        f"No existing ancestor directory for socket path: {socket_path}"
+                    ) from None
+                ancestor = ancestor.parent
+        if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
+            raise SocketParentError(
+                f"Socket ancestor path is not a real directory: {ancestor}"
+            ) from None
+        if anc_st.st_uid != euid:
+            raise SocketParentError(
+                f"Refusing to create socket parent under directory owned by another user: "
+                f"{ancestor}"
+            ) from None
+        parent.mkdir(parents=True, exist_ok=True)
+        st = os.lstat(parent)
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SocketParentError(f"Socket parent path is not a real directory: {parent}")
+
+    if euid == 0:
+        if st.st_uid != 0:
+            raise SocketParentError(
+                f"Refusing to bind socket in non-root-owned directory: {parent}"
+            )
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise SocketParentError(
+                f"Refusing to bind socket in group- or world-writable directory: {parent}"
+            )
+    elif st.st_uid != euid:
+        raise SocketParentError(
+            f"Refusing to bind socket in directory owned by another user: {parent}"
+        )
 
 
 class UnixSocketServer:
@@ -103,18 +193,42 @@ class UnixSocketServer:
         self._connections: set[asyncio.Task[Any]] = set()
 
     async def start(self) -> None:
-        """Bind the Unix socket, apply permissions, and begin serving."""
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        self.socket_path.unlink(missing_ok=True)
-        self._server = await asyncio.start_unix_server(
-            self._handle_connection,
-            path=str(self.socket_path),
-            limit=network.MAX_MESSAGE_BYTES - 1,
-        )
-        os.chmod(self.socket_path, self.socket_mode)
-        if self.socket_group is not None:
-            gid = resolve_group_gid(self.socket_group)
-            os.chown(self.socket_path, -1, gid)
+        """Validate the parent directory, bind the Unix socket with permissions, and serve."""
+        _validate_socket_parent(self.socket_path)
+        gid = resolve_group_gid(self.socket_group) if self.socket_group is not None else None
+
+        try:
+            existing = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISSOCK(existing.st_mode):
+                raise SocketParentError(
+                    f"Refusing to remove non-socket at socket path: {self.socket_path}"
+                )
+            self.socket_path.unlink()
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bound = False
+        try:
+            sock.bind(str(self.socket_path))
+            bound = True
+            os.chmod(self.socket_path, 0o600)
+            if gid is not None:
+                os.chown(self.socket_path, -1, gid)
+            os.chmod(self.socket_path, self.socket_mode)
+            self._server = await asyncio.start_unix_server(
+                self._handle_connection,
+                sock=sock,
+                limit=network.MAX_MESSAGE_BYTES - 1,
+            )
+        except BaseException:
+            sock.close()
+            if bound:
+                with contextlib.suppress(OSError):
+                    self.socket_path.unlink(missing_ok=True)
+            raise
+
         log.info(
             "network_helper.listening",
             socket=str(self.socket_path),

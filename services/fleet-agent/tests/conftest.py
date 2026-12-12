@@ -92,6 +92,7 @@ def clear_fleet_env(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
         for name in list(os.environ):
             if name.startswith("SILVASONIC_FLEET_"):
                 monkeypatch.delenv(name)
+        monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
 
     clear()
     return clear

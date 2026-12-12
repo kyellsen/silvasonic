@@ -24,12 +24,18 @@ from silvasonic.network_helper.server import PeerPolicy, UnixSocketServer
 from silvasonic.network_helper.service import NetworkHelperService
 
 
+def _clone_tmp_dir(prefix: str) -> Path:
+    tmp_root = Path.cwd() / ".tmp"
+    tmp_root.mkdir(exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=tmp_root))
+
+
 @pytest.fixture
 async def helper_stack(
     tmp_path: Path,
 ) -> AsyncIterator[tuple[NetworkHelper, InMemoryNetworkManagerBackend, NetworkHelperService]]:
     """Run the real UnixSocketServer + NetworkHelperService with an in-memory backend."""
-    sock_dir = Path(tempfile.mkdtemp(prefix="nh-e2e-"))
+    sock_dir = _clone_tmp_dir("nh-e2e-")
     sock_path = sock_dir / "network-helper.sock"
     backend = InMemoryNetworkManagerBackend(
         wifi_enabled=True,
@@ -182,7 +188,7 @@ class TestApiClientToHelperServerRoundTrip:
         assert radio_off.enabled is False
 
     async def test_so_peercred_rejection_maps_to_503_network_unavailable(self) -> None:
-        sock_dir = Path(tempfile.mkdtemp(prefix="nh-deny-"))
+        sock_dir = _clone_tmp_dir("nh-deny-")
         sock_path = sock_dir / "network-helper.sock"
         service = NetworkHelperService(InMemoryNetworkManagerBackend())
         server = UnixSocketServer(
