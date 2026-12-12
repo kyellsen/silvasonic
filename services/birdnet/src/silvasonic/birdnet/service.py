@@ -43,6 +43,7 @@ from silvasonic.core.database.pull import (
 )
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_session
+from silvasonic.core.paths import models_dir
 from silvasonic.core.schemas.analysis import (
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_FILE_MISSING,
@@ -127,10 +128,15 @@ SEAM_SAMPLES = WINDOW_SAMPLES // 2
 # run may appear up to this far apart.
 CONTIGUITY_TOLERANCE_S = 1.0
 
-#: Optional legacy module-level model directory override (patched by system
-#: tests); ``None`` defers to ``BirdNETService.model_dir`` resolved via
-#: ``silvasonic.core.paths.models_dir("birdnet")``.
-MODEL_DIR: Path | None = None
+#: Model directory resolved at import time via
+#: :func:`silvasonic.core.paths.models_dir` (``SILVASONIC_BIRDNET_MODEL_DIR`` >
+#: ``SILVASONIC_MODELS_DIR/birdnet`` > ``SILVASONIC_DATA_ROOT/models/birdnet`` >
+#: ``/app/models``).  External probes (``scripts/birdnet_model_probe.py``)
+#: import ``MODEL_DIR`` directly as a ``Path``; :class:`BirdNETService`
+#: resolves ``self.model_dir`` per instance from :class:`BirdnetEnvSettings`
+#: while still honouring tests that patch ``silvasonic.birdnet.service.MODEL_DIR``.
+_DEFAULT_MODEL_DIR: Path = models_dir("birdnet")
+MODEL_DIR: Path = _DEFAULT_MODEL_DIR
 
 #: Process cgroup membership file (cgroup v2 unified entry ``0::<rel_path>``).
 PROC_SELF_CGROUP = Path("/proc/self/cgroup")
@@ -413,8 +419,10 @@ class BirdNETService(SilvaService):
         return None
 
     def _model_dir(self) -> Path:
-        """Return the model directory, honouring legacy module-level test overrides."""
-        return MODEL_DIR if MODEL_DIR is not None else self.model_dir
+        """Return the model directory, honouring module-level ``MODEL_DIR`` patches."""
+        if MODEL_DIR is not _DEFAULT_MODEL_DIR:
+            return MODEL_DIR
+        return self.model_dir
 
     def _wanted(self) -> str:
         """The model to run: the Controller's choice, else the ``model`` setting."""
