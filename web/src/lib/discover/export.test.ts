@@ -30,6 +30,7 @@ describe("exportQuery", () => {
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
       category: [...ANIMAL_CATEGORIES],
+      analyzer: undefined,
       species_id: undefined,
       microphone_id: undefined,
       min_confidence: undefined,
@@ -40,6 +41,7 @@ describe("exportQuery", () => {
   it("carries every filter the list reads with, for one animal group or a sound class", () => {
     const filters: Filters = {
       group: "bat",
+      analyzer: "bats",
       species: "myotis-daubentonii",
       microphone: MICROPHONE,
       confidence: 0.7,
@@ -52,6 +54,7 @@ describe("exportQuery", () => {
       from: "2026-12-01T00:00:00.000Z",
       to: "2026-12-08T00:00:00.000Z",
       category: ["bat"],
+      analyzer: ["bats"],
       species_id: ["myotis-daubentonii"],
       microphone_id: [MICROPHONE],
       min_confidence: 0.7,
@@ -151,18 +154,58 @@ describe("page-scoped export filter helpers", () => {
     expect(params.has("category")).toBe(false);
     expect(params.has("review_state")).toBe(false);
     expect(params.has("analyzer")).toBe(false);
-
-    const narrowed = speciesListFilter("pipistrellus-pipistrellus", WINDOW, "bats");
-    expect(narrowed.analyzer).toEqual(["bats"]);
-    expect(paramsOf(exportHref(exportQueryFor("csv", narrowed, "en"))).get("analyzer")).toBe(
-      "bats",
-    );
   });
 
-  it("discoverListFilter feeds exportQuery without duplicating filter mapping", () => {
-    const filter = discoverListFilter(NO_FILTERS, WINDOW);
-    expect(exportQueryFor("csv", filter, "en")).toEqual(
-      exportQuery("csv", NO_FILTERS, WINDOW, "en"),
+  it("discoverListFilter maps default and narrowed filters, including analyzer, to literal query fields", () => {
+    const defaultFilter = discoverListFilter(NO_FILTERS, WINDOW);
+    expect(defaultFilter).toEqual({
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      category: [...ANIMAL_CATEGORIES],
+      analyzer: undefined,
+      species_id: undefined,
+      microphone_id: undefined,
+      min_confidence: undefined,
+      review_state: ["unreviewed", "confirmed"],
+    });
+    expect(paramsOf(exportHref(exportQueryFor("csv", defaultFilter, "en"))).has("analyzer")).toBe(
+      false,
     );
+
+    const narrowed = discoverListFilter(
+      {
+        group: "bat",
+        analyzer: "bats",
+        species: "pipistrellus-pipistrellus",
+        microphone: MICROPHONE,
+        confidence: 0.65,
+        review: "confirmed",
+        sort: "oldest",
+      },
+      WINDOW,
+    );
+    expect(narrowed).toEqual({
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      category: ["bat"],
+      analyzer: ["bats"],
+      species_id: ["pipistrellus-pipistrellus"],
+      microphone_id: [MICROPHONE],
+      min_confidence: 0.65,
+      review_state: ["confirmed"],
+    });
+    const narrowedParams = paramsOf(exportHref(exportQueryFor("csv", narrowed, "en")));
+    expect(Object.fromEntries(narrowedParams)).toEqual({
+      format: "csv",
+      lang: "en",
+      from: "2026-12-01T00:00:00.000Z",
+      to: "2026-12-08T00:00:00.000Z",
+      category: "bat",
+      analyzer: "bats",
+      species_id: "pipistrellus-pipistrellus",
+      microphone_id: MICROPHONE,
+      min_confidence: "0.65",
+      review_state: "confirmed",
+    });
   });
 });

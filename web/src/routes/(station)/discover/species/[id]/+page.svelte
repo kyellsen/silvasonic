@@ -144,6 +144,7 @@ let inDiscover = $derived.by(() => {
   const search = withFilters(page.url.searchParams, {
     ...NO_FILTERS,
     group,
+    analyzer: chosenAnalyzer,
     species: id,
   }).toString();
   return `/discover?${search}`;
