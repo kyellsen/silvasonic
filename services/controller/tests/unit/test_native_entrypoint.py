@@ -514,6 +514,113 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         assert "WATCHDOG=1" not in notifications
         assert notifications[-1] == "STOPPING=1"
 
+    async def test_watchdog_emitted_after_every_cycle_so_slow_cycle_under_watchdog_sec_survives(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: WATCHDOG=1 fires after every cycle (keeping half-interval wait cap)."""
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", str(tmp_path / "data"))
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        monkeypatch.setenv("SILVASONIC_RUNTIME_PATH", str(runtime_dir))
+        monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", "false")
+        # WatchdogSec = 10.0 s (half-interval = 5.0 s).
+        monkeypatch.setenv("WATCHDOG_USEC", "10000000")
+        monkeypatch.delenv("WATCHDOG_PID", raising=False)
+
+        clock = [100.0]
+        scan_calls = 0
+        watchdog_times: list[float] = []
+        observed_wait_caps: list[float] = []
+
+        class _VariableDurationScanner:
+            def scan(self) -> ScanResult:
+                nonlocal scan_calls
+                scan_calls += 1
+                # Call 1 = load_config initial scan;
+                # Call 2 = cycle 1 (fast at t=100.0);
+                # Call 3 = cycle 2 (fast at t=104.0, < half WatchdogSec after cycle 1);
+                # Call 4 = cycle 3 (slow: 7.0 s, > half=5.0 s and < whole=10.0 s).
+                if scan_calls == 4:
+                    clock[0] += 7.0
+                return ScanResult(devices=[])
+
+        cfg = ControllerSettings(
+            CONTROLLER_MODE="native",
+            RECONCILE_INTERVAL_S=30.0,
+            HEARTBEAT_INTERVAL_S=60.0,
+            CONTROLLER_MONITOR_POLL_INTERVAL_S=60.0,
+        )
+        svc = NativeControllerService(cfg=cfg, device_scanner=_VariableDurationScanner())  # ty: ignore[invalid-argument-type]
+
+        fake_session = AsyncMock()
+        empty_res = MagicMock()
+        empty_res.scalars.return_value.all.return_value = []
+        fake_session.execute = AsyncMock(return_value=empty_res)
+
+        wait_steps = iter([4.0, 0.5])
+
+        async def _fake_wait_for(awaitable: object, *, timeout: float) -> None:
+            observed_wait_caps.append(timeout)
+            # Cleanly close the unused shutdown_event.wait() coroutine.
+            close = getattr(awaitable, "close", None)
+            if callable(close):
+                close()
+            step = next(wait_steps, None)
+            if step is None:
+                svc._record_signal(signal.SIGTERM)
+                return
+            clock[0] += step
+            raise TimeoutError
+
+        def _record_watchdog() -> bool:
+            watchdog_times.append(clock[0])
+            return True
+
+        class _FakeTime:
+            def monotonic(self) -> float:
+                return clock[0]
+
+            def time(self) -> float:
+                return time.time()
+
+        real_wait_for = asyncio.wait_for
+        with (
+            patch("silvasonic.controller.native_service.configure_logging"),
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch(
+                "silvasonic.controller.native_service.check_database_connection",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
+            patch("silvasonic.controller.native_service.time", new=_FakeTime()),
+            patch(
+                "silvasonic.controller.native_service.asyncio.wait_for",
+                side_effect=_fake_wait_for,
+            ),
+            patch("silvasonic.controller.native_service.sd_notify.ready", return_value=True),
+            patch(
+                "silvasonic.controller.native_service.sd_notify.watchdog",
+                side_effect=_record_watchdog,
+            ),
+            patch("silvasonic.controller.native_service.sd_notify.stopping", return_value=True),
+        ):
+            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=fake_session)
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            await real_wait_for(svc._main(), timeout=5.0)
+
+        # Wait interval must still be capped at half WatchdogSec (5.0 s < 30.0 s reconcile interval).
+        assert observed_wait_caps and all(cap == pytest.approx(5.0) for cap in observed_wait_caps)
+        # Every completed cycle emitted WATCHDOG=1, so the 7.0 s slow cycle stays below 10.0 s.
+        assert watchdog_times == [100.0, 104.0, 111.5]
+        gaps = [b - a for a, b in zip(watchdog_times, watchdog_times[1:], strict=True)]
+        assert all(gap < 10.0 for gap in gaps), f"WatchdogSec (10 s) exceeded: {gaps}"
+
     def test_default_mode_dispatches_container_service(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
