@@ -1,10 +1,8 @@
 """The worker writes structured ``analysis_state`` entries (ADR-0033)."""
 
-import asyncio
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -46,23 +44,15 @@ async def _run_once(
     process: Any,
     *,
     file_exists: bool = True,
-    real_enrichment: bool = False,
 ) -> MagicMock:
     """Run one worker iteration on ``recording``; return a mock of the stored detections.
 
     The worker claims through ``_claim_next_recording`` and writes its result
     through ``_finish_recording`` (ADR-0037). The fake finish stores the
     entry on ``recording`` as the database would.
-
-    With ``real_enrichment`` the labels go to the service's own enrichment
-    task (whose lookup is the ``enrichment_io`` fake) instead of a recorder.
     """
     add_all = MagicMock()
     order: list[str] = []
-
-    async def enrich(labels: set[str]) -> None:
-        order.append("enrich")
-        add_all.enriched = labels
 
     async def finish(finished: Any, state: Any, detections: Any = None) -> None:
         assert finished is recording
@@ -91,9 +81,6 @@ async def _run_once(
         patch.object(service, "_refresh_config"),
         patch.object(service, "_claim_next_recording", AsyncMock(return_value=recording)),
         patch.object(service, "_finish_recording", side_effect=finish),
-        patch.object(
-            service, "_enrich_species", new=service._enrich_species if real_enrichment else enrich
-        ),
         patch.object(service, "_previous_segment_path", return_value=None),
         patch.object(service, "_process_recording", side_effect=process),
         patch.object(service, "_get_allowed_species_mask", return_value=(np.array([True]), False)),
@@ -173,108 +160,3 @@ class TestAnalysisState:
 
         _assert_entry(recording.analysis_state["birdnet"], "failed", "file_missing", None)
         process.assert_not_awaited()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-class TestSpeciesEnrichment:
-    """The Wikipedia lookup follows the stored result and cannot undo it."""
-
-    async def test_enrichment_runs_after_the_result_is_stored(
-        self, service: BirdNETService
-    ) -> None:
-        recording = _recording()
-        det = MagicMock(label="Turdus merula_Eurasian Blackbird")
-
-        async def process(*args: Any, **kwargs: Any) -> list[Any]:
-            return [det]
-
-        add_all = await _run_once(service, recording, process)
-
-        assert add_all.order == ["finish", "enrich"]
-        assert add_all.enriched == {"Turdus merula_Eurasian Blackbird"}
-
-    async def test_no_detections_no_enrichment(self, service: BirdNETService) -> None:
-        recording = _recording()
-
-        async def process(*args: Any, **kwargs: Any) -> list[Any]:
-            return []
-
-        add_all = await _run_once(service, recording, process)
-
-        assert add_all.order == ["finish"]
-
-    async def test_the_loop_only_queues_labels(
-        self, service: BirdNETService, enrichment_io: SimpleNamespace
-    ) -> None:
-        """Handing labels over starts no lookup: that is the background task's work."""
-        await service._enrich_species({"A a_A", "B b_B"})
-
-        assert service.enrichment.pending == ("A a_A", "B b_B")
-        enrichment_io.lookup.assert_not_awaited()
-
-    async def test_analysis_finishes_while_a_lookup_hangs(
-        self, service: BirdNETService, enrichment_io: SimpleNamespace
-    ) -> None:
-        """A station without internet: the lookup never returns, the recording is done."""
-        lookup_started = asyncio.Event()
-
-        async def hang(*_args: Any, **_kwargs: Any) -> None:
-            lookup_started.set()
-            await asyncio.Event().wait()
-
-        # A species left over from an earlier run keeps the task busy from the start
-        enrichment_io.seed.return_value = ["Parus major_Great Tit"]
-        enrichment_io.lookup.side_effect = hang
-        recording = _recording()
-        det = MagicMock(label="Turdus merula_Eurasian Blackbird")
-
-        async def process(*args: Any, **kwargs: Any) -> list[Any]:
-            await asyncio.sleep(0)  # the model runs; the enrichment task gets its turn
-            assert lookup_started.is_set()
-            return [det]
-
-        add_all = await asyncio.wait_for(
-            _run_once(service, recording, process, real_enrichment=True), timeout=5
-        )
-
-        _assert_entry(recording.analysis_state["birdnet"], "done", None, 1)
-        add_all.assert_called_once_with([det])
-        # Both species still wait for their lookup; the task ended with the loop
-        assert service.enrichment.pending == (
-            "Parus major_Great Tit",
-            "Turdus merula_Eurasian Blackbird",
-        )
-        assert not service.enrichment.running
-
-    async def test_analysis_finishes_when_every_lookup_fails(
-        self, service: BirdNETService, enrichment_io: SimpleNamespace
-    ) -> None:
-        """An error in the enrichment task stays there."""
-        enrichment_io.seed.return_value = ["Parus major_Great Tit"]
-        enrichment_io.lookup.side_effect = RuntimeError("unexpected")
-        recording = _recording()
-        det = MagicMock(label="Turdus merula_Eurasian Blackbird")
-
-        async def process(*args: Any, **kwargs: Any) -> list[Any]:
-            await asyncio.sleep(0)
-            return [det]
-
-        await asyncio.wait_for(
-            _run_once(service, recording, process, real_enrichment=True), timeout=5
-        )
-
-        _assert_entry(recording.analysis_state["birdnet"], "done", None, 1)
-        enrichment_io.lookup.assert_awaited_once()
-
-    async def test_teardown_stops_the_enrichment_task(self, service: BirdNETService) -> None:
-        """Shutdown by signal cancels ``run()``; teardown takes the task down with it."""
-        service.enrichment.start()
-        await asyncio.sleep(0)
-        assert service.enrichment.running
-
-        with patch.object(service._ctx, "teardown", new=AsyncMock()) as ctx_teardown:
-            await service._teardown()
-
-        assert not service.enrichment.running
-        ctx_teardown.assert_awaited_once()

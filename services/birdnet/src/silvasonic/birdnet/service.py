@@ -50,7 +50,6 @@ from silvasonic.core.database.pull import (
 )
 from silvasonic.core.database.schema import SchemaVersionError
 from silvasonic.core.database.session import get_session
-from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.schemas.analysis import (
     REASON_ATTEMPTS_EXHAUSTED,
     REASON_FILE_MISSING,
@@ -303,11 +302,6 @@ class BirdNETService(SilvaService):
 
         # Initialize Two-Phase Logging stats
         self.stats = BirdnetStats()
-
-        # Wikipedia lookups run in a task of their own, never in the analysis loop
-        self.enrichment = EnrichmentTask(
-            Path(env_settings.WORKSPACE_DIR), ANALYZER_KEY, label_species_id
-        )
 
         # Snapshot Refresh: monitor birdnet tuning + station location (ADR-0031)
         self._config_sections = ["birdnet", "station"]
@@ -911,23 +905,6 @@ class BirdNETService(SilvaService):
             self.failed_model = wanted
             return None
 
-    async def _enrich_species(self, labels: set[str]) -> None:
-        """Queue the detected labels for the Wikipedia lookup and return at once.
-
-        The lookup itself runs in ``self.enrichment``, a task of its own
-        (``enrichment_task``): this loop never awaits a network call, so a
-        station without internet analyses at full speed, and no failure there
-        reaches the loop.
-        """
-        self.enrichment.enqueue(labels)
-
-    async def _teardown(self) -> None:
-        """Stop the enrichment task, then the shared infrastructure."""
-        try:
-            await self.enrichment.stop()
-        finally:
-            await super()._teardown()
-
     async def run(self) -> None:
         """Main inference loop."""
         if self.birdnet_config is None or self.station_config is None:
@@ -962,7 +939,6 @@ class BirdNETService(SilvaService):
 
         await self._release_exhausted()
         self.health.update_status("birdnet", True, "idle")
-        self.enrichment.start()
 
         # Species masks by BirdNET week, valid for the current location only.
         species_masks: dict[int, tuple[np.ndarray, bool]] = {}
@@ -1074,8 +1050,6 @@ class BirdNETService(SilvaService):
                     )
                     elapsed = time.perf_counter() - start_time
                     self.stats.record_analyzed(recording.id, elapsed, len(detections))
-                    if detections:
-                        await self._enrich_species({d.label for d in detections})
 
                 except asyncio.CancelledError:
                     # An orderly stop (SIGTERM cancels run()): the claim goes
@@ -1133,4 +1107,3 @@ class BirdNETService(SilvaService):
 
         # Emit final summary on shutdown
         self.stats.emit_final_summary()
-        await self.enrichment.stop()
