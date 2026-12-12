@@ -943,3 +943,76 @@ class TestCrossRunGapEdgeCases:
 
         assert result.cross_run_gaps == []
         assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs)
+
+    async def test_late_backfill_of_unseen_earlier_run_preserves_active_watermark(
+        self, tmp_path: Path
+    ) -> None:
+        """Unseen earlier run backfilled after ``B0`` must not hijack ``B``'s watermark (M1)."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        stem_e0 = "2027-03-01T10-00-00Z_10s_eeee0000_00000000"
+        stem_b0 = "2027-03-01T10-00-30Z_10s_bbbb2222_00000000"
+        stem_a0 = "2027-03-01T10-00-12Z_10s_aaaa1111_00000000"
+        stem_a1 = "2027-03-01T10-00-17Z_10s_aaaa1111_00000001"
+        stem_b1 = "2027-03-01T10-00-40Z_10s_bbbb2222_00000001"
+        stem_b2 = "2027-03-01T10-00-50Z_10s_bbbb2222_00000002"
+        stem_c0 = "2027-03-01T10-01-05Z_10s_cccc3333_00000000"
+
+        for stem, run_id, seq, started_at, frames in [
+            (stem_e0, "eeee0000", 0, "2027-03-01T10:00:00Z", 480000),
+            (stem_b0, "bbbb2222", 0, "2027-03-01T10:00:30Z", 480000),
+            # Run A never wrote a journal line before crashing; silva-rescue backfills it after B0
+            (stem_a0, "aaaa1111", 0, "2027-03-01T10:00:12Z", 240000),
+            (stem_a1, "aaaa1111", 1, "2027-03-01T10:00:17Z", 240000),
+            (stem_b1, "bbbb2222", 1, "2027-03-01T10:00:40Z", 480000),
+            (stem_b2, "bbbb2222", 2, "2027-03-01T10:00:50Z", 480000),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=frames,
+                    include_processed=False,
+                ),
+            )
+
+        state = indexer.IndexerState()
+        session = AsyncMock()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        session.execute.return_value = empty_res
+
+        with structlog.testing.capture_logs() as logs1:
+            r1 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        # Only the real E0 -> B0 transition (20.0s) is emitted; zero negative backfill gaps
+        assert [(g.prev_run_id, g.run_id, g.gap_s) for g in r1.cross_run_gaps] == [
+            ("eeee0000", "bbbb2222", pytest.approx(20.0))
+        ]
+        warn_gaps1 = [evt for evt in logs1 if evt.get("event") == "indexer.cross_run_gap"]
+        assert len(warn_gaps1) == 1
+        assert warn_gaps1[0]["run_id"] == "bbbb2222"
+
+        # Next restart C0 starts 5.0s after end(B2) = 10:01:00Z
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_c0,
+                run_id="cccc3333",
+                sequence=0,
+                started_at="2027-03-01T10:01:05Z",
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        r2 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert len(r2.cross_run_gaps) == 1
+        assert r2.cross_run_gaps[0].prev_run_id == "bbbb2222"
+        assert r2.cross_run_gaps[0].prev_segment == stem_b2
+        assert r2.cross_run_gaps[0].run_id == "cccc3333"
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(5.0)
