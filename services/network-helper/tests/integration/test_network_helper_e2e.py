@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
@@ -23,11 +23,71 @@ from silvasonic.network_helper.backend import InMemoryNetworkManagerBackend, Tri
 from silvasonic.network_helper.server import PeerPolicy, UnixSocketServer
 from silvasonic.network_helper.service import NetworkHelperService
 
+_MAX_SOCKET_PATH_BYTES = 100
+_MAX_SOCKET_RELATIVE = Path("network-helper.sock")
+_SESSION_BASETEMP: Path | None = None
 
-def _clone_tmp_dir(prefix: str) -> Path:
-    tmp_root = Path.cwd() / ".tmp"
-    tmp_root.mkdir(exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=tmp_root))
+
+@pytest.fixture(scope="session", autouse=True)
+def _record_session_basetemp(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Expose pytest's session basetemp to the socket-dir chooser helper."""
+    global _SESSION_BASETEMP
+    _SESSION_BASETEMP = tmp_path_factory.getbasetemp()
+    try:
+        yield
+    finally:
+        _SESSION_BASETEMP = None
+
+
+def _fits_socket_limit(
+    directory: Path,
+    relative_socket: Path,
+    limit: int = _MAX_SOCKET_PATH_BYTES,
+) -> bool:
+    return len(str(directory / relative_socket).encode("utf-8")) <= limit
+
+
+def _try_mkdtemp(parent: Path, prefix: str, relative_socket: Path) -> Path | None:
+    if not _fits_socket_limit(parent / f"{prefix}{'x' * 8}", relative_socket):
+        return None
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        created = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    except OSError:
+        return None
+    if not _fits_socket_limit(created, relative_socket):
+        shutil.rmtree(created, ignore_errors=True)
+        return None
+    return created
+
+
+def _clone_tmp_dir(
+    prefix: str,
+    *,
+    checkout_root: Path | None = None,
+    basetemp: Path | None = None,
+) -> Path:
+    """Return the first writable directory keeping ``<dir>/network-helper.sock`` <= 100 bytes."""
+    root = Path.cwd() if checkout_root is None else checkout_root
+    session_base = _SESSION_BASETEMP if basetemp is None else basetemp
+
+    candidates: list[tuple[Path, str]] = [(root / ".tmp", prefix)]
+    if session_base is not None:
+        candidates.append((session_base, "nh-"))
+    for parent, cand_prefix in candidates:
+        created = _try_mkdtemp(parent, cand_prefix, _MAX_SOCKET_RELATIVE)
+        if created is not None:
+            return created
+
+    fallback = Path(tempfile.mkdtemp(prefix="nh"))
+    if not _fits_socket_limit(fallback, _MAX_SOCKET_RELATIVE):
+        shutil.rmtree(fallback, ignore_errors=True)
+        fallback = Path(tempfile.mkdtemp(prefix="nh", dir="/tmp"))
+    if not _fits_socket_limit(fallback, _MAX_SOCKET_RELATIVE):
+        shutil.rmtree(fallback, ignore_errors=True)
+        msg = f"Cannot place socket {_MAX_SOCKET_RELATIVE} within {_MAX_SOCKET_PATH_BYTES} bytes"
+        raise OSError(msg)
+    return fallback
 
 
 @pytest.fixture
