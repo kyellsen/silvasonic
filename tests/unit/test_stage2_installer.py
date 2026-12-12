@@ -4475,21 +4475,46 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         )
         assert stale_rel in state_rb_s2.get("preserved", {}), state_rb_s2
 
-        # Rolling back to Stage 1 restores the preserved stale drop-in with original mode.
-        code, out = _run_installer(
-            bin_dir1,
-            ["--root", str(root1), "rollback", "--to", "0.12.0+11111111"],
+        # Case 1b: Stage 1 -> Stage 2 -> rollback to Stage 1 restores the preserved stale drop-in.
+        c1b = tmp_path / "case1b"
+        c1b.mkdir()
+        root1b, _ = _setup_station_root(c1b)
+        bin_dir1b, _, _ = _install_fake_tools(c1b, root=root1b)
+        _init_station_env(bin_dir1b, root1b)
+        tb1b_s1, _ = _build_stage2_tarball(c1b, version="0.12.0", commit="7" * 40, stage=1)
+        assert _run_installer(bin_dir1b, ["--root", str(root1b), "install", str(tb1b_s1)])[0] == 0
+        stale1b = root1b / stale_rel
+        stale1b.parent.mkdir(parents=True, exist_ok=True)
+        stale1b.write_text(stale_body, encoding="utf-8")
+        os.chmod(stale1b, 0o640)
+        tb1b_s2, _ = _build_stage2_tarball(c1b, version="0.14.0", commit="8" * 40, stage=2)
+        assert (
+            _run_installer(
+                bin_dir1b,
+                [
+                    "--root",
+                    str(root1b),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb1b_s2),
+                ],
+            )[0]
+            == 0
         )
+        assert not stale1b.exists()
+
+        code, out = _run_installer(bin_dir1b, ["--root", str(root1b), "rollback"])
         assert code == 0, out
-        assert stale1.is_file(), "rollback to Stage 1 must restore preserved stale drop-in"
-        assert stale1.read_text(encoding="utf-8") == stale_body
-        assert (stale1.stat().st_mode & 0o777) == 0o640
+        assert stale1b.is_file(), "rollback to Stage 1 must restore preserved stale drop-in"
+        assert stale1b.read_text(encoding="utf-8") == stale_body
+        assert (stale1b.stat().st_mode & 0o777) == 0o640
         state_s1 = json.loads(
-            (root1 / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
+            (root1b / "opt" / "silvasonic" / "managed-host-files.json").read_text(encoding="utf-8")
         )
         assert "preserved" not in state_s1, state_s1
         assert list(state_s1.keys()) == ["release", "files", "reloads_pending"], state_s1
-        assert not (root1 / "opt" / "silvasonic" / "preserved-host-files").exists()
+        assert not (root1b / "opt" / "silvasonic" / "preserved-host-files").exists()
 
         # Case 2: Stage 1 -> Stage 2 -> uninstall (dry-run + real) restores the stale drop-in.
         c2 = tmp_path / "case2"
@@ -4520,7 +4545,7 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         )
         assert not stale2.exists()
 
-        code_dr, out_dr = _run_installer(bin_dir2, ["--root", str(root2), "uninstall", "--dry-run"])
+        code_dr, out_dr = _run_installer(bin_dir2, ["--root", str(root2), "--dry-run", "uninstall"])
         assert code_dr == 0, out_dr
         assert stale_rel in out_dr.get("restored_host_files", []), out_dr
         assert not any(a == f"rmdir {stale2.parent}" for a in out_dr.get("actions", [])), out_dr
@@ -4543,7 +4568,11 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         stale3.write_text(stale_body, encoding="utf-8")
         os.chmod(stale3, 0o640)
         bin_dir3, _, _ = _install_fake_tools(
-            c3, root=root3, fail_restart_units=["silvasonic-migrate.service"]
+            c3,
+            root=root3,
+            fail_systemctl_cmd={
+                "restart silvasonic-database-migrate.service": (1, "migrate failed")
+            },
         )
         _init_station_env(bin_dir3, root3)
         tb3_s2, _ = _build_stage2_tarball(c3, version="0.14.0", commit="6" * 40, stage=2)
@@ -4673,7 +4702,7 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         pdir = unit_root / "opt" / "silvasonic" / "preserved-host-files"
         assert (pdir.stat().st_mode & 0o777) == 0o700
         assert ("chown", (str(pdir), 0, 0)) in events, events
-        open_creates = [m for k, (_, m) in events if k == "open_create"]
+        open_creates = [val[1] for k, val in events if k == "open_create"]
         assert open_creates, f"preserve must use os.open(O_CREAT) with bounded mode, got {events}"
         assert all((m & ~0o640) == 0 and (m & 0o077) == 0 for m in open_creates), open_creates
         assert ("fchown", (112, 119)) in events, events
@@ -4690,7 +4719,7 @@ class TestStage2UninstallAndStage1RollbackOwnership:
         assert ok_restored is True
         assert orig_path.read_bytes() == b"secret-caddy-content\n"
         assert (orig_path.stat().st_mode & 0o777) == 0o640
-        restore_opens = [m for k, (_, m) in events if k == "open_create"]
+        restore_opens = [val[1] for k, val in events if k == "open_create"]
         assert restore_opens, f"restore must use os.open(O_CREAT) with bounded mode, got {events}"
         assert all((m & ~0o640) == 0 and (m & 0o077) == 0 for m in restore_opens), restore_opens
         assert ("fchown", (112, 119)) in events, events
