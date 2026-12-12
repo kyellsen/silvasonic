@@ -29,6 +29,7 @@ export function discoverListFilter(
     from: window.from.toISOString(),
     to: window.to.toISOString(),
     category: speciesCategories(filters.group, categories),
+    analyzer: analyzerParam(filters.analyzer),
     species_id: filters.species ? [filters.species] : undefined,
     microphone_id: filters.microphone ? [filters.microphone] : undefined,
     min_confidence: filters.confidence ?? undefined,

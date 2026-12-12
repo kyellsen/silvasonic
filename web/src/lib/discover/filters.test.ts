@@ -83,10 +83,11 @@ describe("parseFilters", () => {
   it("reads every filter with canonical contract category names", () => {
     expect(
       parse(
-        `group=amphibian&species=hyla-arborea&microphone=${MICROPHONE}&confidence=0.7&review=confirmed&sort=confidence`,
+        `group=amphibian&analyzer=bats&species=hyla-arborea&microphone=${MICROPHONE}&confidence=0.7&review=confirmed&sort=confidence`,
       ),
     ).toEqual({
       group: "amphibian",
+      analyzer: "bats",
       species: "hyla-arborea",
       microphone: MICROPHONE,
       confidence: 0.7,
@@ -126,6 +127,7 @@ describe("withFilters", () => {
   it("gives back what it was given", () => {
     const filters: Filters = {
       group: "amphibian",
+      analyzer: "bats",
       species: "hyla-arborea",
       microphone: MICROPHONE,
       confidence: 0.5,
@@ -141,6 +143,7 @@ describe("the filters as a whole", () => {
     const keys = new Set([
       filtersKey(NO_FILTERS),
       filtersKey({ ...NO_FILTERS, group: "bird" }),
+      filtersKey({ ...NO_FILTERS, analyzer: "bats" }),
       filtersKey({ ...NO_FILTERS, species: "bubo-bubo" }),
       filtersKey({ ...NO_FILTERS, microphone: MICROPHONE }),
       filtersKey({ ...NO_FILTERS, confidence: 0.5 }),
@@ -148,7 +151,7 @@ describe("the filters as a whole", () => {
       filtersKey({ ...NO_FILTERS, review: "rejected" }),
       filtersKey({ ...NO_FILTERS, sort: "oldest" }),
     ]);
-    expect(keys.size).toBe(8);
+    expect(keys.size).toBe(9);
   });
 
   it("narrow the list by anything but the order and showing all review states", () => {
@@ -159,6 +162,7 @@ describe("the filters as a whole", () => {
     expect(narrows({ ...NO_FILTERS, review: "confirmed" })).toBe(true);
     expect(narrows({ ...NO_FILTERS, review: "unreviewed" })).toBe(true);
     expect(narrows({ ...NO_FILTERS, group: "bat" })).toBe(true);
+    expect(narrows({ ...NO_FILTERS, analyzer: "bats" })).toBe(true);
     expect(narrows({ ...NO_FILTERS, confidence: 0.5 })).toBe(true);
   });
 
