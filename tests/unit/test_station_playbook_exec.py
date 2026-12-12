@@ -186,6 +186,12 @@ class HarnessRun:
         return {ev["task"]: ev for ev in filtered}
 
 
+# Linux AF_UNIX sun_path limit is 108 bytes; CPython's multiprocessing Listener appends
+# 32 bytes (pymp-XXXXXXXX/sock-XXXXXXXXXXXX), leaving 75 bytes as the safe TMPDIR ceiling
+# on Python <3.14 (Python >=3.14 falls back to /tmp via _get_base_temp_dir).
+_AF_UNIX_SAFE_TMPDIR_MAX = 75
+
+
 @dataclass(frozen=True)
 class AnsibleEnginePreflight:
     """Result of the once-per-session ``ansible-playbook`` startup preflight."""
@@ -195,6 +201,16 @@ class AnsibleEnginePreflight:
     ok: bool
     reason: str | None
     attempts: int
+    tmpdir: Path | None = None
+
+
+def _short_basetemp_tmpdir(basetemp: Path) -> Path | None:
+    """Return ``basetemp / 't'`` if it fits inside Linux's AF_UNIX socket ceiling, else None."""
+    candidate = basetemp / "t"
+    if len(str(candidate)) > _AF_UNIX_SAFE_TMPDIR_MAX:
+        return None
+    candidate.mkdir(parents=True, exist_ok=True)
+    return candidate
 
 
 def _last_error_line(stderr: str, stdout: str) -> str:
@@ -213,14 +229,17 @@ def _build_ansible_env(
     *,
     cb_dir: Path | None = None,
     results_path: Path | None = None,
+    tmpdir: Path | None = None,
 ) -> dict[str, str]:
     """Build a minimal, deterministic environment for ``ansible-playbook``.
 
-    Drops ``TMPDIR`` (avoiding Linux's 108-byte ``AF_UNIX`` socket path limit on
-    Python 3.12's ``multiprocessing`` RPC host), ``XDG_CACHE_HOME``, pytest/xdist
-    internals, workspace ``PYTHONPATH``/``VIRTUAL_ENV``, and ambient ``ANSIBLE_*``
-    settings. Every Ansible-managed directory stays strictly inside ``work`` (a
-    subdirectory of ``tmp_path``) with short names.
+    Uses a short session ``TMPDIR`` inside pytest's basetemp whenever its path is
+    within Linux's 75-byte ``AF_UNIX`` safe ceiling (keeping ``multiprocessing``
+    RPC sockets out of ``/tmp`` while staying safe on Python 3.12), and drops
+    ``TMPDIR`` otherwise. Also drops ``XDG_CACHE_HOME``, pytest/xdist internals,
+    workspace ``PYTHONPATH``/``VIRTUAL_ENV``, and ambient ``ANSIBLE_*`` settings.
+    Every Ansible-managed directory stays strictly inside ``work`` (a subdirectory
+    of ``tmp_path``) with short names.
     """
     home = work / "h"
     local_tmp = work / "l"
@@ -247,6 +266,9 @@ def _build_ansible_env(
         "ANSIBLE_DEPRECATION_WARNINGS": "true",
         "ANSIBLE_RETRY_FILES_ENABLED": "false",
     }
+    if tmpdir is not None and len(str(tmpdir)) <= _AF_UNIX_SAFE_TMPDIR_MAX:
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(tmpdir)
     for key in ("USER", "LOGNAME"):
         val = os.environ.get(key)
         if val:
@@ -259,9 +281,9 @@ def _build_ansible_env(
     return env
 
 
-def _probe_engine_version(binary: str, work_dir: Path) -> str:
+def _probe_engine_version(binary: str, work_dir: Path, *, tmpdir: Path | None = None) -> str:
     """Return a one-line version string for ``binary`` using the clean harness environment."""
-    env = _build_ansible_env(work_dir)
+    env = _build_ansible_env(work_dir, tmpdir=tmpdir)
     try:
         proc = subprocess.run(
             [binary, "--version"],
@@ -298,12 +320,14 @@ def _run_engine_preflight(
     *,
     binary: str | None = None,
     max_attempts: int = 2,
+    tmpdir: Path | None = None,
 ) -> AnsibleEnginePreflight:
     """Verify ``ansible-playbook`` can start and execute a trivial ``debug`` task.
 
     Runs the trivial play with the exact environment used by real harness runs and
     retries once on startup failure before any task event is recorded.
     """
+    resolved_tmpdir = tmpdir if tmpdir is not None else _short_basetemp_tmpdir(base_dir.parent)
     resolved = binary if binary is not None else shutil.which("ansible-playbook")
     if resolved is None:
         return AnsibleEnginePreflight(
@@ -312,9 +336,10 @@ def _run_engine_preflight(
             ok=False,
             reason="ansible-playbook is not on PATH; cannot execute station.yml harness plays",
             attempts=0,
+            tmpdir=resolved_tmpdir,
         )
 
-    version = _probe_engine_version(resolved, base_dir / "ver")
+    version = _probe_engine_version(resolved, base_dir / "ver", tmpdir=resolved_tmpdir)
     trivial_play = _make_play(
         "engine_preflight",
         {},
@@ -330,6 +355,7 @@ def _run_engine_preflight(
             base_dir,
             f"try-{attempt}",
             [trivial_play],
+            tmpdir=resolved_tmpdir,
         )
         last_run = run
         if (
@@ -344,6 +370,7 @@ def _run_engine_preflight(
                 ok=True,
                 reason=None,
                 attempts=attempts,
+                tmpdir=resolved_tmpdir,
             )
         if run.returncode != 0 and not run.events:
             # Engine failed before executing any task: retry once.
@@ -362,6 +389,7 @@ def _run_engine_preflight(
         ok=False,
         reason=reason,
         attempts=attempts,
+        tmpdir=resolved_tmpdir,
     )
 
 
@@ -378,7 +406,8 @@ def _require_ansible_engine(preflight: AnsibleEnginePreflight) -> str:
 @pytest.fixture(scope="session")
 def ansible_engine(tmp_path_factory: pytest.TempPathFactory) -> AnsibleEnginePreflight:
     """Run the ``ansible-playbook`` startup preflight once per session / xdist worker."""
-    return _run_engine_preflight(tmp_path_factory.mktemp("ap-pre"))
+    short_tmp = _short_basetemp_tmpdir(tmp_path_factory.getbasetemp())
+    return _run_engine_preflight(tmp_path_factory.mktemp("ap-pre"), tmpdir=short_tmp)
 
 
 def _index_effective_tasks() -> dict[str, EffectiveTask]:
@@ -492,12 +521,14 @@ def _run_harness_playbook(
     tmp_path: Path,
     run_name: str,
     plays: list[dict[str, Any]],
+    *,
+    tmpdir: Path | None = None,
 ) -> HarnessRun:
     """Write and run a harness playbook strictly inside ``tmp_path``."""
     work = tmp_path / run_name
     cb_dir = work / "cb"
     results_path = work / "results.json"
-    env = _build_ansible_env(work, cb_dir=cb_dir, results_path=results_path)
+    env = _build_ansible_env(work, cb_dir=cb_dir, results_path=results_path, tmpdir=tmpdir)
 
     (cb_dir / "harness_recorder.py").write_text(_CALLBACK_PLUGIN_SOURCE, encoding="utf-8")
     playbook_path = work / "harness.yml"
@@ -881,8 +912,14 @@ class TestHarnessPolicyAndScope:
             assert Path(child_env["TMPDIR"]).is_relative_to(basetemp)
             assert len(child_env["TMPDIR"]) <= 75
             assert child_env["TMPDIR"] != ambient_long
+            assert preflight.tmpdir == short_candidate
         else:
             assert "TMPDIR" not in child_env
+
+        # Oversized tmpdir (> 75 bytes) must still be omitted for Python 3.12 AF_UNIX safety.
+        long_dir = tmp_path / ("z" * 80)
+        long_env = _build_ansible_env(tmp_path / "long_check", tmpdir=long_dir)
+        assert "TMPDIR" not in long_env
 
     def test_session_header_reports_engine_version_or_missing(
         self,
@@ -1013,6 +1050,7 @@ class TestStationPlaybookRealExecution:
             tmp_path,
             "r1_env_mismatch",
             [good_first, good_second, bad_mismatch, bad_empty],
+            tmpdir=ansible_engine.tmpdir,
         )
         assert run.returncode == 0, f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
         _assert_no_engine_warnings(run)
@@ -1083,6 +1121,7 @@ class TestStationPlaybookRealExecution:
             tmp_path,
             "first_run",
             [fresh_ws_play, first_run_play],
+            tmpdir=ansible_engine.tmpdir,
         )
         assert run.returncode == 0, f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
         _assert_no_engine_warnings(run)
@@ -1268,6 +1307,7 @@ class TestStationPlaybookRealExecution:
             tmp_path,
             "second_run",
             [_make_play("second_run_converged", second_vars, steps)],
+            tmpdir=ansible_engine.tmpdir,
         )
         assert run.returncode == 0, f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
         _assert_no_engine_warnings(run)
@@ -1446,6 +1486,7 @@ class TestStationPlaybookRealExecution:
             tmp_path,
             "bench_and_transition",
             [bench_play, wifi_off_play, transition_play],
+            tmpdir=ansible_engine.tmpdir,
         )
         assert run_a.returncode == 0, f"STDOUT:\n{run_a.stdout}\nSTDERR:\n{run_a.stderr}"
         _assert_no_engine_warnings(run_a)
@@ -1531,6 +1572,7 @@ class TestStationPlaybookRealExecution:
             tmp_path,
             "non_native_ref",
             [_make_play("non_native_ref", non_native_vars, non_native_steps)],
+            tmpdir=ansible_engine.tmpdir,
         )
         assert run_b.returncode == 0, f"STDOUT:\n{run_b.stdout}\nSTDERR:\n{run_b.stderr}"
         _assert_no_engine_warnings(run_b)
@@ -1833,6 +1875,7 @@ class TestStationPlaybookRealExecution:
             tmp_path,
             "refusals",
             [_make_play("all_refusals", {}, blocks)],
+            tmpdir=ansible_engine.tmpdir,
         )
         assert run.returncode == 0, f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
         _assert_no_engine_warnings(run)
@@ -2017,7 +2060,13 @@ class TestStationPlaybookRealExecution:
             )
         plays.append(_make_play("failed_when_triggers", {}, fail_blocks))
 
-        run = _run_harness_playbook(ansible_playbook, tmp_path, "cond_edges", plays)
+        run = _run_harness_playbook(
+            ansible_playbook,
+            tmp_path,
+            "cond_edges",
+            plays,
+            tmpdir=ansible_engine.tmpdir,
+        )
         assert run.returncode == 0, f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}"
         _assert_no_engine_warnings(run)
 
