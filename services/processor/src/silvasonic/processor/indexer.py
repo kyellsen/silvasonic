@@ -196,6 +196,7 @@ class _RunWatermark:
     max_sequence: int
     max_end_at: datetime
     latest_segment: str
+    clock_synced: bool
     prior_runs: OrderedDict[str, None] = field(default_factory=OrderedDict)
 
 
@@ -531,16 +532,41 @@ class IndexerState:
                 max_sequence=record.sequence,
                 max_end_at=entry_end,
                 latest_segment=record.segment,
+                clock_synced=record.clock_synced,
             )
         elif record.run_id == wm.run_id:
             if (record.sequence, entry_end) > (wm.max_sequence, wm.max_end_at):
                 wm.max_sequence = record.sequence
                 wm.max_end_at = entry_end
                 wm.latest_segment = record.segment
+                wm.clock_synced = record.clock_synced
         elif record.run_id in wm.prior_runs:
             # Late rescue backfill for an already-superseded run: keep the active
             # run's high-water mark intact and emit no spurious cross-run gap.
-            pass
+            log.debug(
+                "indexer.journal_late_backfill",
+                workspace=workspace,
+                active_run_id=wm.run_id,
+                backfill_run_id=record.run_id,
+                segment=record.segment,
+            )
+        elif record.started_at < wm.max_end_at and not (
+            not wm.clock_synced and record.clock_synced
+        ):
+            # Late rescue backfill of an earlier run that wrote zero journal lines
+            # before the active run started (journal.rs:750-756): mark it as a
+            # prior run without replacing the active run's high-water mark.
+            wm.prior_runs[record.run_id] = None
+            wm.prior_runs.move_to_end(record.run_id)
+            while len(wm.prior_runs) > _MAX_PRIOR_RUN_IDS:
+                wm.prior_runs.popitem(last=False)
+            log.debug(
+                "indexer.journal_late_backfill",
+                workspace=workspace,
+                active_run_id=wm.run_id,
+                backfill_run_id=record.run_id,
+                segment=record.segment,
+            )
         else:
             gap_s = (record.started_at - wm.max_end_at).total_seconds()
             gap = CrossRunGap(
@@ -566,6 +592,7 @@ class IndexerState:
             wm.max_sequence = record.sequence
             wm.max_end_at = entry_end
             wm.latest_segment = record.segment
+            wm.clock_synced = record.clock_synced
 
         if record.frames_lost_before > 0:
             log.warning(
