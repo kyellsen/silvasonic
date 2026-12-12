@@ -1,15 +1,16 @@
 # silvasonic-network-helper
 
-> **Status:** partial (v0.11.0, ADR-0048) · **Tier:** Host daemon (systemd system unit) · **Instances:** Single · **Socket:** `/run/silvasonic/network-helper.sock`
+> **Status:** partial (v0.11.0, ADR-0048; daemon ready for Stage 2 native unit under ADR-0042) · **Tier:** Host daemon (systemd system unit: **AS-IS** `Type=simple`, **TO-BE** `Type=notify`) · **Instances:** Single · **Socket:** **TO-BE** `/run/silvasonic/network-helper/network-helper.sock` (**AS-IS** `DEFAULT_SOCKET` `/run/silvasonic/network-helper.sock` kept under Ruling E-5 until cut-over)
 
-**AS-IS:** A small host systemd daemon running as `root` that manages the station's Wi-Fi configuration through NetworkManager over D-Bus ([ADR-0048](../../docs/adr/0048-network-setup-wifi.md)). The Station API (`services/api`) is the sole client, connecting over a Unix domain socket verified with `SO_PEERCRED`.
+**AS-IS:** A small host systemd daemon running as `root` that manages the station's Wi-Fi configuration through NetworkManager over D-Bus ([ADR-0048](../../docs/adr/0048-network-setup-wifi.md), [ADR-0042 §2.2, §2.4, §2.10](../../docs/adr/0042-native-units-rust-first.md)). The shipped prototype unit (`deploy/network-helper/silvasonic-network-helper.service`) still runs as `Type=simple` with `RuntimeDirectory=silvasonic` and `/run/silvasonic/network-helper.sock`. The Python daemon itself already supports `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS` (`SO_PEERCRED` username resolution), pure structured JSON lines on stdout when `SILVASONIC_DEVELOPMENT_MODE=false`, root-owned non-writable parent-directory hardening, and `sd_notify` (`READY=1` after bind/`chown`/`chmod`/listen; `STOPPING=1` on `SIGTERM`/`SIGINT` before socket unlink).
 
 > **Current limitations (AS-IS):** This service is **partial** and opt-in (`silvasonic_network_helper: false` by default in `deploy/prototype/station.yml`):
 >
 > *   **Untested against a real NetworkManager:** The D-Bus backend has not yet run against a live NetworkManager daemon; `dbus_backend.py` currently has a D-Bus `Variant` marshalling bug on real D-Bus calls.
-> *   **API container cannot currently reach the socket:** There is a runtime mount mismatch between the host socket directory (`/run/silvasonic/network-helper.sock`) and the Station API container's mounted runtime path.
+> *   **API container cannot currently reach the socket:** There is a runtime mount mismatch between the host socket directory (`/run/silvasonic/network-helper.sock`) and the Station API container's mounted runtime path (`compose.yml` mounts `${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:ro`).
+> *   **Legacy unit cut-over pending:** Switching `DEFAULT_SOCKET` and replacing `deploy/network-helper/silvasonic-network-helper.service` with the Stage 2 native `Type=notify` unit and `tmpfiles.d` rule land in later Stage 2 packages.
 
-**Target:** From v0.13.0, the helper becomes part of the host component (ADR-0042) and gains the recovery setup access point (ADR-0048 §2.5), keeping the same Unix socket interface.
+**TO-BE:** Under [ADR-0042 §2.10](../../docs/adr/0042-native-units-rust-first.md), `silvasonic-network-helper.service` runs as a Stage 2 native unit (`Type=notify`, `User=root`, no `RuntimeDirectory=silvasonic`) with `/run/silvasonic/network-helper` owned `0750 root:silvasonic-net` by `tmpfiles.d`, binding `/run/silvasonic/network-helper/network-helper.sock` (`root:silvasonic-net`, `0660`) and allowing `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic`. From v0.13.0 it gains the recovery setup access point (ADR-0048 §2.5), keeping the same Unix socket interface.
 
 ---
 
@@ -49,25 +50,35 @@
 
 ## 3. Operational Constraints & Rules
 
+**AS-IS / TO-BE (ADR-0042 §2.2, §2.4, §2.10):**
+
 | Aspect           | Value / Rule                                                                        |
 | ---------------- | ----------------------------------------------------------------------------------- |
-| **Runtime**      | Host systemd system unit (`deploy/network-helper/silvasonic-network-helper.service`) |
+| **Runtime**      | **AS-IS:** Host systemd system unit (`deploy/network-helper/silvasonic-network-helper.service`, `Type=simple` with `RuntimeDirectory=silvasonic`). **TO-BE:** Stage 2 native unit (`Type=notify`); the daemon already sends `sd_notify` `READY=1` strictly after socket bind/`chown`/`chmod`/listen and `STOPPING=1` on `SIGTERM`/`SIGINT` before unlinking the socket |
 | **DB / Redis**   | **None** — zero database access, zero Redis access, zero TCP ports                  |
-| **Privileges**   | `root` on host to talk to NetworkManager D-Bus; socket mode `0660` (`root:<group>`) |
+| **Privileges**   | `User=root` on host to talk to NetworkManager D-Bus; **AS-IS** socket `/run/silvasonic/network-helper.sock` (`0660`, `root:<group>`); **TO-BE** `/run/silvasonic/network-helper/network-helper.sock` (`0660`, `root:silvasonic-net`) |
+| **Socket Parent Hardening** | **TO-BE:** Parent `/run/silvasonic/network-helper` is created `0750 root:silvasonic-net` by `tmpfiles.d` (no `RuntimeDirectory=silvasonic`). **AS-IS (daemon behaviour):** When running as `root`, the daemon refuses to create missing parent directories, refuses symlinks, non-root-owned, or group-/world-writable immediate parent directories, never `chmod`s parent directories, and does not depend on who owns `/run/silvasonic` |
+| **Peer Auth (`SO_PEERCRED`)** | Resolves `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS` via `pwd.getpwnam` at startup and unions those UIDs with `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS` (Linux `SO_PEERCRED` carries only peer UID and primary GID, never supplementary groups like `silvasonic-net`). Unknown usernames abort startup cleanly with a structured error without binding the socket |
+| **Logging**      | Pure structured JSON lines to stdout when `SILVASONIC_DEVELOPMENT_MODE=false` (collected by `systemd-journald`) |
 | **Resources**    | `MemoryMax=128M`, `MemoryHigh=96M`, `CPUQuota=25%`                                  |
 | **QoS Priority** | `OOMScoreAdjust=900` — expendable; never competes with Recorder (`-999`, ADR-0020)  |
 
 ## 4. Configuration & Environment
 
-| Variable                                  | Description                                                       | Default                                             |
+**AS-IS / TO-BE:**
+
+| Variable                                  | Description                                                       | Default / Native Unit Value                         |
 | ----------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------- |
-| `SILVASONIC_NETWORK_HELPER_SOCKET`        | Path of the Unix domain socket                                    | `/run/silvasonic/network-helper.sock`               |
+| `SILVASONIC_NETWORK_HELPER_SOCKET`        | Path of the Unix domain socket. Native Stage 2 units use `/run/silvasonic/network-helper/network-helper.sock`; `DEFAULT_SOCKET` remains `/run/silvasonic/network-helper.sock` under Ruling E-5 until cut-over | `/run/silvasonic/network-helper.sock` (native unit: `/run/silvasonic/network-helper/network-helper.sock`) |
 | `SILVASONIC_NETWORK_HELPER_SOCKET_MODE`   | Octal file mode for the socket                                    | `0660`                                              |
-| `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP`  | Optional group name or GID to `chown` the socket to               | —                                                   |
-| `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS`  | Comma-separated UIDs allowed by `SO_PEERCRED` (defaults to current UID if both UID/GID lists are unset) | — |
-| `SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS`  | Comma-separated GIDs allowed by `SO_PEERCRED`                     | —                                                   |
+| `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP`  | Group name or GID to `chown` the socket to before listening       | Unset (native unit: `silvasonic-net`)               |
+| `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS` | Comma-separated usernames (whitespace-trimmed) resolved via `pwd.getpwnam` at startup and unioned into `PeerPolicy.allowed_uids`. Any unknown username fails startup cleanly (structured JSON error, exit `1`, socket never bound) | Unset (native unit: `silvasonic`) |
+| `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS`  | Comma-separated numeric UIDs allowed by `SO_PEERCRED` (unioned with `ALLOWED_USERS`; defaults to current UID if UID/user/GID allowlists are all unset) | — |
+| `SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS`  | Comma-separated primary GIDs allowed by `SO_PEERCRED`             | —                                                   |
 | `SILVASONIC_NETWORK_HELPER_STATE_PATH`    | Atomic JSON file for persisting the last trial outcome            | `/var/lib/silvasonic/network-helper/last_trial.json`|
 | `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | NetworkManager checkpoint rollback timeout in seconds           | `90`                                                |
+| `SILVASONIC_DEVELOPMENT_MODE`             | Set `false` in production units for pure structured JSON lines on stdout | `True` (native unit: `false`)                 |
+| `NOTIFY_SOCKET`                           | Set automatically by systemd (`Type=notify`) for `sd_notify` `READY=1` and `STOPPING=1` | Unset (no-op outside systemd)                 |
 
 ## 5. References
 
