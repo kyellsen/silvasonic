@@ -132,6 +132,7 @@ _CREDENTIALS_DIR_REL = "etc/silvasonic/credentials"
 _ENCRYPTION_KEY_REL = f"{_CREDENTIALS_DIR_REL}/encryption-key"
 _JOURNALD_DIR_REL = "etc/systemd/journald.conf.d"
 _MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"
+_PRESERVED_DIR_REL = "opt/silvasonic/preserved-host-files"
 _LAST_MIGRATION_REL = "opt/silvasonic/last-migration.json"
 _DB_BACKUP_KEEP_COUNT = 3
 _DB_PRE_MIGRATION_SUFFIX = ".pre-migration-"
@@ -2414,28 +2415,141 @@ def _desired_host_files(
     )
 
 
-def _load_managed_host_state(root: Path) -> tuple[list[str], bool, bool]:
+def _load_managed_host_state(
+    root: Path,
+) -> tuple[list[str], bool, bool, dict[str, dict[str, Any]]]:
     state_path = root / _MANAGED_STATE_REL
     if not state_path.is_file():
-        return [], False, False
+        return [], False, False, {}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as _exc:
-        return [], False, False
+        return [], False, False, {}
     if not isinstance(data, dict):
-        return [], False, False
+        return [], False, False, {}
     files = data.get("files", [])
     safe_files = [str(item) for item in files if isinstance(item, str) and _is_safe_relpath(item)]
+    raw_preserved = data.get("preserved", {})
+    safe_preserved: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_preserved, dict):
+        for rel_key, entry in raw_preserved.items():
+            if not isinstance(rel_key, str) or not _is_safe_relpath(rel_key):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            backup = entry.get("backup")
+            mode = entry.get("mode", 0o644)
+            if (
+                isinstance(backup, str)
+                and _is_safe_relpath(backup)
+                and isinstance(mode, int)
+                and not isinstance(mode, bool)
+            ):
+                safe_preserved[rel_key] = {"backup": backup, "mode": mode & 0o777}
     return (
         safe_files,
         bool(data.get("reloads_pending", False)),
         bool(data.get("journald_reload_pending", False)),
+        safe_preserved,
     )
 
 
 def _load_managed_host_files(root: Path) -> list[str]:
-    files, _, _ = _load_managed_host_state(root)
+    files, _, _, _ = _load_managed_host_state(root)
     return files
+
+
+def _load_preserved_host_files(root: Path) -> dict[str, dict[str, Any]]:
+    _, _, _, preserved = _load_managed_host_state(root)
+    return preserved
+
+
+def _is_installer_dropin_rel(rel_path: str) -> bool:
+    return rel_path.endswith(("/10-silvasonic-station.conf", "/20-silvasonic-ram.conf"))
+
+
+def _preserve_pre_existing_host_file(
+    root: Path,
+    rel_path: str,
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> dict[str, Any] | None:
+    """Snapshot an unmanaged pre-existing file before Stage 2 replaces it (H1, L1)."""
+    if _is_installer_dropin_rel(rel_path):
+        return None
+    dest = root / rel_path
+    if not dest.is_file() or dest.is_symlink():
+        return None
+    try:
+        raw = dest.read_bytes()
+        mode = dest.stat().st_mode & 0o777
+    except OSError as _exc:
+        return None
+    backup_rel = f"{_PRESERVED_DIR_REL}/{hashlib.sha256(rel_path.encode('utf-8')).hexdigest()}"
+    if actions is not None:
+        actions.append(f"preserve pre-existing {dest}")
+    if not dry_run:
+        _atomic_write_bytes(root / backup_rel, raw, mode=0o644, uid=0, gid=0, root=root)
+    return {"backup": backup_rel, "mode": mode}
+
+
+def _restore_preserved_host_file(
+    root: Path,
+    rel_path: str,
+    entry: dict[str, Any],
+    *,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> bool:
+    """Restore a previously preserved unmanaged host file back to ``<root>/<rel_path>``."""
+    backup_rel = entry.get("backup")
+    if not isinstance(backup_rel, str) or not _is_safe_relpath(backup_rel):
+        return False
+    backup_path = root / backup_rel
+    if not backup_path.is_file() or backup_path.is_symlink():
+        return False
+    mode = int(entry.get("mode", 0o644)) & 0o777
+    dest = root / rel_path
+    if actions is not None:
+        actions.append(f"restore pre-existing {dest}")
+    if not dry_run:
+        _atomic_write_bytes(dest, backup_path.read_bytes(), mode=mode, uid=0, gid=0, root=root)
+        with contextlib.suppress(OSError):
+            backup_path.unlink()
+    return True
+
+
+def _cleanup_empty_preserved_dir(root: Path, *, dry_run: bool) -> None:
+    preserved_dir = root / _PRESERVED_DIR_REL
+    if not dry_run and preserved_dir.is_dir() and not preserved_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            if not any(preserved_dir.iterdir()):
+                preserved_dir.rmdir()
+
+
+def _reconcile_caddy_after_removal(
+    *,
+    caddy_touched: bool,
+    caddyfile_restored: bool,
+    dry_run: bool,
+    actions: list[str] | None,
+) -> None:
+    """Reload active Caddy onto a restored package Caddyfile, or stop it if none remains (L1)."""
+    if not caddy_touched:
+        return
+    if not _is_systemd_unit_active("caddy.service"):
+        return
+    if caddyfile_restored:
+        if actions is not None:
+            actions.append("run systemctl reload-or-restart caddy.service")
+        if not dry_run:
+            _run_tool(["systemctl", "reload-or-restart", "caddy.service"], check=False)
+    else:
+        if actions is not None:
+            actions.append("run systemctl stop caddy.service")
+        if not dry_run:
+            _run_tool(["systemctl", "stop", "caddy.service"], check=False)
 
 
 def _is_journald_host_rel(rel_path: str) -> bool:
@@ -2523,9 +2637,15 @@ def apply_host_files(
             release_dir, env, owner, stage2=is_stage2, mem_total_mib=mem_total_mib
         )
 
-    prev_files, previous_reloads_pending, previous_journald_pending = _load_managed_host_state(root)
+    (
+        prev_files,
+        previous_reloads_pending,
+        previous_journald_pending,
+        preserved_before,
+    ) = _load_managed_host_state(root)
     previous_managed = set(prev_files)
     obsolete = sorted(previous_managed - set(desired))
+    updated_preserved: dict[str, dict[str, Any]] = dict(preserved_before)
 
     # Ensure required data-root subdirectories exist as owner without altering existing ones (B3).
     data_root_dir = under_root(root, env.data_root)
@@ -2570,10 +2690,25 @@ def apply_host_files(
             files_to_write.append((rel_path, dest, content))
 
     files_to_remove: list[tuple[str, Path]] = []
+    files_to_restore: list[tuple[str, dict[str, Any]]] = []
     for rel_path in obsolete:
-        target = root / rel_path
-        if target.exists() or target.is_symlink():
-            files_to_remove.append((rel_path, target))
+        if rel_path in updated_preserved:
+            files_to_restore.append((rel_path, updated_preserved[rel_path]))
+        else:
+            target = root / rel_path
+            if target.exists() or target.is_symlink():
+                files_to_remove.append((rel_path, target))
+
+    # Preserve any unmanaged pre-existing file (e.g. prototype silvasonic-network-helper.service
+    # or Debian's /etc/caddy/Caddyfile) before Stage 2 overwrites it (H1, L1).
+    if is_stage2:
+        for rel_path, _dest, _content in files_to_write:
+            if rel_path not in previous_managed and rel_path not in updated_preserved:
+                snap = _preserve_pre_existing_host_file(
+                    root, rel_path, dry_run=dry_run, actions=actions
+                )
+                if snap is not None:
+                    updated_preserved[rel_path] = snap
 
     stale_stage1_dropins: list[Path] = []
     if is_stage2:
@@ -2582,20 +2717,23 @@ def apply_host_files(
             if stale not in already_removing:
                 stale_stage1_dropins.append(stale)
 
+    obsolete_rels = [r for r, _ in files_to_remove] + [r for r, _ in files_to_restore]
     journald_changed = any(_is_journald_host_rel(r) for r, _, _ in files_to_write) or any(
-        _is_journald_host_rel(r) for r, _ in files_to_remove
+        _is_journald_host_rel(r) for r in obsolete_rels
     )
     caddy_changed = any(_is_caddy_host_rel(r) for r, _, _ in files_to_write) or any(
-        _is_caddy_host_rel(r) for r, _ in files_to_remove
+        _is_caddy_host_rel(r) for r in obsolete_rels
     )
 
-    files_changed = bool(files_to_write or files_to_remove or stale_stage1_dropins)
+    files_changed = bool(
+        files_to_write or files_to_remove or files_to_restore or stale_stage1_dropins
+    )
     need_reload = files_changed or previous_reloads_pending
     need_journald_restart = journald_changed or previous_journald_pending
 
-    # Record the union of previously managed and desired files (plus reloads_pending) BEFORE
-    # the first write so any rollback, retry, or uninstall knows every host file written and
-    # re-runs pending systemd/udev/tmpfiles/journald reloads after a partial or reload failure.
+    # Record the union of previously managed and desired files (plus reloads_pending and preserved
+    # originals) BEFORE the first write so any rollback, retry, or uninstall knows every host file
+    # written, restores any pre-existing foreign file, and re-runs pending reloads on retry.
     state_path = root / _MANAGED_STATE_REL
     union_managed = sorted(previous_managed | set(desired))
     pre_state_obj: dict[str, Any] = {
@@ -2605,6 +2743,8 @@ def apply_host_files(
     }
     if need_journald_restart:
         pre_state_obj["journald_reload_pending"] = True
+    if updated_preserved:
+        pre_state_obj["preserved"] = updated_preserved
     pre_state_payload = (json.dumps(pre_state_obj, indent=2) + "\n").encode("utf-8")
     if not dry_run and (
         need_reload or not state_path.is_file() or state_path.read_bytes() != pre_state_payload
@@ -2622,6 +2762,22 @@ def apply_host_files(
             actions.append(f"remove {target}")
         if not dry_run:
             target.unlink()
+
+    restored_rels: set[str] = set()
+    final_preserved = dict(updated_preserved)
+    for rel_path, entry in files_to_restore:
+        if _restore_preserved_host_file(root, rel_path, entry, dry_run=dry_run, actions=actions):
+            restored_rels.add(rel_path)
+            final_preserved.pop(rel_path, None)
+        else:
+            target = root / rel_path
+            if target.exists() or target.is_symlink():
+                if actions is not None:
+                    actions.append(f"remove {target}")
+                if not dry_run:
+                    target.unlink()
+            final_preserved.pop(rel_path, None)
+    _cleanup_empty_preserved_dir(root, dry_run=dry_run)
 
     for stale in stale_stage1_dropins:
         if actions is not None:
@@ -2644,17 +2800,14 @@ def apply_host_files(
             except OSError as _exc:
                 pass
 
-    state_payload = (
-        json.dumps(
-            {
-                "release": current_id,
-                "files": sorted(desired),
-                "reloads_pending": False,
-            },
-            indent=2,
-        )
-        + "\n"
-    ).encode("utf-8")
+    final_state_obj: dict[str, Any] = {
+        "release": current_id,
+        "files": sorted(desired),
+        "reloads_pending": False,
+    }
+    if final_preserved:
+        final_state_obj["preserved"] = final_preserved
+    state_payload = (json.dumps(final_state_obj, indent=2) + "\n").encode("utf-8")
     tmpfiles_entries = sorted(rel for rel in desired if rel.startswith("etc/tmpfiles.d/"))
     if need_reload:
         if actions is not None:
@@ -2673,6 +2826,15 @@ def apply_host_files(
             if need_journald_restart:
                 _run_tool(["systemctl", "restart", "systemd-journald"])
 
+    caddy_removed_or_restored = any(_is_caddy_host_rel(r) for r in obsolete_rels)
+    if not is_stage2 and caddy_removed_or_restored:
+        _reconcile_caddy_after_removal(
+            caddy_touched=True,
+            caddyfile_restored="etc/caddy/Caddyfile" in restored_rels,
+            dry_run=dry_run,
+            actions=actions,
+        )
+
     if not state_path.is_file() or state_path.read_bytes() != state_payload:
         if actions is not None:
             actions.append(f"write {state_path}")
@@ -2682,6 +2844,7 @@ def apply_host_files(
     if changes_out is not None:
         changes_out["files_changed"] = files_changed
         changes_out["caddy_changed"] = caddy_changed
+        changes_out["caddyfile_restored"] = "etc/caddy/Caddyfile" in restored_rels
         changes_out["journald_changed"] = journald_changed
         changes_out["stage2"] = is_stage2
         changes_out["mem_total_mib"] = mem_total_mib
@@ -2693,11 +2856,19 @@ def apply_host_files(
 
 
 def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = None) -> list[str]:
-    """Remove every tracked host file outside ``/opt`` (used by fresh-install cleanup)."""
-    managed = _load_managed_host_files(root)
+    """Remove every tracked host file outside ``/opt`` (restoring preserved originals)."""
+    managed, _, _, preserved = _load_managed_host_state(root)
     removed: list[str] = []
+    restored: list[str] = []
     journald_removed = False
     for rel in sorted(managed):
+        if rel in preserved and _restore_preserved_host_file(
+            root, rel, preserved[rel], dry_run=False, actions=actions
+        ):
+            restored.append(rel)
+            if _is_journald_host_rel(rel):
+                journald_removed = True
+            continue
         target = root / rel
         if target.exists() or target.is_symlink():
             if actions is not None:
@@ -2707,6 +2878,7 @@ def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = No
                 journald_removed = True
             with contextlib.suppress(OSError):
                 target.unlink()
+    _cleanup_empty_preserved_dir(root, dry_run=False)
     for rel_dir in sorted(_managed_dropin_dirs(set(managed)) | {_DROPIN_DIR_REL}):
         dropin_dir = root / rel_dir
         if dropin_dir.is_dir() and not dropin_dir.is_symlink():
@@ -2721,7 +2893,7 @@ def _remove_all_managed_host_files(root: Path, *, actions: list[str] | None = No
             actions.append(f"remove {state_path}")
         with contextlib.suppress(OSError):
             state_path.unlink()
-    if removed:
+    if removed or restored:
         if actions is not None:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
@@ -3763,11 +3935,12 @@ def _execute_rollback(
     cur_id = _read_symlink_release(root, _CURRENT_REL)
     prev_is_stage2 = is_stage2_release_dir(prev_dir)
     prev_manifest = _read_release_manifest_dict(prev_dir)
-    previous_managed = set(_load_managed_host_files(root))
+    prev_files_rb, _, _, preserved_rb = _load_managed_host_state(root)
+    previous_managed = set(prev_files_rb)
     managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
 
     # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
-    # obsolete manifest-owned Stage 2 unit files before apply_host_files removes them (B7).
+    # obsolete installer-owned Stage 2 unit files (never pre-existing preserved units, H1/B7).
     target_stopped = False
     if not prev_is_stage2 and previous_managed:
         prev_desired_keys = set(_desired_host_files(prev_dir, env, owner, stage2=False))
@@ -3778,7 +3951,7 @@ def _execute_rollback(
                 _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
             target_stopped = True
         for rel in obsolete_managed:
-            if _is_top_level_systemd_unit(rel):
+            if _is_top_level_systemd_unit(rel) and rel not in preserved_rb:
                 unit_name = Path(rel).name
                 actions.append(f"run systemctl disable {unit_name}")
                 if not dry_run:
@@ -4563,8 +4736,12 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
     )
     with lock_cm:
         actions: list[str] = completed_steps if completed_steps is not None else []
-        managed = _load_managed_host_files(root)
+        managed, _, _, preserved = _load_managed_host_state(root)
         managed_set = set(managed)
+
+        # Query active Recorders BEFORE stopping/removing anything so systemctl list-units
+        # errors abort cleanly with zero host changes (O-8).
+        active_units = _list_recorder_units(states="active,activating,reloading")
 
         stopped_units: list[str] = []
         if "etc/systemd/system/silvasonic.target" in managed_set:
@@ -4573,7 +4750,6 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
             stopped_units.append("silvasonic.target")
 
-        active_units = _list_recorder_units(states="active,activating,reloading")
         for unit in active_units:
             actions.append(f"run systemctl stop {unit}")
             if not dry_run:
@@ -4581,7 +4757,9 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
             stopped_units.append(unit)
 
         unit_names = [
-            Path(rel).name for rel in sorted(managed_set) if _is_top_level_systemd_unit(rel)
+            Path(rel).name
+            for rel in sorted(managed_set)
+            if _is_top_level_systemd_unit(rel) and rel not in preserved
         ]
         for unit_name in unit_names:
             actions.append(f"run systemctl disable {unit_name}")
@@ -4589,8 +4767,19 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 _run_tool(["systemctl", "disable", unit_name], check=False)
 
         removed: list[str] = []
+        restored: list[str] = []
         journald_removed = False
+        caddy_touched = False
         for rel in sorted(managed_set):
+            if _is_caddy_host_rel(rel):
+                caddy_touched = True
+            if rel in preserved and _restore_preserved_host_file(
+                root, rel, preserved[rel], dry_run=dry_run, actions=actions
+            ):
+                restored.append(rel)
+                if _is_journald_host_rel(rel):
+                    journald_removed = True
+                continue
             target = root / rel
             if target.exists() or target.is_symlink():
                 actions.append(f"remove {target}")
@@ -4599,6 +4788,7 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                     journald_removed = True
                 if not dry_run:
                     target.unlink()
+        _cleanup_empty_preserved_dir(root, dry_run=dry_run)
 
         for rel_dir in sorted(_managed_dropin_dirs(managed_set) | {_DROPIN_DIR_REL}):
             dropin_dir = root / rel_dir
@@ -4611,6 +4801,7 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                             child
                             for child in dropin_dir.iterdir()
                             if f"{rel_dir}/{child.name}" not in managed_set
+                            or f"{rel_dir}/{child.name}" in preserved
                         ]
                         if not remaining_after:
                             actions.append(f"rmdir {dropin_dir}")
@@ -4627,7 +4818,7 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 if not dry_run:
                     state_path.unlink()
 
-        if removed or stopped_units:
+        if removed or restored or stopped_units:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
             if journald_removed:
@@ -4638,7 +4829,14 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 if journald_removed:
                     _run_tool(["systemctl", "restart", "systemd-journald"], check=False)
 
-        return {
+        _reconcile_caddy_after_removal(
+            caddy_touched=caddy_touched,
+            caddyfile_restored="etc/caddy/Caddyfile" in restored,
+            dry_run=dry_run,
+            actions=actions,
+        )
+
+        un_res: dict[str, Any] = {
             "ok": True,
             "command": "uninstall",
             "dry_run": dry_run,
@@ -4648,6 +4846,9 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
             "data_kept": True,
             "actions": actions,
         }
+        if restored:
+            un_res["restored_host_files"] = restored
+        return un_res
 
 
 def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
