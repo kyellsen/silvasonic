@@ -26,14 +26,16 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.controller.device_scanner import ScanResult
-from silvasonic.controller.native_service import NativeControllerService
+from silvasonic.controller.native_service import (
+    NativeControllerService,
+    _is_native_health_http_enabled,
+)
 from silvasonic.controller.settings import ControllerSettings
-from silvasonic.core.database.migrate import migrate_database
+from silvasonic.core.database.migrate import run as migrate_database
 from silvasonic.core.schemas.status import HeartbeatPayload
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -54,37 +56,65 @@ FORBIDDEN_NATIVE_MODULES = (
     "silvasonic.controller.reconciler",
 )
 
-# Runs controller/__main__.py's main() in a clean subprocess and dumps sys.modules
-# + listening TCP ports on SIGUSR1 before graceful shutdown on SIGTERM/SIGINT.
+# Runs ``python -m silvasonic.controller`` in a clean subprocess and dumps
+# sys.modules + listening TCP ports on SIGUSR1 before graceful shutdown.
 _SUBPROCESS_HARNESS = """
-import json
-import os
-import signal
-import sys
-from pathlib import Path
-import psutil
+import json, os, pathlib, runpy, signal, sys
 
-report_path = Path(os.environ["SILVASONIC_TEST_REPORT_PATH"])
+try:
+    _proc_self_pid = int(os.readlink("/proc/self"))
+except (OSError, ValueError):
+    _proc_self_pid = os.getpid()
+if _proc_self_pid != os.getpid():
+    import psutil
+
+    _orig_process_init = psutil.Process.__init__
+
+    def _patched_process_init(self, pid=None):
+        _orig_process_init(self, _proc_self_pid if pid is None else pid)
+
+    psutil.Process.__init__ = _patched_process_init
+
+report_path = pathlib.Path(os.environ["SILVASONIC_TEST_REPORT_PATH"])
 forbidden = tuple(json.loads(os.environ["SILVASONIC_TEST_FORBIDDEN"]))
 
-def _dump_snapshot(_signum, _frame):
-    proc = psutil.Process()
-    tcp_listeners = [
-        {"ip": c.laddr.ip, "port": c.laddr.port}
-        for c in proc.net_connections(kind="tcp")
-        if c.status == psutil.CONN_LISTEN
-    ]
+
+def _listening_tcp_sockets():
+    inodes = set()
+    fd_dir = pathlib.Path("/proc/self/fd")
+    if fd_dir.is_dir():
+        for entry in fd_dir.iterdir():
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+    listeners = []
+    for table in (pathlib.Path("/proc/self/net/tcp"), pathlib.Path("/proc/self/net/tcp6")):
+        if not table.is_file():
+            continue
+        for line in table.read_text(encoding="utf-8").splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 10 and fields[3] == "0A" and fields[9] in inodes:
+                addr_hex, port_hex = fields[1].rsplit(":", 1)
+                listeners.append([addr_hex, int(port_hex, 16)])
+    return listeners
+
+
+def _dump_snapshot(*_args):
     loaded_forbidden = sorted(m for m in forbidden if m in sys.modules)
-    report_path.write_text(
-        json.dumps({"tcp_listeners": tcp_listeners, "loaded_forbidden": loaded_forbidden}),
-        encoding="utf-8",
-    )
+    payload = {
+        "tcp_listeners": _listening_tcp_sockets(),
+        "loaded_forbidden": loaded_forbidden,
+    }
+    tmp = report_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, report_path)
+
 
 signal.signal(signal.SIGUSR1, _dump_snapshot)
-
-from silvasonic.controller.__main__ import main
-
-main()
+runpy.run_module("silvasonic.controller", run_name="__main__")
 """
 
 
@@ -145,7 +175,9 @@ def _wait_for_datagram(
 class TestNativeEntrypointSubprocess:
     """R4: real subprocess execution of controller/__main__.py in native mode."""
 
-    @pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+    @pytest.mark.parametrize(
+        "stop_signal", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"]
+    )
     def test_native_entrypoint_lifecycle_zero_tcp_zero_podman_redis(
         self,
         tmp_path: Path,
@@ -166,8 +198,6 @@ class TestNativeEntrypointSubprocess:
             "station:\n  name: Native Test Station\nrecording:\n  auto_enrollment: true\n",
             encoding="utf-8",
         )
-        cards_file = tmp_path / "cards"
-        cards_file.write_text(" 0 [PCH]: HDA-Intel - Built-in Audio\n", encoding="utf-8")
         report_path = tmp_path / "snapshot.json"
 
         env = {
@@ -176,9 +206,10 @@ class TestNativeEntrypointSubprocess:
             if not k.startswith("SILVASONIC_")
             and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID")
         }
+        py_path = f"{REPO_ROOT / 'packages/core/src'}:{REPO_ROOT / 'services/controller/src'}"
         env.update(
             {
-                "PYTHONPATH": f"{REPO_ROOT / 'packages/core/src'}:{REPO_ROOT / 'services/controller/src'}",
+                "PYTHONPATH": py_path,
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "SILVASONIC_CONTROLLER_MODE": "native",
                 "SILVASONIC_DATA_ROOT": str(data_root),
@@ -228,7 +259,12 @@ class TestNativeEntrypointSubprocess:
             proc.send_signal(signal.SIGUSR1)
             snap_deadline = time.monotonic() + 5.0
             while not report_path.is_file() and time.monotonic() < snap_deadline:
-                assert proc.poll() is None, "Controller exited before writing snapshot"
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2.0)
+                    raise AssertionError(
+                        f"Controller exited ({proc.returncode}) before writing snapshot:\n"
+                        f"stderr:\n{err}\nstdout:\n{out}"
+                    )
                 time.sleep(0.02)
             assert report_path.is_file(), "Snapshot was not written on SIGUSR1"
             report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -289,7 +325,10 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
             def scan(self) -> ScanResult:
                 nonlocal scan_calls
                 scan_calls += 1
-                if scan_calls == 2:
+                # Call 1 = initial scan in load_config();
+                # Call 2 = main-loop cycle 1 (completes and emits WATCHDOG=1);
+                # Call 3 = main-loop cycle 2 (blocks past WATCHDOG_USEC).
+                if scan_calls == 3:
                     blocked_entered.set()
                     release_scan.wait(timeout=10.0)
                     cycle_after_unblock.set()
@@ -394,3 +433,24 @@ class TestNativeSignalHandlersAndWatchdogHonesty:
         with patch.object(entry, "_get_container_service_cls", return_value=fake_cls):
             entry.main()
         fake_cls.return_value.start.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, False),
+            ("", False),
+            ("false", False),
+            ("0", False),
+            ("true", True),
+            ("1", True),
+            ("bogus", False),
+        ],
+    )
+    def test_native_health_http_defaults_off_and_honors_env(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: bool
+    ) -> None:
+        if raw is None:
+            monkeypatch.delenv("SILVASONIC_HEALTH_HTTP_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("SILVASONIC_HEALTH_HTTP_ENABLED", raw)
+        assert _is_native_health_http_enabled() is expected

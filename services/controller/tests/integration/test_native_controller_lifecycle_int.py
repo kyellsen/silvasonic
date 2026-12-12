@@ -88,9 +88,7 @@ class TestNativeControllerLifecycleIntegration:
                         cfg_file.is_file()
                         and birdnet_marker.is_file()
                         and status_file.is_file()
-                        and svc.health.get_status()["components"]
-                        .get("database", {})
-                        .get("healthy")
+                        and svc.health.get_status()["components"].get("database", {}).get("healthy")
                         is True
                     ):
                         break
@@ -109,9 +107,7 @@ class TestNativeControllerLifecycleIntegration:
                 assert not (data_root / "config" / "modules" / "bats.enabled").exists()
 
                 assert status_file.is_file()
-                beat = HeartbeatPayload.model_validate_json(
-                    status_file.read_text(encoding="utf-8")
-                )
+                beat = HeartbeatPayload.model_validate_json(status_file.read_text(encoding="utf-8"))
                 assert beat.service == "controller"
                 assert beat.instance_id == "controller"
                 assert beat.version == "0.13.0+cafebabe"
