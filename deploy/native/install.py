@@ -537,7 +537,7 @@ def _check_not_stage1_over_stage2(
             EXIT_PRECONDITION,
             f"refusing to install Stage 1 release over active Stage 2 release "
             f"{current_before}; use 'rollback' to return to a previous Stage 1 release "
-            f"(with database restore and Stage 2 service shutdown) or 'uninstall' first",
+            f"(stopping Stage 2 services without restoring the database) or run 'uninstall' first",
         )
 
 
@@ -6958,6 +6958,18 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 actions.append(f"remove {state_path}")
                 if not dry_run:
                     state_path.unlink()
+
+        cur_id_un = _read_symlink_release(root, _CURRENT_REL)
+        cur_is_stage2_un = cur_id_un is not None and is_stage2_release_dir(
+            root / _RELEASES_REL / cur_id_un
+        )
+        if cur_is_stage2_un or "etc/systemd/system/silvasonic.target" in managed_set:
+            for link_rel in (_CURRENT_REL, _PREVIOUS_REL):
+                link_path = root / link_rel
+                if link_path.exists() or link_path.is_symlink():
+                    actions.append(f"remove {link_path}")
+                    if not dry_run:
+                        link_path.unlink()
 
         if removed or restored or stopped_units:
             actions.append("run systemctl daemon-reload")
