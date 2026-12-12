@@ -101,7 +101,6 @@ class NativeControllerService:
         self._db_was_connected: bool | None = None
         self._last_db_check_at: float | None = None
         self._last_heartbeat_at: float | None = None
-        self._last_watchdog_at: float | None = None
         self._watchdog_interval_s: float | None = None
 
         self._device_scanner = device_scanner or DeviceScanner()
@@ -188,20 +187,18 @@ class NativeControllerService:
         self._db_was_connected = is_connected
 
     def _record_loop_progress(self) -> None:
-        """Advance liveness, send ``WATCHDOG=1`` if due, refresh status.json and summary.
+        """Advance liveness, send ``WATCHDOG=1`` after each completed cycle, refresh status.json.
 
         Called strictly from the main reconciliation loop after a cycle returns,
-        never from an independent timer task.
+        never from an independent timer task.  Sending ``WATCHDOG=1`` on every
+        completed cycle (while keeping the half-interval wait cap) ensures one
+        slow cycle up to nearly ``WatchdogSec`` does not get the service killed.
         """
         now = time.monotonic()
         self.health.touch()
 
-        if self._watchdog_interval_s is not None and (
-            self._last_watchdog_at is None
-            or (now - self._last_watchdog_at) >= self._watchdog_interval_s
-        ):
+        if self._watchdog_interval_s is not None:
             sd_notify.watchdog()
-            self._last_watchdog_at = now
 
         if (
             self._last_heartbeat_at is None
@@ -256,7 +253,11 @@ class NativeControllerService:
             )
 
         self.health.update_status("init", True, "starting up")
-        self._resource_collector = ResourceCollector(workspace_path=self._data_root)
+        try:
+            self._resource_collector = ResourceCollector(workspace_path=self._data_root)
+        except Exception as exc:
+            self._resource_collector = None
+            log.warning("native_controller.resource_collector_init_failed", error=str(exc))
 
         self.health.update_status("controller", True, "running")
         self._stats = ControllerStats(
