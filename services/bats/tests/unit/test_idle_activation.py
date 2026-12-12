@@ -55,6 +55,20 @@ _PASSED = SelfTestResult(segment_deviation=1e-6, logit_deviation=1e-6, blas_core
 _SUBPROCESS_HARNESS = """
 import json, os, pathlib, runpy, signal, sys
 
+try:
+    _proc_self_pid = int(os.readlink("/proc/self"))
+except (OSError, ValueError):
+    _proc_self_pid = os.getpid()
+if _proc_self_pid != os.getpid():
+    import psutil
+
+    _orig_process_init = psutil.Process.__init__
+
+    def _patched_process_init(self, pid=None):
+        _orig_process_init(self, _proc_self_pid if pid is None else pid)
+
+    psutil.Process.__init__ = _patched_process_init
+
 report_path = pathlib.Path(os.environ["SILVASONIC_TEST_REPORT_PATH"])
 
 def _listening_tcp_sockets():
