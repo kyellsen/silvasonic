@@ -1804,8 +1804,8 @@ def _make_migrating_venv_python_bytes(
         "                        2,\n"
         "                        'add_v2_notes',\n"
         '                        "CREATE TABLE v2_notes "\n'
-        '                        "(id INTEGER PRIMARY KEY, body TEXT NOT NULL); "\n'
-        "                        \"INSERT INTO v2_notes (id, body) VALUES (1, 'from-v2');\",\n"
+        '                        "(id INTEGER PRIMARY KEY, body TEXT NOT NULL);\\n"\n'
+        "                        \"INSERT INTO v2_notes (id, body) VALUES (1, 'from-v2');\\n\",\n"
         "                    )\n"
         "                )\n"
         f"        if {target_schema_version} >= 3:\n"
@@ -1887,12 +1887,13 @@ class TestStage2DatabaseMigrationAndBackupPruning:
         def _forbid_sqlite_connect(*args: object, **kwargs: object) -> Any:
             raise AssertionError(f"install.py opened SQLite directly in-process: {args} {kwargs}")
 
-        monkeypatch.setattr(os, "geteuid", lambda: 0)
-        monkeypatch.setattr(sqlite3, "connect", _forbid_sqlite_connect)
-        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "geteuid", lambda: 0)
+            mp.setattr(sqlite3, "connect", _forbid_sqlite_connect)
+            mp.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
 
-        version = inst._read_sqlite_user_version(db_path, db_owner)
-        assert version == 1
+            version = inst._read_sqlite_user_version(db_path, db_owner)
+            assert version == 1
         ru_calls_before = [c["args"] for c in _read_calls(log_file) if c["tool"] == "runuser"]
         assert any(
             len(a) >= 4 and a[0] == "-u" and a[1] == db_owner.user and "-B" in a

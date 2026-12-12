@@ -50,7 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +132,10 @@ _CREDENTIALS_DIR_REL = "etc/silvasonic/credentials"
 _ENCRYPTION_KEY_REL = f"{_CREDENTIALS_DIR_REL}/encryption-key"
 _JOURNALD_DIR_REL = "etc/systemd/journald.conf.d"
 _MANAGED_STATE_REL = "opt/silvasonic/managed-host-files.json"
+_LAST_MIGRATION_REL = "opt/silvasonic/last-migration.json"
+_DB_BACKUP_KEEP_COUNT = 3
+_DB_PRE_MIGRATION_SUFFIX = ".pre-migration-"
+_DB_PRE_MIGRATION_STAMP_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d+))?$")
 _STATION_ENV_REL = "etc/silvasonic/station.env"
 _RELEASES_REL = "opt/silvasonic/releases"
 _CURRENT_REL = "opt/silvasonic/current"
@@ -466,7 +470,7 @@ def _ensure_dir_mode(target: Path, *, mode: int = 0o755, root: Path | None = Non
 
 
 @contextlib.contextmanager
-def _acquire_install_lock(root: Path) -> Generator[Path]:
+def _acquire_install_lock(root: Path) -> Iterator[Path]:
     """Hold one exclusive non-blocking lock outside the data root for the whole run."""
     lock_path = root / _LOCK_REL
     _ensure_dir_mode(lock_path.parent, mode=0o755, root=root)
@@ -3013,6 +3017,706 @@ def _restart_recorders_rolling(
     return attempted, None
 
 
+def _is_top_level_systemd_unit(rel_path: str) -> bool:
+    """Return True iff ``rel_path`` is a direct unit file under ``etc/systemd/system/``."""
+    prefix = "etc/systemd/system/"
+    if not rel_path.startswith(prefix) or rel_path.endswith(".conf"):
+        return False
+    return "/" not in rel_path[len(prefix) :]
+
+
+_SQLITE_USER_VERSION_HELPER = """
+import json, os, sqlite3, stat, sys, urllib.parse
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_path = req["db_path"]
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"database path is not a regular file: {db_path}")
+    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute("PRAGMA user_version").fetchone()
+        version = int(row[0]) if row is not None else 0
+    finally:
+        conn.close()
+    print(json.dumps({"user_version": version}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+_DB_UNLINK_BACKUPS_HELPER = """
+import json, os, stat, sys
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_dir = req["db_dir"]
+    names = req["names"]
+    dir_fd = os.open(db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    removed = []
+    try:
+        for name in names:
+            if not name or "/" in name or "\\x00" in name or name in (".", ".."):
+                raise ValueError(f"invalid backup filename: {name!r}")
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"refusing non-regular backup file: {name}")
+            os.unlink(name, dir_fd=dir_fd)
+            removed.append(os.path.join(db_dir, name))
+    finally:
+        os.close(dir_fd)
+    print(json.dumps({"removed": removed}))
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+_DB_RESTORE_HELPER = """
+import contextlib, datetime as dt, json, os, secrets, stat, sys
+
+_CHUNK = 1024 * 1024
+
+def _exists_in_dir(name, dir_fd):
+    try:
+        os.lstat(name, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return False
+
+def _allocate_set_aside(db_name, dir_fd):
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base = f"{db_name}.rollback-{stamp}"
+    candidate = base
+    counter = 1
+    while (
+        _exists_in_dir(candidate, dir_fd)
+        or _exists_in_dir(candidate + "-wal", dir_fd)
+        or _exists_in_dir(candidate + "-shm", dir_fd)
+    ):
+        candidate = f"{base}-{counter}"
+        counter += 1
+    return candidate
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_dir = req["db_dir"]
+    db_name = req["db_name"]
+    backup_name = req["backup_name"]
+    for label, val in (("db_name", db_name), ("backup_name", backup_name)):
+        if not val or "/" in val or "\\x00" in val or val in (".", ".."):
+            raise ValueError(f"invalid {label}: {val!r}")
+
+    dir_fd = os.open(db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    tmp_name = f".{db_name}.restore.{os.getpid()}.{secrets.token_hex(4)}"
+    replaced = False
+    try:
+        b_fd = os.open(backup_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            b_st = os.fstat(b_fd)
+            if not stat.S_ISREG(b_st.st_mode):
+                raise RuntimeError(f"backup is not a regular file: {backup_name}")
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o644,
+                dir_fd=dir_fd,
+            )
+            try:
+                with os.fdopen(b_fd, "rb") as src_fh, os.fdopen(tmp_fd, "wb") as dst_fh:
+                    b_fd = -1
+                    tmp_fd = -1
+                    while True:
+                        chunk = src_fh.read(_CHUNK)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+                    os.fchmod(dst_fh.fileno(), 0o644)
+                    os.fsync(dst_fh.fileno())
+            finally:
+                if tmp_fd >= 0:
+                    os.close(tmp_fd)
+        finally:
+            if b_fd >= 0:
+                os.close(b_fd)
+
+        set_aside_name = _allocate_set_aside(db_name, dir_fd)
+        if _exists_in_dir(db_name, dir_fd):
+            st_db = os.lstat(db_name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st_db.st_mode) or not stat.S_ISREG(st_db.st_mode):
+                raise RuntimeError(f"refusing non-regular database file: {db_name}")
+            os.rename(db_name, set_aside_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+        set_aside_wal = None
+        set_aside_shm = None
+        for suffix in ("-wal", "-shm"):
+            side = db_name + suffix
+            if _exists_in_dir(side, dir_fd):
+                st_side = os.lstat(side, dir_fd=dir_fd)
+                if stat.S_ISLNK(st_side.st_mode) or not stat.S_ISREG(st_side.st_mode):
+                    raise RuntimeError(f"refusing non-regular SQLite sidecar: {side}")
+                target_side = set_aside_name + suffix
+                os.rename(side, target_side, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                if suffix == "-wal":
+                    set_aside_wal = os.path.join(db_dir, target_side)
+                else:
+                    set_aside_shm = os.path.join(db_dir, target_side)
+
+        os.replace(tmp_name, db_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+
+        print(
+            json.dumps(
+                {
+                    "set_aside_path": os.path.join(db_dir, set_aside_name),
+                    "set_aside_wal_path": set_aside_wal,
+                    "set_aside_shm_path": set_aside_shm,
+                    "restored_from": os.path.join(db_dir, backup_name),
+                }
+            )
+        )
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+        os.close(dir_fd)
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
+
+
+def _resolve_db_owner(db_path: Path, fallback_owner: OwnerInfo) -> OwnerInfo:
+    """Resolve the non-root owner of ``db_path`` from ``lstat().st_uid`` (S11-3)."""
+    try:
+        st = os.lstat(db_path)
+    except OSError as exc:
+        raise InstallerError(EXIT_ERROR, f"cannot stat database file {db_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise InstallerError(
+            EXIT_PRECONDITION, f"refusing symlink or non-regular database file: {db_path}"
+        )
+    if st.st_uid == 0:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"database file {db_path} is owned by root (uid 0); refusing to operate as root",
+        )
+    try:
+        user_name = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        user_name = fallback_owner.user
+    if user_name == "root":
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"database file {db_path} resolves to user 'root'; refusing",
+        )
+    try:
+        group_name = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        group_name = fallback_owner.group
+    return OwnerInfo(uid=st.st_uid, gid=st.st_gid, user=user_name, group=group_name)
+
+
+def _read_sqlite_user_version(db_path: Path, db_owner: OwnerInfo) -> int:
+    """Read ``PRAGMA user_version`` strictly via ``runuser -u <db_owner>`` (never as root)."""
+    payload = json.dumps({"db_path": str(db_path)})
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _SQLITE_USER_VERSION_HELPER,
+        ],
+        check=False,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=30.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"failed to read PRAGMA user_version of {db_path} as {db_owner.user}: {detail}",
+        )
+    try:
+        doc = json.loads(proc.stdout.strip())
+        version = doc["user_version"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"malformed PRAGMA user_version output for {db_path}: {proc.stdout!r}",
+        ) from exc
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise InstallerError(EXIT_ERROR, f"invalid PRAGMA user_version {version!r} for {db_path}")
+    return version
+
+
+def _parse_migrate_events(stdout: str) -> dict[str, Any]:
+    """Extract backup path and version fields from ``silvasonic.core.database.migrate`` JSONL."""
+    info: dict[str, Any] = {}
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as _exc:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        event = rec.get("event")
+        if event == "migrate.backup_written" and isinstance(rec.get("backup"), str):
+            info["backup_path"] = rec["backup"]
+        elif event == "migrate.migrated":
+            if isinstance(rec.get("backup"), str):
+                info["backup_path"] = rec["backup"]
+            if isinstance(rec.get("before"), int):
+                info["before"] = rec["before"]
+            if isinstance(rec.get("version"), int):
+                info["after"] = rec["version"]
+            info["event"] = event
+        elif isinstance(event, str):
+            info.setdefault("event", event)
+    return info
+
+
+def _backup_sort_key(db_name: str, path: Path) -> tuple[int, str, int, int, str]:
+    """Sort ``<db>.pre-migration-*`` newest-first (timestamp, collision counter, mtime, name)."""
+    prefix = f"{db_name}{_DB_PRE_MIGRATION_SUFFIX}"
+    suffix = path.name[len(prefix) :]
+    try:
+        mtime_ns = os.lstat(path).st_mtime_ns
+    except OSError as _exc:
+        mtime_ns = 0
+    match = _DB_PRE_MIGRATION_STAMP_RE.match(suffix)
+    if match is not None:
+        stamp = match.group(1)
+        seq = int(match.group(2)) if match.group(2) is not None else 0
+        return (1, stamp, seq, mtime_ns, path.name)
+    return (0, "", 0, mtime_ns, path.name)
+
+
+def _list_pre_migration_backups(db_path: Path) -> list[Path]:
+    """Return regular ``<db>.pre-migration-*`` backups (excluding ``.partial``), newest first."""
+    prefix = f"{db_path.name}{_DB_PRE_MIGRATION_SUFFIX}"
+    candidates: list[Path] = []
+    if not db_path.parent.is_dir():
+        return candidates
+    for entry in db_path.parent.iterdir():
+        name = entry.name
+        if not name.startswith(prefix) or name.endswith(".partial"):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError as _exc:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        candidates.append(entry)
+    candidates.sort(key=lambda p: _backup_sort_key(db_path.name, p), reverse=True)
+    return candidates
+
+
+def _prune_db_backups(
+    db_path: Path,
+    db_owner: OwnerInfo,
+    *,
+    keep: int = _DB_BACKUP_KEEP_COUNT,
+    protected_backup: Path | None = None,
+    actions: list[str],
+) -> list[str]:
+    """Keep the newest ``keep`` pre-migration backups and unlink older ones as ``db_owner``."""
+    backups = _list_pre_migration_backups(db_path)
+    if len(backups) <= keep:
+        return []
+
+    kept_names: list[str] = []
+    if protected_backup is not None and protected_backup.parent == db_path.parent:
+        for bp in backups:
+            if bp.name == protected_backup.name:
+                kept_names.append(bp.name)
+                break
+    for bp in backups:
+        if len(kept_names) >= keep:
+            break
+        if bp.name not in kept_names:
+            kept_names.append(bp.name)
+    kept_set = set(kept_names)
+
+    to_delete = [bp for bp in backups if bp.name not in kept_set]
+    if not to_delete:
+        return []
+
+    for bp in to_delete:
+        actions.append(f"prune old DB backup {bp}")
+
+    payload = json.dumps({"db_dir": str(db_path.parent), "names": [bp.name for bp in to_delete]})
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _DB_UNLINK_BACKUPS_HELPER,
+        ],
+        check=False,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=30.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"failed to prune old DB backups in {db_path.parent} as {db_owner.user}: {detail}",
+        )
+    try:
+        removed_raw = json.loads(proc.stdout.strip()).get("removed", [])
+        return [str(p) for p in removed_raw]
+    except (json.JSONDecodeError, TypeError) as _exc:
+        return [str(bp) for bp in to_delete]
+
+
+def _load_last_migration_record(root: Path) -> dict[str, Any] | None:
+    path = root / _LAST_MIGRATION_REL
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _save_last_migration_record(root: Path, record: dict[str, Any]) -> None:
+    payload = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(root / _LAST_MIGRATION_REL, payload, mode=0o644, uid=0, gid=0, root=root)
+
+
+def _clear_last_migration_record(root: Path) -> None:
+    path = root / _LAST_MIGRATION_REL
+    if path.exists() or path.is_symlink():
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def _read_release_manifest_dict(release_dir: Path) -> dict[str, Any] | None:
+    mf = release_dir / "manifest.json"
+    if not mf.is_file() or mf.is_symlink():
+        return None
+    try:
+        doc = json.loads(mf.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _exc:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _run_pre_switch_db_migration(
+    root: Path,
+    release_dir: Path,
+    release_id: str,
+    current_before: str | None,
+    db_path: Path,
+    fallback_owner: OwnerInfo,
+    min_schema_version: int,
+    *,
+    dry_run: bool,
+    actions: list[str],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Run pre-switch DB migration strictly as ``db_owner`` and prune backups > 3 (S11-3)."""
+    if not db_path.exists() and not db_path.is_symlink():
+        return None, []
+
+    db_owner = _resolve_db_owner(db_path, fallback_owner)
+    if dry_run:
+        actions.append(f"read PRAGMA user_version of {db_path} as {db_owner.user}")
+        actions.append(f"run pre-switch database migration for {release_id} as {db_owner.user}")
+        return None, []
+
+    pre_version = _read_sqlite_user_version(db_path, db_owner)
+    actions.append(f"read PRAGMA user_version of {db_path} as {db_owner.user} -> {pre_version}")
+
+    venv_python = release_dir / "venv" / "bin" / "python"
+    if not venv_python.is_file():
+        raise InstallerError(EXIT_VERIFICATION, f"release venv python missing at {venv_python}")
+
+    actions.append(f"run pre-switch database migration for {release_id} as {db_owner.user}")
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            str(venv_python),
+            "-B",
+            "-m",
+            "silvasonic.core.database.migrate",
+            "--database",
+            str(db_path),
+        ],
+        check=False,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=600.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"pre-switch database migration failed for {release_id} (exit {proc.returncode}): "
+            f"{detail}",
+        )
+
+    events = _parse_migrate_events(proc.stdout)
+    backup_path_str = events.get("backup_path")
+    post_version = _read_sqlite_user_version(db_path, db_owner)
+    actions.append(f"verify PRAGMA user_version of {db_path} as {db_owner.user} -> {post_version}")
+    if post_version < min_schema_version:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"database schema version after migration is {post_version}, "
+            f"below manifest min_schema_version {min_schema_version}",
+        )
+
+    pruned: list[str] = []
+    if isinstance(backup_path_str, str) and backup_path_str:
+        pruned = _prune_db_backups(
+            db_path,
+            db_owner,
+            keep=_DB_BACKUP_KEEP_COUNT,
+            protected_backup=Path(backup_path_str),
+            actions=actions,
+        )
+
+    if post_version > pre_version and isinstance(backup_path_str, str) and backup_path_str:
+        record: dict[str, Any] = {
+            "from_release": current_before,
+            "to_release": release_id,
+            "database": str(db_path),
+            "pre_version": pre_version,
+            "post_version": post_version,
+            "backup_path": backup_path_str,
+            "recorded_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
+        }
+        _save_last_migration_record(root, record)
+        return record, pruned
+
+    return None, pruned
+
+
+def _restore_db_from_backup_non_destructive(
+    db_path: Path,
+    backup_path: Path,
+    db_owner: OwnerInfo,
+    *,
+    actions: list[str],
+) -> dict[str, Any]:
+    """Set ``silvasonic.db`` (plus ``-wal``/``-shm``) aside and restore ``backup_path``."""
+    if backup_path.parent != db_path.parent:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"refusing DB backup outside database directory: {backup_path}",
+        )
+    actions.append(f"set aside {db_path} and restore backup {backup_path} as {db_owner.user}")
+    payload = json.dumps(
+        {
+            "db_dir": str(db_path.parent),
+            "db_name": db_path.name,
+            "backup_name": backup_path.name,
+        }
+    )
+    proc = _run_tool(
+        [
+            "runuser",
+            "-u",
+            db_owner.user,
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            _DB_RESTORE_HELPER,
+        ],
+        check=False,
+        input_text=payload,
+        env_extra={"PYTHONDONTWRITEBYTECODE": "1"},
+        timeout=120.0,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise InstallerError(
+            EXIT_ERROR,
+            f"non-destructive DB restore failed for {db_path} as {db_owner.user}: {detail}",
+        )
+    try:
+        out: dict[str, Any] = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise InstallerError(
+            EXIT_ERROR, f"malformed DB restore helper output: {proc.stdout!r}"
+        ) from exc
+    return out
+
+
+def _select_rollback_backup(
+    db_path: Path,
+    db_owner: OwnerInfo,
+    *,
+    target_max_version: int,
+    recorded_backup_path: str | None,
+) -> Path | None:
+    """Find the verified pre-migration backup suitable for restoring ``<= target_max_version``."""
+    candidates: list[Path] = []
+    if recorded_backup_path:
+        rec_p = Path(recorded_backup_path)
+        if rec_p.parent == db_path.parent and rec_p.is_file() and not rec_p.is_symlink():
+            candidates.append(rec_p)
+    for bp in _list_pre_migration_backups(db_path):
+        if bp not in candidates:
+            candidates.append(bp)
+    for cand in candidates:
+        try:
+            ver = _read_sqlite_user_version(cand, db_owner)
+        except InstallerError:
+            continue
+        if ver <= target_max_version:
+            return cand
+    return None
+
+
+def _maybe_rollback_database(
+    root: Path,
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    cur_id: str | None,
+    prev_id: str | None,
+    prev_manifest: dict[str, Any] | None,
+    target_already_stopped: bool,
+    managed_has_target: bool,
+    dry_run: bool,
+    actions: list[str],
+    migration_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Non-destructively roll back ``silvasonic.db`` if schema increased above ``prev_id``."""
+    db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+    if not db_path.exists() and not db_path.is_symlink():
+        return {"performed": False}
+
+    effective_mig = migration_record
+    if effective_mig is None:
+        persisted = _load_last_migration_record(root)
+        if (
+            persisted is not None
+            and persisted.get("database") == str(db_path)
+            and (cur_id is None or persisted.get("to_release") == cur_id)
+            and (prev_id is None or persisted.get("from_release") in (prev_id, None))
+        ):
+            effective_mig = persisted
+
+    prev_min_raw = prev_manifest.get("min_schema_version") if prev_manifest is not None else None
+    prev_min_schema = (
+        prev_min_raw
+        if isinstance(prev_min_raw, int) and not isinstance(prev_min_raw, bool)
+        else None
+    )
+
+    if dry_run:
+        if effective_mig is not None and int(effective_mig.get("post_version", 0)) > int(
+            effective_mig.get("pre_version", 0)
+        ):
+            if managed_has_target and not target_already_stopped:
+                actions.append("run systemctl stop silvasonic.target")
+            actions.append(
+                f"set aside {db_path} and restore backup {effective_mig.get('backup_path')}"
+            )
+            return {"performed": False, "planned": True}
+        return {"performed": False}
+
+    db_owner = _resolve_db_owner(db_path, owner)
+    cur_db_ver = _read_sqlite_user_version(db_path, db_owner)
+
+    target_max_ver: int | None = None
+    if prev_min_schema is not None and cur_db_ver > prev_min_schema:
+        target_max_ver = prev_min_schema
+    elif effective_mig is not None and cur_db_ver > int(
+        effective_mig.get("pre_version", cur_db_ver)
+    ):
+        target_max_ver = int(effective_mig["pre_version"])
+
+    if target_max_ver is None:
+        return {"performed": False, "version": cur_db_ver}
+
+    recorded_bp = (
+        str(effective_mig["backup_path"])
+        if effective_mig is not None and isinstance(effective_mig.get("backup_path"), str)
+        else None
+    )
+    backup_path = _select_rollback_backup(
+        db_path,
+        db_owner,
+        target_max_version=target_max_ver,
+        recorded_backup_path=recorded_bp,
+    )
+    if backup_path is None:
+        raise InstallerError(
+            EXIT_ERROR,
+            f"database schema version {cur_db_ver} exceeds target rollback version "
+            f"{target_max_ver} and no matching pre-migration backup was found in {db_path.parent}",
+        )
+
+    if managed_has_target and not target_already_stopped:
+        actions.append("run systemctl stop silvasonic.target")
+        _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+
+    restore_out = _restore_db_from_backup_non_destructive(
+        db_path, backup_path, db_owner, actions=actions
+    )
+    restored_ver = _read_sqlite_user_version(db_path, db_owner)
+    _clear_last_migration_record(root)
+    return {
+        "performed": True,
+        "from_version": cur_db_ver,
+        "to_version": restored_ver,
+        "backup_path": str(backup_path),
+        "set_aside_path": restore_out["set_aside_path"],
+        **(
+            {"set_aside_wal_path": restore_out["set_aside_wal_path"]}
+            if restore_out.get("set_aside_wal_path")
+            else {}
+        ),
+        **(
+            {"set_aside_shm_path": restore_out["set_aside_shm_path"]}
+            if restore_out.get("set_aside_shm_path")
+            else {}
+        ),
+    }
+
+
 def _execute_rollback(
     root: Path,
     env: StationEnv,
@@ -3024,8 +3728,9 @@ def _execute_rollback(
     actions: list[str],
     restore_previous_on_failure: bool = False,
     previous_before: str | None = None,
+    migration_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Switch ``current`` to ``previous``, apply host files, and restart ``target_units``."""
+    """Switch ``current`` to ``previous``, apply host files, restore DB if needed, restart."""
     prev_id = _read_symlink_release(root, _PREVIOUS_REL)
     if prev_id is None:
         raise InstallerError(EXIT_PRECONDITION, "no previous release recorded for rollback")
@@ -3034,6 +3739,29 @@ def _execute_rollback(
         raise InstallerError(EXIT_PRECONDITION, f"previous release directory missing: {prev_dir}")
 
     cur_id = _read_symlink_release(root, _CURRENT_REL)
+    prev_is_stage2 = is_stage2_release_dir(prev_dir)
+    prev_manifest = _read_release_manifest_dict(prev_dir)
+    previous_managed = set(_load_managed_host_files(root))
+    managed_has_target = "etc/systemd/system/silvasonic.target" in previous_managed
+
+    # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
+    # obsolete manifest-owned Stage 2 unit files before apply_host_files removes them (B7).
+    target_stopped = False
+    if not prev_is_stage2 and previous_managed:
+        prev_desired_keys = set(_desired_host_files(prev_dir, env, owner, stage2=False))
+        obsolete_managed = sorted(previous_managed - prev_desired_keys)
+        if "etc/systemd/system/silvasonic.target" in obsolete_managed:
+            actions.append("run systemctl stop silvasonic.target")
+            if not dry_run:
+                _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            target_stopped = True
+        for rel in obsolete_managed:
+            if _is_top_level_systemd_unit(rel):
+                unit_name = Path(rel).name
+                actions.append(f"run systemctl disable {unit_name}")
+                if not dry_run:
+                    _run_tool(["systemctl", "disable", unit_name], check=False)
+
     symlink_changed = cur_id != prev_id
     if symlink_changed:
         actions.append(f"switch current -> releases/{prev_id}")
@@ -3048,6 +3776,7 @@ def _execute_rollback(
                 if prev_link.exists() or prev_link.is_symlink():
                     prev_link.unlink()
 
+    rb_apply_changes: dict[str, Any] = {}
     host_changed = apply_host_files(
         root,
         env,
@@ -3055,7 +3784,34 @@ def _execute_rollback(
         dry_run=dry_run,
         actions=actions,
         release_id_override=prev_id if dry_run else None,
+        stage2=prev_is_stage2,
+        changes_out=rb_apply_changes,
     )
+
+    db_rollback = _maybe_rollback_database(
+        root,
+        env,
+        owner,
+        cur_id=cur_id,
+        prev_id=prev_id,
+        prev_manifest=prev_manifest,
+        target_already_stopped=target_stopped,
+        managed_has_target=managed_has_target or prev_is_stage2,
+        dry_run=dry_run,
+        actions=actions,
+        migration_record=migration_record,
+    )
+    db_changed = bool(db_rollback.get("performed", False))
+
+    if prev_is_stage2 and (symlink_changed or host_changed or db_changed):
+        restart_caddy = bool(rb_apply_changes.get("caddy_changed", False)) or (
+            prev_manifest is not None and _web_bundle_changed(root, cur_id, prev_manifest)
+        )
+        _restart_stage2_services(
+            restart_caddy=restart_caddy,
+            dry_run=dry_run,
+            actions=actions,
+        )
 
     if target_units is not None:
         units = target_units
@@ -3080,12 +3836,15 @@ def _execute_rollback(
             f"rollback verification failed for {unit_name}: {reason}",
             extra={"failed_unit": unit_name, "failed_check": reason, "restarted_units": restarted},
         )
-    return {
+    res_rb: dict[str, Any] = {
         "previous_current": cur_id,
         "current": prev_id,
-        "changed": bool(symlink_changed or host_changed or restarted),
+        "changed": bool(symlink_changed or host_changed or db_changed or restarted),
         "restarted_units": restarted,
     }
+    if db_changed or prev_is_stage2 or managed_has_target:
+        res_rb["database_rollback"] = db_rollback
+    return res_rb
 
 
 def cmd_init_env(args: argparse.Namespace) -> dict[str, Any]:
@@ -3465,8 +4224,29 @@ def _cmd_install_unlocked(
         )
 
     if not dry_run:
-        # Verify systemd is reachable before switching symlinks or modifying /etc/.
+        # Verify systemd is reachable before running DB migrations or switching symlinks.
         _list_active_recorder_units()
+
+    migration_record: dict[str, Any] | None = None
+    min_schema_raw = manifest.get("min_schema_version")
+    if (
+        is_stage2
+        and isinstance(min_schema_raw, int)
+        and not isinstance(min_schema_raw, bool)
+        and min_schema_raw >= 1
+    ):
+        db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
+        migration_record, pruned_backups = _run_pre_switch_db_migration(
+            root,
+            release_dir,
+            release_id,
+            current_before,
+            db_path,
+            owner,
+            min_schema_raw,
+            dry_run=dry_run,
+            actions=actions,
+        )
 
     if current_before is not None and current_before != release_id:
         actions.append(f"switch previous -> releases/{current_before}")
@@ -3597,7 +4377,33 @@ def _cmd_install_unlocked(
                 if prev_link.exists() or prev_link.is_symlink():
                     prev_link.unlink()
             try:
-                apply_host_files(root, env, owner, dry_run=False, actions=actions)
+                prev_dir = root / _RELEASES_REL / current_before
+                prev_is_stage2 = is_stage2_release_dir(prev_dir)
+                prev_mf = _read_release_manifest_dict(prev_dir)
+                managed_now = set(_load_managed_host_files(root))
+                target_stopped_on_err = False
+                if not prev_is_stage2 and "etc/systemd/system/silvasonic.target" in managed_now:
+                    actions.append("run systemctl stop silvasonic.target")
+                    _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+                    target_stopped_on_err = True
+                apply_host_files(
+                    root, env, owner, dry_run=False, actions=actions, stage2=prev_is_stage2
+                )
+                if migration_record is not None:
+                    _maybe_rollback_database(
+                        root,
+                        env,
+                        owner,
+                        cur_id=release_id,
+                        prev_id=current_before,
+                        prev_manifest=prev_mf,
+                        target_already_stopped=target_stopped_on_err,
+                        managed_has_target=("etc/systemd/system/silvasonic.target" in managed_now)
+                        or prev_is_stage2,
+                        dry_run=False,
+                        actions=actions,
+                        migration_record=migration_record,
+                    )
                 rolled_back = True
             except InstallerError as rb_exc:
                 rollback_error = str(rb_exc)
@@ -3606,6 +4412,21 @@ def _cmd_install_unlocked(
             if cur_link.exists() or cur_link.is_symlink():
                 cur_link.unlink()
             _remove_all_managed_host_files(root, actions=actions)
+            if migration_record is not None:
+                with contextlib.suppress(InstallerError):
+                    _maybe_rollback_database(
+                        root,
+                        env,
+                        owner,
+                        cur_id=release_id,
+                        prev_id=None,
+                        prev_manifest=None,
+                        target_already_stopped=False,
+                        managed_has_target=False,
+                        dry_run=False,
+                        actions=actions,
+                        migration_record=migration_record,
+                    )
         raise InstallerError(
             exc.code,
             str(exc),
@@ -3642,6 +4463,7 @@ def _cmd_install_unlocked(
                 actions=actions,
                 restore_previous_on_failure=True,
                 previous_before=previous_before,
+                migration_record=migration_record,
             )
             rolled_back = True
         raise InstallerError(
@@ -3683,13 +4505,14 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
     """Roll ``current`` back to ``previous``, reapply host files, and restart Recorders."""
     root: Path = args.root
     dry_run: bool = args.dry_run
+    completed_steps: list[str] | None = getattr(args, "_completed_steps", None)
     lock_cm: contextlib.AbstractContextManager[Any] = (
         contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
     )
     with lock_cm:
         env = read_station_env(root)
         owner = resolve_data_root_owner(root, env.data_root)
-        actions: list[str] = []
+        actions: list[str] = completed_steps if completed_steps is not None else []
         info = _execute_rollback(
             root,
             env,
@@ -3709,26 +4532,34 @@ def cmd_rollback(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
-    """Stop/disable units and remove host files outside ``/opt``; keep releases and data."""
+    """Stop/disable manifest units and remove host files; keep releases, data, foreign units."""
     root: Path = args.root
     dry_run: bool = args.dry_run
+    completed_steps: list[str] | None = getattr(args, "_completed_steps", None)
     lock_cm: contextlib.AbstractContextManager[Any] = (
         contextlib.nullcontext() if dry_run else _acquire_install_lock(root)
     )
     with lock_cm:
-        actions: list[str] = []
+        actions: list[str] = completed_steps if completed_steps is not None else []
+        managed = _load_managed_host_files(root)
+        managed_set = set(managed)
+
+        stopped_units: list[str] = []
+        if "etc/systemd/system/silvasonic.target" in managed_set:
+            actions.append("run systemctl stop silvasonic.target")
+            if not dry_run:
+                _run_tool(["systemctl", "stop", "silvasonic.target"], check=False)
+            stopped_units.append("silvasonic.target")
 
         active_units = _list_recorder_units(states="active,activating,reloading")
         for unit in active_units:
             actions.append(f"run systemctl stop {unit}")
             if not dry_run:
                 _run_tool(["systemctl", "stop", unit], check=False)
+            stopped_units.append(unit)
 
-        managed = _load_managed_host_files(root)
         unit_names = [
-            Path(rel).name
-            for rel in managed
-            if rel.startswith("etc/systemd/system/") and not rel.endswith(".conf")
+            Path(rel).name for rel in sorted(managed_set) if _is_top_level_systemd_unit(rel)
         ]
         for unit_name in unit_names:
             actions.append(f"run systemctl disable {unit_name}")
@@ -3736,39 +4567,60 @@ def cmd_uninstall(args: argparse.Namespace) -> dict[str, Any]:
                 _run_tool(["systemctl", "disable", unit_name], check=False)
 
         removed: list[str] = []
-        for rel in sorted(managed):
+        journald_removed = False
+        for rel in sorted(managed_set):
             target = root / rel
             if target.exists() or target.is_symlink():
                 actions.append(f"remove {target}")
                 removed.append(rel)
+                if _is_journald_host_rel(rel):
+                    journald_removed = True
                 if not dry_run:
                     target.unlink()
 
-        dropin_dir = root / _DROPIN_DIR_REL
-        if dropin_dir.is_dir():
-            actions.append(f"rmdir {dropin_dir}")
-            if not dry_run:
-                with contextlib.suppress(OSError):
-                    dropin_dir.rmdir()
+        for rel_dir in sorted(_managed_dropin_dirs(managed_set) | {_DROPIN_DIR_REL}):
+            dropin_dir = root / rel_dir
+            if dropin_dir.is_dir() and not dropin_dir.is_symlink():
+                try:
+                    # Only remove directory if empty (never disturb foreign drop-ins such as
+                    # caddy.service.d/99-local-admin.conf!).
+                    if dry_run:
+                        remaining_after = [
+                            child
+                            for child in dropin_dir.iterdir()
+                            if f"{rel_dir}/{child.name}" not in managed_set
+                        ]
+                        if not remaining_after:
+                            actions.append(f"rmdir {dropin_dir}")
+                    elif not any(dropin_dir.iterdir()):
+                        actions.append(f"rmdir {dropin_dir}")
+                        dropin_dir.rmdir()
+                except OSError as _exc:
+                    pass
 
-        state_path = root / _MANAGED_STATE_REL
-        if state_path.exists():
-            actions.append(f"remove {state_path}")
-            if not dry_run:
-                state_path.unlink()
+        for state_rel in (_MANAGED_STATE_REL, _LAST_MIGRATION_REL):
+            state_path = root / state_rel
+            if state_path.exists() or state_path.is_symlink():
+                actions.append(f"remove {state_path}")
+                if not dry_run:
+                    state_path.unlink()
 
-        if removed or active_units:
+        if removed or stopped_units:
             actions.append("run systemctl daemon-reload")
             actions.append("run udevadm control --reload")
+            if journald_removed:
+                actions.append("run systemctl restart systemd-journald")
             if not dry_run:
                 _run_tool(["systemctl", "daemon-reload"], check=False)
                 _run_tool(["udevadm", "control", "--reload"], check=False)
+                if journald_removed:
+                    _run_tool(["systemctl", "restart", "systemd-journald"], check=False)
 
         return {
             "ok": True,
             "command": "uninstall",
             "dry_run": dry_run,
-            "stopped_units": active_units,
+            "stopped_units": stopped_units,
             "removed_host_files": removed,
             "releases_kept": True,
             "data_kept": True,
