@@ -5907,3 +5907,86 @@ class TestCgroupStabilityAndMemory:
         assert inst["memory_events_high_delta"] == 250, inst
         assert inst["memory_events_oom_kill_delta"] == 1, inst
         assert any("oom_kill" in issue for issue in stab["issues"]), stab
+
+    def test_accept_cli_missing_file_key_falls_back_and_high_rise_alone_passes(
+        self, tmp_path: Path
+    ) -> None:
+        """Missing required cgroup key triggers fallback; rising `high` without OOM passes."""
+        # Case 1: memory.stat missing `file` key -> falls back to MemoryCurrent < MemoryHigh.
+        env1 = _FakeStationEnv(
+            tmp_path / "missing-key",
+            processed_enabled=False,
+            memory_current=64 * 1024 * 1024,
+            memory_high=192 * 1024 * 1024,
+        )
+        t0 = dt.datetime(2026, 12, 10, 12, 0, 0, tzinfo=dt.UTC)
+        e1 = _write_segment(env1.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env1.db_path, [f"{env1.workspace_name}/data/raw/{e1['files']['raw']['name']}"]
+        )
+        _write_fake_cgroup(
+            env1,
+            memory_current_text="67108864\n",
+            memory_stat_text="anon 22000000\n",
+            memory_events_text="high 10\noom_kill 0\n",
+        )
+        res1 = env1.run_accept(
+            [
+                "--window",
+                "0",
+                "--window-start",
+                "2026-12-10T12:00:00Z",
+                "--window-end",
+                "2026-12-10T12:00:10Z",
+            ]
+        )
+        assert_accept_exit(res1, 0)
+        inst1 = _check_map(res1.json)["stability_and_memory"]["instances"][env1.instance_id]
+        assert inst1["memory_check_mode"] == "fallback", inst1
+        assert "file" in (inst1["memory_fallback_reason"] or ""), inst1
+
+        # Case 2: high rises by +2500 over window, oom_kill stays 0, cache-dominated -> passes!
+        env2 = _FakeStationEnv(
+            tmp_path / "high-rise-ok",
+            processed_enabled=False,
+            memory_current=202_000_000,
+            memory_high=192 * 1024 * 1024,
+        )
+        e2 = _write_segment(env2.workspace, start=t0, seq=0, processed_enabled=False)
+        _init_recordings_db(
+            env2.db_path, [f"{env2.workspace_name}/data/raw/{e2['files']['raw']['name']}"]
+        )
+        cg_dir2 = _write_fake_cgroup(
+            env2,
+            memory_current_text="202000000\n",
+            memory_stat_text="anon 22544384\nfile 172000000\ninactive_file 172000000\n",
+            memory_events_text="low 0\nhigh 949\nmax 0\noom 0\noom_kill 0\n",
+        )
+
+        def _bump_high_only() -> None:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if env2.sys_log_file.is_file() and any(
+                    "NRestarts" in line
+                    for line in env2.sys_log_file.read_text(encoding="utf-8").splitlines()
+                ):
+                    (cg_dir2 / "memory.events").write_text(
+                        "low 0\nhigh 3449\nmax 0\noom 0\noom_kill 0\n",
+                        encoding="utf-8",
+                    )
+                    return
+                time.sleep(0.01)
+
+        bumper = threading.Thread(target=_bump_high_only, daemon=True)
+        bumper.start()
+        try:
+            res2 = env2.run_accept(["--window", "0.25"])
+        finally:
+            bumper.join(timeout=5.0)
+        stab2 = _check_map(res2.json)["stability_and_memory"]
+        assert stab2["ok"] is True, stab2
+        inst2 = stab2["instances"][env2.instance_id]
+        assert inst2["memory_check_mode"] == "cgroup", inst2
+        assert inst2["inactive_file"] == 172_000_000
+        assert inst2["memory_events_high_delta"] == 2500
+        assert inst2["memory_events_oom_kill_delta"] == 0
