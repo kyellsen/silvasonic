@@ -1,0 +1,234 @@
+// Spectrogram frequency band (R2): sample-rate presets, free kHz bounds,
+// axis labels, clipped/hidden detection overlays, and inline refusal of invalid
+// ranges without sending a request — on both the recording page and the
+// recording inspector panel.
+import { expect, type Page, test } from "@playwright/test";
+import { onPhone, playBack, recorded, type Schemas } from "./api.ts";
+
+const ULTRASONIC = recorded.recordings.today.items.find(
+  (item) => item.sample_rate_hz > 300_000 && item.raw.available,
+) as Schemas["Recording"];
+
+const BIRD_DET: Schemas["Detection"] = {
+  ...(recorded.detections.today.items[0] as Schemas["Detection"]),
+  id: "01a2474d-2dff-7f46-9f1c-a94fdfad4297",
+  recording_id: ULTRASONIC.id,
+  analyzer: "birdnet",
+  offset_s: 2,
+  started_at: new Date(Date.parse(ULTRASONIC.started_at) + 2_000).toISOString(),
+  ended_at: new Date(Date.parse(ULTRASONIC.started_at) + 5_000).toISOString(),
+  details: {},
+};
+
+const BAT_DET: Schemas["Detection"] = {
+  ...BIRD_DET,
+  id: "01a2474d-2dff-7f46-9f1c-a94fdfad4298",
+  analyzer: "bats",
+  species_id: "pipistrellus-pipistrellus",
+  scientific_name: "Pipistrellus pipistrellus",
+  common_name: "Common Pipistrelle",
+  offset_s: 6,
+  started_at: new Date(Date.parse(ULTRASONIC.started_at) + 6_000).toISOString(),
+  ended_at: new Date(Date.parse(ULTRASONIC.started_at) + 8_000).toISOString(),
+  details: { min_frequency_hz: 40_000, max_frequency_hz: 80_000 },
+};
+
+function makeWav(seconds: number, rate = 8_000): Buffer {
+  const samples = Math.round(seconds * rate);
+  const data = Buffer.alloc(samples * 2);
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0);
+  head.writeUInt32LE(36 + data.length, 4);
+  head.write("WAVEfmt ", 8);
+  head.writeUInt32LE(16, 16);
+  head.writeUInt16LE(1, 20);
+  head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate * 2, 28);
+  head.writeUInt16LE(2, 32);
+  head.writeUInt16LE(16, 34);
+  head.write("data", 36);
+  head.writeUInt32LE(data.length, 40);
+  return Buffer.concat([head, data]);
+}
+
+const WAV_AUDIO = makeWav(ULTRASONIC.duration_s);
+
+function details(page: Page, phone: boolean) {
+  return page.getByTestId(phone ? "inspector-sheet" : "inspector");
+}
+
+function waitSpectrogram(
+  page: Page,
+  recordingId: string,
+  expected: { min: string | null; max: string | null },
+) {
+  return page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return (
+      url.pathname === `/api/v1/recordings/${recordingId}/spectrogram` &&
+      url.searchParams.get("min_frequency_hz") === expected.min &&
+      url.searchParams.get("max_frequency_hz") === expected.max
+    );
+  });
+}
+
+test("recording page changes spectrogram band via presets and free values, updates axis and detections, and refuses invalid input", async ({
+  page,
+}) => {
+  const requests: URL[] = [];
+  await playBack(page, {
+    [`/recordings/${ULTRASONIC.id}`]: { ...ULTRASONIC, detection_count: 2 },
+    "/detections": { items: [BIRD_DET, BAT_DET], next_cursor: null },
+  });
+  await page.route("**/api/v1/recordings/*/audio*", (route) =>
+    route.fulfill({ status: 200, contentType: "audio/wav", body: WAV_AUDIO }),
+  );
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === `/api/v1/recordings/${ULTRASONIC.id}/spectrogram`) {
+      requests.push(url);
+    }
+  });
+
+  await page.goto(`/timeline/recordings/${ULTRASONIC.id}`);
+  const spectrogram = page.getByTestId("spectrogram");
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  // Default 384 kHz recording starts at 0-150 kHz with both detections visible.
+  await expect(spectrogram.getByTestId("spectrogram-preset-full")).toBeVisible();
+  await expect(spectrogram.getByTestId("spectrogram-preset-ultrasonic")).toBeVisible();
+  await expect(spectrogram.getByTestId("spectrogram-preset-audible")).toBeVisible();
+  await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(2);
+
+  // Ultrasonic preset (9-150 kHz): updates request, axis ticks, and clips bird detection.
+  const ultrasonicRes = waitSpectrogram(page, ULTRASONIC.id, { min: "9000", max: "150000" });
+  await spectrogram.getByTestId("spectrogram-preset-ultrasonic").click();
+  await ultrasonicRes;
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-preset-ultrasonic")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(spectrogram.getByTestId("spectrogram-freq-axis").locator("span")).toHaveText([
+    "150",
+    "103",
+    "56",
+    "9",
+  ]);
+  await expect(spectrogram.locator(`[data-detection-id="${BIRD_DET.id}"]`)).toHaveAttribute(
+    "data-clipped-bottom",
+    "true",
+  );
+
+  // Free values (30-120 kHz): hides bird detection (0-24 kHz) completely, keeps bat detection
+  // mapped accurately inside [30, 120] kHz (40-80 kHz -> top 44.44%, height 44.44%).
+  const customRes = waitSpectrogram(page, ULTRASONIC.id, { min: "30000", max: "120000" });
+  await spectrogram.getByTestId("spectrogram-min-freq").fill("30");
+  await spectrogram.getByTestId("spectrogram-max-freq").fill("120");
+  await spectrogram.getByTestId("spectrogram-band-apply").click();
+  await customRes;
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-detection")).toHaveCount(1);
+  const batBox = spectrogram.locator(`[data-detection-id="${BAT_DET.id}"]`);
+  await expect(batBox).toBeVisible();
+  const batGeometry = await batBox.evaluate((el) => ({
+    top: Number.parseFloat(el.style.top),
+    height: Number.parseFloat(el.style.height),
+  }));
+  expect(batGeometry.top).toBeCloseTo((40 / 90) * 100, 1);
+  expect(batGeometry.height).toBeCloseTo((40 / 90) * 100, 1);
+  await expect(spectrogram.locator(`[data-detection-id="${BIRD_DET.id}"]`)).toHaveCount(0);
+
+  // Full band preset (0-192 kHz): omits both defaults, axis runs from 192 down to 0.
+  const fullRes = waitSpectrogram(page, ULTRASONIC.id, { min: null, max: null });
+  await spectrogram.getByTestId("spectrogram-preset-full").click();
+  await fullRes;
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-freq-axis").locator("span").first()).toHaveText(
+    "192",
+  );
+
+  // Invalid inputs: lower >= upper and above Nyquist are refused with reason and send no request.
+  const countBefore = requests.length;
+  await spectrogram.getByTestId("spectrogram-min-freq").fill("80");
+  await spectrogram.getByTestId("spectrogram-max-freq").fill("20");
+  await spectrogram.getByTestId("spectrogram-band-apply").click();
+  await expect(spectrogram.getByTestId("spectrogram-band-error")).toContainText(
+    "Lower frequency must be below upper frequency",
+  );
+  await expect(spectrogram.getByTestId("spectrogram-min-freq")).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
+  expect(requests.length).toBe(countBefore);
+
+  await spectrogram.getByTestId("spectrogram-min-freq").fill("0");
+  await spectrogram.getByTestId("spectrogram-max-freq").fill("250");
+  await spectrogram.getByTestId("spectrogram-band-apply").click();
+  await expect(spectrogram.getByTestId("spectrogram-band-error")).toContainText("192 kHz");
+  await expect(spectrogram.getByTestId("spectrogram-max-freq")).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
+  expect(requests.length).toBe(countBefore);
+});
+
+test("a 48 kHz recording offers only full band preset and refuses values above 24 kHz Nyquist", async ({
+  page,
+}) => {
+  const audibleOnly: Schemas["Recording"] = {
+    ...ULTRASONIC,
+    sample_rate_hz: 48_000,
+    raw: { ...ULTRASONIC.raw, sample_rate_hz: 48_000 },
+  };
+  const requests: URL[] = [];
+  await playBack(page, {
+    [`/recordings/${audibleOnly.id}`]: audibleOnly,
+    "/detections": { items: [], next_cursor: null },
+  });
+  await page.route("**/api/v1/recordings/*/audio*", (route) =>
+    route.fulfill({ status: 200, contentType: "audio/wav", body: WAV_AUDIO }),
+  );
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === `/api/v1/recordings/${audibleOnly.id}/spectrogram`) {
+      requests.push(url);
+    }
+  });
+
+  await page.goto(`/timeline/recordings/${audibleOnly.id}`);
+  const spectrogram = page.getByTestId("spectrogram");
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-preset-full")).toBeVisible();
+  await expect(spectrogram.getByTestId("spectrogram-preset-ultrasonic")).toHaveCount(0);
+
+  const countBefore = requests.length;
+  await spectrogram.getByTestId("spectrogram-max-freq").fill("30");
+  await spectrogram.getByTestId("spectrogram-band-apply").click();
+  await expect(spectrogram.getByTestId("spectrogram-band-error")).toContainText("24 kHz");
+  expect(requests.length).toBe(countBefore);
+});
+
+test("the recording inspector panel offers the same frequency band controls", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  await playBack(page);
+
+  await page.goto("/timeline");
+  const index = recorded.recordings.today.items.indexOf(ULTRASONIC);
+  await page.getByTestId("timeline-recordings").getByRole("button").nth(index).click();
+
+  const inspector = details(page, phone).getByTestId("recording-details");
+  const spectrogram = inspector.getByTestId("spectrogram");
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+
+  const ultrasonicRes = waitSpectrogram(page, ULTRASONIC.id, { min: "9000", max: "150000" });
+  await spectrogram.getByTestId("spectrogram-preset-ultrasonic").click();
+  await ultrasonicRes;
+  await expect(spectrogram).toHaveAttribute("data-state", "ok");
+  await expect(spectrogram.getByTestId("spectrogram-preset-ultrasonic")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+});

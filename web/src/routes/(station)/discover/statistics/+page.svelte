@@ -14,10 +14,13 @@ import { untrack } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type Request } from "#lib/api/query.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
+import AnalyzerFilter from "#lib/discover/AnalyzerFilter.svelte";
 import ConfidenceCard from "#lib/discover/ConfidenceCard.svelte";
 import { discoverCategories } from "#lib/discover/categories.svelte.ts";
 import DiscoverHead from "#lib/discover/DiscoverHead.svelte";
 import {
+  analyzerOf,
+  analyzerParam,
   categoryValidation,
   type Group,
   groupLabel,
@@ -29,9 +32,11 @@ import {
 } from "#lib/discover/filters.ts";
 import HourProfileCard from "#lib/discover/HourProfileCard.svelte";
 import RarestSpecies from "#lib/discover/RarestSpecies.svelte";
+import { total } from "#lib/discover/stats.ts";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { analyzerLabel } from "#lib/labels.ts";
 import HeatmapCard from "#lib/overview/HeatmapCard.svelte";
 import { ReadPace } from "#lib/overview/refresh.ts";
 import Tile from "#lib/overview/Tile.svelte";
@@ -55,6 +60,7 @@ const confidence = new Query<Schemas["DetectionConfidence"]>();
 const QUERIES = [summary, top, rarest, timeline, heatmap, confidence];
 
 let group = $derived(groupOf(page.url.searchParams));
+let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
 let categories = $derived(speciesCategories(group, discoverCategories.items));
 let categoriesKey = $derived(categories.join(","));
 let isSoundClass = $derived(
@@ -75,6 +81,7 @@ function load(how: "anew" | "again"): void {
   const to = range.window.to.toISOString();
   const timezone = range.zone;
   const category = categories;
+  const analyzer = analyzerParam(chosenAnalyzer);
   function read<T>(query: Query<T>, request: Request<T>): void {
     void (how === "anew" ? query.load(request) : query.refresh(request));
   }
@@ -82,17 +89,21 @@ function load(how: "anew" | "again"): void {
     return (signal) =>
       call(
         api.GET("/species", {
-          params: { query: { from, to, category, sort, limit: LIST_SIZE } },
+          params: { query: { from, to, category, analyzer, sort, limit: LIST_SIZE } },
           signal,
         }),
       );
   }
-  read(summary, (signal) =>
-    call(api.GET("/stats/summary", { params: { query: { from, to, category } }, signal })),
-  );
+  if (!analyzer) {
+    read(summary, (signal) =>
+      call(api.GET("/stats/summary", { params: { query: { from, to, category } }, signal })),
+    );
+  } else {
+    summary.abort();
+  }
   // The species lists group the detections themselves, which costs the
   // station more than a chart from the hourly counts: they are read for a
-  // new window or group only, never as the clock ticks.
+  // new window, group or analyzer only, never as the clock ticks.
   if (how === "anew") {
     void top.load(species("-detection_count"));
     void rarest.load(species("detection_count"));
@@ -100,7 +111,7 @@ function load(how: "anew" | "again"): void {
   read(timeline, (signal) =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone, category } },
+        params: { query: { bucket: range.bucket, from, to, timezone, category, analyzer } },
         signal,
       }),
     ),
@@ -108,7 +119,7 @@ function load(how: "anew" | "again"): void {
   read(heatmap, (signal) =>
     call(
       api.GET("/stats/detections/heatmap", {
-        params: { query: { from, to, timezone, category } },
+        params: { query: { from, to, timezone, category, analyzer } },
         signal,
       }),
     ),
@@ -116,7 +127,7 @@ function load(how: "anew" | "again"): void {
   read(confidence, (signal) =>
     call(
       api.GET("/stats/detections/confidence", {
-        params: { query: { from, to, category } },
+        params: { query: { from, to, category, analyzer } },
         signal,
       }),
     ),
@@ -125,11 +136,11 @@ function load(how: "anew" | "again"): void {
 
 const pace = new ReadPace();
 
-// Reads anew when the range or the group changes; as the clock ticks, the
+// Reads anew when the range, group or analyzer changes; as the clock ticks, the
 // same again once the pause of its bucket has passed (overview/refresh.ts)
 // and only while the page can be seen.
 $effect(() => {
-  const key = `${range.key}|${group}|${categoriesKey}`;
+  const key = `${range.key}|${group}|${categoriesKey}|${chosenAnalyzer ?? ""}`;
   const now = range.now.getTime();
   untrack(() => {
     const how = pace.next(key, range.bucket, now, document.visibilityState === "visible");
@@ -137,15 +148,22 @@ $effect(() => {
   });
 });
 
-// A bar or a cell opens with the group its counts are of. Another group
-// makes the period on screen one of another count: it closes.
-let scope = $derived<PeriodScope>({ term: m.discover_group(), value: groupLabel(group) });
-let shownGroup = untrack(() => group);
+// A bar or a cell opens with the group (and analyzer) its counts are of.
+// Another group or analyzer makes the period on screen one of another count: it closes.
+let scope = $derived<PeriodScope[]>(
+  chosenAnalyzer !== null
+    ? [
+        { term: m.discover_group(), value: groupLabel(group) },
+        { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) },
+      ]
+    : [{ term: m.discover_group(), value: groupLabel(group) }],
+);
+let shownScope = untrack(() => `${group}|${chosenAnalyzer ?? ""}`);
 $effect(() => {
-  const now = group;
+  const now = `${group}|${chosenAnalyzer ?? ""}`;
   untrack(() => {
-    if (now === shownGroup) return;
-    shownGroup = now;
+    if (now === shownScope) return;
+    shownScope = now;
     if (selection.current?.kind === "period") selection.clear();
   });
 });
@@ -166,34 +184,51 @@ const SUB = "text-sm text-muted-foreground";
 
 <DiscoverHead {hrefOf} />
 
+<AnalyzerFilter class="mb-4" />
+
 <UnvalidatedNotice show={unvalidated} />
 
 <div class="space-y-7" data-testid="discover-statistics">
   <div class="grid gap-3.5 {isSoundClass ? 'grid-cols-1' : 'grid-cols-2'}">
     <Tile label={m.overview_detections()} follows="range" testid="statistics-detections">
-      <QueryView state={summary.state} lines={2}>
-        {#snippet children(data)}
-          <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
-        {/snippet}
-      </QueryView>
+      {#if chosenAnalyzer !== null}
+        <QueryView state={timeline.state} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(total(data.items), i18n.locale)}</p>
+            <p class={SUB}>{analyzerLabel(chosenAnalyzer)}</p>
+          {/snippet}
+        </QueryView>
+      {:else}
+        <QueryView state={summary.state} lines={2}>
+          {#snippet children(data)}
+            <p class={NUMBER}>{formatNumber(data.detection_count, i18n.locale)}</p>
+          {/snippet}
+        </QueryView>
+      {/if}
     </Tile>
     {#if !isSoundClass}
       <Tile label={m.overview_species()} follows="range" testid="statistics-species">
-        <QueryView state={summary.state} lines={2}>
-          {#snippet children(data)}
-            <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
-            <p class={SUB}>
-              {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
-            </p>
-          {/snippet}
-        </QueryView>
+        {#if chosenAnalyzer !== null}
+          <p class={SUB} data-testid="statistics-species-analyzer-note">
+            {m.discover_analyzer_species_note()}
+          </p>
+        {:else}
+          <QueryView state={summary.state} lines={2}>
+            {#snippet children(data)}
+              <p class={NUMBER}>{formatNumber(data.species_count, i18n.locale)}</p>
+              <p class={SUB}>
+                {m.overview_new_species()}: <span class="num">{formatNumber(data.new_species_count, i18n.locale)}</span>
+              </p>
+            {/snippet}
+          </QueryView>
+        {/if}
       </Tile>
     {/if}
   </div>
   <div class="space-y-2">
     <div class="grid gap-3.5 lg:grid-cols-2">
-      <TopSpecies species={top.state} />
-      <RarestSpecies species={rarest.state} top={top.state} />
+      <TopSpecies species={top.state} analyzer={chosenAnalyzer} />
+      <RarestSpecies species={rarest.state} top={top.state} analyzer={chosenAnalyzer} />
     </div>
     <p class="text-xs text-muted-foreground" data-testid="statistics-counts-note">{m.discover_counts_note()}</p>
   </div>

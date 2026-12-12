@@ -7,6 +7,7 @@ import type { Schemas } from "#lib/api/client.ts";
 import {
   ANIMAL_CATEGORIES,
   CONTRACT_CATEGORIES,
+  isAnalyzer,
   isSpeciesCategory,
   speciesGroupLabel,
 } from "#lib/labels.ts";
@@ -220,13 +221,66 @@ export function withGroup(params: Params, group: Group): URLSearchParams {
   return next;
 }
 
-/** The search of a tab of Discover: the time range and the group, nothing of the tab left. */
+/** The search of a tab of Discover: the time range, the group, and any chosen analyzer. */
 export function tabSearch(params: Params): string {
   const next = new URLSearchParams(rangeSearch(params).slice(1));
   const group = groupOf(params);
   put(next, "group", group === NO_FILTERS.group ? null : group);
+  put(next, "analyzer", analyzerOf(params));
   const text = next.toString();
   return text === "" ? "" : `?${text}`;
+}
+
+/** The analyzer an address names (`?analyzer=birdnet`), or null for all analyzers. */
+export function analyzerOf(params: Params): Schemas["Analyzer"] | null {
+  const raw = params.get("analyzer");
+  if (raw === null || raw === "" || raw === "all") return null;
+  return raw.length <= 100 && SLUG.test(raw) ? (raw as Schemas["Analyzer"]) : null;
+}
+
+/** The address parameters with the chosen analyzer set (or removed for all) and every other parameter kept. */
+export function withAnalyzer(
+  params: Params,
+  analyzer: Schemas["Analyzer"] | null,
+): URLSearchParams {
+  const next = new URLSearchParams(params.toString());
+  put(next, "analyzer", analyzer);
+  return next;
+}
+
+/** The `analyzer` query parameter for analyzer-aware endpoints, or undefined for all. */
+export function analyzerParam(
+  analyzer: Schemas["Analyzer"] | null,
+): Schemas["Analyzer"][] | undefined {
+  return analyzer === null ? undefined : [analyzer];
+}
+
+/**
+ * The analyzers this station offers: from `GET /modules` (`category: "analysis"`,
+ * `available: true`) when read, else the known analyzers in `GET /info`'s `capabilities`.
+ */
+export function availableAnalyzers(
+  modules: readonly Schemas["Module"][] | null | undefined,
+  capabilities: readonly string[] | null | undefined,
+): Schemas["Analyzer"][] {
+  const seen = new Set<string>();
+  const result: Schemas["Analyzer"][] = [];
+  if (modules) {
+    for (const mod of modules) {
+      if (mod.category === "analysis" && mod.available && !seen.has(mod.id)) {
+        seen.add(mod.id);
+        result.push(mod.id as Schemas["Analyzer"]);
+      }
+    }
+    return result;
+  }
+  for (const cap of capabilities ?? []) {
+    if (isAnalyzer(cap) && !seen.has(cap)) {
+      seen.add(cap);
+      result.push(cap);
+    }
+  }
+  return result;
 }
 
 /**

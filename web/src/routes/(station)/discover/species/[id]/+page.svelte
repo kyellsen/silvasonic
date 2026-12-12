@@ -17,8 +17,13 @@ import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import AnalyzerFilter from "#lib/discover/AnalyzerFilter.svelte";
 import { discoverCategories } from "#lib/discover/categories.svelte.ts";
+import ExportMenu from "#lib/discover/ExportMenu.svelte";
+import { speciesListFilter } from "#lib/discover/export.ts";
 import {
+  analyzerOf,
+  analyzerParam,
   categoryValidation,
   isSoundClassCategory,
   isUnvalidated,
@@ -36,6 +41,7 @@ import TimelineCard from "#lib/overview/TimelineCard.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { rememberSpecies, subscribeDetectionUpdates } from "#lib/review/updates.svelte.ts";
+import { type PeriodScope, selection } from "#lib/shell/selection.svelte.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
 import { page } from "$app/state";
 
@@ -48,6 +54,8 @@ const heatmap = new Query<Schemas["DetectionHeatmap"]>();
 const listing = new Listing<Schemas["Detection"]>();
 
 let id = $derived(page.params.id ?? "");
+let chosenAnalyzer = $derived(analyzerOf(page.url.searchParams));
+let listFilter = $derived(speciesListFilter(id, range.window, chosenAnalyzer));
 
 $effect(() => {
   const species_id = id;
@@ -62,40 +70,58 @@ $effect(() => {
 });
 
 function loadRange(): void {
+  const filter = speciesListFilter(id, range.window, chosenAnalyzer);
   const from = range.window.from.toISOString();
   const to = range.window.to.toISOString();
   const timezone = range.zone;
   const species_id = [id];
+  const analyzer = analyzerParam(chosenAnalyzer);
   void timeline.load(() =>
     call(
       api.GET("/stats/detections/timeline", {
-        params: { query: { bucket: range.bucket, from, to, timezone, species_id } },
+        params: { query: { bucket: range.bucket, from, to, timezone, species_id, analyzer } },
       }),
     ),
   );
   void heatmap.load(() =>
     call(
       api.GET("/stats/detections/heatmap", {
-        params: { query: { from, to, timezone, species_id } },
+        params: { query: { from, to, timezone, species_id, analyzer } },
       }),
     ),
   );
   void listing.load((cursor, signal) =>
     call(
       api.GET("/detections", {
-        params: { query: { from, to, species_id, sort: "-started_at", limit: PAGE_SIZE, cursor } },
+        params: { query: { ...filter, sort: "-started_at", limit: PAGE_SIZE, cursor } },
         signal,
       }),
     ),
   );
 }
 
-// Reads again when the species or the range changes; the clock alone does
+// Reads again when the species, range or analyzer changes; the clock alone does
 // not, so that the list does not move under the reader.
 $effect(() => {
   void id;
   void range.key;
+  void chosenAnalyzer;
   untrack(loadRange);
+});
+
+let scope = $derived<PeriodScope | undefined>(
+  chosenAnalyzer !== null
+    ? { term: m.discover_analyzer(), value: analyzerLabel(chosenAnalyzer) }
+    : undefined,
+);
+let shownAnalyzer = untrack(() => chosenAnalyzer);
+$effect(() => {
+  const now = chosenAnalyzer;
+  untrack(() => {
+    if (now === shownAnalyzer) return;
+    shownAnalyzer = now;
+    if (selection.current?.kind === "period") selection.clear();
+  });
 });
 
 // Keep loaded detections synchronized with review answers from the inspector.
@@ -153,6 +179,7 @@ function when(time: string | null | undefined): string | null {
     </PageHead>
 
     <GroupsFallbackNotice />
+    <AnalyzerFilter class="mb-4" />
     <UnvalidatedNotice show={unvalidated} />
 
     <div class="grid gap-3.5 lg:grid-cols-2">
@@ -231,12 +258,17 @@ function when(time: string | null | undefined): string | null {
         </div>
       </Panel>
 
-      <TimelineCard timeline={timeline.state} />
-      <HeatmapCard heatmap={heatmap.state} />
+      <TimelineCard timeline={timeline.state} {scope} />
+      <HeatmapCard heatmap={heatmap.state} {scope} />
 
       <Panel title={m.discover_detections()} follows="range" class="lg:col-span-2">
         {#snippet action()}
           <Button variant="outline" size="sm" href={inDiscover}>{m.species_in_discover()}</Button>
+          <ExportMenu
+            query={listFilter}
+            note={m.species_export_note()}
+            testid="species-export"
+          />
         {/snippet}
         <QueryView state={listing.state} lines={6}>
           {#snippet children(shown)}
