@@ -2111,18 +2111,18 @@ def _render_ram_dropin(unit_name: str, limits: tuple[int, int], mem_total_mib: i
 def _extract_data_root_subdirs(
     desired: dict[str, bytes], *, stage2: bool, data_root: str = "/var/lib/silvasonic"
 ) -> list[str]:
-    """Return sorted data-root subdirectories named by units in ``desired`` (B3)."""
+    """Return sorted data-root subdirectories named by non-root units in ``desired`` (B3, M1)."""
+    _ = data_root
     subdirs: set[str] = {"recorder"}
     if stage2:
         subdirs.add("models")
-    custom_data_root = data_root.rstrip("/") != "/var/lib/silvasonic"
     for rel, content in desired.items():
         if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
             continue
         if "/" in rel.removeprefix("etc/systemd/system/"):
             continue
         svc = _parse_service_section(content.decode("utf-8", errors="replace"))
-        if "root" in svc.get("User", []) and not custom_data_root:
+        if "root" in svc.get("User", []):
             continue
         for entry in svc.get("ReadWritePaths", []):
             for tok in entry.split():
@@ -2133,6 +2133,75 @@ def _extract_data_root_subdirs(
                     if first and first not in (".", ".."):
                         subdirs.add(first)
     return sorted(subdirs)
+
+
+def _extract_root_data_root_subdirs(desired: dict[str, bytes], *, data_root: str) -> list[str]:
+    """Return data-root subdirs for ``User=root`` units under a custom ``data_root`` (M1)."""
+    if data_root.rstrip("/") == "/var/lib/silvasonic":
+        return []
+    subdirs: set[str] = set()
+    for rel, content in desired.items():
+        if not rel.startswith("etc/systemd/system/") or not rel.endswith(".service"):
+            continue
+        if "/" in rel.removeprefix("etc/systemd/system/"):
+            continue
+        svc = _parse_service_section(content.decode("utf-8", errors="replace"))
+        if "root" not in svc.get("User", []):
+            continue
+        for entry in svc.get("ReadWritePaths", []):
+            for tok in entry.split():
+                clean = tok.lstrip("-")
+                if clean.startswith("/var/lib/silvasonic/"):
+                    rest = clean[len("/var/lib/silvasonic/") :]
+                    first = rest.split("/", 1)[0]
+                    if first and first not in (".", ".."):
+                        subdirs.add(first)
+    return sorted(subdirs)
+
+
+def _ensure_root_only_data_subdir(data_root_dir: Path, subdir: str) -> None:
+    """Create ``data_root_dir / subdir`` as ``root:root 0700`` without following symlinks (M1)."""
+    if not subdir or subdir in (".", "..") or "/" in subdir or "\x00" in subdir:
+        raise InstallerError(EXIT_ERROR, f"invalid root-only data subdir {subdir!r}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(data_root_dir, flags)
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_ERROR, f"cannot open data root {data_root_dir} safely: {exc}"
+        ) from exc
+    try:
+        created = False
+        try:
+            os.mkdir(subdir, 0o700, dir_fd=root_fd)
+            created = True
+        except FileExistsError:
+            created = False
+        try:
+            sub_fd = os.open(subdir, flags, dir_fd=root_fd)
+        except OSError as exc:
+            raise InstallerError(
+                EXIT_ERROR,
+                f"refusing symlink or non-directory '{data_root_dir / subdir}' below data root",
+            ) from exc
+        try:
+            if created:
+                os.fchmod(sub_fd, 0o700)
+                if os.geteuid() == 0:
+                    os.fchown(sub_fd, 0, 0)
+            elif os.geteuid() == 0:
+                st = os.fstat(sub_fd)
+                if st.st_uid != 0 or (st.st_mode & 0o077) != 0:
+                    raise InstallerError(
+                        EXIT_PRECONDITION,
+                        f"refusing insecure root-service directory '{data_root_dir / subdir}' "
+                        f"(uid={st.st_uid}, mode={oct(st.st_mode & 0o7777)}); "
+                        "expected root:root 0700",
+                    )
+        finally:
+            os.close(sub_fd)
+    finally:
+        os.close(root_fd)
 
 
 def _find_stale_stage1_recorder_dropins(root: Path, env: StationEnv) -> list[Path]:
@@ -2667,6 +2736,29 @@ def apply_host_files(
                 actions.append(f"mkdir {target_dir}")
             if not dry_run:
                 _ensure_data_root_dir_as_owner(data_root_dir, [subdir], owner, mode=0o755)
+
+    # Root-service state dirs under a custom data root (e.g. network-helper/) MUST be
+    # root:root 0700 per ADR-0042 §2.4 — never created owned by the station user (M1).
+    for subdir in _extract_root_data_root_subdirs(desired, data_root=env.data_root):
+        target_dir = data_root_dir / subdir
+        try:
+            dir_st = os.lstat(target_dir)
+        except FileNotFoundError:
+            dir_st = None
+        if dir_st is not None:
+            if stat.S_ISLNK(dir_st.st_mode):
+                raise InstallerError(EXIT_ERROR, f"refusing symlink '{target_dir}' below data root")
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise InstallerError(
+                    EXIT_ERROR, f"refusing non-directory '{target_dir}' below data root"
+                )
+            if not dry_run:
+                _ensure_root_only_data_subdir(data_root_dir, subdir)
+        else:
+            if actions is not None:
+                actions.append(f"mkdir {target_dir} (mode 0700 root:root)")
+            if not dry_run:
+                _ensure_root_only_data_subdir(data_root_dir, subdir)
 
     encryption_key_path: Path | None = None
     encryption_key_created = False
