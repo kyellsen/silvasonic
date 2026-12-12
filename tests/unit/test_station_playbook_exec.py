@@ -489,7 +489,22 @@ def _build_conditional_probe_task(
     elif "when" in eff.task:
         probe["when"] = copy.deepcopy(eff.task["when"])
     if "vars" in eff.task:
-        probe["vars"] = copy.deepcopy(eff.task["vars"])
+        task_vars = copy.deepcopy(eff.task["vars"])
+        probe["vars"] = task_vars
+        if isinstance(task_vars, dict) and task_vars:
+            # Ansible templates task-level vars lazily and type_debug accepts
+            # UndefinedMarker/CapturedExceptionMarker; forcing string/length
+            # evaluation first trips any broken template while emitting only
+            # type_debug (never any secret value).
+            probe["ansible.builtin.debug"] = {
+                "msg": {
+                    key: (
+                        f"{{{{ ({key} | string | length >= 0)"
+                        f" | ternary({key} | type_debug, '') }}}}"
+                    )
+                    for key in task_vars
+                }
+            }
     for key in ("changed_when", "failed_when"):
         if key in eff.task:
             probe[key] = copy.deepcopy(eff.task[key])
