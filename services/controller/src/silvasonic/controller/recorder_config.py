@@ -28,13 +28,14 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from silvasonic.controller.container_spec import generate_workspace_name
+from silvasonic.controller.workspace_names import generate_workspace_name
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.runtime_status import status_dir_name
 from silvasonic.core.schemas.microphones import AudioConfig, ProcessingConfig, StreamConfig
 from silvasonic.core.schemas.recorder import (
     INSTANCE_ID_PATTERN,
+    WORKSPACE_NAME_PATTERN,
     AlsaDeviceSelector,
     DeviceSelector,
     RecorderAudioConfig,
@@ -48,6 +49,7 @@ from silvasonic.core.schemas.recorder import (
 log = structlog.get_logger()
 
 _INSTANCE_ID_RE = re.compile(INSTANCE_ID_PATTERN)
+_WORKSPACE_NAME_RE = re.compile(WORKSPACE_NAME_PATTERN)
 _FILE_MODE = 0o644
 _REVISIONS_FILE = ".revisions"
 
@@ -189,9 +191,14 @@ class ConfigSyncResult:
 class RecorderConfigStore:
     """Atomic, directory-confined store for ``<data_root>/config/recorder/<id>.json``."""
 
-    def __init__(self, config_dir: Path) -> None:
-        """Store configuration files directly inside *config_dir*."""
+    def __init__(self, config_dir: Path, *, recorder_dir: Path | None = None) -> None:
+        """Store configuration files directly inside *config_dir*.
+
+        When *recorder_dir* is given (native mode, ``silvasonic.core.paths.recorder_dir()``),
+        ``<recorder_dir>/<workspace_name>`` is ensured before writing a config file.
+        """
         self._config_dir = config_dir
+        self._recorder_dir = recorder_dir
         self._last_revisions: dict[str, int] = self._load_revisions()
 
     def _load_revisions(self) -> dict[str, int]:
@@ -278,6 +285,27 @@ class RecorderConfigStore:
             log.warning("recorder_config.existing_unreadable", path=str(path), error=str(exc))
             return None
 
+    def _ensure_workspace_dir(self, workspace_name: str) -> None:
+        """Ensure ``<recorder_dir>/<workspace_name>`` exists inside ``recorder_dir``."""
+        if self._recorder_dir is None:
+            return
+        if not _WORKSPACE_NAME_RE.fullmatch(workspace_name):
+            msg = f"Invalid workspace_name {workspace_name!r}: must match {WORKSPACE_NAME_PATTERN}"
+            raise ValueError(msg)
+        self._recorder_dir.mkdir(parents=True, exist_ok=True)
+        root = self._recorder_dir.resolve()
+        target = self._recorder_dir / workspace_name
+        if target.is_symlink():
+            msg = f"Invalid workspace directory {workspace_name!r}: symlinks are refused"
+            raise ValueError(msg)
+        if target.resolve().parent != root:
+            msg = f"Invalid workspace directory {workspace_name!r}: resolved path escapes {root}"
+            raise ValueError(msg)
+        if target.exists() and not target.is_dir():
+            msg = f"Workspace path {target} exists and is not a directory"
+            raise OSError(msg)
+        target.mkdir(parents=False, exist_ok=True)
+
     def write_if_changed(self, config: RecorderConfig) -> bool:
         """Atomically write *config* if absent or its content differs from disk.
 
@@ -299,6 +327,7 @@ class RecorderConfigStore:
         next_rev = max(config.revision, prev_rev + 1) if prev_rev > 0 else config.revision
         to_write = config.model_copy(update={"revision": next_rev})
 
+        self._ensure_workspace_dir(to_write.workspace_name)
         self._config_dir.mkdir(parents=True, exist_ok=True)
         payload = (
             json.dumps(to_write.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
@@ -364,13 +393,17 @@ class RecorderConfigStore:
         *,
         preserve_ids: frozenset[str] = frozenset(),
         remove_orphans: bool = True,
+        overwrite_existing: bool = True,
     ) -> ConfigSyncResult:
         """Reconcile the directory so it holds exactly *desired* (plus *preserve_ids*).
 
         When *desired* is empty and ``config_dir`` does not exist yet, nothing is
         created on disk.  When *remove_orphans* is ``False`` (e.g. hardware scan
-        failed), existing files are never removed.  Per-microphone I/O failures
-        are isolated so other microphones are still written or removed.
+        failed), existing files are never removed.  When *overwrite_existing* is
+        ``False`` (or an ID is in *preserve_ids*), existing files on disk are
+        never overwritten even if the desired config differs (K-01).
+        Per-microphone I/O failures are isolated so other microphones are still
+        written or removed.
         """
         desired_list = list(desired)
         if not desired_list and not self._config_dir.is_dir():
@@ -389,6 +422,11 @@ class RecorderConfigStore:
         for cfg in desired_list:
             desired_ids.add(cfg.instance_id)
             try:
+                if (not overwrite_existing or cfg.instance_id in preserve_ids) and self.config_path(
+                    cfg.instance_id
+                ).exists():
+                    unchanged.add(cfg.instance_id)
+                    continue
                 if self.write_if_changed(cfg):
                     written.add(cfg.instance_id)
                 else:

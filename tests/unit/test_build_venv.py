@@ -252,6 +252,10 @@ class TestBuildVenvVerification:
             "silvasonic.analysis",
             "silvasonic.api",
             "silvasonic.controller",
+            # Container-mode Controller modules are imported lazily by __main__
+            # and leave with container mode (Wave 6 s2-16).
+            "silvasonic.controller.reconciler",
+            "silvasonic.controller.container_manager",
             "silvasonic.processor",
             "silvasonic.birdnet",
             "silvasonic.bats",

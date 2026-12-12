@@ -69,6 +69,11 @@ BASE_REQUIRED_IMPORTS: tuple[str, ...] = (
     "silvasonic.api.__main__",
     "silvasonic.controller",
     "silvasonic.controller.__main__",
+    # Container-mode Controller modules are imported lazily by __main__ so native
+    # mode stays Podman/Redis-free; keep them in the import proof until container
+    # mode leaves (Wave 6 s2-16).
+    "silvasonic.controller.reconciler",
+    "silvasonic.controller.container_manager",
     "silvasonic.processor",
     "silvasonic.processor.__main__",
     "silvasonic.birdnet",

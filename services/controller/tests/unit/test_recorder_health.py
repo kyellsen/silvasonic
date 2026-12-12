@@ -265,6 +265,16 @@ class TestRecorderHealthMonitor:
         assert f"{INSTANCE_A}: config_invalid" not in details
         assert f"{INSTANCE_B}: config_invalid" in details
 
+    def test_summarize_reports_changes_held_when_unknown_cards_present(self) -> None:
+        """L1: unknown cards holding config changes appear in recorders health details."""
+        healthy_one, details_one = RecorderHealthMonitor.summarize({}, held_unknown_cards=[2])
+        assert healthy_one is False
+        assert details_one == "changes held: unidentified card 2"
+
+        healthy_two, details_two = RecorderHealthMonitor.summarize({}, held_unknown_cards=[3, 2])
+        assert healthy_two is False
+        assert details_two == "changes held: unidentified cards 2, 3"
+
 
 class _StaticRecorders(MicrophoneStateEvaluator):
     def __init__(
