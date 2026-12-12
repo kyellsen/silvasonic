@@ -46,7 +46,15 @@ _FORBIDDEN_MODULES = (
     "ai_edge_litert",
     "torch",
 )
+#: Warm-cache idle RSS requirement (Ruling E-1): ~86 MiB measured when reading
+#: precompiled ``.pyc`` bytecode caches.
 _IDLE_RSS_LIMIT_MIB = 100.0
+#: Looser bound for the first, cold start against an empty ``PYTHONPYCACHEPREFIX``:
+#: compiling ~740 imported modules in-process keeps ~17 MiB of compiler arenas
+#: resident (~103-105 MiB compile-only, ~111-112 MiB when also writing ``.pyc``
+#: files into the private cache); 125 MiB gives ~13 MiB allocator/arch margin
+#: while still catching any accidentally loaded ML runtime.
+_IDLE_COLD_RSS_LIMIT_MIB = 125.0
 _RELEASE_VERSION = "0.13.0+e1b1rd01"
 
 _SUBPROCESS_HARNESS = """
@@ -173,29 +181,37 @@ def notify_socket(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[so
 class TestBirdNETIdleSubprocess:
     """R1 / S6-1: Fresh subprocess idle invariants for ``silvasonic.birdnet``."""
 
-    def test_idle_subprocess_ready_status_zero_ml_imports_rss_and_no_tcp_ports(
-        self,
-        tmp_path: Path,
-        notify_socket: tuple[socket.socket, str],
-    ) -> None:
-        """Start entrypoint idle without marker; verify (a)..(e) of R1."""
-        sock, sock_addr = notify_socket
-        data_root = tmp_path / "data"
-        (data_root / "config" / "modules").mkdir(parents=True)
-        runtime_dir = tmp_path / "run"
-        runtime_dir.mkdir()
-        sub_tmp = tmp_path / "subtmp"
-        sub_tmp.mkdir()
-        report_path = tmp_path / "idle_report.json"
+    @staticmethod
+    def _run_idle_once(
+        *,
+        sock: socket.socket,
+        sock_addr: str,
+        data_root: Path,
+        runtime_dir: Path,
+        sub_tmp: Path,
+        pycache_dir: Path,
+        report_path: Path,
+    ) -> dict[str, Any]:
+        """Boot ``silvasonic.birdnet`` idle once, verify invariants, return snapshot."""
+        status_path = runtime_dir / "birdnet" / "status.json"
+        status_path.unlink(missing_ok=True)
+        _drain_datagrams(sock)
 
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith("SILVASONIC_") and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC")
+            if not k.startswith("SILVASONIC_")
+            and k
+            not in (
+                "NOTIFY_SOCKET",
+                "WATCHDOG_USEC",
+                "PYTHONDONTWRITEBYTECODE",
+                "PYTHONPYCACHEPREFIX",
+            )
         }
         env.update(
             {
-                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPYCACHEPREFIX": str(pycache_dir),
                 "OPENBLAS_NUM_THREADS": "1",
                 "TMPDIR": str(sub_tmp),
                 "SILVASONIC_DATA_ROOT": str(data_root),
@@ -225,7 +241,6 @@ class TestBirdNETIdleSubprocess:
             _wait_for_datagram(sock, proc, b"WATCHDOG=1", timeout_s=5.0)
 
             # (b) status.json written atomically with idle activity and release version
-            status_path = runtime_dir / "birdnet" / "status.json"
             deadline = time.monotonic() + 5.0
             payload: HeartbeatPayload | None = None
             while time.monotonic() < deadline:
@@ -254,7 +269,7 @@ class TestBirdNETIdleSubprocess:
                 assert proc.poll() is None, "Subprocess exited before writing idle snapshot"
                 time.sleep(0.02)
             assert report_path.is_file(), "Subprocess did not write idle snapshot on SIGUSR1"
-            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
 
             # Graceful shutdown via SIGTERM
             _drain_datagrams(sock)
@@ -279,15 +294,59 @@ class TestBirdNETIdleSubprocess:
         ]
         assert forbidden_loaded == [], f"Forbidden modules loaded while idle: {forbidden_loaded}"
 
-        # (d) Measured idle VmRSS <= 100 MiB (via /proc/self/status)
-        vm_rss_mib = float(report["vm_rss_mib"])
-        assert vm_rss_mib <= _IDLE_RSS_LIMIT_MIB, (
-            f"BirdNET idle VmRSS {vm_rss_mib:.2f} MiB exceeded {_IDLE_RSS_LIMIT_MIB} MiB"
-        )
-
         # (e) Zero listening TCP sockets
         assert report["listening_tcp_sockets"] == [], (
             f"Unexpected listening TCP sockets: {report['listening_tcp_sockets']}"
+        )
+        return report
+
+    def test_idle_subprocess_ready_status_zero_ml_imports_rss_and_no_tcp_ports(
+        self,
+        tmp_path: Path,
+        notify_socket: tuple[socket.socket, str],
+    ) -> None:
+        """Start entrypoint cold then warm against a private pycache; verify R1 (a)..(e)."""
+        sock, sock_addr = notify_socket
+        data_root = tmp_path / "data"
+        (data_root / "config" / "modules").mkdir(parents=True)
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        sub_tmp = tmp_path / "subtmp"
+        sub_tmp.mkdir()
+        pycache_dir = tmp_path / "pycache"
+        pycache_dir.mkdir()
+
+        # First start: cold against an empty private bytecode cache (populates pycache_dir)
+        cold_report = self._run_idle_once(
+            sock=sock,
+            sock_addr=sock_addr,
+            data_root=data_root,
+            runtime_dir=runtime_dir,
+            sub_tmp=sub_tmp,
+            pycache_dir=pycache_dir,
+            report_path=tmp_path / "idle_report_cold.json",
+        )
+        assert any(pycache_dir.rglob("*.pyc")), "cold start did not populate PYTHONPYCACHEPREFIX"
+        cold_rss_mib = float(cold_report["vm_rss_mib"])
+        assert cold_rss_mib <= _IDLE_COLD_RSS_LIMIT_MIB, (
+            f"BirdNET cold idle VmRSS {cold_rss_mib:.2f} MiB exceeded "
+            f"{_IDLE_COLD_RSS_LIMIT_MIB} MiB (without bytecode cache)"
+        )
+
+        # Second start: warm reading the populated private bytecode cache (<= 100 MiB)
+        warm_report = self._run_idle_once(
+            sock=sock,
+            sock_addr=sock_addr,
+            data_root=data_root,
+            runtime_dir=runtime_dir,
+            sub_tmp=sub_tmp,
+            pycache_dir=pycache_dir,
+            report_path=tmp_path / "idle_report_warm.json",
+        )
+        warm_rss_mib = float(warm_report["vm_rss_mib"])
+        assert warm_rss_mib <= _IDLE_RSS_LIMIT_MIB, (
+            f"BirdNET warm idle VmRSS {warm_rss_mib:.2f} MiB exceeded {_IDLE_RSS_LIMIT_MIB} MiB "
+            f"(cold start without bytecode cache was {cold_rss_mib:.2f} MiB)"
         )
 
 
