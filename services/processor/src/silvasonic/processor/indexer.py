@@ -182,6 +182,12 @@ class _JournalRecord(NamedTuple):
 #: rescue backfills for older runs never emit spurious cross-run gaps.
 _MAX_PRIOR_RUN_IDS = 64
 
+#: Maximum overlap tolerated between consecutive clock-synced runs before an
+#: unseen earlier-timestamped run is parked as a late rescue backfill.
+#: Matches the Rust Recorder's ``verify::TIMELINE_TOLERANCE_S`` (2.0 s
+#: ``REANCHOR_DRIFT_THRESHOLD_S`` + 0.5 s rounding).
+_SYNCED_OVERLAP_TOLERANCE_S = 2.5
+
 
 @dataclass(slots=True)
 class _SavedRun:
@@ -226,6 +232,7 @@ class _RunWatermark:
     latest_segment: str
     clock_synced: bool
     prior_runs: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    synced_backfills: OrderedDict[str, _PendingCrossRunGap] = field(default_factory=OrderedDict)
     tentative: _TentativeRun | None = None
     earlier_promoted_from: _SavedRun | None = None
 
@@ -236,6 +243,24 @@ def _record_prior_run(wm: _RunWatermark, run_id: str) -> None:
     wm.prior_runs.move_to_end(run_id)
     while len(wm.prior_runs) > _MAX_PRIOR_RUN_IDS:
         wm.prior_runs.popitem(last=False)
+
+
+def _record_synced_backfill(
+    wm: _RunWatermark, run_id: str, pending_gap: _PendingCrossRunGap
+) -> None:
+    """Park an unseen earlier synced run until/unless it overtakes the active watermark."""
+    if run_id not in wm.synced_backfills:
+        wm.synced_backfills[run_id] = pending_gap
+    wm.synced_backfills.move_to_end(run_id)
+    while len(wm.synced_backfills) > _MAX_PRIOR_RUN_IDS:
+        wm.synced_backfills.popitem(last=False)
+
+
+def _retire_synced_backfills(wm: _RunWatermark) -> None:
+    """Move parked historical backfills of the outgoing run into ``prior_runs``."""
+    for old_backfill_id in wm.synced_backfills:
+        _record_prior_run(wm, old_backfill_id)
+    wm.synced_backfills.clear()
 
 
 #: Maximum number of queued intra-run frame-loss alerts held between ``refresh``
@@ -633,6 +658,7 @@ class IndexerState:
             )
         else:
             wm.earlier_promoted_from = None
+        _retire_synced_backfills(wm)
         _record_prior_run(wm, wm.run_id)
         wm.run_id = tentative.run.run_id
         wm.max_sequence = tentative.run.max_sequence
@@ -732,16 +758,77 @@ class IndexerState:
                 backfill_run_id=record.run_id,
                 segment=record.segment,
             )
+        elif record.run_id in wm.synced_backfills:
+            backfill_cutoff = wm.max_end_at - timedelta(seconds=_SYNCED_OVERLAP_TOLERANCE_S)
+            if record.started_at < backfill_cutoff and entry_end <= wm.max_end_at:
+                wm.synced_backfills.move_to_end(record.run_id)
+                log.debug(
+                    "indexer.journal_late_backfill",
+                    workspace=workspace,
+                    active_run_id=wm.run_id,
+                    backfill_run_id=record.run_id,
+                    segment=record.segment,
+                )
+            else:
+                # A synced run initially parked below the active watermark has overtaken
+                # it (e.g. a restart after an NTP backward step > 2.5 s): promote it now.
+                saved_gap = wm.synced_backfills.pop(record.run_id)
+                if wm.tentative is not None:
+                    self._promote_tentative(wm, remember_prev=False)
+                if saved_gap.gap.prev_run_id == wm.run_id:
+                    promoted_gap = saved_gap
+                else:
+                    gap_s = (record.started_at - wm.max_end_at).total_seconds()
+                    promoted_gap = _PendingCrossRunGap(
+                        gap=CrossRunGap(
+                            workspace=workspace,
+                            prev_run_id=wm.run_id,
+                            run_id=record.run_id,
+                            prev_segment=wm.latest_segment,
+                            segment=record.segment,
+                            gap_s=gap_s,
+                        ),
+                        curr_raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
+                        check_db_replay=self._reading_initial_journal,
+                    )
+                self._pending_cross_run_gaps.append(promoted_gap)
+                _retire_synced_backfills(wm)
+                _record_prior_run(wm, wm.run_id)
+                wm.earlier_promoted_from = None
+                wm.run_id = record.run_id
+                wm.max_sequence = record.sequence
+                wm.max_end_at = entry_end
+                wm.latest_segment = record.segment
+                wm.clock_synced = record.clock_synced
         elif (
             wm.tentative is None
             and wm.clock_synced
             and record.clock_synced
-            and record.started_at < wm.max_end_at
+            and record.started_at < wm.max_end_at - timedelta(seconds=_SYNCED_OVERLAP_TOLERANCE_S)
+            and entry_end <= wm.max_end_at
         ):
-            # Both runs have NTP-synced clocks, yet this unseen run started before the
-            # active run's high-water end: it is a late rescue backfill (not a clock
-            # regression), even when split across poll cycles or followed by a new run.
-            _record_prior_run(wm, record.run_id)
+            # Both runs have NTP-synced clocks and this unseen run sits strictly inside
+            # the historical window before the active run's end (beyond the Recorder's
+            # 2.5 s timeline drift tolerance): park as a late rescue backfill without
+            # emitting a negative gap, while keeping it promotable if a later segment
+            # overtakes wm.max_end_at.
+            gap_s = (record.started_at - wm.max_end_at).total_seconds()
+            _record_synced_backfill(
+                wm,
+                record.run_id,
+                _PendingCrossRunGap(
+                    gap=CrossRunGap(
+                        workspace=workspace,
+                        prev_run_id=wm.run_id,
+                        run_id=record.run_id,
+                        prev_segment=wm.latest_segment,
+                        segment=record.segment,
+                        gap_s=gap_s,
+                    ),
+                    curr_raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
+                    check_db_replay=self._reading_initial_journal,
+                ),
+            )
             log.debug(
                 "indexer.journal_late_backfill",
                 workspace=workspace,
@@ -768,7 +855,16 @@ class IndexerState:
                 curr_raw_path=Candidate(workspace, RAW, record.raw_name).rel_path,
                 check_db_replay=self._reading_initial_journal,
             )
-            if record.started_at < wm.max_end_at:
+            synced_quick_restart = (
+                wm.clock_synced
+                and record.clock_synced
+                and (
+                    record.started_at
+                    >= wm.max_end_at - timedelta(seconds=_SYNCED_OVERLAP_TOLERANCE_S)
+                    or entry_end > wm.max_end_at
+                )
+            )
+            if record.started_at < wm.max_end_at and not synced_quick_restart:
                 # Could be a clock regression (power cut without RTC) OR a late backfill
                 # of an unseen earlier run: hold tentatively until the active run either
                 # resumes (backfill) or does not return (genuine clock regression).
@@ -784,6 +880,7 @@ class IndexerState:
                 )
             else:
                 self._pending_cross_run_gaps.append(pending_gap)
+                _retire_synced_backfills(wm)
                 _record_prior_run(wm, wm.run_id)
                 wm.earlier_promoted_from = None
                 wm.run_id = record.run_id
