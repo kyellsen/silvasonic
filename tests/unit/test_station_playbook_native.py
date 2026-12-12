@@ -19,6 +19,7 @@ Pins:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -36,13 +37,23 @@ import measure_station
 import pytest
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "native"))
-import install as native_install
-
 _ROOT = Path(__file__).resolve().parents[2]
 _PLAYBOOK = _ROOT / "deploy" / "prototype" / "station.yml"
+_INSTALL_SCRIPT = _ROOT / "deploy" / "native" / "install.py"
 _TMPFILES = _ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
 _NATIVE_README = _ROOT / "deploy" / "native" / "README.md"
+
+
+def _load_native_install() -> Any:
+    spec = importlib.util.spec_from_file_location("silvasonic_native_install", _INSTALL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+native_install = _load_native_install()
 _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
 _VERSION = "0.9.4"
