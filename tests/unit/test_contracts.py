@@ -1239,3 +1239,223 @@ class TestSchemaBoundaryInvariants:
             license="MIT",
         )
         assert asset.source_url.startswith("https://")
+
+
+@pytest.mark.unit
+class TestReleaseManifestV11ModelAsset:
+    """release-manifest v1.1.0: additive ModelAsset archive fields and optional size_bytes."""
+
+    def test_release_manifest_version_is_1_1_0_across_schema_and_docs(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        assert schema["x-contract-version"] == "1.1.0"
+        assert schema["$id"].endswith("/release-manifest/v1.schema.json")
+
+        contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        manifest_row = next(
+            line for line in contracts_readme.splitlines() if "`release-manifest`" in line
+        )
+        assert "`1.1.0`" in manifest_row
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "release_manifest.md").read_text(
+            encoding="utf-8"
+        )
+        assert "**Version:** `1.1.0`" in prose_spec
+
+    def test_model_asset_keeps_source_url_required_and_optional_size_and_archive_fields(
+        self,
+    ) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        model_schema = schema["$defs"]["ModelAsset"]
+        required = set(model_schema["required"])
+        props = set(model_schema["properties"])
+
+        # B-2 additive compatibility: source_url and sha256 stay strictly required.
+        assert "source_url" in required
+        assert "sha256" in required
+        assert "size_bytes" not in required
+        assert {"archive_url", "archive_sha256", "archive_member"} <= props
+        assert {"archive_url", "archive_sha256", "archive_member"}.isdisjoint(required)
+
+        assert ModelAsset.model_fields["source_url"].is_required()
+        assert not ModelAsset.model_fields["size_bytes"].is_required()
+
+    def test_model_asset_accepts_archive_extracted_and_optional_size_bytes(self) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        validator = _schema_validator(schema)
+        base = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+
+        archive_url = "https://example.invalid/archives/birdnet-v3.zip"
+        payload = {
+            **base,
+            "models": [
+                {
+                    "id": "birdnet-v24-label-de",
+                    "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
+                    "source_url": "https://example.invalid/labels/V2.4/Labels_de.txt",
+                    "sha256": "1" * 64,
+                    "license": "CC-BY-NC-SA-4.0",
+                },
+                {
+                    "id": "birdnet-v24-label-fr",
+                    "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_fr.txt",
+                    "source_url": "https://example.invalid/labels/V2.4/Labels_fr.txt",
+                    "size_bytes": None,
+                    "sha256": "2" * 64,
+                    "license": "CC-BY-NC-SA-4.0",
+                },
+                {
+                    "id": "birdnet-v3-geomodel",
+                    "path": "birdnet/BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx",
+                    "source_url": archive_url,
+                    "size_bytes": 15280275,
+                    "sha256": "3" * 64,
+                    "license": "Apache-2.0",
+                    "archive_url": archive_url,
+                    "archive_sha256": "4" * 64,
+                    "archive_member": (
+                        "BirdNET+_Geomodel_V3.0.5_Global_14K/"
+                        "BirdNET+_Geomodel_V3.0.5_Global_14K_FP32.onnx"
+                    ),
+                },
+                {
+                    "id": "birdnet-v3-archive-no-sha",
+                    "path": "birdnet/BirdNET+_Geomodel_V3.0.5_Global_14K_Labels.csv",
+                    "source_url": archive_url,
+                    "sha256": "5" * 64,
+                    "license": "Apache-2.0",
+                    "archive_url": archive_url,
+                    "archive_member": (
+                        "BirdNET+_Geomodel_V3.0.5_Global_14K/"
+                        "BirdNET+_Geomodel_V3.0.5_Global_14K_Labels.csv"
+                    ),
+                },
+            ],
+        }
+
+        assert list(validator.iter_errors(payload)) == []
+        parsed = ReleaseManifest.model_validate(payload)
+        assert parsed.models[0].size_bytes is None
+        assert parsed.models[1].size_bytes is None
+        assert parsed.models[2].archive_url == archive_url
+        assert parsed.models[2].archive_sha256 == "4" * 64
+        assert parsed.models[3].archive_sha256 is None
+
+        valid_fixture = (
+            CONTRACTS_DIR
+            / "release-manifest"
+            / "examples"
+            / "valid_archive_and_optional_size_models.json"
+        )
+        assert valid_fixture.is_file(), "Missing v1.1.0 valid archive/optional-size example"
+
+    @pytest.mark.parametrize(
+        "extra_fields",
+        [
+            {"archive_url": "https://example.invalid/archive.zip"},
+            {"archive_url": "https://example.invalid/archive.zip", "archive_member": None},
+            {
+                "archive_url": "https://example.invalid/archive.zip",
+                "archive_sha256": "4" * 64,
+            },
+            {"archive_member": "sub/model.onnx"},
+            {"archive_url": None, "archive_member": "sub/model.onnx"},
+            {"archive_sha256": "4" * 64},
+        ],
+        ids=[
+            "url_without_member",
+            "url_with_null_member",
+            "url_and_sha_without_member",
+            "member_without_url",
+            "null_url_with_member",
+            "sha_without_url_or_member",
+        ],
+    )
+    def test_model_asset_rejects_unpaired_archive_fields_in_schema_and_model(
+        self, extra_fields: dict[str, Any]
+    ) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        validator = _schema_validator(schema)
+        base = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        model_entry: dict[str, Any] = {
+            "id": "birdnet-archive-broken",
+            "path": "birdnet/model.onnx",
+            "source_url": "https://example.invalid/archive.zip",
+            "size_bytes": 128,
+            "sha256": "1" * 64,
+            "license": "Apache-2.0",
+            **extra_fields,
+        }
+        payload = {**base, "models": [model_entry]}
+
+        errors = list(validator.iter_errors(payload))
+        assert len(errors) == 1, (
+            f"Expected 1 JSON Schema error for {extra_fields}, got {len(errors)}: "
+            f"{[e.message for e in errors]}"
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            ModelAsset.model_validate(model_entry)
+        assert exc_info.value.error_count() == 1
+
+        with pytest.raises(ValidationError) as manifest_exc:
+            ReleaseManifest.model_validate(payload)
+        assert manifest_exc.value.error_count() == 1
+
+    @pytest.mark.parametrize(
+        "fixture_name",
+        [
+            "invalid_model_archive_url_without_member.json",
+            "invalid_model_archive_url_with_null_member.json",
+            "invalid_model_archive_member_without_url.json",
+            "invalid_model_archive_member_traversal.json",
+        ],
+    )
+    def test_v1_1_invalid_archive_fixtures_fail_both_schema_and_model_asset(
+        self, fixture_name: str
+    ) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        fixture = CONTRACTS_DIR / "release-manifest" / "examples" / fixture_name
+        assert fixture.is_file(), f"Missing v1.1.0 invalid fixture: {fixture_name}"
+        payload = _load_json(fixture)
+
+        errors = list(_schema_validator(schema).iter_errors(payload))
+        assert len(errors) == 1
+        with pytest.raises(ValidationError) as exc_info:
+            ModelAsset.model_validate(payload["models"][0])
+        assert exc_info.value.error_count() == 1
+
+    @pytest.mark.parametrize(
+        "bad_member",
+        [
+            "../escape.onnx",
+            "/etc/passwd",
+            "dir/../escape.onnx",
+            "dir/./file.onnx",
+            "dir//file.onnx",
+        ],
+    )
+    def test_model_asset_archive_member_rejects_traversal_and_absolute_paths(
+        self, bad_member: str
+    ) -> None:
+        schema = _load_json(CONTRACTS_DIR / "release-manifest" / "schema.json")
+        base = _load_json(
+            CONTRACTS_DIR / "release-manifest" / "examples" / "valid_aarch64_release.json"
+        )
+        model_entry = {
+            "id": "birdnet-bad-member",
+            "path": "birdnet/model.onnx",
+            "source_url": "https://example.invalid/archive.zip",
+            "size_bytes": 128,
+            "sha256": "1" * 64,
+            "license": "Apache-2.0",
+            "archive_url": "https://example.invalid/archive.zip",
+            "archive_member": bad_member,
+        }
+        payload = {**base, "models": [model_entry]}
+        assert len(list(_schema_validator(schema).iter_errors(payload))) == 1
+        with pytest.raises(ValidationError) as exc_info:
+            ModelAsset.model_validate(model_entry)
+        assert exc_info.value.error_count() == 1
