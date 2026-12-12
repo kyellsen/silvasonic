@@ -1,9 +1,10 @@
-// The download of Discover's detections (`GET /detections/export`): a plain
-// link with the time range and the filters of the list, so the file holds the
-// detections the list shows, oldest first, whatever its order. At `all` it
-// asks for the animal species categories only, matching the list; sound classes
-// are exported under their own entry. The browser saves the file as it arrives;
-// the page holds none of it.
+// The download of detections (`GET /detections/export`): a plain link with the
+// same filter parameters as the host page's `GET /detections` list, so the file
+// holds the detections the list shows, oldest first, whatever its order. On
+// Discover at `all` it asks for the animal species categories only, matching
+// the list; sound classes are exported under their own entry. On a species or
+// recording page it carries that page's preset filter. The browser saves the
+// file as it arrives; the page holds none of it.
 import { API_BASE, type Schemas } from "#lib/api/client.ts";
 import type { paths } from "#lib/api/schema.d.ts";
 import type { TimeWindow } from "#lib/range/range.ts";
@@ -15,21 +16,16 @@ export type ExportFormat = (typeof EXPORT_FORMATS)[number];
 /** The query of `GET /detections/export`, as the contract types it. */
 export type ExportQuery = paths["/detections/export"]["get"]["parameters"]["query"];
 
-/**
- * The export's query for the list of `window` narrowed by `filters`, with
- * names in `lang`, the app's language: a link cannot set the
- * `Accept-Language` the client sends, and the browser's may differ.
- */
-export function exportQuery(
-  format: ExportFormat,
+/** Filter parameters shared by `GET /detections` and `GET /detections/export`. */
+export type ExportScope = Omit<ExportQuery, "format" | "lang">;
+
+/** Filter query of Discover's detection list for `window` and `filters`. */
+export function discoverListFilter(
   filters: Filters,
   window: TimeWindow,
-  lang: string,
   categories?: readonly Schemas["CategoryStats"][],
-): ExportQuery {
+): ExportScope {
   return {
-    format,
-    lang,
     from: window.from.toISOString(),
     to: window.to.toISOString(),
     category: speciesCategories(filters.group, categories),
@@ -38,6 +34,53 @@ export function exportQuery(
     min_confidence: filters.confidence ?? undefined,
     review_state: reviewStateParam(filters.review),
   };
+}
+
+/** Filter query of a species page's detection list for `speciesId` in `window`. */
+export function speciesListFilter(speciesId: string, window: TimeWindow): ExportScope {
+  return {
+    from: window.from.toISOString(),
+    to: window.to.toISOString(),
+    species_id: [speciesId],
+  };
+}
+
+/** Filter query of a recording page's detection list for `recordingId`. */
+export function recordingListFilter(recordingId: string): ExportScope {
+  return {
+    recording_id: recordingId,
+  };
+}
+
+/**
+ * The export's query for any page's detection list `scope`, with names in
+ * `lang`, the app's language: a link cannot set the `Accept-Language` the
+ * client sends, and the browser's may differ.
+ */
+export function exportQueryFor(
+  format: ExportFormat,
+  scope: ExportScope,
+  lang: string,
+): ExportQuery {
+  return {
+    format,
+    lang,
+    ...scope,
+  };
+}
+
+/**
+ * The export's query for Discover's list of `window` narrowed by `filters`,
+ * with names in `lang`.
+ */
+export function exportQuery(
+  format: ExportFormat,
+  filters: Filters,
+  window: TimeWindow,
+  lang: string,
+  categories?: readonly Schemas["CategoryStats"][],
+): ExportQuery {
+  return exportQueryFor(format, discoverListFilter(filters, window, categories), lang);
 }
 
 /**
