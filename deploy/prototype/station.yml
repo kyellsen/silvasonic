@@ -1773,6 +1773,86 @@
             (silvasonic_network_helper_unit_removed is changed)
             or (silvasonic_network_helper_dropin_removed is changed)
 
+    # C4: clean up leftover network-helper paths under /run/silvasonic once the
+    # helper uses /run/silvasonic-network-helper or is disabled. Only these two
+    # exact paths are inspected, and only a root-owned directory or socket is
+    # ever removed.
+    - name: Clean up leftover network-helper paths under /run/silvasonic
+      when: >-
+        (not (silvasonic_network_helper | bool))
+        or (silvasonic_has_native_recorder | default(true) | bool)
+      tags: [network-helper, wifi]
+      block:
+        - name: Check for leftover /run/silvasonic/network-helper directory
+          ansible.builtin.stat:
+            path: /run/silvasonic/network-helper
+            follow: false
+          register: silvasonic_legacy_network_helper_dir
+
+        - name: Check for leftover /run/silvasonic/network-helper.sock socket
+          ansible.builtin.stat:
+            path: /run/silvasonic/network-helper.sock
+            follow: false
+          register: silvasonic_legacy_network_helper_sock
+
+        - name: Remove root-owned leftover network-helper paths under /run/silvasonic
+          become: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - -c
+              - |
+                import os, pathlib, stat, sys
+                root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("/")
+                changed = False
+                legacy_sock = root / "run/silvasonic/network-helper.sock"
+                try:
+                    st = os.lstat(legacy_sock)
+                except FileNotFoundError:
+                    st = None
+                if st is not None and stat.S_ISSOCK(st.st_mode) and st.st_uid == 0:
+                    os.unlink(legacy_sock)
+                    changed = True
+                legacy_dir = root / "run/silvasonic/network-helper"
+                try:
+                    dst = os.lstat(legacy_dir)
+                except FileNotFoundError:
+                    dst = None
+                if dst is not None and stat.S_ISDIR(dst.st_mode) and dst.st_uid == 0:
+                    dfd = os.open(legacy_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        try:
+                            inner_st = os.lstat("network-helper.sock", dir_fd=dfd)
+                        except FileNotFoundError:
+                            inner_st = None
+                        if inner_st is not None and stat.S_ISSOCK(inner_st.st_mode) and inner_st.st_uid == 0:
+                            os.unlink("network-helper.sock", dir_fd=dfd)
+                            changed = True
+                    finally:
+                        os.close(dfd)
+                    try:
+                        os.rmdir(legacy_dir)
+                        changed = True
+                    except OSError:
+                        pass
+                print("changed" if changed else "unchanged")
+          register: silvasonic_legacy_network_helper_cleanup
+          when: >-
+            (silvasonic_legacy_network_helper_dir.stat.exists
+             and silvasonic_legacy_network_helper_dir.stat.isdir
+             and not (silvasonic_legacy_network_helper_dir.stat.islnk | default(false))
+             and (silvasonic_legacy_network_helper_dir.stat.uid | default(-1)) == 0)
+            or (silvasonic_legacy_network_helper_sock.stat.exists
+                and silvasonic_legacy_network_helper_sock.stat.issock
+                and not (silvasonic_legacy_network_helper_sock.stat.islnk | default(false))
+                and (silvasonic_legacy_network_helper_sock.stat.uid | default(-1)) == 0)
+          changed_when: >-
+            (silvasonic_legacy_network_helper_cleanup.rc == 0)
+            and ((silvasonic_legacy_network_helper_cleanup.stdout | trim) == 'changed')
+
     # Stopping an older unit that still declared RuntimeDirectory=silvasonic
     # deletes /run/silvasonic after install.py created it. Re-apply the native
     # tmpfiles entry before starting the stack whenever the shared runtime

@@ -244,7 +244,7 @@ class TestNetworkHelperSystemdUnit:
         assert "RuntimeDirectoryPreserve" not in service
         assert (
             env["SILVASONIC_NETWORK_HELPER_SOCKET"]
-            == "/run/silvasonic/network-helper/network-helper.sock"
+            == "/run/silvasonic-network-helper/network-helper.sock"
         )
         assert env["SILVASONIC_NETWORK_HELPER_SOCKET_MODE"] == "0660"
 
@@ -275,6 +275,13 @@ class TestNetworkHelperSystemdUnit:
             str(v).startswith("${SILVASONIC_RUNTIME_PATH}:/run/silvasonic:")
             for v in api_service.get("volumes", [])
         )
+        assert any(
+            str(v).startswith(
+                "${SILVASONIC_NETWORK_HELPER_DIR:-/run/silvasonic-network-helper}"
+                ":/run/silvasonic-network-helper:"
+            )
+            for v in api_service.get("volumes", [])
+        )
 
     def test_tmpfiles_owns_runtime_root_and_root_owned_helper_subdir(
         self, monkeypatch: pytest.MonkeyPatch
@@ -285,7 +292,8 @@ class TestNetworkHelperSystemdUnit:
             if line.strip() and not line.strip().startswith("#")
         ]
         assert "d /run/silvasonic 0755 silvasonic silvasonic -" in lines
-        assert "d /run/silvasonic/network-helper 0750 root silvasonic -" in lines
+        assert "d /run/silvasonic-network-helper 0750 root silvasonic -" in lines
+        assert not any("/run/silvasonic/network-helper" in line for line in lines)
 
         spec = importlib.util.spec_from_file_location("silvasonic_install_r8", _INSTALLER_PATH)
         assert spec is not None and spec.loader is not None
@@ -307,16 +315,16 @@ class TestNetworkHelperSystemdUnit:
             if line.strip() and not line.strip().startswith("#")
         ]
         assert "d /run/silvasonic 0755 station station -" in rendered_lines
-        assert "d /run/silvasonic/network-helper 0750 root station -" in rendered_lines
+        assert "d /run/silvasonic-network-helper 0750 root station -" in rendered_lines
 
         # Simulate root-daemon socket parent hardening against the tmpfiles layout:
         # /run/silvasonic belongs to station (uid 1000, 0755), while
-        # /run/silvasonic/network-helper belongs to root (uid 0, 0750).
+        # /run/silvasonic-network-helper is a top-level root-owned dir (uid 0, 0750).
         fake_stats = {
             Path("/run/silvasonic"): os.stat_result(
                 (stat.S_IFDIR | 0o755, 0, 0, 2, 1000, 1000, 0, 0, 0, 0)
             ),
-            Path("/run/silvasonic/network-helper"): os.stat_result(
+            Path("/run/silvasonic-network-helper"): os.stat_result(
                 (stat.S_IFDIR | 0o750, 0, 0, 2, 0, 1000, 0, 0, 0, 0)
             ),
         }
@@ -330,8 +338,8 @@ class TestNetworkHelperSystemdUnit:
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(os, "lstat", _fake_lstat)
 
-        # Helper subdir succeeds as root; bare /run/silvasonic is refused because station owns it.
-        _validate_socket_parent(Path("/run/silvasonic/network-helper/network-helper.sock"))
+        # Top-level helper dir succeeds as root; station-owned /run/silvasonic is refused.
+        _validate_socket_parent(Path("/run/silvasonic-network-helper/network-helper.sock"))
         with pytest.raises(SocketParentError, match="non-root-owned"):
             _validate_socket_parent(Path("/run/silvasonic/network-helper.sock"))
 
@@ -376,7 +384,7 @@ class TestNetworkHelperSystemdUnit:
         # Shipped unit: stops cleanly without deleting /run/silvasonic or Recorder status files.
         run_root = tmp_path / "run"
         runtime_root = run_root / "silvasonic"
-        helper_dir = runtime_root / "network-helper"
+        helper_dir = run_root / "silvasonic-network-helper"
         recorder_dir = runtime_root / "0869-0389-00000000CAFE"
         helper_dir.mkdir(parents=True)
         recorder_dir.mkdir(parents=True)
@@ -730,3 +738,81 @@ class TestStationPlaybookNetworkHelper:
         assert nh_indices
         assert min(nh_indices) > setup_idx
         assert max(nh_indices) < start_idx
+
+    def test_c4_leftover_cleanup_removes_only_root_owned_legacy_paths(
+        self, tmp_path: Path
+    ) -> None:
+        """C4: leftover cleanup removes only root-owned legacy dir/socket, never symlinks or user files."""
+        import socket as socket_mod
+
+        tasks = [item.task for item in _network_helper_tasks(_station_effective_tasks())]
+        cleanup_task = next(
+            t
+            for t in tasks
+            if t.get("name")
+            == "Remove root-owned leftover network-helper paths under /run/silvasonic"
+        )
+        assert cleanup_task.get("become") is True
+        argv = cleanup_task["ansible.builtin.command"]["argv"]
+        assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
+        script = argv[3]
+
+        # 1. Symlinks and non-root-owned entries are untouched (when uid != 0 on disk).
+        root_user = tmp_path / "user_owned"
+        rt_user = root_user / "run" / "silvasonic"
+        (rt_user / "network-helper").mkdir(parents=True)
+        outside = tmp_path / "outside_dir"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        (rt_user / "network-helper.sock").symlink_to(outside / "keep.txt")
+
+        res_user = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(root_user)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_user.stdout.strip() == "unchanged"
+        assert (rt_user / "network-helper").is_dir()
+        assert (rt_user / "network-helper.sock").is_symlink()
+        assert (outside / "keep.txt").is_file()
+
+        # 2. Root-owned legacy directory (with inner socket) and root-owned legacy socket are removed;
+        # sibling Recorder status directory stays intact.
+        root_legacy = tmp_path / "root_owned"
+        rt_legacy = root_legacy / "run" / "silvasonic"
+        legacy_dir = rt_legacy / "network-helper"
+        legacy_dir.mkdir(parents=True)
+        rec_dir = rt_legacy / "0869-0389-00000000CAFE"
+        rec_dir.mkdir(parents=True)
+        (rec_dir / "status.json").write_text("{}", encoding="utf-8")
+
+        s1 = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        s2 = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        saved_cwd = os.getcwd()
+        try:
+            os.chdir(rt_legacy)
+            s1.bind("network-helper.sock")
+            os.chdir(legacy_dir)
+            s2.bind("network-helper.sock")
+            os.chdir(saved_cwd)
+            # Simulate root ownership (uid == 0) in unprivileged unit test.
+            sim_script = (
+                script.replace("st.st_uid == 0", f"st.st_uid == {os.getuid()}")
+                .replace("dst.st_uid == 0", f"dst.st_uid == {os.getuid()}")
+                .replace("inner_st.st_uid == 0", f"inner_st.st_uid == {os.getuid()}")
+            )
+            res_root = subprocess.run(
+                [sys.executable, "-I", "-c", sim_script, str(root_legacy)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert res_root.stdout.strip() == "changed"
+            assert not legacy_dir.exists()
+            assert not (rt_legacy / "network-helper.sock").exists()
+            assert (rec_dir / "status.json").is_file()
+        finally:
+            os.chdir(saved_cwd)
+            s1.close()
+            s2.close()

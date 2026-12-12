@@ -802,7 +802,7 @@ class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
         assert non_comment[0][:5] == ["d", runtime_dir, "0755", "station", "station"]
         assert non_comment[1][:5] == [
             "d",
-            f"{runtime_dir}/network-helper",
+            "/run/silvasonic-network-helper",
             "0750",
             "root",
             "station",
