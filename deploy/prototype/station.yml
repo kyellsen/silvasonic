@@ -961,14 +961,15 @@
               - /usr/bin/python3
               - -c
               - |
-                import json, os, pathlib, subprocess, sys
+                import importlib.util, json, os, pathlib, stat, subprocess, sys
                 release_id, expected_commit, expected_arch, exp_data, exp_runtime = sys.argv[1:6]
+                root = pathlib.Path(sys.argv[6]) if len(sys.argv) > 6 else pathlib.Path("/")
                 def _norm(p):
                     return "/" + "/".join(part for part in p.strip().split("/") if part)
                 exp_data = _norm(exp_data)
                 exp_runtime = _norm(exp_runtime)
                 out = {"converged": False, "env_mismatch": None}
-                env_path = pathlib.Path("/etc/silvasonic/station.env")
+                env_path = root / "etc/silvasonic/station.env"
                 if env_path.is_file():
                     parsed = {}
                     for raw in env_path.read_text(encoding="utf-8").splitlines():
@@ -990,11 +991,12 @@
                 else:
                     print(json.dumps(out))
                     sys.exit(0)
-                cur_link = pathlib.Path("/opt/silvasonic/current")
+                cur_link = root / "opt/silvasonic/current"
                 if not cur_link.is_symlink() or pathlib.Path(os.readlink(cur_link)).name != release_id:
                     print(json.dumps(out))
                     sys.exit(0)
-                mf_path = pathlib.Path("/opt/silvasonic/releases") / release_id / "manifest.json"
+                release_dir = root / "opt/silvasonic/releases" / release_id
+                mf_path = release_dir / "manifest.json"
                 if not mf_path.is_file():
                     print(json.dumps(out))
                     sys.exit(0)
@@ -1006,7 +1008,7 @@
                 if mf.get("commit") != expected_commit or mf.get("target_arch") != expected_arch:
                     print(json.dumps(out))
                     sys.exit(0)
-                state_path = pathlib.Path("/opt/silvasonic/managed-host-files.json")
+                state_path = root / "opt/silvasonic/managed-host-files.json"
                 if not state_path.is_file():
                     print(json.dumps(out))
                     sys.exit(0)
@@ -1019,19 +1021,52 @@
                     print(json.dumps(out))
                     sys.exit(0)
                 files = managed.get("files")
-                if not isinstance(files, list) or not files:
+                if not isinstance(files, list) or not files or not all(isinstance(rel, str) for rel in files):
                     print(json.dumps(out))
                     sys.exit(0)
-                for rel in files:
-                    if not isinstance(rel, str) or not (pathlib.Path("/") / rel).is_file():
+                installer = release_dir / "deploy" / "native" / "install.py"
+                try:
+                    inst_st = os.lstat(installer)
+                except OSError:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                if not stat.S_ISREG(inst_st.st_mode):
+                    print(json.dumps(out))
+                    sys.exit(0)
+                if os.geteuid() == 0 and (inst_st.st_uid != 0 or (inst_st.st_mode & 0o022) != 0):
+                    print(json.dumps(out))
+                    sys.exit(0)
+                try:
+                    spec = importlib.util.spec_from_file_location("silvasonic_native_install_check", installer)
+                    if spec is None or spec.loader is None:
+                        raise RuntimeError("cannot load installer")
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    spec.loader.exec_module(mod)
+                    env_obj = mod.read_station_env(root)
+                    owner_obj = mod.resolve_data_root_owner(root, env_obj.data_root)
+                    desired = mod._desired_host_files(release_dir, env_obj, owner_obj)
+                except Exception:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                if set(files) != set(desired):
+                    print(json.dumps(out))
+                    sys.exit(0)
+                for rel, expected_bytes in desired.items():
+                    dest = root / rel
+                    try:
+                        dst_st = os.lstat(dest)
+                        if not stat.S_ISREG(dst_st.st_mode) or (dst_st.st_mode & 0o777) != 0o644:
+                            print(json.dumps(out))
+                            sys.exit(0)
+                        if dest.read_bytes() != expected_bytes:
+                            print(json.dumps(out))
+                            sys.exit(0)
+                    except OSError:
                         print(json.dumps(out))
                         sys.exit(0)
-                installer = cur_link / "deploy" / "native" / "install.py"
-                if not installer.is_file():
-                    print(json.dumps(out))
-                    sys.exit(0)
                 proc = subprocess.run(
-                    ["/usr/bin/python3", "-I", str(installer), "status"],
+                    ["/usr/bin/python3", "-I", str(installer), "--root", str(root), "status"],
                     capture_output=True, text=True, check=False,
                 )
                 if proc.returncode != 0:
