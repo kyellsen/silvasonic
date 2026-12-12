@@ -5688,6 +5688,167 @@ class TestStage2RollbackAndDataMonotonicity:
         assert "silvasonic.target" in out_d.get("rollback_error", ""), out_d
         assert _read_db_summary(db_d)[0] == 1
 
+    def test_rv4_l2_db_restore_preserves_original_group_and_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """RV4 L2: non-destructive DB restore preserves original st_gid and file mode."""
+        inst = _load_module("silvasonic_install_rv4_l2", _INSTALL_SCRIPT)
+
+        # Case A: End-to-end rollback preserves mode 0o660 (and real supplementary gid if present).
+        ca = tmp_path / "e2e"
+        ca.mkdir()
+        root, data_dir = _setup_station_root(ca)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="l2-gid")
+        bin_dir, _, _ = _install_fake_tools(ca, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb1, _ = _build_stage2_tarball(
+            ca,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb1)]
+            )[0]
+            == 0
+        )
+        tb2, _ = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb2)])[0] == 0
+
+        os.chmod(db_path, 0o660)
+        alt_gids = [g for g in os.getgroups() if g != os.getegid() and g != 65534]
+        if alt_gids:
+            os.chown(db_path, -1, alt_gids[0])
+        orig_st = db_path.stat()
+
+        code_rb, out_rb = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--restore-database"]
+        )
+        assert code_rb == 0, out_rb
+        restored_st = db_path.stat()
+        assert (restored_st.st_mode & 0o777) == 0o660, oct(restored_st.st_mode & 0o777)
+        assert restored_st.st_gid == orig_st.st_gid
+
+        # Case B: Deterministic spy verifying _DB_RESTORE_HELPER calls os.fchown(fd, -1, orig_gid)
+        # before os.fchmod(fd, orig_mode) and os.replace even when sandbox has 1 real group.
+        cb = tmp_path / "helper_spy"
+        cb.mkdir()
+        db_b = cb / "silvasonic.db"
+        bk_b = cb / "silvasonic.db.pre-migration-20261212T000000Z"
+        _create_station_sqlite_db(db_b, schema_version=2, station_name="spy-v2")
+        _create_station_sqlite_db(bk_b, schema_version=1, station_name="spy-v1")
+        os.chmod(db_b, 0o660)
+        target_gid = os.getegid() + 77
+        spy_driver = (
+            "import io, json, os, sys\n"
+            f"target_gid = {target_gid}\n"
+            "events = []\n"
+            "orig_lstat = os.lstat\n"
+            "orig_fchown = os.fchown\n"
+            "orig_fchmod = os.fchmod\n"
+            "orig_replace = os.replace\n"
+            "class _FakeStat:\n"
+            "    def __init__(self, st, gid):\n"
+            "        self._st = st\n"
+            "        self.st_gid = gid\n"
+            "    def __getattr__(self, name):\n"
+            "        return getattr(self._st, name)\n"
+            "def _spy_lstat(path, *a, **kw):\n"
+            "    st = orig_lstat(path, *a, **kw)\n"
+            "    if path == 'silvasonic.db':\n"
+            "        return _FakeStat(st, target_gid)\n"
+            "    return st\n"
+            "def _spy_fchown(fd, uid, gid):\n"
+            "    events.append(('fchown', uid, gid))\n"
+            "def _spy_fchmod(fd, mode):\n"
+            "    events.append(('fchmod', mode))\n"
+            "    return orig_fchmod(fd, mode)\n"
+            "def _spy_replace(src, dst, *a, **kw):\n"
+            "    events.append(('replace', src, dst))\n"
+            "    return orig_replace(src, dst, *a, **kw)\n"
+            "os.lstat = _spy_lstat\n"
+            "os.fchown = _spy_fchown\n"
+            "os.fchmod = _spy_fchmod\n"
+            "os.replace = _spy_replace\n"
+            "sys.stdin = io.StringIO(json.dumps({\n"
+            f"    'db_dir': {str(cb)!r},\n"
+            "    'db_name': 'silvasonic.db',\n"
+            f"    'backup_name': {bk_b.name!r},\n"
+            "}))\n"
+            "buf = io.StringIO()\n"
+            "orig_stdout = sys.stdout\n"
+            "sys.stdout = buf\n"
+            f"exec({inst._DB_RESTORE_HELPER!r}, {{'__name__': '__main__'}})\n"
+            "sys.stdout = orig_stdout\n"
+            "print(json.dumps({'out': json.loads(buf.getvalue()), 'events': events}))\n"
+        )
+        proc_spy = subprocess.run(
+            [sys.executable, "-c", spy_driver],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_spy.returncode == 0, proc_spy.stderr
+        spy_res = json.loads(proc_spy.stdout)
+        ev = spy_res["events"]
+        assert ["fchown", -1, target_gid] in ev, ev
+        assert ["fchmod", 0o660] in ev, ev
+        fchown_idx = ev.index(["fchown", -1, target_gid])
+        fchmod_idx = ev.index(["fchmod", 0o660])
+        replace_idx = next(i for i, e in enumerate(ev) if e[0] == "replace")
+        assert fchown_idx < fchmod_idx < replace_idx, ev
+
+        # Case C: Root fallback restores target_gid if runuser helper hit PermissionError.
+        cc = tmp_path / "root_fallback"
+        cc.mkdir()
+        db_c = cc / "silvasonic.db"
+        bk_c = cc / "silvasonic.db.pre-migration-20261212T000001Z"
+        _create_station_sqlite_db(db_c, schema_version=1, station_name="root-fb")
+        fake_owner = inst.OwnerInfo(
+            user="station", uid=os.geteuid(), group="station", gid=os.getegid()
+        )
+        root_fchown_calls: list[tuple[int, int]] = []
+
+        def _fake_run_tool(*_args: Any, **_kwargs: Any) -> Any:
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "set_aside_path": str(cc / "silvasonic.db.rollback-20261212T000002Z"),
+                        "set_aside_wal_path": None,
+                        "set_aside_shm_path": None,
+                        "restored_from": str(bk_c),
+                        "orig_gid": target_gid,
+                        "orig_mode": 0o660,
+                        "group_preserved": False,
+                    }
+                ),
+                stderr="",
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(inst, "_run_tool", _fake_run_tool)
+            mp.setattr(inst.os, "geteuid", lambda: 0)
+            mp.setattr(
+                inst.os, "fchown", lambda _fd, uid, gid: root_fchown_calls.append((uid, gid))
+            )
+            inst._restore_db_from_backup_non_destructive(db_c, bk_c, fake_owner, actions=[])
+        assert root_fchown_calls == [(fake_owner.uid, target_gid)], root_fchown_calls
+        assert (db_c.stat().st_mode & 0o777) == 0o660
+
 
 @pytest.mark.unit
 class TestStage2UninstallAndStage1RollbackOwnership:
