@@ -103,7 +103,8 @@ def _jinja_env() -> jinja2.Environment:
     env.filters["bool"] = _ansible_bool
     env.filters["from_json"] = json.loads
     env.filters["from_yaml"] = yaml.safe_load
-    env.tests["match"] = lambda val, pat: bool(__import__("re").match(pat, str(val)))
+    env.filters["regex_replace"] = lambda val, pat, repl: re.sub(pat, repl, str(val))
+    env.tests["match"] = lambda val, pat: bool(re.match(pat, str(val)))
     return env
 
 
@@ -209,27 +210,22 @@ class TestR1NativeReleasePreflightAndInstall:
         record_idx, record_task = _find_top_task(
             tasks, "Record whether this ref installs the native Recorder"
         )
-        refuse_idx, refuse_task = _find_top_task(
-            tasks, "Refuse a native ref without silvasonic_release_tarball"
+        preflight_idx, preflight_block = _find_top_task(
+            tasks, "Verify the native release tarball on the control machine"
         )
-        verify_idx, verify_task = _find_top_task(
-            tasks,
+        refuse_task = _find_leaf_task(
+            [preflight_block], "Refuse a native ref without silvasonic_release_tarball"
+        )
+        verify_task = _find_leaf_task(
+            [preflight_block],
             "Verify the native release tarball on the control machine before changing the station",
         )
-        meta_idx, _ = _find_top_task(tasks, "Record verified native release metadata")
+        _find_leaf_task([preflight_block], "Record verified native release metadata")
         first_host_change_idx, _ = _find_top_task(
             tasks, "Install the packages the quick start asks for"
         )
 
-        assert (
-            resolve_idx
-            < detect_idx
-            < record_idx
-            < refuse_idx
-            < verify_idx
-            < meta_idx
-            < first_host_change_idx
-        )
+        assert resolve_idx < detect_idx < record_idx < preflight_idx < first_host_change_idx
         assert verify_task.get("delegate_to") == "localhost"
         assert verify_task.get("changed_when") is False
 
@@ -239,9 +235,7 @@ class TestR1NativeReleasePreflightAndInstall:
         assert _render_str(fact_expr, silvasonic_has_native_installer={"rc": 0}) == "True"
 
         for gated_name in (
-            "Refuse a native ref without silvasonic_release_tarball",
-            "Verify the native release tarball on the control machine before changing the station",
-            "Record verified native release metadata",
+            "Verify the native release tarball on the control machine",
             "Install the runtime packages the native Recorder and installer need",
             "Install or converge the native Recorder release while the old stack records",
             "Activate and prove native Recorder units for plugged USB microphones",
@@ -447,7 +441,7 @@ class TestR2RolloutOrderAndLegacyContainerCleanup:
     def test_rollout_order_protects_running_recording(self) -> None:
         tasks = _load_play()["tasks"]
         ordered_names = [
-            "Verify the native release tarball on the control machine before changing the station",
+            "Verify the native release tarball on the control machine",
             "Install the packages the quick start asks for",
             "Install or converge the native Recorder release while the old stack records",
             "Check whether the station has a database",
@@ -1112,9 +1106,36 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
             if name in mutation_names:
                 seen.add(name)
                 when = str(task.get("when", ""))
-                assert _eval_expr(when, silvasonic_native_state={"converged": True}) is False
-                assert _eval_expr(when, silvasonic_native_state={"converged": False}) is True
+                assert (
+                    _eval_expr(
+                        when,
+                        silvasonic_native_state={"converged": True},
+                        silvasonic_workspace_for_native={"stat": {"exists": False}},
+                    )
+                    is False
+                )
+                assert (
+                    _eval_expr(
+                        when,
+                        silvasonic_native_state={"converged": False},
+                        silvasonic_workspace_for_native={"stat": {"exists": False}},
+                    )
+                    is True
+                )
         assert seen == mutation_names
+
+        # C9: existing workspace is NOT touched or re-chmodded even when not converged.
+        ws_task = _find_leaf_task(
+            [block_task], "Ensure the station workspace exists for the native Recorder installer"
+        )
+        assert (
+            _eval_expr(
+                str(ws_task["when"]),
+                silvasonic_native_state={"converged": False},
+                silvasonic_workspace_for_native={"stat": {"exists": True}},
+            )
+            is False
+        )
 
     def test_convergence_check_script_handles_fresh_mismatch_upgrade_and_converged(
         self, tmp_path: Path
@@ -1509,6 +1530,51 @@ class TestR6NoSecretsInOutput:
         )
         assert "1" in rendered_check
         assert "PermissionError" in rendered_check
+
+    def test_c7_start_stack_masks_gateway_login_in_success_and_failure_output(self) -> None:
+        """C7: Start the stack sets no_log and masks Gateway login lines in every printed result."""
+        tasks = _load_play()["tasks"]
+        start_task = _find_leaf_task(tasks, "Start the stack")
+        fail_task = _find_leaf_task(
+            tasks, "Fail if starting the stack failed (with gateway login masked)"
+        )
+        report_task = _find_leaf_task(
+            tasks, "Report stack start output (with gateway login masked)"
+        )
+
+        assert start_task.get("no_log") is True
+        assert start_task.get("register") == "silvasonic_start"
+        assert start_task.get("failed_when") is False
+
+        secret_user = "benchadmin"
+        secret_pass = "InventedPass_9f8a7b6c"
+        sample_stdout = (
+            "Starting Silvasonic services...\n"
+            f"Gateway login: {secret_user} / {secret_pass}\n"
+            "All services healthy.\n"
+        )
+        sample_stderr = f"note: Gateway login: {secret_user} / {secret_pass}\ncontainer error: boom"
+
+        # 1. Success report masks the Gateway login line completely.
+        rendered_ok = _render_str(
+            str(report_task["ansible.builtin.debug"]["msg"]),
+            silvasonic_start={"rc": 0, "stdout": sample_stdout, "stderr": ""},
+        )
+        assert secret_pass not in rendered_ok
+        assert secret_user not in rendered_ok
+        assert "Gateway login: <hidden>" in rendered_ok
+        assert "All services healthy." in rendered_ok
+
+        # 2. Failure message stays diagnosable while masking Gateway login in both stdout and stderr.
+        rendered_fail = _render_str(
+            str(fail_task["ansible.builtin.fail"]["msg"]),
+            silvasonic_start={"rc": 1, "stdout": sample_stdout, "stderr": sample_stderr},
+        )
+        assert secret_pass not in rendered_fail
+        assert secret_user not in rendered_fail
+        assert "Gateway login: <hidden>" in rendered_fail
+        assert "container error: boom" in rendered_fail
+        assert "exit code 1" in rendered_fail
 
 
 @pytest.mark.unit

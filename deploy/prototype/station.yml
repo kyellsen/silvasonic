@@ -6,11 +6,17 @@
 #
 #   ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=884a607
 #
-# For native Recorder refs, the play proves every plugged USB capture
-# microphone reaches active + recording within silvasonic_recorder_proof_seconds
-# (default 120) before removing retired FFmpeg Recorder images. Pass
-# -e silvasonic_require_recording=false on a bench host to turn a recording
-# proof failure into a warning.
+# A native Recorder ref (any commit carrying deploy/native/install.py) requires
+# a release tarball built by a green push run on main (fetched with
+# `python3 scripts/fetch_release.py <commit> --arch arm64` and passed via
+# `-e silvasonic_release_tarball=...`). The play proves every plugged USB
+# capture microphone reaches active + recording within
+# silvasonic_recorder_proof_seconds (default 120) before removing retired
+# FFmpeg Recorder images; pass -e silvasonic_require_recording=false on a bench
+# host to turn a recording proof failure into a warning.
+#
+# Note: --check does not prove a cut-over (stack stop, legacy survivor
+# assertions, stack start, and the recording proof are skipped in check mode).
 #
 # The ref is pushed from this checkout straight to the station, so it does not
 # have to exist on GitHub. See README.md beside this file.
@@ -22,9 +28,10 @@
     # Any commit, branch or tag of the control checkout.
     silvasonic_ref: HEAD
     # Path on the control machine to the verified native Recorder release
-    # tarball (from `python3 scripts/fetch_release.py <commit> --arch arm64`).
-    # Required for every ref that carries deploy/native/install.py; intentionally
-    # omitted from play vars so inventory.yml or -e can supply it.
+    # tarball from a green push run on main (fetched via
+    # `python3 scripts/fetch_release.py <commit> --arch arm64`). Required for
+    # every ref that carries deploy/native/install.py; intentionally omitted
+    # from play vars so inventory.yml or -e can supply it.
     # Where station images come from: 'local' builds arm64 under QEMU on the
     # control machine and streams them via SSH; 'ghcr' pulls pre-built native
     # arm64 images directly on the station from GitHub Container Registry.
@@ -202,83 +209,83 @@
       ansible.builtin.set_fact:
         silvasonic_has_native_recorder: "{{ silvasonic_has_native_installer.rc == 0 }}"
 
-    - name: Refuse a native ref without silvasonic_release_tarball
-      ansible.builtin.assert:
-        that:
-          - silvasonic_release_tarball is defined
-          - silvasonic_release_tarball is string
-          - (silvasonic_release_tarball | trim | length) > 0
-        fail_msg: >-
-          Commit {{ silvasonic_commit[:12] }} ships deploy/native/install.py,
-          so silvasonic_release_tarball must name the verified release tarball
-          on the control machine. Fetch it first with:
-          python3 scripts/fetch_release.py {{ silvasonic_commit[:12] }} --arch arm64
+    - name: Verify the native release tarball on the control machine
       when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Refuse a native ref without silvasonic_release_tarball
+          ansible.builtin.assert:
+            that:
+              - silvasonic_release_tarball is defined
+              - silvasonic_release_tarball is string
+              - (silvasonic_release_tarball | trim | length) > 0
+            fail_msg: >-
+              Commit {{ silvasonic_commit[:12] }} ships deploy/native/install.py,
+              so silvasonic_release_tarball must name the verified release tarball
+              on the control machine. Fetch it first with:
+              python3 scripts/fetch_release.py {{ silvasonic_commit[:12] }} --arch arm64
 
-    - name: Verify the native release tarball on the control machine before changing the station
-      delegate_to: localhost
-      environment:
-        PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}"
-      ansible.builtin.command:
-        argv:
-          - python3
-          - -c
-          - |
-            import json, pathlib, sys
-            raw_path, checkout_str, expected_commit, station_arch = sys.argv[1:5]
-            checkout = pathlib.Path(checkout_str).resolve()
-            candidate = pathlib.Path(raw_path).expanduser()
-            if not candidate.is_file() and not candidate.is_absolute():
-                alt = checkout / candidate
-                if alt.is_file():
-                    candidate = alt
-            if not candidate.is_file():
-                sys.stderr.write(f"release tarball not found on control machine: {raw_path}\n")
-                sys.exit(1)
-            candidate = candidate.resolve()
-            sys.path.insert(0, str(checkout / "scripts"))
-            import fetch_release
-            expected_arch = fetch_release._TARGET_TO_ARCH.get(station_arch)
-            if expected_arch is None:
-                sys.stderr.write(f"unsupported station architecture: {station_arch!r}\n")
-                sys.exit(1)
-            try:
-                meta = fetch_release.verify_tarball_manifest(
-                    candidate,
-                    expected_commit=expected_commit,
-                    expected_arch=expected_arch,
-                )
-            except fetch_release.FetchReleaseError as exc:
-                sys.stderr.write(f"{exc}\n")
-                sys.exit(1)
-            if meta["target_arch"] != station_arch:
-                sys.stderr.write(
-                    f"tarball target_arch {meta['target_arch']!r} does not match station "
-                    f"{station_arch!r}\n"
-                )
-                sys.exit(1)
-            if meta["commit"] != expected_commit:
-                sys.stderr.write(
-                    f"tarball commit {meta['commit']} does not match played commit "
-                    f"{expected_commit}\n"
-                )
-                sys.exit(1)
-            meta["tarball_path"] = str(candidate)
-            meta["tarball_name"] = candidate.name
-            print(json.dumps(meta))
-          - "{{ silvasonic_release_tarball }}"
-          - "{{ silvasonic_control_checkout }}"
-          - "{{ silvasonic_commit }}"
-          - "{{ ansible_facts['architecture'] }}"
-      register: silvasonic_release_verify
-      when: silvasonic_has_native_recorder | bool
-      changed_when: false
-      check_mode: false
+        - name: Verify the native release tarball on the control machine before changing the station
+          delegate_to: localhost
+          environment:
+            PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}"
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import json, pathlib, sys
+                raw_path, checkout_str, expected_commit, station_arch = sys.argv[1:5]
+                checkout = pathlib.Path(checkout_str).resolve()
+                candidate = pathlib.Path(raw_path).expanduser()
+                if not candidate.is_file() and not candidate.is_absolute():
+                    alt = checkout / candidate
+                    if alt.is_file():
+                        candidate = alt
+                if not candidate.is_file():
+                    sys.stderr.write(f"release tarball not found on control machine: {raw_path}\n")
+                    sys.exit(1)
+                candidate = candidate.resolve()
+                sys.path.insert(0, str(checkout / "scripts"))
+                import fetch_release
+                expected_arch = fetch_release._TARGET_TO_ARCH.get(station_arch)
+                if expected_arch is None:
+                    sys.stderr.write(f"unsupported station architecture: {station_arch!r}\n")
+                    sys.exit(1)
+                try:
+                    meta = fetch_release.verify_tarball_manifest(
+                        candidate,
+                        expected_commit=expected_commit,
+                        expected_arch=expected_arch,
+                    )
+                except fetch_release.FetchReleaseError as exc:
+                    sys.stderr.write(f"{exc}\n")
+                    sys.exit(1)
+                if meta["target_arch"] != station_arch:
+                    sys.stderr.write(
+                        f"tarball target_arch {meta['target_arch']!r} does not match station "
+                        f"{station_arch!r}\n"
+                    )
+                    sys.exit(1)
+                if meta["commit"] != expected_commit:
+                    sys.stderr.write(
+                        f"tarball commit {meta['commit']} does not match played commit "
+                        f"{expected_commit}\n"
+                    )
+                    sys.exit(1)
+                meta["tarball_path"] = str(candidate)
+                meta["tarball_name"] = candidate.name
+                print(json.dumps(meta))
+              - "{{ silvasonic_release_tarball }}"
+              - "{{ silvasonic_control_checkout }}"
+              - "{{ silvasonic_commit }}"
+              - "{{ ansible_facts['architecture'] }}"
+          register: silvasonic_release_verify
+          changed_when: false
+          check_mode: false
 
-    - name: Record verified native release metadata
-      ansible.builtin.set_fact:
-        silvasonic_release_meta: "{{ silvasonic_release_verify.stdout | from_json }}"
-      when: silvasonic_has_native_recorder | bool
+        - name: Record verified native release metadata
+          ansible.builtin.set_fact:
+            silvasonic_release_meta: "{{ silvasonic_release_verify.stdout | from_json }}"
 
     # --- Host ---------------------------------------------------------------
 
@@ -1112,13 +1119,22 @@
 
         # On a brand-new station ~/silvasonic-data does not exist before
         # `just setup`, and install.py init-env refuses a missing or root-owned
-        # data root. Create it as the station user before calling init-env.
+        # data root. Create it as the station user ONLY when absent so an
+        # existing workspace's permissions are never altered.
+        - name: Check whether the station workspace already exists
+          ansible.builtin.stat:
+            path: "{{ silvasonic_workspace }}"
+          register: silvasonic_workspace_for_native
+          when: not (silvasonic_native_state.converged | bool)
+
         - name: Ensure the station workspace exists for the native Recorder installer
           ansible.builtin.file:
             path: "{{ silvasonic_workspace }}"
             state: directory
             mode: "0755"
-          when: not (silvasonic_native_state.converged | bool)
+          when: >-
+            (not (silvasonic_native_state.converged | bool))
+            and (not (silvasonic_workspace_for_native.stat.exists | default(false)))
 
         - name: Create the root-only staging directory for the native release
           become: true
@@ -1528,6 +1544,7 @@
               Old Controller container(s) remained running after stack stop and
               could recreate legacy FFmpeg Recorder containers:
               {{ silvasonic_old_controller_after_stop.stdout_lines | join(', ') }}
+          when: not ansible_check_mode
 
         - name: Find any remaining legacy FFmpeg Recorder containers
           ansible.builtin.command:
@@ -1603,6 +1620,7 @@
               Legacy FFmpeg Recorder container(s) survived removal and would
               hold the sound card:
               {{ silvasonic_legacy_recorders_after_rm.stdout_lines | join(', ') }}
+          when: not ansible_check_mode
 
     # R11 retired the development mock web-mock (2026-12-07); no ref after
     # v0.9.1 has it in compose.yml. The old ref's `just stop` takes its
@@ -1685,8 +1703,21 @@
       ansible.builtin.shell:
         cmd: umask 077 && just setup >> {{ silvasonic_home }}/silvasonic-setup.log 2>&1
         chdir: "{{ silvasonic_dir }}"
+      register: silvasonic_setup
       when: silvasonic_checkout is changed or not silvasonic_installed.stat.exists
       changed_when: true
+      failed_when: false
+
+    - name: Stop here if setup failed after the stack stopped
+      ansible.builtin.fail:
+        msg: >-
+          `just setup` failed (exit code {{ silvasonic_setup.rc }}; see
+          {{ silvasonic_home }}/silvasonic-setup.log). The station is not
+          recording right now. Fix the cause and run the same playbook command
+          again to continue from here.
+      when:
+        - silvasonic_setup is not skipped
+        - silvasonic_setup.rc != 0
 
     # --- Network helper -----------------------------------------------------
 
@@ -2135,12 +2166,44 @@
               Legacy FFmpeg Recorder container(s) present immediately before
               starting the new stack:
               {{ silvasonic_legacy_recorders_pre_start.stdout_lines | join(', ') }}
+          when: not ansible_check_mode
 
+    # scripts/start.py calls ensure_gateway_credentials(), which prints
+    # `Gateway login: <user> / <password>` when .env has no hash. Keep raw
+    # output out of Ansible logs with no_log and print filtered output below.
     - name: Start the stack
       ansible.builtin.command:
         cmd: just start
         chdir: "{{ silvasonic_dir }}"
+      register: silvasonic_start
+      no_log: true
       changed_when: true
+      failed_when: false
+
+    - name: Report stack start result (with gateway login masked)
+      when:
+        - not ansible_check_mode
+        - silvasonic_start is not skipped
+      block:
+        - name: Fail if starting the stack failed (with gateway login masked)
+          ansible.builtin.fail:
+            msg: >-
+              Starting the stack failed (exit code {{ silvasonic_start.rc }}).
+              Output:
+              {{ (silvasonic_start.stdout | default('') ~ '\n' ~ silvasonic_start.stderr | default(''))
+                 | regex_replace('(?m)Gateway login:[^\r\n]*', 'Gateway login: <hidden>')
+                 | trim }}
+          when: silvasonic_start.rc != 0
+
+        - name: Report stack start output (with gateway login masked)
+          ansible.builtin.debug:
+            msg: >-
+              {{ silvasonic_start.stdout | default('')
+                 | regex_replace('(?m)Gateway login:[^\r\n]*', 'Gateway login: <hidden>')
+                 | trim }}
+          when:
+            - silvasonic_start.rc == 0
+            - silvasonic_start.stdout | default('') | trim | length > 0
 
     # Nothing else starts the stack after a power cut: rootless Podman starts
     # no container at boot, whatever its restart policy. With lingering, the
