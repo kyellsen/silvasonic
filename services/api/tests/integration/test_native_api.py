@@ -13,7 +13,8 @@ Verifies:
    - ``READY=1`` arrives only after Uvicorn is serving on loopback,
    - ``GET /healthy``, ``GET /api/v1/station/metrics`` (contract loaded outside repo),
      and ``GET /api/v1/logs`` succeed immediately,
-   - ``SIGTERM`` sends ``STOPPING=1`` and exits ``0``,
+   - ``SIGTERM`` sends ``STOPPING=1`` and exits ``0`` or ``-SIGTERM``
+     (Uvicorn's ``capture_signals`` re-raises the caught signal after shutdown),
    - every line written to stdout/stderr is valid JSON with zero Redis warnings,
    - the fake ``journalctl`` child is cleanly reaped (no zombie).
 """
@@ -161,6 +162,8 @@ class TestRedisFreeLifespanAndSdNotify:
             """
 import json, signal, sys, time
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
 sys.stdout.write(json.dumps({
     "_SYSTEMD_UNIT": "silvasonic-api.service",
     "PRIORITY": "6",
@@ -251,6 +254,8 @@ class TestNativeApiSubprocess:
 import json, os, signal, sys, time
 from pathlib import Path
 
+if "--follow" not in sys.argv[1:]:
+    sys.exit(0)
 Path({str(journal_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 sys.stdout.write(json.dumps({{
@@ -355,3 +360,38 @@ while True:
         # 5. Fake journalctl child must be reaped (no zombie).
         journal_pid = int(journal_pid_file.read_text(encoding="utf-8").strip())
         _assert_pid_reaped(journal_pid)
+
+    def test_invalid_settings_in_prod_mode_emits_single_json_line_on_stderr(
+        self, tmp_path: Path
+    ) -> None:
+        """Subprocess with invalid settings and DEVELOPMENT_MODE=false logs 1 JSON line (L4)."""
+        secret_bad = "secret-invalid-proxy-token-99"
+        env = _subprocess_env(
+            {
+                "SILVASONIC_DEVELOPMENT_MODE": "false",
+                "SILVASONIC_API_TRUSTED_PROXIES": secret_bad,
+            }
+        )
+        result = subprocess.run(
+            [sys.executable, "-m", "silvasonic.api"],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=DEADLINE_S,
+            check=False,
+        )
+        assert result.returncode == 3
+        assert result.stdout == ""
+        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        assert len(lines) == 1, f"expected one JSON line on stderr, got: {result.stderr!r}"
+        record = json.loads(lines[0])
+        assert record["event"] == "api.invalid_configuration"
+        assert record["level"] == "error"
+        assert record["service"] == "api"
+        assert any(
+            err["field"] == "SILVASONIC_API_TRUSTED_PROXIES" and err["message"]
+            for err in record["errors"]
+        )
+        assert secret_bad not in result.stderr
+        assert "Traceback" not in result.stderr

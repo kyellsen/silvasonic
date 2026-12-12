@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import uvicorn
+import yaml
 from pydantic import ValidationError
 from silvasonic.api import __main__ as entry
 from silvasonic.api.app import create_app
@@ -94,6 +95,26 @@ class TestNativeApiSettings:
         assert Path("/mnt/ssd/storage") == explicit.API_STORAGE_PATH
         assert Path("/mnt/ssd/rec") == explicit.API_RECORDINGS_PATH
         assert Path("/mnt/ssd/analyzers") == explicit.API_ANALYZER_WORKSPACES_PATH
+
+    def test_compose_pins_analyzer_workspaces_path_over_host_data_root(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """compose.yml pins all three container data paths against a host DATA_ROOT (L6)."""
+        compose = yaml.safe_load((REPO_ROOT / "compose.yml").read_text(encoding="utf-8"))
+        api_env: dict[str, str] = compose["services"]["api"]["environment"]
+
+        assert api_env["SILVASONIC_API_RECORDINGS_PATH"] == "/data/recorder"
+        assert api_env["SILVASONIC_API_STORAGE_PATH"] == "/data/recorder"
+        assert api_env["SILVASONIC_API_ANALYZER_WORKSPACES_PATH"] == "/data"
+
+        monkeypatch.setenv("SILVASONIC_DATA_ROOT", "/var/lib/silvasonic")
+        for key, value in api_env.items():
+            monkeypatch.setenv(key, str(value))
+
+        settings = ApiSettings()
+        assert Path("/data/recorder") == settings.API_RECORDINGS_PATH
+        assert Path("/data/recorder") == settings.API_STORAGE_PATH
+        assert Path("/data") == settings.API_ANALYZER_WORKSPACES_PATH
 
     def test_log_source_and_journalctl_bin_validation(
         self, monkeypatch: pytest.MonkeyPatch
@@ -304,3 +325,61 @@ class TestUvicornNativeConfigAndSdNotify:
         with patch.object(uvicorn.Server, "startup", fake_failed_startup):
             await failed_server.startup()
         assert not_started_calls == []
+
+    @pytest.mark.parametrize(
+        ("env_updates", "expected_field", "secret_value"),
+        [
+            (
+                {"SILVASONIC_API_TRUSTED_PROXIES": "secret-not-an-ip-1234"},
+                "SILVASONIC_API_TRUSTED_PROXIES",
+                "secret-not-an-ip-1234",
+            ),
+            (
+                {"SILVASONIC_API_PORT": "secret-port-9999"},
+                "SILVASONIC_API_PORT",
+                "secret-port-9999",
+            ),
+            (
+                {"SILVASONIC_JOURNALCTL_BIN": "./secret-rel-bin"},
+                "SILVASONIC_JOURNALCTL_BIN",
+                "secret-rel-bin",
+            ),
+            (
+                {"SILVASONIC_LOG_SOURCE": "secret-log-backend"},
+                "SILVASONIC_LOG_SOURCE",
+                "secret-log-backend",
+            ),
+        ],
+    )
+    def test_settings_failure_in_prod_emits_single_json_line_without_values(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        env_updates: dict[str, str],
+        expected_field: str,
+        secret_value: str,
+    ) -> None:
+        """With DEVELOPMENT_MODE=false, invalid settings emit 1 JSON line with no values (L4)."""
+        monkeypatch.setenv("SILVASONIC_DEVELOPMENT_MODE", "false")
+        for key, value in env_updates.items():
+            monkeypatch.setenv(key, value)
+
+        with pytest.raises(SystemExit) as exited:
+            entry.main()
+        assert exited.value.code == entry.STARTUP_FAILURE == 3
+
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        lines = [line for line in captured.err.splitlines() if line.strip()]
+        assert len(lines) == 1, f"expected single JSON line on stderr, got: {captured.err!r}"
+        record = json.loads(lines[0])
+        assert record["event"] == "api.invalid_configuration"
+        assert record["level"] == "error"
+        assert record["service"] == "api"
+        assert record["logger"] == "silvasonic.api"
+        assert "timestamp" in record
+        errors = record["errors"]
+        assert isinstance(errors, list) and errors
+        assert any(err["field"] == expected_field and err["message"] for err in errors)
+        assert secret_value not in captured.err
+        assert "Traceback" not in captured.err
