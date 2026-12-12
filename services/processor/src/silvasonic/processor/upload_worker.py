@@ -292,7 +292,9 @@ class UploadWorker:
             pre_upload_size = 0
 
         try:
+            self.health.touch()
             result = await rclone.upload_file(flac_path, remote_path)
+            self.health.touch()
             self.stats.record_attempt(
                 result.success,
                 result.bytes_transferred,
@@ -386,6 +388,7 @@ class UploadWorker:
                 for item in pending:
                     if self._shutdown_event.is_set():
                         break
+                    self.health.touch()
 
                     item.station = station
                     choices = select_files(item, archive)
@@ -454,6 +457,7 @@ class UploadWorker:
             return
 
         while not self._shutdown_event.is_set():
+            self.health.touch()
             try:
                 station, settings, enabled = await self._fetch_config()
 

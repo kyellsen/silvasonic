@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from silvasonic.core.database.models.profiles import MicrophoneProfile
@@ -110,7 +110,7 @@ async def test_full_pipeline_mock_rclone(
         await session.commit()
         rec_id = rec.id
 
-    worker = UploadWorker(session_factory, AsyncMock(), dummy_recordings_dir)
+    worker = UploadWorker(session_factory, MagicMock(), dummy_recordings_dir)
 
     # 3. Patch I/O boundaries and Run Pipeline
     with (
@@ -187,7 +187,7 @@ async def test_pipeline_skips_already_uploaded(
         session.add(rec)
         await session.commit()
 
-    worker = UploadWorker(session_factory, AsyncMock(), dummy_recordings_dir)
+    worker = UploadWorker(session_factory, MagicMock(), dummy_recordings_dir)
 
     with (
         patch(
@@ -243,7 +243,7 @@ async def test_pipeline_handles_missing_file(
         session.add(rec)
         await session.commit()
 
-    worker = UploadWorker(session_factory, AsyncMock(), dummy_recordings_dir)
+    worker = UploadWorker(session_factory, MagicMock(), dummy_recordings_dir)
 
     with (
         patch(

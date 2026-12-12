@@ -615,6 +615,7 @@ def _filesystem_fallback_sync(
     reason: str,
     stop_below_percent: float | None,
     time_budget_s: float,
+    on_progress: Callable[[], None] | None = None,
 ) -> FallbackOutcome:
     """The Panic filesystem fallback, blocking; see :func:`filesystem_fallback`."""
     streams_of: dict[str, list[Path]] = {}
@@ -624,6 +625,8 @@ def _filesystem_fallback_sync(
         _finished_segment_files(recordings_dir, streams_of, totals),
         key=lambda f: f.mtime,
     )
+    if on_progress is not None:
+        on_progress()
     # One entry per segment, the oldest first by the older of its files
     segments: dict[tuple[str, str], None] = {}
     for f in files:
@@ -657,6 +660,8 @@ def _filesystem_fallback_sync(
     for first in range(0, len(order), batch_size):
         for workspace, stem in order[first : first + batch_size]:
             _unlink_segment(recordings_dir, streams_of.get(workspace, []), stem, outcome)
+        if on_progress is not None:
+            on_progress()
         if stop_below_percent is None:
             break  # one batch
         measured = used_percent(shutil.disk_usage(recordings_dir))
@@ -682,6 +687,7 @@ async def filesystem_fallback(
     reason: str = FALLBACK_DB_UNAVAILABLE,
     stop_below_percent: float | None = None,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> FallbackOutcome:
     """Blind cleanup by mtime, past the database.
 
@@ -713,6 +719,7 @@ async def filesystem_fallback(
         reason: Why the fallback runs, logged when nothing can be deleted.
         stop_below_percent: Disk usage to delete down to; ``None`` deletes one batch.
         time_budget_s: Longest the deleting may take after the first batch.
+        on_progress: Optional callback invoked after the walk and each batch.
     """
     return await asyncio.to_thread(
         _filesystem_fallback_sync,
@@ -721,6 +728,7 @@ async def filesystem_fallback(
         reason=reason,
         stop_below_percent=stop_below_percent,
         time_budget_s=time_budget_s,
+        on_progress=on_progress,
     )
 
 
@@ -743,7 +751,12 @@ def _rows_without_files(
     ]
 
 
-async def book_fallback_deletions(recordings_dir: Path, paths: Sequence[str]) -> int:
+async def book_fallback_deletions(
+    recordings_dir: Path,
+    paths: Sequence[str],
+    *,
+    on_progress: Callable[[], None] | None = None,
+) -> int:
     """Book the recordings whose files the filesystem fallback removed.
 
     A deleted file may have a row: the Indexer booked it after the empty
@@ -774,6 +787,8 @@ async def book_fallback_deletions(recordings_dir: Path, paths: Sequence[str]) ->
     ).bindparams(bindparam("paths", expanding=True))
     async with get_session() as session:
         for first in range(0, len(paths), _BOOKING_CHUNK):
+            if on_progress is not None:
+                on_progress()
             chunk = list(paths[first : first + _BOOKING_CHUNK])
             rows = [
                 (str(row[0]), row[1], row[2])
@@ -933,6 +948,7 @@ async def _delete_in_batches(
     cloud_sync_active: bool,
     analyzers: Sequence[str],
     time_budget_s: float,
+    on_progress: Callable[[], None] | None = None,
 ) -> None:
     """Delete batches of ``cleanup_batch_files`` recordings, oldest first.
 
@@ -956,6 +972,8 @@ async def _delete_in_batches(
     after: tuple[int, str] | None = None
 
     while True:
+        if on_progress is not None:
+            on_progress()
         limit = batch_size
         if result.mode == RetentionMode.HOUSEKEEPING:
             limit = batch_size - result.recordings_deleted
@@ -1020,6 +1038,7 @@ async def run_cleanup(
     stats: JanitorStats | None = None,
     *,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> JanitorResult:
     """Execute one Janitor cleanup cycle.
 
@@ -1045,6 +1064,7 @@ async def run_cleanup(
         disk_pct: Optional pre-evaluated disk usage percentage
         stats: Two-Phase Logging stats object.
         time_budget_s: Longest a Defensive or Panic cycle keeps deleting.
+        on_progress: Optional callback invoked on each retention batch.
 
     Returns:
         JanitorResult with mode, deletions, and error counts.
@@ -1089,6 +1109,7 @@ async def run_cleanup(
             cloud_sync_active=cloud_sync_active,
             analyzers=analyzers,
             time_budget_s=time_budget_s,
+            on_progress=on_progress,
         )
     except SQLAlchemyError as exc:
         await _rollback_quietly(session)
@@ -1158,6 +1179,7 @@ async def run_cleanup_safe(
     stats: JanitorStats | None = None,
     *,
     time_budget_s: float = CYCLE_TIME_BUDGET_S,
+    on_progress: Callable[[], None] | None = None,
 ) -> JanitorResult:
     """Top-level entry point with DB-failure protection.
 
@@ -1175,6 +1197,7 @@ async def run_cleanup_safe(
         stats: Two-Phase Logging stats object.
         time_budget_s: Longest a Defensive or Panic cycle keeps deleting; the
             filesystem fallback has a budget of its own of the same length.
+        on_progress: Optional callback invoked on each retention or fallback batch.
 
     Returns:
         JanitorResult.
@@ -1197,6 +1220,7 @@ async def run_cleanup_safe(
                 disk_pct=disk_pct,
                 stats=stats,
                 time_budget_s=time_budget_s,
+                on_progress=on_progress,
             )
     except Exception as exc:
         log.error(
@@ -1244,13 +1268,16 @@ async def run_cleanup_safe(
             reason=reason,
             stop_below_percent=settings.emergency_percent,
             time_budget_s=time_budget_s,
+            on_progress=on_progress,
         )
         result.recordings_deleted += outcome.segments
         result.bytes_freed += outcome.bytes_freed
         rows_booked: int | None = 0
         if outcome.deleted_paths:
             try:
-                rows_booked = await book_fallback_deletions(recordings_dir, outcome.deleted_paths)
+                rows_booked = await book_fallback_deletions(
+                    recordings_dir, outcome.deleted_paths, on_progress=on_progress
+                )
             except Exception as exc:
                 # The next Panic pass or the Reconciliation Audit books them
                 rows_booked = None

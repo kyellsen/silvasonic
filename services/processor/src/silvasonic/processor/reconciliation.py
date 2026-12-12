@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -107,6 +108,8 @@ def _find_missing(
 async def run_audit(
     session: AsyncSession,
     recordings_dir: Path,
+    *,
+    on_progress: Callable[[], None] | None = None,
 ) -> int:
     """Reconcile database state with filesystem.
 
@@ -118,6 +121,7 @@ async def run_audit(
     Args:
         session: Active async DB session.
         recordings_dir: Root of the Recorder workspace.
+        on_progress: Optional callback invoked after scanning and each update batch.
 
     Returns:
         Number of rows reconciled (marked as deleted).
@@ -135,6 +139,8 @@ async def run_audit(
     await session.rollback()
 
     missing = await asyncio.to_thread(_find_missing, recordings_dir, rows)
+    if on_progress is not None:
+        on_progress()
 
     if missing and len(missing) == len(rows) and len(rows) >= IMPLAUSIBLE_MIN_ROWS:
         log.error(
@@ -171,6 +177,8 @@ async def run_audit(
                 },
             )
             await session.commit()
+            if on_progress is not None:
+                on_progress()
 
     log.info(
         "reconciliation.completed",
