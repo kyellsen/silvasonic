@@ -823,7 +823,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
         msg = str(exc_info.value)
         assert "uncompiled_worker" in msg
         assert re.search(r"\bsynth_station\b", msg) is None
-        assert not (out_dir.exists() and list(out_dir.glob("*.tar.zst")))
+        assert not out_dir.exists() or list(out_dir.iterdir()) == []
 
     def test_refuses_stale_and_timestamp_pyc_in_unpacked_tarball(self, tmp_path: Path) -> None:
         fx = _make_stage2_fixture(tmp_path)
@@ -969,7 +969,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
         pkg.mkdir()
         (pkg / "__init__.py").write_text("from . import core\n", encoding="utf-8")
         (pkg / "core.py").write_text("READY = True\n", encoding="utf-8")
-        build_venv.compile_release_bytecode(fx["env_root"], workers=2)
+        build_venv.compile_release_bytecode(fx["env_root"], workers=1)
 
         # Now point pyvenv.cfg to the final station path (which does NOT exist on this host!).
         (venv_dir / "pyvenv.cfg").write_text(
@@ -1067,7 +1067,7 @@ class TestStage2MissingArtifactsAndValidation:
                 bytecode_required_modules=("synth_station", "synth_station.core"),
                 bytecode_python_executable=Path(sys.executable),
             )
-        assert not (out_dir.exists() and list(out_dir.glob("*.tar.zst")))
+        assert not out_dir.exists() or list(out_dir.iterdir()) == []
 
     def test_refuses_missing_profiles_python_venv_models_or_invalid_filename(
         self, tmp_path: Path
