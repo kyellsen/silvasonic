@@ -2,11 +2,40 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://silvasonic.de/contracts/release-manifest/v1.schema.json",
   "x-contract-name": "release-manifest",
-  "x-contract-version": "1.0.0",
+  "x-contract-version": "1.1.0",
   "x-source-model": "silvasonic.core.schemas.release.ReleaseManifest",
   "x-spec-doc": "docs/arch/contracts/release_manifest.md",
   "$defs": {
     "ModelAsset": {
+      "anyOf": [
+        {
+          "properties": {
+            "archive_url": {
+              "type": "null"
+            },
+            "archive_member": {
+              "type": "null"
+            },
+            "archive_sha256": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "archive_url": {
+              "type": "string"
+            },
+            "archive_member": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "archive_url",
+            "archive_member"
+          ]
+        }
+      ],
       "description": "A pinned ML model asset fetched into ``<data_root>/models/`` at install time.",
       "properties": {
         "id": {
@@ -25,16 +54,24 @@
           "type": "string"
         },
         "source_url": {
-          "description": "Pinned HTTPS URL fetched during station installation (printable ASCII without whitespace or newlines)",
+          "description": "Pinned HTTPS URL fetched during station installation (printable ASCII without whitespace or newlines; equals archive_url for archive-extracted assets)",
           "pattern": "^https://[!-~]+$",
           "title": "Source Url",
           "type": "string"
         },
         "size_bytes": {
-          "description": "Expected downloaded file size in bytes",
-          "minimum": 1,
-          "title": "Size Bytes",
-          "type": "integer"
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional expected file size in bytes (omitted or null when only sha256 is pinned)",
+          "title": "Size Bytes"
         },
         "sha256": {
           "description": "Expected SHA-256 hex digest (64 lowercase hex digits)",
@@ -47,13 +84,56 @@
           "minLength": 1,
           "title": "License",
           "type": "string"
+        },
+        "archive_url": {
+          "anyOf": [
+            {
+              "pattern": "^https://[!-~]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional HTTPS URL of the .zip/.whl archive containing this asset (must be set together with archive_member; source_url holds the same URL)",
+          "title": "Archive Url"
+        },
+        "archive_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional expected SHA-256 hex digest of the archive at archive_url (64 lowercase hex digits)",
+          "title": "Archive Sha256"
+        },
+        "archive_member": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)(?:/(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+))*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exact relative POSIX member path inside the archive at archive_url (must be set together with archive_url)",
+          "title": "Archive Member"
         }
       },
       "required": [
         "id",
         "path",
         "source_url",
-        "size_bytes",
         "sha256",
         "license"
       ],
