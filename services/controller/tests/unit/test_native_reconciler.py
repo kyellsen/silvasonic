@@ -244,6 +244,69 @@ class TestWorkerMarkerStore:
         assert result.failed == frozenset({"bats"})
         assert not (markers_dir / "birdnet.enabled").exists()
 
+    def test_sync_cleans_up_stale_tmp_files_from_power_loss(self, tmp_path: Path) -> None:
+        """L4: sync sweeps leftover .*.tmp regular files without touching markers or symlinks."""
+        from structlog.testing import capture_logs
+
+        markers_dir = tmp_path / "config" / "modules"
+        store = WorkerMarkerStore(markers_dir)
+        store.sync(["birdnet"])
+        birdnet_file = markers_dir / "birdnet.enabled"
+        before_ino = birdnet_file.stat().st_ino
+
+        stale_a = markers_dir / ".birdnet.crash1.tmp"
+        stale_b = markers_dir / ".bats.crash2.tmp"
+        stale_a.write_text("partial", encoding="utf-8")
+        stale_b.write_text("partial", encoding="utf-8")
+        keep_hidden = markers_dir / ".keep"
+        keep_hidden.write_text("keep", encoding="utf-8")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("do-not-touch", encoding="utf-8")
+        symlink_tmp = markers_dir / ".escape.tmp"
+        symlink_tmp.symlink_to(outside)
+
+        fsynced_dirs: list[Path] = []
+        with (
+            patch(
+                "silvasonic.controller.worker_markers._fsync_dir",
+                side_effect=lambda d: fsynced_dirs.append(d),
+            ),
+            capture_logs() as logs,
+        ):
+            result = store.sync(["birdnet"])
+
+        assert result.failed == frozenset()
+        assert not stale_a.exists()
+        assert not stale_b.exists()
+        assert birdnet_file.is_file()
+        assert birdnet_file.stat().st_ino == before_ino
+        assert keep_hidden.is_file()
+        assert symlink_tmp.is_symlink()
+        assert outside.read_text(encoding="utf-8") == "do-not-touch"
+        assert fsynced_dirs == [markers_dir]
+        removed_names = sorted(
+            e["name"] for e in logs if e["event"] == "worker_markers.stale_tmp_removed"
+        )
+        assert removed_names == [".bats.crash2.tmp", ".birdnet.crash1.tmp"]
+
+    def test_sync_preserve_workers_leaves_existing_marker_untouched(self, tmp_path: Path) -> None:
+        """L3: preserve_workers keeps a worker's existing marker untouched while syncing others."""
+        markers_dir = tmp_path / "config" / "modules"
+        store = WorkerMarkerStore(markers_dir)
+        store.sync(["birdnet", "bats"])
+        birdnet_file = markers_dir / "birdnet.enabled"
+        before_bytes = birdnet_file.read_bytes()
+        before_ino = birdnet_file.stat().st_ino
+
+        result = store.sync([], preserve_workers=["birdnet"])
+
+        assert result.removed == frozenset({"bats"})
+        assert result.unchanged == frozenset({"birdnet"})
+        assert birdnet_file.is_file()
+        assert birdnet_file.read_bytes() == before_bytes
+        assert birdnet_file.stat().st_ino == before_ino
+        assert not (markers_dir / "bats.enabled").exists()
+
 
 # ===================================================================
 # NativeReconciliationLoop (S8-4, R2)
