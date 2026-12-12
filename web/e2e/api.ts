@@ -147,6 +147,28 @@ export function categoryOf(speciesId: string): string | null {
  * page, so whatever is asked for after it is an empty last page.
  */
 function narrowed(path: string, url: URL, body: unknown): unknown {
+  if (path === "/alerts") {
+    const min = url.searchParams.get("min_severity");
+    if (!min) return body;
+    const rank: Record<string, number> = { critical: 0, warning: 1, info: 2 };
+    const floor = rank[min];
+    if (floor === undefined) return body;
+    const items = (body as Schemas["AlertPage"]).items.filter(
+      (item) => (rank[item.severity] ?? 3) <= floor,
+    );
+    return { items, next_cursor: null };
+  }
+  if (path === "/microphones") {
+    const connection = url.searchParams.get("connection_state");
+    const enrollment = url.searchParams.get("enrollment_state");
+    if (!connection && !enrollment) return body;
+    const items = (body as Schemas["MicrophonePage"]).items.filter(
+      (item) =>
+        (!connection || item.connection_state === connection) &&
+        (!enrollment || item.enrollment_state === enrollment),
+    );
+    return { items, next_cursor: null };
+  }
   if (path === "/stats/summary") {
     const categories = listOf(url, "category");
     if (!categories) return body;
@@ -171,14 +193,18 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
   }
   if (path === "/species") {
     const categories = listOf(url, "category");
+    const analyzers = listOf(url, "analyzer");
     const search = url.searchParams.get("q")?.toLowerCase() ?? null;
     const sort = url.searchParams.get("sort");
-    if (!categories && search === null && !sort && !url.searchParams.has("cursor")) return body;
+    if (!categories && !analyzers && search === null && !sort && !url.searchParams.has("cursor")) {
+      return body;
+    }
     if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
     const count = (item: Schemas["Species"]) => item.stats?.detection_count ?? 0;
     const items = (body as Schemas["SpeciesPage"]).items.filter(
       (item) =>
         (!categories || categories.includes(item.category)) &&
+        (!analyzers || (item.analyzers ?? []).some((a) => analyzers.includes(a))) &&
         (search === null ||
           item.common_name.toLowerCase().includes(search) ||
           item.scientific_name.toLowerCase().includes(search)),
@@ -205,6 +231,7 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
   if (url.searchParams.has("cursor")) return { items: [], next_cursor: null };
   const species = listOf(url, "species_id");
   const categories = listOf(url, "category");
+  const analyzers = listOf(url, "analyzer");
   const microphones = listOf(url, "microphone_id");
   const reviewStates = listOf(url, "review_state");
   const least = url.searchParams.get("min_confidence");
@@ -212,6 +239,7 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
   if (
     !species &&
     !categories &&
+    !analyzers &&
     !microphones &&
     !reviewStates &&
     least === null &&
@@ -223,6 +251,7 @@ function narrowed(path: string, url: URL, body: unknown): unknown {
     (item) =>
       (!species || species.includes(item.species_id)) &&
       (!categories || categories.includes(categoryOf(item.species_id) ?? "")) &&
+      (!analyzers || analyzers.includes(item.analyzer)) &&
       (!microphones || microphones.includes(item.microphone_id)) &&
       (!reviewStates || reviewStates.includes(item.review.state)) &&
       (least === null || item.confidence >= Number(least)),
@@ -246,8 +275,11 @@ async function answer(route: Route, also: Record<string, unknown>): Promise<void
       await route.fulfill({ status: 200, contentType: "image/png", body: Buffer.from(body) });
       return;
     }
+    if (path === "/microphones" || path === "/alerts") {
+      body = narrowed(path, url, body);
+    }
   } else if (path in FIXED) {
-    body = FIXED[path];
+    body = path === "/microphones" ? narrowed(path, url, FIXED[path]) : FIXED[path];
   } else if (path in RANGED) {
     const name = rangeOf(url);
     const hasRange = url.searchParams.has("from") || url.searchParams.has("to");

@@ -16,10 +16,22 @@ import { range } from "#lib/range/range.svelte.ts";
 import { speciesPath } from "#lib/shell/nav.ts";
 import { speciesDisplayName } from "#lib/species/name.ts";
 
-let { species }: { species: QueryState<Schemas["SpeciesPage"]> } = $props();
+let {
+  species,
+  analyzer = null,
+}: {
+  species: QueryState<Schemas["SpeciesPage"]>;
+  analyzer?: Schemas["Analyzer"] | null;
+} = $props();
 
 function count(entry: Schemas["Species"]): number {
   return entry.stats?.detection_count ?? 0;
+}
+
+function speciesHref(id: string): string {
+  const base = range.href(speciesPath(id));
+  if (!analyzer) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}analyzer=${encodeURIComponent(analyzer)}`;
 }
 </script>
 
@@ -47,7 +59,7 @@ function count(entry: Schemas["Species"]): number {
                 <div class="flex items-baseline justify-between gap-3">
                   <!-- The link covers the row, picture and bar included. -->
                   <a
-                    href={range.href(speciesPath(entry.id))}
+                    href={speciesHref(entry.id)}
                     class="min-w-0 truncate rounded-sm text-base outline-none group-hover:underline after:absolute after:inset-0 after:rounded-lg after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-ring"
                   >
                     <span class:italic={name.scientificOnly}>{name.primary}</span>

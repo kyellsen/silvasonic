@@ -22,11 +22,19 @@ import { beyondTop } from "./stats.ts";
 let {
   species,
   top,
+  analyzer = null,
 }: {
   species: QueryState<Schemas["SpeciesPage"]>;
   /** The most heard species, read beside this list. */
   top: QueryState<Schemas["SpeciesPage"]>;
+  analyzer?: Schemas["Analyzer"] | null;
 } = $props();
+
+function speciesHref(id: string): string {
+  const base = range.href(speciesPath(id));
+  if (!analyzer) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}analyzer=${encodeURIComponent(analyzer)}`;
+}
 
 // Waits for the most heard as well: shown before them, the list would shrink
 // a moment later.
@@ -48,7 +56,7 @@ let topItems = $derived(top.kind === "ok" ? top.data.items : []);
             {@const name = speciesDisplayName(entry)}
             <li>
               <a
-                href={range.href(speciesPath(entry.id))}
+                href={speciesHref(entry.id)}
                 class="flex min-h-11 items-center gap-3 rounded-md px-2 py-1.5 hover:bg-muted"
               >
                 <SpeciesPicture

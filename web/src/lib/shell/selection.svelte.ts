@@ -9,7 +9,7 @@ import { panels } from "./panels.svelte.ts";
 
 export type Selection =
   | { kind: "detection"; detection: Schemas["Detection"] }
-  | { kind: "microphone"; microphone: Schemas["Microphone"] }
+  | { kind: "microphone"; microphone: Schemas["Microphone"]; focusEdit?: number }
   | { kind: "recording"; recording: Schemas["Recording"] }
   /** One attempt to upload a recording. */
   | { kind: "upload"; upload: Schemas["Upload"] }
@@ -24,8 +24,8 @@ export type Selection =
       detectionCount: number;
       /** Distinct species; the heat map does not count them. */
       speciesCount: number | null;
-      /** What the counts cover, where the page narrows them (an animal group), worded. */
-      scope?: PeriodScope;
+      /** What the counts cover, where the page narrows them (group, analyzer), worded. */
+      scope?: PeriodScope | PeriodScope[];
     };
 
 /** What the counts of a period cover, as a row of the inspector. */
@@ -49,8 +49,12 @@ export function selectionKey(selection: Selection): string {
       return `component:${selection.component.id}`;
     case "coverage":
       return `coverage:${selection.cell.microphoneId}/${selection.cell.window.from.toISOString()}`;
-    case "period":
-      return `period:${selection.window.from.toISOString()}/${selection.window.to.toISOString()}|${selection.scope?.value ?? ""}`;
+    case "period": {
+      const scopes = Array.isArray(selection.scope)
+        ? selection.scope.map((item) => item.value).join("/")
+        : (selection.scope?.value ?? "");
+      return `period:${selection.window.from.toISOString()}/${selection.window.to.toISOString()}|${scopes}`;
+    }
   }
 }
 
@@ -68,6 +72,12 @@ class SelectionState {
       this.clear();
       return;
     }
+    this.current = selection;
+    panels.showInspector();
+  }
+
+  /** Selects a thing and ensures the inspector is open, without toggling off when already selected. */
+  open(selection: Selection): void {
     this.current = selection;
     panels.showInspector();
   }

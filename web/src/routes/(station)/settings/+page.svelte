@@ -1,13 +1,17 @@
 <script lang="ts">
 // Settings. Every setting has one home here (web_interface_shell.md §6).
-// This station comes first: its name, location and time zone, the one part
-// the app changes so far (lib/settings/StationPanel.svelte, PATCH /station).
+// This station comes first: its name, location and time zone
+// (lib/settings/StationPanel.svelte, PATCH /station with If-Match).
 // Language and appearance follow; the header of the wide shell only offers
-// shortcuts to them, and the phone shell has them here alone. The station's
-// own settings follow, read-only, section by section as
-// GET /settings sends them (lib/settings/fields.ts); changing them joins
-// once the API takes writes to them. The network has a page of its own
-// (/settings/network): NetworkManager keeps it, not GET /settings (ADR-0048).
+// shortcuts to them, and the phone shell has them here alone. The network has
+// a page of its own (/settings/network): NetworkManager keeps it, not
+// GET /settings (ADR-0048). The station's own settings follow section by
+// section (GET /settings, lib/settings/fields.ts): each writable section
+// (`recording`, `storage`, `sync`, `birdnet`, `bats`, lib/settings/section-form.ts)
+// can be edited inline via SettingsSectionForm (`PATCH /settings/{section}`)
+// when the user has admin access (`auth.can("admin")`), and is shown read-only
+// otherwise; invalid sections show their field problems and can be repaired
+// through the same form.
 import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";

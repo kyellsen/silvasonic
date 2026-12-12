@@ -127,6 +127,13 @@ describe("page-scoped export filter helpers", () => {
     });
     expect(params.has("category")).toBe(false);
     expect(params.has("review_state")).toBe(false);
+    expect(params.has("analyzer")).toBe(false);
+
+    const narrowed = speciesListFilter("pipistrellus-pipistrellus", WINDOW, "bats");
+    expect(narrowed.analyzer).toEqual(["bats"]);
+    expect(paramsOf(exportHref(exportQueryFor("csv", narrowed, "en"))).get("analyzer")).toBe(
+      "bats",
+    );
   });
 
   it("recordingListFilter sets only recording_id (omitting range, category, and review_state)", () => {
@@ -143,6 +150,13 @@ describe("page-scoped export filter helpers", () => {
     expect(params.has("to")).toBe(false);
     expect(params.has("category")).toBe(false);
     expect(params.has("review_state")).toBe(false);
+    expect(params.has("analyzer")).toBe(false);
+
+    const narrowed = speciesListFilter("pipistrellus-pipistrellus", WINDOW, "bats");
+    expect(narrowed.analyzer).toEqual(["bats"]);
+    expect(paramsOf(exportHref(exportQueryFor("csv", narrowed, "en"))).get("analyzer")).toBe(
+      "bats",
+    );
   });
 
   it("discoverListFilter feeds exportQuery without duplicating filter mapping", () => {

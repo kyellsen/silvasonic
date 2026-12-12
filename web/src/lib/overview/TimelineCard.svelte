@@ -27,7 +27,7 @@ let {
   /** Left out where the card shows one species: the coverage is the station's. */
   coverage?: QueryState<Schemas["RecordingCoverage"]>;
   /** What the counts cover, for the inspector, where the page narrows them. */
-  scope?: PeriodScope;
+  scope?: PeriodScope | PeriodScope[];
 } = $props();
 
 let bars = $derived<TimelineBar[]>(

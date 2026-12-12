@@ -197,7 +197,9 @@ function pick(detection: Schemas["Detection"]): void {
                 </p>
               {/if}
             </div>
-            {#key data.id}<Spectrogram recording={data} height={240} />{/key}
+            {#key data.id}
+              <Spectrogram recording={data} height={240} {detections} selected={picked} />
+            {/key}
           </div>
         {:else}
           <EmptyState
