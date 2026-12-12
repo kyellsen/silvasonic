@@ -33,6 +33,7 @@ from typing import Any
 import build_release
 import compose
 import jinja2
+import jinja2.nodes
 import measure_station
 import pytest
 import yaml
@@ -2662,3 +2663,118 @@ class TestR12RunbookExecutableCommands:
                 assert bad_proc.returncode != 0
                 assert "KeyError" not in bad_proc.stderr
         assert matched == 2
+
+
+def _expr_guarantees_string(expr: jinja2.nodes.Expr) -> bool:
+    """Return True when a pure Jinja2 expression is guaranteed to yield a string.
+
+    Accepts ``| default(<non-empty text>, true)`` (handling ``None``/falsy values under
+    ansible-core >=2.19 argument validation) and ``| join(<str>)`` (which unconditionally
+    returns a ``str`` in Jinja2).
+    """
+    if not isinstance(expr, jinja2.nodes.Filter):
+        return False
+    if expr.name == "default":
+        default_node: jinja2.nodes.Expr | None = expr.args[0] if len(expr.args) >= 1 else None
+        boolean_node: jinja2.nodes.Expr | None = expr.args[1] if len(expr.args) >= 2 else None
+        for kw in expr.kwargs:
+            if kw.key == "default_value":
+                default_node = kw.value
+            elif kw.key == "boolean":
+                boolean_node = kw.value
+        return (
+            isinstance(default_node, jinja2.nodes.Const)
+            and isinstance(default_node.value, str)
+            and len(default_node.value.strip()) > 0
+            and isinstance(boolean_node, jinja2.nodes.Const)
+            and boolean_node.value is True
+        )
+    if expr.name == "join":
+        if len(expr.args) == 0 and not expr.kwargs:
+            return True
+        if len(expr.args) == 1 and not expr.kwargs:
+            sep = expr.args[0]
+            return isinstance(sep, jinja2.nodes.Const) and isinstance(sep.value, str)
+    return False
+
+
+def _message_is_string_safe(value: Any) -> bool:
+    """Static rule (R4): assert/fail messages cannot template to ``None`` or a non-string."""
+    if isinstance(value, list):
+        return bool(value) and all(_message_is_string_safe(item) for item in value)
+    if not isinstance(value, str) or not value.strip():
+        return False
+
+    tree = jinja2.Environment().parse(value)
+    exprs: list[jinja2.nodes.Expr] = []
+    for node in tree.body:
+        if isinstance(node, jinja2.nodes.Output):
+            for child in node.nodes:
+                if isinstance(child, jinja2.nodes.TemplateData):
+                    if child.data.strip():
+                        return True
+                else:
+                    exprs.append(child)
+        elif not isinstance(node, jinja2.nodes.Assign):
+            return False
+
+    return len(exprs) == 1 and _expr_guarantees_string(exprs[0])
+
+
+@pytest.mark.unit
+class TestAssertAndFailMessageSafety:
+    """R4: every assert/fail message in station.yml is statically guaranteed to be a string."""
+
+    def test_every_assert_and_fail_message_in_station_playbook_is_string_safe(self) -> None:
+        play = _load_play()
+        checked = 0
+        violations: list[str] = []
+
+        for task in _iter_leaf_tasks(play["tasks"]):
+            task_name = str(task.get("name", "<unnamed>"))
+            for mod, keys in (
+                ("ansible.builtin.assert", ("fail_msg", "success_msg", "msg")),
+                ("ansible.builtin.fail", ("msg",)),
+            ):
+                if mod not in task:
+                    continue
+                args = task[mod]
+                assert isinstance(args, dict), f"Unexpected {mod} args in {task_name!r}: {args!r}"
+                for key in keys:
+                    if key not in args:
+                        continue
+                    checked += 1
+                    raw = args[key]
+                    if not _message_is_string_safe(raw):
+                        violations.append(f"{task_name!r} ({mod}.{key}): {raw!r}")
+
+        assert checked >= 15, f"Expected at least 15 assert/fail messages, checked {checked}"
+        assert not violations, (
+            "Assert/fail message(s) can evaluate to a non-string (e.g. None under "
+            "ansible-core 2.22):\n  - " + "\n  - ".join(violations)
+        )
+
+    @pytest.mark.parametrize(
+        ("template", "expected"),
+        [
+            ("Plain literal refusal message.", True),
+            ("Expected Debian 13, found {{ ansible_facts['distribution'] }}.", True),
+            ("{%- set err = x.error -%}Failure: {{ err | default('none') }}", True),
+            ("{{ x | default('fallback message', true) }}", True),
+            ("{{ x | default(default_value='fallback message', boolean=true) }}", True),
+            ("{{ (failures + ['hint']) | join('\\n') }}", True),
+            ("{{ silvasonic_native_state.env_mismatch }}", False),
+            ("  {{ silvasonic_native_state.env_mismatch }}  ", False),
+            ("{{ x | default('fallback without boolean=true') }}", False),
+            ("{{ x | default('fallback', false) }}", False),
+            ("{{ x | default('', true) }}", False),
+            ("{{ x | default(none, true) }}", False),
+            ("{%- set a = x -%}{{ a }}", False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_static_message_rule_accepts_safe_forms_and_rejects_unsafe_forms(
+        self, template: Any, expected: bool
+    ) -> None:
+        assert _message_is_string_safe(template) is expected
