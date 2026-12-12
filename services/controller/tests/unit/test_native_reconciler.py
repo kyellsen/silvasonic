@@ -400,6 +400,62 @@ class TestNativeReconciliationLoop:
             assert (config_dir / f"{OTHER_ID}.json").is_file()
             assert health.get_status()["components"]["device_scan"]["healthy"] is False
 
+    @pytest.mark.parametrize("fault", ["scan_error", "unknown_cards"])
+    async def test_scan_fault_never_overwrites_existing_recorder_config(
+        self, fault: str, tmp_path: Path
+    ) -> None:
+        """K-01 (M1): existing config is not overwritten during DeviceScanError or unknown_cards."""
+        config_dir = tmp_path / "config" / "recorder"
+        recorder_dir = tmp_path / "recorder"
+        markers_dir = tmp_path / "config" / "modules"
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        cfg_v1 = _recorder_cfg(DEVICE_ID, "ws-a")
+        store = RecorderConfigStore(config_dir, recorder_dir=recorder_dir)
+        store.sync([cfg_v1])
+        cfg_path = config_dir / f"{DEVICE_ID}.json"
+        before_bytes = cfg_path.read_bytes()
+        before_ino = cfg_path.stat().st_ino
+        assert json.loads(before_bytes)["revision"] == 1
+
+        cfg_v2 = cfg_v1.model_copy(
+            update={"processing": cfg_v1.processing.model_copy(update={"gain_db": 18.0})}
+        )
+        fault_outcome: DeviceScanError | ScanResult = (
+            DeviceScanError("/proc/asound/cards unreadable")
+            if fault == "scan_error"
+            else ScanResult(devices=[], unknown_cards=[2], errors={2: "card2: vanished"})
+        )
+        scanner = MagicMock()
+        scanner.scan.side_effect = [fault_outcome, ScanResult(devices=[])]
+
+        loop = NativeReconciliationLoop(
+            device_scanner=scanner,
+            hardware_evaluator=_StaticRecorders([cfg_v2]),
+            recorder_config_store=store,
+            worker_marker_store=WorkerMarkerStore(markers_dir),
+            runtime_path=runtime_dir,
+            interval=1.0,
+        )
+
+        session = _session_with_modules([])
+        with patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session:
+            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=session)
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            # Cycle 1 (fault): existing file must keep exact bytes, inode, and revision 1.
+            await loop._run_cycle_once()
+            assert cfg_path.read_bytes() == before_bytes
+            assert cfg_path.stat().st_ino == before_ino
+            assert json.loads(cfg_path.read_text(encoding="utf-8"))["revision"] == 1
+
+            # Cycle 2 (clean scan): changed profile now writes revision 2.
+            await loop._run_cycle_once()
+            updated = json.loads(cfg_path.read_text(encoding="utf-8"))
+            assert updated["revision"] == 2
+            assert updated["processing"]["gain_db"] == 18.0
+
     async def test_hardware_eval_db_error_leaves_configs_and_markers_untouched(
         self, tmp_path: Path
     ) -> None:
