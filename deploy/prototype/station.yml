@@ -6,6 +6,12 @@
 #
 #   ansible-playbook -i inventory.yml station.yml -e silvasonic_ref=884a607
 #
+# For native Recorder refs, the play proves every plugged USB capture
+# microphone reaches active + recording within silvasonic_recorder_proof_seconds
+# (default 120) before removing retired FFmpeg Recorder images. Pass
+# -e silvasonic_require_recording=false on a bench host to turn a recording
+# proof failure into a warning.
+#
 # The ref is pushed from this checkout straight to the station, so it does not
 # have to exist on GitHub. See README.md beside this file.
 - name: Prototype Silvasonic station
@@ -40,6 +46,14 @@
     # Root-only staging directory on the station for install.py and the release
     # tarball (install.py refuses non-root-writable paths or ancestors).
     silvasonic_release_stage_dir: /root/silvasonic-release
+    # How many seconds the play polls after stack start for every plugged USB
+    # capture microphone to become active and report state=recording.
+    silvasonic_recorder_proof_seconds: 120
+    # When true (default), fail the play before removing retired FFmpeg
+    # Recorder images if any plugged USB capture card is refused by
+    # udev-identify or fails to reach recording. Set to false on a bench host
+    # to emit a warning instead of failing.
+    silvasonic_require_recording: true
     # Never set by the play itself. With true, the database is set aside under
     # a dated name and the stack starts with an empty one; without it no
     # database file is ever moved.
@@ -1907,64 +1921,377 @@
         state: started
 
     # install.py reloads udev rules but never runs `udevadm trigger` or starts
-    # inactive units. On the first cut-over from containers (without a reboot or
-    # unplug/replug), trigger udev ONLY for already-plugged USB sound cards
-    # whose silvasonic-recorder@<id>.service is not yet active; on a second play
-    # all plugged cards are already active, so nothing runs and nothing restarts.
-    - name: Activate native Recorder units for plugged USB microphones not yet running
+    # inactive units. After the new stack is up and before retired FFmpeg
+    # Recorder images are removed, identify every plugged USB capture sound
+    # card, trigger udev for any card whose unit is not yet active (falling
+    # back to `systemctl start silvasonic-recorder@<id>.service` when the
+    # trigger is a no-op for an already-plugged device), and poll until every
+    # plugged USB capture microphone is active and reporting state=recording.
+    - name: Activate and prove native Recorder units for plugged USB microphones
       when: silvasonic_has_native_recorder | bool
       block:
-        - name: Find plugged USB sound cards without an active native Recorder unit
+        - name: Activate native Recorder units and prove plugged USB microphones are recording
+          become: true
+          environment:
+            PATH: /usr/sbin:/usr/bin:/sbin:/bin
           ansible.builtin.command:
             argv:
               - /usr/bin/python3
+              - -I
               - -c
               - |
-                import pathlib, re, subprocess
-                binary = pathlib.Path("/opt/silvasonic/current/bin/silvasonic-recorder")
-                sound_dir = pathlib.Path("/sys/class/sound")
-                if not binary.is_file() or not sound_dir.is_dir():
-                    raise SystemExit(0)
-                for entry in sorted(sound_dir.iterdir(), key=lambda p: p.name):
-                    if not re.fullmatch(r"card[0-9]+", entry.name):
+                import json, os, pathlib, re, stat, subprocess, sys, time
+                runtime_dir = pathlib.Path(sys.argv[1])
+                proof_seconds = max(float(sys.argv[2]), 0.0)
+                binary = pathlib.Path(sys.argv[3])
+                sound_dir = pathlib.Path(sys.argv[4])
+                poll_interval = max(float(sys.argv[5]), 0.01) if len(sys.argv) > 5 else 1.0
+
+                def _has_capture_pcm(card_entry, card_num):
+                    pat = re.compile(rf"^pcmC{card_num}D[0-9]+c$")
+                    for directory in (sound_dir, card_entry):
+                        try:
+                            for child in directory.iterdir():
+                                if pat.match(child.name):
+                                    return True
+                        except OSError:
+                            continue
+                    return False
+
+                def _is_usb_card(card_entry):
+                    candidates = []
+                    try:
+                        candidates.append(card_entry.resolve())
+                    except OSError:
+                        pass
+                    dev_link = card_entry / "device"
+                    if dev_link.exists():
+                        try:
+                            candidates.append(dev_link.resolve())
+                        except OSError:
+                            pass
+                    for start in candidates:
+                        cur = start
+                        while True:
+                            subsys = cur / "subsystem"
+                            try:
+                                if subsys.is_symlink() and pathlib.Path(os.readlink(subsys)).name == "usb":
+                                    uevent = cur / "uevent"
+                                    if uevent.is_file():
+                                        text = uevent.read_text(encoding="utf-8", errors="replace")
+                                        if any(line.strip() == "DEVTYPE=usb_device" for line in text.splitlines()):
+                                            if not cur.name.startswith("usb"):
+                                                return True
+                            except OSError:
+                                pass
+                            if cur.parent == cur:
+                                break
+                            cur = cur.parent
+                    return False
+
+                def _is_active(unit_name):
+                    proc = subprocess.run(
+                        ["systemctl", "is-active", unit_name],
+                        capture_output=True, text=True, check=False,
+                    )
+                    state = proc.stdout.strip()
+                    return state or f"exit-{proc.returncode}"
+
+                def _read_status(status_path):
+                    try:
+                        dfd = os.open(status_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    except FileNotFoundError:
+                        return None, "status_file_missing"
+                    except OSError as exc:
+                        return None, f"status_unreadable ({exc})"
+                    try:
+                        try:
+                            fd = os.open(status_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+                        except FileNotFoundError:
+                            return None, "status_file_missing"
+                        except OSError as exc:
+                            return None, f"status_unreadable ({exc})"
+                        try:
+                            st = os.fstat(fd)
+                            if not stat.S_ISREG(st.st_mode):
+                                return None, "status_not_regular_file"
+                            if st.st_size > 65536:
+                                return None, "status_too_large"
+                            raw = os.read(fd, 65537)
+                            if len(raw) > 65536:
+                                return None, "status_too_large"
+                            doc = json.loads(raw.decode("utf-8"))
+                            if not isinstance(doc, dict):
+                                return None, "status_not_object"
+                            return doc, None
+                        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            return None, f"status_unreadable ({exc})"
+                        finally:
+                            os.close(fd)
+                    finally:
+                        os.close(dfd)
+
+                def _format_summary_line(unit_name, unit_state, doc, err):
+                    if doc is None:
+                        return f"{unit_name}  {unit_state}  status unavailable ({err})"
+                    rec = doc.get("recorder")
+                    if not isinstance(rec, dict):
+                        return f"{unit_name}  {unit_state}  status unavailable (missing recorder block)"
+                    state = rec.get("state") or "unknown"
+                    reason = rec.get("reason")
+                    if state == "recording":
+                        ver = doc.get("version") or "unknown"
+                        rev = rec.get("config_revision")
+                        segs = rec.get("segments_promoted")
+                        return f"{unit_name}  {unit_state}  recording (version={ver}, rev={rev}, segments={segs})"
+                    if reason:
+                        return f"{unit_name}  {unit_state}  {state} ({reason})"
+                    return f"{unit_name}  {unit_state}  {state}"
+
+                usb_capture_cards = []
+                if sound_dir.is_dir():
+                    for entry in sorted(sound_dir.iterdir(), key=lambda p: p.name):
+                        m = re.fullmatch(r"card([0-9]+)", entry.name)
+                        if not m:
+                            continue
+                        card_num = int(m.group(1))
+                        if not _has_capture_pcm(entry, card_num):
+                            continue
+                        if not _is_usb_card(entry):
+                            continue
+                        usb_capture_cards.append((card_num, entry.name))
+                usb_capture_cards.sort(key=lambda item: item[0])
+
+                changed = False
+                refused = []
+                cards = []
+                for card_num, card_name in usb_capture_cards:
+                    if not binary.is_file():
+                        refused.append({
+                            "card": card_name,
+                            "card_number": card_num,
+                            "reason": f"native Recorder binary not found at {binary}",
+                        })
                         continue
                     ident = subprocess.run(
-                        [str(binary), "udev-identify", "--devpath", f"/class/sound/{entry.name}"],
+                        [str(binary), "udev-identify", "--devpath", f"/class/sound/{card_name}"],
                         capture_output=True, text=True, check=False,
                     )
-                    if ident.returncode != 0:
-                        continue
                     device_id = None
-                    for line in ident.stdout.splitlines():
-                        if line.startswith("SILVASONIC_DEVICE_ID="):
-                            device_id = line.split("=", 1)[1].strip()
-                            break
+                    if ident.returncode == 0:
+                        for line in ident.stdout.splitlines():
+                            if line.startswith("SILVASONIC_DEVICE_ID="):
+                                candidate = line.split("=", 1)[1].strip()
+                                if candidate:
+                                    device_id = candidate
+                                    break
                     if not device_id:
+                        detail = next(
+                            (ln.strip() for ln in ident.stderr.splitlines() if ln.strip()),
+                            next((ln.strip() for ln in ident.stdout.splitlines() if ln.strip()), ""),
+                        )
+                        reason = detail or f"exit code {ident.returncode}, no SILVASONIC_DEVICE_ID"
+                        refused.append({
+                            "card": card_name,
+                            "card_number": card_num,
+                            "reason": reason,
+                        })
                         continue
-                    unit = f"silvasonic-recorder@{device_id}.service"
-                    active = subprocess.run(
-                        ["systemctl", "is-active", unit],
-                        capture_output=True, text=True, check=False,
-                    )
-                    if active.stdout.strip() not in ("active", "activating", "reloading"):
-                        print(entry.name)
-          register: silvasonic_unactivated_sound_cards
-          changed_when: false
-          check_mode: false
 
-        - name: Trigger udev for plugged USB sound cards without an active Recorder unit
-          become: true
-          ansible.builtin.command:
-            argv:
-              - udevadm
-              - trigger
-              - --subsystem-match=sound
-              - "--sysname-match={{ item }}"
-              - --action=change
-              - --settle
-          loop: "{{ silvasonic_unactivated_sound_cards.stdout_lines }}"
-          when: silvasonic_unactivated_sound_cards.stdout_lines | length > 0
-          changed_when: true
+                    unit = f"silvasonic-recorder@{device_id}.service"
+                    triggered = False
+                    started_directly = False
+                    start_error = None
+                    unit_state = _is_active(unit)
+                    if unit_state not in ("active", "activating", "reloading"):
+                        subprocess.run(
+                            [
+                                "udevadm", "trigger",
+                                "--subsystem-match=sound",
+                                f"--sysname-match={card_name}",
+                                "--action=change",
+                                "--settle",
+                            ],
+                            capture_output=True, text=True, check=False,
+                        )
+                        triggered = True
+                        changed = True
+                        unit_state = _is_active(unit)
+                        if unit_state not in ("active", "activating", "reloading"):
+                            start_proc = subprocess.run(
+                                ["systemctl", "start", unit],
+                                capture_output=True, text=True, check=False,
+                            )
+                            started_directly = True
+                            if start_proc.returncode != 0:
+                                start_error = next(
+                                    (ln.strip() for ln in start_proc.stderr.splitlines() if ln.strip()),
+                                    f"systemctl start exit {start_proc.returncode}",
+                                )
+                            unit_state = _is_active(unit)
+
+                    cards.append({
+                        "card": card_name,
+                        "card_number": card_num,
+                        "device_id": device_id,
+                        "unit": unit,
+                        "triggered": triggered,
+                        "started_directly": started_directly,
+                        "start_error": start_error,
+                        "unit_state": unit_state,
+                        "status_doc": None,
+                        "status_err": None,
+                        "recording": False,
+                    })
+
+                deadline = time.monotonic() + proof_seconds
+                while cards:
+                    all_recording = True
+                    for item in cards:
+                        item["unit_state"] = _is_active(item["unit"])
+                        doc, err = _read_status(runtime_dir / item["device_id"] / "status.json")
+                        item["status_doc"] = doc
+                        item["status_err"] = err
+                        rec = doc.get("recorder") if isinstance(doc, dict) else None
+                        is_rec = (
+                            item["unit_state"] == "active"
+                            and isinstance(rec, dict)
+                            and rec.get("state") == "recording"
+                        )
+                        item["recording"] = is_rec
+                        if not is_rec:
+                            all_recording = False
+                    if all_recording or time.monotonic() >= deadline:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(poll_interval, remaining))
+
+                failures = []
+                for ref in refused:
+                    failures.append(
+                        f"{ref['card']}: udev-identify refused ({ref['reason']}) — "
+                        f"This station is not recording on {ref['card']}."
+                    )
+
+                proven_cards = []
+                by_id = {}
+                for item in cards:
+                    doc = item["status_doc"]
+                    err = item["status_err"]
+                    rec = doc.get("recorder") if isinstance(doc, dict) else None
+                    status_state = rec.get("state") if isinstance(rec, dict) else None
+                    status_reason = rec.get("reason") if isinstance(rec, dict) else None
+                    summary_line = _format_summary_line(item["unit"], item["unit_state"], doc, err)
+                    entry = {
+                        "card": item["card"],
+                        "card_number": item["card_number"],
+                        "device_id": item["device_id"],
+                        "unit": item["unit"],
+                        "triggered": item["triggered"],
+                        "started_directly": item["started_directly"],
+                        "unit_state": item["unit_state"],
+                        "status_state": status_state or "unavailable",
+                        "status_reason": status_reason or err or item["start_error"],
+                        "recording": item["recording"],
+                        "summary_line": summary_line,
+                    }
+                    proven_cards.append(entry)
+                    by_id[item["device_id"]] = (item["unit_state"], doc, err)
+                    if not item["recording"]:
+                        shown_state = status_state or "unavailable"
+                        shown_reason = status_reason or err or item["start_error"] or "none"
+                        failures.append(
+                            f"{item['card']} ({item['unit']}): unit={item['unit_state']}, "
+                            f"status={shown_state}, reason={shown_reason} — "
+                            f"This station is not recording on {item['device_id']}."
+                        )
+
+                summary_lines = []
+                no_cards = len(usb_capture_cards) == 0
+                if no_cards:
+                    summary_lines.append("No USB capture microphone is plugged in; nothing is recording.")
+                for ref in refused:
+                    summary_lines.append(
+                        f"{ref['card']}  refused  udev-identify failed ({ref['reason']})"
+                    )
+
+                extra_units = {}
+                lu = subprocess.run(
+                    [
+                        "systemctl", "list-units", "--type=service", "--all",
+                        "--no-legend", "--no-pager", "--plain",
+                        "silvasonic-recorder@*.service",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                if lu.returncode == 0:
+                    for line in lu.stdout.splitlines():
+                        parts = line.split()
+                        if len(parts) >= 3 and parts[0].startswith("silvasonic-recorder@") and parts[0].endswith(".service"):
+                            inst = parts[0].removeprefix("silvasonic-recorder@").removesuffix(".service")
+                            if inst not in by_id:
+                                extra_units[inst] = parts[2]
+                if runtime_dir.is_dir():
+                    for child in sorted(runtime_dir.iterdir(), key=lambda p: p.name):
+                        if child.is_symlink() or not child.is_dir() or child.name in by_id:
+                            continue
+                        doc, _ = _read_status(child / "status.json")
+                        if isinstance(doc, dict) and (doc.get("service") == "recorder" or isinstance(doc.get("recorder"), dict)):
+                            extra_units.setdefault(child.name, "not-loaded")
+
+                all_insts = sorted(set(by_id) | set(extra_units))
+                for inst in all_insts:
+                    unit_name = f"silvasonic-recorder@{inst}.service"
+                    if inst in by_id:
+                        u_state, doc, err = by_id[inst]
+                    else:
+                        u_state = extra_units[inst]
+                        doc, err = _read_status(runtime_dir / inst / "status.json")
+                    summary_lines.append(_format_summary_line(unit_name, u_state, doc, err))
+
+                print(json.dumps({
+                    "changed": changed,
+                    "ok": len(failures) == 0,
+                    "no_cards": no_cards,
+                    "cards": proven_cards,
+                    "refused": refused,
+                    "failures": failures,
+                    "summary_lines": summary_lines,
+                }))
+              - "{{ silvasonic_runtime_path }}"
+              - "{{ silvasonic_recorder_proof_seconds }}"
+              - "/opt/silvasonic/current/bin/silvasonic-recorder"
+              - "/sys/class/sound"
+              - "1.0"
+          register: silvasonic_recorder_proof
+          changed_when: >-
+            (silvasonic_recorder_proof.rc == 0)
+            and ((silvasonic_recorder_proof.stdout | from_json).changed | default(false) | bool)
+
+        - name: Record native Recorder proof result
+          ansible.builtin.set_fact:
+            silvasonic_recorder_proof_result: "{{ silvasonic_recorder_proof.stdout | from_json }}"
+          when: not ansible_check_mode
+
+        - name: Fail if any plugged USB capture microphone is not recording
+          ansible.builtin.fail:
+            msg: "{{ silvasonic_recorder_proof_result.failures | join('\n') }}"
+          when:
+            - not ansible_check_mode
+            - silvasonic_require_recording | bool
+            - not (silvasonic_recorder_proof_result.ok | bool)
+
+        - name: Warn when a plugged USB capture microphone is not recording (bench mode)
+          ansible.builtin.debug:
+            msg: >-
+              {{ ['WARNING: silvasonic_require_recording is false; continuing even though recording was not proven:']
+                 + silvasonic_recorder_proof_result.failures }}
+          when:
+            - not ansible_check_mode
+            - not (silvasonic_require_recording | bool)
+            - not (silvasonic_recorder_proof_result.ok | bool)
 
     # After the new stack is up, remove every tag of the retired FFmpeg
     # Recorder image from Podman's store (local and registry names). Never
@@ -2189,116 +2516,12 @@
       ansible.builtin.debug:
         msg: "{{ silvasonic_ps.stdout_lines }}"
 
-    - name: Read the native Recorder units and status files
-      ansible.builtin.command:
-        argv:
-          - /usr/bin/python3
-          - -c
-          - |
-            import json, os, pathlib, stat, subprocess, sys, time
-            runtime_dir = pathlib.Path(sys.argv[1])
-            wait_s = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
-            def _list_units():
-                found = {}
-                proc = subprocess.run(
-                    [
-                        "systemctl", "list-units", "--type=service", "--all",
-                        "--no-legend", "--no-pager", "--plain",
-                        "silvasonic-recorder@*.service",
-                    ],
-                    capture_output=True, text=True, check=False,
-                )
-                if proc.returncode == 0:
-                    for line in proc.stdout.splitlines():
-                        parts = line.split()
-                        if len(parts) >= 3 and parts[0].startswith("silvasonic-recorder@") and parts[0].endswith(".service"):
-                            inst = parts[0].removeprefix("silvasonic-recorder@").removesuffix(".service")
-                            found[inst] = parts[2]
-                return found
-            def _read_status(status_path):
-                try:
-                    dfd = os.open(status_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                except FileNotFoundError:
-                    return None, "status_file_missing"
-                except OSError as exc:
-                    return None, f"status_unreadable ({exc})"
-                try:
-                    try:
-                        fd = os.open(status_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
-                    except FileNotFoundError:
-                        return None, "status_file_missing"
-                    except OSError as exc:
-                        return None, f"status_unreadable ({exc})"
-                    try:
-                        st = os.fstat(fd)
-                        if not stat.S_ISREG(st.st_mode):
-                            return None, "status_not_regular_file"
-                        if st.st_size > 65536:
-                            return None, "status_too_large"
-                        raw = os.read(fd, 65537)
-                        if len(raw) > 65536:
-                            return None, "status_too_large"
-                        doc = json.loads(raw.decode("utf-8"))
-                        if not isinstance(doc, dict):
-                            return None, "status_not_object"
-                        return doc, None
-                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        return None, f"status_unreadable ({exc})"
-                    finally:
-                        os.close(fd)
-                finally:
-                    os.close(dfd)
-            deadline = time.monotonic() + max(wait_s, 0.0)
-            while True:
-                units = _list_units()
-                if runtime_dir.is_dir():
-                    for child in sorted(runtime_dir.iterdir(), key=lambda p: p.name):
-                        if child.is_symlink() or not child.is_dir():
-                            continue
-                        doc, _ = _read_status(child / "status.json")
-                        if isinstance(doc, dict) and (doc.get("service") == "recorder" or isinstance(doc.get("recorder"), dict)):
-                            units.setdefault(child.name, "not-loaded")
-                if time.monotonic() >= deadline:
-                    break
-                if units and all(_read_status(runtime_dir / inst / "status.json")[0] is not None for inst in units):
-                    break
-                time.sleep(0.25)
-            if not units:
-                print("No native Recorder units found.")
-                raise SystemExit(0)
-            for inst in sorted(units):
-                unit_name = f"silvasonic-recorder@{inst}.service"
-                unit_state = units[inst]
-                doc, err = _read_status(runtime_dir / inst / "status.json")
-                if doc is None:
-                    print(f"{unit_name}  {unit_state}  status unavailable ({err})")
-                    continue
-                rec = doc.get("recorder")
-                if not isinstance(rec, dict):
-                    print(f"{unit_name}  {unit_state}  status unavailable (missing recorder block)")
-                    continue
-                state = rec.get("state") or "unknown"
-                reason = rec.get("reason")
-                if state == "recording":
-                    ver = doc.get("version") or "unknown"
-                    rev = rec.get("config_revision")
-                    segs = rec.get("segments_promoted")
-                    print(f"{unit_name}  {unit_state}  recording (version={ver}, rev={rev}, segments={segs})")
-                elif reason:
-                    print(f"{unit_name}  {unit_state}  {state} ({reason})")
-                else:
-                    print(f"{unit_name}  {unit_state}  {state}")
-          - "{{ silvasonic_runtime_path }}"
-          - "{{ '5' if ((silvasonic_unactivated_sound_cards.stdout_lines | default([]) | length) > 0) else '0' }}"
-      register: silvasonic_recorder_summary
-      when: silvasonic_has_native_recorder | bool
-      changed_when: false
-      check_mode: false
-
     - name: Show the native Recorders
       ansible.builtin.debug:
-        msg: "{{ silvasonic_recorder_summary.stdout_lines }}"
-      when: silvasonic_has_native_recorder | bool
+        msg: "{{ silvasonic_recorder_proof_result.summary_lines }}"
+      when:
+        - silvasonic_has_native_recorder | bool
+        - not ansible_check_mode
 
     # Read-only, from the headers of the segments written since the play
     # began. Audio lost in short segments is what the rollout cost the
