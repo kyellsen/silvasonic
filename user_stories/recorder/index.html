@@ -2977,6 +2977,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -5064,7 +5092,7 @@
 
 <h1 id="user-stories-recorder-service">User Stories — Recorder Service<a class="headerlink" href="#user-stories-recorder-service" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Service:</strong> Recorder · <strong>Tier:</strong> 2 (Immutable)</p>
+<p><strong>Service:</strong> Recorder · <strong>Tier:</strong> 2 (Native systemd template unit <code>silvasonic-recorder@&lt;instance_id&gt;.service</code>, <a href="../../adr/0042-native-units-rust-first/">ADR-0042</a>, <a href="../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>)</p>
 </blockquote>
 <hr />
 <p><a id="us-r01"></a></p>
@@ -5099,15 +5127,15 @@
 <h3 id="acceptance-criteria_1">Acceptance Criteria<a class="headerlink" href="#acceptance-criteria_1" title="Permanent link">&para;</a></h3>
 <h4 id="recording-robustness">Recording Robustness<a class="headerlink" href="#recording-robustness" title="Permanent link">&para;</a></h4>
 <ul>
-<li>[x] The recording service is the last to be terminated by the system — in case of memory shortage, analysis services are stopped first.</li>
-<li>[x] A failure of status transmission (Redis) does not stop the recording.</li>
-<li>[x] A failure of the Controller → recording continues undisturbed.</li>
-<li>[x] On errors in the recording pipeline, an automatic restart occurs.</li>
+<li>[x] The recording service is the last to be terminated by the system (<code>OOMScoreAdjust=-999</code>) — in case of memory shortage, analysis services are stopped first.</li>
+<li>[x] Recording has zero dependency on Redis, the database, or the network — status is written atomically to <code>&lt;SILVASONIC_RUNTIME_PATH&gt;/&lt;instance_id&gt;/status.json</code>.</li>
+<li>[x] A failure of the Controller → recording continues undisturbed (<code>udev</code> + systemd own the Recorder process lifecycle).</li>
+<li>[x] On errors in the recording pipeline, systemd restarts the unit automatically (<code>Restart=always</code>, <code>StartLimitIntervalSec=0</code>).</li>
 </ul>
 <h4 id="isolation-from-other-services">Isolation from other services<a class="headerlink" href="#isolation-from-other-services" title="Permanent link">&para;</a></h4>
 <ul>
-<li>[x] No other service (BirdNET, Bats) may impact the recording (Enforced by Controller cgroups).</li>
-<li>[x] All non-recording services receive CPU and memory limits (Enforced by Controller).</li>
+<li>[x] No other service (BirdNET, Bats) may impact the recording (Enforced by systemd unit slices/limits and Controller container limits).</li>
+<li>[x] All non-recording services receive CPU and memory limits (Enforced by systemd / Controller).</li>
 <li>[x] Analysis and upload services access recording files <strong>read-only</strong> (Enforced by Zero-Trust mounts).</li>
 <li>[x] The crash of any analysis or upload service has no impact.</li>
 </ul>
@@ -5133,14 +5161,15 @@
 </blockquote>
 <h3 id="acceptance-criteria_2">Acceptance Criteria<a class="headerlink" href="#acceptance-criteria_2" title="Permanent link">&para;</a></h3>
 <ul>
-<li>[x] Original recording: hardware-native sample rate and bit depth → <code>recorder/{name}/data/raw/*.wav</code>.</li>
-<li>[x] Standard recording: 48 kHz, 16-bit → <code>recorder/{name}/data/processed/*.wav</code>.</li>
+<li>[x] Original recording: hardware-native sample rate and bit depth → <code>recorder/{name}/data/raw/*.flac</code> (legacy <code>.wav</code> stays readable).</li>
+<li>[x] Standard recording: 48 kHz, 16-bit → <code>recorder/{name}/data/processed/*.flac</code> (when enabled by profile).</li>
 <li>[x] Both streams are written simultaneously without mutual interference.</li>
-<li>[x] Incomplete segments remain in <code>.buffer/</code> — only fully written files appear in <code>data/</code>.</li>
+<li>[x] Incomplete segments remain in <code>.buffer/</code> — only synced, complete files are promoted atomically into <code>data/</code>.</li>
 </ul>
 <h3 id="references_2">References<a class="headerlink" href="#references_2" title="Permanent link">&para;</a></h3>
 <ul>
 <li><a href="../../adr/0011-audio-recording-strategy/">ADR-0011: Audio Recording Strategy</a></li>
+<li><a href="../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051: Native Rust Recorder Binary &amp; FLAC-First Storage</a></li>
 <li><a href="https://github.com/kyellsen/silvasonic/blob/main/services/recorder/README.md">Recorder README</a></li>
 </ul>
 <hr />

@@ -3159,6 +3159,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4741,12 +4769,12 @@
 <tbody>
 <tr>
 <td><code>silvasonic-recorder@&lt;hardware_id&gt;.service</code></td>
-<td>udev-started native host unit (<code>OOMScoreAdjust=-999</code>), FFmpeg 48 kHz mono capture into local SD ring buffer</td>
+<td>udev-started native host unit (<code>OOMScoreAdjust=-999</code>), native Rust binary (<a href="../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>) 48 kHz mono FLAC capture into local SD ring buffer</td>
 <td>Enabled</td>
 </tr>
 <tr>
 <td><code>processor</code></td>
-<td>Indexes segments, manages local SD retention (Janitor), compresses to FLAC and uploads completed segments via Store &amp; Forward</td>
+<td>Indexes segments, manages local SD retention (Janitor), and uploads completed FLAC segments via Store &amp; Forward</td>
 <td>Enabled</td>
 </tr>
 <tr>

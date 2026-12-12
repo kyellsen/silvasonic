@@ -2977,6 +2977,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -5430,8 +5458,8 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>just<span class="w"> </span>v<span class="w">               </span><span class="c1"># Manual local verification:</span>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">                     </span><span class="c1">#   Fast Check + DB-Integration Tests (Podman / Testcontainers)</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>just<span class="w"> </span>ci<span class="w">              </span><span class="c1"># Full CI pipeline (&gt; 4m):</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Lint → Type → Web → Unit → Int</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">                     </span><span class="c1">#   → Containerfile → Build → Recorder Image → System → Smoke → E2E</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Lint → Type → Rust → Web → Unit → Int</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">                     </span><span class="c1">#   → Containerfile → Build → Build Recorder → System → Smoke → E2E</span>
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>just<span class="w"> </span>attest<span class="w">          </span><span class="c1"># Run `just ci` on a clean tree and post the `local-ci` commit status</span>
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>just<span class="w"> </span>attest<span class="w"> </span>--dry-run<span class="w">  </span><span class="c1"># Same full run, prints the `gh api` call without posting</span>
 </code></pre></div>
@@ -5492,7 +5520,7 @@ The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code
 <tr>
 <td>With USB mic connected</td>
 <td><code>just test-hw-all</code></td>
-<td>Real hardware detection + spawning</td>
+<td>Real hardware detection + native capture</td>
 </tr>
 </tbody>
 </table>
@@ -5502,11 +5530,7 @@ its own systemd user scope (<code>scripts/memory_cap.py</code>): <code>MemoryMax
 <code>SILVASONIC_TEST_MEMORY_MAX</code> (default <code>8G</code>, swap off) and <code>RuntimeMaxSec</code>
 <code>SILVASONIC_TEST_RUNTIME_MAX_S</code> (default <code>3600</code>). The scope is stopped when
 the stage returns, so no worker outlives it; a stage over the cap ends with a
-message instead of the whole session being ended by systemd-oomd. Recorder
-Image Tests (§6) runs its pytest in a container, which lives in Podman's
-cgroup and not in the scope: the container gets the same cap (<code>--memory</code>,
-no swap), a process limit and an init, and the stage removes it by name
-however it ends. The cap is
+message instead of the whole session being ended by systemd-oomd. The cap is
 off on CI, whose runner limits the job, and wherever <code>systemd-run --user
 --scope</code> does not work; there the stage leads a process group of its own,
 which is ended the same way, on Ctrl-C and on SIGTERM too.
@@ -5557,7 +5581,7 @@ that list, visible in review.</p>
 <li>Use the <code>station_db</code> fixture (a SQLite file per test process) for the database and <code>testcontainers</code> for Redis.</li>
 <li>Do <strong>NOT</strong> rely on the Compose stack — integration tests must be self-contained.</li>
 <li>Use <code>polyfactory</code> for generating Pydantic model instances as test data.</li>
-<li><strong>FFmpeg: the host's runs the tests, the image's proves the behaviour.</strong> Integration tests that run FFmpeg use the host's, whose version every test run prints in its header. They must pass with FFmpeg 6.1 (the CI runner, Ubuntu 24.04), 7.1 (the Recorder and Processor images, which is the FFmpeg that records and encodes on a station) and 9.0 (the workstation); a case an older FFmpeg cannot run is skipped with the limit it hit in its reason, never left out silently. A host run shows that the code drives FFmpeg correctly; a statement about how FFmpeg behaves (what it loses, writes or reports under a condition) is proven only with the image's FFmpeg: in the Recorder's image, or in a system test that starts it. The product never uses the host's FFmpeg.</li>
+<li><strong>Native Recorder binary tests:</strong> The Rust Recorder's capture, DSP, FLAC encoding, durability, orphan rescue, journal, and <code>status.json</code> behaviour are proven directly by <code>cargo test --workspace</code> (unit and integration tests in <code>crates/silvasonic-recorder</code>) and by system/smoke tests launching <code>target/debug/silvasonic-recorder run</code> with its mock capture source and a synthetic sysfs root via <code>silvasonic.test_utils.recorder_binary</code> (ADR-0051).</li>
 </ul>
 <h3 id="system-tests-pytestmarksystem">System Tests (<code>@pytest.mark.system</code>)<a class="headerlink" href="#system-tests-pytestmarksystem" title="Permanent link">&para;</a></h3>
 <ul>
@@ -5599,7 +5623,7 @@ that list, visible in review.</p>
 <ol>
 <li>
 <p><strong><code>test_birdnet_full_pipeline.py</code> (Marker: <code>.system</code>)</strong>:
-   Runs automatically in the CI pipeline. It boots the <code>database</code> and <code>redis</code> containers, then starts the <code>recorder</code>, <code>processor</code>, and <code>birdnet</code> containers sequentially. It feeds a fixed fixture WAV into the recorder using a mock FFmpeg loop (<code>SILVASONIC_RECORDER_MOCK_SOURCE</code>), enforcing deterministic ingestion without hardware. It verifies the complete data flow: chunk creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.</p>
+   Runs automatically in the CI pipeline. It boots the <code>database</code> and <code>redis</code> containers, launches the native <code>silvasonic-recorder</code> binary with a deterministic mock capture source (<code>SILVASONIC_RECORDER_TEST_MOCK_SOURCE=1</code>) driven by a Controller-format config file, and runs the <code>processor</code> and <code>birdnet</code> containers sequentially. It verifies the complete data flow: FLAC segment creation, database indexation, BirdNET ML inference, label thresholding, and clip generation.</p>
 </li>
 <li>
 <p><strong><code>test_hw_birdnet_full_pipeline.py</code> (Marker: <code>.system_hw_manual</code>)</strong>:
@@ -5728,14 +5752,9 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <td><code>just build</code></td>
 </tr>
 <tr>
-<td>Recorder Image Tests</td>
-<td>Yes</td>
-<td>Recorder integration tests in its image</td>
-</tr>
-<tr>
 <td>System Tests</td>
 <td>Yes</td>
-<td><code>@pytest.mark.system</code> (real Podman, needs images)</td>
+<td><code>@pytest.mark.system</code> (native binary + Podman)</td>
 </tr>
 <tr>
 <td>Smoke Tests</td>
@@ -5779,7 +5798,7 @@ check:</p>
   carries another build's ID.</li>
 <li><strong>Skip</strong>, with the image's name and its build in the reason: an image a
   test starts that this build did not make, such as db-viewer when it is
-  off, or an image an override such as <code>SILVASONIC_RECORDER_IMAGE</code> names.</li>
+  off.</li>
 <li><strong>Unchecked</strong>: images pulled from a registry (Redis, MinIO, the SFTP
   server), which carry no build ID.</li>
 </ul>
@@ -5795,21 +5814,11 @@ limit (default 600 s; killed and retried on timeout) and prints a progress
 line every 30 s while it runs. Both pull steps of <code>.github/workflows/ci.yml</code>
 call it (<code>--no-browser</code> before <code>just setup</code>, and the Playwright image
 afterwards).</p>
-<p><strong>Recorder Image Tests</strong> proves the Recorder's FFmpeg statements with the
-FFmpeg a station records with (§4). It builds the <code>test</code> target of
-<code>services/recorder/Containerfile</code>, which shares its base (system, FFmpeg,
-sources) with the <code>runtime</code> stage Build Images just made, from the build
-cache, and installs the Recorder with the lockfile's <code>test</code> group, the root
-<code>conftest.py</code> and the audio fixtures. It fails when the test image's
-<code>ffmpeg -version</code> differs from the runtime image's. Then it runs the
-Recorder's integration tests in it with <code>--network none</code> and four workers;
-<code>test_recorder_lifecycle.py</code> needs Redis and stays in the host's Integration
-Tests. A test that skips there fails the stage: a case the host's older
-FFmpeg may skip is exactly what the image must run. <code>runtime</code> is the
-Containerfile's last stage, which compose, the deploy playbook and the arm64
-workflow build without naming a target (Buildah skips the unused <code>test</code>
-stage by default, Podman 4.9 on the runners included), so no station image
-holds the test group.</p>
+<p><strong>Native Recorder Tests</strong> run in the Rust gate (<code>cargo fmt --check</code>,
+<code>cargo clippy -- -D warnings</code>, <code>cargo test --workspace</code>) and in the System
+and Smoke suites using <code>target/debug/silvasonic-recorder</code> via the shared
+<code>silvasonic.test_utils.recorder_binary</code> harness (replacing the retired
+container Recorder Image Tests stage).</p>
 <p><strong>E2E Tests</strong> (<code>tests/e2e/</code>) starts Redis, the API and the gateway on an
 isolated stack network and runs the Playwright browser container against it.
 After each container starts, <code>tests/e2e/conftest.py</code> reads its live IP on that
@@ -5957,10 +5966,6 @@ run):</p>
 </tr>
 </tbody>
 </table>
-<p>A slow or hanging disk is <code>write_stall</code> in <code>silvasonic.test_utils.write_stall</code>: it holds
-one rootless container's <code>fsync</code> through its cgroup's <code>io.max</code>, without root, and needs
-the <code>io</code> controller delegated to the user session; without it the test fails with the
-missing step. Its docstring states what it holds and what it does not.</p>
 <hr />
 <h2 id="8-naming-conventions">8. Naming Conventions<a class="headerlink" href="#8-naming-conventions" title="Permanent link">&para;</a></h2>
 <table>

@@ -2977,6 +2977,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4912,7 +4940,7 @@
 <li><strong>Backlog after a fresh database.</strong> Started with an empty database beside 2661 recordings on disk, the Processor registered all of them within about 90 seconds, each with the start time its file name carries (400 of 400 sampled). BirdNET analysed them in 26 minutes, about 118 recordings a minute on one core at 187 MB, while both Recorders wrote 29 of 29 segments.</li>
 <li><strong>Unplugging the microphones.</strong> Both were unplugged for 13 minutes and plugged back into the same ports. Each Recorder restarted within about a second and wrote its first segment after three; the ALSA card numbers had swapped, and the Recorders followed.</li>
 <li><strong>The Janitor on a full card.</strong> Filled with placeholder files to 73 %, Housekeeping deleted 50 recordings a minute without an error; at 91 %, Panic deleted every recording older than a minute. The Defensive stage is not tested. <a href="../adr/0040-storage-classes/">ADR-0040</a> §2.1 draws the conclusion.</li>
-<li><strong>FLAC.</strong> Encoded with <code>ffmpeg</code> at level 5, the evening's recordings took 48 % of the WAV size at 384 kHz and 15 % at 48 kHz. The room was quiet; outdoors the share is higher and not measured.</li>
+<li><strong>FLAC.</strong> Encoded at FLAC level 5 (the default compression level used by the native Recorder under <a href="../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>), the evening's recordings took 48 % of the WAV size at 384 kHz and 15 % at 48 kHz. The room was quiet; outdoors the share is higher and not measured.</li>
 <li><strong>The bat model.</strong> In the <code>bats</code> image of <code>b042f41</code> the golden recording gives the reference logits within 4.6e-6 (allowed: 1e-3) and the expected species in two of two windows; the model loads in 0.4 s and one window takes 0.27 s on one core. OpenBLAS selects its <code>cortexa57</code> kernel. Digital silence gives a level of exactly −120.0 dB in every frame.</li>
 <li><strong>The bat service, seven minutes.</strong> Switched on through the Station API (<code>PATCH /api/v1/modules/bats</code>), the Controller started the worker within five seconds. Under full load it held 346 MiB of private memory, 358 MiB at most, inside its limit of 512 MiB: the page cache filled the limit, the kernel killed nothing and nothing went to swap. One 10 s recording took 2.7 to 3.0 s on one core, 22 recordings a minute. Beside it both Recorders wrote 29 of 29 segments and BirdNET kept pace; the device peaked at 65 °C with the fan at 6400 rpm. Two findings ended the run, and the service stays off on every station until both are settled:<ul>
 <li><strong>The trigger fired on the room.</strong> In 155 recordings from the desk, 16 to 19 of 19 windows were active (activity 22 to 41 dB above the noise floor), and the model reported 406 passes: 356 <em>Pipistrellus kuhlii</em> at a mean confidence of 0.72 and up to 0.97, 24 <em>Tadarida teniotis</em> up to 0.99, 16 <em>Barbastella barbastellus</em>. Indoors, in December: electronics, not animals. Forty of the recordings, their database rows and fifty clips are kept for the threshold work.</li>

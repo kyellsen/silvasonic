@@ -3175,6 +3175,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4770,7 +4798,7 @@
 </tbody>
 </table>
 <p>A 1 TB NVMe at the Janitor's warning threshold of 70 % holds about <strong>8 days</strong> of station 1's audio; at the Panic threshold of 90 % about 10.</p>
-<p><strong>What FLAC saves (measured).</strong> Recordings in the workspace of the development workstation (<code>~/workspaces/silvasonic/recorder/</code>), indoors: the 2026-12-05 sets at the desk, the 2026-05-06 set at a place not recorded. Encoded the way the Upload Worker encodes them (<code>ffmpeg</code>, FLAC level 5), size of the FLAC file over the size of the WAV file:</p>
+<p><strong>What FLAC saves (measured).</strong> Recordings in the workspace of the development workstation (<code>~/workspaces/silvasonic/recorder/</code>), indoors: the 2026-12-05 sets at the desk, the 2026-05-06 set at a place not recorded. Encoded at FLAC level 5 (the compression level used by the native Recorder and the Upload Worker's legacy WAV encoder; <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>), size of the FLAC file over the size of the WAV file:</p>
 <table>
 <thead>
 <tr>

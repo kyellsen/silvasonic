@@ -3092,6 +3092,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4585,7 +4613,7 @@
 <li><code>.python-version</code> is <code>3.14</code>; the root <code>requires-python</code> is <code>&gt;=3.14, &lt;3.15</code>, each member's <code>&gt;=3.14</code>; ruff targets <code>py314</code>.</li>
 <li><code>scripts/</code> keeps the ruff target <code>py313</code> (<code>per-file-target-version</code>): the justfile runs those scripts with the host's system Python, which on a station or a CI runner may be older than the venv's.</li>
 <li>The lock moved only <code>ai-edge-litert</code>, 2.1.3 → 2.1.5, the oldest release with cp314 wheels.</li>
-<li>Every Containerfile builds on <code>python:3.14-slim-bookworm</code>: the same Debian release as before, so the system libraries (SQLite 3.40, ffmpeg, libsndfile) do not change.</li>
+<li>Every Containerfile builds on <code>python:3.14-slim-bookworm</code>: the same Debian release as before, so the system libraries (SQLite 3.40, libsndfile, and the then-shipped media packages) did not change at the 3.14 cut.</li>
 </ul>
 <h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
 <ul>
@@ -4617,11 +4645,6 @@
 <td>3.46.1</td>
 </tr>
 <tr>
-<td>FFmpeg</td>
-<td>5.1.9</td>
-<td>7.1.6</td>
-</tr>
-<tr>
 <td>ALSA library package</td>
 <td><code>libasound2</code></td>
 <td><code>libasound2t64</code></td>
@@ -4640,7 +4663,7 @@
 </table>
 <ul>
 <li><strong>SQLite:</strong> the file format is unchanged in both directions. The station database written by the bookworm images, its write-ahead log included, opens, passes <code>integrity_check</code> and <code>foreign_key_check</code>, and is written by the trixie images; the bookworm images read it again afterwards, which a rollback to the previous images needs. <code>VACUUM INTO</code> gives a copy both read. Development still runs the SQLite of uv's Python (3.53), so the gap <a href="../0039-schema-migrations/">ADR-0039</a> describes remains, now between 3.53 and 3.46.</li>
-<li><strong>FFmpeg:</strong> the Recorder's segments are checked in its image by <code>tests/system/test_recorder_segment_integrity.py</code>, not by the integration tests, which run the host's FFmpeg. For ALSA input, 7.1.6 lists only <code>-channels</code>, as 5.1.9 did; <code>-ch_layout</code> alone fails there.</li>
+<li><strong>Audio capture &amp; FLAC encoding (updated 2026-12-11, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> The container Recorder and its external audio CLI were deleted on 2026-12-11 (superseding <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>). Recorder capture now runs in the standalone native Rust binary linked against Debian trixie's <code>libasound2t64</code>, <code>libflac14</code>, and <code>libsoxr0</code>, verified directly against the binary by <code>tests/system/test_recorder_segment_integrity.py</code>.</li>
 <li><strong>Raspberry Pi:</strong> every image builds for <code>linux/arm64</code> from wheels; nothing is compiled in the image.</li>
 </ul>
 <h2 id="6-update-2026-12-09-onnxruntime-as-second-cp315-blocker">6. Update (2026-12-09): onnxruntime as second cp315 blocker<a class="headerlink" href="#6-update-2026-12-09-onnxruntime-as-second-cp315-blocker" title="Permanent link">&para;</a></h2>

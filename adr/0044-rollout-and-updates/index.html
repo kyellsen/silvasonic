@@ -3131,6 +3131,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4753,7 +4781,7 @@
 <li><strong>Custom TLS Server PKI / ignoring TLS validation:</strong> Rejected. Stations reach public HTTPS (<code>updates.silvasonic.de</code>), not air-gapped factory networks; standard public TLS plus independent RAUC bundle signatures cover both transport and artifact integrity.</li>
 <li><strong>Push updates via MQTT / WebSockets or Ansible Pull over Tailscale:</strong> Rejected. Adds persistent brokers or VPN lock-in (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>); outbound HTTPS pull works behind every residential router and CGNAT for 10+ years, and Tailscale stays optional owner remote access (<a href="../0035-https-and-certificates/">ADR-0035</a>).</li>
 <li><strong>Container registry (<code>ghcr.io</code>) + <code>podman auto-update</code> for station services:</strong> Rejected. Station services leave containers in v0.13.0; <code>ghcr.io</code> remains solely for the fleet server image (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</li>
-<li><strong>Separate OS and application update ecosystems:</strong> Rejected for the Pi 5 appliance. Untested version combinations between OS, FFmpeg, Python and Silvasonic are a major failure source over a 10-year lifetime.</li>
+<li><strong>Separate OS and application update ecosystems:</strong> Rejected for the Pi 5 appliance. Untested version combinations between OS, native audio libraries, Python and Silvasonic are a major failure source over a 10-year lifetime.</li>
 <li><strong>Hardware anti-rollback counters:</strong> Rejected. Prevents local debugging/recovery on standard Pi 5 hardware; software anti-rollback plus unmounted inactive slot is proportionate.</li>
 <li><strong>Mender:</strong> Rejected as primary choice. Heavier server-side management footprint than RAUC; RAUC is pure LGPL-2.1 on-device tooling that pairs cleanly with a stateless static mirror and Silvasonic's own fleet server.</li>
 </ul>

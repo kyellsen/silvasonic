@@ -3120,6 +3120,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4638,7 +4666,7 @@
 If we hardcode singleton workers into the existing hardware evaluation loop, we violate the Single Responsibility Principle and risk a configuration error in a background worker crashing the evaluation loop, thereby halting audio recordings (Primary Directive: Data Capture Integrity).</p>
 <h2 id="decision">Decision<a class="headerlink" href="#decision" title="Permanent link">&para;</a></h2>
 <p>We will decouple Tier 2 orchestration into separate <strong>State Evaluators</strong>:
-1. <strong><code>MicrophoneStateEvaluator</code></strong>: Dedicated exclusively to mapping microphones to Recorder containers.
+1. <strong><code>MicrophoneStateEvaluator</code></strong>: Dedicated exclusively to mapping microphones to desired Recorder configurations (originally Recorder containers; since 2026-12-11 atomic native <code>RecorderConfig</code> files under <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>).
 2. <strong><code>SystemWorkerEvaluator</code></strong>: A new, generic evaluator that manages singleton system workers.</p>
 <h3 id="separation-of-concerns-orchestration-vs-configuration">Separation of Concerns: Orchestration vs. Configuration<a class="headerlink" href="#separation-of-concerns-orchestration-vs-configuration" title="Permanent link">&para;</a></h3>
 <p>Lifecycle orchestration (start/stop) and domain configuration (thresholds, intervals) are <strong>strictly separated</strong>:</p>

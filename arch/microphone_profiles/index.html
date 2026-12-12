@@ -3153,6 +3153,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4697,7 +4725,7 @@
 <p><strong>Status:</strong> Normative (Mandatory) · <strong>Scope:</strong> Audio Hardware Configuration</p>
 </blockquote>
 <h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<p>The <code>microphone_profiles</code> table stores hardware-specific configuration for each supported microphone type. Profiles are referenced by the <code>microphones</code> table and injected into Recorder containers at launch time (Profile Injection).</p>
+<p>The <code>microphone_profiles</code> table stores hardware-specific configuration for each supported microphone type. Profiles are referenced by the <code>microphones</code> table and written into atomic native Recorder config files (<code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code>, <a href="../contracts/recorder_config/">recorder-config</a>).</p>
 <p>For the database schema, see:
 - SQLAlchemy Model: <a href="https://github.com/kyellsen/silvasonic/blob/main/packages/core/src/silvasonic/core/database/models/profiles.py"><code>profiles.py</code></a>
 - Microphone FK: <a href="https://github.com/kyellsen/silvasonic/blob/main/packages/core/src/silvasonic/core/database/models/system.py"><code>system.py</code></a> — <code>microphones.profile_slug → microphone_profiles.slug</code></p>
@@ -4889,7 +4917,7 @@ and the 1-second latency is imperceptible for the use case. See <a href="../../a
 <tr>
 <td><strong>Profile injection</strong></td>
 <td>Controller</td>
-<td>Env vars <code>SILVASONIC_RECORDER_DEVICE</code>, <code>SILVASONIC_RECORDER_PROFILE_SLUG</code>, <code>SILVASONIC_RECORDER_CONFIG_JSON</code> at <code>containers.run()</code></td>
+<td>Atomic JSON file <code>&lt;data_root&gt;/config/recorder/&lt;instance_id&gt;.json</code> (<code>contracts/recorder-config</code>) watched by <code>silvasonic-recorder@&lt;instance_id&gt;.service</code></td>
 </tr>
 </tbody>
 </table>

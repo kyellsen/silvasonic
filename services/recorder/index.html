@@ -2989,6 +2989,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4395,11 +4423,7 @@
 
 <h1 id="recorder-service">Recorder Service<a class="headerlink" href="#recorder-service" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Partial (since v0.2.0) · <strong>Tier:</strong> 2</p>
-<p>[!WARNING]
-<strong>Docs-as-Code Trap:</strong>
-This is a temporary <strong>Planning Document</strong>. When the service is implemented, do <strong>NOT</strong> copy this file into the source code as its <code>README.md</code>!
-Instead, strictly follow the rules in <code>docs/STRUCTURE.md</code> for Service READMEs (no paraphrased endpoints, no DB tables). Once implemented, this file must be replaced by an abstract link-stub.</p>
+<p><strong>Status:</strong> Implemented (native Rust binary, <a href="../../adr/0042-native-units-rust-first/">ADR-0042</a>, <a href="../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>) · <strong>Tier:</strong> 2 (Native systemd template unit <code>silvasonic-recorder@&lt;instance_id&gt;.service</code>)</p>
 </blockquote>
 <p>→ Full documentation: <a href="https://github.com/kyellsen/silvasonic/blob/main/services/recorder/README.md">services/recorder/README.md</a></p>
 

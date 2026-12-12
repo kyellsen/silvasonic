@@ -3094,6 +3094,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4583,7 +4611,7 @@
 <p>Every Silvasonic station service periodically writes a single JSON document describing its health, activity, release version, and service-specific status. This replaces Redis status keys and container HTTP <code>/healthy</code> probes while keeping one identical format across Python and Rust services.</p>
 <h2 id="2-file-location-ownership-transport">2. File Location, Ownership &amp; Transport<a class="headerlink" href="#2-file-location-ownership-transport" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>AS-IS (containers):</strong> Written to <code>$XDG_RUNTIME_DIR/silvasonic/&lt;instance_id&gt;/status.json</code> (mounted at <code>/run/silvasonic</code> in containers) alongside legacy Redis <code>SET</code>/<code>PUBLISH</code>.</li>
+<li><strong>AS-IS (containers + native Recorder):</strong> Written to <code>&lt;runtime_path&gt;/&lt;instance_id&gt;/status.json</code> (default <code>/run/silvasonic/&lt;instance_id&gt;/status.json</code> on stations, mounted at <code>/run/silvasonic</code> in containers; on developer hosts without <code>/run/silvasonic</code>, <code>scripts/compose.py</code> falls back quietly to <code>$XDG_RUNTIME_DIR/silvasonic</code>). Containerized Python services still write legacy Redis <code>SET</code>/<code>PUBLISH</code> alongside the file; the native Rust Recorder writes only <code>status.json</code>.</li>
 <li><strong>TO-BE (native units, <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a>):</strong> Written to <code>&lt;runtime_path&gt;/&lt;instance_id&gt;/status.json</code> (default <code>/run/silvasonic/&lt;instance_id&gt;/status.json</code>, tmpfs). <code>/run/silvasonic</code> is created and owned exclusively by one <code>systemd-tmpfiles</code> rule (<code>silvasonic:silvasonic</code>, <code>0755</code>); no service unit declares <code>RuntimeDirectory=silvasonic</code>. Redis is removed.</li>
 <li><strong>Atomic replace:</strong> Writers write to <code>.status.json.tmp</code> in the instance's subdirectory and call <code>rename(2)</code> onto <code>status.json</code>. Readers never observe a partial document.</li>
 <li><strong>Safety limits:</strong> Readers open files with <code>O_NOFOLLOW | O_NONBLOCK</code>, require a regular file, and ignore any document larger than <strong>64 KiB</strong> (<code>MAX_STATUS_BYTES</code>).</li>

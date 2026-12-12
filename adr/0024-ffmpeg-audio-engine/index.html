@@ -3109,6 +3109,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4606,7 +4634,7 @@
 
 <h1 id="adr-0024-ffmpeg-audio-engine-externalizing-the-real-time-audio-path">ADR-0024: FFmpeg Audio Engine — Externalizing the Real-Time Audio Path<a class="headerlink" href="#adr-0024-ffmpeg-audio-engine-externalizing-the-real-time-audio-path" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Superseded for stations by <a href="../0042-native-units-rust-first/">ADR-0042</a> • <strong>Date:</strong> 2026-03-25 — The GIL-free capture principle still holds (now in the standalone Rust Recorder under <a href="../0042-native-units-rust-first/">ADR-0042</a>); Python+FFmpeg stays untouched only as the Stage 1 fallback until the soak passes.</p>
+<p><strong>Status:</strong> Superseded by <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> and <a href="../0042-native-units-rust-first/">ADR-0042</a> • <strong>Date:</strong> 2026-03-25 (Superseded 2026-12-11) — The GIL-free capture principle still holds in the standalone native Rust Recorder (<a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>). On 2026-12-11 the owner decided to replace the Python/FFmpeg Recorder directly with no fallback on the station; its source package, container image, and Compose service have been deleted (rollback is git history and release tags).</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>The Recorder service (v0.4.0) captures audio via Python libraries (<code>sounddevice</code> + <code>soundfile</code> + <code>soxr</code>). The PortAudio callback runs in a C thread, but re-enters Python to enqueue data — exposing the audio path to GIL contention and Garbage Collector pauses.</p>

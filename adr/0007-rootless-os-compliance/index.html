@@ -3120,6 +3120,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4685,7 +4713,7 @@
 <blockquote>
 <p>[!NOTE]
 RPi-specific groups like <code>gpio</code>, <code>spi</code>, and <code>i2c</code> are <strong>NOT</strong> required by Silvasonic.
-The Recorder uses only ALSA (via FFmpeg) for audio capture.
+The Recorder uses only ALSA for audio capture (native Rust binary under <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>).
 Future sensor extensions (BME680, SPS30) may require I²C/SPI — handle at that time.</p>
 </blockquote>
 <h2 id="6-privileged-exceptions">6. Privileged Exceptions<a class="headerlink" href="#6-privileged-exceptions" title="Permanent link">&para;</a></h2>
@@ -4709,9 +4737,9 @@ Future sensor extensions (BME680, SPS30) may require I²C/SPI — handle at that
 <td>Specific capabilities (<code>CAP_SYS_ADMIN</code>) — insufficient for full socket access and sysfs traversal.</td>
 </tr>
 <tr>
-<td><strong>Recorder</strong></td>
-<td>Requires direct ALSA access to <code>/dev/snd</code> character devices for audio capture. <code>privileged: true</code> eliminates cross-distro issues (GID differences, SELinux labeling) without complex runtime detection.</td>
-<td><code>group_add</code> with numeric GID + <code>security_opt: [label=disable]</code> — worked but required host-side env var injection (<code>HOST_AUDIO_GID</code>, <code>HOST_SELINUX</code>) and runtime detection logic. Rejected for KISS.</td>
+<td><strong>Recorder</strong> <em>(retired container, 2026-12-11)</em></td>
+<td>Previously required privileged container access to <code>/dev/snd</code>; replaced by the native systemd template unit <code>silvasonic-recorder@.service</code> with <code>DevicePolicy=closed</code> and <code>DeviceAllow=char-alsa rw</code> (<a href="../0042-native-units-rust-first/">ADR-0042</a>, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>).</td>
+<td><code>group_add</code> with numeric GID + <code>security_opt: [label=disable]</code> — superseded by the native unit.</td>
 </tr>
 </tbody>
 </table>

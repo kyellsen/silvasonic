@@ -3081,6 +3081,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4551,7 +4579,8 @@
 <h1 id="adr-0022-live-log-streaming-podman-logs-via-redis-sse">ADR-0022: Live Log Streaming — Podman Logs via Redis SSE<a class="headerlink" href="#adr-0022-live-log-streaming-podman-logs-via-redis-sse" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Status:</strong> Amended by <a href="../0042-native-units-rust-first/">ADR-0042</a> • <strong>Date:</strong> 2026-02-23</p>
-<p>Under <a href="../0042-native-units-rust-first/">ADR-0042</a> (completing <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 2), live station logs move from Podman and Redis Pub/Sub to <code>systemd-journald</code> read by the Station API and filtered to <code>silvasonic-*.service</code> units.</p>
+<p><strong>AS-IS (2026-12-11, Stage 1 cut-over):</strong> Native Recorder units (<code>silvasonic-recorder@*.service</code>, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>) log structured JSON directly to <code>systemd-journald</code> (<code>journalctl -u 'silvasonic-recorder@*'</code>) and are no longer forwarded over Redis <code>silvasonic:logs</code> or shown in the Station API log view. Redis <code>silvasonic:logs</code> currently carries only the containerized analysis workers (<code>birdnet</code>, <code>bats</code>).</p>
+<p><strong>TO-BE (Stage 2):</strong> Under <a href="../0042-native-units-rust-first/">ADR-0042</a> (completing <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 2), all station live logs move from Podman and Redis Pub/Sub to <code>systemd-journald</code> read by the Station API and filtered to <code>silvasonic-*.service</code> units.</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>The Web-Interface needs to display real-time container logs for debugging and monitoring purposes. Users should be able to observe service activity (e.g., "BirdNET analysis running...", "Recorder started for ultramic-01") directly in the browser without SSH access.</p>

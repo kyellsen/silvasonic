@@ -3070,6 +3070,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../0053-environmental-data-model-and-sources/" class="md-nav__link">
         
   
@@ -4528,26 +4556,26 @@
 
 <h1 id="adr-0045-one-language-per-building-block-rust-kernels-where-the-station-computes">ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes<a class="headerlink" href="#adr-0045-one-language-per-building-block-rust-kernels-where-the-station-computes" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Amended by <a href="../0042-native-units-rust-first/">ADR-0042</a> • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02)</p>
-<p><strong>Amended 2026-12-10 (<a href="../0042-native-units-rust-first/">ADR-0042</a>, B-12):</strong> The admission rule of §2 (when a building block may move to Rust) <strong>stays in force</strong>; the earlier exclusions ("capture stays FFmpeg" and "all Rust lives in one crate / one wheel") are replaced by <a href="../0042-native-units-rust-first/">ADR-0042</a> (standalone Rust Recorder binary without FFmpeg, Rust crates where the admission rule is met, and a later Rust network helper strictly for security so no interpreter runs as root).</p>
+<p><strong>Status:</strong> Amended by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02)</p>
+<p><strong>Amended 2026-12-10 / 2026-12-11 (<a href="../0042-native-units-rust-first/">ADR-0042</a> B-12, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> The admission rule of §2 (when a building block may move to Rust) <strong>stays in force</strong>; the earlier exclusions (keeping the superseded <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> capture engine and keeping all Rust in one crate / one wheel) are replaced by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> (standalone native Rust Recorder binary, Rust crates where the admission rule is met, and a later Rust network helper strictly for security so no interpreter runs as root).</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
-<p>Silvasonic is Python, FFmpeg and C++ runtimes today. Rust appears in the records twice, both times as a "no":</p>
+<p><em>(Historical context at 2026-12-02, prior to <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>:)</em> Silvasonic used Python, the external capture engine of <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>, and C++ runtimes. Rust had appeared in the records twice, both times as a "no":</p>
 <ul>
-<li><a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> rejected a Rust capture CLI: FFmpeg gives the Recorder the same robustness without a second code base.</li>
+<li><a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> (since superseded by <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>) had rejected a Rust capture CLI to avoid a second code base.</li>
 <li>An analysis on 2026-11-10 ("container or a Rust binary for edge devices", recorded in no ADR) concluded: no Rust before v1.0.0. Its lasting result was fewer processes (status without Redis, <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>; systemd as supervisor, ADR-0042), not a change of language.</li>
 </ul>
 <p>On 2026-12-02 Kyell asked for Rust kernels here as in Arbosphere, the sister product of the same family, where computation happens, to optimise performance on the station now and on a server later. Arbosphere fixed its rule on 2026-11-17 (ADR "One language per building block" in its repository): a block lives in one language, whole; Rust for the bytes of file formats and for arithmetic that must give the same numbers outside Python; Python for everything that a numeric library already does natively or that talks to a database, a network or a store.</p>
 <p>Where the station's time goes decides where Rust can help:</p>
 <ul>
-<li><strong>Capture and resampling</strong> run in FFmpeg (C). The Recorder is the most protected path; new code there is a risk, not a gain. The prior-art survey of 2026-11 (§3.7 of <a href="../../development/research/prior_art_2026_11/">prior_art_2026_11.md</a>) found that two independent Rust bird stations record through FFmpeg or <code>arecord</code> as well, and that <code>cpal</code> became credible for 24/7 capture only with 0.18.0.</li>
+<li><strong>Capture and resampling</strong> <em>(amended 2026-12-10 / 2026-12-11 by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</em> At 2026-12-02 capture ran via <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>'s C subprocess (noting §3.7 of <a href="../../development/research/prior_art_2026_11/">prior_art_2026_11.md</a>). It has since moved to the standalone native Rust Recorder binary (<code>crates/silvasonic-recorder</code>, linked against <code>alsa-lib</code>, <code>libsoxr</code>, and <code>libFLAC</code>).</li>
 <li><strong>Model inference</strong> runs in ONNX Runtime or LiteRT (C++). A Rust caller adds nothing to the time spent inside the model.</li>
 <li><strong>Arrays, audio files and the database</strong> run in NumPy, libsndfile and SQLite (C).</li>
 <li><strong>What is left in Python</strong> is orchestration, I/O and a few loops over samples. Today that is little. It grows with the features the roadmap plans: spectrograms of recordings up to 384 kHz for the web interface (v0.11.0), an ultrasonic activity trigger and band levels for the bat worker (v0.15.0), sound levels and acoustic indices (v1.2.0). Each of these runs over millions of samples per segment, and some of them must give the same picture on the station, on a server and in the browser.</li>
 </ul>
 <p>On a Raspberry Pi the larger cost is often not compute but memory per process: each Python service holds 60–95 MB after its imports (measured on a laptop on 2026-11-09). A Rust kernel inside a Python service does not lower that; fewer processes do (ADR-0041, ADR-0042).</p>
 <h2 id="2-decision">2. Decision<a class="headerlink" href="#2-decision" title="Permanent link">&para;</a></h2>
-<p><strong>We chose:</strong> one language per building block, with Rust for the signal kernels and Python, FFmpeg and the model runtimes for everything else.</p>
+<p><strong>We chose:</strong> one language per building block, with Rust for the signal kernels (and, as amended by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>, for the standalone Recorder binary and later the root network helper) and Python plus the native C/C++ model runtimes for everything else.</p>
 <table>
 <thead>
 <tr>
@@ -4558,9 +4586,9 @@
 </thead>
 <tbody>
 <tr>
-<td>Capture and resampling (Recorder)</td>
-<td>FFmpeg, driven by Python</td>
-<td><a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>: the most protected path gets no new code</td>
+<td>Capture, resampling, and FLAC encoding (Recorder)</td>
+<td>Rust binary (<code>alsa-lib</code>, <code>libsoxr</code>, <code>libFLAC</code>)</td>
+<td>Amended 2026-12-10/11 by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>, superseding <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a></td>
 </tr>
 <tr>
 <td>Model inference</td>
