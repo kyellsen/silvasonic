@@ -651,7 +651,8 @@
           {%- set ns = namespace(compose_has_recorder=('recorder' in services)) -%}
           {%- for _name, svc in services.items() -%}
           {%-   set img = (svc.image | default('')) | string -%}
-          {%-   set df = ((svc.build.dockerfile | default('')) if (svc.build is mapping) else '') | string -%}
+          {%-   set build = svc.build | default(none) -%}
+          {%-   set df = (build.dockerfile | default('') if build is mapping else '') | string -%}
           {%-   if 'silvasonic_recorder' in img or 'silvasonic-recorder' in img or 'services/recorder' in df -%}
           {%-     set ns.compose_has_recorder = true -%}
           {%-   endif -%}
