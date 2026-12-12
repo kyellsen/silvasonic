@@ -17,8 +17,12 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import py_compile
+import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -534,3 +538,393 @@ class TestPackagingAndCiVenvProof:
         # No custom retry shell loop.
         assert "for attempt" not in commands
         assert "until docker pull" not in commands
+
+
+def _read_pyc_header(pyc_path: Path) -> tuple[bytes, int]:
+    """Return ``(magic_bytes, flags)`` from a PEP 552 ``.pyc`` header."""
+    header = pyc_path.read_bytes()[:16]
+    assert len(header) == 16, f"truncated .pyc header: {pyc_path}"
+    return header[:4], struct.unpack("<I", header[4:8])[0]
+
+
+def _make_synthetic_release_tree(base: Path) -> tuple[Path, Path, Path]:
+    """Create a minimal synthetic ``<release>/{python,venv}/lib`` tree for bytecode tests."""
+    release_dir = base / "0.13.0+01234567"
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    stdlib_dir = release_dir / "python" / "lib" / py_ver
+    site_packages = release_dir / "venv" / "lib" / py_ver / "site-packages"
+    stdlib_dir.mkdir(parents=True)
+    site_packages.mkdir(parents=True)
+
+    (stdlib_dir / "synth_stdlib_mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (stdlib_dir / "precompiled_ts_mod.py").write_text("TS_VALUE = 7\n", encoding="utf-8")
+    py_compile.compile(
+        str(stdlib_dir / "precompiled_ts_mod.py"),
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    )
+
+    compiled_pkg = site_packages / "compiled_pkg"
+    compiled_pkg.mkdir()
+    (compiled_pkg / "__init__.py").write_text("from . import helper\n", encoding="utf-8")
+    (compiled_pkg / "helper.py").write_text("ANSWER = 123\n", encoding="utf-8")
+
+    uncompiled_pkg = site_packages / "uncompiled_pkg"
+    uncompiled_pkg.mkdir()
+    (uncompiled_pkg / "__init__.py").write_text("MISSING_PYC = True\n", encoding="utf-8")
+
+    return release_dir, stdlib_dir, site_packages
+
+
+def _set_tree_readonly(root: Path, *, readonly: bool) -> None:
+    """Toggle write bits on every file and directory under ``root``."""
+    entries = sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+    if readonly:
+        for path in entries:
+            if path.is_symlink():
+                continue
+            os.chmod(path, 0o555 if path.is_dir() else 0o444)
+        os.chmod(root, 0o555)
+    else:
+        os.chmod(root, 0o755)
+        for path in reversed(entries):
+            if path.is_symlink():
+                continue
+            os.chmod(path, 0o755 if path.is_dir() else 0o644)
+
+
+@pytest.mark.unit
+class TestReleaseBytecode:
+    """R1-R3 & R6: bytecode compilation, hash-based travel survival, and behavioural proof."""
+
+    def test_compile_release_bytecode_covers_stdlib_and_venv_with_unchecked_hash(
+        self, tmp_path: Path
+    ) -> None:
+        release_dir, stdlib_dir, site_packages = _make_synthetic_release_tree(tmp_path)
+        ts_pyc = Path(importlib.util.cache_from_source(str(stdlib_dir / "precompiled_ts_mod.py")))
+        assert _read_pyc_header(ts_pyc)[1] == 0
+
+        result = build_venv.compile_release_bytecode(
+            release_dir,
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+        assert result["invalidation_mode"] == build_venv.BYTECODE_INVALIDATION_MODE
+        assert build_venv.BYTECODE_INVALIDATION_MODE == "unchecked-hash"
+
+        for src in (
+            stdlib_dir / "synth_stdlib_mod.py",
+            stdlib_dir / "precompiled_ts_mod.py",
+            site_packages / "compiled_pkg" / "__init__.py",
+            site_packages / "compiled_pkg" / "helper.py",
+            site_packages / "uncompiled_pkg" / "__init__.py",
+        ):
+            pyc = Path(importlib.util.cache_from_source(str(src)))
+            assert pyc.is_file(), f"missing compiled bytecode for {src}"
+            magic, flags = _read_pyc_header(pyc)
+            assert magic == importlib.util.MAGIC_NUMBER
+            # PEP 552 unchecked-hash: bit 0 (hash-based) set, bit 1 (check_source) clear.
+            assert flags == 0b01, f"expected unchecked-hash flags (0b01) for {pyc}, got {flags:#b}"
+
+    def test_verify_release_bytecode_fails_and_names_uncompiled_module(
+        self, tmp_path: Path
+    ) -> None:
+        release_dir, _stdlib_dir, site_packages = _make_synthetic_release_tree(tmp_path)
+        for src in (
+            site_packages / "compiled_pkg" / "__init__.py",
+            site_packages / "compiled_pkg" / "helper.py",
+        ):
+            py_compile.compile(
+                str(src),
+                invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+            )
+
+        uncompiled_pyc = Path(
+            importlib.util.cache_from_source(str(site_packages / "uncompiled_pkg" / "__init__.py"))
+        )
+        assert not uncompiled_pyc.exists()
+
+        with pytest.raises(build_venv.VenvBuildError) as exc_info:
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("compiled_pkg", "uncompiled_pkg"),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
+            )
+
+        msg = str(exc_info.value)
+        assert "uncompiled_pkg" in msg
+        assert "compiled_pkg" not in msg
+        # Verification ran with bytecode writing disabled; it must not create the missing .pyc.
+        assert not uncompiled_pyc.exists()
+
+        # Once compiled, the exact same check passes.
+        py_compile.compile(
+            str(site_packages / "uncompiled_pkg" / "__init__.py"),
+            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        )
+        summary = build_venv.verify_release_bytecode(
+            release_dir=release_dir,
+            required_modules=("compiled_pkg", "uncompiled_pkg"),
+            python_executable=Path(sys.executable),
+            extra_sys_path=(site_packages,),
+        )
+        assert summary["ok"] is True
+        assert summary["invalidation_mode"] == "unchecked-hash"
+        assert summary["dont_write_bytecode"] is True
+        assert summary["compiled_from_source"] == 0
+        assert summary["modules_checked"] == 3
+
+    def test_verify_release_bytecode_rejects_stale_and_timestamp_bytecode(
+        self, tmp_path: Path
+    ) -> None:
+        release_dir, _stdlib_dir, site_packages = _make_synthetic_release_tree(tmp_path)
+        build_venv.compile_release_bytecode(
+            release_dir,
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+
+        # Case 1: .py edited after unchecked-hash compile -> caught via --check-hash-based-pycs.
+        helper_py = site_packages / "compiled_pkg" / "helper.py"
+        helper_py.write_text("ANSWER = 999\n", encoding="utf-8")
+        with pytest.raises(build_venv.VenvBuildError, match=r"compiled_pkg\.helper"):
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("compiled_pkg", "uncompiled_pkg"),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
+            )
+
+        # Recompile cleanly, then overwrite one .pyc with timestamp-mode bytecode.
+        build_venv.compile_release_bytecode(
+            release_dir,
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+        py_compile.compile(
+            str(site_packages / "uncompiled_pkg" / "__init__.py"),
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+        with pytest.raises(build_venv.VenvBuildError, match="uncompiled_pkg"):
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("compiled_pkg", "uncompiled_pkg"),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(site_packages,),
+            )
+
+    def test_copied_tree_with_changed_mtimes_survives_read_only_import(
+        self, tmp_path: Path
+    ) -> None:
+        # Build compiled hash-based tree, then copy it and shift every mtime (simulating tar +
+        # install.py unpacking with fresh wall-clock mtimes).
+        src_release, _stdlib_dir, _site_packages = _make_synthetic_release_tree(tmp_path / "build")
+        build_venv.compile_release_bytecode(
+            src_release,
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+
+        copied_release = tmp_path / "station" / "0.13.0+01234567"
+        shutil.copytree(src_release, copied_release)
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        copied_site = copied_release / "venv" / "lib" / py_ver / "site-packages"
+
+        # Shift all .py and .pyc mtimes (with .py newer than .pyc, which breaks timestamp mode).
+        for path in copied_release.rglob("*.pyc"):
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        for path in copied_release.rglob("*.py"):
+            os.utime(path, (1_700_086_400, 1_700_086_400))
+
+        _set_tree_readonly(copied_release, readonly=True)
+        try:
+            # R2 runtime conditions: sys.dont_write_bytecode unset, default hash validation,
+            # directory read-only for the running user.
+            summary = build_venv.verify_release_bytecode(
+                release_dir=copied_release,
+                required_modules=("compiled_pkg", "uncompiled_pkg"),
+                python_executable=Path(sys.executable),
+                extra_sys_path=(copied_site,),
+                check_hash_based_pycs="default",
+                dont_write_bytecode=False,
+            )
+            assert summary["ok"] is True
+            assert summary["dont_write_bytecode"] is False
+            assert summary["compiled_from_source"] == 0
+            assert summary["modules_checked"] == 3
+        finally:
+            _set_tree_readonly(copied_release, readonly=False)
+
+        # Negative control: timestamp-mode bytecode breaks under the exact same travel simulation.
+        ts_release, _ts_stdlib, _ts_site = _make_synthetic_release_tree(tmp_path / "ts-build")
+        build_venv.compile_release_bytecode(
+            ts_release,
+            invalidation_mode="timestamp",
+            python_executable=Path(sys.executable),
+            workers=1,
+        )
+        ts_copied = tmp_path / "ts-station" / "0.13.0+01234567"
+        shutil.copytree(ts_release, ts_copied)
+        ts_copied_site = ts_copied / "venv" / "lib" / py_ver / "site-packages"
+        for path in ts_copied.rglob("*.pyc"):
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        for path in ts_copied.rglob("*.py"):
+            os.utime(path, (1_700_086_400, 1_700_086_400))
+
+        _set_tree_readonly(ts_copied, readonly=True)
+        try:
+            with pytest.raises(build_venv.VenvBuildError, match="compiled_pkg"):
+                build_venv.verify_release_bytecode(
+                    release_dir=ts_copied,
+                    required_modules=("compiled_pkg", "uncompiled_pkg"),
+                    expected_invalidation_mode="timestamp",
+                    python_executable=Path(sys.executable),
+                    extra_sys_path=(ts_copied_site,),
+                    check_hash_based_pycs="default",
+                    dont_write_bytecode=False,
+                )
+        finally:
+            _set_tree_readonly(ts_copied, readonly=False)
+
+    def test_verify_release_bytecode_fails_when_nothing_could_be_checked(
+        self, tmp_path: Path
+    ) -> None:
+        release_dir = tmp_path / "0.13.0+01234567"
+        release_dir.mkdir()
+
+        # Missing release interpreter fails loudly.
+        with pytest.raises(build_venv.VenvBuildError, match="missing"):
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("json",),
+            )
+
+        # Zero in-release Python source modules checked fails loudly (Rule 3).
+        with pytest.raises(build_venv.VenvBuildError, match="zero"):
+            build_venv.verify_release_bytecode(
+                release_dir=release_dir,
+                required_modules=("math",),
+                python_executable=Path(sys.executable),
+            )
+
+    def test_build_release_venv_compiles_bytecode_after_uv_sync(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = build_venv.release_paths(
+            tmp_path,
+            "0.13.0",
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        events: list[str] = []
+
+        monkeypatch.setattr(build_venv, "_resolve_uv", lambda _bin: "/usr/local/bin/uv")
+
+        def fake_install_python(**_kwargs: Any) -> Path:
+            events.append("install_standalone_python")
+            return paths.python_dir / "bin" / "python3"
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            events.append(f"uv:{cmd[1]}")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_compile(release_dir: Path, **_kwargs: Any) -> dict[str, Any]:
+            assert release_dir == paths.release_dir
+            events.append("compile_release_bytecode")
+            return {"invalidation_mode": "unchecked-hash", "compiled_dirs": []}
+
+        monkeypatch.setattr(build_venv, "install_standalone_python", fake_install_python)
+        monkeypatch.setattr(build_venv.subprocess, "run", fake_run)
+        monkeypatch.setattr(build_venv, "compile_release_bytecode", fake_compile)
+
+        build_venv.build_release_venv(
+            repo_root=tmp_path,
+            paths=paths,
+            uv_bin="uv",
+            python_version="3.14",
+            offline=True,
+        )
+        assert events == ["install_standalone_python", "uv:sync", "compile_release_bytecode"]
+
+    def test_verify_release_venv_checks_stdlib_and_venv_bytecode_and_reports_summary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base = Path(sys.base_prefix).resolve()
+        if base in {Path("/usr"), Path("/usr/local")} or not (base / "bin").is_dir():
+            pytest.skip("requires standalone CPython base_prefix")
+
+        paths = build_venv.release_paths(
+            tmp_path,
+            "0.13.0",
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+
+        # Build a genuine self-contained release tree from the local standalone CPython.
+        shutil.copytree(base / "bin", paths.python_dir / "bin", symlinks=True)
+        (paths.python_dir / "lib").mkdir(parents=True)
+        for entry in (base / "lib").iterdir():
+            if entry.name.startswith("libpython"):
+                target = paths.python_dir / "lib" / entry.name
+                if entry.is_symlink():
+                    target.symlink_to(entry.readlink())
+                else:
+                    shutil.copy2(entry, target)
+        shutil.copytree(base / "lib" / py_ver, paths.python_dir / "lib" / py_ver, symlinks=True)
+
+        venv_bin = paths.venv_dir / "bin"
+        site_packages = paths.venv_dir / "lib" / py_ver / "site-packages"
+        venv_bin.mkdir(parents=True)
+        site_packages.mkdir(parents=True)
+        (venv_bin / "python").symlink_to(paths.python_dir / "bin" / py_ver)
+        (venv_bin / "python3").symlink_to("python")
+        (paths.venv_dir / "pyvenv.cfg").write_text(
+            f"home = {paths.python_dir / 'bin'}\ninclude-system-site-packages = false\n",
+            encoding="utf-8",
+        )
+
+        # Install one synthetic console script and one synthetic package into the venv.
+        script_path = venv_bin / "uvicorn"
+        script_path.write_text(f"#!{venv_bin / 'python'}\nprint('ok')\n", encoding="utf-8")
+        script_path.chmod(0o755)
+
+        pkg_dir = site_packages / "synth_station"
+        pkg_dir.mkdir()
+        (pkg_dir / "__init__.py").write_text("from . import core\n", encoding="utf-8")
+        (pkg_dir / "core.py").write_text("READY = True\n", encoding="utf-8")
+
+        monkeypatch.setattr(build_venv, "STATION_PACKAGES", ())
+        monkeypatch.setattr(build_venv, "EXCLUDED_PACKAGES", ())
+        monkeypatch.setattr(build_venv, "required_console_scripts", lambda _root: ("uvicorn",))
+        monkeypatch.setattr(
+            build_venv,
+            "required_imports",
+            lambda _root: ("synth_station", "synth_station.core", "json"),
+        )
+        monkeypatch.setattr(build_venv, "verify_tree_abi", lambda *_a, **_kw: (0, []))
+
+        # Before compilation: verify_release_venv MUST fail, and run_import_probe MUST NOT
+        # write .pyc files into the release tree while running.
+        core_pyc = Path(importlib.util.cache_from_source(str(pkg_dir / "core.py")))
+        assert not core_pyc.exists()
+        with pytest.raises(build_venv.VenvBuildError, match="synth_station"):
+            build_venv.verify_release_venv(repo_root=_ROOT, paths=paths)
+        assert not core_pyc.exists()
+
+        # After compiling the entire release tree (both python/lib and venv/lib):
+        build_venv.compile_release_bytecode(paths.release_dir)
+        summary = build_venv.verify_release_venv(repo_root=_ROOT, paths=paths)
+        assert summary["ok"] is True
+        bc = summary["bytecode_verification"]
+        assert bc["ok"] is True
+        assert bc["invalidation_mode"] == "unchecked-hash"
+        assert bc["dont_write_bytecode"] is True
+        assert bc["compiled_from_source"] == 0
+        assert bc["stdlib_modules_checked"] > 0
+        assert bc["venv_modules_checked"] >= 2
+        assert bc["modules_checked"] == bc["stdlib_modules_checked"] + bc["venv_modules_checked"]
+
+        # Removing a single .pyc from venv causes verify_release_venv to fail naming that module.
+        core_pyc.unlink()
+        with pytest.raises(build_venv.VenvBuildError, match=r"synth_station\.core"):
+            build_venv.verify_release_venv(repo_root=_ROOT, paths=paths)
+        assert not core_pyc.exists()
