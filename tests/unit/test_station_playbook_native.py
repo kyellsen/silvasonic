@@ -808,8 +808,10 @@ class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
             "station",
         ]
 
-    def test_m1_runtime_dir_recreated_after_legacy_helper_opt_out_before_start(self) -> None:
-        """M1: /run/silvasonic is recreated from tmpfiles after helper stop before stack start."""
+    def test_m1_runtime_dir_recreated_after_legacy_helper_opt_out_before_start(
+        self, tmp_path: Path
+    ) -> None:
+        """M1/C5: systemd-tmpfiles --create runs unconditionally after helper block with idempotent changed_when."""
         tasks = _load_play()["tasks"]
         native_idx, _ = _find_top_task(
             tasks, "Install or converge the native Recorder release while the old stack records"
@@ -824,70 +826,65 @@ class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
         tmpfiles_tasks = [
             t
             for t in between
-            if "ansible.builtin.command" in t
-            and t["ansible.builtin.command"].get("argv")
-            == ["systemd-tmpfiles", "--create", "/etc/tmpfiles.d/silvasonic.conf"]
+            if t.get("name") == "Apply /etc/tmpfiles.d/silvasonic.conf with systemd-tmpfiles"
         ]
-        assert len(tmpfiles_tasks) == 1, (
-            "Expected a systemd-tmpfiles --create task between removing the network helper "
-            "and starting the stack so a pre-rc3 unit's RuntimeDirectory=silvasonic cannot "
-            "leave /run/silvasonic missing"
-        )
-        recreate_task = tmpfiles_tasks[0]
-        assert recreate_task.get("become") is True
+        assert len(tmpfiles_tasks) == 1
+        apply_task = tmpfiles_tasks[0]
+        assert apply_task.get("become") is True
 
-        when_clauses = recreate_task.get("when", [])
-        if isinstance(when_clauses, str):
-            when_clauses = [when_clauses]
-        assert when_clauses
+        # C5: no `when` clause may depend on /run/silvasonic being absent.
+        when = apply_task.get("when", [])
+        when_clauses = [when] if isinstance(when, str) else list(when)
+        assert when_clauses == ["silvasonic_tmpfiles_before_start.stat.exists"]
+        assert "silvasonic_runtime_dir" not in str(when_clauses)
+        assert "not " not in str(when_clauses)
 
-        def _would_run(ctx: dict[str, Any]) -> bool:
-            return all(bool(_eval_expr(str(expr), **ctx)) for expr in when_clauses)
+        # C5: changed_when comes from actual effect, never hardcoded True.
+        cw = apply_task.get("changed_when")
+        assert cw is not True
+        assert _eval_expr(str(cw), silvasonic_tmpfiles_apply={"rc": 0, "stdout": "changed"}) is True
+        assert (
+            _eval_expr(str(cw), silvasonic_tmpfiles_apply={"rc": 0, "stdout": "unchanged"}) is False
+        )
 
-        # Case A (M1): old helper deleted /run/silvasonic -> recreated before start.
-        assert (
-            _would_run(
-                {
-                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": True}},
-                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": False}},
-                    "ansible_facts": {"user_uid": 1000},
-                }
-            )
-            is True
+        # Execute the inline script against a fake systemd-tmpfiles: changed once, unchanged second time.
+        argv = apply_task["ansible.builtin.command"]["argv"]
+        assert argv[:3] == ["/usr/bin/python3", "-I", "-c"]
+        script = argv[3]
+        target_rt = tmp_path / "run_silvasonic"
+        target_nh = tmp_path / "run_helper"
+        conf = tmp_path / "silvasonic.conf"
+        conf.write_text(
+            f"d {target_rt} 0755 station station -\nd {target_nh} 0750 root station -\n",
+            encoding="utf-8",
         )
-        # Case B: /run/silvasonic left root-owned -> fixed before start.
-        assert (
-            _would_run(
-                {
-                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": True}},
-                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": True, "uid": 0}},
-                    "ansible_facts": {"user_uid": 1000},
-                }
-            )
-            is True
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        _write_fake_tool(
+            fake_bin,
+            "systemd-tmpfiles",
+            "#!/bin/sh\n"
+            f'mkdir -p "{target_rt}" "{target_nh}"\n'
+            f'chmod 0755 "{target_rt}"\n'
+            f'chmod 0750 "{target_nh}"\n',
         )
-        # Case C (R5 second play): /run/silvasonic exists and belongs to station user -> skipped.
-        assert (
-            _would_run(
-                {
-                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": True}},
-                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": True, "uid": 1000}},
-                    "ansible_facts": {"user_uid": 1000},
-                }
-            )
-            is False
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        first = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(conf)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
         )
-        # Case D: tmpfiles entry absent -> skipped.
-        assert (
-            _would_run(
-                {
-                    "silvasonic_tmpfiles_before_start": {"stat": {"exists": False}},
-                    "silvasonic_runtime_dir_before_start": {"stat": {"exists": False}},
-                    "ansible_facts": {"user_uid": 1000},
-                }
-            )
-            is False
+        assert first.stdout.strip() == "changed"
+        second = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(conf)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
         )
+        assert second.stdout.strip() == "unchanged"
 
 
 @pytest.mark.unit
