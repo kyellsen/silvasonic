@@ -593,8 +593,10 @@ class IndexerState:
         self._pending_cross_run_gaps: list[_PendingCrossRunGap] = []
         #: Intra-run frame-loss alerts observed during refresh(es), awaiting replay check.
         self._pending_frames_lost: list[_PendingFramesLost] = []
-        #: True while streaming a journal file with no prior cursor (initial cold scan).
+        #: True while streaming a workspace's pre-existing journals on its first scan.
         self._reading_initial_journal: bool = False
+        #: Workspaces whose initial cold-start journal scan has completed.
+        self._journal_scanned_workspaces: set[str] = set()
 
     def _is_entry_cacheable(self, workspace: str, raw_name: str) -> bool:
         """Return whether *raw_name* should enter the bounded in-memory journal cache.
@@ -829,6 +831,7 @@ class IndexerState:
         present_journals: set[tuple[str, str]] = set()
 
         for workspace in sorted(workspaces):
+            is_initial_workspace_scan = workspace not in self._journal_scanned_workspaces
             jdir = recordings_dir / workspace / "journal"
             try:
                 with os.scandir(jdir) as listing:
@@ -838,6 +841,7 @@ class IndexerState:
                         if parsed_date is not None:
                             daily_files.append((parsed_date, entry.name, Path(entry.path)))
             except FileNotFoundError, NotADirectoryError:
+                self._journal_scanned_workspaces.add(workspace)
                 continue
             except OSError as exc:
                 log.warning(
@@ -848,6 +852,7 @@ class IndexerState:
                 continue
 
             daily_files.sort(key=lambda item: (item[0], item[1]))
+            workspace_read_failed = False
             for _file_date, fname, jpath in daily_files:
                 try:
                     st = os.stat(jpath)
@@ -861,7 +866,7 @@ class IndexerState:
                 cursor = self._journal_cursors.get(cursor_key)
                 if cursor is not None and cursor.is_unchanged(st):
                     continue
-                is_initial_file_read = cursor is None
+                is_initial_file_read = is_initial_workspace_scan and cursor is None
                 if cursor is None or cursor.inode != st.st_ino or st.st_size < cursor.offset:
                     offset = 0
                 else:
@@ -923,6 +928,7 @@ class IndexerState:
                             if parsed is not None:
                                 self._record_journal_entry(workspace, parsed)
                 except OSError as exc:
+                    workspace_read_failed = True
                     log.warning(
                         "indexer.journal_read_failed",
                         workspace=workspace,
@@ -937,6 +943,9 @@ class IndexerState:
                     st.st_ino, offset, max(st.st_size, offset), st.st_mtime_ns
                 )
 
+            if not workspace_read_failed:
+                self._journal_scanned_workspaces.add(workspace)
+
         self._flush_tentative_runs()
         for stale_key in self._journal_cursors.keys() - present_journals:
             del self._journal_cursors[stale_key]
@@ -947,6 +956,7 @@ class IndexerState:
             del self._journal_entries[stale_ws]
         for stale_ws in list(self._run_watermarks.keys() - workspaces):
             del self._run_watermarks[stale_ws]
+        self._journal_scanned_workspaces &= workspaces
 
         for workspace, bucket in list(self._journal_entries.items()):
             raw_dir = self._directories.get((workspace, RAW))
