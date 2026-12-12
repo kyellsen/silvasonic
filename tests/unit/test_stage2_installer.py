@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -233,6 +234,7 @@ def _build_stage2_tarball(
     web_marker: str = "v1",
     caddyfile_extra: str = "",
     journald_extra: str = "",
+    validate_manifest: bool = True,
 ) -> tuple[Path, str]:
     """Pack a Stage 1 or Stage 2 release tarball directly from fixture trees and repo host files."""
     arch_token, target_arch = _host_arch_pair()
@@ -343,8 +345,9 @@ def _build_stage2_tarball(
     if models is not None:
         manifest["models"] = models
 
-    # Prove every fixture manifest conforms to contracts/release-manifest v1.1.0.
-    ReleaseManifest.model_validate(manifest)
+    if validate_manifest:
+        # Prove every valid fixture manifest conforms to contracts/release-manifest v1.1.0.
+        ReleaseManifest.model_validate(manifest)
 
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     tar_payloads.append(("manifest.json", manifest_bytes, 0o644))
@@ -1301,3 +1304,437 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert marker_hash not in captured.err
         assert marker_user not in captured.out
         assert marker_user not in captured.err
+
+
+def _make_zip_file(dest: Path, members: dict[str, bytes]) -> tuple[Path, str]:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return dest, hashlib.sha256(dest.read_bytes()).hexdigest()
+
+
+@pytest.mark.unit
+class TestStage2ModelStaging:
+    """R2(c): stdlib exact-path ML model verification and atomic staging."""
+
+    def test_stages_direct_onnx_null_size_label_and_exact_path_whl_and_zip_from_cache(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        cache_dir = tmp_path / "models-cache"
+        cache_dir.mkdir()
+
+        # 1. Direct .onnx asset with explicit size_bytes.
+        onnx_bytes = b"ONNX-FAKE-WEIGHTS-V3" * 64
+        (cache_dir / "birdnet").mkdir(parents=True)
+        (cache_dir / "birdnet" / "BirdNET_V3.onnx").write_bytes(onnx_bytes)
+
+        # 2. Direct label file with size_bytes=None (SHA-256 only).
+        label_bytes = b"Turdus merula_Amsel\nErithacus rubecula_Rotkehlchen\n"
+        (cache_dir / "BirdNET_Labels_de.txt").write_bytes(label_bytes)
+
+        # 3. Wheel (.whl) archive with two members verified via exact path.
+        v24_weights = b"TFLITE-V24-WEIGHTS" * 32
+        v24_labels = b"Turdus merula_Eurasian Blackbird\n"
+        whl_path, whl_sha = _make_zip_file(
+            cache_dir / "birdnetlib-0.18.1-py3-none-any.whl",
+            {
+                "birdnetlib/models/analyzer/V24_Model.tflite": v24_weights,
+                "birdnetlib/models/analyzer/V24_Labels.txt": v24_labels,
+            },
+        )
+        _ = whl_path
+        whl_url = "https://example.invalid/wheels/birdnetlib-0.18.1-py3-none-any.whl"
+
+        # 4. Zenodo-style .zip archive with a decoy file sharing the same basename.
+        geo_bytes = b"GEO-ONNX-EXACT-MEMBER" * 16
+        decoy_bytes = b"DECOY-WRONG-DIRECTORY" * 16
+        zip_path, zip_sha = _make_zip_file(
+            cache_dir / "archives" / "BirdNET_Geomodel.zip",
+            {
+                "other/Geo.onnx": decoy_bytes,
+                "BirdNET_Geomodel/Geo.onnx": geo_bytes,
+            },
+        )
+        _ = zip_path
+        zenodo_url = "https://example.invalid/records/12345/files/BirdNET_Geomodel.zip/content"
+
+        models = [
+            {
+                "id": "birdnet-v3-onnx",
+                "path": "birdnet/BirdNET_V3.onnx",
+                "source_url": "https://example.invalid/models/BirdNET_V3.onnx",
+                "size_bytes": len(onnx_bytes),
+                "sha256": hashlib.sha256(onnx_bytes).hexdigest(),
+                "license": "CC-BY-NC-SA-4.0",
+            },
+            {
+                "id": "birdnet-labels-de",
+                "path": "birdnet/BirdNET_Labels_de.txt",
+                "source_url": "https://example.invalid/labels/BirdNET_Labels_de.txt",
+                "size_bytes": None,
+                "sha256": hashlib.sha256(label_bytes).hexdigest(),
+                "license": "MIT",
+            },
+            {
+                "id": "birdnet-v24-weights",
+                "path": "birdnet/V24_Model.tflite",
+                "source_url": whl_url,
+                "size_bytes": len(v24_weights),
+                "sha256": hashlib.sha256(v24_weights).hexdigest(),
+                "license": "MIT",
+                "archive_url": whl_url,
+                "archive_sha256": whl_sha,
+                "archive_member": "birdnetlib/models/analyzer/V24_Model.tflite",
+            },
+            {
+                "id": "birdnet-v24-labels",
+                "path": "birdnet/V24_Labels.txt",
+                "source_url": whl_url,
+                "size_bytes": None,
+                "sha256": hashlib.sha256(v24_labels).hexdigest(),
+                "license": "MIT",
+                "archive_url": whl_url,
+                "archive_sha256": whl_sha,
+                "archive_member": "birdnetlib/models/analyzer/V24_Labels.txt",
+            },
+            {
+                "id": "birdnet-v3-geo",
+                "path": "birdnet/Geo.onnx",
+                "source_url": zenodo_url,
+                "size_bytes": len(geo_bytes),
+                "sha256": hashlib.sha256(geo_bytes).hexdigest(),
+                "license": "CC-BY-NC-SA-4.0",
+                "archive_url": zenodo_url,
+                "archive_sha256": zip_sha,
+                "archive_member": "BirdNET_Geomodel/Geo.onnx",
+            },
+        ]
+
+        tb, rel_id = _build_stage2_tarball(tmp_path, stage=2, models=models)
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--models-cache", str(cache_dir), str(tb)],
+        )
+        assert code == 0, out
+        assert out["ok"] is True
+        assert out["release_id"] == rel_id
+        assert out["models"]["fetched"] == 5
+        assert out["models"]["skipped"] == 0
+
+        models_dir = data_dir / "models"
+        expected_map = {
+            "birdnet/BirdNET_V3.onnx": onnx_bytes,
+            "birdnet/BirdNET_Labels_de.txt": label_bytes,
+            "birdnet/V24_Model.tflite": v24_weights,
+            "birdnet/V24_Labels.txt": v24_labels,
+            "birdnet/Geo.onnx": geo_bytes,
+        }
+        for rel, expected in expected_map.items():
+            fp = models_dir / rel
+            assert fp.is_file(), f"missing staged model {fp}"
+            assert fp.read_bytes() == expected
+            assert (fp.stat().st_mode & 0o777) == 0o644
+
+        # Second install WITHOUT --models-cache skips all 5 valid files offline (idempotent).
+        code2, out2 = _run_installer(bin_dir, ["--root", str(root), "install", str(tb)])
+        assert code2 == 0, out2
+        assert out2["already_current"] is True
+        assert out2["changed"] is False
+        assert out2["models"]["fetched"] == 0
+        assert out2["models"]["skipped"] == 5
+
+    def test_refuses_wrong_exact_archive_member_path_even_when_basename_matches(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        cache_dir = tmp_path / "cache"
+        member_bytes = b"MODEL-DATA"
+        _, whl_sha = _make_zip_file(
+            cache_dir / "pkg.whl",
+            {"wrong/prefix/Model.tflite": member_bytes},
+        )
+        whl_url = "https://example.invalid/wheels/pkg.whl"
+        models = [
+            {
+                "id": "m1",
+                "path": "birdnet/Model.tflite",
+                "source_url": whl_url,
+                "size_bytes": len(member_bytes),
+                "sha256": hashlib.sha256(member_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": whl_url,
+                "archive_sha256": whl_sha,
+                "archive_member": "expected/prefix/Model.tflite",
+            }
+        ]
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2, models=models)
+        etc_before = _tree_digest(root / "etc")
+
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--models-cache", str(cache_dir), str(tb)],
+        )
+        assert code == 4, out
+        assert out["ok"] is False
+        assert "member" in out["error"].lower()
+        assert not (root / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root / "etc") == etc_before
+        assert not (data_dir / "models" / "birdnet" / "Model.tflite").exists()
+
+    @pytest.mark.parametrize(
+        ("bad_path", "bad_member"),
+        [
+            ("birdnet/ok.tflite", "../escape.tflite"),
+            ("birdnet/ok.tflite", "/abs/path.tflite"),
+            ("birdnet/ok.tflite", "a/../../escape.tflite"),
+            ("../escape.onnx", None),
+            ("/etc/evil.onnx", None),
+        ],
+    )
+    def test_refuses_path_traversal_in_model_path_or_archive_member(
+        self, tmp_path: Path, bad_path: str, bad_member: str | None
+    ) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        entry: dict[str, Any] = {
+            "id": "evil-model",
+            "path": bad_path,
+            "source_url": "https://example.invalid/models/pkg.zip",
+            "size_bytes": 10,
+            "sha256": "a" * 64,
+            "license": "MIT",
+        }
+        if bad_member is not None:
+            entry["archive_url"] = "https://example.invalid/models/pkg.zip"
+            entry["archive_member"] = bad_member
+
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2, models=[entry], validate_manifest=False)
+        before = _tree_digest(root)
+
+        code, out = _run_installer(bin_dir, ["--root", str(root), "install", str(tb)])
+        assert code == 4, out
+        assert out["ok"] is False
+        assert _tree_digest(root) == before
+
+    @pytest.mark.parametrize(
+        "tamper_mode",
+        [
+            "tampered_archive_sha256",
+            "tampered_member_sha256",
+            "tampered_direct_size",
+            "tampered_direct_sha256",
+        ],
+    )
+    def test_refuses_tampered_archive_member_or_direct_model(
+        self, tmp_path: Path, tamper_mode: str
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        good_bytes = b"VERIFIED-WEIGHTS-BYTES"
+        tampered_bytes = b"TAMPERED-WEIGHTS-BYTES"
+        assert len(good_bytes) == len(tampered_bytes)
+
+        if tamper_mode == "tampered_archive_sha256":
+            _, real_sha = _make_zip_file(cache_dir / "arc.zip", {"dir/w.bin": good_bytes})
+            bad_sha = ("0" if real_sha[0] != "0" else "1") + real_sha[1:]
+            models = [
+                {
+                    "id": "m",
+                    "path": "bats/w.bin",
+                    "source_url": "https://example.invalid/arc.zip",
+                    "size_bytes": len(good_bytes),
+                    "sha256": hashlib.sha256(good_bytes).hexdigest(),
+                    "license": "MIT",
+                    "archive_url": "https://example.invalid/arc.zip",
+                    "archive_sha256": bad_sha,
+                    "archive_member": "dir/w.bin",
+                }
+            ]
+        elif tamper_mode == "tampered_member_sha256":
+            _, real_sha = _make_zip_file(cache_dir / "arc.zip", {"dir/w.bin": tampered_bytes})
+            models = [
+                {
+                    "id": "m",
+                    "path": "bats/w.bin",
+                    "source_url": "https://example.invalid/arc.zip",
+                    "size_bytes": len(good_bytes),
+                    "sha256": hashlib.sha256(good_bytes).hexdigest(),
+                    "license": "MIT",
+                    "archive_url": "https://example.invalid/arc.zip",
+                    "archive_sha256": real_sha,
+                    "archive_member": "dir/w.bin",
+                }
+            ]
+        elif tamper_mode == "tampered_direct_size":
+            (cache_dir / "w.onnx").write_bytes(good_bytes + b"extra")
+            models = [
+                {
+                    "id": "m",
+                    "path": "bats/w.onnx",
+                    "source_url": "https://example.invalid/w.onnx",
+                    "size_bytes": len(good_bytes),
+                    "sha256": hashlib.sha256(good_bytes).hexdigest(),
+                    "license": "MIT",
+                }
+            ]
+        else:
+            (cache_dir / "w.onnx").write_bytes(tampered_bytes)
+            models = [
+                {
+                    "id": "m",
+                    "path": "bats/w.onnx",
+                    "source_url": "https://example.invalid/w.onnx",
+                    "size_bytes": len(good_bytes),
+                    "sha256": hashlib.sha256(good_bytes).hexdigest(),
+                    "license": "MIT",
+                }
+            ]
+
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2, models=models)
+        etc_before = _tree_digest(root / "etc")
+
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--models-cache", str(cache_dir), str(tb)],
+        )
+        assert code == 4, out
+        assert out["ok"] is False
+        assert not (root / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root / "etc") == etc_before
+        models_dir = data_dir / "models"
+        if models_dir.exists():
+            leftovers = [p for p in models_dir.rglob("*") if p.is_file()]
+            assert leftovers == [], f"partial/tampered model files left behind: {leftovers}"
+
+    def test_archive_downloaded_once_and_direct_vs_archive_decided_strictly_by_archive_url(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_module("silvasonic_install_models_once", _INSTALL_SCRIPT)
+        root, data_dir = _setup_station_root(tmp_path)
+        owner = inst.resolve_data_root_owner(root, "/var/lib/silvasonic")
+        env = inst.StationEnv(data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic")
+
+        # Direct asset whose source_url happens to end with .zip (archive_url is None -> direct!).
+        direct_zip_bytes = b"RAW-DIRECT-FILE-NOT-EXTRACTED"
+        # Archive asset whose archive_url has NO .zip extension (archive_url is set -> archive!).
+        m1_bytes = b"ARCHIVE-MEMBER-1"
+        m2_bytes = b"ARCHIVE-MEMBER-2"
+        arc_path, arc_sha = _make_zip_file(
+            tmp_path / "server-archive",
+            {"sub/a.bin": m1_bytes, "sub/b.bin": m2_bytes},
+        )
+        arc_bytes = arc_path.read_bytes()
+
+        downloads: list[str] = []
+
+        def _fake_urlopen(req: Any, timeout: float = 120.0) -> io.BytesIO:
+            _ = timeout
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            downloads.append(url)
+            if url == "https://example.invalid/direct/blob.zip":
+                return io.BytesIO(direct_zip_bytes)
+            if url == "https://example.invalid/download/bundle":
+                return io.BytesIO(arc_bytes)
+            raise AssertionError(f"unexpected URL {url}")
+
+        monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+        models = [
+            {
+                "id": "direct-zip-named",
+                "path": "bats/blob.zip",
+                "source_url": "https://example.invalid/direct/blob.zip",
+                "size_bytes": len(direct_zip_bytes),
+                "sha256": hashlib.sha256(direct_zip_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": None,
+            },
+            {
+                "id": "arc-m1",
+                "path": "birdnet/a.bin",
+                "source_url": "https://example.invalid/download/bundle",
+                "size_bytes": len(m1_bytes),
+                "sha256": hashlib.sha256(m1_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": "https://example.invalid/download/bundle",
+                "archive_sha256": arc_sha,
+                "archive_member": "sub/a.bin",
+            },
+            {
+                "id": "arc-m2",
+                "path": "birdnet/b.bin",
+                "source_url": "https://example.invalid/download/bundle",
+                "size_bytes": len(m2_bytes),
+                "sha256": hashlib.sha256(m2_bytes).hexdigest(),
+                "license": "MIT",
+                "archive_url": "https://example.invalid/download/bundle",
+                "archive_sha256": arc_sha,
+                "archive_member": "sub/b.bin",
+            },
+        ]
+
+        res = inst._stage_models(
+            root,
+            env,
+            owner,
+            models,
+            models_cache=None,
+            dry_run=False,
+            actions=[],
+        )
+        assert res["fetched"] == 3
+        assert downloads == [
+            "https://example.invalid/direct/blob.zip",
+            "https://example.invalid/download/bundle",
+        ], f"expected archive downloaded exactly once, got {downloads}"
+        assert (data_dir / "models" / "bats" / "blob.zip").read_bytes() == direct_zip_bytes
+        assert (data_dir / "models" / "birdnet" / "a.bin").read_bytes() == m1_bytes
+        assert (data_dir / "models" / "birdnet" / "b.bin").read_bytes() == m2_bytes
+
+    def test_skip_models_and_dry_run_model_planning(self, tmp_path: Path) -> None:
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        models = [
+            {
+                "id": "unreachable",
+                "path": "bats/m.onnx",
+                "source_url": "https://example.invalid/unreachable/m.onnx",
+                "size_bytes": 4,
+                "sha256": hashlib.sha256(b"abcd").hexdigest(),
+                "license": "MIT",
+            }
+        ]
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2, models=models)
+
+        # Dry-run with models writes zero bytes and touches zero network.
+        before = _tree_digest(root)
+        code_dry, out_dry = _run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", str(tb)]
+        )
+        assert code_dry == 0, out_dry
+        assert _tree_digest(root) == before
+        assert any("bats/m.onnx" in a for a in out_dry["actions"])
+
+        # --skip-models installs cleanly without fetching unreachable model.
+        code_skip, out_skip = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code_skip == 0, out_skip
+        assert out_skip["ok"] is True
+        assert out_skip["models"]["skipped_all"] is True
