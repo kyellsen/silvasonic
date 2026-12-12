@@ -28,9 +28,26 @@ describe("navigation (web_interface_shell.md §8)", () => {
   it("shows a module's entry only while the station offers the module", () => {
     const observe = NAV_GROUPS[0]?.entries ?? [];
     expect(visible(observe, () => false).map((entry) => entry.id)).not.toContain("environment");
+    expect(visible(observe, () => false).map((entry) => entry.id)).not.toContain("live");
     expect(visible(observe, (name) => name === "weather").map((entry) => entry.id)).toContain(
       "environment",
     );
+    expect(visible(observe, (name) => name === "live_audio").map((entry) => entry.id)).toContain(
+      "live",
+    );
+    expect(visible(TABS, () => false).map((entry) => entry.id)).toEqual([
+      "today",
+      "discover",
+      "station",
+      "more",
+    ]);
+    expect(visible(TABS, (name) => name === "live_audio").map((entry) => entry.id)).toEqual([
+      "today",
+      "discover",
+      "live",
+      "station",
+      "more",
+    ]);
   });
 
   it("has the five tabs of the phone shell, the overview as Today", () => {

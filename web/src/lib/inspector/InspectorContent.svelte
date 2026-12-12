@@ -36,7 +36,7 @@ let selected = $derived(selection.current);
 {:else if selected.kind === "detection"}
   <DetectionDetails detection={selected.detection} />
 {:else if selected.kind === "microphone"}
-  <MicrophoneDetails microphone={selected.microphone} />
+  <MicrophoneDetails microphone={selected.microphone} focusEdit={selected.focusEdit} />
 {:else if selected.kind === "recording"}
   <RecordingDetails recording={selected.recording} />
 {:else if selected.kind === "upload"}

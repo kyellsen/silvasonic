@@ -10,6 +10,15 @@ import { m } from "#lib/paraglide/messages.js";
 
 type Alert = Schemas["Alert"];
 
+/** Severity filter choices in the header notifications popover (`GET /alerts?min_severity=…`). */
+export const ALERT_SEVERITY_FILTERS = ["all", "warning", "critical"] as const;
+export type AlertSeverityFilter = (typeof ALERT_SEVERITY_FILTERS)[number];
+
+/** Maps the UI choice to the API's `min_severity` query parameter, or undefined for all alerts. */
+export function minSeverityParam(filter: AlertSeverityFilter): Schemas["Severity"] | undefined {
+  return filter === "all" ? undefined : filter;
+}
+
 /**
  * What helps, where the code alone does not say: a stalled analyzer and a
  * lagging one look alike from outside, but the one needs a restart and the
