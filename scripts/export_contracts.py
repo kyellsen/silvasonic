@@ -68,7 +68,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="release-manifest",
-        version="1.0.0",
+        version="1.1.0",
         model=ReleaseManifest,
         prose_doc="docs/arch/contracts/release_manifest.md",
     ),

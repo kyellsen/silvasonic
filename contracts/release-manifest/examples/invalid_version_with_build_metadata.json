@@ -8,7 +8,7 @@
     "recorder-config": "1.0.0",
     "service-status": "1.0.0",
     "segment-journal": "1.0.0",
-    "release-manifest": "1.0.0"
+    "release-manifest": "1.1.0"
   },
   "artifacts": [
     {

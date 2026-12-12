@@ -26,7 +26,7 @@ The prose specification for each contract lives in [`docs/arch/contracts/`](../d
 | `recorder-config` | `silvasonic.core.schemas.recorder.RecorderConfig` | [Recorder Config](../docs/arch/contracts/recorder_config.md) | `1.0.0` |
 | `service-status` | `silvasonic.core.schemas.status.HeartbeatPayload` | [Service Status](../docs/arch/contracts/service_status.md) | `1.0.0` |
 | `segment-journal` | `silvasonic.core.schemas.segment_journal.SegmentJournalEntry` | [Segment Journal](../docs/arch/contracts/segment_journal.md) | `1.0.0` |
-| `release-manifest` | `silvasonic.core.schemas.release.ReleaseManifest` | [Release Manifest](../docs/arch/contracts/release_manifest.md) | `1.0.0` |
+| `release-manifest` | `silvasonic.core.schemas.release.ReleaseManifest` | [Release Manifest](../docs/arch/contracts/release_manifest.md) | `1.1.0` |
 | `fleet-report` | `silvasonic.core.schemas.fleet.StationReport` | [Fleet Report](../docs/arch/contracts/fleet_report.md) | `1.0.0` |
 
 HTTP APIs remain specified in OpenAPI 3.1 under `docs/api/openapi.yaml` and `docs/api/fleet-openapi.yaml`; `fleet-report` exports the station report envelope directly from `StationReport` (which reuses the Station API's Pydantic models) and is tested for agreement with `docs/api/openapi.yaml`.
