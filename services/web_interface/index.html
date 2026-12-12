@@ -1410,6 +1410,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#410-downloads-and-exports-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.10 Downloads and Exports (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#411-analyzer-filter-spectrogram-band-microphone-actions-and-navigation-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.11 Analyzer Filter, Spectrogram Band, Microphone Actions, and Navigation (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4972,6 +4994,28 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#410-downloads-and-exports-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.10 Downloads and Exports (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#411-analyzer-filter-spectrogram-band-microphone-actions-and-navigation-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.11 Analyzer Filter, Spectrogram Band, Microphone Actions, and Navigation (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5163,6 +5207,21 @@
 <h3 id="49-maintenance-to-be">4.9 Maintenance (TO-BE)<a class="headerlink" href="#49-maintenance-to-be" title="Permanent link">&para;</a></h3>
 <p><code>[ Updates ] [ Backup &amp; Export ]</code></p>
 <p>Updates require REC = IDLE.</p>
+<h3 id="410-downloads-and-exports-as-is">4.10 Downloads and Exports (AS-IS)<a class="headerlink" href="#410-downloads-and-exports-as-is" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Recording audio (<code>GET /recordings/{recording_id}/audio</code>):</strong> Offered on the recording page (<code>/timeline/recordings/&lt;id&gt;</code>) and in the recording inspector panel, with one download control per stored stream the API reports as available (<code>raw</code>, <code>processed</code>). Unavailable streams (never recorded, missing on disk, or deleted by retention) show no download control. A plain click or <code>Enter</code> probes availability with <code>HEAD</code> (timed out within 4 s, inside the browser's transient user-activation window) before triggering the browser's own download, so <code>404</code>, <code>410</code>, <code>5xx</code>, or network failures are shown inline without starting a broken or empty download and without buffering audio in browser memory; modifier clicks and browser context-menu saves follow the plain link directly.</li>
+<li><strong>Detection clips (<code>GET /detections/{detection_id}/clip</code>):</strong> Offered in the detection inspector panel whenever the API provides <code>clip_url</code>, using the same plain-click <code>HEAD</code> check and inline error handling; omitted when no clip is available.</li>
+<li><strong>Proposed audio file names (AS-IS):</strong> Audio download links carry an empty <code>download</code> attribute (<code>download=""</code>) so the browser names each saved file from the Station API's <code>Content-Disposition</code> header rather than a client-guessed extension (preserving <code>.flac</code> and <code>.wav</code> alike). The Station API currently sends <code>inline; filename="{recording_id}_{stream}{ext}"</code> for recordings and <code>inline; filename="{detection_id}{ext}"</code> for clips, so the browser proposes that ID-based name until the API serves the stored basename.</li>
+<li><strong>Detection exports (<code>GET /detections/export</code>, CSV and NDJSON):</strong> Offered through the shared export menu on <em>Discover</em> (<code>/discover</code>, matching the active time range and Discover filters), on each species page (<code>/discover/species/&lt;id&gt;</code>, preset to that species, the active time range, and any chosen analyzer), and on each recording page (<code>/timeline/recordings/&lt;id&gt;</code>, preset to that recording). Each export sends the same filter query as that page's detections list, apart from paging and sort order.</li>
+<li><strong>Access:</strong> Follows the station shell's read access (<code>viewer</code> role when sign-in is active, or open while sign-in is inactive, regardless of <code>writes_enabled</code>) — any viewer who may listen may download audio and export detections.</li>
+</ul>
+<h3 id="411-analyzer-filter-spectrogram-band-microphone-actions-and-navigation-as-is">4.11 Analyzer Filter, Spectrogram Band, Microphone Actions, and Navigation (AS-IS)<a class="headerlink" href="#411-analyzer-filter-spectrogram-band-microphone-actions-and-navigation-as-is" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Analyzer filter (<code>?analyzer=&lt;id&gt;</code>):</strong> Offered on <em>Overview</em> (<code>/</code>), <em>Discover › Statistics</em> (<code>/discover/statistics</code>), and each species page (<code>/discover/species/&lt;id&gt;</code>), whenever the station reports more than one available analysis module (<code>GET /modules</code> with <code>category: "analysis"</code>, falling back to <code>GET /info</code> <code>capabilities</code>); hidden on single-analyzer stations. Defaults to all analyzers (omitting the query parameter) and passes <code>analyzer</code> to every analyzer-aware endpoint on those pages (<code>/stats/detections/timeline</code>, <code>/stats/detections/heatmap</code>, <code>/stats/detections/confidence</code>, <code>/species</code>, <code>/detections</code>, and species exports). While narrowed to one analyzer, detection totals are summed from the filtered <code>/stats/detections/timeline</code> rollups and the species-total tile notes that <code>/stats/summary</code> does not filter by <code>analyzer</code> yet (and the API does not yet expose an analysis-models list for <code>model_id</code>). Follows the station shell's read access.</li>
+<li><strong>Spectrogram frequency band (<code>min_frequency_hz</code>, <code>max_frequency_hz</code>):</strong> Offered on every recording page (<code>/timeline/recordings/&lt;id&gt;</code>) and in the recording inspector panel. Presets adapt to the displayed stream's sample rate: <em>Full band</em> (<code>0</code> to Nyquist) always, plus <em>Ultrasonic</em> (<code>9 kHz</code> to <code>min(Nyquist, 150 kHz)</code>) and <em>Audible</em> (<code>0</code> to <code>24 kHz</code>) for recordings above 96 kHz. Free lower/upper kHz inputs validate within <code>0</code> and Nyquist (<code>lower &lt; upper</code>), refusing invalid bounds inline without sending a request. The frequency axis labels, clipped/hidden detection overlays, and playback cursor follow the chosen band. Follows the station shell's read access.</li>
+<li><strong>Station microphones (<code>/station</code>):</strong> Each microphone card offers an <em>Edit</em> action when <code>auth.can("operator")</code> allows writes (<code>operator</code>/<code>admin</code> when sign-in is active, or <code>writes_enabled</code> while unauthenticated); activating it opens and focuses the existing inspector <code>MicrophoneForm</code> (no second form). When the station knows more than one microphone, a connection filter (<code>?connection=connected|disconnected</code>) narrows the list through <code>GET /microphones?connection_state=…</code> (read access).</li>
+<li><strong>Capability-gated <code>/live</code> and header notifications severity (<code>min_severity</code>):</strong> <code>/live</code> appears in the wide sidebar menu, the phone tab bar, and the command palette only when <code>GET /info</code> reports the <code>live_audio</code> capability (matching <code>/environment</code> and <code>weather</code>). Inside the header notifications popover, open alerts can be narrowed by <code>min_severity</code> (<em>All</em>, <em>Warning+</em>, <em>Critical</em>) through <code>GET /alerts?state=active&amp;min_severity=…</code>, while the bell badge continues to report all open alerts.</li>
+</ul>
 <hr />
 <h2 id="5-migration-path-web-mock-web-interface">5. Migration Path: Web-Mock → Web-Interface<a class="headerlink" href="#5-migration-path-web-mock-web-interface" title="Permanent link">&para;</a></h2>
 <p>The former path — clone <code>web-mock</code> and replace its mock data route by route — is void under <a href="../../adr/0036-svelte-spa-frontend/">ADR-0036</a>; the application is built anew, and <code>web-mock</code> was retired on 2026-12-07 (<a href="../../development/milestones/milestone_0_11_0/">Milestone v0.11.0</a>, Phase 7).</p>
