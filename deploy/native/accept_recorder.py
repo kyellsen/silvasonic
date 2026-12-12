@@ -1770,14 +1770,6 @@ def _unlink_data_root_file(
     )
 
 
-class _FaultInterrupted(BaseException):
-    """Raised by temporary signal handlers so fault cleanup restores station state."""
-
-    def __init__(self, signum: int) -> None:
-        super().__init__(f"interrupted by signal {signum}")
-        self.signum = signum
-
-
 def _entry_files_verify(target: RecorderTarget, entry: dict[str, Any]) -> tuple[bool, str | None]:
     """Verify raw (and enabled processed) files exist with matching size, SHA-256, and frames."""
     files_obj = entry.get("files")
@@ -2080,11 +2072,13 @@ def _run_fault_config_change(
     handled_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_handlers: dict[int, Any] = {}
+    interrupted_signum: int | None = None
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        raise _FaultInterrupted(signum)
+        nonlocal interrupted_signum
+        if interrupted_signum is None:
+            interrupted_signum = signum
 
-    interrupted_signum: int | None = None
     if is_main_thread:
         for sig in handled_signals:
             prev_handlers[sig] = signal.getsignal(sig)
@@ -2109,8 +2103,10 @@ def _run_fault_config_change(
 
         deadline = time.monotonic() + timeout_s
         applied = False
-        while time.monotonic() < deadline:
+        while interrupted_signum is None and time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
+            if interrupted_signum is not None:
+                break
             rec = doc.get("recorder") if isinstance(doc, dict) else None
             if (
                 isinstance(rec, dict)
@@ -2122,12 +2118,12 @@ def _run_fault_config_change(
                     issues.append(f"start_count changed on config change ({before_sc} -> {cur_sc})")
                 applied = True
                 break
+            if interrupted_signum is not None:
+                break
             time.sleep(0.05)
 
-        if not applied:
+        if interrupted_signum is None and not applied:
             issues.append(f"config revision {bumped_rev} not applied within {timeout_s:.1f}s")
-    except _FaultInterrupted as exc:
-        interrupted_signum = exc.signum
     finally:
         if is_main_thread:
             for sig in handled_signals:
@@ -2201,14 +2197,15 @@ def _run_fault_config_remove(
     handled_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_handlers: dict[int, Any] = {}
-
-    def _on_signal(signum: int, _frame: Any) -> None:
-        raise _FaultInterrupted(signum)
-
     entered_standby = False
     finalised = False
     config_reappeared = False
     interrupted_signum: int | None = None
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupted_signum
+        if interrupted_signum is None:
+            interrupted_signum = signum
 
     if is_main_thread:
         for sig in handled_signals:
@@ -2231,8 +2228,10 @@ def _run_fault_config_remove(
             if is_main_thread:
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, handled_signals)
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
+        while interrupted_signum is None and time.monotonic() < deadline:
             doc, _ = _read_status(runtime_dir, target.instance_id)
+            if interrupted_signum is not None:
+                break
             rec = doc.get("recorder") if isinstance(doc, dict) else None
             if (
                 isinstance(rec, dict)
@@ -2241,11 +2240,15 @@ def _run_fault_config_remove(
             ):
                 entered_standby = True
             after_entries, _ = _load_journal_entries(target.workspace_dir)
+            if interrupted_signum is not None:
+                break
             if any(
                 str(e.get("segment")) not in before_stems and _entry_files_exist(target, e)
                 for e in after_entries
             ):
                 finalised = True
+            if interrupted_signum is not None:
+                break
             if entered_standby and finalised:
                 break
             if not entered_standby and os.path.lexists(target.config_path):
@@ -2253,25 +2256,24 @@ def _run_fault_config_remove(
                 break
             time.sleep(0.05)
 
-        if config_reappeared:
-            issues.append(
-                f"{target.config_path.name} reappeared on disk before recorder entered "
-                "standby(no_config) (a running Controller rewrites removed configs within ~1s); "
-                "stop the Controller before running --fault config-remove"
-            )
-        else:
-            if not entered_standby:
+        if interrupted_signum is None:
+            if config_reappeared:
                 issues.append(
-                    f"recorder did not enter standby(no_config) within {timeout_s:.1f}s "
-                    "after removal"
+                    f"{target.config_path.name} reappeared on disk before recorder entered "
+                    "standby(no_config) (a running Controller rewrites removed configs within "
+                    "~1s); stop the Controller before running --fault config-remove"
                 )
-            if not finalised:
-                issues.append(
-                    f"open segment was not finalised to journal within {timeout_s:.1f}s "
-                    "after removal"
-                )
-    except _FaultInterrupted as exc:
-        interrupted_signum = exc.signum
+            else:
+                if not entered_standby:
+                    issues.append(
+                        f"recorder did not enter standby(no_config) within {timeout_s:.1f}s "
+                        "after removal"
+                    )
+                if not finalised:
+                    issues.append(
+                        f"open segment was not finalised to journal within {timeout_s:.1f}s "
+                        "after removal"
+                    )
     finally:
         if is_main_thread:
             for sig in handled_signals:
@@ -2347,28 +2349,38 @@ def _run_fault_usb_unbind(
     handled_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_handlers: dict[int, Any] = {}
+    interrupted_signum: int | None = None
 
     def _on_signal(signum: int, _frame: Any) -> None:
-        raise _FaultInterrupted(signum)
+        nonlocal interrupted_signum
+        if interrupted_signum is None:
+            interrupted_signum = signum
 
-    interrupted_signum: int | None = None
     if is_main_thread:
         for sig in handled_signals:
             prev_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, _on_signal)
 
     try:
+        if is_main_thread:
+            signal.pthread_sigmask(signal.SIG_BLOCK, handled_signals)
         try:
-            unbind_path.write_text(usb_device, encoding="utf-8")
-            unbound = True
-        except OSError as exc:
-            issues.append(f"failed to unbind USB device {usb_device!r} at {unbind_path}: {exc}")
+            try:
+                unbind_path.write_text(usb_device, encoding="utf-8")
+                unbound = True
+            except OSError as exc:
+                issues.append(f"failed to unbind USB device {usb_device!r} at {unbind_path}: {exc}")
+        finally:
+            if is_main_thread:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, handled_signals)
 
         if unbound:
             deadline = time.monotonic() + timeout_s
             missing_seen = False
-            while time.monotonic() < deadline:
+            while interrupted_signum is None and time.monotonic() < deadline:
                 doc, _ = _read_status(runtime_dir, target.instance_id)
+                if interrupted_signum is not None:
+                    break
                 rec = doc.get("recorder") if isinstance(doc, dict) else None
                 if (
                     isinstance(rec, dict)
@@ -2377,13 +2389,13 @@ def _run_fault_usb_unbind(
                 ):
                     missing_seen = True
                     break
+                if interrupted_signum is not None:
+                    break
                 time.sleep(0.1)
-            if not missing_seen:
+            if interrupted_signum is None and not missing_seen:
                 issues.append(
                     f"recorder did not enter standby(device_missing) within {timeout_s:.1f}s"
                 )
-    except _FaultInterrupted as exc:
-        interrupted_signum = exc.signum
     finally:
         if is_main_thread:
             for sig in handled_signals:
