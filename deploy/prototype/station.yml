@@ -2267,10 +2267,12 @@
     # install.py reloads udev rules but never runs `udevadm trigger` or starts
     # inactive units. After the new stack is up and before retired FFmpeg
     # Recorder images are removed, identify every plugged USB capture sound
-    # card, trigger udev for any card whose unit is not yet active (falling
-    # back to `systemctl start silvasonic-recorder@<id>.service` when the
-    # trigger is a no-op for an already-plugged device), and poll until every
-    # plugged USB capture microphone is active and reporting state=recording.
+    # card, send a change trigger and inspect `udevadm info` for every card
+    # (falling back to `systemctl start silvasonic-recorder@<id>.service` only
+    # if an inactive unit stayed inactive), and poll until every plugged USB
+    # capture microphone is active and reporting state=recording. Any broken
+    # udev start path is surfaced at the very end of the play, after recording
+    # is proven and the summary is printed.
     - name: Activate and prove native Recorder units for plugged USB microphones
       when: silvasonic_has_native_recorder | bool
       block:
@@ -2375,22 +2377,67 @@
                     finally:
                         os.close(dfd)
 
-                def _format_summary_line(unit_name, unit_state, doc, err):
+                def _parse_udev_wants(stdout, stderr, returncode, unit_name):
+                    if returncode != 0:
+                        err = (stderr or "").strip()[:300]
+                        if err:
+                            return False, f"udevadm info exit {returncode}: {err}"
+                        return False, f"udevadm info exit {returncode}"
+                    if not (stdout or "").strip():
+                        return False, "udevadm info returned empty output"
+                    props = {}
+                    for raw_line in stdout.splitlines():
+                        line = raw_line.strip()
+                        if not line or "=" not in line:
+                            continue
+                        key, val = line.split("=", 1)
+                        props[key.strip()] = val.strip()
+                    wants = props.get("SYSTEMD_WANTS", "").split()
+                    has_want = unit_name in wants
+                    tags = set()
+                    for tag_key in ("TAGS", "CURRENT_TAGS"):
+                        for part in props.get(tag_key, "").split(":"):
+                            if part:
+                                tags.add(part)
+                    has_tag = "systemd" in tags
+                    if has_want and has_tag:
+                        return True, None
+                    reasons = []
+                    if not has_want:
+                        reasons.append(f"SYSTEMD_WANTS missing {unit_name}")
+                    if not has_tag:
+                        reasons.append("systemd tag missing")
+                    return False, "; ".join(reasons)
+
+                _START_PATH_LABELS = {
+                    "udev": "started by udev",
+                    "direct": "started directly (systemctl fallback)",
+                    "already_active": "already active",
+                }
+
+                def _format_summary_line(unit_name, unit_state, doc, err, start_path=None):
                     if doc is None:
-                        return f"{unit_name}  {unit_state}  status unavailable ({err})"
-                    rec = doc.get("recorder")
-                    if not isinstance(rec, dict):
-                        return f"{unit_name}  {unit_state}  status unavailable (missing recorder block)"
-                    state = rec.get("state") or "unknown"
-                    reason = rec.get("reason")
-                    if state == "recording":
-                        ver = doc.get("version") or "unknown"
-                        rev = rec.get("config_revision")
-                        segs = rec.get("segments_promoted")
-                        return f"{unit_name}  {unit_state}  recording (version={ver}, rev={rev}, segments={segs})"
-                    if reason:
-                        return f"{unit_name}  {unit_state}  {state} ({reason})"
-                    return f"{unit_name}  {unit_state}  {state}"
+                        base = f"{unit_name}  {unit_state}  status unavailable ({err})"
+                    else:
+                        rec = doc.get("recorder")
+                        if not isinstance(rec, dict):
+                            base = f"{unit_name}  {unit_state}  status unavailable (missing recorder block)"
+                        else:
+                            state = rec.get("state") or "unknown"
+                            reason = rec.get("reason")
+                            if state == "recording":
+                                ver = doc.get("version") or "unknown"
+                                rev = rec.get("config_revision")
+                                segs = rec.get("segments_promoted")
+                                base = f"{unit_name}  {unit_state}  recording (version={ver}, rev={rev}, segments={segs})"
+                            elif reason:
+                                base = f"{unit_name}  {unit_state}  {state} ({reason})"
+                            else:
+                                base = f"{unit_name}  {unit_state}  {state}"
+                    if start_path is not None:
+                        label = _START_PATH_LABELS.get(start_path, start_path)
+                        return f"{base}  {label}"
+                    return base
 
                 usb_capture_cards = []
                 if sound_dir.is_dir():
@@ -2447,26 +2494,50 @@
                     started_directly = False
                     start_error = None
                     unit_state = _is_active(unit)
-                    if unit_state not in ("active", "activating", "reloading"):
-                        subprocess.run(
-                            [
-                                "udevadm", "trigger",
-                                "--subsystem-match=sound",
-                                f"--sysname-match={card_name}",
-                                "--action=change",
-                                "--settle",
-                            ],
-                            capture_output=True, text=True, check=False,
-                        )
+                    was_active = unit_state in ("active", "activating", "reloading")
+                    subprocess.run(
+                        [
+                            "udevadm", "trigger",
+                            "--subsystem-match=sound",
+                            f"--sysname-match={card_name}",
+                            "--action=change",
+                            "--settle",
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    info_proc = subprocess.run(
+                        [
+                            "udevadm", "info",
+                            "--query=property",
+                            f"--path={sound_dir / card_name}",
+                        ],
+                        capture_output=True, text=True, check=False,
+                    )
+                    udev_wants, udev_wants_error = _parse_udev_wants(
+                        info_proc.stdout, info_proc.stderr, info_proc.returncode, unit
+                    )
+                    if was_active:
+                        start_path = "already_active"
+                    else:
                         triggered = True
                         changed = True
                         unit_state = _is_active(unit)
-                        if unit_state not in ("active", "activating", "reloading"):
+                        if udev_wants and unit_state not in ("active", "activating", "reloading"):
+                            udev_deadline = time.monotonic() + min(3.0, proof_seconds)
+                            while time.monotonic() < udev_deadline:
+                                time.sleep(min(poll_interval, 0.1))
+                                unit_state = _is_active(unit)
+                                if unit_state in ("active", "activating", "reloading"):
+                                    break
+                        if unit_state in ("active", "activating", "reloading"):
+                            start_path = "udev"
+                        else:
                             start_proc = subprocess.run(
                                 ["systemctl", "start", unit],
                                 capture_output=True, text=True, check=False,
                             )
                             started_directly = True
+                            start_path = "direct"
                             if start_proc.returncode != 0:
                                 start_error = next(
                                     (ln.strip() for ln in start_proc.stderr.splitlines() if ln.strip()),
@@ -2481,6 +2552,9 @@
                         "unit": unit,
                         "triggered": triggered,
                         "started_directly": started_directly,
+                        "start_path": start_path,
+                        "udev_wants": udev_wants,
+                        "udev_wants_error": udev_wants_error,
                         "start_error": start_error,
                         "unit_state": unit_state,
                         "status_doc": None,
@@ -2527,7 +2601,9 @@
                     rec = doc.get("recorder") if isinstance(doc, dict) else None
                     status_state = rec.get("state") if isinstance(rec, dict) else None
                     status_reason = rec.get("reason") if isinstance(rec, dict) else None
-                    summary_line = _format_summary_line(item["unit"], item["unit_state"], doc, err)
+                    summary_line = _format_summary_line(
+                        item["unit"], item["unit_state"], doc, err, item["start_path"]
+                    )
                     entry = {
                         "card": item["card"],
                         "card_number": item["card_number"],
@@ -2535,6 +2611,9 @@
                         "unit": item["unit"],
                         "triggered": item["triggered"],
                         "started_directly": item["started_directly"],
+                        "start_path": item["start_path"],
+                        "udev_wants": item["udev_wants"],
+                        "udev_wants_error": item["udev_wants_error"],
                         "unit_state": item["unit_state"],
                         "status_state": status_state or "unavailable",
                         "status_reason": status_reason or err or item["start_error"],
@@ -2542,7 +2621,7 @@
                         "summary_line": summary_line,
                     }
                     proven_cards.append(entry)
-                    by_id[item["device_id"]] = (item["unit_state"], doc, err)
+                    by_id[item["device_id"]] = (item["unit_state"], doc, err, item["start_path"])
                     if not item["recording"]:
                         shown_state = status_state or "unavailable"
                         shown_reason = status_reason or err or item["start_error"] or "none"
@@ -2589,11 +2668,12 @@
                 for inst in all_insts:
                     unit_name = f"silvasonic-recorder@{inst}.service"
                     if inst in by_id:
-                        u_state, doc, err = by_id[inst]
+                        u_state, doc, err, s_path = by_id[inst]
                     else:
                         u_state = extra_units[inst]
                         doc, err = _read_status(runtime_dir / inst / "status.json")
-                    summary_lines.append(_format_summary_line(unit_name, u_state, doc, err))
+                        s_path = None
+                    summary_lines.append(_format_summary_line(unit_name, u_state, doc, err, s_path))
 
                 print(json.dumps({
                     "changed": changed,
@@ -2940,6 +3020,47 @@
       ansible.builtin.debug:
         msg: "{{ silvasonic_journal_usage.stdout }} The boot before this one: journalctl -b -1"
       tags: [journal]
+
+    # Runs at the very end so every plugged microphone records and the full
+    # summary prints first; removes nothing and stops nothing. Fails when any
+    # plugged USB microphone needed direct `systemctl start` or lacks the udev
+    # SYSTEMD_WANTS + systemd tag entry, because the station would not record
+    # after a boot.
+    - name: Refuse when udev does not start every plugged native Recorder
+      ansible.builtin.assert:
+        that:
+          - >-
+            (silvasonic_recorder_proof_result.cards | default([])
+             | selectattr('start_path', 'equalto', 'direct')
+             | list | length) == 0
+          - >-
+            (silvasonic_recorder_proof_result.cards | default([])
+             | rejectattr('udev_wants', 'equalto', true)
+             | list | length) == 0
+        fail_msg: >-
+          {{ (((silvasonic_recorder_proof_result.cards | default([])
+                | selectattr('start_path', 'equalto', 'direct')
+                | map(attribute='unit') | list)
+               + (silvasonic_recorder_proof_result.cards | default([])
+                  | rejectattr('udev_wants', 'equalto', true)
+                  | map(attribute='unit') | list))
+              | unique | sort
+              | map('regex_replace', '^(.*)$',
+                    'udev does not start \1; the station records now but would not after a boot. '
+                    ~ 'Rule: /etc/udev/rules.d/90-silvasonic-recorder.rules')
+              | list
+              + (silvasonic_recorder_proof_result.cards | default([])
+                 | rejectattr('udev_wants', 'equalto', true)
+                 | selectattr('udev_wants_error', 'defined')
+                 | map(attribute='udev_wants_error')
+                 | select('string') | select | unique | list))
+             | join('\n')
+             | default(
+                 'udev does not start a plugged native Recorder; Rule: /etc/udev/rules.d/90-silvasonic-recorder.rules',
+                 true) }}
+      when:
+        - silvasonic_has_native_recorder | bool
+        - not ansible_check_mode
 
   handlers:
     - name: Reboot the station
