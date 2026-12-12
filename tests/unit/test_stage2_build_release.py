@@ -431,6 +431,36 @@ class TestStage1DefaultByteIdentity:
         assert payload["ok"] is False
         assert "--stage 2" in payload["error"]
 
+    def test_l2_required_files_none_skips_required_file_check(self, tmp_path: Path) -> None:
+        """Review-1 L2: explicit ``required_files=None`` skips required-file enforcement."""
+        repo, binary = _make_stage1_baseline_repo(tmp_path)
+        (repo / "deploy" / "native" / "systemd" / "silvasonic-recorder@.service").unlink()
+
+        res = build_release.package_release(
+            repo_root=repo,
+            binary_path=binary,
+            arch="arm64",
+            commit=_COMMIT,
+            output_dir=tmp_path / "out-none",
+            built_at=_BUILT_AT,
+            required_files=None,
+        )
+        assert res.tarball_path.is_file()
+
+        # Omitting required_files still enforces REQUIRED_NATIVE_FILES on Stage 1.
+        with pytest.raises(
+            build_release.ReleaseBuildError,
+            match=r"silvasonic-recorder@\.service",
+        ):
+            build_release.package_release(
+                repo_root=repo,
+                binary_path=binary,
+                arch="arm64",
+                commit=_COMMIT,
+                output_dir=tmp_path / "out-default",
+                built_at=_BUILT_AT,
+            )
+
 
 @pytest.mark.unit
 class TestStage2ReleasePackaging:
@@ -1160,6 +1190,59 @@ class TestStage2MissingArtifactsAndValidation:
                 bytecode_required_modules=mods,
                 bytecode_python_executable=Path(sys.executable),
             )
+
+    def test_m1_refuses_pyvenv_cfg_home_pointing_at_build_host_python_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-1 M1: Stage 2 refuses build-host ``pyvenv.cfg`` ``home`` outside ``/opt``."""
+        fx = _make_stage2_fixture(tmp_path)
+        mods = ("synth_station", "synth_station.core", "synth_stdlib_mod")
+        build_host_home = fx["python_dir"].resolve() / "bin"
+        (fx["venv_dir"] / "pyvenv.cfg").write_text(
+            f"home = {build_host_home}\ninclude-system-site-packages = false\n",
+            encoding="utf-8",
+        )
+        out_dir = tmp_path / "out-m1"
+
+        with pytest.raises(build_release.ReleaseBuildError, match=r"pyvenv\.cfg"):
+            build_release.package_release(
+                repo_root=fx["repo"],
+                binary_path=fx["binary"],
+                arch="amd64",
+                commit=_COMMIT,
+                output_dir=out_dir,
+                built_at=_BUILT_AT,
+                stage=2,
+                python_dir=fx["python_dir"],
+                venv_dir=fx["venv_dir"],
+                web_dir=fx["web_dir"],
+                bytecode_required_modules=mods,
+                bytecode_python_executable=Path(sys.executable),
+            )
+        assert not out_dir.exists() or list(out_dir.iterdir()) == []
+
+        # Canonical /opt path without /bin suffix is also refused.
+        (fx["venv_dir"] / "pyvenv.cfg").write_text(
+            f"home = /opt/silvasonic/releases/0.13.0+{_COMMIT[:8]}/python\n",
+            encoding="utf-8",
+        )
+        out_dir_nobin = tmp_path / "out-m1-nobin"
+        with pytest.raises(build_release.ReleaseBuildError, match=r"pyvenv\.cfg"):
+            build_release.package_release(
+                repo_root=fx["repo"],
+                binary_path=fx["binary"],
+                arch="amd64",
+                commit=_COMMIT,
+                output_dir=out_dir_nobin,
+                built_at=_BUILT_AT,
+                stage=2,
+                python_dir=fx["python_dir"],
+                venv_dir=fx["venv_dir"],
+                web_dir=fx["web_dir"],
+                bytecode_required_modules=mods,
+                bytecode_python_executable=Path(sys.executable),
+            )
+        assert not out_dir_nobin.exists() or list(out_dir_nobin.iterdir()) == []
 
 
 @pytest.mark.unit
