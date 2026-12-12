@@ -389,6 +389,101 @@ class TestStationStatus:
         assert (part.id, part.state) == ("capture:dead-beef", "running")
 
     @pytest.mark.parametrize(
+        ("health_status", "reason"),
+        [
+            ("ok", "signal"),
+            ("error", "crashed"),
+            ("error", "stall"),
+            ("error", None),
+        ],
+    )
+    def test_unknown_native_recorder_stopped_reports_stopped(
+        self,
+        health_status: str,
+        reason: RecorderStatusReason | None,
+    ) -> None:
+        """An unknown native Recorder with terminal ``stopped`` state reports ``stopped`` (S7-4)."""
+        stopped = HeartbeatPayload(
+            service="recorder",
+            instance_id="0869-0389-UNKNOWN1",
+            timestamp=NOW.timestamp(),
+            health={
+                "status": health_status,
+                "live": False,
+                "components": {
+                    "recorder": {
+                        "healthy": health_status == "ok",
+                        "details": f"stopped: {reason}" if reason else "stopped",
+                        "required": True,
+                    }
+                },
+            },
+            activity="stopped",
+            meta={},
+            recorder=RecorderStatus(
+                state="stopped",
+                reason=reason,
+                start_count=1,
+                frames_dropped=0,
+                segments_promoted=0,
+                clock_synchronized=False,
+            ),
+        )
+        rows = [station_status.MicrophoneRow(mic(enabled=False), None)]
+        [part] = station_status.capture_components(rows, beats(stopped), NOW)
+        assert part.id == "capture:0869-0389-UNKNOWN1"
+        assert part.kind == "capture"
+        assert part.state == "stopped"
+        assert part.message == reason
+        assert part.microphone_id is None
+        assert part.updated_at == NOW
+        # A stopped unknown Recorder never degrades the station's overall state.
+        assert (
+            station_status.overall_state(
+                heartbeats_available=True,
+                recording_count=1,
+                expected_count=1,
+                components=[part],
+                retention_level="normal",
+                clock_synced=True,
+            )
+            == "ok"
+        )
+
+    def test_unknown_native_recorder_non_stopped_preserves_existing_behavior(self) -> None:
+        """Recording, healthy standby and unhealthy unknown Recorders keep existing states."""
+        recording = recorder_beat("0869-0389-REC1", state="recording")
+        unhealthy = recorder_beat("0869-0389-FAIL1", state="standby", reason="device_missing")
+        standby_ok = HeartbeatPayload(
+            service="recorder",
+            instance_id="0869-0389-WAIT1",
+            timestamp=NOW.timestamp(),
+            health={"status": "ok", "live": True, "components": {}},
+            activity="standby",
+            meta={},
+            recorder=RecorderStatus(
+                state="standby",
+                reason="no_config",
+                start_count=1,
+                frames_dropped=0,
+                segments_promoted=0,
+                clock_synchronized=True,
+            ),
+        )
+        rows = [station_status.MicrophoneRow(mic(enabled=False), None)]
+        parts = {
+            part.id: part.state
+            for part in station_status.capture_components(
+                rows, beats(recording, unhealthy, standby_ok), NOW
+            )
+        }
+        assert parts == {
+            "capture:0869-0389-REC1": "running",
+            "capture:0869-0389-FAIL1": "failed",
+            "capture:0869-0389-WAIT1": "running",
+        }
+
+    @pytest.mark.parametrize(
         ("changes", "state"),
         [
             ({}, "ok"),
