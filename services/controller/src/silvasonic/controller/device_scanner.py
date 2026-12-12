@@ -153,12 +153,16 @@ def _read_sysfs(path: Path) -> str | None:
         raise CardUnreadableError(f"{path}: {e}") from e
 
 
-def _get_usb_info_for_card(card_index: int) -> UsbInfo:
+def _get_usb_info_for_card(
+    card_index: int,
+    *,
+    sys_sound_path: Path | None = None,
+) -> UsbInfo:
     """Look up USB parent info for an ALSA card via sysfs.
 
-    Resolves the ``/sys/class/sound/cardN`` symlink and walks up the
-    directory tree to find the USB parent device (``subsystem=usb``,
-    ``DEVTYPE=usb_device``).
+    Resolves the ``/sys/class/sound/cardN`` (or ``<sys_sound_path>/cardN``)
+    symlink and walks up the directory tree to find the USB parent device
+    (``subsystem=usb``, ``DEVTYPE=usb_device``).
 
     Returns:
         :class:`UsbInfo` of the USB parent device.
@@ -170,7 +174,11 @@ def _get_usb_info_for_card(card_index: int) -> UsbInfo:
     """
     result = UsbInfo()
 
-    card_path = Path(f"/sys/class/sound/card{card_index}")
+    card_path = (
+        Path(f"/sys/class/sound/card{card_index}")
+        if sys_sound_path is None
+        else sys_sound_path / f"card{card_index}"
+    )
     if not card_path.exists():
         msg = f"card{card_index}: not in sysfs"
         raise CardUnreadableError(msg)
@@ -247,9 +255,15 @@ class ScanResult:
 class DeviceScanner:
     """Scan for USB audio devices by reading ALSA cards and correlating with sysfs."""
 
-    def __init__(self, cards_path: Path = _CARDS_PATH) -> None:
-        """Initialize with path to ALSA cards file."""
+    def __init__(
+        self,
+        cards_path: Path = _CARDS_PATH,
+        *,
+        sys_sound_path: Path | None = None,
+    ) -> None:
+        """Initialize with paths to the ALSA cards file and optional sysfs sound class."""
         self._cards_path = cards_path
+        self._sys_sound_path = sys_sound_path
         # Card index -> refused candidate string last logged (logged once per card + state change).
         self._refused_cards: dict[int, str] = {}
 
@@ -285,7 +299,11 @@ class DeviceScanner:
 
             index = int(card["index"])
             try:
-                usb = _get_usb_info_for_card(index)
+                usb = (
+                    _get_usb_info_for_card(index)
+                    if self._sys_sound_path is None
+                    else _get_usb_info_for_card(index, sys_sound_path=self._sys_sound_path)
+                )
             except CardUnreadableError as e:
                 # Debug: the reconciler logs a change of the unknown cards
                 log.debug("device_scanner.card_unknown", card_index=index, error=str(e))
