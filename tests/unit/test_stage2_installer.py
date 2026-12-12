@@ -1049,13 +1049,14 @@ class TestStage2DetectionAndPreflightRefusals:
         )
 
         # Case B: --dry-run refuses with exit 3 too and makes zero systemctl calls.
+        digest_before_dry = _tree_digest(root)
         log_file.write_text("", encoding="utf-8")
         code_dry, out_dry = _run_installer(
             bin_dir, ["--root", str(root), "--dry-run", "install", str(tb1)]
         )
         assert code_dry == 3, out_dry
         assert out_dry["ok"] is False
-        assert _tree_digest(root) == digest_before
+        assert _tree_digest(root) == digest_before_dry
         assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
 
         # Case C: Even when .install.lock is absent, refusal happens before creating a lock file.
