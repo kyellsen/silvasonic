@@ -3087,6 +3087,108 @@ class TestC2RecordingProof:
         assert "udev database holds the want" not in card2["summary_line"]
         assert "started directly (systemctl fallback)" in card2["summary_line"]
 
+    def test_review2_l1_failed_trigger_with_external_start_not_reported_as_udev(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L1: a failed trigger must never be labeled start_path='udev'."""
+        script, _proof_task, _fail_task, _warn_task = self._proof_script_and_tasks()
+        sound_dir = self._make_sysfs_sound_tree(tmp_path, [(0, True, True)])
+        runtime_dir = tmp_path / "run_silvasonic"
+        inst_dir = runtime_dir / _INVENTED_ID_1
+        inst_dir.mkdir(parents=True)
+        rec_payload = json.dumps(
+            {
+                "contract_version": 1,
+                "service": "recorder",
+                "instance_id": _INVENTED_ID_1,
+                "version": _RELEASE_A,
+                "timestamp": 1700000000.0,
+                "recorder": {
+                    "state": "recording",
+                    "config_revision": 1,
+                    "segments_promoted": 3,
+                },
+            },
+            separators=(",", ":"),
+        )
+        (inst_dir / "status.json").write_text(rec_payload, encoding="utf-8")
+
+        external_started = tmp_path / "external_started"
+        calls_log = tmp_path / "calls.log"
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin,
+            "silvasonic-recorder",
+            f"#!/bin/sh\necho 'SILVASONIC_DEVICE_ID={_INVENTED_ID_1}'\n",
+        )
+        # Trigger exits non-zero, and an external actor starts the unit concurrently.
+        _write_fake_tool(
+            fake_bin,
+            "udevadm",
+            "#!/bin/sh\n"
+            f'echo "udevadm $*" >> "{calls_log}"\n'
+            'if [ "$1" = "trigger" ]; then\n'
+            f'  touch "{external_started}"\n'
+            '  printf "trigger failed" >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 1\n",
+        )
+        unit_line = f"silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1"
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            f'echo "systemctl $*" >> "{calls_log}"\n'
+            'case "$1" in\n'
+            "  is-active)\n"
+            f'    if [ -f "{external_started}" ]; then echo active; exit 0; fi\n'
+            "    echo inactive; exit 3 ;;\n"
+            "  start)\n"
+            f'    touch "{external_started}"\n'
+            "    exit 0 ;;\n"
+            "  list-units)\n"
+            f'    if [ -f "{external_started}" ]; then echo "{unit_line}"; fi\n'
+            "    exit 0 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                script,
+                str(runtime_dir),
+                "0.5",
+                str(fake_recorder),
+                str(sound_dir),
+                "0.02",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["ok"] is True
+        assert res["changed"] is True
+        assert len(res["cards"]) == 1
+        card = res["cards"][0]
+        assert card["triggered"] is False
+        assert card["udev_wants"] is False
+        assert card["udev_wants_error"] == "udevadm trigger exit 1: trigger failed"
+        assert card["start_path"] != "udev"
+        assert card["start_path"] == "direct"
+        assert card["started_directly"] is True
+        assert "started by udev" not in card["summary_line"]
+        assert "started directly (systemctl fallback)" in card["summary_line"]
+        assert not any("started by udev" in line for line in res["summary_lines"])
+        logged = calls_log.read_text(encoding="utf-8")
+        assert "udevadm info" not in logged
+
 
 @pytest.mark.unit
 class TestR12RunbookExecutableCommands:
