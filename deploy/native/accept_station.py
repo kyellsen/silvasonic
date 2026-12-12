@@ -1,0 +1,2256 @@
+#!/usr/bin/env python3
+"""Full-stack acceptance check for a Stage 2 native Silvasonic station (ADR-0042).
+
+Strictly read-only operator tool (Python 3.11+ standard library only).  Verifies
+the whole Stage 2 native stack — systemd units, status files, TCP listeners,
+resource limits and idle worker RSS, host environment and credential files, the
+native Rust Recorder (via sibling ``accept_recorder.py``), loopback Station API,
+Gateway authentication, and SQLite schema version — without writing anything
+under the data root, ``/etc``, ``/opt``, or ``/run``, creating no ``-wal`` or
+``-shm`` files, sending no signals, and never printing any secret.
+
+Exit codes:
+    0  All checks passed.
+    1  One or more checks failed, or an unexpected internal error occurred.
+    2  CLI usage error (one JSON object on stdout).
+    3  Not a Stage 2 station (no ``current`` release or manifest lacks a
+       ``python_env`` artifact; runs no check).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import grp
+import importlib.util
+import ipaddress
+import json
+import math
+import os
+import pwd
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import traceback
+import types
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, NoReturn
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+EXIT_NOT_STAGE2 = 3
+
+_THIS_DIR = Path(__file__).resolve().parent
+_SIBLING_ACCEPT_RECORDER_PATH = _THIS_DIR / "accept_recorder.py"
+_ACCEPT_RECORDER_SCRIPT = _THIS_DIR / "accept_recorder.py"
+_INSTALL_SCRIPT = _THIS_DIR / "install.py"
+
+_CURRENT_REL = "opt/silvasonic/current"
+_RELEASES_REL = "opt/silvasonic/releases"
+_STATION_ENV_REL = "etc/silvasonic/station.env"
+_GATEWAY_ENV_REL = "etc/silvasonic/gateway.env"
+_FLEET_ENV_REL = "etc/silvasonic/fleet.env"
+_CREDENTIALS_DIR_REL = "etc/silvasonic/credentials"
+_ENCRYPTION_KEY_REL = f"{_CREDENTIALS_DIR_REL}/encryption-key"
+_FLEET_TOKEN_REL = f"{_CREDENTIALS_DIR_REL}/fleet-token"
+_HOST_TARGET_REL = "etc/systemd/system/silvasonic.target"
+_HOST_TARGET_DROPIN_DIR_REL = "etc/systemd/system/silvasonic.target.d"
+_RELEASE_TARGET_REL = "deploy/native/stage2/systemd/silvasonic.target"
+
+_DEFAULT_DATA_ROOT = "/var/lib/silvasonic"
+_DEFAULT_RUNTIME_PATH = "/run/silvasonic"
+_DEFAULT_API_URL = "http://127.0.0.1:8000"
+_DEFAULT_GATEWAY_ADDRESS = ":80"
+_DEFAULT_GATEWAY_URL = "http://127.0.0.1:80"
+
+_API_LOOPBACK_HOST = "127.0.0.1"
+_API_PORT = 8000
+_FORBIDDEN_PORTS: frozenset[int] = frozenset({6379, 9100, 9200, 9500})
+_IDLE_WORKERS: tuple[str, ...] = ("birdnet", "bats")
+_IDLE_WORKER_MAX_MIB = 100
+_IDLE_WORKER_MAX_BYTES = _IDLE_WORKER_MAX_MIB * 1024 * 1024
+_UINT64_MAX = (1 << 64) - 1
+_HTTP_TIMEOUT_S = 10.0
+_MAX_SECRET_SCAN_BYTES = 64 * 1024
+
+_FORBIDDEN_STATION_ENV_KEY_SUFFIXES: tuple[str, ...] = (
+    "_KEY",
+    "_PASS",
+    "_PASSWORD",
+    "_TOKEN",
+    "_SECRET",
+    "_HASH",
+)
+
+# Units that deliberately write no /run/silvasonic/<id>/status.json file.
+_NO_STATUS_FILE_UNITS: frozenset[str] = frozenset(
+    {
+        "caddy.service",
+        "silvasonic-network-helper.service",
+        "silvasonic-database-migrate.service",
+    }
+)
+
+_SS_USER_RE = re.compile(r'\("([^"]*)",pid=(\d+)')
+_CGROUP_UNIT_RE = re.compile(r"(silvasonic-[A-Za-z0-9@._-]+\.service|caddy\.service)\b")
+_VMRSS_RE = re.compile(r"^VmRSS:\s*(\d+)\s*(kB|KiB|B|mB|MB|MiB)?\s*$", re.MULTILINE)
+_AUTH_HEADER_RE = re.compile(r"(?i)(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?)\S+")
+
+_SAFE_REDACTION_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "none",
+        "root",
+        "admin",
+        "silvasonic",
+        "caddy",
+        "active",
+        "inactive",
+        "skipped",
+        "idle",
+        "running",
+        "success",
+    }
+)
+
+_HELP_EPILOG = """exit codes:
+  0  all acceptance checks passed
+  1  one or more checks failed or an unexpected internal error occurred
+  2  CLI usage error (one JSON object on stdout)
+  3  not a Stage 2 station (no current release or manifest has no python_env artifact)
+"""
+
+
+def _load_sibling(cache_name: str, script_path: Path) -> types.ModuleType:
+    """Import a sibling script beside ``accept_station.py`` (safe under ``python3 -I``)."""
+    existing = sys.modules.get(cache_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(cache_name, script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load sibling module at {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[cache_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(cache_name, None)
+        raise
+    return mod
+
+
+def _install_mod() -> Any:
+    return _load_sibling("_silvasonic_native_install", _INSTALL_SCRIPT)
+
+
+def _recorder_mod() -> Any:
+    return _load_sibling("_silvasonic_native_accept_recorder", _SIBLING_ACCEPT_RECORDER_PATH)
+
+
+class _UsageError(RuntimeError):
+    """CLI usage error converted to exit 2 JSON on stdout."""
+
+
+class _NotStage2Error(RuntimeError):
+    """Pre-check gate failure when target root is not a Stage 2 station (exit 3)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        release_id: str | None = None,
+        stage: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.release_id = release_id
+        self.stage = stage
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors emit JSON through the outermost boundary."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise _UsageError(message)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent urllib from silently following HTTP redirects during probes."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Listener:
+    """One parsed TCP LISTEN socket from ``ss -H -tlnp``."""
+
+    local_raw: str
+    host: str
+    port: int
+    processes: tuple[tuple[str, int], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class _GatewayAddressSpec:
+    """Parsed Gateway bind target derived from ``SILVASONIC_GATEWAY_ADDRESS``."""
+
+    probe_url: str
+    listen_host: str | None
+    listen_port: int
+    is_hostname: bool = False
+
+
+def _collect_secret_literals(root: Path | None) -> list[str]:
+    """Collect secret values from ``gateway.env``, ``credentials/*``, and ``*.env``."""
+    inst = _install_mod()
+    found: set[str] = set(inst._collect_env_secrets(root))
+    found.update(inst._collect_credential_secrets(root))
+
+    if root is not None:
+        etc_dir = root / "etc" / "silvasonic"
+        for env_name in ("gateway.env", "station.env", "fleet.env"):
+            env_path = etc_dir / env_name
+            if not env_path.is_file() or env_path.is_symlink():
+                continue
+            try:
+                if env_path.stat().st_size > _MAX_SECRET_SCAN_BYTES:
+                    continue
+                raw = env_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as _exc:
+                continue
+            for raw_line in raw.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val_raw = val.strip()
+                val_unquoted = val_raw.strip("'\"")
+                if env_name == "station.env" and key in {
+                    "SILVASONIC_DATA_ROOT",
+                    "SILVASONIC_RUNTIME_PATH",
+                }:
+                    continue
+                if env_name == "gateway.env" and key == "SILVASONIC_GATEWAY_ADDRESS":
+                    continue
+                found.add(line)
+                for candidate in (val_raw, val_unquoted):
+                    if len(candidate) >= 4 and candidate.lower() not in _SAFE_REDACTION_STOPWORDS:
+                        found.add(candidate)
+
+    return sorted(found, key=len, reverse=True)
+
+
+def _redact_text(text: str, literals: list[str]) -> str:
+    """Scrub collected secret literals and secret patterns from ``text``."""
+    inst = _install_mod()
+    result = text
+    for literal in literals:
+        if literal and literal in result:
+            result = result.replace(literal, "<REDACTED>")
+    for pattern, repl in inst._SECRET_REDACTION_PATTERNS:
+        result = pattern.sub(repl, result)
+    result = _AUTH_HEADER_RE.sub(r"\1<REDACTED>", result)
+    return result
+
+
+def _redact_obj(obj: Any, *, root: Path | None) -> Any:
+    """Recursively scrub secrets from every string value in a JSON structure."""
+    literals = _collect_secret_literals(root)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return _redact_text(node, literals)
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, tuple):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            return {k: _walk(v) for k, v in node.items()}
+        return node
+
+    return _walk(obj)
+
+
+def _compute_totals(checks: list[dict[str, Any]]) -> dict[str, int]:
+    """Summarize check counts and warning totals."""
+    skipped = sum(1 for c in checks if c.get("skipped") is True)
+    failed = sum(1 for c in checks if not c.get("ok"))
+    passed = sum(1 for c in checks if c.get("ok") and not c.get("skipped"))
+    warnings = sum(
+        len(c.get("warnings", [])) for c in checks if isinstance(c.get("warnings"), list)
+    )
+    return {
+        "total": len(checks),
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "warnings": warnings,
+    }
+
+
+def _parse_env_file_raw(path: Path) -> tuple[list[tuple[str, str]], list[str]]:
+    """Parse ``KEY=VALUE`` lines preserving raw values (no quote stripping)."""
+    entries: list[tuple[str, str]] = []
+    errors: list[str] = []
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            errors.append(f"{path.name}: malformed line {lineno}")
+            continue
+        key, val = line.split("=", 1)
+        entries.append((key.strip(), val.strip()))
+    return entries, errors
+
+
+def _parse_gateway_address(raw_addr: str | None) -> _GatewayAddressSpec:
+    """Derive default loopback probe URL and expected Caddy listener from Caddy address."""
+    raw = (raw_addr or "").strip()
+    if not raw or raw.startswith(("'", '"')) or raw.endswith(("'", '"')):
+        raw = _DEFAULT_GATEWAY_ADDRESS
+
+    scheme = "http"
+    rest = raw
+    if "://" in rest:
+        parsed_scheme, rest = rest.split("://", 1)
+        if parsed_scheme.lower() in ("http", "https"):
+            scheme = parsed_scheme.lower()
+    rest = rest.split("/", 1)[0].strip()
+    default_port = 443 if scheme == "https" else 80
+
+    host = ""
+    port = default_port
+    if rest.startswith("["):
+        closing = rest.find("]")
+        if closing == -1:
+            return _GatewayAddressSpec(_DEFAULT_GATEWAY_URL, None, 80)
+        host = rest[1:closing]
+        tail = rest[closing + 1 :]
+        if tail.startswith(":") and tail[1:].isdigit():
+            port = int(tail[1:])
+        elif tail:
+            return _GatewayAddressSpec(_DEFAULT_GATEWAY_URL, None, 80)
+    elif rest.startswith(":"):
+        if rest[1:].isdigit():
+            port = int(rest[1:])
+        else:
+            return _GatewayAddressSpec(_DEFAULT_GATEWAY_URL, None, 80)
+    elif ":" in rest:
+        h_part, p_part = rest.rsplit(":", 1)
+        if p_part.isdigit():
+            host = h_part
+            port = int(p_part)
+        else:
+            return _GatewayAddressSpec(_DEFAULT_GATEWAY_URL, None, 80)
+    else:
+        host = rest
+
+    if port < 1 or port > 65535:
+        return _GatewayAddressSpec(_DEFAULT_GATEWAY_URL, None, 80)
+
+    if host in ("", "*", "0.0.0.0"):
+        return _GatewayAddressSpec(f"{scheme}://127.0.0.1:{port}", None, port)
+    if host == "::":
+        return _GatewayAddressSpec(f"{scheme}://[::1]:{port}", None, port)
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError as _exc:
+        return _GatewayAddressSpec(f"{scheme}://{host}:{port}", None, port, is_hostname=True)
+
+    if ip_obj.version == 6:
+        return _GatewayAddressSpec(f"{scheme}://[{host}]:{port}", str(ip_obj), port)
+    return _GatewayAddressSpec(f"{scheme}://{host}:{port}", str(ip_obj), port)
+
+
+def _read_gateway_address_from_env(root: Path) -> str | None:
+    """Best-effort read of ``SILVASONIC_GATEWAY_ADDRESS`` from ``gateway.env``."""
+    gw_path = root / _GATEWAY_ENV_REL
+    if not gw_path.is_file() or gw_path.is_symlink():
+        return None
+    try:
+        entries, _ = _parse_env_file_raw(gw_path)
+    except OSError as _exc:
+        return None
+    mapping = dict(entries)
+    return mapping.get("SILVASONIC_GATEWAY_ADDRESS")
+
+
+def _parse_signed_int_prop(raw: str | None) -> int | None:
+    """Parse a possibly negative integer property from ``systemctl show``."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text in ("infinity", "[not set]"):
+        return None
+    try:
+        return int(text)
+    except ValueError as _exc:
+        return None
+
+
+def _parse_uint_prop(raw: str | None) -> int | None:
+    """Parse a non-negative uint64 property, treating ``UINT64_MAX`` as unset."""
+    val = _parse_signed_int_prop(raw)
+    if val is None or val < 0 or val >= _UINT64_MAX:
+        return None
+    return val
+
+
+def _parse_systemd_timestamp(raw: str | None) -> dt.datetime | None:
+    """Parse a systemd UTC/RFC3339/unix timestamp into an aware UTC ``datetime``."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text or text in ("n/a", "0", "[not set]"):
+        return None
+    rec = _recorder_mod()
+    iso_dt = rec._try_parse_iso_utc(text)
+    if iso_dt is not None:
+        return iso_dt
+    if text.startswith("@"):
+        try:
+            return dt.datetime.fromtimestamp(float(text[1:]), tz=dt.UTC)
+        except (ValueError, OSError) as _exc:
+            return None
+    for suffix in (" UTC", " GMT"):
+        if text.endswith(suffix):
+            stem = text[: -len(suffix)].strip()
+            for fmt in (
+                "%a %Y-%m-%d %H:%M:%S.%f",
+                "%a %Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M:%S.%f",
+                "%Y-%m-%d %H:%M:%S",
+            ):
+                try:
+                    return dt.datetime.strptime(stem, fmt).replace(tzinfo=dt.UTC)
+                except ValueError as _exc:
+                    continue
+    return None
+
+
+def _systemctl_is_active_state(unit: str) -> tuple[bool, str]:
+    """Return ``(is_active, state_text)`` from ``systemctl is-active``."""
+    proc = _recorder_mod()._run_tool(["systemctl", "is-active", unit])
+    state = proc.stdout.strip() or proc.stderr.strip() or f"exit-{proc.returncode}"
+    return (proc.returncode == 0 and state == "active"), state
+
+
+def _systemctl_is_enabled_state(unit: str) -> tuple[bool, str]:
+    """Return ``(is_enabled, state_text)`` from ``systemctl is-enabled``."""
+    proc = _recorder_mod()._run_tool(["systemctl", "is-enabled", unit])
+    state = proc.stdout.strip() or proc.stderr.strip() or f"exit-{proc.returncode}"
+    return (proc.returncode == 0 and state in ("enabled", "enabled-runtime")), state
+
+
+def _systemctl_list_active_recorders() -> tuple[list[str], str | None]:
+    """Return sorted active ``silvasonic-recorder@*.service`` units."""
+    proc = _recorder_mod()._run_tool(
+        [
+            "systemctl",
+            "list-units",
+            "--type=service",
+            "--state=active",
+            "--no-legend",
+            "--no-pager",
+            "--plain",
+            "silvasonic-recorder@*.service",
+        ]
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        return [], f"systemctl list-units failed: {detail}"
+    units: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if parts and parts[0].startswith("silvasonic-recorder@") and parts[0].endswith(".service"):
+            units.append(parts[0])
+    return sorted(set(units)), None
+
+
+def _systemctl_show(
+    unit: str,
+    props: list[str],
+    *,
+    timestamp_utc: bool = False,
+) -> tuple[dict[str, str], str | None]:
+    """Read systemd unit properties via ``systemctl show``."""
+    rec = _recorder_mod()
+    cmd = ["systemctl", "show"]
+    if timestamp_utc:
+        cmd.append("--timestamp=utc")
+    cmd.extend(["-p", ",".join(props), unit])
+    proc = rec._run_tool(cmd)
+    if proc.returncode != 0 and timestamp_utc:
+        proc = rec._run_tool(["systemctl", "show", "-p", ",".join(props), unit])
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        return {}, f"systemctl show {unit} failed: {detail}"
+    out: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out, None
+
+
+def _parse_unit_wants_from_text(text: str, current: list[str]) -> list[str]:
+    """Apply ``[Unit] Wants=`` directives from one systemd unit or drop-in file."""
+    result = list(current)
+    section = ""
+    raw_lines = text.splitlines()
+    joined_lines: list[str] = []
+    buf = ""
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+            continue
+        if raw.rstrip().endswith("\\"):
+            buf += raw.rstrip()[:-1] + " "
+        else:
+            joined_lines.append((buf + raw).strip())
+            buf = ""
+    if buf.strip():
+        joined_lines.append(buf.strip())
+
+    for line in joined_lines:
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section != "Unit" or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip() != "Wants":
+            continue
+        val_stripped = val.strip()
+        if not val_stripped:
+            result = []
+            continue
+        for token in val_stripped.split():
+            if token not in result:
+                result.append(token)
+    return result
+
+
+def _discover_target_wants(root: Path, release_dir: Path) -> tuple[list[str], str | None]:
+    """Read ``silvasonic.target`` ``Wants=`` from the host tree or installed release."""
+    host_target = root / _HOST_TARGET_REL
+    rel_target = release_dir / _RELEASE_TARGET_REL
+    source_path = host_target if host_target.is_file() else rel_target
+    if not source_path.is_file():
+        return [], (f"silvasonic.target unit file not found at {host_target} or {rel_target}")
+    try:
+        wants = _parse_unit_wants_from_text(source_path.read_text(encoding="utf-8"), [])
+    except OSError as exc:
+        return [], f"cannot read {source_path}: {exc}"
+
+    dropin_dir = root / _HOST_TARGET_DROPIN_DIR_REL
+    if dropin_dir.is_dir():
+        for conf in sorted(dropin_dir.glob("*.conf")):
+            if not conf.is_file():
+                continue
+            try:
+                wants = _parse_unit_wants_from_text(conf.read_text(encoding="utf-8"), wants)
+            except OSError as exc:
+                return wants, f"cannot read drop-in {conf}: {exc}"
+    return wants, None
+
+
+def _read_proc_cgroup_unit(root: Path, pid: int) -> str | None:
+    """Return the Silvasonic or Caddy systemd unit name from ``/proc/<pid>/cgroup``."""
+    if pid <= 0:
+        return None
+    cg_path = root / "proc" / str(pid) / "cgroup"
+    try:
+        text = cg_path.read_text(encoding="utf-8")
+    except OSError as _exc:
+        return None
+    match = _CGROUP_UNIT_RE.search(text)
+    return match.group(1) if match else None
+
+
+def _read_proc_vm_rss_bytes(root: Path, pid: int) -> tuple[int | None, str | None]:
+    """Read ``VmRSS`` from ``<root>/proc/<pid>/status`` in bytes."""
+    if pid <= 0:
+        return None, "invalid MainPID (<= 0)"
+    status_path = root / "proc" / str(pid) / "status"
+    try:
+        text = status_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"cannot read {status_path}: {exc}"
+    match = _VMRSS_RE.search(text)
+    if match is None:
+        return None, f"VmRSS not found in {status_path}"
+    value = int(match.group(1))
+    unit = (match.group(2) or "kB").lower()
+    if unit == "b":
+        return value, None
+    if unit in ("mb", "mib"):
+        return value * 1024 * 1024, None
+    return value * 1024, None
+
+
+def _parse_ss_local_addr(local: str) -> tuple[str, int] | None:
+    """Parse an ``ss`` local ``address:port`` column into ``(host, port)``."""
+    raw = local.strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        closing = raw.find("]")
+        if closing == -1:
+            return None
+        host = raw[1:closing]
+        tail = raw[closing + 1 :]
+        if not tail.startswith(":") or not tail[1:].isdigit():
+            return None
+        port = int(tail[1:])
+    else:
+        if ":" not in raw:
+            return None
+        host, port_str = raw.rsplit(":", 1)
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    return host, port
+
+
+def _parse_ss_output(stdout: str) -> list[_Listener]:
+    """Parse ``ss -H -tlnp`` stdout lines into ``_Listener`` records."""
+    listeners: list[_Listener] = []
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) < 4 or parts[0] != "LISTEN":
+            continue
+        parsed_addr = _parse_ss_local_addr(parts[3])
+        if parsed_addr is None:
+            continue
+        host, port = parsed_addr
+        proc_col = " ".join(parts[5:]) if len(parts) > 5 else ""
+        procs = tuple((name, int(pid_str)) for name, pid_str in _SS_USER_RE.findall(proc_col))
+        listeners.append(_Listener(local_raw=parts[3], host=host, port=port, processes=procs))
+    return listeners
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True iff ``host`` is a loopback IP address (never wildcard or LAN)."""
+    if host in ("", "*", "0.0.0.0", "::"):
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError as _exc:
+        return False
+
+
+def _is_wildcard_host(host: str) -> bool:
+    """Return True iff ``host`` is a wildcard bind address in ``ss`` output."""
+    return host in ("", "*", "0.0.0.0", "::")
+
+
+def _http_get_probe(url: str) -> tuple[int | None, bytes, str | None]:
+    """Perform a plain loopback HTTP GET without proxies, redirects, or credentials."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=_HTTP_TIMEOUT_S) as resp:
+            return int(resp.status), resp.read(), None
+    except urllib.error.HTTPError as exc:
+        body = b""
+        with contextlib.suppress(OSError):
+            body = exc.read()
+        return int(exc.code), body, None
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return None, b"", str(exc)
+
+
+def _snapshot_nrestarts(units: list[str]) -> dict[str, int | None]:
+    """Read ``NRestarts`` for each unit in ``units``."""
+    out: dict[str, int | None] = {}
+    for unit in units:
+        props, err = _systemctl_show(unit, ["NRestarts"])
+        out[unit] = None if err else _parse_uint_prop(props.get("NRestarts"))
+    return out
+
+
+def _check_units(
+    *,
+    root: Path,
+    release_id: str,
+    target_wants: list[str],
+    target_wants_error: str | None,
+    fleet_enabled: bool,
+    network_helper_enabled: bool,
+    active_recorders: list[str],
+    recorders_list_error: str | None,
+    before_nrestarts: dict[str, int | None],
+    after_nrestarts: dict[str, int | None],
+) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
+    """A1 ``units``: target, database-migrate, caddy, optional units, exe release, NRestarts."""
+    inst = _install_mod()
+    rec = _recorder_mod()
+    issues: list[str] = []
+    unit_details: dict[str, dict[str, Any]] = {}
+    cached_props: dict[str, dict[str, str]] = {}
+
+    if target_wants_error:
+        issues.append(target_wants_error)
+    elif not target_wants:
+        issues.append("silvasonic.target declares no Wants= units")
+    if recorders_list_error:
+        issues.append(recorders_list_error)
+
+    target_enabled, target_enabled_state = _systemctl_is_enabled_state("silvasonic.target")
+    target_active, target_active_state = _systemctl_is_active_state("silvasonic.target")
+    if not target_enabled:
+        issues.append(f"silvasonic.target is not enabled (state={target_enabled_state})")
+    if not target_active:
+        issues.append(f"silvasonic.target is not active (state={target_active_state})")
+
+    stage2_pending = bool(inst._is_stage2_start_pending(root))
+    if stage2_pending:
+        issues.append("stage2_start_pending is true in /opt/silvasonic/managed-host-files.json")
+
+    def _inspect_long_running_unit(
+        unit: str,
+        *,
+        expected_active: bool,
+        check_release_exe: bool,
+        extra_props: list[str] | None = None,
+    ) -> dict[str, Any]:
+        is_active, active_state = _systemctl_is_active_state(unit)
+        query_props = [
+            "MainPID",
+            "NRestarts",
+            "Result",
+            "ActiveState",
+            "SubState",
+            "User",
+            "MemoryCurrent",
+            "MemoryHigh",
+        ]
+        if extra_props:
+            query_props.extend(extra_props)
+        props, show_err = _systemctl_show(unit, query_props)
+        cached_props[unit] = props
+        u_issues: list[str] = []
+        if show_err:
+            u_issues.append(show_err)
+
+        pid = _parse_uint_prop(props.get("MainPID")) or 0
+        exe = rec._read_proc_exe(root, pid) if is_active else None
+        exe_release = inst._release_from_exe(root, exe) if exe else None
+        nr_before = before_nrestarts.get(unit)
+        nr_after = after_nrestarts.get(unit)
+        if nr_after is None:
+            nr_after = _parse_uint_prop(props.get("NRestarts"))
+
+        if expected_active:
+            if not is_active:
+                u_issues.append(f"unit is not active (state={active_state})")
+            elif check_release_exe and not rec._exe_in_release(root, exe, release_id):
+                u_issues.append(
+                    f"main process exe {exe!r} is not from current release {release_id!r}"
+                )
+            if nr_before is None or nr_after is None:
+                u_issues.append(f"NRestarts unavailable (before={nr_before!r}, after={nr_after!r})")
+            elif nr_after != nr_before:
+                u_issues.append(f"NRestarts changed during window ({nr_before} -> {nr_after})")
+        elif is_active or active_state == "failed":
+            u_issues.append(
+                f"unit must be inactive when optional gate is absent (state={active_state})"
+            )
+
+        info = {
+            "expected_active": expected_active,
+            "active": is_active,
+            "state": active_state,
+            "main_pid": pid,
+            "exe": exe,
+            "release": exe_release,
+            "n_restarts_before": nr_before,
+            "n_restarts_after": nr_after,
+            "issues": u_issues,
+        }
+        unit_details[unit] = info
+        issues.extend(f"{unit}: {msg}" for msg in u_issues)
+        return info
+
+    # 1. Every unit in silvasonic.target's Wants=
+    for unit in target_wants:
+        if unit == "silvasonic-fleet-agent.service" and not fleet_enabled:
+            _inspect_long_running_unit(unit, expected_active=False, check_release_exe=False)
+        else:
+            _inspect_long_running_unit(unit, expected_active=True, check_release_exe=True)
+
+    # 2. silvasonic-database-migrate.service (Type=oneshot, RemainAfterExit=yes)
+    mig_unit = "silvasonic-database-migrate.service"
+    mig_active, mig_state = _systemctl_is_active_state(mig_unit)
+    mig_props, mig_err = _systemctl_show(
+        mig_unit, ["Result", "ActiveState", "SubState", "NRestarts"]
+    )
+    cached_props[mig_unit] = mig_props
+    mig_result = mig_props.get("Result", "")
+    mig_nr_before = before_nrestarts.get(mig_unit)
+    mig_nr_after = after_nrestarts.get(mig_unit)
+    mig_issues: list[str] = []
+    if mig_err:
+        mig_issues.append(mig_err)
+    if not mig_active:
+        mig_issues.append(f"unit is not active/exited (state={mig_state})")
+    if mig_result != "success":
+        mig_issues.append(f"Result={mig_result!r}, expected 'success'")
+    if mig_nr_before is not None and mig_nr_after is not None and mig_nr_after != mig_nr_before:
+        mig_issues.append(f"NRestarts changed during window ({mig_nr_before} -> {mig_nr_after})")
+    issues.extend(f"{mig_unit}: {msg}" for msg in mig_issues)
+
+    # 3. caddy.service
+    caddy_info = _inspect_long_running_unit(
+        "caddy.service", expected_active=True, check_release_exe=False
+    )
+
+    # 4. silvasonic-network-helper.service (only when enabled)
+    nh_unit = "silvasonic-network-helper.service"
+    nh_summary: dict[str, Any] = {"enabled": network_helper_enabled, "checked": False}
+    if network_helper_enabled:
+        nh_info = _inspect_long_running_unit(nh_unit, expected_active=True, check_release_exe=True)
+        nh_summary = {"enabled": True, "checked": True, **nh_info}
+
+    # 5. Active Recorder units
+    recorder_extra_props = ["OOMScoreAdjust", "Nice", "CPUWeight", "IOWeight"]
+    for rec_unit in active_recorders:
+        _inspect_long_running_unit(
+            rec_unit,
+            expected_active=True,
+            check_release_exe=True,
+            extra_props=recorder_extra_props,
+        )
+
+    check_doc: dict[str, Any] = {
+        "name": "units",
+        "ok": not issues,
+        "issues": issues,
+        "target_enabled": target_enabled,
+        "target_active": target_active,
+        "stage2_start_pending": stage2_pending,
+        "fleet_env_present": fleet_enabled,
+        "database_migrate": {
+            "active": mig_active,
+            "state": mig_state,
+            "result": mig_result,
+            "issues": mig_issues,
+        },
+        "caddy": {
+            "active": caddy_info["active"],
+            "n_restarts_before": caddy_info["n_restarts_before"],
+            "n_restarts_after": caddy_info["n_restarts_after"],
+        },
+        "network_helper": nh_summary,
+        "units": unit_details,
+    }
+    return check_doc, cached_props
+
+
+def _status_id_for_unit(unit: str) -> str | None:
+    """Derive the ``/run/silvasonic/<id>/status.json`` directory name for ``unit``."""
+    if unit in _NO_STATUS_FILE_UNITS:
+        return None
+    if unit.startswith("silvasonic-recorder@") and unit.endswith(".service"):
+        return unit.removeprefix("silvasonic-recorder@").removesuffix(".service")
+    if unit.startswith("silvasonic-") and unit.endswith(".service"):
+        return unit.removeprefix("silvasonic-").removesuffix(".service")
+    return None
+
+
+def _check_status_files(
+    *,
+    runtime_dir: Path,
+    release_id: str,
+    target_wants: list[str],
+    fleet_enabled: bool,
+    active_recorders: list[str],
+    skip_recorder: bool,
+) -> dict[str, Any]:
+    """A2 ``status_files``: every status-writing service has a fresh, matching-version file."""
+    rec = _recorder_mod()
+    issues: list[str] = []
+    services_out: dict[str, dict[str, Any]] = {}
+
+    expected: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    for unit in target_wants:
+        if unit == "silvasonic-fleet-agent.service" and not fleet_enabled:
+            continue
+        svc_id = _status_id_for_unit(unit)
+        if svc_id is not None and svc_id not in seen_ids:
+            seen_ids.add(svc_id)
+            expected.append((unit, svc_id))
+
+    if not skip_recorder:
+        for rec_unit in active_recorders:
+            inst_id = _status_id_for_unit(rec_unit)
+            if inst_id is not None and inst_id not in seen_ids:
+                seen_ids.add(inst_id)
+                expected.append((rec_unit, inst_id))
+
+    for unit, svc_id in expected:
+        status_path = runtime_dir / svc_id / "status.json"
+        doc, age_s, status_err = rec.read_and_validate_status(
+            status_path, expected_instance_id=svc_id
+        )
+        svc_issues: list[str] = []
+        if doc is None or age_s is None:
+            svc_issues.append(status_err or "status.json missing or unreadable")
+        else:
+            interval_raw = doc.get("interval_s")
+            interval_s = float(interval_raw) if interval_raw is not None else 10.0
+            fresh_limit = max(30.0, 3.0 * interval_s)
+            if age_s > fresh_limit:
+                svc_issues.append(f"status is stale (age {age_s:.1f}s > {fresh_limit:.1f}s)")
+            actual_ver = doc.get("version")
+            if actual_ver != release_id:
+                svc_issues.append(
+                    f"status version {actual_ver!r} != current release {release_id!r}"
+                )
+
+        services_out[svc_id] = {
+            "unit": unit,
+            "path": str(status_path),
+            "age_s": round(age_s, 3) if age_s is not None else None,
+            "version": doc.get("version") if isinstance(doc, dict) else None,
+            "issues": svc_issues,
+        }
+        issues.extend(f"{svc_id}: {msg}" for msg in svc_issues)
+
+    return {
+        "name": "status_files",
+        "ok": not issues,
+        "issues": issues,
+        "runtime_path": str(runtime_dir),
+        "services": services_out,
+    }
+
+
+def _check_listeners(
+    *,
+    root: Path,
+    gateway_spec: _GatewayAddressSpec,
+    unit_props: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """A3 ``listeners``: verify TCP sockets via ``ss -H -tlnp``."""
+    proc = _recorder_mod()._run_tool(["ss", "-H", "-tlnp"])
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        return {
+            "name": "listeners",
+            "ok": False,
+            "issues": [f"ss -H -tlnp failed: {detail}"],
+            "api_ok": False,
+            "gateway_ok": False,
+            "forbidden_ports_found": [],
+            "non_loopback_silvasonic": [],
+            "listeners": [],
+        }
+
+    listeners = _parse_ss_output(proc.stdout)
+
+    # Map known PIDs to their systemd unit names.
+    pid_to_unit: dict[int, str] = {}
+    for unit_name, props in unit_props.items():
+        pid = _parse_uint_prop(props.get("MainPID"))
+        if pid and pid > 0:
+            pid_to_unit[pid] = unit_name
+
+    def _units_for_listener(item: _Listener) -> set[str]:
+        found: set[str] = set()
+        for proc_name, pid in item.processes:
+            if pid in pid_to_unit:
+                found.add(pid_to_unit[pid])
+            else:
+                cg_unit = _read_proc_cgroup_unit(root, pid)
+                if cg_unit:
+                    found.add(cg_unit)
+                elif proc_name == "caddy":
+                    found.add("caddy.service")
+        return found
+
+    issues: list[str] = []
+    forbidden_found: list[int] = []
+    non_loopback_silvasonic: list[dict[str, Any]] = []
+    api_valid_listener = False
+    api_bad_listeners: list[str] = []
+    gateway_listener_found = False
+    any_proc_info = any(bool(item.processes) for item in listeners)
+
+    for item in listeners:
+        units = _units_for_listener(item)
+        silvasonic_units = sorted(u for u in units if u.startswith("silvasonic-"))
+        is_caddy = "caddy.service" in units or any(name == "caddy" for name, _ in item.processes)
+        is_api = "silvasonic-api.service" in units
+
+        if item.port in _FORBIDDEN_PORTS:
+            forbidden_found.append(item.port)
+            issues.append(f"forbidden port {item.port} has a TCP listener on {item.local_raw}")
+
+        if silvasonic_units and not _is_loopback_host(item.host):
+            non_loopback_silvasonic.append({"local": item.local_raw, "units": silvasonic_units})
+            issues.append(
+                f"Silvasonic unit(s) {', '.join(silvasonic_units)} listen on non-loopback "
+                f"address {item.local_raw}"
+            )
+
+        # API listener rule: strictly 127.0.0.1:8000 only.
+        if is_api:
+            if item.host == _API_LOOPBACK_HOST and item.port == _API_PORT:
+                api_valid_listener = True
+            else:
+                api_bad_listeners.append(item.local_raw)
+        elif item.port == _API_PORT and not is_caddy:
+            if item.host == _API_LOOPBACK_HOST and not item.processes:
+                api_valid_listener = True
+            elif item.host != _API_LOOPBACK_HOST:
+                api_bad_listeners.append(item.local_raw)
+
+        # Gateway (Caddy) listener rule.
+        if item.port == gateway_spec.listen_port and (is_caddy or not any_proc_info):
+            if gateway_spec.listen_host is None:
+                if _is_wildcard_host(item.host) or (gateway_spec.is_hostname and bool(item.host)):
+                    gateway_listener_found = True
+            elif item.host == gateway_spec.listen_host:
+                gateway_listener_found = True
+
+    if not api_valid_listener:
+        issues.append(f"Station API is not listening on {_API_LOOPBACK_HOST}:{_API_PORT}")
+    for bad in api_bad_listeners:
+        issues.append(f"Station API listener found outside {_API_LOOPBACK_HOST}:{_API_PORT}: {bad}")
+    if not gateway_listener_found:
+        expected_label = (
+            f"{gateway_spec.listen_host}:{gateway_spec.listen_port}"
+            if gateway_spec.listen_host
+            else f"*:{gateway_spec.listen_port}"
+        )
+        issues.append(f"Caddy is not listening on the Gateway address ({expected_label})")
+
+    api_ok = api_valid_listener and not api_bad_listeners
+    return {
+        "name": "listeners",
+        "ok": not issues,
+        "issues": issues,
+        "api_ok": api_ok,
+        "gateway_ok": gateway_listener_found,
+        "forbidden_ports_found": sorted(set(forbidden_found)),
+        "non_loopback_silvasonic": non_loopback_silvasonic,
+        "listeners": [
+            {
+                "local": item.local_raw,
+                "host": item.host,
+                "port": item.port,
+                "processes": [{"name": n, "pid": p} for n, p in item.processes],
+            }
+            for item in listeners
+        ],
+    }
+
+
+def _check_resources(
+    *,
+    root: Path,
+    data_root_dir: Path,
+    runtime_dir: Path,
+    target_wants: list[str],
+    fleet_enabled: bool,
+    network_helper_enabled: bool,
+    active_recorders: list[str],
+    unit_props: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """A4 ``resources``: Recorder QoS, MemoryCurrent < MemoryHigh, idle worker RSS <= 100 MiB."""
+    rec = _recorder_mod()
+    issues: list[str] = []
+    recorders_out: dict[str, dict[str, Any]] = {}
+    memory_out: dict[str, dict[str, Any]] = {}
+    idle_workers_out: dict[str, dict[str, Any]] = {}
+
+    # 1. Recorder QoS properties
+    expected_qos: dict[str, int] = {
+        "OOMScoreAdjust": -999,
+        "Nice": -10,
+        "CPUWeight": 1000,
+        "IOWeight": 1000,
+    }
+    for rec_unit in active_recorders:
+        props = unit_props.get(rec_unit)
+        if props is None or not all(k in props for k in expected_qos):
+            props, _ = _systemctl_show(
+                rec_unit, [*expected_qos.keys(), "MemoryCurrent", "MemoryHigh"]
+            )
+        r_issues: list[str] = []
+        observed: dict[str, int | None] = {}
+        for key, want in expected_qos.items():
+            val = _parse_signed_int_prop(props.get(key))
+            observed[key] = val
+            if val != want:
+                r_issues.append(f"{key}={val!r}, expected {want}")
+        recorders_out[rec_unit] = {
+            "oom_score_adjust": observed["OOMScoreAdjust"],
+            "nice": observed["Nice"],
+            "cpu_weight": observed["CPUWeight"],
+            "io_weight": observed["IOWeight"],
+            "issues": r_issues,
+        }
+        issues.extend(f"{rec_unit}: {msg}" for msg in r_issues)
+
+    # 2. Every active Silvasonic unit with MemoryHigh has MemoryCurrent below it
+    candidate_units: list[str] = []
+    for unit in target_wants:
+        if unit == "silvasonic-fleet-agent.service" and not fleet_enabled:
+            continue
+        if unit not in candidate_units:
+            candidate_units.append(unit)
+    if network_helper_enabled and "silvasonic-network-helper.service" not in candidate_units:
+        candidate_units.append("silvasonic-network-helper.service")
+    for rec_unit in active_recorders:
+        if rec_unit not in candidate_units:
+            candidate_units.append(rec_unit)
+
+    for unit in candidate_units:
+        props = unit_props.get(unit)
+        if props is None:
+            props, _ = _systemctl_show(unit, ["ActiveState", "MemoryCurrent", "MemoryHigh"])
+        if props.get("ActiveState") != "active":
+            continue
+        mem_high = _parse_uint_prop(props.get("MemoryHigh"))
+        mem_current = _parse_uint_prop(props.get("MemoryCurrent"))
+        m_issues: list[str] = []
+        if mem_high is not None:
+            if mem_current is None:
+                m_issues.append(f"MemoryCurrent unavailable (MemoryHigh={mem_high})")
+            elif mem_current >= mem_high:
+                m_issues.append(
+                    f"MemoryCurrent ({mem_current} bytes) >= MemoryHigh ({mem_high} bytes)"
+                )
+        memory_out[unit] = {
+            "memory_current": mem_current,
+            "memory_high": mem_high,
+            "issues": m_issues,
+        }
+        issues.extend(f"{unit}: {msg}" for msg in m_issues)
+
+    # 3. Idle workers without marker: active, activity == "idle", VmRSS <= 100 MiB
+    markers_dir = data_root_dir / "config" / "modules"
+    for worker in _IDLE_WORKERS:
+        unit = f"silvasonic-{worker}.service"
+        marker = markers_dir / f"{worker}.enabled"
+        if marker.is_file():
+            idle_workers_out[worker] = {
+                "unit": unit,
+                "marker_present": True,
+                "issues": [],
+            }
+            continue
+
+        w_issues: list[str] = []
+        is_active, active_state = _systemctl_is_active_state(unit)
+        props = unit_props.get(unit)
+        if props is None:
+            props, _ = _systemctl_show(unit, ["MainPID"])
+        pid = _parse_uint_prop(props.get("MainPID")) or 0
+
+        if not is_active:
+            w_issues.append(f"idle worker is not active (state={active_state})")
+
+        status_path = runtime_dir / worker / "status.json"
+        doc, _, status_err = rec.read_and_validate_status(status_path, expected_instance_id=worker)
+        activity: str | None = None
+        if doc is None:
+            w_issues.append(f"cannot verify idle activity ({status_err})")
+        else:
+            raw_act = doc.get("activity")
+            activity = raw_act if isinstance(raw_act, str) else None
+            if activity != "idle":
+                w_issues.append(f"activity={activity!r} without marker, expected 'idle'")
+
+        rss_bytes, rss_err = _read_proc_vm_rss_bytes(root, pid)
+        rss_mib = round(rss_bytes / (1024 * 1024), 2) if rss_bytes is not None else None
+        if rss_err is not None or rss_bytes is None:
+            w_issues.append(rss_err or "VmRSS unavailable")
+        elif rss_bytes > _IDLE_WORKER_MAX_BYTES:
+            w_issues.append(
+                f"idle VmRSS {rss_mib:.2f} MiB exceeds {_IDLE_WORKER_MAX_MIB} MiB limit"
+            )
+
+        idle_workers_out[worker] = {
+            "unit": unit,
+            "marker_present": False,
+            "active": is_active,
+            "activity": activity,
+            "vm_rss_bytes": rss_bytes,
+            "vm_rss_mib": rss_mib,
+            "limit_mib": _IDLE_WORKER_MAX_MIB,
+            "issues": w_issues,
+        }
+        issues.extend(f"{unit}: {msg}" for msg in w_issues)
+
+    return {
+        "name": "resources",
+        "ok": not issues,
+        "issues": issues,
+        "recorders": recorders_out,
+        "memory": memory_out,
+        "idle_workers": idle_workers_out,
+    }
+
+
+def _check_mode_and_owner(
+    path: Path,
+    *,
+    label: str,
+    expect_dir: bool,
+    expected_mode: int,
+    expected_uid: int | None,
+    expected_gid: int | None,
+) -> tuple[os.stat_result | None, list[str]]:
+    """Inspect ``path`` with ``os.lstat`` and verify file type, mode, and ownership."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, [f"{label} missing at {path}"]
+    except OSError as exc:
+        return None, [f"cannot inspect {label} at {path}: {exc}"]
+
+    errs: list[str] = []
+    if stat.S_ISLNK(st.st_mode):
+        errs.append(f"{label} must not be a symlink")
+        return st, errs
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        errs.append(f"{label} must be a directory")
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        errs.append(f"{label} must be a regular file")
+
+    actual_mode = stat.S_IMODE(st.st_mode)
+    if actual_mode != expected_mode:
+        errs.append(f"{label} mode is {actual_mode:04o}, expected {expected_mode:04o}")
+    if expected_uid is not None and st.st_uid != expected_uid:
+        errs.append(f"{label} uid is {st.st_uid}, expected {expected_uid}")
+    if expected_gid is not None and st.st_gid != expected_gid:
+        errs.append(f"{label} gid is {st.st_gid}, expected {expected_gid}")
+    return st, errs
+
+
+def _check_host_files(
+    *,
+    root: Path,
+    data_root_dir: Path,
+    fleet_enabled: bool,
+    target_wants: list[str],
+    active_recorders: list[str],
+    unit_props: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """A5 ``host_files``: station.env, gateway.env, credentials, and data root ownership."""
+    inst = _install_mod()
+    issues: list[str] = []
+
+    enforce_real_root = root == Path("/") or os.geteuid() == 0
+    expected_root_uid = 0 if enforce_real_root else os.geteuid()
+    expected_root_gid = 0 if enforce_real_root else os.getegid()
+
+    # 1. Data root ownership (must not be root; must match station units' User=)
+    dr_issues: list[str] = []
+    dr_uid: int | None = None
+    dr_gid: int | None = None
+    dr_user: str | None = None
+    dr_group: str | None = None
+    dr_not_root = False
+    dr_matches_units = True
+
+    try:
+        dr_st = os.lstat(data_root_dir)
+    except OSError as exc:
+        dr_issues.append(f"data root missing or unreadable at {data_root_dir}: {exc}")
+    else:
+        if stat.S_ISLNK(dr_st.st_mode) or not stat.S_ISDIR(dr_st.st_mode):
+            dr_issues.append(f"data root is not a real directory: {data_root_dir}")
+        else:
+            dr_uid = dr_st.st_uid
+            dr_gid = dr_st.st_gid
+            try:
+                dr_user = pwd.getpwuid(dr_uid).pw_name
+            except KeyError:
+                dr_user = str(dr_uid)
+            try:
+                dr_group = grp.getgrgid(dr_gid).gr_name
+            except KeyError:
+                dr_group = str(dr_gid)
+            if dr_uid == 0 or dr_user == "root":
+                dr_issues.append(f"data root {data_root_dir} is owned by root (uid 0)")
+            else:
+                dr_not_root = True
+
+            station_units = [
+                u
+                for u in (*target_wants, *active_recorders)
+                if u not in ("silvasonic-network-helper.service", "caddy.service")
+                and not (u == "silvasonic-fleet-agent.service" and not fleet_enabled)
+            ]
+            for unit in station_units:
+                props = unit_props.get(unit)
+                if props is None or props.get("ActiveState") != "active":
+                    continue
+                unit_user = props.get("User", "").strip()
+                if unit_user not in (dr_user, str(dr_uid)):
+                    dr_matches_units = False
+                    dr_issues.append(
+                        f"data root owner {dr_user!r} (uid={dr_uid}) does not match "
+                        f"{unit} User={unit_user!r}"
+                    )
+
+    issues.extend(dr_issues)
+
+    # 2. station.env
+    station_env_path = root / _STATION_ENV_REL
+    st_env_stat, st_env_issues = _check_mode_and_owner(
+        station_env_path,
+        label="station.env",
+        expect_dir=False,
+        expected_mode=0o640,
+        expected_uid=expected_root_uid,
+        expected_gid=dr_gid,
+    )
+    forbidden_keys: list[str] = []
+    if st_env_stat is not None and stat.S_ISREG(st_env_stat.st_mode):
+        try:
+            entries, parse_errs = _parse_env_file_raw(station_env_path)
+            st_env_issues.extend(parse_errs)
+            seen_keys = {k for k, _ in entries}
+            env_map = dict(entries)
+            for req_key in ("SILVASONIC_DATA_ROOT", "SILVASONIC_RUNTIME_PATH"):
+                if req_key not in env_map:
+                    st_env_issues.append(f"station.env is missing required key {req_key}")
+                else:
+                    try:
+                        inst._validate_abs_env_path(req_key, env_map[req_key])
+                    except Exception as exc:
+                        st_env_issues.append(f"station.env invalid {req_key}: {exc}")
+            if "SILVASONIC_REDIS_URL" in seen_keys:
+                forbidden_keys.append("SILVASONIC_REDIS_URL")
+                st_env_issues.append("station.env must not define SILVASONIC_REDIS_URL")
+            for key in sorted(seen_keys):
+                if key.upper().endswith(_FORBIDDEN_STATION_ENV_KEY_SUFFIXES):
+                    forbidden_keys.append(key)
+                    st_env_issues.append(f"station.env contains forbidden secret key {key}")
+        except OSError as exc:
+            st_env_issues.append(f"cannot read station.env: {exc}")
+    issues.extend(st_env_issues)
+
+    # 3. gateway.env (reports booleans ONLY, never values)
+    gw_env_path = root / _GATEWAY_ENV_REL
+    gw_stat, gw_issues = _check_mode_and_owner(
+        gw_env_path,
+        label="gateway.env",
+        expect_dir=False,
+        expected_mode=0o600,
+        expected_uid=expected_root_uid,
+        expected_gid=expected_root_gid,
+    )
+    hash_present = False
+    hash_unquoted = False
+    if gw_stat is not None and stat.S_ISREG(gw_stat.st_mode):
+        try:
+            gw_entries, gw_parse_errs = _parse_env_file_raw(gw_env_path)
+            gw_issues.extend(gw_parse_errs)
+            gw_map = dict(gw_entries)
+            raw_hash = gw_map.get("SILVASONIC_GATEWAY_PASSWORD_HASH")
+            if raw_hash is None or not raw_hash.strip():
+                gw_issues.append(
+                    "gateway.env: SILVASONIC_GATEWAY_PASSWORD_HASH is missing or empty"
+                )
+            else:
+                val = raw_hash.strip()
+                has_quotes = val.startswith(("'", '"')) or val.endswith(("'", '"'))
+                unquoted = val.strip("'\"")
+                hash_present = bool(unquoted)
+                hash_unquoted = not has_quotes
+                if not hash_present:
+                    gw_issues.append(
+                        "gateway.env: SILVASONIC_GATEWAY_PASSWORD_HASH is missing or empty"
+                    )
+                if has_quotes:
+                    gw_issues.append(
+                        "gateway.env: SILVASONIC_GATEWAY_PASSWORD_HASH must not have "
+                        "surrounding quotes"
+                    )
+        except OSError as exc:
+            gw_issues.append(f"cannot read gateway.env: {exc}")
+    hash_ok = hash_present and hash_unquoted
+    issues.extend(gw_issues)
+
+    # 4. /etc/silvasonic/credentials/
+    creds_dir = root / _CREDENTIALS_DIR_REL
+    creds_stat, creds_issues = _check_mode_and_owner(
+        creds_dir,
+        label="credentials directory",
+        expect_dir=True,
+        expected_mode=0o700,
+        expected_uid=expected_root_uid,
+        expected_gid=expected_root_gid,
+    )
+    enc_path = root / _ENCRYPTION_KEY_REL
+    enc_stat, enc_issues = _check_mode_and_owner(
+        enc_path,
+        label="credentials/encryption-key",
+        expect_dir=False,
+        expected_mode=0o600,
+        expected_uid=expected_root_uid,
+        expected_gid=expected_root_gid,
+    )
+    if enc_stat is not None and stat.S_ISREG(enc_stat.st_mode) and enc_stat.st_size == 0:
+        enc_issues.append("credentials/encryption-key is empty")
+    creds_issues.extend(enc_issues)
+
+    fleet_token_ok: bool | None = None
+    if fleet_enabled:
+        ft_path = root / _FLEET_TOKEN_REL
+        ft_stat, ft_issues = _check_mode_and_owner(
+            ft_path,
+            label="credentials/fleet-token",
+            expect_dir=False,
+            expected_mode=0o600,
+            expected_uid=expected_root_uid,
+            expected_gid=expected_root_gid,
+        )
+        if ft_stat is not None and stat.S_ISREG(ft_stat.st_mode) and ft_stat.st_size == 0:
+            ft_issues.append("credentials/fleet-token is empty")
+        fleet_token_ok = not ft_issues
+        creds_issues.extend(ft_issues)
+
+    issues.extend(creds_issues)
+
+    return {
+        "name": "host_files",
+        "ok": not issues,
+        "issues": issues,
+        "station_env": {
+            "exists": st_env_stat is not None,
+            "mode": f"{stat.S_IMODE(st_env_stat.st_mode):04o}" if st_env_stat is not None else None,
+            "ok": not st_env_issues,
+            "forbidden_keys": sorted(set(forbidden_keys)),
+            "issues": st_env_issues,
+        },
+        "gateway_env": {
+            "exists": gw_stat is not None,
+            "mode": f"{stat.S_IMODE(gw_stat.st_mode):04o}" if gw_stat is not None else None,
+            "hash_present": hash_present,
+            "hash_unquoted": hash_unquoted,
+            "hash_ok": hash_ok,
+            "ok": not gw_issues,
+            "issues": gw_issues,
+        },
+        "credentials": {
+            "dir_mode": (
+                f"{stat.S_IMODE(creds_stat.st_mode):04o}" if creds_stat is not None else None
+            ),
+            "encryption_key_ok": not enc_issues,
+            "fleet_env_present": fleet_enabled,
+            "fleet_token_ok": fleet_token_ok,
+            "issues": creds_issues,
+        },
+        "data_root": {
+            "path": str(data_root_dir),
+            "owner": dr_user,
+            "group": dr_group,
+            "not_root": dr_not_root,
+            "matches_units": dr_matches_units,
+            "issues": dr_issues,
+        },
+    }
+
+
+def _check_recorder(
+    *,
+    root: Path,
+    window_s: float,
+    index_grace_s: float,
+    api_url: str,
+    skip_recorder: bool,
+) -> dict[str, Any]:
+    """A6 ``recorder``: invoke sibling ``accept_recorder.py`` and embed its JSON."""
+    if skip_recorder:
+        return {
+            "name": "recorder",
+            "ok": True,
+            "skipped": True,
+            "reason": "--skip-recorder",
+            "issues": [],
+        }
+
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(_ACCEPT_RECORDER_SCRIPT),
+        "--root",
+        str(root),
+        "--window",
+        str(window_s),
+        "--index-grace",
+        str(index_grace_s),
+        "--api-url",
+        api_url,
+    ]
+    timeout_s = max(60.0, window_s + 120.0)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "name": "recorder",
+            "ok": False,
+            "exit_code": None,
+            "last_stderr_line": "",
+            "issues": [f"accept_recorder.py timed out after {timeout_s:.0f}s: {exc}"],
+            "result": None,
+        }
+    except OSError as exc:
+        return {
+            "name": "recorder",
+            "ok": False,
+            "exit_code": None,
+            "last_stderr_line": str(exc),
+            "issues": [f"failed to start accept_recorder.py: {exc}"],
+            "result": None,
+        }
+
+    stderr_lines = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+    last_stderr = stderr_lines[-1] if stderr_lines else ""
+
+    child_doc: Any = None
+    if proc.stdout.strip():
+        try:
+            child_doc = json.loads(proc.stdout)
+        except json.JSONDecodeError as _exc:
+            child_doc = None
+
+    if not isinstance(child_doc, dict):
+        suffix = f": {last_stderr}" if last_stderr else ""
+        return {
+            "name": "recorder",
+            "ok": False,
+            "exit_code": proc.returncode,
+            "last_stderr_line": last_stderr,
+            "issues": [f"accept_recorder.py produced no JSON (exit {proc.returncode}{suffix})"],
+            "result": None,
+        }
+
+    child_ok = child_doc.get("ok") is True and proc.returncode == 0
+    issues: list[str] = []
+    if not child_ok:
+        err_msg = child_doc.get("error")
+        if isinstance(err_msg, str) and err_msg:
+            issues.append(err_msg)
+        for sub in child_doc.get("checks", []):
+            if isinstance(sub, dict) and not sub.get("ok"):
+                sub_name = str(sub.get("name", "unknown"))
+                sub_issues = sub.get("issues")
+                if isinstance(sub_issues, list) and sub_issues:
+                    issues.extend(f"{sub_name}: {item}" for item in sub_issues)
+                else:
+                    issues.append(f"{sub_name}: failed")
+        if proc.returncode != 0 and child_doc.get("ok") is True:
+            issues.append(f"accept_recorder.py exited {proc.returncode} despite ok=true")
+        if not issues:
+            issues.append(f"accept_recorder.py failed (exit {proc.returncode})")
+
+    return {
+        "name": "recorder",
+        "ok": child_ok,
+        "exit_code": proc.returncode,
+        "issues": issues,
+        "result": child_doc,
+    }
+
+
+def _check_api(
+    *,
+    api_url: str,
+    data_root_dir: Path,
+    skip_recorder: bool,
+) -> dict[str, Any]:
+    """A7 ``api``: loopback /health, /station/status counts + warnings, /logs freshness."""
+    base = api_url.rstrip("/")
+    rec = _recorder_mod()
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    # 1. GET /api/v1/health
+    h_status, h_body, h_err = _http_get_probe(f"{base}/api/v1/health")
+    health_ok = False
+    if h_err is not None:
+        issues.append(f"GET /api/v1/health failed: {h_err}")
+    elif h_status != 200:
+        issues.append(f"GET /api/v1/health answered {h_status}, expected 200")
+    else:
+        try:
+            h_doc = json.loads(h_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            issues.append(f"GET /api/v1/health returned invalid JSON: {exc}")
+        else:
+            if isinstance(h_doc, dict) and h_doc.get("status", "ok") == "ok":
+                health_ok = True
+            else:
+                issues.append(f"GET /api/v1/health returned unexpected body: {h_doc!r}")
+
+    # 2. GET /api/v1/station/status
+    cfg_dir = data_root_dir / "config" / "recorder"
+    config_count = (
+        sum(1 for p in cfg_dir.glob("*.json") if p.is_file() and not p.name.startswith("."))
+        if cfg_dir.is_dir()
+        else 0
+    )
+    min_recording = config_count if skip_recorder else max(1, config_count)
+
+    s_status, s_body, s_err = _http_get_probe(f"{base}/api/v1/station/status")
+    status_ok = False
+    rec_count: int | None = None
+    exp_count: int | None = None
+    if s_err is not None:
+        issues.append(f"GET /api/v1/station/status failed: {s_err}")
+    elif s_status != 200:
+        issues.append(f"GET /api/v1/station/status answered {s_status}, expected 200")
+    else:
+        try:
+            s_doc = json.loads(s_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            issues.append(f"GET /api/v1/station/status returned invalid JSON: {exc}")
+        else:
+            rec_obj = s_doc.get("recording") if isinstance(s_doc, dict) else None
+            if not isinstance(rec_obj, dict):
+                issues.append("GET /api/v1/station/status missing 'recording' object")
+            else:
+                raw_rc = rec_obj.get("recording_count")
+                raw_ec = rec_obj.get("expected_count")
+                if isinstance(raw_rc, bool) or not isinstance(raw_rc, int):
+                    issues.append(f"station/status invalid recording.recording_count: {raw_rc!r}")
+                else:
+                    rec_count = raw_rc
+                if isinstance(raw_ec, bool) or not isinstance(raw_ec, int):
+                    issues.append(f"station/status invalid recording.expected_count: {raw_ec!r}")
+                else:
+                    exp_count = raw_ec
+                if rec_count is not None and exp_count is not None:
+                    if rec_count < min_recording:
+                        issues.append(
+                            f"station/status recording.recording_count ({rec_count}) < "
+                            f"required minimum ({min_recording}, recorder configs={config_count})"
+                        )
+                    else:
+                        status_ok = True
+                    if exp_count > rec_count:
+                        warnings.append(
+                            f"station/status expected_count ({exp_count}) exceeds "
+                            f"recording_count ({rec_count}); an enabled microphone may be "
+                            "unplugged"
+                        )
+
+    # 3. GET /api/v1/logs newer than silvasonic-api.service start
+    api_ts_props, api_ts_err = _systemctl_show(
+        "silvasonic-api.service",
+        ["ExecMainStartTimestamp", "ActiveEnterTimestamp"],
+        timestamp_utc=True,
+    )
+    api_start_dt = _parse_systemd_timestamp(
+        api_ts_props.get("ExecMainStartTimestamp")
+    ) or _parse_systemd_timestamp(api_ts_props.get("ActiveEnterTimestamp"))
+
+    l_status, l_body, l_err = _http_get_probe(f"{base}/api/v1/logs")
+    logs_ok = False
+    line_count = 0
+    newer_count = 0
+    if l_err is not None:
+        issues.append(f"GET /api/v1/logs failed: {l_err}")
+    elif l_status != 200:
+        issues.append(f"GET /api/v1/logs answered {l_status}, expected 200")
+    else:
+        try:
+            l_doc = json.loads(l_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            issues.append(f"GET /api/v1/logs returned invalid JSON: {exc}")
+        else:
+            items = l_doc.get("items") if isinstance(l_doc, dict) else None
+            if not isinstance(items, list):
+                issues.append("GET /api/v1/logs missing 'items' list")
+            else:
+                line_count = len(items)
+                if api_start_dt is None:
+                    detail = f" ({api_ts_err})" if api_ts_err else ""
+                    issues.append(f"cannot determine start time of silvasonic-api.service{detail}")
+                else:
+                    for entry in items:
+                        if not isinstance(entry, dict):
+                            continue
+                        line_dt = rec._try_parse_iso_utc(entry.get("time"))
+                        if line_dt is not None and line_dt > api_start_dt:
+                            newer_count += 1
+                    if newer_count < 1:
+                        issues.append(
+                            "GET /api/v1/logs returned no line newer than "
+                            f"silvasonic-api.service start ({api_start_dt.isoformat()})"
+                        )
+                    else:
+                        logs_ok = True
+
+    return {
+        "name": "api",
+        "ok": not issues,
+        "issues": issues,
+        "warnings": warnings,
+        "health": {"status": h_status, "ok": health_ok},
+        "station_status": {
+            "status": s_status,
+            "recording_count": rec_count,
+            "expected_count": exp_count,
+            "recorder_config_count": config_count,
+            "min_required_recording_count": min_recording,
+            "ok": status_ok,
+        },
+        "logs": {
+            "status": l_status,
+            "api_unit_started_at": api_start_dt.isoformat() if api_start_dt else None,
+            "line_count": line_count,
+            "newer_line_count": newer_count,
+            "ok": logs_ok,
+        },
+    }
+
+
+def _check_gateway(*, gateway_url: str) -> dict[str, Any]:
+    """A8 ``gateway``: unauthenticated GET / and GET /api/v1/health both answer 401."""
+    base = gateway_url.rstrip("/")
+    issues: list[str] = []
+    probes: list[dict[str, Any]] = []
+
+    for path in ("/", "/api/v1/health"):
+        status, _, err = _http_get_probe(f"{base}{path}")
+        probe_ok = status == 401 and err is None
+        if err is not None:
+            issues.append(f"Gateway GET {path} failed: {err}")
+        elif status == 200:
+            issues.append(
+                f"Gateway GET {path} answered 200 without credentials (authentication missing)"
+            )
+        elif status != 401:
+            issues.append(f"Gateway GET {path} answered {status}, expected 401")
+        probes.append({"path": path, "status": status, "ok": probe_ok})
+
+    return {
+        "name": "gateway",
+        "ok": not issues,
+        "issues": issues,
+        "probes": probes,
+    }
+
+
+def _read_sqlite_user_version_ro(db_path: Path) -> tuple[int | None, str | None, str | None]:
+    """Read ``PRAGMA user_version`` strictly read-only as the database file owner.
+
+    Never opens a root-owned database and never creates ``-wal`` / ``-shm`` files.
+    Returns ``(user_version, owner_name, error_message)``.
+    """
+    try:
+        st = os.lstat(db_path)
+    except FileNotFoundError:
+        return None, None, f"station database not found at {db_path}"
+    except OSError as exc:
+        return None, None, f"cannot stat station database {db_path}: {exc}"
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, None, f"station database is not a regular file: {db_path}"
+
+    db_uid = st.st_uid
+    try:
+        db_user = pwd.getpwuid(db_uid).pw_name
+    except KeyError:
+        db_user = str(db_uid)
+
+    if db_uid == 0 or db_user == "root":
+        return (
+            None,
+            db_user,
+            f"station database {db_path} is owned by root (uid 0); refusing to open",
+        )
+
+    if os.geteuid() != db_uid:
+        inst = _install_mod()
+        rec = _recorder_mod()
+        payload = json.dumps({"db_path": str(db_path)})
+        try:
+            proc = rec._run_as_owner(
+                db_uid,
+                db_user,
+                [sys.executable, "-I", "-B", "-c", inst._SQLITE_USER_VERSION_HELPER],
+                payload,
+                timeout=15.0,
+            )
+        except subprocess.TimeoutExpired:
+            return None, db_user, f"timed out reading PRAGMA user_version of {db_path} as {db_user}"
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            return (
+                None,
+                db_user,
+                f"failed to read PRAGMA user_version of {db_path} as {db_user}: {detail}",
+            )
+        try:
+            doc = json.loads(proc.stdout.strip())
+            version = doc["user_version"]
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            return None, db_user, f"malformed PRAGMA user_version output for {db_path}: {exc}"
+        if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+            return None, db_user, f"invalid PRAGMA user_version {version!r} for {db_path}"
+        return version, db_user, None
+
+    # Same non-root UID as the database file: open strictly read-only without creating WAL sidecars.
+    wal_path = Path(f"{db_path}-wal")
+    has_nonempty_wal = False
+    try:
+        wst = os.lstat(wal_path)
+        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
+    except OSError as _exc:
+        has_nonempty_wal = False
+    query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
+    uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?{query}"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            row = conn.execute("PRAGMA user_version").fetchone()
+            version = int(row[0]) if row is not None else 0
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        return None, db_user, f"failed to read PRAGMA user_version from {db_path}: {exc}"
+    return version, db_user, None
+
+
+def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """A9 ``database``: read-only owner ``PRAGMA user_version >= min_schema_version``."""
+    issues: list[str] = []
+    db_path = data_root_dir / "database" / "silvasonic.db"
+
+    raw_min = manifest.get("min_schema_version")
+    min_schema_version: int | None = (
+        raw_min
+        if isinstance(raw_min, int) and not isinstance(raw_min, bool) and raw_min >= 1
+        else None
+    )
+    if min_schema_version is None:
+        issues.append(f"release manifest missing valid min_schema_version (got {raw_min!r})")
+
+    user_version, db_owner, read_err = _read_sqlite_user_version_ro(db_path)
+    if read_err is not None:
+        issues.append(read_err)
+    elif (
+        min_schema_version is not None
+        and user_version is not None
+        and user_version < min_schema_version
+    ):
+        issues.append(
+            f"database user_version ({user_version}) < release min_schema_version "
+            f"({min_schema_version})"
+        )
+
+    return {
+        "name": "database",
+        "ok": not issues,
+        "issues": issues,
+        "path": str(db_path),
+        "owner": db_owner,
+        "user_version": user_version,
+        "min_schema_version": min_schema_version,
+    }
+
+
+def _verify_stage2_release(root: Path) -> tuple[str, Path, dict[str, Any]]:
+    """Verify ``current`` points to a Stage 2 release or raise ``_NotStage2Error`` (exit 3)."""
+    inst = _install_mod()
+    release_id = inst._read_symlink_release(root, _CURRENT_REL)
+    if not release_id or release_id in (".", "..") or "/" in release_id or "\\" in release_id:
+        raise _NotStage2Error(
+            f"current release symlink missing or invalid at {root / _CURRENT_REL}",
+            release_id=None,
+            stage=None,
+        )
+    release_dir = root / _RELEASES_REL / release_id
+    if not release_dir.is_dir():
+        raise _NotStage2Error(
+            f"current release directory missing: {release_dir}",
+            release_id=release_id,
+            stage=None,
+        )
+    manifest = inst._read_release_manifest_dict(release_dir)
+    if manifest is None:
+        raise _NotStage2Error(
+            f"release manifest missing or invalid at {release_dir / 'manifest.json'}",
+            release_id=release_id,
+            stage=None,
+        )
+    if not inst.is_stage2_manifest(manifest):
+        raise _NotStage2Error(
+            f"release {release_id} is not a Stage 2 station "
+            "(manifest contains no python_env artifact)",
+            release_id=release_id,
+            stage=1,
+        )
+    return release_id, release_dir, manifest
+
+
+def _resolve_station_paths(root: Path) -> tuple[Path, Path]:
+    """Read station data and runtime paths with ADR-0042 fallbacks if ``station.env`` is broken."""
+    inst = _install_mod()
+    data_root_str = _DEFAULT_DATA_ROOT
+    runtime_path_str = _DEFAULT_RUNTIME_PATH
+    env_path = root / _STATION_ENV_REL
+    if env_path.is_file() and not env_path.is_symlink():
+        try:
+            entries, _ = _parse_env_file_raw(env_path)
+            mapping = dict(entries)
+            if "SILVASONIC_DATA_ROOT" in mapping:
+                data_root_str = inst._validate_abs_env_path(
+                    "SILVASONIC_DATA_ROOT", mapping["SILVASONIC_DATA_ROOT"]
+                )
+            if "SILVASONIC_RUNTIME_PATH" in mapping:
+                runtime_path_str = inst._validate_abs_env_path(
+                    "SILVASONIC_RUNTIME_PATH", mapping["SILVASONIC_RUNTIME_PATH"]
+                )
+        except Exception as _exc:
+            pass
+    return inst.under_root(root, data_root_str), inst.under_root(root, runtime_path_str)
+
+
+def _validate_http_url(flag: str, value: str) -> str:
+    """Validate an HTTP(S) URL CLI option."""
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise _UsageError(f"{flag} must be a valid http(s) URL, got {value!r}")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI parser for ``deploy/native/accept_station.py``."""
+    parser = _JsonArgumentParser(
+        prog="accept_station.py",
+        description="Read-only full-stack acceptance check for a Stage 2 Silvasonic station.",
+        epilog=_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path("/"),
+        help="Root filesystem prefix (default: /).",
+    )
+    parser.add_argument(
+        "--window",
+        type=float,
+        default=120.0,
+        help="Observation window in seconds (default: 120).",
+    )
+    parser.add_argument(
+        "--index-grace",
+        type=float,
+        default=600.0,
+        help="Grace seconds passed to accept_recorder.py for recordings indexing (default: 600).",
+    )
+    parser.add_argument(
+        "--api-url",
+        default=_DEFAULT_API_URL,
+        help=f"Loopback Station API base URL (default: {_DEFAULT_API_URL}).",
+    )
+    parser.add_argument(
+        "--gateway-url",
+        default=None,
+        help=(
+            "Gateway base URL (default: derived from SILVASONIC_GATEWAY_ADDRESS in "
+            f"gateway.env, else {_DEFAULT_GATEWAY_URL})."
+        ),
+    )
+    parser.add_argument(
+        "--skip-recorder",
+        action="store_true",
+        help="Omit check A6 (accept_recorder.py) for a station with no microphone.",
+    )
+    return parser
+
+
+def _validate_args(args: argparse.Namespace) -> None:
+    """Validate parsed CLI options (raising ``_UsageError`` for exit 2)."""
+    if not math.isfinite(args.window) or args.window < 0:
+        raise _UsageError(f"--window must be a finite number >= 0, got {args.window!r}")
+    if not math.isfinite(args.index_grace) or args.index_grace < 0:
+        raise _UsageError(f"--index-grace must be a finite number >= 0, got {args.index_grace!r}")
+    _validate_http_url("--api-url", args.api_url)
+    if args.gateway_url is not None:
+        _validate_http_url("--gateway-url", args.gateway_url)
+
+
+def _run_checks(
+    args: argparse.Namespace,
+    *,
+    release_id: str,
+    release_dir: Path,
+    manifest: dict[str, Any],
+    completed_checks: list[dict[str, Any]],
+) -> int:
+    """Execute A1..A9 in order, appending each finished check to ``completed_checks``."""
+    root: Path = args.root
+    data_root_dir, runtime_dir = _resolve_station_paths(root)
+    fleet_enabled = (root / _FLEET_ENV_REL).is_file()
+    gateway_spec = _parse_gateway_address(_read_gateway_address_from_env(root))
+    gateway_url = args.gateway_url if args.gateway_url is not None else gateway_spec.probe_url
+
+    target_wants, target_wants_err = _discover_target_wants(root, release_dir)
+    network_helper_enabled, _ = _systemctl_is_enabled_state("silvasonic-network-helper.service")
+    before_recorders, _ = _systemctl_list_active_recorders()
+
+    monitored_units: list[str] = []
+    for unit in (
+        *[
+            u
+            for u in target_wants
+            if not (u == "silvasonic-fleet-agent.service" and not fleet_enabled)
+        ],
+        "silvasonic-database-migrate.service",
+        "caddy.service",
+        *(["silvasonic-network-helper.service"] if network_helper_enabled else []),
+        *before_recorders,
+    ):
+        if unit not in monitored_units:
+            monitored_units.append(unit)
+
+    # Snapshot NRestarts at start of --window, run the observation window (A6 or sleep),
+    # then snapshot NRestarts at end of --window.
+    before_nrestarts = _snapshot_nrestarts(monitored_units)
+    if args.skip_recorder:
+        if args.window > 0:
+            time.sleep(args.window)
+        recorder_check = _check_recorder(
+            root=root,
+            window_s=args.window,
+            index_grace_s=args.index_grace,
+            api_url=args.api_url,
+            skip_recorder=True,
+        )
+    else:
+        recorder_check = _check_recorder(
+            root=root,
+            window_s=args.window,
+            index_grace_s=args.index_grace,
+            api_url=args.api_url,
+            skip_recorder=False,
+        )
+
+    after_recorders, recorders_err = _systemctl_list_active_recorders()
+    all_recorders = sorted(set(before_recorders) | set(after_recorders))
+    for rec_unit in all_recorders:
+        if rec_unit not in monitored_units:
+            monitored_units.append(rec_unit)
+    after_nrestarts = _snapshot_nrestarts(monitored_units)
+
+    # A1 units
+    units_check, unit_props = _check_units(
+        root=root,
+        release_id=release_id,
+        target_wants=target_wants,
+        target_wants_error=target_wants_err,
+        fleet_enabled=fleet_enabled,
+        network_helper_enabled=network_helper_enabled,
+        active_recorders=all_recorders,
+        recorders_list_error=recorders_err,
+        before_nrestarts=before_nrestarts,
+        after_nrestarts=after_nrestarts,
+    )
+    completed_checks.append(units_check)
+
+    # A2 status_files
+    completed_checks.append(
+        _check_status_files(
+            runtime_dir=runtime_dir,
+            release_id=release_id,
+            target_wants=target_wants,
+            fleet_enabled=fleet_enabled,
+            active_recorders=all_recorders,
+            skip_recorder=args.skip_recorder,
+        )
+    )
+
+    # A3 listeners
+    completed_checks.append(
+        _check_listeners(
+            root=root,
+            gateway_spec=gateway_spec,
+            unit_props=unit_props,
+        )
+    )
+
+    # A4 resources
+    completed_checks.append(
+        _check_resources(
+            root=root,
+            data_root_dir=data_root_dir,
+            runtime_dir=runtime_dir,
+            target_wants=target_wants,
+            fleet_enabled=fleet_enabled,
+            network_helper_enabled=network_helper_enabled,
+            active_recorders=all_recorders,
+            unit_props=unit_props,
+        )
+    )
+
+    # A5 host_files
+    completed_checks.append(
+        _check_host_files(
+            root=root,
+            data_root_dir=data_root_dir,
+            fleet_enabled=fleet_enabled,
+            target_wants=target_wants,
+            active_recorders=all_recorders,
+            unit_props=unit_props,
+        )
+    )
+
+    # A6 recorder (executed during the observation window above)
+    completed_checks.append(recorder_check)
+
+    # A7 api
+    completed_checks.append(
+        _check_api(
+            api_url=args.api_url,
+            data_root_dir=data_root_dir,
+            skip_recorder=args.skip_recorder,
+        )
+    )
+
+    # A8 gateway
+    completed_checks.append(_check_gateway(gateway_url=gateway_url))
+
+    # A9 database
+    completed_checks.append(_check_database(data_root_dir=data_root_dir, manifest=manifest))
+
+    all_ok = all(bool(c.get("ok")) for c in completed_checks)
+    payload = {
+        "ok": all_ok,
+        "release_id": release_id,
+        "stage": 2,
+        "checks": completed_checks,
+        "totals": _compute_totals(completed_checks),
+    }
+    print(json.dumps(_redact_obj(payload, root=root), indent=2))
+    return EXIT_OK if all_ok else EXIT_FAIL
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint wrapped in one outermost JSON exception boundary."""
+    completed_checks: list[dict[str, Any]] = []
+    root: Path | None = None
+    release_id: str | None = None
+    stage: int | None = None
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        raw_root = getattr(args, "root", None)
+        root = raw_root if isinstance(raw_root, Path) else None
+        _validate_args(args)
+        release_id, release_dir, manifest = _verify_stage2_release(args.root)
+        stage = 2
+        return _run_checks(
+            args,
+            release_id=release_id,
+            release_dir=release_dir,
+            manifest=manifest,
+            completed_checks=completed_checks,
+        )
+    except _UsageError as exc:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "exit_code": EXIT_USAGE,
+            "release_id": None,
+            "stage": None,
+            "error_type": "UsageError",
+            "error": str(exc),
+            "checks": [],
+            "totals": _compute_totals([]),
+        }
+        print(json.dumps(_redact_obj(payload, root=root), indent=2))
+        return EXIT_USAGE
+    except _NotStage2Error as exc:
+        payload = {
+            "ok": False,
+            "exit_code": EXIT_NOT_STAGE2,
+            "release_id": exc.release_id,
+            "stage": exc.stage,
+            "error_type": "NotStage2Error",
+            "error": str(exc),
+            "checks": [],
+            "totals": _compute_totals([]),
+        }
+        print(json.dumps(_redact_obj(payload, root=root), indent=2))
+        return EXIT_NOT_STAGE2
+    except Exception as exc:
+        literals = _collect_secret_literals(root)
+        safe_msg = _redact_text(str(exc), literals)
+        safe_tb = _redact_text(traceback.format_exc(), literals)
+        with contextlib.suppress(OSError):
+            sys.stderr.write(safe_tb)
+        err_payload: dict[str, Any] = {
+            "ok": False,
+            "exit_code": EXIT_FAIL,
+            "release_id": release_id,
+            "stage": stage,
+            "error_type": type(exc).__name__,
+            "error": safe_msg,
+            "checks": completed_checks,
+            "totals": _compute_totals(completed_checks),
+        }
+        try:
+            rendered = json.dumps(_redact_obj(err_payload, root=root), indent=2)
+        except Exception as _exc:
+            rendered = json.dumps(err_payload, indent=2, default=str)
+        with contextlib.suppress(OSError):
+            print(rendered)
+        return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    sys.exit(main())
