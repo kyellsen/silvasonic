@@ -1,0 +1,84 @@
+# Silvasonic Station API (ADR-0032, ADR-0042 §2.4, §2.10).
+#
+# Listens strictly on loopback (127.0.0.1:8000) behind system Caddy, reads
+# silvasonic-* journals via SupplementaryGroups=systemd-journal, and dials the
+# network helper's default Unix socket (/run/silvasonic-network-helper/network-helper.sock)
+# via its primary silvasonic group without overriding SILVASONIC_NETWORK_HELPER_SOCKET.
+
+[Unit]
+Description=Silvasonic Station API
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md
+PartOf=silvasonic.target
+Requires=silvasonic-database-migrate.service
+After=local-fs.target systemd-tmpfiles-setup.service silvasonic-database-migrate.service silvasonic-controller.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=60s
+Restart=on-failure
+RestartSec=5s
+
+User=silvasonic
+Group=silvasonic
+SupplementaryGroups=systemd-journal
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SILVASONIC_DATA_ROOT=/var/lib/silvasonic
+Environment=SILVASONIC_RUNTIME_PATH=/run/silvasonic
+Environment=SILVASONIC_API_HOST=127.0.0.1
+Environment=SILVASONIC_API_CONTRACT_PATH=/opt/silvasonic/current/share/openapi.yaml
+Environment=SILVASONIC_LOG_SOURCE=journald
+Environment=SILVASONIC_API_TRUSTED_PROXIES=127.0.0.1,::1
+Environment=SILVASONIC_REDIS_URL=
+Environment=SILVASONIC_DEVELOPMENT_MODE=false
+EnvironmentFile=-/etc/silvasonic/station.env
+EnvironmentFile=-/opt/silvasonic/current/release.env
+
+ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.api
+
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10)
+MemoryHigh=192M
+MemoryMax=256M
+CPUWeight=100
+CPUQuota=50%
+IOWeight=100
+OOMScoreAdjust=300
+Nice=0
+
+# Baseline non-root hardening (loopback HTTP + local AF_UNIX socket only)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# ProtectClock=no is required because app.py:clock_is_synchronized() calls
+# read-only adjtimex(2) (modes=0) to gate age-based auth table retention, and
+# ProtectClock=yes blocks @clock via seccomp with EPERM (same precedent as
+# silvasonic-recorder@.service). Empty CapabilityBoundingSet= prevents writes.
+ProtectClock=no
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/run/dbus/system_bus_socket
+
+ReadWritePaths=/var/lib/silvasonic/database /run/silvasonic/api
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-api
+
+[Install]
+WantedBy=silvasonic.target
