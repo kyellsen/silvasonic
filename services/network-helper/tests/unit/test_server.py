@@ -434,7 +434,7 @@ class TestHardenedSocketParent:
     async def test_root_accepts_top_level_root_owned_dir_without_chmod_and_with_lchown(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Top-level /run/silvasonic-network-helper (0750 root:<group>) binds with umask + lchown."""
+        """Top-level /run/silvasonic-network-helper (0750 root) binds via umask + lchown."""
         directory, _ = _short_socket_path()
         parent = directory / "silvasonic-network-helper"
         parent.mkdir(parents=True)
@@ -501,7 +501,7 @@ class TestHardenedSocketParent:
     async def test_symlink_placed_at_socket_path_after_bind_is_not_followed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """C4: swapping socket_path to a symlink after bind never changes the target's owner/mode."""
+        """C4: swapping socket_path to a symlink after bind leaves target owner/mode intact."""
         import socket as socket_mod
 
         directory, _ = _short_socket_path()
