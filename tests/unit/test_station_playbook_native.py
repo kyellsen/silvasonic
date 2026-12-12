@@ -2533,3 +2533,102 @@ class TestR12RunbookExecutableCommands:
         finally:
             check_conn.close()
         assert rows == [(1, "initial"), (2, "uncheckpointed-wal-row")]
+
+    def test_l2_runbook_station_status_curl_sends_auth_and_fails_on_401(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: /api/v1/station/status commands send a viewer Bearer token and fail cleanly on 401."""
+        openapi = yaml.safe_load((_ROOT / "docs" / "api" / "openapi.yaml").read_text("utf-8"))
+        required_role = openapi["paths"]["/station/status"]["get"].get("x-required-role")
+        assert required_role == "viewer"
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        status_200 = json.dumps(
+            {
+                "components": [
+                    {
+                        "id": f"capture:{_INVENTED_ID_1}",
+                        "kind": "capture",
+                        "state": "ok",
+                        "message": None,
+                    }
+                ]
+            },
+            separators=(",", ":"),
+        )
+        _write_fake_tool(
+            fake_bin,
+            "curl",
+            "#!/bin/sh\n"
+            "fail_on_err=0\n"
+            "auth=''\n"
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            "    -f*|--fail) fail_on_err=1 ;;\n"
+            '    -H) shift; auth="$1" ;;\n'
+            "  esac\n"
+            "  shift\n"
+            "done\n"
+            'if [ "$auth" = "Authorization: Bearer invented-viewer-token" ]; then\n'
+            f"  printf '%s' '{status_200}'\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [ "$fail_on_err" -eq 1 ]; then\n'
+            '  echo "curl: (22) The requested URL returned error: 401" >&2\n'
+            "  exit 22\n"
+            "fi\n"
+            'printf \'{"status":401,"title":"unauthenticated"}\'\n'
+            "exit 0\n",
+        )
+
+        docs = (
+            _NATIVE_README,
+            _ROOT / "deploy" / "prototype" / "README.md",
+        )
+        matched = 0
+        for doc_path in docs:
+            text = doc_path.read_text(encoding="utf-8")
+            # Extract `curl ... /api/v1/station/status ... python3 -c '...'` snippets.
+            for m in re.finditer(
+                r"(curl [^\n`]*?/api/v1/station/status[^\n`]*?python3 -c '[^'\n]+')",
+                text,
+            ):
+                matched += 1
+                cmd = m.group(1).replace(r"\|", "|")
+
+                # 1. With a valid viewer token: succeeds and prints the capture component.
+                ok_env = {
+                    **os.environ,
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "SILVASONIC_API_TOKEN": "invented-viewer-token",
+                }
+                ok_proc = subprocess.run(
+                    ["bash", "-o", "pipefail", "-c", cmd],
+                    capture_output=True,
+                    text=True,
+                    env=ok_env,
+                    check=False,
+                )
+                assert ok_proc.returncode == 0, (
+                    f"{doc_path.name} snippet failed with valid token:\n{cmd}\n"
+                    f"stderr={ok_proc.stderr}\nstdout={ok_proc.stdout}"
+                )
+                assert f"capture:{_INVENTED_ID_1} ok None" in ok_proc.stdout
+
+                # 2. Without a valid token (401): fails cleanly without KeyError traceback.
+                bad_env = {
+                    **os.environ,
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "SILVASONIC_API_TOKEN": "",
+                }
+                bad_proc = subprocess.run(
+                    ["bash", "-o", "pipefail", "-c", cmd],
+                    capture_output=True,
+                    text=True,
+                    env=bad_env,
+                    check=False,
+                )
+                assert bad_proc.returncode != 0
+                assert "KeyError" not in bad_proc.stderr
+        assert matched == 2
