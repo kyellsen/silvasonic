@@ -6131,6 +6131,70 @@ class TestStage2RollbackAndDataMonotonicity:
         assert (3, "written-after-pre-flip-kill") in rows_b
         assert not list((data_b / "database").glob("silvasonic.db.rollback-*"))
 
+    def test_rev2_l2_stage1_rollback_recorder_failure_preserves_base_exit_1(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 L2 / F2: pure Stage 1 rollback verification failure exits 1 like base."""
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+
+        # Case A: Explicit Stage 1 -> Stage 1 rollback whose Recorder check fails exits 1.
+        ca = tmp_path / "case_a"
+        ca.mkdir()
+        root_a, _ = _setup_station_root(ca)
+        bin_a, _, state_a = _install_fake_tools(ca, root=root_a, active_units=[rec1])
+        _init_station_env(bin_a, root_a)
+        tb1_a, rel1_a = _build_stage2_tarball(ca, version="0.12.0", commit="1" * 40, stage=1)
+        tb2_a, _ = _build_stage2_tarball(ca, version="0.12.1", commit="2" * 40, stage=1)
+        for tb in (tb1_a, tb2_a):
+            code, out = _run_installer(
+                bin_a, ["--root", str(root_a), "install", "--check-timeout", "3", str(tb)]
+            )
+            assert code == 0, out
+
+        st_a = json.loads(state_a.read_text(encoding="utf-8"))
+        st_a["fail_modes"][rec1] = "wrong_version"
+        state_a.write_text(json.dumps(st_a), encoding="utf-8")
+
+        code_rb, out_rb = _run_installer(
+            bin_a, ["--root", str(root_a), "rollback", "--check-timeout", "0.5"]
+        )
+        assert code_rb == 1, out_rb
+        assert out_rb["ok"] is False
+        assert out_rb["failed_unit"] == rec1
+        assert out_rb["restarted_units"] == [rec1]
+        assert "rollback verification failed" in out_rb["error"].lower()
+        assert "rolled_back" not in out_rb
+        assert "rollback_failed_unit" not in out_rb
+        assert (root_a / "opt" / "silvasonic" / "current").resolve().name == rel1_a
+
+        # Case B: Automatic Stage 1 -> Stage 1 rollback whose own Recorder check fails exits 1.
+        cb = tmp_path / "case_b"
+        cb.mkdir()
+        root_b, _ = _setup_station_root(cb)
+        bin_b, _, state_b = _install_fake_tools(cb, root=root_b, active_units=[rec1])
+        _init_station_env(bin_b, root_b)
+        tb1_b, rel1_b = _build_stage2_tarball(cb, version="0.12.0", commit="3" * 40, stage=1)
+        tb2_b, _ = _build_stage2_tarball(cb, version="0.12.1", commit="4" * 40, stage=1)
+        assert (
+            _run_installer(
+                bin_b, ["--root", str(root_b), "install", "--check-timeout", "3", str(tb1_b)]
+            )[0]
+            == 0
+        )
+
+        st_b = json.loads(state_b.read_text(encoding="utf-8"))
+        st_b["fail_modes"][rec1] = "wrong_version"
+        state_b.write_text(json.dumps(st_b), encoding="utf-8")
+
+        code_inst, out_inst = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--check-timeout", "0.5", str(tb2_b)]
+        )
+        assert code_inst == 1, out_inst
+        assert out_inst["ok"] is False
+        assert out_inst["failed_unit"] == rec1
+        assert "rollback verification failed" in out_inst["error"].lower()
+        assert (root_b / "opt" / "silvasonic" / "current").resolve().name == rel1_b
+
 
 @pytest.mark.unit
 class TestStage2UninstallAndStage1RollbackOwnership:
