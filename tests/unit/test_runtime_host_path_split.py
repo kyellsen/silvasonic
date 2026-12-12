@@ -55,17 +55,23 @@ class TestComposeGivesTheSplit:
     def test_the_station_host_directory_matches_native_recorder_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """With SILVASONIC_RUNTIME_PATH unset, compose.py defaults to /run/silvasonic."""
+        """station.yml sets SILVASONIC_RUNTIME_PATH=/run/silvasonic (matching compose.py)."""
         play = yaml.safe_load((ROOT / "deploy/prototype/station.yml").read_text(encoding="utf-8"))[
             0
         ]
-        assert RUNTIME_VAR not in play["vars"]["silvasonic_env"]
+        assert play["vars"]["silvasonic_runtime_path"] == "/run/silvasonic"
+        assert play["vars"]["silvasonic_env"][RUNTIME_VAR] == "{{ silvasonic_runtime_path }}"
         assert re.fullmatch(
             r"/run/user/\{\{.*user_uid.*\}\}", play["environment"]["XDG_RUNTIME_DIR"]
         )
         monkeypatch.delenv(RUNTIME_VAR, raising=False)
         monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
         monkeypatch.setattr("compose.load_env_value", lambda _name: None)
+        assert str(runtime_path()) == "/run/silvasonic"
+        monkeypatch.setattr(
+            "compose.load_env_value",
+            lambda name: "/run/silvasonic" if name == RUNTIME_VAR else None,
+        )
         assert str(runtime_path()) == "/run/silvasonic"
 
 

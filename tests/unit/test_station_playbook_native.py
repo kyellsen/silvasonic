@@ -1,0 +1,1175 @@
+"""Unit tests for the native Recorder rollout path in ``deploy/prototype/station.yml`` (R1-R7).
+
+Pins:
+- R1: control-machine preflight validation before any station change, Debian 13
+  runtime packages, root-only staging, and ``deploy/native/install.py`` calls.
+- R2: rollout order (native install while the old stack still records; legacy
+  FFmpeg Recorder container removal and zero-survivor assertion before start).
+- R3: single runtime directory (``/run/silvasonic``) and workspace path shared
+  across ``station.yml``, ``station.env``, ``tmpfiles/silvasonic.conf``, and
+  ``compose.py``.
+- R4: post-start removal of all retired FFmpeg Recorder image tags without
+  removing any host apt packages.
+- R5: second-play convergence skips staging/install/udev triggers when already
+  converged, while an upgrade goes through ``install.py``.
+- R6: ``no_log: true`` / ``diff: false`` on every task reading or writing
+  ``.env`` or ``station.env`` (including the fixed pre-existing ``.env`` tasks).
+- R7: end-of-play summary reading native Recorder units and ``status.json``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import build_release
+import compose
+import jinja2
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "native"))
+import install as native_install
+
+_ROOT = Path(__file__).resolve().parents[2]
+_PLAYBOOK = _ROOT / "deploy" / "prototype" / "station.yml"
+_TMPFILES = _ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
+_COMMIT_A = "a" * 40
+_COMMIT_B = "b" * 40
+_VERSION = "0.9.4"
+_RELEASE_A = f"{_VERSION}+{_COMMIT_A[:8]}"
+_RELEASE_B = f"{_VERSION}+{_COMMIT_B[:8]}"
+_INVENTED_ID_1 = "0869-0389-00000000CAFE"
+_INVENTED_ID_2 = "0869-0389-00000000BEEF"
+_INVENTED_ID_3 = "0869-0389-00000000DEAD"
+
+
+def _load_play() -> dict[str, Any]:
+    plays = yaml.safe_load(_PLAYBOOK.read_text(encoding="utf-8"))
+    assert isinstance(plays, list) and len(plays) == 1
+    play = plays[0]
+    assert isinstance(play, dict)
+    return play
+
+
+def _iter_leaf_tasks(entries: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    for entry in entries:
+        if "block" in entry:
+            for section in ("block", "rescue", "always"):
+                nested = entry.get(section)
+                if isinstance(nested, list):
+                    yield from _iter_leaf_tasks(nested)
+        else:
+            yield entry
+
+
+def _find_top_task(tasks: list[dict[str, Any]], name: str) -> tuple[int, dict[str, Any]]:
+    for idx, task in enumerate(tasks):
+        if task.get("name") == name:
+            return idx, task
+    raise AssertionError(f"Top-level task {name!r} not found in {_PLAYBOOK}")
+
+
+def _find_leaf_task(tasks: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    for task in _iter_leaf_tasks(tasks):
+        if task.get("name") == name:
+            return task
+    raise AssertionError(f"Leaf task {name!r} not found in {_PLAYBOOK}")
+
+
+def _jinja_env() -> jinja2.Environment:
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+
+    def _ansible_bool(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"true", "yes", "on", "1"}:
+                return True
+            if lowered in {"false", "no", "off", "0", ""}:
+                return False
+        return bool(value)
+
+    env.filters["bool"] = _ansible_bool
+    env.filters["from_json"] = json.loads
+    env.tests["match"] = lambda val, pat: bool(__import__("re").match(pat, str(val)))
+    return env
+
+
+def _eval_expr(expr: str, **ctx: Any) -> Any:
+    env = _jinja_env()
+    template = expr if "{{" in expr else f"{{{{ {expr} }}}}"
+    rendered = env.from_string(template).render(**ctx)
+    return yaml.safe_load(rendered)
+
+
+def _render_str(template: str, **ctx: Any) -> str:
+    return _jinja_env().from_string(template).render(**ctx)
+
+
+def _head_commit() -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip().lower()
+
+
+def _make_fake_release_tarball(
+    tmp_path: Path,
+    *,
+    commit: str,
+    arch: str = "arm64",
+) -> build_release.PackageResult:
+    """Package a valid native release tarball using ``scripts/build_release.py``."""
+    version = build_release.read_workspace_version(_ROOT)
+    binary = tmp_path / f"fake-recorder-{commit[:8]}-{arch}"
+    binary.write_text(f"#!/bin/sh\necho 'silvasonic-recorder {version}+{commit[:8]}'\n", "utf-8")
+    binary.chmod(0o755)
+    out_dir = tmp_path / f"out-{commit[:8]}-{arch}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return build_release.package_release(
+        repo_root=_ROOT,
+        binary_path=binary,
+        arch=arch,
+        output_dir=out_dir,
+        commit=commit,
+        built_at="2026-12-12T00:00:00Z",
+    )
+
+
+def _write_fake_tool(bin_dir: Path, name: str, script_body: str) -> Path:
+    path = bin_dir / name
+    path.write_text(script_body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _render_podman_format_in_script(script: str) -> str:
+    """Render Ansible Jinja escapes like ``{{ '{{' }}`` in inline scripts."""
+    return _render_str(script)
+
+
+@pytest.mark.unit
+class TestR1NativeReleasePreflightAndInstall:
+    """R1: control-machine preflight, Debian 13 runtime deps, and installer invocation."""
+
+    def test_only_ansible_builtin_modules_and_no_extra_reboot_or_network_tasks(self) -> None:
+        play = _load_play()
+        reserved = {
+            "name",
+            "when",
+            "become",
+            "register",
+            "changed_when",
+            "failed_when",
+            "check_mode",
+            "delegate_to",
+            "environment",
+            "loop",
+            "loop_control",
+            "notify",
+            "tags",
+            "vars",
+            "no_log",
+            "diff",
+        }
+        for task in _iter_leaf_tasks(play["tasks"]):
+            action_keys = [k for k in task if k not in reserved]
+            assert len(action_keys) == 1, f"Unexpected keys on {task.get('name')!r}: {action_keys}"
+            assert action_keys[0].startswith("ansible.builtin."), (
+                f"Non-builtin module {action_keys[0]!r} in task {task.get('name')!r}"
+            )
+            assert action_keys[0] != "ansible.builtin.reboot", (
+                f"Task {task.get('name')!r} must not reboot directly"
+            )
+
+    def test_preflight_runs_before_any_host_change_and_gates_non_native_refs(self) -> None:
+        play = _load_play()
+        tasks = play["tasks"]
+
+        resolve_idx, _ = _find_top_task(tasks, "Resolve the requested ref to a commit")
+        detect_idx, _ = _find_top_task(
+            tasks, "Check whether the ref carries the native Recorder installer"
+        )
+        record_idx, record_task = _find_top_task(
+            tasks, "Record whether this ref installs the native Recorder"
+        )
+        refuse_idx, refuse_task = _find_top_task(
+            tasks, "Refuse a native ref without silvasonic_release_tarball"
+        )
+        verify_idx, verify_task = _find_top_task(
+            tasks,
+            "Verify the native release tarball on the control machine before changing the station",
+        )
+        meta_idx, _ = _find_top_task(tasks, "Record verified native release metadata")
+        first_host_change_idx, _ = _find_top_task(
+            tasks, "Install the packages the quick start asks for"
+        )
+
+        assert (
+            resolve_idx
+            < detect_idx
+            < record_idx
+            < refuse_idx
+            < verify_idx
+            < meta_idx
+            < first_host_change_idx
+        )
+        assert verify_task.get("delegate_to") == "localhost"
+        assert verify_task.get("changed_when") is False
+
+        # Non-native ref (rc != 0) records False and skips every native-only block/task.
+        fact_expr = str(record_task["ansible.builtin.set_fact"]["silvasonic_has_native_recorder"])
+        assert _render_str(fact_expr, silvasonic_has_native_installer={"rc": 1}) == "False"
+        assert _render_str(fact_expr, silvasonic_has_native_installer={"rc": 0}) == "True"
+
+        for gated_name in (
+            "Refuse a native ref without silvasonic_release_tarball",
+            "Verify the native release tarball on the control machine before changing the station",
+            "Record verified native release metadata",
+            "Install the runtime packages the native Recorder and installer need",
+            "Install or converge the native Recorder release while the old stack records",
+            "Find legacy FFmpeg Recorder containers before stopping the stack",
+            "Ensure no legacy FFmpeg Recorder container survives before the new stack starts",
+            "Activate native Recorder units for plugged USB microphones not yet running",
+            "Remove retired FFmpeg Recorder images after the new stack is up",
+            "Read the native Recorder units and status files",
+            "Show the native Recorders",
+        ):
+            _, task = _find_top_task(tasks, gated_name)
+            assert task.get("when") == "silvasonic_has_native_recorder | bool", (
+                f"Task {gated_name!r} must be gated on silvasonic_has_native_recorder"
+            )
+
+        # Assert condition refuses undefined, empty, or whitespace-only tarball variable.
+        that = refuse_task["ansible.builtin.assert"]["that"]
+        assert isinstance(that, list) and len(that) == 3
+
+        def _tarball_assert_passes(ctx: dict[str, Any]) -> bool:
+            for cond in that:
+                try:
+                    if not _eval_expr(cond, **ctx):
+                        return False
+                except jinja2.UndefinedError:
+                    return False
+            return True
+
+        assert _tarball_assert_passes({}) is False
+        assert _tarball_assert_passes({"silvasonic_release_tarball": ""}) is False
+        assert _tarball_assert_passes({"silvasonic_release_tarball": "   "}) is False
+        assert _tarball_assert_passes({"silvasonic_release_tarball": 123}) is False
+        assert (
+            _tarball_assert_passes({"silvasonic_release_tarball": "/some/release.tar.zst"}) is True
+        )
+
+    def test_localhost_tarball_verification_script_accepts_valid_and_rejects_bad_tarballs(
+        self, tmp_path: Path
+    ) -> None:
+        tasks = _load_play()["tasks"]
+        verify_task = _find_leaf_task(
+            tasks,
+            "Verify the native release tarball on the control machine before changing the station",
+        )
+        script = verify_task["ansible.builtin.command"]["argv"][2]
+
+        head = _head_commit()
+        other_commit = _COMMIT_B if head != _COMMIT_B else _COMMIT_A
+        arm64_pkg = _make_fake_release_tarball(tmp_path, commit=head, arch="arm64")
+        amd64_pkg = _make_fake_release_tarball(tmp_path, commit=head, arch="amd64")
+
+        def _run(raw_path: str, commit: str, station_arch: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-c", script, raw_path, str(_ROOT), commit, station_arch],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # 1. Valid arm64 tarball on aarch64 station passes and emits JSON metadata.
+        ok = _run(str(arm64_pkg.tarball_path), head, "aarch64")
+        assert ok.returncode == 0, ok.stderr
+        meta = json.loads(ok.stdout)
+        assert meta["release_id"] == arm64_pkg.release_id
+        assert meta["commit"] == head
+        assert meta["target_arch"] == "aarch64"
+        assert meta["tarball_path"] == str(arm64_pkg.tarball_path.resolve())
+        assert meta["tarball_name"] == arm64_pkg.tarball_path.name
+
+        # 2. Missing file is refused.
+        missing = _run(str(tmp_path / "does-not-exist.tar.zst"), head, "aarch64")
+        assert missing.returncode != 0
+        assert "not found" in missing.stderr
+
+        # 3. Wrong architecture (amd64 tarball for aarch64 station) is refused.
+        wrong_arch = _run(str(amd64_pkg.tarball_path), head, "aarch64")
+        assert wrong_arch.returncode != 0
+        assert "arch" in wrong_arch.stderr.lower()
+
+        # 4. Wrong commit is refused.
+        wrong_commit = _run(str(arm64_pkg.tarball_path), other_commit, "aarch64")
+        assert wrong_commit.returncode != 0
+        assert "commit" in wrong_commit.stderr.lower()
+
+        # 5. Tampered / corrupted tarball is refused.
+        corrupt = tmp_path / "corrupt.tar.zst"
+        raw_bytes = bytearray(arm64_pkg.tarball_path.read_bytes())
+        raw_bytes[len(raw_bytes) // 2] ^= 0xFF
+        corrupt.write_bytes(bytes(raw_bytes))
+        bad_bytes = _run(str(corrupt), head, "aarch64")
+        assert bad_bytes.returncode != 0
+
+        # 6. Unsupported station architecture is refused.
+        bad_arch = _run(str(arm64_pkg.tarball_path), head, "riscv64")
+        assert bad_arch.returncode != 0
+        assert "unsupported station architecture" in bad_arch.stderr
+
+    def test_runtime_packages_and_installer_tasks_use_root_staging_and_fail_on_error(
+        self, tmp_path: Path
+    ) -> None:
+        play = _load_play()
+        tasks = play["tasks"]
+
+        apt_task = _find_leaf_task(
+            tasks, "Install the runtime packages the native Recorder and installer need"
+        )
+        assert apt_task.get("become") is True
+        assert set(apt_task["ansible.builtin.apt"]["name"]) == {
+            "libasound2t64",
+            "libflac14",
+            "libsoxr0",
+            "zstd",
+        }
+        assert apt_task["ansible.builtin.apt"]["state"] == "present"
+
+        stage_dir_task = _find_leaf_task(
+            tasks, "Create the root-only staging directory for the native release"
+        )
+        assert stage_dir_task.get("become") is True
+        assert stage_dir_task["ansible.builtin.file"]["owner"] == "root"
+        assert stage_dir_task["ansible.builtin.file"]["group"] == "root"
+        assert stage_dir_task["ansible.builtin.file"]["mode"] == "0700"
+
+        init_task = _find_leaf_task(
+            tasks, "Initialise /etc/silvasonic/station.env with the installer"
+        )
+        install_task = _find_leaf_task(
+            tasks, "Install the native Recorder release with the installer"
+        )
+        for task, subcmd in ((init_task, "init-env"), (install_task, "install")):
+            assert task.get("become") is True
+            assert "failed_when" not in task
+            assert "ignore_errors" not in task
+            argv = task["ansible.builtin.command"]["argv"]
+            assert argv[:2] == ["/usr/bin/python3", "-I"]
+            assert argv[2].endswith("/install.py")
+            assert argv[3] == subcmd
+
+        # Guarded changed_when must NOT call from_json when rc != 0 (avoids masking stderr).
+        for task, reg in (
+            (init_task, "silvasonic_native_init_env"),
+            (install_task, "silvasonic_native_install"),
+        ):
+            cw = str(task["changed_when"])
+            assert _eval_expr(cw, **{reg: {"rc": 4, "stdout": "not json"}}) is False
+            assert _eval_expr(cw, **{reg: {"rc": 0, "stdout": '{"changed": false}'}}) is False
+            assert _eval_expr(cw, **{reg: {"rc": 0, "stdout": '{"changed": true}'}}) is True
+
+        # Stage script extracts deploy/native/install.py faithfully (changed, then unchanged).
+        stage_script = _find_leaf_task(
+            tasks, "Stage deploy/native/install.py from the verified release tarball"
+        )["ansible.builtin.command"]["argv"][2]
+        # Avoid os.chown(0, 0) when running unprivileged in unit tests.
+        non_root_script = stage_script.replace(
+            "os.chown(tmp, 0, 0)", "os.chown(tmp, os.getuid(), os.getgid())"
+        )
+        pkg = _make_fake_release_tarball(tmp_path, commit=_head_commit(), arch="arm64")
+        staged_installer = tmp_path / "staged" / "install.py"
+        staged_installer.parent.mkdir()
+        first = subprocess.run(
+            [sys.executable, "-c", non_root_script, str(pkg.tarball_path), str(staged_installer)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert first.stdout.strip() == "changed"
+        assert (
+            staged_installer.read_bytes()
+            == (_ROOT / "deploy" / "native" / "install.py").read_bytes()
+        )
+        assert (staged_installer.stat().st_mode & 0o777) == 0o644
+
+        second = subprocess.run(
+            [sys.executable, "-c", non_root_script, str(pkg.tarball_path), str(staged_installer)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert second.stdout.strip() == "unchanged"
+
+
+@pytest.mark.unit
+class TestR2RolloutOrderAndLegacyContainerCleanup:
+    """R2: install while recording, then stop, then clear legacy Recorder containers."""
+
+    def test_rollout_order_protects_running_recording(self) -> None:
+        tasks = _load_play()["tasks"]
+        ordered_names = [
+            "Verify the native release tarball on the control machine before changing the station",
+            "Install the packages the quick start asks for",
+            "Migrate the database with the new images while the old stack runs",
+            "Stop here if the migration step did not succeed",
+            "Install or converge the native Recorder release while the old stack records",
+            "Find legacy FFmpeg Recorder containers before stopping the stack",
+            "Stop the running stack before the code under it changes",
+            "Ensure no legacy FFmpeg Recorder container survives before the new stack starts",
+            "Check out the pushed ref",
+            "Start the stack",
+            "Enable the unit that starts the stack at boot",
+            "Activate native Recorder units for plugged USB microphones not yet running",
+            "Remove retired FFmpeg Recorder images after the new stack is up",
+            "Read the native Recorder units and status files",
+        ]
+        indices = [_find_top_task(tasks, name)[0] for name in ordered_names]
+        assert indices == sorted(indices), (
+            f"Rollout tasks are out of order: {list(zip(ordered_names, indices, strict=True))}"
+        )
+
+    def test_stop_stack_forces_full_stop_when_legacy_recorder_containers_exist(self) -> None:
+        tasks = _load_play()["tasks"]
+        _, stop_task = _find_top_task(
+            tasks, "Stop the running stack before the code under it changes"
+        )
+        stale_expr = str(stop_task["vars"]["silvasonic_recorder_stale"])
+        argv_expr = str(stop_task["ansible.builtin.command"]["argv"])
+        when_expr = str(stop_task["when"])
+
+        # Legacy Recorder container present -> full `just stop` even with --keep-tier2 support.
+        ctx_legacy: dict[str, Any] = {
+            "silvasonic_installed": {"stat": {"exists": True}},
+            "silvasonic_head": {"stdout": _COMMIT_A},
+            "silvasonic_commit": _COMMIT_A,
+            "silvasonic_stale": {"stdout_lines": []},
+            "silvasonic_legacy_recorders_before_stop": {
+                "stdout_lines": [f"cid1\tsilvasonic-recorder-{_INVENTED_ID_1}"]
+            },
+            "silvasonic_fresh_database": False,
+            "silvasonic_supports_keep_tier2": {"rc": 0},
+        }
+        assert _eval_expr(when_expr, **ctx_legacy) is True
+        recorder_stale = _eval_expr(stale_expr, **ctx_legacy)
+        assert recorder_stale is True
+        assert _eval_expr(argv_expr, silvasonic_recorder_stale=recorder_stale, **ctx_legacy) == [
+            "just",
+            "stop",
+        ]
+
+        # No legacy Recorder and no stale Recorder -> preserves Tier 2 on normal update.
+        ctx_clean: dict[str, Any] = {
+            **ctx_legacy,
+            "silvasonic_head": {"stdout": _COMMIT_B},
+            "silvasonic_legacy_recorders_before_stop": {"stdout_lines": []},
+        }
+        recorder_stale_clean = _eval_expr(stale_expr, **ctx_clean)
+        assert recorder_stale_clean is False
+        assert _eval_expr(
+            argv_expr, silvasonic_recorder_stale=recorder_stale_clean, **ctx_clean
+        ) == ["python3", "scripts/stop.py", "--keep-tier2"]
+
+    def test_legacy_recorder_finder_and_verifier_match_by_label_and_name_only(
+        self, tmp_path: Path
+    ) -> None:
+        tasks = _load_play()["tasks"]
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        _write_fake_tool(
+            fake_bin,
+            "podman",
+            "#!/bin/sh\n"
+            f"printf '111111111111aaa\\tsilvasonic-recorder-{_INVENTED_ID_1}\\trecorder\\n'\n"
+            "printf '222222222222bbb\\tsilvasonic-recorder\\t\\n'\n"
+            "printf '333333333333ccc\\tcustom-legacy-cap\\trecorder\\n'\n"
+            "printf '444444444444ddd\\tsilvasonic-controller\\tcontroller\\n'\n"
+            "printf '555555555555eee\\tsilvasonic-api\\t\\n'\n"
+            "printf '666666666666fff\\tsilvasonic-birdnet-1\\tbirdnet\\n'\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        before_script = _render_podman_format_in_script(
+            _find_leaf_task(
+                tasks, "Find legacy FFmpeg Recorder containers before stopping the stack"
+            )["ansible.builtin.command"]["argv"][2]
+        )
+        before_out = subprocess.run(
+            [sys.executable, "-c", before_script],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert before_out.stdout.splitlines() == [
+            f"111111111111aaa\tsilvasonic-recorder-{_INVENTED_ID_1}",
+            "222222222222bbb\tsilvasonic-recorder",
+            "333333333333ccc\tcustom-legacy-cap",
+        ]
+
+        find_rm_script = _render_podman_format_in_script(
+            _find_leaf_task(tasks, "Find any remaining legacy FFmpeg Recorder containers")[
+                "ansible.builtin.command"
+            ]["argv"][2]
+        )
+        rm_ids = subprocess.run(
+            [sys.executable, "-c", find_rm_script],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert rm_ids.stdout.splitlines() == [
+            "111111111111aaa",
+            "222222222222bbb",
+            "333333333333ccc",
+        ]
+
+        verify_script = _render_podman_format_in_script(
+            _find_leaf_task(tasks, "Verify no legacy FFmpeg Recorder container remains")[
+                "ansible.builtin.command"
+            ]["argv"][2]
+        )
+        after_out = subprocess.run(
+            [sys.executable, "-c", verify_script],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert after_out.stdout.splitlines() == [
+            f"silvasonic-recorder-{_INVENTED_ID_1} (111111111111)",
+            "silvasonic-recorder (222222222222)",
+            "custom-legacy-cap (333333333333)",
+        ]
+
+        rm_task = _find_leaf_task(tasks, "Remove surviving legacy FFmpeg Recorder containers")
+        assert _eval_expr(
+            str(rm_task["ansible.builtin.command"]["argv"]),
+            silvasonic_legacy_recorder_ids={"stdout_lines": ["111111111111aaa"]},
+        ) == ["podman", "rm", "--force", "--ignore", "111111111111aaa"]
+
+        assert_task = _find_leaf_task(
+            tasks, "Refuse to start the new stack while a legacy Recorder container survives"
+        )
+        that = assert_task["ansible.builtin.assert"]["that"][0]
+        assert _eval_expr(that, silvasonic_legacy_recorders_after_rm={"stdout_lines": []}) is True
+        assert (
+            _eval_expr(
+                that,
+                silvasonic_legacy_recorders_after_rm={
+                    "stdout_lines": ["silvasonic-recorder (111)"]
+                },
+            )
+            is False
+        )
+
+
+@pytest.mark.unit
+class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
+    """R3: play, station.env, tmpfiles.d, and compose.py agree on paths."""
+
+    def test_play_station_env_and_tmpfiles_name_identical_paths(self, tmp_path: Path) -> None:
+        play = _load_play()
+        play_vars = play["vars"]
+
+        station_home = "/home/station"
+        workspace = _render_str(play_vars["silvasonic_workspace"], silvasonic_home=station_home)
+        runtime_dir = play_vars["silvasonic_runtime_path"]
+        env_runtime = _render_str(
+            play_vars["silvasonic_env"]["SILVASONIC_RUNTIME_PATH"],
+            silvasonic_runtime_path=runtime_dir,
+        )
+        env_workspace = _render_str(
+            play_vars["silvasonic_env"]["SILVASONIC_WORKSPACE_PATH"],
+            silvasonic_workspace=workspace,
+        )
+
+        assert runtime_dir == "/run/silvasonic"
+        assert env_runtime == "/run/silvasonic"
+        assert str(compose.DEFAULT_RUNTIME_PATH) == "/run/silvasonic"
+        assert workspace == "/home/station/silvasonic-data"
+        assert env_workspace.rstrip("/") == workspace
+
+        # Invoke install.py init-env with the exact arguments the play constructs.
+        init_task = _find_leaf_task(
+            play["tasks"], "Initialise /etc/silvasonic/station.env with the installer"
+        )
+        raw_argv: list[str] = init_task["ansible.builtin.command"]["argv"]
+        rendered_args = [
+            _render_str(
+                arg,
+                silvasonic_release_stage_dir=play_vars["silvasonic_release_stage_dir"],
+                silvasonic_workspace=workspace,
+                silvasonic_runtime_path=runtime_dir,
+            )
+            for arg in raw_argv[3:]
+        ]
+        assert rendered_args == [
+            "init-env",
+            "--data-root",
+            workspace,
+            "--runtime-path",
+            runtime_dir,
+        ]
+
+        fake_root = tmp_path / "root"
+        data_root_on_disk = fake_root / workspace.lstrip("/")
+        wav_dir = data_root_on_disk / "recorder" / "mic-stream" / "raw"
+        wav_dir.mkdir(parents=True)
+        existing_wav = wav_dir / "20261212_000000.wav"
+        existing_wav.write_bytes(b"RIFF-test-wav")
+
+        rc = native_install.main(["--root", str(fake_root), *rendered_args])
+        assert rc == 0
+        # Earlier WAV file inside the workspace is untouched.
+        assert existing_wav.read_bytes() == b"RIFF-test-wav"
+
+        station_env = native_install.read_station_env(fake_root)
+        assert station_env.data_root == workspace
+        assert station_env.runtime_path == runtime_dir == env_runtime
+
+        # Rendered tmpfiles.conf declares the exact same runtime directory.
+        owner = native_install.OwnerInfo(uid=1000, gid=1000, user="station", group="station")
+        rendered_tmpfiles = native_install._render_tmpfiles(
+            _TMPFILES.read_text(encoding="utf-8"), station_env, owner
+        ).decode("utf-8")
+        non_comment = [
+            line.split()
+            for line in rendered_tmpfiles.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert non_comment[0][:5] == ["d", runtime_dir, "0755", "station", "station"]
+        assert non_comment[1][:5] == [
+            "d",
+            f"{runtime_dir}/network-helper",
+            "0750",
+            "root",
+            "station",
+        ]
+
+
+@pytest.mark.unit
+class TestR4RetiredRecorderImagesAndHostPackages:
+    """R4: remove all retired Recorder image tags after start; never remove host apt packages."""
+
+    def test_retired_recorder_image_finder_matches_local_and_ghcr_tags_only(
+        self, tmp_path: Path
+    ) -> None:
+        tasks = _load_play()["tasks"]
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        _write_fake_tool(
+            fake_bin,
+            "podman",
+            "#!/bin/sh\n"
+            "printf 'localhost/silvasonic_recorder\\tlatest\\tsha256:1111\\n'\n"
+            "printf 'localhost/silvasonic_recorder\\tdeadbeef\\tsha256:2222\\n'\n"
+            "printf 'localhost/customproj_recorder\\tlatest\\tsha256:3333\\n'\n"
+            "printf 'ghcr.io/exampleowner/silvasonic-recorder\\tv0.9.3-arm64\\tsha256:4444\\n'\n"
+            "printf 'ghcr.io/exampleowner/silvasonic-recorder\\t<none>\\tsha256:5555\\n'\n"
+            "printf 'localhost/silvasonic_controller\\tlatest\\tsha256:6666\\n'\n"
+            "printf 'ghcr.io/exampleowner/silvasonic-api\\tmain-arm64\\tsha256:7777\\n'\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        find_task = _find_leaf_task(
+            tasks, "Find retired FFmpeg Recorder images in the station's Podman store"
+        )
+        script = _render_podman_format_in_script(find_task["ansible.builtin.command"]["argv"][2])
+        proc = subprocess.run(
+            [sys.executable, "-c", script, "customproj", "ExampleOwner"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert proc.stdout.splitlines() == [
+            "localhost/silvasonic_recorder:latest",
+            "localhost/silvasonic_recorder:deadbeef",
+            "localhost/customproj_recorder:latest",
+            "ghcr.io/exampleowner/silvasonic-recorder:v0.9.3-arm64",
+            "sha256:5555",
+        ]
+
+        rmi_task = _find_leaf_task(tasks, "Remove retired FFmpeg Recorder image tags from Podman")
+        assert _eval_expr(
+            str(rmi_task["ansible.builtin.command"]["argv"]),
+            silvasonic_legacy_recorder_images={
+                "stdout_lines": ["localhost/silvasonic_recorder:latest"]
+            },
+        ) == ["podman", "rmi", "--ignore", "localhost/silvasonic_recorder:latest"]
+
+    def test_no_task_removes_host_apt_packages(self) -> None:
+        play = _load_play()
+        for task in _iter_leaf_tasks(play["tasks"]):
+            if "ansible.builtin.apt" in task:
+                apt_args = task["ansible.builtin.apt"]
+                assert apt_args.get("state") != "absent"
+                assert not apt_args.get("purge")
+            for mod in ("ansible.builtin.command", "ansible.builtin.shell"):
+                if mod in task:
+                    text = str(task[mod])
+                    assert "apt-get remove" not in text
+                    assert "apt-get purge" not in text
+                    assert "apt remove" not in text
+                    assert "dpkg --remove" not in text
+
+
+@pytest.mark.unit
+class TestR5SecondPlayIdempotencyAndUpgrade:
+    """R5: converged second play changes nothing; upgrade goes through install.py."""
+
+    def test_converged_second_play_skips_all_native_install_mutations(self) -> None:
+        tasks = _load_play()["tasks"]
+        _, block_task = _find_top_task(
+            tasks, "Install or converge the native Recorder release while the old stack records"
+        )
+        mutation_names = {
+            "Ensure the station workspace exists for the native Recorder installer",
+            "Create the root-only staging directory for the native release",
+            "Copy the verified native release tarball to root-only staging",
+            "Stage deploy/native/install.py from the verified release tarball",
+            "Initialise /etc/silvasonic/station.env with the installer",
+            "Install the native Recorder release with the installer",
+            "Remove the staged native release tarball after installation",
+        }
+        seen: set[str] = set()
+        for task in block_task["block"]:
+            name = task["name"]
+            if name in mutation_names:
+                seen.add(name)
+                when = str(task.get("when", ""))
+                assert _eval_expr(when, silvasonic_native_state={"converged": True}) is False
+                assert _eval_expr(when, silvasonic_native_state={"converged": False}) is True
+        assert seen == mutation_names
+
+    def test_convergence_check_script_handles_fresh_mismatch_upgrade_and_converged(
+        self, tmp_path: Path
+    ) -> None:
+        tasks = _load_play()["tasks"]
+        check_task = _find_leaf_task(
+            tasks, "Check whether the native Recorder release is already installed and converged"
+        )
+        raw_script = check_task["ansible.builtin.command"]["argv"][2]
+
+        def _run_on_root(root: Path, release_id: str = _RELEASE_A) -> dict[str, Any]:
+            # Scope absolute paths in the playbook's inline check script under `root`.
+            scoped = (
+                raw_script.replace(
+                    'pathlib.Path("/etc/silvasonic/station.env")',
+                    f"pathlib.Path({str(root / 'etc/silvasonic/station.env')!r})",
+                )
+                .replace(
+                    'pathlib.Path("/opt/silvasonic/current")',
+                    f"pathlib.Path({str(root / 'opt/silvasonic/current')!r})",
+                )
+                .replace(
+                    'pathlib.Path("/opt/silvasonic/releases")',
+                    f"pathlib.Path({str(root / 'opt/silvasonic/releases')!r})",
+                )
+                .replace(
+                    'pathlib.Path("/opt/silvasonic/managed-host-files.json")',
+                    f"pathlib.Path({str(root / 'opt/silvasonic/managed-host-files.json')!r})",
+                )
+                .replace(
+                    'pathlib.Path("/") / rel',
+                    f"pathlib.Path({str(root)!r}) / rel",
+                )
+                .replace('"/usr/bin/python3"', repr(sys.executable))
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    scoped,
+                    release_id,
+                    _COMMIT_A,
+                    "aarch64",
+                    "/home/station/silvasonic-data",
+                    "/run/silvasonic",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+
+        # 1. Fresh station (no station.env): not converged, no mismatch.
+        root1 = tmp_path / "fresh"
+        root1.mkdir()
+        assert _run_on_root(root1) == {"converged": False, "env_mismatch": None}
+
+        # 2. Existing station.env with disagreeing path: reports env_mismatch.
+        root2 = tmp_path / "mismatch"
+        env_file = root2 / "etc/silvasonic/station.env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text(
+            "SILVASONIC_DATA_ROOT=/var/lib/other\nSILVASONIC_RUNTIME_PATH=/run/silvasonic\n",
+            encoding="utf-8",
+        )
+        res2 = _run_on_root(root2)
+        assert res2["converged"] is False
+        assert res2["env_mismatch"] is not None
+        assert "disagrees" in res2["env_mismatch"]
+
+        # 3. Fully converged station vs upgrade vs lagging Recorder vs reloads_pending.
+        root3 = tmp_path / "converged"
+        (root3 / "etc/silvasonic").mkdir(parents=True)
+        (root3 / "etc/silvasonic/station.env").write_text(
+            "SILVASONIC_DATA_ROOT=/home/station/silvasonic-data\n"
+            "SILVASONIC_RUNTIME_PATH=/run/silvasonic\n",
+            encoding="utf-8",
+        )
+        rel_dir = root3 / "opt/silvasonic/releases" / _RELEASE_A
+        (rel_dir / "deploy/native").mkdir(parents=True)
+        (rel_dir / "manifest.json").write_text(
+            json.dumps({"commit": _COMMIT_A, "target_arch": "aarch64"}), encoding="utf-8"
+        )
+        (root3 / "opt/silvasonic/current").symlink_to(f"releases/{_RELEASE_A}")
+        managed_unit = root3 / "etc/systemd/system/silvasonic-recorder@.service"
+        managed_unit.parent.mkdir(parents=True)
+        managed_unit.write_text("[Unit]\n", encoding="utf-8")
+        managed_state = root3 / "opt/silvasonic/managed-host-files.json"
+        managed_state.write_text(
+            json.dumps(
+                {
+                    "release": _RELEASE_A,
+                    "files": ["etc/systemd/system/silvasonic-recorder@.service"],
+                    "reloads_pending": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_status_payload = {
+            "ok": True,
+            "current": _RELEASE_A,
+            "active_recorders": [
+                {
+                    "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                    "release": _RELEASE_A,
+                    "status_version": _RELEASE_A,
+                    "state": "recording",
+                    "status_error": None,
+                }
+            ],
+        }
+        status_json_path = tmp_path / "status_payload.json"
+        status_json_path.write_text(json.dumps(fake_status_payload), encoding="utf-8")
+        (rel_dir / "deploy/native/install.py").write_text(
+            f"import pathlib\nprint(pathlib.Path({str(status_json_path)!r}).read_text())\n",
+            encoding="utf-8",
+        )
+
+        # Converged -> True
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": True, "env_mismatch": None}
+
+        # Upgrade to a different release -> False (runs install.py)
+        assert _run_on_root(root3, _RELEASE_B) == {"converged": False, "env_mismatch": None}
+
+        # Active Recorder still running an older release -> False
+        lagging = {
+            **fake_status_payload,
+            "active_recorders": [
+                {**fake_status_payload["active_recorders"][0], "release": _RELEASE_B}
+            ],
+        }
+        status_json_path.write_text(json.dumps(lagging), encoding="utf-8")
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+
+        # reloads_pending=True -> False
+        status_json_path.write_text(json.dumps(fake_status_payload), encoding="utf-8")
+        managed_state.write_text(
+            json.dumps(
+                {
+                    "release": _RELEASE_A,
+                    "files": ["etc/systemd/system/silvasonic-recorder@.service"],
+                    "reloads_pending": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+
+    def test_udev_activation_triggers_only_unactivated_usb_cards(self, tmp_path: Path) -> None:
+        tasks = _load_play()["tasks"]
+        find_task = _find_leaf_task(
+            tasks, "Find plugged USB sound cards without an active native Recorder unit"
+        )
+        trigger_task = _find_leaf_task(
+            tasks, "Trigger udev for plugged USB sound cards without an active Recorder unit"
+        )
+
+        # Fake sysfs cards: card0 (non-USB), card1 (active), card2 (inactive), card3 (activating).
+        sound_dir = tmp_path / "sys_class_sound"
+        for name in ("card0", "card1", "card2", "card3", "controlC0", "pcmC1D0c"):
+            (sound_dir / name).mkdir(parents=True)
+
+        fake_bin_dir = tmp_path / "bin"
+        fake_bin_dir.mkdir()
+        fake_recorder = _write_fake_tool(
+            fake_bin_dir,
+            "silvasonic-recorder",
+            "#!/bin/sh\n"
+            'case "$3" in\n'
+            f'  /class/sound/card1) echo "SILVASONIC_DEVICE_ID={_INVENTED_ID_1}" ;;\n'
+            f'  /class/sound/card2) echo "SILVASONIC_DEVICE_ID={_INVENTED_ID_2}" ;;\n'
+            f'  /class/sound/card3) echo "SILVASONIC_DEVICE_ID={_INVENTED_ID_3}" ;;\n'
+            "  *) exit 2 ;;\n"
+            "esac\n",
+        )
+        _write_fake_tool(
+            fake_bin_dir,
+            "systemctl",
+            "#!/bin/sh\n"
+            'case "$2" in\n'
+            f"  silvasonic-recorder@{_INVENTED_ID_1}.service) echo active ; exit 0 ;;\n"
+            f"  silvasonic-recorder@{_INVENTED_ID_2}.service) echo inactive ; exit 3 ;;\n"
+            f"  silvasonic-recorder@{_INVENTED_ID_3}.service) echo activating ; exit 3 ;;\n"
+            "  *) echo unknown ; exit 3 ;;\n"
+            "esac\n",
+        )
+
+        raw_script = find_task["ansible.builtin.command"]["argv"][2]
+        scoped = raw_script.replace(
+            'pathlib.Path("/opt/silvasonic/current/bin/silvasonic-recorder")',
+            f"pathlib.Path({str(fake_recorder)!r})",
+        ).replace(
+            'pathlib.Path("/sys/class/sound")',
+            f"pathlib.Path({str(sound_dir)!r})",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}"}
+        proc = subprocess.run(
+            [sys.executable, "-c", scoped],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert proc.stdout.splitlines() == ["card2"]
+
+        assert trigger_task.get("become") is True
+        assert trigger_task["ansible.builtin.command"]["argv"] == [
+            "udevadm",
+            "trigger",
+            "--subsystem-match=sound",
+            "--sysname-match={{ item }}",
+            "--action=change",
+            "--settle",
+        ]
+        assert (
+            _eval_expr(
+                str(trigger_task["when"]),
+                silvasonic_unactivated_sound_cards={"stdout_lines": []},
+            )
+            is False
+        )
+
+
+@pytest.mark.unit
+class TestR6NoSecretsInOutput:
+    """R6: every task touching .env or station.env suppresses logs and diffs."""
+
+    def test_every_task_touching_env_or_station_env_carries_no_log_and_no_diff(self) -> None:
+        play = _load_play()
+        tasks = play["tasks"]
+
+        # Pre-existing .env copy and lineinfile tasks must now set both no_log and diff: false.
+        for name in (
+            "Create .env from the example of the checked-out ref",
+            "Point the station at its own paths",
+        ):
+            task = _find_leaf_task(tasks, name)
+            assert task.get("no_log") is True, f"{name!r} must set no_log: true"
+            assert task.get("diff") is False, f"{name!r} must set diff: false"
+
+        # New tasks touching station.env / convergence state must carry no_log: true.
+        for name in (
+            "Check whether the native Recorder release is already installed and converged",
+            "Record native Recorder convergence state",
+            "Initialise /etc/silvasonic/station.env with the installer",
+        ):
+            task = _find_leaf_task(tasks, name)
+            assert task.get("no_log") is True, f"{name!r} must set no_log: true"
+
+        # Global sweep: no non-assert task reading or writing .env / station.env may omit no_log.
+        write_modules = (
+            "ansible.builtin.copy",
+            "ansible.builtin.lineinfile",
+            "ansible.builtin.replace",
+            "ansible.builtin.template",
+            "ansible.builtin.blockinfile",
+        )
+        read_or_exec_modules = (
+            *write_modules,
+            "ansible.builtin.slurp",
+            "ansible.builtin.command",
+            "ansible.builtin.shell",
+            "ansible.builtin.raw",
+        )
+        guarded_count = 0
+        for task in _iter_leaf_tasks(tasks):
+            if "ansible.builtin.assert" in task:
+                continue
+            for mod in read_or_exec_modules:
+                if mod not in task:
+                    continue
+                payload = str(task[mod])
+                if ".env" in payload or "station.env" in payload or "init-env" in payload:
+                    guarded_count += 1
+                    assert task.get("no_log") is True, (
+                        f"Task {task.get('name')!r} touches .env/station.env without no_log: true"
+                    )
+                    if mod in write_modules:
+                        assert task.get("diff") is False, (
+                            f"Task {task.get('name')!r} writes .env/station.env without diff: false"
+                        )
+        assert guarded_count >= 5
+
+
+@pytest.mark.unit
+class TestR7EndOfPlayNativeRecorderSummary:
+    """R7: end-of-play summary reports native Recorder units and status.json state."""
+
+    def test_summary_script_formats_recording_standby_missing_and_refuses_symlinks(
+        self, tmp_path: Path
+    ) -> None:
+        tasks = _load_play()["tasks"]
+        summary_task = _find_leaf_task(tasks, "Read the native Recorder units and status files")
+        script = summary_task["ansible.builtin.command"]["argv"][2]
+
+        runtime_dir = tmp_path / "run_silvasonic"
+        runtime_dir.mkdir()
+
+        # 1. Active recording unit
+        rec_dir = runtime_dir / _INVENTED_ID_1
+        rec_dir.mkdir()
+        (rec_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": _INVENTED_ID_1,
+                    "version": _RELEASE_A,
+                    "timestamp": 1700000000.0,
+                    "recorder": {
+                        "state": "recording",
+                        "config_revision": 3,
+                        "segments_promoted": 42,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Active standby unit with reason
+        standby_dir = runtime_dir / _INVENTED_ID_2
+        standby_dir.mkdir()
+        (standby_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "recorder",
+                    "instance_id": _INVENTED_ID_2,
+                    "version": _RELEASE_A,
+                    "timestamp": 1700000000.0,
+                    "recorder": {
+                        "state": "standby",
+                        "reason": "no_config",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 3. Active unit whose status.json is a symlink (must be refused via O_NOFOLLOW)
+        sym_dir = runtime_dir / _INVENTED_ID_3
+        sym_dir.mkdir()
+        secret_file = tmp_path / "outside.json"
+        secret_file.write_text('{"recorder": {"state": "recording"}}', encoding="utf-8")
+        (sym_dir / "status.json").symlink_to(secret_file)
+
+        # 4. Non-recorder service status under /run/silvasonic (must be ignored)
+        api_dir = runtime_dir / "api"
+        api_dir.mkdir()
+        (api_dir / "status.json").write_text(
+            json.dumps({"contract_version": 1, "service": "api", "timestamp": 1700000000.0}),
+            encoding="utf-8",
+        )
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            f"echo 'silvasonic-recorder@{_INVENTED_ID_1}.service loaded active running R1'\n"
+            f"echo 'silvasonic-recorder@{_INVENTED_ID_2}.service loaded active running R2'\n"
+            f"echo 'silvasonic-recorder@{_INVENTED_ID_3}.service loaded active running R3'\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(runtime_dir), "0"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        lines = proc.stdout.splitlines()
+        assert len(lines) == 3
+        assert (
+            f"silvasonic-recorder@{_INVENTED_ID_2}.service  active  standby (no_config)" == lines[0]
+        )
+        assert (
+            f"silvasonic-recorder@{_INVENTED_ID_1}.service  active  "
+            f"recording (version={_RELEASE_A}, rev=3, segments=42)" == lines[1]
+        )
+        assert lines[2].startswith(
+            f"silvasonic-recorder@{_INVENTED_ID_3}.service  active  status unavailable ("
+        )
+        assert "api" not in proc.stdout
+
+        # Empty station (no units, no status files) prints a clean notice.
+        empty_bin = tmp_path / "empty_bin"
+        empty_bin.mkdir()
+        _write_fake_tool(empty_bin, "systemctl", "#!/bin/sh\nexit 0\n")
+        empty_rt = tmp_path / "empty_rt"
+        empty_rt.mkdir()
+        empty_env = {**os.environ, "PATH": f"{empty_bin}:{os.environ.get('PATH', '')}"}
+        empty_proc = subprocess.run(
+            [sys.executable, "-c", script, str(empty_rt), "0"],
+            capture_output=True,
+            text=True,
+            env=empty_env,
+            check=True,
+        )
+        assert empty_proc.stdout.strip() == "No native Recorder units found."
+
+        # Verify wait_s expression is 0 on second play and 5 when cards were newly triggered.
+        wait_expr = str(summary_task["ansible.builtin.command"]["argv"][4])
+        assert (
+            _render_str(wait_expr, silvasonic_unactivated_sound_cards={"stdout_lines": []}) == "0"
+        )
+        assert (
+            _render_str(wait_expr, silvasonic_unactivated_sound_cards={"stdout_lines": ["card1"]})
+            == "5"
+        )
+        # Ensure stat import is exercised for regular-file check coverage.
+        assert stat.S_ISREG((rec_dir / "status.json").stat().st_mode)

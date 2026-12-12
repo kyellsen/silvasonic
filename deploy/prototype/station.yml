@@ -15,6 +15,10 @@
   vars:
     # Any commit, branch or tag of the control checkout.
     silvasonic_ref: HEAD
+    # Path on the control machine to the verified native Recorder release
+    # tarball (from `python3 scripts/fetch_release.py <commit> --arch arm64`).
+    # Required for every ref that carries deploy/native/install.py; intentionally
+    # omitted from play vars so inventory.yml or -e can supply it.
     # Where station images come from: 'local' builds arm64 under QEMU on the
     # control machine and streams them via SSH; 'ghcr' pulls pre-built native
     # arm64 images directly on the station from GitHub Container Registry.
@@ -30,6 +34,12 @@
     # Recordings and service state. Keep it on the medium under test.
     silvasonic_workspace: "{{ silvasonic_home }}/silvasonic-data"
     silvasonic_database: "{{ silvasonic_workspace }}/database/silvasonic.db"
+    # Shared volatile status directory for both native Recorder units and the
+    # container stack (deploy/native/tmpfiles/silvasonic.conf, ADR-0041/0042).
+    silvasonic_runtime_path: /run/silvasonic
+    # Root-only staging directory on the station for install.py and the release
+    # tarball (install.py refuses non-root-writable paths or ancestors).
+    silvasonic_release_stage_dir: /root/silvasonic-release
     # Never set by the play itself. With true, the database is set aside under
     # a dated name and the stack starts with an empty one; without it no
     # database file is ever moved.
@@ -80,6 +90,7 @@
     silvasonic_env:
       SILVASONIC_REPO_PATH: "{{ silvasonic_dir }}"
       SILVASONIC_WORKSPACE_PATH: "{{ silvasonic_workspace }}/"
+      SILVASONIC_RUNTIME_PATH: "{{ silvasonic_runtime_path }}"
       # JSON logs, no hot reload, no developer database viewer.
       SILVASONIC_DEVELOPMENT_MODE: "False"
       SILVASONIC_DB_VIEWER_RUN: "false"
@@ -140,6 +151,120 @@
         cmd: date +%s
       register: silvasonic_rollout_began
       changed_when: false
+      check_mode: false
+
+    # --- Preflight (control machine only, before anything changes on the station) ---
+
+    # One commit for the code, the images and the native release tarball, even
+    # if a branch moves meanwhile.
+    - name: Resolve the requested ref to a commit
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - git
+          - rev-parse
+          - --verify
+          - "{{ silvasonic_ref }}^{commit}"
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_resolved
+      changed_when: false
+      check_mode: false
+
+    - name: Check whether the ref carries the native Recorder installer
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - git
+          - cat-file
+          - -e
+          - "{{ silvasonic_commit }}:deploy/native/install.py"
+        chdir: "{{ silvasonic_control_checkout }}"
+      register: silvasonic_has_native_installer
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Record whether this ref installs the native Recorder
+      ansible.builtin.set_fact:
+        silvasonic_has_native_recorder: "{{ silvasonic_has_native_installer.rc == 0 }}"
+
+    - name: Refuse a native ref without silvasonic_release_tarball
+      ansible.builtin.assert:
+        that:
+          - silvasonic_release_tarball is defined
+          - silvasonic_release_tarball is string
+          - (silvasonic_release_tarball | trim | length) > 0
+        fail_msg: >-
+          Commit {{ silvasonic_commit[:12] }} ships deploy/native/install.py,
+          so silvasonic_release_tarball must name the verified release tarball
+          on the control machine. Fetch it first with:
+          python3 scripts/fetch_release.py {{ silvasonic_commit[:12] }} --arch arm64
+      when: silvasonic_has_native_recorder | bool
+
+    - name: Verify the native release tarball on the control machine before changing the station
+      delegate_to: localhost
+      environment:
+        PATH: "{{ lookup('ansible.builtin.env', 'PATH') }}"
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, pathlib, sys
+            raw_path, checkout_str, expected_commit, station_arch = sys.argv[1:5]
+            checkout = pathlib.Path(checkout_str).resolve()
+            candidate = pathlib.Path(raw_path).expanduser()
+            if not candidate.is_file() and not candidate.is_absolute():
+                alt = checkout / candidate
+                if alt.is_file():
+                    candidate = alt
+            if not candidate.is_file():
+                sys.stderr.write(f"release tarball not found on control machine: {raw_path}\n")
+                sys.exit(1)
+            candidate = candidate.resolve()
+            sys.path.insert(0, str(checkout / "scripts"))
+            import fetch_release
+            expected_arch = fetch_release._TARGET_TO_ARCH.get(station_arch)
+            if expected_arch is None:
+                sys.stderr.write(f"unsupported station architecture: {station_arch!r}\n")
+                sys.exit(1)
+            try:
+                meta = fetch_release.verify_tarball_manifest(
+                    candidate,
+                    expected_commit=expected_commit,
+                    expected_arch=expected_arch,
+                )
+            except fetch_release.FetchReleaseError as exc:
+                sys.stderr.write(f"{exc}\n")
+                sys.exit(1)
+            if meta["target_arch"] != station_arch:
+                sys.stderr.write(
+                    f"tarball target_arch {meta['target_arch']!r} does not match station "
+                    f"{station_arch!r}\n"
+                )
+                sys.exit(1)
+            if meta["commit"] != expected_commit:
+                sys.stderr.write(
+                    f"tarball commit {meta['commit']} does not match played commit "
+                    f"{expected_commit}\n"
+                )
+                sys.exit(1)
+            meta["tarball_path"] = str(candidate)
+            meta["tarball_name"] = candidate.name
+            print(json.dumps(meta))
+          - "{{ silvasonic_release_tarball }}"
+          - "{{ silvasonic_control_checkout }}"
+          - "{{ silvasonic_commit }}"
+          - "{{ ansible_facts['architecture'] }}"
+      register: silvasonic_release_verify
+      when: silvasonic_has_native_recorder | bool
+      changed_when: false
+      check_mode: false
+
+    - name: Record verified native release metadata
+      ansible.builtin.set_fact:
+        silvasonic_release_meta: "{{ silvasonic_release_verify.stdout | from_json }}"
+      when: silvasonic_has_native_recorder | bool
 
     # --- Host ---------------------------------------------------------------
 
@@ -156,6 +281,21 @@
         state: present
         update_cache: true
         cache_valid_time: 3600
+
+    # Debian 13 runtime shared libraries linked by the native Rust Recorder
+    # (ADR-0042 §2.8, ADR-0051) plus zstd for unpacking .tar.zst on Python 3.13.
+    - name: Install the runtime packages the native Recorder and installer need
+      become: true
+      ansible.builtin.apt:
+        name:
+          - libasound2t64
+          - libflac14
+          - libsoxr0
+          - zstd
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: silvasonic_has_native_recorder | bool
 
     - name: Let the station user open audio devices
       become: true
@@ -424,19 +564,6 @@
       ansible.builtin.command: # noqa: command-instead-of-module
         cmd: git init --bare {{ silvasonic_bare }}
         creates: "{{ silvasonic_bare }}/HEAD"
-
-    # One commit for the code and the images, even if a branch moves meanwhile.
-    - name: Resolve the requested ref to a commit
-      delegate_to: localhost
-      ansible.builtin.command:
-        argv:
-          - git
-          - rev-parse
-          - --verify
-          - "{{ silvasonic_ref }}^{commit}"
-        chdir: "{{ silvasonic_control_checkout }}"
-      register: silvasonic_resolved
-      changed_when: false
 
     # --no-verify: the checkout's pre-push hook is the gate for publishing to
     # GitHub. This push only carries an existing commit to the station.
@@ -815,6 +942,262 @@
         - silvasonic_migrate is not skipped
         - silvasonic_migrate.rc != 0
 
+    # --- Native Recorder ----------------------------------------------------
+
+    # Installed while the old stack still records (ADR-0042, ADR-0051): a unit
+    # without a config file stands by in no_config without opening ALSA, and an
+    # installer or ABI verification failure aborts before the running stack
+    # stops. A second play of the same converged commit skips staging and
+    # installation completely so no tarball is reinstalled and no Recorder
+    # restarts; an upgrade runs through install.py's own rolling restart logic.
+    - name: Install or converge the native Recorder release while the old stack records
+      when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Check whether the native Recorder release is already installed and converged
+          become: true
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -c
+              - |
+                import json, os, pathlib, subprocess, sys
+                release_id, expected_commit, expected_arch, exp_data, exp_runtime = sys.argv[1:6]
+                def _norm(p):
+                    return "/" + "/".join(part for part in p.strip().split("/") if part)
+                exp_data = _norm(exp_data)
+                exp_runtime = _norm(exp_runtime)
+                out = {"converged": False, "env_mismatch": None}
+                env_path = pathlib.Path("/etc/silvasonic/station.env")
+                if env_path.is_file():
+                    parsed = {}
+                    for raw in env_path.read_text(encoding="utf-8").splitlines():
+                        line = raw.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, _, v = line.partition("=")
+                        parsed[k.strip()] = v.strip()
+                    got_data = _norm(parsed["SILVASONIC_DATA_ROOT"]) if "SILVASONIC_DATA_ROOT" in parsed else None
+                    got_runtime = _norm(parsed["SILVASONIC_RUNTIME_PATH"]) if "SILVASONIC_RUNTIME_PATH" in parsed else None
+                    if got_data != exp_data or got_runtime != exp_runtime:
+                        out["env_mismatch"] = (
+                            f"/etc/silvasonic/station.env disagrees with the play "
+                            f"(data_root={got_data!r} vs {exp_data!r}, "
+                            f"runtime_path={got_runtime!r} vs {exp_runtime!r})"
+                        )
+                        print(json.dumps(out))
+                        sys.exit(0)
+                else:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                cur_link = pathlib.Path("/opt/silvasonic/current")
+                if not cur_link.is_symlink() or pathlib.Path(os.readlink(cur_link)).name != release_id:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                mf_path = pathlib.Path("/opt/silvasonic/releases") / release_id / "manifest.json"
+                if not mf_path.is_file():
+                    print(json.dumps(out))
+                    sys.exit(0)
+                try:
+                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    print(json.dumps(out))
+                    sys.exit(0)
+                if mf.get("commit") != expected_commit or mf.get("target_arch") != expected_arch:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                state_path = pathlib.Path("/opt/silvasonic/managed-host-files.json")
+                if not state_path.is_file():
+                    print(json.dumps(out))
+                    sys.exit(0)
+                try:
+                    managed = json.loads(state_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    print(json.dumps(out))
+                    sys.exit(0)
+                if managed.get("release") != release_id or managed.get("reloads_pending", True):
+                    print(json.dumps(out))
+                    sys.exit(0)
+                files = managed.get("files")
+                if not isinstance(files, list) or not files:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                for rel in files:
+                    if not isinstance(rel, str) or not (pathlib.Path("/") / rel).is_file():
+                        print(json.dumps(out))
+                        sys.exit(0)
+                installer = cur_link / "deploy" / "native" / "install.py"
+                if not installer.is_file():
+                    print(json.dumps(out))
+                    sys.exit(0)
+                proc = subprocess.run(
+                    ["/usr/bin/python3", "-I", str(installer), "status"],
+                    capture_output=True, text=True, check=False,
+                )
+                if proc.returncode != 0:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                try:
+                    st = json.loads(proc.stdout)
+                except json.JSONDecodeError:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                if not st.get("ok") or st.get("current") != release_id:
+                    print(json.dumps(out))
+                    sys.exit(0)
+                for rec in st.get("active_recorders", []):
+                    if (
+                        rec.get("release") != release_id
+                        or rec.get("status_version") != release_id
+                        or rec.get("status_error") is not None
+                        or rec.get("state") == "stopped"
+                    ):
+                        print(json.dumps(out))
+                        sys.exit(0)
+                out["converged"] = True
+                print(json.dumps(out))
+              - "{{ silvasonic_release_meta.release_id }}"
+              - "{{ silvasonic_commit }}"
+              - "{{ ansible_facts['architecture'] }}"
+              - "{{ silvasonic_workspace }}"
+              - "{{ silvasonic_runtime_path }}"
+          register: silvasonic_native_check
+          changed_when: false
+          check_mode: false
+
+        - name: Record native Recorder convergence state
+          ansible.builtin.set_fact:
+            silvasonic_native_state: "{{ silvasonic_native_check.stdout | from_json }}"
+          no_log: true
+
+        - name: Refuse when existing /etc/silvasonic/station.env disagrees with the play
+          ansible.builtin.assert:
+            that:
+              - silvasonic_native_state.env_mismatch is none
+            fail_msg: "{{ silvasonic_native_state.env_mismatch }}"
+
+        # On a brand-new station ~/silvasonic-data does not exist before
+        # `just setup`, and install.py init-env refuses a missing or root-owned
+        # data root. Create it as the station user before calling init-env.
+        - name: Ensure the station workspace exists for the native Recorder installer
+          ansible.builtin.file:
+            path: "{{ silvasonic_workspace }}"
+            state: directory
+            mode: "0755"
+          when: not (silvasonic_native_state.converged | bool)
+
+        - name: Create the root-only staging directory for the native release
+          become: true
+          ansible.builtin.file:
+            path: "{{ silvasonic_release_stage_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+          when: not (silvasonic_native_state.converged | bool)
+
+        - name: Copy the verified native release tarball to root-only staging
+          become: true
+          ansible.builtin.copy:
+            src: "{{ silvasonic_release_meta.tarball_path }}"
+            dest: "{{ silvasonic_release_stage_dir }}/{{ silvasonic_release_meta.tarball_name }}"
+            owner: root
+            group: root
+            mode: "0644"
+          when: not (silvasonic_native_state.converged | bool)
+
+        - name: Stage deploy/native/install.py from the verified release tarball
+          become: true
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -c
+              - |
+                import importlib, io, os, pathlib, shutil, subprocess, sys, tarfile
+                tarball_path, dest_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+                raw = tarball_path.read_bytes()
+                try:
+                    zstd_mod = importlib.import_module("compression.zstd")
+                    tar_bytes = zstd_mod.decompress(raw)
+                except ImportError:
+                    zstd_bin = shutil.which("zstd")
+                    if zstd_bin is None:
+                        sys.stderr.write("zstd CLI is required to unpack .tar.zst on Python <3.14\n")
+                        sys.exit(1)
+                    proc = subprocess.run([zstd_bin, "-dc"], input=raw, capture_output=True, check=False)
+                    if proc.returncode != 0:
+                        sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+                        sys.exit(1)
+                    tar_bytes = proc.stdout
+                with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+                    member = tf.getmember("deploy/native/install.py")
+                    fh = tf.extractfile(member)
+                    assert fh is not None
+                    content = fh.read()
+                if dest_path.is_file() and not dest_path.is_symlink():
+                    if dest_path.read_bytes() == content and (dest_path.stat().st_mode & 0o777) == 0o644:
+                        print("unchanged")
+                        sys.exit(0)
+                tmp = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}"
+                try:
+                    tmp.write_bytes(content)
+                    os.chmod(tmp, 0o644)
+                    os.chown(tmp, 0, 0)
+                    os.replace(tmp, dest_path)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+                print("changed")
+              - "{{ silvasonic_release_stage_dir }}/{{ silvasonic_release_meta.tarball_name }}"
+              - "{{ silvasonic_release_stage_dir }}/install.py"
+          register: silvasonic_stage_installer
+          when: not (silvasonic_native_state.converged | bool)
+          changed_when: >-
+            (silvasonic_stage_installer.rc == 0)
+            and ((silvasonic_stage_installer.stdout | trim) == 'changed')
+
+        - name: Initialise /etc/silvasonic/station.env with the installer
+          become: true
+          no_log: true
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - "{{ silvasonic_release_stage_dir }}/install.py"
+              - init-env
+              - --data-root
+              - "{{ silvasonic_workspace }}"
+              - --runtime-path
+              - "{{ silvasonic_runtime_path }}"
+          register: silvasonic_native_init_env
+          when: not (silvasonic_native_state.converged | bool)
+          changed_when: >-
+            (silvasonic_native_init_env.rc == 0)
+            and ((silvasonic_native_init_env.stdout | from_json).changed | default(false) | bool)
+
+        - name: Install the native Recorder release with the installer
+          become: true
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - "{{ silvasonic_release_stage_dir }}/install.py"
+              - install
+              - "{{ silvasonic_release_stage_dir }}/{{ silvasonic_release_meta.tarball_name }}"
+          register: silvasonic_native_install
+          when: not (silvasonic_native_state.converged | bool)
+          changed_when: >-
+            (silvasonic_native_install.rc == 0)
+            and ((silvasonic_native_install.stdout | from_json).changed | default(false) | bool)
+
+        - name: Remove the staged native release tarball after installation
+          become: true
+          ansible.builtin.file:
+            path: "{{ silvasonic_release_stage_dir }}/{{ silvasonic_release_meta.tarball_name }}"
+            state: absent
+          when: not (silvasonic_native_state.converged | bool)
+          changed_when: false
+
     - name: Check whether a stack from an earlier ref is installed
       ansible.builtin.stat:
         path: "{{ silvasonic_dir }}/.venv"
@@ -889,15 +1272,47 @@
       failed_when: false
       check_mode: false
 
+    - name: Find legacy FFmpeg Recorder containers before stopping the stack
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import subprocess
+            proc = subprocess.run(
+                [
+                    "podman", "ps", "-a", "--no-trunc", "--format",
+                    '{{ '{{' }}.ID{{ '}}' }}\t{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Label "io.silvasonic.service"{{ '}}' }}',
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            for line in proc.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 2:
+                    continue
+                cid, name = parts[0].strip(), parts[1].strip()
+                svc = parts[2].strip() if len(parts) >= 3 else ""
+                if (
+                    svc == "recorder"
+                    or name == "silvasonic-recorder"
+                    or name.startswith("silvasonic-recorder-")
+                ):
+                    print(f"{cid}\t{name}")
+      register: silvasonic_legacy_recorders_before_stop
+      when: silvasonic_has_native_recorder | bool
+      changed_when: false
+      check_mode: false
+
     # The old ref's own scripts know how to stop what they started. When no
-    # running Recorder changed its image digest and the database is kept, leave
-    # Tier 2 containers running (--keep-tier2, ADR-0013 §2.4) so the Recorders
-    # keep writing without an audio gap while Tier 1 restarts.
+    # running Recorder changed its image digest, no legacy Recorder container
+    # exists on a native cut-over, and the database is kept, leave Tier 2
+    # containers running (--keep-tier2, ADR-0013 §2.4).
     - name: Stop the running stack before the code under it changes
       vars:
         silvasonic_recorder_stale: >-
-          {{ ((silvasonic_stale.stdout_lines | default([]))
-              | select('match', '^silvasonic-recorder') | list | length) > 0 }}
+          {{ (((silvasonic_stale.stdout_lines | default([]))
+               | select('match', '^silvasonic-recorder') | list | length) > 0)
+             or ((silvasonic_legacy_recorders_before_stop.stdout_lines | default([]) | length) > 0) }}
       ansible.builtin.command:
         argv: >-
           {{ ['python3', 'scripts/stop.py', '--keep-tier2']
@@ -910,9 +1325,91 @@
         silvasonic_installed.stat.exists
         and (silvasonic_head.stdout != silvasonic_commit
              or silvasonic_stale.stdout_lines | length > 0
+             or (silvasonic_legacy_recorders_before_stop.stdout_lines | default([]) | length) > 0
              or silvasonic_fresh_database | bool)
       changed_when: true
       failed_when: false
+
+    # After the stop and before the new stack starts, no legacy FFmpeg Recorder
+    # container may survive: one left behind would hold the ALSA sound card and
+    # keep the native Recorder unit stuck in standby(device_busy).
+    - name: Ensure no legacy FFmpeg Recorder container survives before the new stack starts
+      when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Find any remaining legacy FFmpeg Recorder containers
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import subprocess
+                proc = subprocess.run(
+                    [
+                        "podman", "ps", "-a", "--no-trunc", "--format",
+                        '{{ '{{' }}.ID{{ '}}' }}\t{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Label "io.silvasonic.service"{{ '}}' }}',
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    cid, name = parts[0].strip(), parts[1].strip()
+                    svc = parts[2].strip() if len(parts) >= 3 else ""
+                    if (
+                        svc == "recorder"
+                        or name == "silvasonic-recorder"
+                        or name.startswith("silvasonic-recorder-")
+                    ):
+                        print(cid)
+          register: silvasonic_legacy_recorder_ids
+          changed_when: false
+          check_mode: false
+
+        - name: Remove surviving legacy FFmpeg Recorder containers
+          ansible.builtin.command:
+            argv: "{{ ['podman', 'rm', '--force', '--ignore'] + silvasonic_legacy_recorder_ids.stdout_lines }}"
+          when: silvasonic_legacy_recorder_ids.stdout_lines | length > 0
+          changed_when: true
+
+        - name: Verify no legacy FFmpeg Recorder container remains
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import subprocess
+                proc = subprocess.run(
+                    [
+                        "podman", "ps", "-a", "--no-trunc", "--format",
+                        '{{ '{{' }}.ID{{ '}}' }}\t{{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Label "io.silvasonic.service"{{ '}}' }}',
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    cid, name = parts[0].strip(), parts[1].strip()
+                    svc = parts[2].strip() if len(parts) >= 3 else ""
+                    if (
+                        svc == "recorder"
+                        or name == "silvasonic-recorder"
+                        or name.startswith("silvasonic-recorder-")
+                    ):
+                        print(f"{name} ({cid[:12]})")
+          register: silvasonic_legacy_recorders_after_rm
+          changed_when: false
+          check_mode: false
+
+        - name: Refuse to start the new stack while a legacy Recorder container survives
+          ansible.builtin.assert:
+            that:
+              - silvasonic_legacy_recorders_after_rm.stdout_lines | length == 0
+            fail_msg: >-
+              Legacy FFmpeg Recorder container(s) survived removal and would
+              hold the sound card:
+              {{ silvasonic_legacy_recorders_after_rm.stdout_lines | join(', ') }}
 
     # R11 retired the development mock web-mock (2026-12-07); no ref after
     # v0.9.1 has it in compose.yml. The old ref's `just stop` takes its
@@ -973,6 +1470,8 @@
         dest: "{{ silvasonic_dir }}/.env"
         force: false
         mode: "0600"
+      no_log: true
+      diff: false
 
     - name: Point the station at its own paths
       ansible.builtin.lineinfile:
@@ -982,6 +1481,8 @@
       loop: "{{ silvasonic_env | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
+      no_log: true
+      diff: false
 
     # --- Stack --------------------------------------------------------------
 
@@ -1199,6 +1700,116 @@
         enabled: true
         state: started
 
+    # install.py reloads udev rules but never runs `udevadm trigger` or starts
+    # inactive units. On the first cut-over from containers (without a reboot or
+    # unplug/replug), trigger udev ONLY for already-plugged USB sound cards
+    # whose silvasonic-recorder@<id>.service is not yet active; on a second play
+    # all plugged cards are already active, so nothing runs and nothing restarts.
+    - name: Activate native Recorder units for plugged USB microphones not yet running
+      when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Find plugged USB sound cards without an active native Recorder unit
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -c
+              - |
+                import pathlib, re, subprocess
+                binary = pathlib.Path("/opt/silvasonic/current/bin/silvasonic-recorder")
+                sound_dir = pathlib.Path("/sys/class/sound")
+                if not binary.is_file() or not sound_dir.is_dir():
+                    raise SystemExit(0)
+                for entry in sorted(sound_dir.iterdir(), key=lambda p: p.name):
+                    if not re.fullmatch(r"card[0-9]+", entry.name):
+                        continue
+                    ident = subprocess.run(
+                        [str(binary), "udev-identify", "--devpath", f"/class/sound/{entry.name}"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if ident.returncode != 0:
+                        continue
+                    device_id = None
+                    for line in ident.stdout.splitlines():
+                        if line.startswith("SILVASONIC_DEVICE_ID="):
+                            device_id = line.split("=", 1)[1].strip()
+                            break
+                    if not device_id:
+                        continue
+                    unit = f"silvasonic-recorder@{device_id}.service"
+                    active = subprocess.run(
+                        ["systemctl", "is-active", unit],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if active.stdout.strip() not in ("active", "activating", "reloading"):
+                        print(entry.name)
+          register: silvasonic_unactivated_sound_cards
+          changed_when: false
+          check_mode: false
+
+        - name: Trigger udev for plugged USB sound cards without an active Recorder unit
+          become: true
+          ansible.builtin.command:
+            argv:
+              - udevadm
+              - trigger
+              - --subsystem-match=sound
+              - "--sysname-match={{ item }}"
+              - --action=change
+              - --settle
+          loop: "{{ silvasonic_unactivated_sound_cards.stdout_lines }}"
+          when: silvasonic_unactivated_sound_cards.stdout_lines | length > 0
+          changed_when: true
+
+    # After the new stack is up, remove every tag of the retired FFmpeg
+    # Recorder image from Podman's store (local and registry names). Never
+    # removes host apt packages.
+    - name: Remove retired FFmpeg Recorder images after the new stack is up
+      when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Find retired FFmpeg Recorder images in the station's Podman store
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import subprocess, sys
+                project, owner = sys.argv[1], sys.argv[2].lower()
+                targets = {
+                    f"localhost/{project}_recorder",
+                    "localhost/silvasonic_recorder",
+                    f"ghcr.io/{owner}/silvasonic-recorder",
+                }
+                proc = subprocess.run(
+                    [
+                        "podman", "images", "--noheading", "--no-trunc", "--format",
+                        "{{ '{{' }}.Repository{{ '}}' }}\t{{ '{{' }}.Tag{{ '}}' }}\t{{ '{{' }}.ID{{ '}}' }}",
+                    ],
+                    capture_output=True, text=True, check=True,
+                )
+                seen = set()
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 3:
+                        continue
+                    repo, tag, img_id = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                    if repo not in targets:
+                        continue
+                    ref = f"{repo}:{tag}" if tag and tag != "<none>" else img_id
+                    if ref not in seen:
+                        seen.add(ref)
+                        print(ref)
+              - "{{ silvasonic_project }}"
+              - "{{ silvasonic_ghcr_owner }}"
+          register: silvasonic_legacy_recorder_images
+          changed_when: false
+          check_mode: false
+
+        - name: Remove retired FFmpeg Recorder image tags from Podman
+          ansible.builtin.command:
+            argv: "{{ ['podman', 'rmi', '--ignore'] + silvasonic_legacy_recorder_images.stdout_lines }}"
+          when: silvasonic_legacy_recorder_images.stdout_lines | length > 0
+          changed_when: true
+
     # --- Wi-Fi watchdog -----------------------------------------------------
 
     # Installed only after the recording stack is back up so watchdog tasks
@@ -1371,6 +1982,117 @@
     - name: Show what runs
       ansible.builtin.debug:
         msg: "{{ silvasonic_ps.stdout_lines }}"
+
+    - name: Read the native Recorder units and status files
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import json, os, pathlib, stat, subprocess, sys, time
+            runtime_dir = pathlib.Path(sys.argv[1])
+            wait_s = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+            def _list_units():
+                found = {}
+                proc = subprocess.run(
+                    [
+                        "systemctl", "list-units", "--type=service", "--all",
+                        "--no-legend", "--no-pager", "--plain",
+                        "silvasonic-recorder@*.service",
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        parts = line.split()
+                        if len(parts) >= 3 and parts[0].startswith("silvasonic-recorder@") and parts[0].endswith(".service"):
+                            inst = parts[0].removeprefix("silvasonic-recorder@").removesuffix(".service")
+                            found[inst] = parts[2]
+                return found
+            def _read_status(status_path):
+                try:
+                    dfd = os.open(status_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    return None, "status_file_missing"
+                except OSError as exc:
+                    return None, f"status_unreadable ({exc})"
+                try:
+                    try:
+                        fd = os.open(status_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+                    except FileNotFoundError:
+                        return None, "status_file_missing"
+                    except OSError as exc:
+                        return None, f"status_unreadable ({exc})"
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            return None, "status_not_regular_file"
+                        if st.st_size > 65536:
+                            return None, "status_too_large"
+                        raw = os.read(fd, 65537)
+                        if len(raw) > 65536:
+                            return None, "status_too_large"
+                        doc = json.loads(raw.decode("utf-8"))
+                        if not isinstance(doc, dict):
+                            return None, "status_not_object"
+                        return doc, None
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        return None, f"status_unreadable ({exc})"
+                    finally:
+                        os.close(fd)
+                finally:
+                    os.close(dfd)
+            deadline = time.monotonic() + max(wait_s, 0.0)
+            while True:
+                units = _list_units()
+                if runtime_dir.is_dir():
+                    for child in sorted(runtime_dir.iterdir(), key=lambda p: p.name):
+                        if child.is_symlink() or not child.is_dir():
+                            continue
+                        doc, _ = _read_status(child / "status.json")
+                        if isinstance(doc, dict) and (doc.get("service") == "recorder" or isinstance(doc.get("recorder"), dict)):
+                            units.setdefault(child.name, "not-loaded")
+                if time.monotonic() >= deadline:
+                    break
+                if units and all(_read_status(runtime_dir / inst / "status.json")[0] is not None for inst in units):
+                    break
+                time.sleep(0.25)
+            if not units:
+                print("No native Recorder units found.")
+                raise SystemExit(0)
+            for inst in sorted(units):
+                unit_name = f"silvasonic-recorder@{inst}.service"
+                unit_state = units[inst]
+                doc, err = _read_status(runtime_dir / inst / "status.json")
+                if doc is None:
+                    print(f"{unit_name}  {unit_state}  status unavailable ({err})")
+                    continue
+                rec = doc.get("recorder")
+                if not isinstance(rec, dict):
+                    print(f"{unit_name}  {unit_state}  status unavailable (missing recorder block)")
+                    continue
+                state = rec.get("state") or "unknown"
+                reason = rec.get("reason")
+                if state == "recording":
+                    ver = doc.get("version") or "unknown"
+                    rev = rec.get("config_revision")
+                    segs = rec.get("segments_promoted")
+                    print(f"{unit_name}  {unit_state}  recording (version={ver}, rev={rev}, segments={segs})")
+                elif reason:
+                    print(f"{unit_name}  {unit_state}  {state} ({reason})")
+                else:
+                    print(f"{unit_name}  {unit_state}  {state}")
+          - "{{ silvasonic_runtime_path }}"
+          - "{{ '5' if ((silvasonic_unactivated_sound_cards.stdout_lines | default([]) | length) > 0) else '0' }}"
+      register: silvasonic_recorder_summary
+      when: silvasonic_has_native_recorder | bool
+      changed_when: false
+      check_mode: false
+
+    - name: Show the native Recorders
+      ansible.builtin.debug:
+        msg: "{{ silvasonic_recorder_summary.stdout_lines }}"
+      when: silvasonic_has_native_recorder | bool
 
     # Read-only, from the headers of the segments written since the play
     # began. Audio lost in short segments is what the rollout cost the
