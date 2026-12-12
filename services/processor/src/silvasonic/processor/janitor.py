@@ -532,6 +532,8 @@ def _finished_segment_files(
     recordings_dir: Path,
     streams_of: dict[str, list[Path]],
     totals: list[int],
+    *,
+    on_progress: Callable[[], None] | None = None,
 ) -> Iterator[_SegmentFile]:
     """Yield every finished segment file, ``{workspace}/data/{stream}/*.{flac,wav}``.
 
@@ -539,8 +541,21 @@ def _finished_segment_files(
     directory that resolves outside ``recordings_dir`` (a symlink) is
     skipped once, as a whole; a file that is a symlink is skipped.  The
     stream directories found are recorded in ``streams_of`` per workspace,
-    and the bytes of all files found are added to ``totals[0]``.
+    and the bytes of all files found are added to ``totals[0]``.  When
+    ``on_progress`` is supplied, it is invoked periodically while the walk
+    advances so a slow cold-cache Panic walk keeps maintenance liveness green.
     """
+    last_progress = time.monotonic()
+
+    def _maybe_touch() -> None:
+        nonlocal last_progress
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if now - last_progress >= 0.1:
+            on_progress()
+            last_progress = now
+
     root = recordings_dir.resolve()
     try:
         with os.scandir(recordings_dir) as listing:
@@ -548,6 +563,7 @@ def _finished_segment_files(
     except OSError:
         return
     for workspace in workspaces:
+        _maybe_touch()
         try:
             with os.scandir(Path(workspace.path) / "data") as listing:
                 streams = [Path(entry.path) for entry in listing if entry.is_dir()]
@@ -567,6 +583,7 @@ def _finished_segment_files(
             streams_of.setdefault(workspace.name, []).append(stream_dir)
             with entries:
                 for entry in entries:
+                    _maybe_touch()
                     if entry.name.endswith(".flac"):
                         stem = entry.name[:-5]
                     elif entry.name.endswith(".wav"):
@@ -620,9 +637,14 @@ def _filesystem_fallback_sync(
     """The Panic filesystem fallback, blocking; see :func:`filesystem_fallback`."""
     streams_of: dict[str, list[Path]] = {}
     totals = [0]
+    walk_iter = (
+        _finished_segment_files(recordings_dir, streams_of, totals, on_progress=on_progress)
+        if on_progress is not None
+        else _finished_segment_files(recordings_dir, streams_of, totals)
+    )
     files = heapq.nsmallest(
         batch_size * FALLBACK_MAX_BATCHES * 2,
-        _finished_segment_files(recordings_dir, streams_of, totals),
+        walk_iter,
         key=lambda f: f.mtime,
     )
     if on_progress is not None:
@@ -719,7 +741,7 @@ async def filesystem_fallback(
         reason: Why the fallback runs, logged when nothing can be deleted.
         stop_below_percent: Disk usage to delete down to; ``None`` deletes one batch.
         time_budget_s: Longest the deleting may take after the first batch.
-        on_progress: Optional callback invoked after the walk and each batch.
+        on_progress: Optional callback invoked during the walk and after each batch.
     """
     return await asyncio.to_thread(
         _filesystem_fallback_sync,
