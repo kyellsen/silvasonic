@@ -1517,3 +1517,127 @@ class TestCrossRunGapEdgeCases:
         assert gap_events[0]["gap_s"] == pytest.approx(40.0)
         assert len(fl_events) == 1
         assert fl_events[0]["frames_lost_before"] == 512
+
+    async def test_unseen_synced_backfill_split_across_poll_cycles_emits_no_negative_gap(
+        self, tmp_path: Path
+    ) -> None:
+        """F2: Unseen synced backfill in cycle 2 before B resumes in cycle 3 emits no gap."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        state = indexer.IndexerState()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        session = AsyncMock()
+        session.execute.return_value = empty_res
+
+        # Cycle 1: E0 -> B0 (both clock-synced)
+        for stem, run_id, seq, started_at in [
+            ("2027-03-01T10-00-00Z_10s_eeee0000_00000000", "eeee0000", 0, "2027-03-01T10:00:00Z"),
+            ("2027-03-01T10-00-30Z_10s_bbbb2222_00000000", "bbbb2222", 0, "2027-03-01T10:00:30Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+        r1 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert [(g.prev_run_id, g.run_id) for g in r1.cross_run_gaps] == [("eeee0000", "bbbb2222")]
+
+        # Cycle 2: silva-rescue appends unseen earlier synced run A0, A1 while B is still recording
+        for stem, seq, started_at in [
+            ("2027-03-01T10-00-12Z_10s_aaaa1111_00000000", 0, "2027-03-01T10:00:12Z"),
+            ("2027-03-01T10-00-17Z_10s_aaaa1111_00000001", 1, "2027-03-01T10:00:17Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id="aaaa1111",
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=240000,
+                    include_processed=False,
+                ),
+            )
+        with structlog.testing.capture_logs() as logs2:
+            r2 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        # Cycle 3: active run B writes its next segment B1
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem="2027-03-01T10-00-40Z_10s_bbbb2222_00000001",
+                run_id="bbbb2222",
+                sequence=1,
+                started_at="2027-03-01T10:00:40Z",
+                raw_rate=48000,
+                raw_frames=480000,
+                include_processed=False,
+            ),
+        )
+        with structlog.testing.capture_logs() as logs3:
+            r3 = await indexer.index_recordings(session, tmp_path, state=state)
+
+        assert r2.cross_run_gaps == []
+        assert r3.cross_run_gaps == []
+        assert not any(evt.get("event") == "indexer.cross_run_gap" for evt in logs2 + logs3)
+
+    async def test_unseen_synced_backfill_followed_by_new_run_measures_from_active_run(
+        self, tmp_path: Path
+    ) -> None:
+        """F2: Rescue of unseen older synced run A between B and new run C emits only B -> C."""
+        ws = "mic-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-01-01.jsonl"
+        state = indexer.IndexerState()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        session = AsyncMock()
+        session.execute.return_value = empty_res
+
+        for stem, seq, started_at in [
+            ("2027-01-01T08-00-00Z_10s_bbbb2222_00000000", 0, "2027-01-01T08:00:00Z"),
+            ("2027-01-01T08-00-10Z_10s_bbbb2222_00000001", 1, "2027-01-01T08:00:10Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id="bbbb2222",
+                    sequence=seq,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+        r1 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert r1.cross_run_gaps == []
+
+        # Restart rescues older unseen synced run A (07:00), then new run C starts at 08:01:00
+        for stem, run_id, started_at in [
+            ("2027-01-01T07-00-00Z_10s_aaaa1111_00000000", "aaaa1111", "2027-01-01T07:00:00Z"),
+            ("2027-01-01T08-01-00Z_10s_cccc3333_00000000", "cccc3333", "2027-01-01T08:01:00Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=0,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+        r2 = await indexer.index_recordings(session, tmp_path, state=state)
+        assert [(g.prev_run_id, g.run_id) for g in r2.cross_run_gaps] == [("bbbb2222", "cccc3333")]
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(40.0)
