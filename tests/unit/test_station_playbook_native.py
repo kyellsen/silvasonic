@@ -580,6 +580,134 @@ class TestR2RolloutOrderAndLegacyContainerCleanup:
             is False
         )
 
+    def test_l6_native_cutover_fails_on_stop_error_old_controller_and_rechecks_right_before_start(
+        self, tmp_path: Path
+    ) -> None:
+        """L6: cut-over fails on stop error or live old Controller and rechecks right at start."""
+        tasks = _load_play()["tasks"]
+        _, stop_task = _find_top_task(
+            tasks, "Stop the running stack before the code under it changes"
+        )
+        # 1. Stop task must NOT unconditionally swallow failures on a native cut-over.
+        failed_when = stop_task.get("failed_when")
+        assert failed_when is not False, (
+            "Stop task must not swallow failure (failed_when: false) during a native cut-over"
+        )
+        stop_reg = stop_task.get("register")
+        assert isinstance(stop_reg, str) and stop_reg
+        assert (
+            _eval_expr(
+                str(failed_when),
+                silvasonic_has_native_recorder=True,
+                silvasonic_legacy_recorders_before_stop={
+                    "stdout_lines": [f"cid1\tsilvasonic-recorder-{_INVENTED_ID_1}"]
+                },
+                **{stop_reg: {"rc": 1}},
+            )
+            is True
+        )
+        assert (
+            _eval_expr(
+                str(failed_when),
+                silvasonic_has_native_recorder=True,
+                silvasonic_legacy_recorders_before_stop={"stdout_lines": []},
+                **{stop_reg: {"rc": 1}},
+            )
+            is False
+        )
+        assert (
+            _eval_expr(
+                str(failed_when),
+                silvasonic_has_native_recorder=False,
+                silvasonic_legacy_recorders_before_stop={"stdout_lines": []},
+                **{stop_reg: {"rc": 1}},
+            )
+            is False
+        )
+
+        # 2. An old Controller container still running after stop is detected and refused.
+        old_ctrl_task = _find_leaf_task(
+            tasks, "Check whether an old Controller container is still running after stack stop"
+        )
+        refuse_ctrl_task = _find_leaf_task(
+            tasks, "Refuse to continue while an old Controller container is still running"
+        )
+        assert refuse_ctrl_task["ansible.builtin.assert"]["that"]
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        _write_fake_tool(
+            fake_bin,
+            "podman",
+            "#!/bin/sh\n"
+            'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then\n'
+            "  echo 'sha256:newcontroller'\n"
+            "  exit 0\n"
+            "fi\n"
+            "printf 'aaaa1111aaaa\\tsilvasonic-controller\\tsha256:oldcontroller\\tcontroller\\n'\n"
+            "printf 'bbbb2222bbbb\\tsilvasonic-api\\tsha256:oldapi\\tapi\\n'\n",
+        )
+        env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+        ctrl_script = _render_podman_format_in_script(
+            old_ctrl_task["ansible.builtin.command"]["argv"][2]
+        )
+        ctrl_proc = subprocess.run(
+            [sys.executable, "-c", ctrl_script, "silvasonic", _COMMIT_A],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert ctrl_proc.stdout.splitlines() == ["silvasonic-controller (aaaa1111aaaa)"]
+
+        # Controller already on the target commit image is NOT flagged (second play).
+        _write_fake_tool(
+            fake_bin,
+            "podman",
+            "#!/bin/sh\n"
+            'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then\n'
+            "  echo 'sha256:newcontroller'\n"
+            "  exit 0\n"
+            "fi\n"
+            "printf 'aaaa1111aaaa\\tsilvasonic-controller\\t"
+            "sha256:newcontroller\\tcontroller\\n'\n",
+        )
+        ctrl_clean = subprocess.run(
+            [sys.executable, "-c", ctrl_script, "silvasonic", _COMMIT_A],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert ctrl_clean.stdout.splitlines() == []
+
+        # 3. A final legacy Recorder zero-survivor check runs directly before Start the stack.
+        setup_idx, _ = _find_top_task(tasks, "Run the repository's setup")
+        recheck_idx, recheck_block = _find_top_task(
+            tasks,
+            "Verify no legacy FFmpeg Recorder container survives immediately before starting "
+            "the stack",
+        )
+        start_idx, _ = _find_top_task(tasks, "Start the stack")
+        assert setup_idx < recheck_idx == start_idx - 1
+        assert recheck_block.get("when") == "silvasonic_has_native_recorder | bool"
+        recheck_assert = _find_leaf_task(
+            [recheck_block],
+            "Refuse to start the stack if a legacy Recorder container reappeared",
+        )
+        that_pre_start = recheck_assert["ansible.builtin.assert"]["that"][0]
+        assert (
+            _eval_expr(that_pre_start, silvasonic_legacy_recorders_pre_start={"stdout_lines": []})
+            is True
+        )
+        assert (
+            _eval_expr(
+                that_pre_start,
+                silvasonic_legacy_recorders_pre_start={"stdout_lines": ["silvasonic-recorder (1)"]},
+            )
+            is False
+        )
+
 
 @pytest.mark.unit
 class TestR3SingleRuntimeDirectoryAndWorkspaceParity:
