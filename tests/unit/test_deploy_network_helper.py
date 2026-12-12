@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from silvasonic.api.settings import ApiSettings
+from silvasonic.core.schemas import network
 from silvasonic.network_helper.server import (
     SocketParentError,
     UnixSocketServer,
@@ -254,6 +255,7 @@ class TestNetworkHelperSystemdUnit:
         assert "RuntimeDirectory" not in service
         assert "RuntimeDirectoryMode" not in service
         assert "RuntimeDirectoryPreserve" not in service
+        assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == str(network.DEFAULT_SOCKET)
         assert (
             env["SILVASONIC_NETWORK_HELPER_SOCKET"]
             == "/run/silvasonic-network-helper/network-helper.sock"
@@ -263,7 +265,7 @@ class TestNetworkHelperSystemdUnit:
     def test_l4_api_container_socket_path_matches_network_helper_unit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """L4: compose.yml wires the API container to the exact socket path the unit binds."""
+        """L4/D1: compose.yml wires the API container to the exact socket path and core default."""
         unit_env = _unit_env(_parse_systemd_unit(_UNIT_PATH))
         unit_socket = unit_env["SILVASONIC_NETWORK_HELPER_SOCKET"]
 
@@ -271,8 +273,10 @@ class TestNetworkHelperSystemdUnit:
         api_service = compose_doc["services"]["api"]
         api_env = api_service.get("environment", {})
         assert isinstance(api_env, dict)
+        assert str(api_env["SILVASONIC_NETWORK_HELPER_SOCKET"]) == str(network.DEFAULT_SOCKET)
 
         monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_SOCKET", raising=False)
+        assert str(ApiSettings().NETWORK_HELPER_SOCKET) == str(network.DEFAULT_SOCKET)
         if "SILVASONIC_NETWORK_HELPER_SOCKET" in api_env:
             monkeypatch.setenv(
                 "SILVASONIC_NETWORK_HELPER_SOCKET",
