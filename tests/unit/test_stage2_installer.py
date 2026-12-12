@@ -559,6 +559,21 @@ if args and args[0] == "restart":
         state_file.write_text(json.dumps(state), encoding="utf-8")
     sys.exit(0)
 
+if args and args[0] == "start":
+    unit = args[-1]
+    units.setdefault(unit, {{}})["active"] = True
+    if unit == "silvasonic.target":
+        for svc in (
+            "silvasonic-controller.service",
+            "silvasonic-processor.service",
+            "silvasonic-api.service",
+            "silvasonic-birdnet.service",
+            "silvasonic-bats.service",
+        ):
+            units.setdefault(svc, {{}})["active"] = True
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
 if args and args[0] == "stop":
     for unit in args[1:]:
         if unit in units:
@@ -1332,6 +1347,205 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                 args and args[0] in ("start", "restart") and forbidden_unit in args
                 for args in sys_calls
             ), f"unexpected start/restart of {forbidden_unit} under --no-start-target: {sys_calls}"
+
+    def test_c3_f2_d2_interrupted_stage2_start_converges_on_rerun(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Chief F2/D2: kill between apply_host_files and restart -> rerun runs full restart."""
+        inst = _load_module("silvasonic_install_c3_d2a", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, rel_id = _build_stage2_tarball(tmp_path, stage=2)
+
+        def _simulate_kill(*args: Any, **kwargs: Any) -> Any:
+            raise SystemExit(137)
+
+        monkeypatch.setattr(inst, "_restart_stage2_services", _simulate_kill)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        with pytest.raises(SystemExit) as exc_info:
+            inst.main(["--root", str(root), "install", "--skip-models", str(tb)])
+        assert exc_info.value.code == 137
+
+        state_file = root / "opt" / "silvasonic" / "managed-host-files.json"
+        state_before = json.loads(state_file.read_text(encoding="utf-8"))
+        assert state_before.get("stage2_start_pending") is True, state_before
+
+        # Plain re-run of the same current release converges services and clears marker.
+        log_file.write_text("", encoding="utf-8")
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 0, out
+        assert out["release_id"] == rel_id
+        assert out["changed"] is True, out
+        started = out.get("started_stage2_units", [])
+        assert "silvasonic-database-migrate.service" in started, out
+        assert "silvasonic.target" in started, out
+        assert "caddy.service" in started, out
+
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["enable", "silvasonic.target"] in sys_calls, sys_calls
+        assert ["restart", "silvasonic-database-migrate.service"] in sys_calls, sys_calls
+        assert ["restart", "silvasonic.target"] in sys_calls, sys_calls
+        assert ["restart", "caddy.service"] in sys_calls, sys_calls
+
+        state_after = json.loads(state_file.read_text(encoding="utf-8"))
+        assert state_after.get("stage2_start_pending") is False, state_after
+
+    def test_c3_f2_d2_d3_no_start_target_keeps_marker_and_plain_rerun_starts(
+        self, tmp_path: Path
+    ) -> None:
+        """Chief F2/D2/D3: --no-start-target neither enables nor starts and keeps marker set."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+        log_file.write_text("", encoding="utf-8")
+
+        c1, out1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--no-start-target", str(tb)],
+        )
+        assert c1 == 0, out1
+        calls1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["enable", "silvasonic.target"] not in calls1, calls1
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        assert (
+            json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is True
+        )
+
+        # Re-run with --no-start-target still starts/enables nothing and keeps marker set.
+        log_file.write_text("", encoding="utf-8")
+        c2, out2 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--no-start-target", str(tb)],
+        )
+        assert c2 == 0, out2
+        calls2 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not any(
+            a and a[0] in ("enable", "start", "restart") and "silvasonic.target" in a
+            for a in calls2
+        ), calls2
+        assert (
+            json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is True
+        )
+
+        # Plain re-run without --no-start-target enables, starts services, and clears marker.
+        log_file.write_text("", encoding="utf-8")
+        c3, out3 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert c3 == 0, out3
+        assert out3["changed"] is True, out3
+        assert "silvasonic.target" in out3.get("started_stage2_units", []), out3
+        calls3 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["enable", "silvasonic.target"] in calls3, calls3
+        assert ["restart", "silvasonic-database-migrate.service"] in calls3, calls3
+        assert ["restart", "silvasonic.target"] in calls3, calls3
+        assert ["restart", "caddy.service"] in calls3, calls3
+        assert (
+            json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is False
+        )
+
+    def test_c3_f2_d2_clear_marker_with_inactive_target_starts_and_enables_target(
+        self, tmp_path: Path
+    ) -> None:
+        """Chief F2/D2/D3: clear marker + inactive target -> rerun enables & starts target."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, sys_state = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        tb, _ = _build_stage2_tarball(tmp_path, stage=2)
+
+        assert (
+            _run_installer(bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)])[0]
+            == 0
+        )
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        assert (
+            json.loads(state_path.read_text(encoding="utf-8")).get("stage2_start_pending") is False
+        )
+
+        # Simulate silvasonic.target stopped while marker is clear.
+        st = json.loads(sys_state.read_text(encoding="utf-8"))
+        st["units"]["silvasonic.target"]["active"] = False
+        sys_state.write_text(json.dumps(st), encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+
+        c2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert c2 == 0, out2
+        assert out2["changed"] is True, out2
+        assert out2.get("started_stage2_units") == ["silvasonic.target"], out2
+        calls2 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["enable", "silvasonic.target"] in calls2, calls2
+        assert ["start", "silvasonic.target"] in calls2, calls2
+
+        # Third run with target now active and marker clear reports changed=False.
+        log_file.write_text("", encoding="utf-8")
+        c3, out3 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert c3 == 0, out3
+        assert out3["changed"] is False, out3
+
+    def test_c3_d3_stage2_enables_disables_target_and_stage1_keeps_exact_state_keys(
+        self, tmp_path: Path
+    ) -> None:
+        """Chief D2/D3: Stage 1 never writes stage2_start_pending or calls enable/disable."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_s1a, _ = _build_stage2_tarball(tmp_path, version="0.12.0", commit="1" * 40, stage=1)
+        tb_s1b, _ = _build_stage2_tarball(tmp_path, version="0.12.1", commit="2" * 40, stage=1)
+        tb_s2, _ = _build_stage2_tarball(tmp_path, version="0.14.0", commit="3" * 40, stage=2)
+
+        log_file.write_text("", encoding="utf-8")
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1a)])[0] == 0
+        state_path = root / "opt" / "silvasonic" / "managed-host-files.json"
+        s1_state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert list(s1_state.keys()) == ["release", "files", "reloads_pending"], s1_state
+        calls_s1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not any(a and a[0] in ("enable", "disable") for a in calls_s1), calls_s1
+
+        # Stage 1 -> Stage 1 upgrade + rollback: still never enable/disable or write marker.
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1b)])[0] == 0
+        log_file.write_text("", encoding="utf-8")
+        assert _run_installer(bin_dir, ["--root", str(root), "rollback"])[0] == 0
+        calls_rb1 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not any(a and a[0] in ("enable", "disable") for a in calls_rb1), calls_rb1
+        assert list(json.loads(state_path.read_text(encoding="utf-8")).keys()) == [
+            "release",
+            "files",
+            "reloads_pending",
+        ]
+
+        # Stage 1 -> Stage 2 enables silvasonic.target; rollback to Stage 1 disables it.
+        log_file.write_text("", encoding="utf-8")
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_s2),
+                ],
+            )[0]
+            == 0
+        )
+        calls_s2 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["enable", "silvasonic.target"] in calls_s2, calls_s2
+
+        log_file.write_text("", encoding="utf-8")
+        assert _run_installer(bin_dir, ["--root", str(root), "rollback"])[0] == 0
+        calls_rb2 = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["disable", "silvasonic.target"] in calls_rb2, calls_rb2
+        assert "stage2_start_pending" not in json.loads(state_path.read_text(encoding="utf-8"))
 
     def test_stage2_dry_run_leaves_tree_hash_completely_unchanged(self, tmp_path: Path) -> None:
         """R2(g): --dry-run on Stage 2 install writes zero bytes under --root."""
