@@ -960,14 +960,6 @@ class TestStationUserRenderingViaInstaller:
                     f"{unit_name}: Group=root must stay root"
                 )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Addendum #3: Stage 1 deploy/native/install.py does not yet substitute "
-            "user/group positions in Stage 2 units (16 positions across 8 services); "
-            "tracked for s2-11 (install.py is not ours in s2-3)"
-        ),
-    )
     def test_addendum3_installer_substitutes_every_stage2_unit_user_and_group_position(
         self,
     ) -> None:
