@@ -1169,3 +1169,506 @@ class TestCloudSyncFallbackLog:
             c for c in mock_log.info.call_args_list if c.args[0] == "janitor.cycle_complete"
         ]
         assert [c.kwargs["cloud_sync_fallback"] for c in completes] == [True, True, False]
+
+
+# ---------------------------------------------------------------------------
+# Closed-day segment journal pruning (Ruling E-3, ADR-0042 §2.10)
+# ---------------------------------------------------------------------------
+
+
+def _journal_line(
+    stem: str,
+    *,
+    started_at: str = "2026-12-01T06:30:00Z",
+    run_id: str = "1a2b3c4d",
+    sequence: int = 0,
+    include_processed: bool = True,
+    v: int = 1,
+) -> str:
+    import json
+
+    files: dict[str, Any] = {
+        "raw": {
+            "name": f"{stem}.flac",
+            "sample_rate_hz": 384000,
+            "channels": 1,
+            "frames": 3840000,
+            "size_bytes": 3921024,
+            "sha256": "0123456789abcdef" * 4,
+        }
+    }
+    if include_processed:
+        files["processed"] = {
+            "name": f"{stem}.flac",
+            "sample_rate_hz": 48000,
+            "channels": 1,
+            "frames": 480000,
+            "size_bytes": 412000,
+            "sha256": "fedcba9876543210" * 4,
+        }
+    payload = {
+        "v": v,
+        "segment": stem,
+        "run_id": run_id,
+        "sequence": sequence,
+        "started_at": started_at,
+        "clock_synced": True,
+        "frames_lost_before": 0,
+        "files": files,
+    }
+    return json.dumps(payload, separators=(",", ":")) + "\n"
+
+
+def _db_session_returning(rows: list[tuple[str, Any]]) -> AsyncMock:
+    session = AsyncMock()
+    res = MagicMock()
+    res.all.return_value = rows
+    session.execute.return_value = res
+    return session
+
+
+class TestClosedJournalPruning:
+    """R2 / E-3: Closed-day journal pruning with one dedicated test per refusal."""
+
+    NOW = None  # resolved per test via datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+
+    @staticmethod
+    def _now() -> Any:
+        from datetime import UTC, datetime
+
+        return datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+
+    async def test_prunes_closed_journal_older_than_7_days_when_indexed_and_deleted(
+        self, tmp_path: Path
+    ) -> None:
+        """Eligible journal strictly before today - 7 days with all segments deleted is pruned."""
+        from datetime import UTC, datetime
+
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        stem = "2026-12-04T06-30-00Z_10s_1a2b3c4d_00000000"
+        jpath = tmp_path / ws / "journal" / "segments-2026-12-04.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(_journal_line(stem, started_at="2026-12-04T06:30:00Z"), encoding="utf-8")
+
+        raw_rel = f"{ws}/data/raw/{stem}.flac"
+        session = _db_session_returning([(raw_rel, datetime(2026, 12, 6, 0, 0, tzinfo=UTC))])
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 1
+        assert result.pruned_files == [f"{ws}/journal/segments-2026-12-04.jsonl"]
+        assert not jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_pruned" for evt in logs)
+
+    async def test_refuses_journal_within_7_day_buffer(self, tmp_path: Path) -> None:
+        """Past-day journal 6 days old (inside 7-day buffer) is kept without querying DB."""
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-06.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line(
+                "2026-12-06T06-30-00Z_10s_1a2b3c4d_00000000",
+                started_at="2026-12-06T06:30:00Z",
+            ),
+            encoding="utf-8",
+        )
+        session = AsyncMock()
+        result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_within_buffer == 1
+        assert jpath.exists()
+        session.execute.assert_not_awaited()
+
+    async def test_refuses_journal_at_exact_7_day_boundary(self, tmp_path: Path) -> None:
+        """Exact today - 7 days date is still inside the buffer (cutoff is strictly before)."""
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-05.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line(
+                "2026-12-05T06-30-00Z_10s_1a2b3c4d_00000000",
+                started_at="2026-12-05T06:30:00Z",
+            ),
+            encoding="utf-8",
+        )
+        session = AsyncMock()
+        result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_within_buffer == 1
+        assert jpath.exists()
+        session.execute.assert_not_awaited()
+
+    async def test_refuses_todays_utc_journal(self, tmp_path: Path) -> None:
+        """Today's UTC journal is never pruned."""
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-12.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line(
+                "2026-12-12T06-30-00Z_10s_1a2b3c4d_00000000",
+                started_at="2026-12-12T06:30:00Z",
+            ),
+            encoding="utf-8",
+        )
+        session = AsyncMock()
+        result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_within_buffer == 1
+        assert jpath.exists()
+
+    async def test_refuses_future_dated_journal(self, tmp_path: Path) -> None:
+        """A future-dated journal (clock skew) is never pruned."""
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-13.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line(
+                "2026-12-13T06-30-00Z_10s_1a2b3c4d_00000000",
+                started_at="2026-12-13T06:30:00Z",
+            ),
+            encoding="utf-8",
+        )
+        session = AsyncMock()
+        result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_within_buffer == 1
+        assert jpath.exists()
+
+    async def test_refuses_journal_when_raw_audio_still_on_disk(self, tmp_path: Path) -> None:
+        """Journal referencing a raw audio file still on disk is kept and audio untouched."""
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        stem = "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        jpath = tmp_path / ws / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(_journal_line(stem, include_processed=False), encoding="utf-8")
+        raw_audio = tmp_path / ws / "data" / "raw" / f"{stem}.flac"
+        raw_audio.parent.mkdir(parents=True)
+        raw_audio.write_bytes(b"audio-bytes")
+
+        session = AsyncMock()
+        result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_audio_on_disk == 1
+        assert jpath.exists()
+        assert raw_audio.exists()  # Never deletes audio!
+
+    async def test_refuses_journal_when_processed_audio_still_on_disk(self, tmp_path: Path) -> None:
+        """Journal referencing a processed audio file still on disk is kept and audio untouched."""
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        stem = "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        jpath = tmp_path / ws / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(_journal_line(stem, include_processed=True), encoding="utf-8")
+        proc_audio = tmp_path / ws / "data" / "processed" / f"{stem}.flac"
+        proc_audio.parent.mkdir(parents=True)
+        proc_audio.write_bytes(b"processed-audio-bytes")
+
+        session = AsyncMock()
+        result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_audio_on_disk == 1
+        assert jpath.exists()
+        assert proc_audio.exists()  # Never deletes audio!
+
+    async def test_refuses_journal_when_any_segment_unindexed(self, tmp_path: Path) -> None:
+        """Journal with an unindexed segment (absent from recordings) is never pruned."""
+        from datetime import UTC, datetime
+
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        stem1 = "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        stem2 = "2026-12-01T06-30-10Z_10s_1a2b3c4d_00000001"
+        jpath = tmp_path / ws / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line(stem1, sequence=0, started_at="2026-12-01T06:30:00Z")
+            + _journal_line(stem2, sequence=1, started_at="2026-12-01T06:30:10Z"),
+            encoding="utf-8",
+        )
+        # Only stem1 exists in DB; stem2 is unindexed
+        session = _db_session_returning(
+            [(f"{ws}/data/raw/{stem1}.flac", datetime(2026, 12, 3, tzinfo=UTC))]
+        )
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_unindexed == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_kept_unindexed" for evt in logs)
+
+    async def test_refuses_journal_when_segment_indexed_but_not_deleted(
+        self, tmp_path: Path
+    ) -> None:
+        """Journal whose recording still has deleted_at IS NULL is kept until reconciled."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        stem = "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        jpath = tmp_path / ws / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(_journal_line(stem), encoding="utf-8")
+        session = _db_session_returning([(f"{ws}/data/raw/{stem}.flac", None)])
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.kept_not_deleted == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_kept_not_deleted" for evt in logs)
+
+    async def test_refuses_unreadable_invalid_utf8_journal(self, tmp_path: Path) -> None:
+        """Unreadable (invalid UTF-8) journal is left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_bytes(b"\xff\xfe\x00invalid\n")
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_unreadable == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_unreadable" for evt in logs)
+
+    async def test_refuses_unreadable_oserror_journal(self, tmp_path: Path) -> None:
+        """Journal raising OSError on read is left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"), encoding="utf-8"
+        )
+        session = AsyncMock()
+
+        with (
+            structlog.testing.capture_logs() as logs,
+            patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),
+        ):
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_unreadable == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_unreadable" for evt in logs)
+
+    async def test_refuses_corrupt_json_journal(self, tmp_path: Path) -> None:
+        """Journal with malformed JSON is left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text("{corrupt json\n", encoding="utf-8")
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_unreadable == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_unreadable" for evt in logs)
+
+    async def test_refuses_higher_major_version_journal(self, tmp_path: Path) -> None:
+        """Journal containing a v > 1 line is left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000", v=2), encoding="utf-8"
+        )
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_unreadable == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_unsupported_version" for evt in logs)
+
+    async def test_refuses_truncated_journal_missing_trailing_newline(self, tmp_path: Path) -> None:
+        """Truncated journal without trailing newline is left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(
+            _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000").rstrip("\n"),
+            encoding="utf-8",
+        )
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_truncated == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_truncated" for evt in logs)
+
+    async def test_refuses_empty_zero_byte_journal(self, tmp_path: Path) -> None:
+        """Zero-byte journal file is treated as truncated/empty, left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jpath = tmp_path / "mic-01" / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_bytes(b"")
+        session = AsyncMock()
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_truncated == 1
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_truncated" for evt in logs)
+
+    async def test_refuses_foreign_files_in_journal_dir(self, tmp_path: Path) -> None:
+        """Foreign filenames and invalid calendar dates in journal/ are left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jdir = tmp_path / "mic-01" / "journal"
+        jdir.mkdir(parents=True)
+        foreign_files = [
+            jdir / "notes.txt",
+            jdir / "segments-2026-12-01.jsonl.bak",
+            jdir / "segments-2026-02-30.jsonl",
+        ]
+        for f in foreign_files:
+            f.write_text("keep me\n", encoding="utf-8")
+
+        session = AsyncMock()
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_foreign == len(foreign_files)
+        for f in foreign_files:
+            assert f.exists()
+        assert sum(1 for evt in logs if evt.get("event") == "janitor.journal_foreign_file") == len(
+            foreign_files
+        )
+
+    async def test_refuses_subdirectory_and_symlink_in_journal_dir(self, tmp_path: Path) -> None:
+        """Subdirectories and symlinks in journal/ are left alone and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        jdir = tmp_path / "mic-01" / "journal"
+        jdir.mkdir(parents=True)
+        subdir = jdir / "segments-2026-12-01.jsonl"
+        subdir.mkdir()
+        target = tmp_path / "outside.jsonl"
+        target.write_text("do not delete\n", encoding="utf-8")
+        symlink = jdir / "segments-2026-12-02.jsonl"
+        symlink.symlink_to(target)
+
+        session = AsyncMock()
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_foreign == 2
+        assert subdir.is_dir()
+        assert symlink.is_symlink()
+        assert target.exists()
+        assert sum(1 for evt in logs if evt.get("event") == "janitor.journal_foreign_file") == 2
+
+    async def test_refuses_symlinked_journal_directory_outside_workspace(
+        self, tmp_path: Path
+    ) -> None:
+        """A journal/ symlink escaping recordings_dir is skipped and logged."""
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        recordings_dir = tmp_path / "recorder"
+        outside = tmp_path / "outside"
+        outside.mkdir(parents=True)
+        outside_journal = outside / "segments-2026-12-01.jsonl"
+        outside_journal.write_text(
+            _journal_line("2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"), encoding="utf-8"
+        )
+        ws_dir = recordings_dir / "mic-01"
+        ws_dir.mkdir(parents=True)
+        (ws_dir / "journal").symlink_to(outside)
+
+        session = AsyncMock()
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, recordings_dir, now=self._now())
+
+        assert result.pruned == 0
+        assert result.skipped_foreign == 1
+        assert outside_journal.exists()
+        assert any(evt.get("event") == "janitor.journal_outside_workspace" for evt in logs)
+
+    async def test_refuses_journal_modified_concurrently_before_unlink(
+        self, tmp_path: Path
+    ) -> None:
+        """TOCTOU guard: a journal appended between read and unlink is skipped."""
+        from datetime import UTC, datetime
+
+        import structlog.testing
+        from silvasonic.processor.janitor import prune_closed_journals
+
+        ws = "mic-01"
+        stem1 = "2026-12-01T06-30-00Z_10s_1a2b3c4d_00000000"
+        stem2 = "2026-12-01T06-30-10Z_10s_1a2b3c4d_00000001"
+        jpath = tmp_path / ws / "journal" / "segments-2026-12-01.jsonl"
+        jpath.parent.mkdir(parents=True)
+        jpath.write_text(_journal_line(stem1, sequence=0), encoding="utf-8")
+
+        raw_rel = f"{ws}/data/raw/{stem1}.flac"
+        session = AsyncMock()
+
+        async def _execute_and_mutate(*_args: Any, **_kwargs: Any) -> MagicMock:
+            # Simulate Recorder rescue appending a new line while DB query runs
+            with jpath.open("a", encoding="utf-8") as fh:
+                fh.write(_journal_line(stem2, sequence=1, started_at="2026-12-01T06:30:10Z"))
+            res = MagicMock()
+            res.all.return_value = [(raw_rel, datetime(2026, 12, 3, tzinfo=UTC))]
+            return res
+
+        session.execute.side_effect = _execute_and_mutate
+
+        with structlog.testing.capture_logs() as logs:
+            result = await prune_closed_journals(session, tmp_path, now=self._now())
+
+        assert result.pruned == 0
+        assert jpath.exists()
+        assert any(evt.get("event") == "janitor.journal_modified_during_prune" for evt in logs)
