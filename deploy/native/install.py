@@ -4025,6 +4025,7 @@ def _execute_rollback(
         raise InstallerError(EXIT_PRECONDITION, f"previous release directory missing: {prev_dir}")
 
     cur_id = _read_symlink_release(root, _CURRENT_REL)
+    cur_is_stage2 = cur_id is not None and is_stage2_release_dir(root / _RELEASES_REL / cur_id)
     prev_is_stage2 = is_stage2_release_dir(prev_dir)
     prev_manifest = _read_release_manifest_dict(prev_dir)
     prev_files_rb, _, _, preserved_rb = _load_managed_host_state(root)
@@ -4033,8 +4034,9 @@ def _execute_rollback(
 
     # When rolling back from Stage 2 to Stage 1, stop silvasonic.target and disable ONLY
     # obsolete installer-owned Stage 2 unit files (never pre-existing preserved units, H1/B7).
+    # Stage 1 -> Stage 1 rollbacks skip this completely so F2 behaviour stays unchanged (M2).
     target_stopped = False
-    if not prev_is_stage2 and previous_managed:
+    if not prev_is_stage2 and (cur_is_stage2 or managed_has_target):
         prev_desired_keys = set(_desired_host_files(prev_dir, env, owner, stage2=False))
         obsolete_managed = sorted(previous_managed - prev_desired_keys)
         if "etc/systemd/system/silvasonic.target" in obsolete_managed:
@@ -4075,19 +4077,29 @@ def _execute_rollback(
         changes_out=rb_apply_changes,
     )
 
-    db_rollback = _maybe_rollback_database(
-        root,
-        env,
-        owner,
-        cur_id=cur_id,
-        prev_id=prev_id,
-        prev_manifest=prev_manifest,
-        target_already_stopped=target_stopped,
-        managed_has_target=managed_has_target or prev_is_stage2,
-        dry_run=dry_run,
-        actions=actions,
-        migration_record=migration_record,
+    needs_db_check = (
+        cur_is_stage2
+        or prev_is_stage2
+        or managed_has_target
+        or migration_record is not None
+        or _load_last_migration_record(root) is not None
     )
+    if needs_db_check:
+        db_rollback = _maybe_rollback_database(
+            root,
+            env,
+            owner,
+            cur_id=cur_id,
+            prev_id=prev_id,
+            prev_manifest=prev_manifest,
+            target_already_stopped=target_stopped,
+            managed_has_target=managed_has_target or prev_is_stage2,
+            dry_run=dry_run,
+            actions=actions,
+            migration_record=migration_record,
+        )
+    else:
+        db_rollback = {"performed": False}
     db_changed = bool(db_rollback.get("performed", False))
 
     if prev_is_stage2 and (symlink_changed or host_changed or db_changed):
