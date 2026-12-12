@@ -981,8 +981,27 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
         )
         raw_script = check_task["ansible.builtin.command"]["argv"][2]
 
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        unit_name = f"silvasonic-recorder@{_INVENTED_ID_1}.service"
+        _write_fake_tool(
+            fake_bin,
+            "systemctl",
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  daemon-reload) exit 0 ;;\n"
+            f"  list-units) echo '{unit_name} loaded active running R1' ; exit 0 ;;\n"
+            '  show) echo "4242" ; exit 0 ;;\n'
+            '  is-active) echo "active" ; exit 0 ;;\n'
+            "  *) exit 0 ;;\n"
+            "esac\n",
+        )
+        _write_fake_tool(fake_bin, "udevadm", "#!/bin/sh\nexit 0\n")
+        _write_fake_tool(fake_bin, "systemd-tmpfiles", "#!/bin/sh\nexit 0\n")
+        run_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
         def _run_on_root(root: Path, release_id: str = _RELEASE_A) -> dict[str, Any]:
-            # Scope absolute paths in the playbook's inline check script under `root`.
+            # Support both pre-L1 hardcoded paths and post-L1 root arg.
             scoped = (
                 raw_script.replace(
                     'pathlib.Path("/etc/silvasonic/station.env")',
@@ -1006,6 +1025,11 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
                 )
                 .replace('"/usr/bin/python3"', repr(sys.executable))
             )
+            if '"--root"' not in scoped:
+                scoped = scoped.replace(
+                    'str(installer), "status"',
+                    f'str(installer), "--root", {str(root)!r}, "status"',
+                )
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -1016,9 +1040,11 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
                     "aarch64",
                     "/home/station/silvasonic-data",
                     "/run/silvasonic",
+                    str(root),
                 ],
                 capture_output=True,
                 text=True,
+                env=run_env,
                 check=True,
             )
             return json.loads(proc.stdout)
@@ -1041,8 +1067,10 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
         assert res2["env_mismatch"] is not None
         assert "disagrees" in res2["env_mismatch"]
 
-        # 3. Fully converged station vs upgrade vs lagging Recorder vs reloads_pending.
+        # 3. Build a real converged station root using real deploy/native/** + install.py.
         root3 = tmp_path / "converged"
+        data_root_dir = root3 / "home/station/silvasonic-data"
+        (data_root_dir / "recorder").mkdir(parents=True)
         (root3 / "etc/silvasonic").mkdir(parents=True)
         (root3 / "etc/silvasonic/station.env").write_text(
             "SILVASONIC_DATA_ROOT=/home/station/silvasonic-data\n"
@@ -1050,72 +1078,93 @@ class TestR5SecondPlayIdempotencyAndUpgrade:
             encoding="utf-8",
         )
         rel_dir = root3 / "opt/silvasonic/releases" / _RELEASE_A
-        (rel_dir / "deploy/native").mkdir(parents=True)
+        for subdir in ("systemd", "udev", "tmpfiles"):
+            src_sub = _ROOT / "deploy/native" / subdir
+            dst_sub = rel_dir / "deploy/native" / subdir
+            dst_sub.mkdir(parents=True)
+            for item in src_sub.iterdir():
+                if item.is_file():
+                    (dst_sub / item.name).write_bytes(item.read_bytes())
+        (rel_dir / "deploy/native/install.py").write_bytes(
+            (_ROOT / "deploy/native/install.py").read_bytes()
+        )
+        (rel_dir / "bin").mkdir(parents=True)
+        (rel_dir / "bin/silvasonic-recorder").write_text("#!/bin/sh\n", encoding="utf-8")
         (rel_dir / "manifest.json").write_text(
             json.dumps({"commit": _COMMIT_A, "target_arch": "aarch64"}), encoding="utf-8"
         )
         (root3 / "opt/silvasonic/current").symlink_to(f"releases/{_RELEASE_A}")
-        managed_unit = root3 / "etc/systemd/system/silvasonic-recorder@.service"
-        managed_unit.parent.mkdir(parents=True)
-        managed_unit.write_text("[Unit]\n", encoding="utf-8")
-        managed_state = root3 / "opt/silvasonic/managed-host-files.json"
-        managed_state.write_text(
-            json.dumps(
-                {
-                    "release": _RELEASE_A,
-                    "files": ["etc/systemd/system/silvasonic-recorder@.service"],
-                    "reloads_pending": False,
-                }
-            ),
-            encoding="utf-8",
-        )
-        fake_status_payload = {
-            "ok": True,
-            "current": _RELEASE_A,
-            "active_recorders": [
-                {
-                    "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
-                    "release": _RELEASE_A,
-                    "status_version": _RELEASE_A,
-                    "state": "recording",
-                    "status_error": None,
-                }
-            ],
+
+        # Populate managed host files via real install.py::apply_host_files.
+        station_env = native_install.read_station_env(root3)
+        owner = native_install.resolve_data_root_owner(root3, station_env.data_root)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = run_env["PATH"]
+        try:
+            native_install.apply_host_files(root3, station_env, owner, dry_run=False)
+        finally:
+            os.environ["PATH"] = old_path
+
+        # Fake running Recorder PID 4242 exe and fresh status.json under root3.
+        (root3 / "proc/4242").mkdir(parents=True)
+        exe_link = root3 / "proc/4242/exe"
+        exe_link.symlink_to(f"/opt/silvasonic/releases/{_RELEASE_A}/bin/silvasonic-recorder")
+        rt_inst = root3 / "run/silvasonic" / _INVENTED_ID_1
+        rt_inst.mkdir(parents=True)
+        status_file = rt_inst / "status.json"
+        status_doc = {
+            "contract_version": 1,
+            "service": "recorder",
+            "instance_id": _INVENTED_ID_1,
+            "version": _RELEASE_A,
+            "timestamp": 1798785000.0,
+            "interval_s": 10.0,
+            "recorder": {"state": "recording"},
         }
-        status_json_path = tmp_path / "status_payload.json"
-        status_json_path.write_text(json.dumps(fake_status_payload), encoding="utf-8")
-        (rel_dir / "deploy/native/install.py").write_text(
-            f"import pathlib\nprint(pathlib.Path({str(status_json_path)!r}).read_text())\n",
-            encoding="utf-8",
-        )
+        status_file.write_text(json.dumps(status_doc), encoding="utf-8")
 
         # Converged -> True
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": True, "env_mismatch": None}
+
+        # L1: byte drift in a shipped unit file -> False (must NOT claim converged)
+        unit_file = root3 / "etc/systemd/system/silvasonic-recorder@.service"
+        orig_unit = unit_file.read_bytes()
+        unit_file.write_bytes(orig_unit + b"# bench drift\n")
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+        unit_file.write_bytes(orig_unit)
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": True, "env_mismatch": None}
+
+        # L1: byte drift in rendered /home drop-in -> False
+        dropin_file = (
+            root3 / "etc/systemd/system/silvasonic-recorder@.service.d/10-silvasonic-station.conf"
+        )
+        orig_dropin = dropin_file.read_bytes()
+        dropin_file.write_bytes(orig_dropin + b"# stale override\n")
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+        dropin_file.write_bytes(orig_dropin)
+
+        # L1: permission mode drift on managed udev rule -> False
+        udev_file = root3 / "etc/udev/rules.d/90-silvasonic-recorder.rules"
+        udev_file.chmod(0o600)
+        assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+        udev_file.chmod(0o644)
         assert _run_on_root(root3, _RELEASE_A) == {"converged": True, "env_mismatch": None}
 
         # Upgrade to a different release -> False (runs install.py)
         assert _run_on_root(root3, _RELEASE_B) == {"converged": False, "env_mismatch": None}
 
         # Active Recorder still running an older release -> False
-        lagging = {
-            **fake_status_payload,
-            "active_recorders": [
-                {**fake_status_payload["active_recorders"][0], "release": _RELEASE_B}
-            ],
-        }
-        status_json_path.write_text(json.dumps(lagging), encoding="utf-8")
+        exe_link.unlink()
+        exe_link.symlink_to(f"/opt/silvasonic/releases/{_RELEASE_B}/bin/silvasonic-recorder")
         assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
+        exe_link.unlink()
+        exe_link.symlink_to(f"/opt/silvasonic/releases/{_RELEASE_A}/bin/silvasonic-recorder")
 
         # reloads_pending=True -> False
-        status_json_path.write_text(json.dumps(fake_status_payload), encoding="utf-8")
+        managed_state = root3 / "opt/silvasonic/managed-host-files.json"
+        saved_managed = json.loads(managed_state.read_text(encoding="utf-8"))
         managed_state.write_text(
-            json.dumps(
-                {
-                    "release": _RELEASE_A,
-                    "files": ["etc/systemd/system/silvasonic-recorder@.service"],
-                    "reloads_pending": True,
-                }
-            ),
-            encoding="utf-8",
+            json.dumps({**saved_managed, "reloads_pending": True}), encoding="utf-8"
         )
         assert _run_on_root(root3, _RELEASE_A) == {"converged": False, "env_mismatch": None}
 
