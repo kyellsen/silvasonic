@@ -5,9 +5,6 @@ session-scoped fixtures available to every test in ``testpaths``
 (packages/*, services/*, tests/*) without explicit imports.
 """
 
-import os
-import shutil
-import subprocess
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,77 +14,6 @@ import pytest
 
 # Fails the integration test that leaves an aiosqlite connection open.
 pytest_plugins = ["silvasonic.test_utils.connection_leaks"]
-
-
-def _probe_ansible_playbook_header(config: pytest.Config) -> str:
-    """Return a single-line summary of the ``ansible-playbook`` engine on ``PATH``."""
-    binary = shutil.which("ansible-playbook")
-    if binary is None:
-        return "ansible-playbook: not on PATH"
-
-    tmp_factory = getattr(config, "_tmp_path_factory", None)
-    if tmp_factory is None:
-        return f"ansible-playbook: {binary} (no tmp_path_factory for version probe)"
-
-    work = Path(tmp_factory.mktemp("ansible-ver"))
-    home = work / "h"
-    local_tmp = work / "l"
-    remote_tmp = work / "r"
-    for directory in (home, local_tmp, remote_tmp):
-        directory.mkdir(parents=True, exist_ok=True)
-    cfg = work / "ansible.cfg"
-    cfg.write_text("[defaults]\n", encoding="utf-8")
-
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(home),
-        "LC_ALL": os.environ.get("LC_ALL") or os.environ.get("LANG") or "C.UTF-8",
-        "ANSIBLE_CONFIG": str(cfg),
-        "ANSIBLE_HOME": str(home),
-        "ANSIBLE_LOCAL_TEMP": str(local_tmp),
-        "ANSIBLE_REMOTE_TEMP": str(remote_tmp),
-    }
-    try:
-        proc = subprocess.run(
-            [binary, "--version"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"ansible-playbook: version probe failed ({exc})"
-
-    stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    stderr_lines = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
-    if proc.returncode != 0 or not stdout_lines:
-        detail = (
-            stderr_lines[-1]
-            if stderr_lines
-            else (stdout_lines[-1] if stdout_lines else "no output")
-        )
-        return f"ansible-playbook: version probe failed (exit {proc.returncode}: {detail})"
-
-    header = stdout_lines[0]
-    py_ver = next(
-        (
-            line.split("=", 1)[1].strip().split()[0]
-            for line in stdout_lines[1:]
-            if line.lower().startswith("python version") and "=" in line
-        ),
-        None,
-    )
-    if py_ver:
-        return f"ansible-playbook: {header} (Python {py_ver})"
-    return f"ansible-playbook: {header}"
-
-
-def pytest_report_header(config: pytest.Config) -> list[str]:
-    """Print the ``ansible-playbook`` engine version once in the test session header."""
-    if hasattr(config, "workerinput"):
-        return []
-    return [_probe_ansible_playbook_header(config)]
 
 
 def _delegate_container_fixture(name: str, *args: Any, **kwargs: Any) -> Iterator[Any]:

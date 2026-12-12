@@ -850,10 +850,10 @@ class TestHarnessPolicyAndScope:
         monkeypatch: pytest.MonkeyPatch,
         request: pytest.FixtureRequest,
     ) -> None:
-        import conftest
+        from tests.unit import conftest as unit_conftest
 
         monkeypatch.setattr(shutil, "which", lambda _cmd: None)
-        assert conftest._probe_ansible_playbook_header(request.config) == (
+        assert unit_conftest._probe_ansible_playbook_header(request.config) == (
             "ansible-playbook: not on PATH"
         )
 
@@ -865,11 +865,11 @@ class TestHarnessPolicyAndScope:
             "sys.exit(0)\n",
         )
         monkeypatch.setattr(shutil, "which", lambda _cmd: fake_bin)
-        assert conftest._probe_ansible_playbook_header(request.config) == (
+        assert unit_conftest._probe_ansible_playbook_header(request.config) == (
             "ansible-playbook: ansible-playbook [core 2.22.1-hdr] (Python 3.12.9)"
         )
         if not hasattr(request.config, "workerinput"):
-            assert conftest.pytest_report_header(request.config) == [
+            assert unit_conftest.pytest_report_header(request.config) == [
                 "ansible-playbook: ansible-playbook [core 2.22.1-hdr] (Python 3.12.9)"
             ]
 
