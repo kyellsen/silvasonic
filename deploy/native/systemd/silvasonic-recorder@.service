@@ -67,14 +67,16 @@ TimeoutStopSec=45s
 #   384 kHz, 1 ch, S24LE/S32LE (4 B/frame): 25 s ring = 36.6 MiB (60 s max = 87.9 MiB)
 #    48 kHz, 1 ch, S16LE (2 B/frame): 25 s ring =  2.3 MiB (60 s max =  5.5 MiB)
 #    48 kHz, 2 ch, S32LE (8 B/frame): 25 s ring =  9.2 MiB (60 s max = 22.0 MiB)
-#   Rust binary + ALSA/FLAC/soxr working set (~15-30 MiB) + ring + dirty page cache
-#   fits comfortably inside MemoryHigh=192M (soft throttle) and MemoryMax=256M
-#   (ADR-0020 hard ceiling), with MemoryLow=64M protecting the capture ring.
 OOMScoreAdjust=-999
 CPUWeight=1000
 IOWeight=1000
 Nice=-10
 MemoryLow=64M
+# MemoryHigh=192M (soft throttle) and MemoryMax=256M (hard ceiling) cover the
+# process working set (~15-30 MiB), the configured ring buffer, and dirty pages
+# of open segments awaiting sync, while MemoryLow=64M protects the capture ring.
+# Completed segments release their page cache via POSIX_FADV_DONTNEED after
+# fsync so inactive file cache no longer fills the unit's memory limit.
 MemoryHigh=192M
 MemoryMax=256M
 
