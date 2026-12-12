@@ -23,7 +23,6 @@ from unittest.mock import patch
 
 import pytest
 from silvasonic.controller.device_scanner import (
-    CardUnreadableError,
     DeviceInfo,
     DeviceScanner,
     UsbInfo,
@@ -42,6 +41,44 @@ def _load_vectors() -> dict[str, Any]:
     return json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
 
 
+def _build_sysfs_sound_tree(
+    base_dir: Path,
+    *,
+    card_index: int,
+    vendor_id: str | None,
+    product_id: str | None,
+    raw_serial: str | None,
+    bus_path: str | None,
+) -> Path:
+    """Create a synthetic sysfs tree from vector fields and return ``class/sound``."""
+    sound_class = base_dir / "class" / "sound"
+    sound_class.mkdir(parents=True, exist_ok=True)
+
+    if vendor_id is None and product_id is None and bus_path is None:
+        card_dir = base_dir / "devices" / "platform" / "soc" / "sound" / f"card{card_index}"
+        card_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        bus_dir_name = bus_path or "1-1"
+        usb_bus = base_dir / "bus" / "usb"
+        usb_bus.mkdir(parents=True, exist_ok=True)
+        usb_dev = base_dir / "devices" / "pci0000:00" / "usb1" / bus_dir_name
+        card_dir = usb_dev / f"{bus_dir_name}:1.0" / "sound" / f"card{card_index}"
+        card_dir.mkdir(parents=True, exist_ok=True)
+        subsys_link = usb_dev / "subsystem"
+        if not subsys_link.exists():
+            subsys_link.symlink_to(usb_bus)
+        (usb_dev / "uevent").write_text("DEVTYPE=usb_device\n", encoding="utf-8")
+        if vendor_id is not None:
+            (usb_dev / "idVendor").write_text(f"{vendor_id}\n", encoding="utf-8")
+        if product_id is not None:
+            (usb_dev / "idProduct").write_text(f"{product_id}\n", encoding="utf-8")
+        if raw_serial is not None:
+            (usb_dev / "serial").write_text(f"{raw_serial}\n", encoding="utf-8")
+
+    (sound_class / f"card{card_index}").symlink_to(card_dir)
+    return sound_class
+
+
 @pytest.mark.unit
 class TestDeviceIdentityContract:
     """Shared USB identity vectors bind Controller ``DeviceScanner`` and Rust ``udev-identify``."""
@@ -56,17 +93,43 @@ class TestDeviceIdentityContract:
         for idx, case in enumerate(doc["vectors"]):
             vendor = case["usb_vendor_id"]
             product = case["usb_product_id"]
-            serial = case["usb_serial"] or None
+            raw_serial = case["usb_serial"]
+            serial = raw_serial or None
             bus_path = case["usb_bus_path"]
-            cards_file = tmp_path / f"cards-{idx}"
+
+            info = DeviceInfo(
+                alsa_card_index=idx,
+                alsa_name="Synthetic",
+                alsa_device=f"hw:{idx},0",
+                usb_vendor_id=vendor,
+                usb_product_id=product,
+                usb_serial=serial,
+                usb_bus_path=bus_path,
+            )
+
+            case_root = tmp_path / f"vec-{idx}"
+            sys_sound = _build_sysfs_sound_tree(
+                case_root,
+                card_index=idx,
+                vendor_id=vendor,
+                product_id=product,
+                raw_serial=raw_serial,
+                bus_path=bus_path,
+            )
+            cards_file = case_root / "cards"
 
             if case["rejection_reason"] == "non_usb_card":
+                assert case["expected_accepted"] is False, case["name"]
+                assert case["expected_instance_id"] is None, case["name"]
+                assert not (vendor and product), case["name"]
+                assert bus_path is None, case["name"]
+                assert info.stable_device_id == f"alsa-card{idx}", case["name"]
+
                 cards_file.write_text(
                     f" {idx} [PlatformAudio   ]: HDA-Intel - Built-in Audio\n",
                     encoding="utf-8",
                 )
-                scanner = DeviceScanner(cards_path=cards_file)
-                result = scanner.scan()
+                result = DeviceScanner(cards_path=cards_file, sys_sound_path=sys_sound).scan()
                 assert result.devices == [], case["name"]
                 assert result.unknown_cards == [], case["name"]
                 assert result.refused_cards == [], case["name"]
@@ -76,32 +139,21 @@ class TestDeviceIdentityContract:
                 f" {idx} [SyntheticMic    ]: USB-Audio - Synthetic USB Mic\n",
                 encoding="utf-8",
             )
-            scanner = DeviceScanner(cards_path=cards_file)
+            scanner = DeviceScanner(cards_path=cards_file, sys_sound_path=sys_sound)
 
             if case["rejection_reason"] == "missing_usb_identity":
-                with patch(
-                    "silvasonic.controller.device_scanner._get_usb_info_for_card",
-                    side_effect=CardUnreadableError(f"card{idx}: missing USB ids"),
-                ):
-                    result = scanner.scan()
+                assert case["expected_accepted"] is False, case["name"]
+                assert case["expected_instance_id"] is None, case["name"]
+                assert not (vendor and product), case["name"]
+                assert info.stable_device_id == f"alsa-card{idx}", case["name"]
+
+                result = scanner.scan()
                 assert result.devices == [], case["name"]
                 assert result.unknown_cards == [idx], case["name"]
                 assert result.refused_cards == [], case["name"]
                 continue
 
-            usb = UsbInfo(
-                vendor_id=vendor,
-                product_id=product,
-                serial=serial,
-                bus_path=bus_path,
-            )
-            with (
-                patch(
-                    "silvasonic.controller.device_scanner._get_usb_info_for_card",
-                    return_value=usb,
-                ),
-                capture_logs() as logs,
-            ):
+            with capture_logs() as logs:
                 result = scanner.scan()
 
             if case["expected_accepted"]:
@@ -109,11 +161,13 @@ class TestDeviceIdentityContract:
                 assert len(result.devices) == 1, case["name"]
                 got = result.devices[0].stable_device_id
                 assert got == case["expected_instance_id"], case["name"]
+                assert got == info.stable_device_id, case["name"]
                 assert pattern.fullmatch(got) is not None, case["name"]
                 assert status_dir_name(got) == got, case["name"]
                 assert result.unknown_cards == [], case["name"]
                 assert result.refused_cards == [], case["name"]
             else:
+                assert vendor and product, case["name"]
                 assert case["expected_instance_id"] is None, case["name"]
                 assert result.devices == [], case["name"]
                 assert result.unknown_cards == [], (
@@ -132,15 +186,6 @@ class TestDeviceIdentityContract:
                     assert refusal_logs[0].get("reason") == "exceeds_max_length"
 
                 # Direct DeviceInfo candidate still fails pattern/status_dir_name.
-                info = DeviceInfo(
-                    alsa_card_index=idx,
-                    alsa_name="Synthetic",
-                    alsa_device=f"hw:{idx},0",
-                    usb_vendor_id=vendor,
-                    usb_product_id=product,
-                    usb_serial=serial,
-                    usb_bus_path=bus_path,
-                )
                 assert pattern.fullmatch(info.stable_device_id) is None, case["name"]
                 assert status_dir_name(info.stable_device_id) is None, case["name"]
 
