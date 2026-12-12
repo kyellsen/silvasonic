@@ -73,10 +73,11 @@ IOWeight=1000
 Nice=-10
 MemoryLow=64M
 # MemoryHigh=192M (soft throttle) and MemoryMax=256M (hard ceiling) cover the
-# process working set (~15-30 MiB), the configured ring buffer, and dirty pages
-# of open segments awaiting sync, while MemoryLow=64M protects the capture ring.
-# Completed segments release their page cache via POSIX_FADV_DONTNEED after
-# fsync so inactive file cache no longer fills the unit's memory limit.
+# process working set (~15-30 MiB), the configured ring buffer, pages of the
+# open segment (written, then read back for the hash), and closed segments
+# queued before their sync, while MemoryLow=64M protects the capture ring.
+# After each segment file's fsync succeeds, the Recorder advises the kernel
+# with POSIX_FADV_DONTNEED to drop that file's pages from the page cache.
 MemoryHigh=192M
 MemoryMax=256M
 
