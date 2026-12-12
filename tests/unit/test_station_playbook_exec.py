@@ -1291,7 +1291,7 @@ class TestStationPlaybookRealExecution:
                                     "card_number": 0,
                                     "device_id": _INVENTED_ID_1,
                                     "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
-                                    "triggered": False,
+                                    "triggered": True,
                                     "started_directly": False,
                                     "start_path": "already_active",
                                     "udev_wants": True,
@@ -1360,6 +1360,7 @@ class TestStationPlaybookRealExecution:
                         "silvasonic_stack_stop is skipped",
                         "silvasonic_recorder_proof_result.changed is false",
                         "silvasonic_recorder_proof_result.ok is true",
+                        "silvasonic_recorder_proof_result.cards[0].triggered is true",
                     ],
                     "fail_msg": "Second-run converged state verification failed",
                 },
@@ -1462,6 +1463,31 @@ class TestStationPlaybookRealExecution:
             [_build_real_task(indexed, _UDEV_ASSERT_TASK)],
         )
 
+        # 1c) D1: already-plugged card whose unit was stopped -> direct start with udev_wants=true
+        # must NOT refuse because systemd only acts on Wants= when the device unit first activates.
+        direct_with_want_play = _make_play(
+            "udev_assert_direct_with_want",
+            {
+                "silvasonic_has_native_recorder": True,
+                "silvasonic_recorder_proof_result": {
+                    "ok": True,
+                    "cards": [
+                        {
+                            "card": "card0",
+                            "device_id": _INVENTED_ID_1,
+                            "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                            "triggered": True,
+                            "started_directly": True,
+                            "start_path": "direct",
+                            "udev_wants": True,
+                            "udev_wants_error": None,
+                        }
+                    ],
+                },
+            },
+            [_build_real_task(indexed, _UDEV_ASSERT_TASK)],
+        )
+
         # 2) Wi-Fi off + local image source preflight good case (no set_fact).
         wifi_off_play = _make_play(
             "preflight_wifi_off_local",
@@ -1560,13 +1586,14 @@ class TestStationPlaybookRealExecution:
             ansible_playbook,
             tmp_path,
             "bench_and_transition",
-            [bench_play, no_cards_play, wifi_off_play, transition_play],
+            [bench_play, no_cards_play, direct_with_want_play, wifi_off_play, transition_play],
             tmpdir=ansible_engine.tmpdir,
         )
         assert run_a.returncode == 0, f"STDOUT:\n{run_a.stdout}\nSTDERR:\n{run_a.stderr}"
         _assert_no_engine_warnings(run_a)
 
         assert run_a.event(_UDEV_ASSERT_TASK, play="udev_assert_no_cards")["status"] == "ok"
+        assert run_a.event(_UDEV_ASSERT_TASK, play="udev_assert_direct_with_want")["status"] == "ok"
 
         assert (
             run_a.event(
@@ -1915,31 +1942,6 @@ class TestStationPlaybookRealExecution:
                 ],
             ),
             (
-                "udev_start_path_direct",
-                _UDEV_ASSERT_TASK,
-                {
-                    "silvasonic_has_native_recorder": True,
-                    "silvasonic_recorder_proof_result": {
-                        "ok": True,
-                        "cards": [
-                            {
-                                "card": "card0",
-                                "device_id": _INVENTED_ID_1,
-                                "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
-                                "start_path": "direct",
-                                "udev_wants": True,
-                                "udev_wants_error": None,
-                            }
-                        ],
-                    },
-                },
-                [
-                    f"udev does not start silvasonic-recorder@{_INVENTED_ID_1}.service; "
-                    f"the station records now but would not after a boot. "
-                    f"Rule: {_UDEV_REFUSAL_RULE}"
-                ],
-            ),
-            (
                 "udev_wants_false_already_active",
                 _UDEV_ASSERT_TASK,
                 {
@@ -1951,6 +1953,7 @@ class TestStationPlaybookRealExecution:
                                 "card": "card0",
                                 "device_id": _INVENTED_ID_1,
                                 "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                                "triggered": True,
                                 "start_path": "already_active",
                                 "udev_wants": False,
                                 "udev_wants_error": (
@@ -1980,6 +1983,7 @@ class TestStationPlaybookRealExecution:
                                 "card": "card0",
                                 "device_id": _INVENTED_ID_1,
                                 "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
+                                "triggered": True,
                                 "start_path": "direct",
                                 "udev_wants": False,
                                 "udev_wants_error": "udevadm info exit 4: Unknown device",
@@ -2006,7 +2010,8 @@ class TestStationPlaybookRealExecution:
                                 "card": "card0",
                                 "device_id": _INVENTED_ID_1,
                                 "unit": f"silvasonic-recorder@{_INVENTED_ID_1}.service",
-                                "start_path": "udev",
+                                "triggered": True,
+                                "start_path": "direct",
                                 "udev_wants": True,
                                 "udev_wants_error": None,
                             },
@@ -2014,6 +2019,7 @@ class TestStationPlaybookRealExecution:
                                 "card": "card1",
                                 "device_id": _INVENTED_ID_2,
                                 "unit": f"silvasonic-recorder@{_INVENTED_ID_2}.service",
+                                "triggered": True,
                                 "start_path": "already_active",
                                 "udev_wants": False,
                                 "udev_wants_error": None,
