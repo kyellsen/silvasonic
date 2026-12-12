@@ -2565,12 +2565,6 @@ class TestStage2ModelStaging:
                 super().__init__(payload)
                 self.headers: dict[str, str] = {"Content-Length": str(len(payload))}
 
-            def __enter__(self) -> _ArcResp:
-                return self
-
-            def __exit__(self, *args: Any) -> None:
-                return None
-
         asset = {
             "id": "birdnet-h1",
             "path": "birdnet/model.tflite",
