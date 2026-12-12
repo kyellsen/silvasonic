@@ -149,10 +149,10 @@ Measure each ref twice: recording only, and recording with BirdNET analysing.
 
 ## Check the Status Files
 
-On a station running the native Recorder (`silvasonic-recorder@<id>.service`) and Compose stack, both sides default to `SILVASONIC_RUNTIME_PATH=/run/silvasonic` (`deploy/native/tmpfiles/silvasonic.conf` and `scripts/compose.py`; on a dev machine without `/run/silvasonic`, `scripts/compose.py` falls back to `$XDG_RUNTIME_DIR/silvasonic`). With every microphone plugged in:
+On a station running the native Recorder (`silvasonic-recorder@<id>.service`) and Compose stack, both sides default to `SILVASONIC_RUNTIME_PATH=/run/silvasonic` (`deploy/native/tmpfiles/silvasonic.conf` and `scripts/compose.py`; on a dev machine without `/run/silvasonic`, `scripts/compose.py` falls back to `$XDG_RUNTIME_DIR/silvasonic`). With every microphone plugged in and a `viewer` API token exported in `SILVASONIC_API_TOKEN` (`/api/v1/station/status` requires at least the `viewer` role; alternatively check **Station › Diagnostics** in the signed-in web UI):
 
 ```bash
-cd ~/silvasonic && H=$(podman inspect silvasonic-controller --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^SILVASONIC_RUNTIME_HOST_PATH=//p') && echo "runtime directory: $H" && ls -l "$H"/*/status.json && curl -s "http://127.0.0.1:${SILVASONIC_API_PORT:-8000}/api/v1/station/status" | python3 -c 'import json, sys; [print(c["id"], c["state"], c.get("message")) for c in json.load(sys.stdin)["components"] if c["kind"] == "capture"]'
+cd ~/silvasonic && H=$(podman inspect silvasonic-controller --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^SILVASONIC_RUNTIME_HOST_PATH=//p') && echo "runtime directory: $H" && ls -l "$H"/*/status.json && curl -fsS -H "Authorization: Bearer $SILVASONIC_API_TOKEN" "http://127.0.0.1:${SILVASONIC_API_PORT:-8000}/api/v1/station/status" | python3 -c 'import json, sys; raw = sys.stdin.read(); d = json.loads(raw) if raw.strip() else sys.exit(1); [print(c["id"], c["state"], c.get("message")) for c in d.get("components", []) if c["kind"] == "capture"]'
 ```
 
 It passes when, for every Recorder:
