@@ -84,6 +84,8 @@ class UploadWorker:
         recordings_dir: Path,
         stats: UploadStats | None = None,
         temp_dir: Path | None = None,
+        *,
+        on_progress: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the UploadWorker.
 
@@ -95,9 +97,14 @@ class UploadWorker:
             temp_dir: Scratch directory for encoding legacy WAV files to FLAC
                 before upload; defaults to ``<system temp>/silvasonic-upload``.
                 Source FLAC recordings are uploaded directly without copying.
+            on_progress: Optional callback invoked during active file uploads;
+                defaults to ``health_monitor.touch`` for standalone callers.
         """
         self.session_factory = session_factory
         self.health = health_monitor
+        self._on_progress: Callable[[], None] = (
+            on_progress if on_progress is not None else health_monitor.touch
+        )
         self._recordings_dir = recordings_dir
         self._temp_dir = temp_dir or Path(tempfile.gettempdir()) / "silvasonic-upload"
         self.stats = stats or UploadStats()
@@ -292,9 +299,9 @@ class UploadWorker:
             pre_upload_size = 0
 
         try:
-            self.health.touch()
+            self._on_progress()
             result = await rclone.upload_file(flac_path, remote_path)
-            self.health.touch()
+            self._on_progress()
             self.stats.record_attempt(
                 result.success,
                 result.bytes_transferred,
@@ -388,7 +395,7 @@ class UploadWorker:
                 for item in pending:
                     if self._shutdown_event.is_set():
                         break
-                    self.health.touch()
+                    self._on_progress()
 
                     item.station = station
                     choices = select_files(item, archive)
@@ -457,7 +464,6 @@ class UploadWorker:
             return
 
         while not self._shutdown_event.is_set():
-            self.health.touch()
             try:
                 station, settings, enabled = await self._fetch_config()
 
