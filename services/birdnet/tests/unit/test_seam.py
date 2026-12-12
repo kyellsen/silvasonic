@@ -86,7 +86,7 @@ class TestIsContiguous:
             (T0 + timedelta(seconds=10), True),
             (T0 + timedelta(seconds=11), True),  # rounded segment names
             (T0 + timedelta(seconds=9), True),
-            (T0 + timedelta(seconds=12), False),  # a gap: FFmpeg restarted
+            (T0 + timedelta(seconds=12), False),  # a gap: Recorder restarted
             (T0 + timedelta(seconds=60), False),
         ],
     )

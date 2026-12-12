@@ -17,6 +17,7 @@ import pytest
 from redis import Redis
 from silvasonic.core.database.schema import SCHEMA_VERSION
 from silvasonic.test_utils.helpers import wait_for_log
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess
 from testcontainers.core.container import DockerContainer
 
 # A build asset of the Station app, as index.html links it.
@@ -63,13 +64,26 @@ class TestServiceHealth:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-    def test_recorder_healthy(self, recorder_container: DockerContainer) -> None:
-        """Recorder /healthy returns 200 with status ok."""
-        host = recorder_container.get_container_host_ip()
-        port = int(recorder_container.get_exposed_port(9500))
-        resp = httpx.get(f"http://{host}:{port}/healthy", timeout=5.0)
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
+    def test_native_recorder_healthy_status_file_and_flac(
+        self, native_recorder_smoke: NativeRecorderProcess
+    ) -> None:
+        """Native Recorder binary starts from config, writes typed status.json and FLAC."""
+        beat = native_recorder_smoke.wait_for_state("recording", timeout=15.0)
+        assert beat.service == "recorder"
+        assert beat.instance_id == native_recorder_smoke.instance_id
+        assert beat.health["status"] == "ok"
+        assert beat.recorder is not None
+        assert beat.recorder.state == "recording"
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if list(native_recorder_smoke.raw_dir.glob("*.flac")):
+                break
+            time.sleep(0.1)
+        assert list(native_recorder_smoke.raw_dir.glob("*.flac")), (
+            f"Native Recorder produced no .flac segment:\n{native_recorder_smoke.logs()}"
+        )
+        assert native_recorder_smoke.stop(timeout=15.0) == 0
 
     def test_processor_healthy(self, processor_container: DockerContainer) -> None:
         """Processor /healthy returns 200 with status ok."""
@@ -237,35 +251,6 @@ class TestServiceHeartbeats:
         assert "host_resources" in payload["meta"], (
             "Controller heartbeat should include host_resources"
         )
-
-        redis_client.close()
-
-    def test_recorder_heartbeat_in_redis(
-        self,
-        recorder_container: DockerContainer,
-        redis_container_smoke: DockerContainer,
-    ) -> None:
-        """Recorder writes a heartbeat to Redis."""
-        host = redis_container_smoke.get_container_host_ip()
-        port = int(redis_container_smoke.get_exposed_port(6379))
-        redis_client = Redis(host=host, port=port, decode_responses=True)
-
-        payload = _poll_redis_key(redis_client, "silvasonic:status:recorder")
-
-        assert payload["service"] == "recorder"
-        assert payload["instance_id"] == "recorder"
-        assert payload["health"]["status"] == "ok"
-        assert "resources" in payload["meta"]
-        # Phase 4: dual-stream flags must be present in heartbeat
-        assert "recording" in payload["meta"]
-        assert "raw_enabled" in payload["meta"]["recording"]
-        assert "processed_enabled" in payload["meta"]["recording"]
-
-        # Phase 5: watchdog fields must be present in heartbeat
-        assert "watchdog_restarts" in payload["meta"]["recording"]
-        assert "watchdog_max_restarts" in payload["meta"]["recording"]
-        assert "watchdog_giving_up" in payload["meta"]["recording"]
-        assert "watchdog_last_failure" in payload["meta"]["recording"]
 
         redis_client.close()
 

@@ -11,13 +11,17 @@ Verifies A1-F6 / R6:
 - ``justfile`` and ``scripts/test.py`` expose dedicated Rust recipes and include
   Rust tests in ``test`` / ``test-all``.
 - ``.github/workflows/ci.yml`` runs the Rust gate natively on both ``x86_64``
-  (``ubuntu-24.04``) and ``arm64`` (``ubuntu-24.04-arm``), installs native audio
-  headers for ``just ci``, and keeps docs-only fast paths green.
+  (``ubuntu-24.04``) and ``arm64`` (``ubuntu-24.04-arm``), installs the same
+  native audio build packages, ``flac`` CLI, and Rust toolchain on the ``ci``
+  job's ``full`` tier (only where ``Build Recorder`` and system tests run),
+  and keeps docs-only and fast tiers lightweight and green.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -206,6 +210,71 @@ class TestGateAndRecipeWiring:
         assert '("Rust Static", check_rust_static)' in source
         assert '("Rust Tests", run_rust_tests)' in source
 
+    def test_ci_builds_recorder_binary_before_system_tests_even_on_github_actions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GitHub's ``ci`` job delegates ``Rust Tests`` but still needs the binary."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.delenv(rust_gate.RUST_GATE_VAR, raising=False)
+
+        captured: list[tuple[str, Any]] = []
+
+        def fake_pipeline(all_stages: list[tuple[str, Any]], **_kwargs: Any) -> bool:
+            captured.extend(all_stages)
+            return True
+
+        with (
+            patch.object(ci, "ensure_initialized"),
+            patch.object(ci, "configure_podman_env"),
+            patch("pipeline.run_pipeline", side_effect=fake_pipeline),
+        ):
+            ci.main()
+
+        names = [name for name, _ in captured]
+        assert "System Tests" in names
+        before_system = captured[: names.index("System Tests")]
+
+        invoked_cmds: list[list[str]] = []
+
+        def fake_run_capped(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            invoked_cmds.append(list(cmd))
+            return _done(0)
+
+        with (
+            patch.object(rust_gate, "find_tool", side_effect=_which()),
+            patch.object(rust_gate, "run_capped", side_effect=fake_run_capped),
+        ):
+            for name, fn in before_system:
+                if "Rust" in name or "Recorder" in name:
+                    fn()
+
+        assert any(
+            len(cmd) >= 4
+            and Path(cmd[0]).name == "cargo"
+            and cmd[1] == "build"
+            and "--bin" in cmd
+            and "silvasonic-recorder" in cmd
+            for cmd in invoked_cmds
+        ), (
+            "No stage before System Tests built silvasonic-recorder under GITHUB_ACTIONS=true: "
+            f"{invoked_cmds}"
+        )
+
+    def test_build_recorder_fails_when_cargo_missing(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Building the Recorder binary must fail loud if cargo is absent."""
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        with (
+            patch.object(rust_gate, "find_tool", side_effect=_which("cargo")),
+            patch.object(rust_gate, "run_capped") as run,
+            pytest.raises(SystemExit) as exited,
+        ):
+            rust_gate.build_recorder_binary()
+        assert exited.value.code == 1
+        assert "cargo not found" in capsys.readouterr().out
+        run.assert_not_called()
+
     def test_test_runner_and_justfile_expose_rust_recipes(self) -> None:
         assert "rust" in test_script.SUITES
         justfile_text = _JUSTFILE.read_text(encoding="utf-8")
@@ -240,6 +309,70 @@ class TestCiWorkflowRustMatrix:
 
         checkout = next(step for step in steps if "uses" in step and "checkout" in step["uses"])
         assert checkout["with"]["persist-credentials"] is False
+
+    @staticmethod
+    def _apt_install_packages(steps: list[dict[str, Any]]) -> set[str]:
+        """Extract package names from every ``apt-get install`` invocation in *steps*."""
+        packages: set[str] = set()
+        for step in steps:
+            raw = str(step.get("run", ""))
+            # Join backslash-continued lines before scanning for apt-get install commands.
+            joined = re.sub(r"\\\n[ \t]*", " ", raw)
+            for line in joined.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                match = re.search(r"\bapt-get\s+install\b(.*)", stripped)
+                if not match:
+                    continue
+                tail = match.group(1)
+                for stop in ("&&", "||", ";", "|"):
+                    tail = tail.split(stop, 1)[0]
+                for token in shlex.split(tail):
+                    if not token.startswith("-"):
+                        packages.add(token)
+        return packages
+
+    def test_ci_job_full_tier_installs_rust_job_packages_flac_and_toolchain(self) -> None:
+        """Job ``ci`` (full tier only) installs every ``rust`` job package, ``flac``, and Rust."""
+        workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
+        rust_steps: list[dict[str, Any]] = workflow["jobs"]["rust"]["steps"]
+        ci_steps: list[dict[str, Any]] = workflow["jobs"]["ci"]["steps"]
+
+        rust_packages = self._apt_install_packages(rust_steps)
+        assert {"libasound2-dev", "libflac-dev", "libsoxr-dev", "flac", "pkg-config"} <= (
+            rust_packages
+        )
+
+        full_steps = [
+            step
+            for step in ci_steps
+            if " ".join(str(step.get("if", "")).split()) == "steps.tier.outputs.tier == 'full'"
+        ]
+        non_full_steps = [step for step in ci_steps if step not in full_steps]
+
+        ci_full_packages = self._apt_install_packages(full_steps)
+        missing = (rust_packages | {"flac"}) - ci_full_packages
+        assert not missing, f"ci full-tier steps missing packages from rust job: {sorted(missing)}"
+        assert "ffmpeg" not in ci_full_packages
+
+        # Docs and fast tiers never reach Build Recorder or System Tests.
+        non_full_packages = self._apt_install_packages(non_full_steps)
+        assert not (non_full_packages & rust_packages), (
+            f"non-full ci tiers unexpectedly install native build packages: {non_full_packages}"
+        )
+        non_full_runs = "\n".join(str(step.get("run", "")) for step in non_full_steps)
+        assert "rustup" not in non_full_runs
+
+        full_runs = "\n".join(str(step.get("run", "")) for step in full_steps)
+        assert "https://sh.rustup.rs" in full_runs
+        assert "command -v cargo" in full_runs
+        assert "ffmpeg" not in full_runs
+        # Stale io-cgroup delegation for the deleted write_stall utility must be gone.
+        ci_all_runs = "\n".join(str(step.get("run", "")) for step in ci_steps)
+        assert "write_stall" not in ci_all_runs
+        assert "Delegate=" not in ci_all_runs
+        assert "cgroup.controllers" not in ci_all_runs
 
     def test_ci_job_defers_rust_gate_on_github_actions_without_editing_ci_job(
         self, monkeypatch: pytest.MonkeyPatch

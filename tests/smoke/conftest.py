@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from silvasonic.test_utils.built_images import check_built_images, require_image
 from silvasonic.test_utils.helpers import wait_for_http, wait_for_log
+from silvasonic.test_utils.recorder_binary import NativeRecorderProcess, start_mock_recorder
 from silvasonic.test_utils.stack import (
     GATEWAY_TEST_PASSWORD,
     GATEWAY_TEST_USER,
@@ -120,7 +121,7 @@ def controller_container(
         .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
         .with_network(smoke_network)
         .with_tmpfs_mount("/app/workspace")
-        .with_tmpfs_mount("/app/recorder-workspace")
+        .with_tmpfs_mount("/data/config/recorder")
     )
     container.start()
     host = container.get_container_host_ip()
@@ -168,38 +169,32 @@ def processor_container(
     container.stop()
 
 
-# ── Recorder ──────────────────────────────────────────────────────────────────
+# ── Native Recorder binary (ADR-0042 / ADR-0051) ─────────────────────────────
 
 
 @pytest.fixture()
-def recorder_container(
-    smoke_network: Network,
-    redis_container_smoke: DockerContainer,
-) -> Generator[DockerContainer]:
-    """Start an isolated Recorder container with Redis.
+def native_recorder_smoke(tmp_path: Path) -> Generator[NativeRecorderProcess]:
+    """Start the native Rust ``silvasonic-recorder`` binary with mock source + test sysfs.
 
-    Function-scoped: fresh container per test (immutable Tier 2 pattern).
-    No database connection needed. Connected to Redis via 'test-redis'
-    alias on the shared smoke_network.
-    Uses tmpfs for workspace directory.
+    Writes ``<runtime>/<id>/status.json`` and lossless ``.flac`` segments into
+    isolated temporary directories; requires neither Podman nor Redis.
     """
-    _require_image("silvasonic_recorder")
-    _ = redis_container_smoke
-
-    container = (
-        _container("silvasonic_recorder")
-        .with_exposed_ports(9500)
-        .with_env("SILVASONIC_REDIS_URL", "redis://test-redis:6379/0")
-        .with_env("SILVASONIC_SKIP_DEVICE_CHECK", "true")
-        .with_network(smoke_network)
-        .with_tmpfs_mount("/app/workspace")
+    proc = start_mock_recorder(
+        tmp_path,
+        instance_id="0869-0389-SMOKE001",
+        workspace_name="smoke-mic-0001",
+        serial="SMOKE001",
+        sample_rate_hz=48_000,
+        channels=1,
+        processed_enabled=True,
+        segment_duration_s=1,
+        output_format="flac",
+        fast_mock=False,
     )
-    container.start()
-    host = container.get_container_host_ip()
-    port = int(container.get_exposed_port(9500))
-    wait_for_http(host, port)
-    yield container
-    container.stop()
+    try:
+        yield proc
+    finally:
+        proc.stop(timeout=15.0)
 
 
 # ── Analysis workers ──────────────────────────────────────────────────────────

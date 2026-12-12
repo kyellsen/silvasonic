@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import inspect
 import re
 import subprocess
 import sys
@@ -216,24 +215,34 @@ class TestHardwareTestContract:
             + "\n".join(offenders)
         )
 
-    def test_ffmpeg_hardware_tests_remain_active_on_rc1(self) -> None:
-        """Main's FFmpeg hardware tests stay active while FFmpeg still records."""
-        mod = _import_system_module("test_hw_recording")
-        assert hasattr(mod.TestDeviceValidation, "test_ffmpeg_accepts_device"), (
-            "main's TestDeviceValidation.test_ffmpeg_accepts_device is missing"
-        )
-        assert hasattr(mod.TestRealAudioCapture, "test_pipeline_captures_valid_audio"), (
-            "main's TestRealAudioCapture.test_pipeline_captures_valid_audio is missing"
-        )
+    def test_legacy_hardware_tests_removed_and_rust_tests_revived(self) -> None:
+        """Only native Rust hardware tests remain, and all four rc1-skipped tests are active."""
+        hw_mod = _import_system_module("test_hw_recording")
+        hotplug_mod = _import_system_module("test_zz_manual_hotplug")
+        seg_mod = _import_system_module("test_recorder_segment_integrity")
+
+        device_val_tests = {
+            name for name in dir(hw_mod.TestDeviceValidation) if name.startswith("test_")
+        }
+        assert device_val_tests == {"test_alsa_device_queryable", "test_rust_recorder_opens_device"}
+
+        capture_tests = {
+            name for name in dir(hw_mod.TestRealAudioCapture) if name.startswith("test_")
+        }
+        assert capture_tests == {"test_rust_pipeline_captures_valid_audio"}
+
         for fn in (
-            mod.TestDeviceValidation.test_ffmpeg_accepts_device,
-            mod.TestRealAudioCapture.test_pipeline_captures_valid_audio,
+            hw_mod.TestDeviceValidation.test_rust_recorder_opens_device,
+            hw_mod.TestRealAudioCapture.test_rust_pipeline_captures_valid_audio,
+            hotplug_mod.TestRecorderLiveHotPlug.test_rust_recorder_recovers_across_usb_unplug_and_replug,
+            seg_mod.TestRecorderSegmentIntegrity.test_segments_are_gapless_exact_and_finalised,
         ):
             marks = getattr(fn, "pytestmark", [])
             assert not any(m.name == "skip" for m in marks), (
-                f"{fn.__qualname__} must not be unconditionally skipped on rc1"
+                f"{fn.__qualname__} must not be unconditionally skipped after rc2"
             )
-        capture_src = inspect.getsource(mod.TestRealAudioCapture.test_pipeline_captures_valid_audio)
-        assert "FFmpegPipeline" in capture_src or "_make_pipeline" in capture_src, (
-            "test_pipeline_captures_valid_audio must test FFmpegPipeline on rc1"
+
+        mod_marks = getattr(seg_mod, "pytestmark", [])
+        assert not any(m.name == "skip" for m in mod_marks), (
+            "test_recorder_segment_integrity.py module must not be unconditionally skipped"
         )

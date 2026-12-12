@@ -1,9 +1,7 @@
-"""Unit tests for Tier2ServiceSpec, build_recorder_spec, and ContainerManager.
+"""Unit tests for Tier2ServiceSpec, ContainerManager, and workspace naming.
 
-Note: import json is used inside test_build_recorder_spec to verify CONFIG_JSON.
-
-Covers spec validation, recorder spec factory, start/stop/remove/reconcile
-operations, and edge cases (not connected, not found, connection errors).
+Covers spec validation, start/stop/remove/reconcile operations, edge cases
+(not connected, not found, connection errors), and workspace name contract.
 """
 
 from typing import Any
@@ -14,11 +12,10 @@ from silvasonic.controller.container_manager import ContainerManager
 from silvasonic.controller.container_spec import (
     MountSpec,
     Tier2ServiceSpec,
-    build_recorder_spec,
-    generate_recorder_container_name,
     generate_workspace_name,
 )
 from silvasonic.controller.podman_client import PodmanUnavailableError
+from silvasonic.controller.recorder_config import build_recorder_config
 
 
 # ---------------------------------------------------------------------------
@@ -27,7 +24,7 @@ from silvasonic.controller.podman_client import PodmanUnavailableError
 def _make_spec(**overrides: Any) -> Tier2ServiceSpec:
     """Create a minimal Tier2ServiceSpec for testing."""
     defaults: dict[str, Any] = {
-        "image": "localhost/silvasonic_recorder:latest",
+        "image": "localhost/silvasonic_birdnet:latest",
         "name": "silvasonic-recorder-test",
         "network": "silvasonic-net",
         "memory_limit": "512m",
@@ -55,7 +52,7 @@ class TestTier2ServiceSpec:
     def test_valid_spec(self) -> None:
         """Tier2ServiceSpec validates with all required fields."""
         spec = _make_spec()
-        assert spec.image == "localhost/silvasonic_recorder:latest"
+        assert spec.image == "localhost/silvasonic_birdnet:latest"
         assert spec.memory_limit == "512m"
         assert spec.oom_score_adj == -999
 
@@ -77,80 +74,6 @@ class TestTier2ServiceSpec:
 
         with pytest.raises(ValidationError):
             Tier2ServiceSpec(image="test:latest", name="test")  # ty: ignore[missing-argument]
-
-
-# ===================================================================
-# build_recorder_spec
-# ===================================================================
-
-
-@pytest.mark.unit
-class TestBuildRecorderSpec:
-    """Tests for the build_recorder_spec factory function."""
-
-    def test_build_recorder_spec(self) -> None:
-        """build_recorder_spec creates a valid spec from Microphone + Profile."""
-        import json
-
-        microphone = MagicMock()
-        microphone.hardware_id = "0869-0389-00000000034F"
-        microphone.hardware = {
-            "alsa_device": "hw:2,0",
-            "usb_serial": "00000000034F",
-        }
-
-        profile = MagicMock()
-        profile.slug = "ultramic_384_evo"
-        profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
-
-        spec = build_recorder_spec(microphone, profile)
-
-        # Human-readable name: slug + last 4 hex of serial
-        assert spec.name == "silvasonic-recorder-ultramic-384-evo-034f"
-        assert spec.image == "localhost/silvasonic_recorder:latest"
-        assert spec.environment["SILVASONIC_RECORDER_DEVICE"] == "hw:2,0"
-        assert spec.environment["SILVASONIC_RECORDER_PROFILE_SLUG"] == "ultramic_384_evo"
-        # CONFIG_JSON contains the full profile config (ADR-0016, Option C)
-        assert "SILVASONIC_RECORDER_CONFIG_JSON" in spec.environment
-        parsed = json.loads(spec.environment["SILVASONIC_RECORDER_CONFIG_JSON"])
-        assert parsed["audio"]["sample_rate_hz"] == 384000
-        assert parsed["audio"]["channels"] == 1
-        assert parsed["audio"]["sample_format"] == "S16LE"
-        assert "processing" in parsed
-        assert "stream" in parsed
-        assert spec.labels["io.silvasonic.service"] == "recorder"
-        # device_id label still carries the stable_device_id (microphones.hardware_id)
-        assert spec.labels["io.silvasonic.device_id"] == "0869-0389-00000000034F"
-        assert spec.oom_score_adj == -999  # Protected
-        assert spec.privileged is True
-        assert spec.group_add == ["keep-groups"]
-        assert len(spec.devices) == 1
-
-    def test_recorder_spec_suppresses_pulse_and_pipewire(self) -> None:
-        """Recorder spec sets PULSE_SERVER='' and PIPEWIRE_RUNTIME_DIR='' to force ALSA."""
-        microphone = MagicMock()
-        microphone.hardware_id = "test-device"
-        microphone.hardware = {"alsa_device": "hw:1,0", "usb_serial": "1234"}
-
-        profile = MagicMock()
-        profile.slug = "test_mic"
-        profile.config = {"audio": {"sample_rate_hz": 48000}}
-
-        spec = build_recorder_spec(microphone, profile)
-
-        assert spec.environment["PULSE_SERVER"] == ""
-        assert spec.environment["PIPEWIRE_RUNTIME_DIR"] == ""
-
-
-@pytest.mark.unit
-class TestGenerateRecorderContainerName:
-    """Tests for generate_recorder_container_name() — standard Podman name generation."""
-
-    def test_basic_name(self) -> None:
-        """Builds correct container name by prepending standard prefix."""
-        assert generate_recorder_container_name("ultramic-384-evo-034f") == (
-            "silvasonic-recorder-ultramic-384-evo-034f"
-        )
 
 
 # ===================================================================
@@ -732,26 +655,6 @@ class TestContainerManager:
         assert call_kwargs["group_add"] == ["audio"]
         assert "annotations" not in call_kwargs
 
-    def test_start_keeps_host_groups_by_annotation(self) -> None:
-        """start() turns ['keep-groups'] into crun's annotation, not a group name.
-
-        Podman's API looks 'keep-groups' up in the container's group file and
-        fails at start; only the CLI knows the word.
-        """
-        from podman.errors import NotFound
-
-        client = MagicMock()
-        client.is_connected = True
-        client.containers.get.side_effect = NotFound("not found")
-        client.create_and_start.return_value = MagicMock(id="grp123", status="running", labels={})
-        mgr = ContainerManager(client)
-
-        mgr.start(_make_spec(devices=["/dev/snd:/dev/snd"], group_add=["keep-groups"]))
-
-        call_kwargs = client.create_and_start.call_args.kwargs
-        assert call_kwargs["annotations"] == {"run.oci.keep_original_groups": "1"}
-        assert "group_add" not in call_kwargs
-
     def test_start_creates_bind_mount_dirs(self, tmp_path: Any) -> None:
         """start() creates bind-mount source directories that don't exist."""
         from podman.errors import NotFound
@@ -791,11 +694,10 @@ class TestContainerManager:
 
 @pytest.mark.unit
 class TestWorkspaceNameContract:
-    """Verify generate_workspace_name contract with build_recorder_spec.
+    """Verify generate_workspace_name contract with build_recorder_config.
 
     The function must produce a consistent name that can be stored in
-    ``microphones.workspace_name`` and matches the workspace directory
-    derived from ``build_recorder_spec``.
+    ``microphones.workspace_name`` and matches ``RecorderConfig.workspace_name``.
 
     The Processor Indexer extracts workspace_dir from the filesystem and
     queries ``SELECT id FROM microphones WHERE workspace_name = :ws_name``.
@@ -804,16 +706,11 @@ class TestWorkspaceNameContract:
     See: Log Analysis Report 2026-03-30 — Bug #1 (Name-Mismatch).
     """
 
-    def test_workspace_name_matches_container_dir_serial(self) -> None:
-        """generate_workspace_name matches build_recorder_spec workspace dir.
-
-        Production scenario: Ultramic 384K EVO with USB serial.
-        - microphone.hardware_id (stable_device_id) = "0869-0389-00000000034F"
-        - workspace_name = "ultramic-384-evo-034f" (stored in DB)
-        - container_name = "silvasonic-recorder-ultramic-384-evo-034f"
-        """
+    def test_workspace_name_matches_config_dir_serial(self) -> None:
+        """generate_workspace_name matches build_recorder_config workspace_name."""
         microphone = MagicMock()
         microphone.hardware_id = "0869-0389-00000000034F"
+        microphone.workspace_name = None
         microphone.hardware = {
             "alsa_device": "hw:2,0",
             "usb_serial": "00000000034F",
@@ -826,24 +723,16 @@ class TestWorkspaceNameContract:
         profile.config = {"audio": {"sample_rate_hz": 384000, "channels": 1}}
 
         ws = generate_workspace_name(profile.slug, microphone)
-        spec = build_recorder_spec(microphone, profile)
-        workspace_dir = spec.name.removeprefix("silvasonic-recorder-")
+        cfg = build_recorder_config(microphone, profile)
 
-        assert ws == workspace_dir, (
-            f"Contract violation: generate_workspace_name='{ws}' "
-            f"differs from spec workspace_dir='{workspace_dir}'."
-        )
+        assert ws == cfg.workspace_name
         assert ws == "ultramic-384-evo-034f"
 
-    def test_workspace_name_matches_container_dir_bus_path(self) -> None:
-        """generate_workspace_name matches build_recorder_spec workspace dir.
-
-        Production scenario: Rode NT-USB without serial (uses bus path).
-        - microphone.hardware_id (stable_device_id) = "19f7-0003-port3-6"
-        - workspace_name = "rode-nt-usb-p3d6" (stored in DB)
-        """
+    def test_workspace_name_matches_config_dir_bus_path(self) -> None:
+        """generate_workspace_name matches build_recorder_config workspace_name (bus path)."""
         microphone = MagicMock()
         microphone.hardware_id = "19f7-0003-port3-6"
+        microphone.workspace_name = None
         microphone.hardware = {
             "alsa_device": "hw:1,0",
             "usb_vendor_id": "19f7",
@@ -856,11 +745,7 @@ class TestWorkspaceNameContract:
         profile.config = {"audio": {"sample_rate_hz": 48000, "channels": 2}}
 
         ws = generate_workspace_name(profile.slug, microphone)
-        spec = build_recorder_spec(microphone, profile)
-        workspace_dir = spec.name.removeprefix("silvasonic-recorder-")
+        cfg = build_recorder_config(microphone, profile)
 
-        assert ws == workspace_dir, (
-            f"Contract violation: generate_workspace_name='{ws}' "
-            f"differs from spec workspace_dir='{workspace_dir}'."
-        )
+        assert ws == cfg.workspace_name
         assert ws == "rode-nt-usb-p3d6"

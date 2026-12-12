@@ -604,7 +604,7 @@ class TestRealisticProductionNaming:
         - microphones.workspace_name in DB: "ultramic-384-evo-034f" (from reconciler)
         - The DB contains the microphone, with workspace_name matching the dir.
         """
-        workspace_dir = "ultramic-384-evo-034f"  # From build_recorder_spec
+        workspace_dir = "ultramic-384-evo-034f"  # From build_recorder_config
 
         # Create a WAV file in the production-style workspace
         dev_dir = tmp_path / workspace_dir / "data" / "processed"

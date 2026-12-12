@@ -32,7 +32,6 @@ import structlog
 from podman.errors import APIError as _APIError
 from podman.errors import NotFound as _NotFound
 from silvasonic.controller.container_spec import (
-    KEEP_HOST_GROUPS,
     Tier2ServiceSpec,
     runtime_labels,
     without_optional_mounts,
@@ -46,7 +45,6 @@ from silvasonic.controller.podman_client import (
     is_connection_failure,
     is_timeout,
 )
-from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 log = structlog.get_logger()
 
@@ -56,8 +54,6 @@ IN_PROGRESS_S = 120.0
 _IN_PROGRESS_STATES = frozenset({"created", "configured", "initialized", "stopping"})
 #: Of those, the states of a container that nobody has sent a start yet.
 _NEVER_STARTED_STATES = frozenset({"created", "configured"})
-#: Services ``sync_state`` handles after the others (the Recorders) are started.
-_WORKER_SERVICES = frozenset(worker.name for worker in SYSTEM_WORKERS)
 
 
 class ContainerManager:
@@ -161,7 +157,7 @@ class ContainerManager:
 
             # Container exists but is not running (exited/dead) — remove
             # and fall through to recreate.  This prevents restart loops
-            # when a Recorder crashes.
+            # when a worker crashes.
             log.info(
                 "container_manager.start.replacing_exited",
                 name=spec.name,
@@ -329,11 +325,7 @@ class ContainerManager:
         # crashes with TypeError if either is None.
         if spec.devices:
             kwargs["devices"] = spec.devices
-        if spec.group_add == [KEEP_HOST_GROUPS]:
-            # The CLI turns `--group-add keep-groups` into this annotation for
-            # crun. The API takes the word for a group name and fails at start.
-            kwargs["annotations"] = {"run.oci.keep_original_groups": "1"}
-        elif spec.group_add:
+        if spec.group_add:
             kwargs["group_add"] = spec.group_add
 
         return kwargs
@@ -472,10 +464,6 @@ class ContainerManager:
         - Restart containers whose config_hash has drifted.
         - Adopt containers that are already running and desired.
 
-        Order: every spec that is not a worker (the Recorders) first, then
-        the workers, then the orphans.  A worker whose stop takes its full
-        grace period thus never delays a Recorder's start in the same cycle.
-
         Args:
             desired: Specs for containers that should be running.
             actual: Info dicts for containers currently running.
@@ -488,12 +476,8 @@ class ContainerManager:
         actual_containers_by_name = {str(c.get("name", "")): c for c in actual}
         self._deferred_starts = set()
 
-        # Start missing or drifted containers, the Recorders before the workers
-        ordered = sorted(
-            desired_specs_by_name.items(),
-            key=lambda item: item[1].labels.get("io.silvasonic.service", "") in _WORKER_SERVICES,
-        )
-        for name, spec in ordered:
+        # Start missing or drifted containers before removing orphans
+        for name, spec in desired_specs_by_name.items():
             actual_container = actual_containers_by_name.get(name)
 
             if not actual_container:

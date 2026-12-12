@@ -47,6 +47,10 @@ TIER1_LIMITS_MIB: Final = 928
 #: Microphones of a default station: one at 48 kHz, one ultrasonic.  Fixed,
 #: so plugging in a microphone never changes the model.
 RECORDERS_ON_A_DEFAULT_STATION: Final = 2
+#: Native Recorder systemd unit memory cap (``MemoryMax=256M`` in
+#: ``deploy/native/systemd/silvasonic-recorder@.service``; ADR-0020, Decision 8).
+#: A unit test (``tests/unit/test_compose_limits.py``) pins this constant to the unit file.
+RECORDER_MEMORY_LIMIT_MIB: Final = 256
 
 # What SILVASONIC_BIRDNET_MEMORY_LIMIT accepts: whole MiB or GiB, from what
 # V2.4 needs on the Pi (180 MiB) to four times the largest estimate.

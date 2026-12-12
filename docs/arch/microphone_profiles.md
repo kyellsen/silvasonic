@@ -4,7 +4,7 @@
 
 ## Overview
 
-The `microphone_profiles` table stores hardware-specific configuration for each supported microphone type. Profiles are referenced by the `microphones` table and injected into Recorder containers at launch time (Profile Injection).
+The `microphone_profiles` table stores hardware-specific configuration for each supported microphone type. Profiles are referenced by the `microphones` table and written into atomic native Recorder config files (`<data_root>/config/recorder/<instance_id>.json`, [recorder-config](contracts/recorder_config.md)).
 
 For the database schema, see:
 - SQLAlchemy Model: [`profiles.py`](https://github.com/kyellsen/silvasonic/blob/main/packages/core/src/silvasonic/core/database/models/profiles.py)
@@ -131,7 +131,7 @@ Silvasonic uses **1-second polling** (`/proc/asound/cards` + sysfs) to detect US
 | **Seed into DB**            | Controller (ProfileBootstrapper)   | Inserts on startup (`built_in=true`). Skips if slug already exists — user profiles are never overwritten |
 | **User Profile creation**   | User (Web-Interface)               | CRUD via Web-Interface → DB (`built_in=false`). Never overwritten by seed      |
 | **Profile assignment**      | Controller (auto) or User (manual) | Microphone enrollment via `microphones.profile_slug` FK |
-| **Profile injection**       | Controller                         | Env vars `SILVASONIC_RECORDER_DEVICE`, `SILVASONIC_RECORDER_PROFILE_SLUG`, `SILVASONIC_RECORDER_CONFIG_JSON` at `containers.run()`  |
+| **Profile injection**       | Controller                         | Atomic JSON file `<data_root>/config/recorder/<instance_id>.json` (`contracts/recorder-config`) watched by `silvasonic-recorder@<instance_id>.service` |
 
 ---
 

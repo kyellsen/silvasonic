@@ -34,7 +34,7 @@ from silvasonic.test_utils.helpers import clean_database
 
 #: The Controller's own view of the workspace, set only in its container;
 #: unset, a spec derives it from ``SILVASONIC_WORKSPACE_PATH``.
-CONTAINER_ONLY = ("SILVASONIC_RECORDER_WORKSPACE_LOCAL", "SILVASONIC_WORKER_WORKSPACE_LOCAL")
+CONTAINER_ONLY = ("SILVASONIC_WORKER_WORKSPACE_LOCAL",)
 
 
 @pytest.fixture(autouse=True)
@@ -43,6 +43,7 @@ def _own_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     monkeypatch.setenv("SILVASONIC_WORKSPACE_PATH", str(workspace))
+    monkeypatch.setenv("SILVASONIC_RECORDER_CONFIG_DIR", str(workspace / "config" / "recorder"))
     for variable in CONTAINER_ONLY:
         monkeypatch.delenv(variable, raising=False)
     return workspace

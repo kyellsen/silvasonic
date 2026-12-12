@@ -107,6 +107,7 @@ nav:
       - "ADR-0048: Network Setup of a Station — Wi-Fi": adr/0048-network-setup-wifi.md
       - "ADR-0049: Reference Hardware, Storage Media and Platforms": adr/0049-reference-hardware-media-and-platforms.md
       - "ADR-0050: Fleet Platform Identity, Tenancy and Remote Access": adr/0050-fleet-platform-identity-and-tenancy.md
+      - "ADR-0051: Native Rust Recorder & FLAC-First Storage": adr/0051-rust-recorder-and-flac-first-storage.md
       - "ADR-0053: Environmental Data Model and Sources": adr/0053-environmental-data-model-and-sources.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
