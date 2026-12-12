@@ -943,6 +943,50 @@ class TestStage2DetectionAndPreflightRefusals:
         assert code_ok == 0, out_ok
         assert (root / "opt" / "silvasonic" / "current").resolve().name == s2_id
 
+    def test_rv2_l4_stage2_upgrade_allows_crash_looping_native_api_with_fresh_status(
+        self, tmp_path: Path
+    ) -> None:
+        """RV2 L4: Stage 2 -> 2 upgrade succeeds when native API crash-loops with fresh status."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(tmp_path, version="0.13.0", commit="1" * 40, stage=2)
+        code1, out1 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--containers-stopped", str(tb_v1)],
+        )
+        assert code1 == 0, out1
+
+        # Simulate crash-looping native silvasonic-api.service: unit dropped out of active state
+        # (activating/failed during Restart= backoff) while its fresh status.json is on disk.
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["units"]["silvasonic-api.service"]["active"] = False
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+        st_dir = root / "run" / "silvasonic" / "api"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "status.json").write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "service": "api",
+                    "instance_id": "api",
+                    "timestamp": time.time(),
+                    "interval_s": 10.0,
+                    "health": {"status": "ok", "live": True, "components": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        tb_v2, rel_v2 = _build_stage2_tarball(tmp_path, version="0.14.0", commit="2" * 40, stage=2)
+        code2, out2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb_v2)]
+        )
+        assert code2 == 0, out2
+        assert out2["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v2
+
 
 @pytest.mark.unit
 class TestStage2InstallHostFilesDropinsAndBoundary:
@@ -1687,7 +1731,9 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
             steps = getattr(args, "_completed_steps", None)
             if isinstance(steps, list):
                 steps.append("step-before-crash")
-            raise RuntimeError(f"unexpected boom with {marker_user} and {marker_hash}")
+            raise RuntimeError(
+                f"unexpected boom with SILVASONIC_GATEWAY_USER={marker_user} and {marker_hash}"
+            )
 
         monkeypatch.setattr(inst, "cmd_status", _crash)
         rc = inst.main(["--root", str(root), "status"])
@@ -1861,6 +1907,63 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         )
         assert proc_help.returncode == 0
         assert "exit codes" in proc_help.stdout.lower()
+
+    def test_rv2_l1_non_secret_gateway_env_user_does_not_mangle_actions_while_hash_redacted(
+        self, tmp_path: Path
+    ) -> None:
+        """RV2 L1: non-secret gateway.env user never mangles paths; hash & env line scrubbed."""
+        pw_hash = "$2a$14$Rv2GatewaySecretHashValue0123456789ABCDEFabcdef123"
+
+        # Case A: SILVASONIC_GATEWAY_USER=silva must NOT mangle /opt/silvasonic/... in actions.
+        ca = tmp_path / "case_a"
+        ca.mkdir()
+        root_a, _ = _setup_station_root(ca)
+        bin_a, _, _ = _install_fake_tools(ca, root=root_a)
+        _init_station_env(bin_a, root_a)
+        (root_a / "etc" / "silvasonic" / "gateway.env").write_text(
+            f"SILVASONIC_GATEWAY_USER=silva\nSILVASONIC_GATEWAY_PASSWORD_HASH={pw_hash}\n",
+            encoding="utf-8",
+        )
+        tb_a, _ = _build_stage2_tarball(ca, stage=2)
+        code_a, out_a = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_a)]
+        )
+        assert code_a == 0, out_a
+        mangled = [a for a in out_a["actions"] if "<REDACTED>" in a]
+        assert not mangled, f"non-secret gateway user mangled actions: {mangled[:5]}"
+        assert pw_hash not in json.dumps(out_a)
+
+        # Case B: SILVASONIC_GATEWAY_USER=data must NOT mangle 'database' in errors, while
+        # verbatim env line SILVASONIC_GATEWAY_USER=data and password hash ARE still scrubbed.
+        cb = tmp_path / "case_b"
+        cb.mkdir()
+        root_b, _ = _setup_station_root(cb)
+        bin_b, _, _ = _install_fake_tools(
+            cb,
+            root=root_b,
+            fail_systemctl_cmd={
+                "restart caddy.service": (
+                    1,
+                    "caddy failed near /var/lib/silvasonic/database/silvasonic.db "
+                    f"with SILVASONIC_GATEWAY_USER=data hash={pw_hash}",
+                )
+            },
+        )
+        _init_station_env(bin_b, root_b)
+        (root_b / "etc" / "silvasonic" / "gateway.env").write_text(
+            f"SILVASONIC_GATEWAY_USER=data\nSILVASONIC_GATEWAY_PASSWORD_HASH={pw_hash}\n",
+            encoding="utf-8",
+        )
+        tb_b, _ = _build_stage2_tarball(cb, stage=2)
+        proc_b = _run_installer_raw(
+            bin_b, ["--root", str(root_b), "install", "--skip-models", str(tb_b)]
+        )
+        assert proc_b.returncode != 0
+        out_b = json.loads(proc_b.stdout)
+        assert "/var/lib/silvasonic/database/silvasonic.db" in out_b["error"], out_b["error"]
+        assert pw_hash not in proc_b.stdout and pw_hash not in proc_b.stderr
+        assert "SILVASONIC_GATEWAY_USER=data" not in proc_b.stdout
+        assert "SILVASONIC_GATEWAY_USER=data" not in proc_b.stderr
 
 
 def _make_zip_file(dest: Path, members: dict[str, bytes]) -> tuple[Path, str]:
@@ -3098,6 +3201,88 @@ class TestStage2DatabaseMigrationAndBackupPruning:
 
         remaining = sorted(db_path.parent.glob("silvasonic.db.pre-migration-*"))
         assert len(remaining) == 3, remaining
+
+    def test_rv2_l3_pre_switch_migration_timeout_has_headroom_and_names_migration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """RV2 L3: migration timeout exceeds 600s lock wait; timeout error names migration."""
+        inst = _load_module("silvasonic_install_rv2_l3", _INSTALL_SCRIPT)
+        assert getattr(inst, "_DB_MIGRATE_TIMEOUT_S", 0.0) > 600.0, (
+            "_DB_MIGRATE_TIMEOUT_S must exceed migrate.py's 600s DEFAULT_LOCK_TIMEOUT_S"
+        )
+
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="rv2-l3-stable")
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1" * 40,
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--skip-models",
+                    "--containers-stopped",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+        etc_before = _tree_digest(root / "etc")
+
+        # Fake venv python that passes -c import check but hangs on -m migrate.
+        hanging_venv = (
+            f"#!{sys.executable}\n"
+            "import os, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "args = list(sys.argv[1:])\n"
+            "if '-m' in args and 'silvasonic.core.database.migrate' in args:\n"
+            "    time.sleep(30)\n"
+            "    sys.exit(0)\n"
+            "site_dir = str(Path(__file__).resolve().parent.parent / 'site-packages')\n"
+            "if '-c' in args:\n"
+            "    c_idx = args.index('-c')\n"
+            "    if c_idx + 1 < len(args):\n"
+            "        prefix = f'import sys; sys.path.append({site_dir!r})\\n'\n"
+            "        args[c_idx + 1] = prefix + args[c_idx + 1]\n"
+            f"proc = subprocess.run([{sys.executable!r}, *args], check=False)\n"
+            "sys.exit(proc.returncode)\n"
+        ).encode()
+
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=hanging_venv,
+        )
+
+        monkeypatch.setattr(inst, "_DB_MIGRATE_TIMEOUT_S", 0.5)
+        capsys.readouterr()
+        rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb_v2)])
+        out = json.loads(capsys.readouterr().out.strip())
+        assert rc == inst.EXIT_ERROR, out
+        assert out["ok"] is False
+        assert "migration" in out["error"].lower(), out["error"]
+        assert "timed out" in out["error"].lower(), out["error"]
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _tree_digest(root / "etc") == etc_before
+        ver, _, rows = _read_db_summary(db_path)
+        assert ver == 1
+        assert rows == [(1, "rv2-l3-stable")]
 
 
 @pytest.mark.unit
