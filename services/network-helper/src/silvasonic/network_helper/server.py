@@ -105,13 +105,13 @@ def resolve_group_gid(group: str | int) -> int:
 
 
 def _validate_socket_parent(socket_path: Path) -> None:
-    """Validate the socket's immediate parent directory without modifying it (ADR-0042 §2.4).
+    """Validate the socket's immediate parent directory without modifying it.
 
     When running as ``root`` (``euid == 0``), the parent directory (e.g.
-    ``/run/silvasonic-network-helper``, created ``0750 root:silvasonic-net`` by
-    ``tmpfiles.d``) must already exist as a real directory owned by ``root``
-    and not group- or world-writable; the daemon never creates or ``chmod``s
-    parent directories.
+    ``/run/silvasonic-network-helper``, created ``0750 root:<group>`` by
+    ``tmpfiles.d``, separate from station-owned ``/run/silvasonic``) must
+    already exist as a real directory owned by ``root`` and not group- or
+    world-writable; the daemon never creates or ``chmod``s parent directories.
 
     When running unprivileged (development and container-free tests), an
     existing parent must be a real directory owned by the current user; a

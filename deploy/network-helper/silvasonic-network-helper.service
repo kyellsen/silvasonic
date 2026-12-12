@@ -11,9 +11,9 @@ Group=root
 # No RuntimeDirectory=silvasonic: /run/silvasonic (station-owned) and
 # /run/silvasonic-network-helper (0750 root:<station-group>) are separate
 # top-level directories owned by deploy/native/tmpfiles/silvasonic.conf
-# (ADR-0042 §2.4), so starting this unit never re-owns /run/silvasonic,
-# stopping it never deletes Recorder status files, and the station user cannot
-# rename the helper's socket directory.
+# (moving the socket dir out of station-owned /run/silvasonic so starting this
+# unit never re-owns /run/silvasonic, stopping it never deletes Recorder status
+# files, and the station user cannot rename the helper's socket directory).
 StateDirectory=silvasonic/network-helper
 StateDirectoryMode=0700
 
