@@ -58,7 +58,7 @@ class TestRecordingAudio:
         assert response.headers["accept-ranges"] == "bytes"
         assert "immutable" in response.headers["cache-control"]
         assert response.headers["x-content-type-options"] == "nosniff"
-        assert f"{rec.id}_processed.wav" in response.headers["content-disposition"]
+        assert response.headers["content-disposition"] == f'inline; filename="{rec.id}.wav"'
 
         response = await client.get(f"/api/v1/recordings/{rec.id}/audio", params={"stream": "raw"})
         assert response.content == raw
@@ -95,7 +95,7 @@ class TestRecordingAudio:
         audio_resp = await client.get(f"/api/v1/recordings/{rec.id}/audio")
         assert audio_resp.status_code == 200
         assert audio_resp.headers["content-type"] == "audio/flac"
-        assert f"{rec.id}_processed.flac" in audio_resp.headers["content-disposition"]
+        assert audio_resp.headers["content-disposition"] == 'inline; filename="seg.flac"'
         assert audio_resp.content.startswith(b"fLaC")
 
         ranged = await client.get(
@@ -114,7 +114,9 @@ class TestRecordingAudio:
         clip_resp = await client.get(f"/api/v1/detections/{det.id}/clip")
         assert clip_resp.status_code == 200
         assert clip_resp.headers["content-type"] == "audio/flac"
-        assert f"{det.id}.flac" in clip_resp.headers["content-disposition"]
+        assert (
+            clip_resp.headers["content-disposition"] == 'inline; filename="seg_clip_1000-4000.flac"'
+        )
 
     async def test_ranges(
         self, client: httpx.AsyncClient, station: Station, workspace: Path
