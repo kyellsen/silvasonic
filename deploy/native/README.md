@@ -358,3 +358,88 @@ Use this manual procedure if the first rollout must return to `v0.9.3` (containe
 - **Slice placement (design choice):** Only `silvasonic-recorder@.service` sits in `silvasonic-capture.slice` (under `silvasonic.slice`, preserving Stage 1's `CPUWeight=1000` / `IOWeight=1000` 10:1 precedence for capture). ADR-0042 names no custom slice for Stage 2 units; by design choice under the Stage 2 brief's slice rule (not an ADR mandate), all Stage 2 service units and the Caddy drop-in stay in systemd's default `system.slice` so analysis workers never inherit `silvasonic.slice`'s transitional `1000` weights over `journald`, `sshd`, or `NetworkManager`.
 - **Per-RAM-class worker drop-ins (`ram_dropin.py`):** Reads `/proc/meminfo` (`MemTotal` in MiB) for the Stage 2 installer (`<= 4096 MiB` -> BirdNET `448M/512M`, Bats `448M/512M`; `> 4096 MiB` -> BirdNET `1024M/1152M`, Bats `512M/640M`).
 - **4 GB Pi 5 budget & OOM hierarchy:** Enforced directly from the unit files by [`tests/unit/test_native_units.py`](../../tests/unit/test_native_units.py) against [ADR-0020](../../docs/adr/0020-resource-limits-qos.md) and [ADR-0042 §2.10](../../docs/adr/0042-native-units-rust-first.md) (ADR-0042's Processor budget row is updated in the later ADR-closure package).
+
+---
+
+## Moving a Stage 1 station to Stage 2 (TO-BE)
+
+> **Status:** `partial` — `deploy/native/migrate_station.py` is implemented and verified in unit tests (`tests/unit/test_migrate_station.py`) against fabricated `--root` trees, real SQLite databases, the real `deploy/native/install.py`, and fake host tools. **It has not yet been run on a physical station (TO-BE).**
+
+`deploy/native/migrate_station.py` performs the one-time cut-over of a running Stage 1 station (Podman user-session containers + native Rust Recorder + workspace in the login user's home directory) to Stage 2 (native systemd system units under `silvasonic.target`, system Caddy, `/var/lib/silvasonic`, and system user `silvasonic`), and provides the matching `rollback` path back to Stage 1. It uses the Python 3.11+ standard library only, prints one redacted JSON object on stdout per run, and delegates every release installation and host-file action to the sibling `deploy/native/install.py`.
+
+### What the Tool Does and Does Not Do
+
+**What it does:**
+
+- Runs read-only preflight checks (`check`) covering the Stage 1 `current` release and `station.env`, the Stage 2 tarball manifest, Caddy >= 2.8.0 and port conflicts, same-filesystem target path (`/var/lib/silvasonic`), free disk space (`>= 2 × DB size + 1 GiB`), `.env` secrets (`SILVASONIC_GATEWAY_PASSWORD_HASH`, `SILVASONIC_ENCRYPTION_KEY`) and existing credential consistency, local model hash verification, read-only SQLite `PRAGMA user_version` via `runuser`, active Recorder health, system user / `audio` group presence, leftovers, and `rclone` availability.
+- Disables and stops the login user's container stack (`systemctl --user disable --now silvasonic.service` and `podman stop` on running `silvasonic-*` containers, strictly via `runuser`).
+- Takes a `VACUUM INTO` snapshot of `silvasonic.db` as the database owner beside (not inside) the Stage 1 data directory while Recorders continue capturing audio.
+- Moves Stage 1 prototype leftovers (`/etc/systemd/journald.conf.d/60-silvasonic-persistent.conf` and `/etc/systemd/system/silvasonic-network-helper.service.d/10-prototype.conf`) into its state directory `/etc/silvasonic/stage2-migration/` (`0700 root:root`).
+- Creates the `silvasonic` system user and group when absent (or leaves an existing station user untouched without changing ownership).
+- Writes `/etc/silvasonic/credentials/encryption-key` (`0600 root:root`), `/etc/silvasonic/gateway.env` (`0600 root:root`), and — only when `SILVASONIC_FLEET_URL` is configured in `.env` — `/etc/silvasonic/fleet.env` (`0640 root:<station-group>`) and `/etc/silvasonic/credentials/fleet-token` (`0600 root:root`) before invoking `install.py`.
+- Stops active Recorders, atomically renames the Stage 1 workspace to `/var/lib/silvasonic` (preserving any existing `network-helper/` directory as `0700 root:root`), updates ownership without following symlinks, writes `/etc/silvasonic/station.env` via `install.py init-env` plus allowlisted non-secret keys (`SILVASONIC_API_WRITES_ENABLED`, `SILVASONIC_ARCHIVE_BUDGET_*`), installs the Stage 2 tarball with `--no-start-target --containers-stopped`, restarts and verifies Recorders on the new release while measuring `recording_gap_s`, then runs a second `install.py install --containers-stopped` to enable and start `silvasonic-database-migrate.service`, `silvasonic.target`, and `caddy.service` (plus reenabling/restarting `silvasonic-network-helper.service` if it was enabled before).
+- Verifies `silvasonic.target`, `caddy.service`, `GET http://127.0.0.1:8000/api/v1/health` (`200`), the Controller's first reconcile cycle and pre-existing `config/recorder/<id>.json` files, active Recorders still reporting `recording`, and a cleared installer pending marker.
+- Persists progress atomically to `/etc/silvasonic/stage2-migration/state.json` (`0600 root:root`, zero secrets) so an interrupted `forward` resumes without repeating completed steps, and rolls back automatically if steps 7–11 (while no Recorder runs) fail.
+
+**What it does not do:**
+
+- Never reboots the host and never modifies the kernel command line, boot order, or network configuration.
+- Never removes Podman images, stopped containers, volumes, or the Stage 1 repository checkout.
+- Never deletes any recorded audio, database file, database row, or system user/group; superseded host files are moved into `/etc/silvasonic/stage2-migration/` rather than deleted.
+- Never writes secrets to stdout, stderr, `state.json`, or any child process argument list.
+
+### Gateway Address After the Move
+
+After `forward` completes, the Station Gateway is served by system `caddy.service` on Caddy's listen address — **`:80` by default**, or the address passed to `--gateway-address` (written to `/etc/silvasonic/gateway.env` as `SILVASONIC_GATEWAY_ADDRESS`). The Stage 1 `SILVASONIC_GATEWAY_HTTP_PORT` (typically `8080`) is **not** carried over automatically unless explicitly passed via `--gateway-address`.
+
+### Operator Command Sequence (TO-BE)
+
+Stage `install.py`, `migrate_station.py`, and the verified Stage 2 tarball in a `0700` root-owned directory (e.g. `/root/silvasonic-release/`) first, then run as `root`:
+
+```bash
+# 1. Read-only preflight check (zero bytes modified)
+sudo python3 -I /root/silvasonic-release/migrate_station.py \
+  --old-repo /home/station/silvasonic \
+  check \
+  --tarball /root/silvasonic-release/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
+  --models-cache /root/silvasonic-models
+
+# 2. Optional dry-run preview of forward (zero bytes modified)
+sudo python3 -I /root/silvasonic-release/migrate_station.py \
+  --old-repo /home/station/silvasonic \
+  forward --dry-run \
+  --tarball /root/silvasonic-release/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
+  --models-cache /root/silvasonic-models
+
+# 3. Execute the cut-over (pass --gateway-address :<port> only if not using :80)
+sudo python3 -I /root/silvasonic-release/migrate_station.py \
+  --old-repo /home/station/silvasonic \
+  forward \
+  --tarball /root/silvasonic-release/silvasonic-<version>+<sha>-linux-arm64.tar.zst \
+  --models-cache /root/silvasonic-models
+
+# 4. Roll back to Stage 1 from state.json if needed (safe to run twice)
+sudo python3 -I /root/silvasonic-release/migrate_station.py rollback
+```
+
+### Exit Codes
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Success (including `check` when already migrated, or repeated `rollback`). |
+| `1` | A step failed and nothing was rolled back (steps 1–6 while Stage 1 Recorders still run, steps 12–13 while Stage 2 Recorders run, steps 7–11 with `--no-auto-rollback`, or an unhandled exception at the JSON boundary). |
+| `2` | CLI usage error (printed as JSON on stdout). |
+| `3` | Precondition failed; nothing changed (`check` failure, missing `state.json`, or `rollback` refused because the way back is closed). |
+| `5` | `forward` failed during steps 7–11 (while no Recorder was running) and rolled back automatically to Stage 1 with Recorders recording again. |
+| `6` | `forward` failed during steps 7–11 and automatic rollback failed too (`"recording": false` in JSON and one plain warning line on stderr stating that the station is not recording). |
+
+### What Stays on the Host and How Long the Way Back Stays Open
+
+To keep `rollback` self-contained and non-destructive (per [ADR-0042 §2.8](../../docs/adr/0042-native-units-rust-first.md)), the following stay on the host after a successful `forward`:
+
+- The **stopped Stage 1 container stack** (Podman images, stopped containers, and disabled user unit `~/.config/systemd/user/silvasonic.service`).
+- The **old Stage 1 repository checkout** and its `.env`.
+- The **pre-migration SQLite snapshot** (`silvasonic-stage1-snapshot-<YYYYMMDDTHHMMSSZ>.db`) beside the former workspace path.
+- The **migration state directory** (`/etc/silvasonic/stage2-migration/`, containing `state.json`, moved leftovers, pre-Step-10 Recorder drop-in backups, and Stage 1 `station.env`).
+
+**Fallback window:** `rollback` remains open **only until the next Stage 2 release is installed** via `install.py install`. Once a later Stage 2 release moves `/opt/silvasonic/previous` away from the recorded Stage 1 release id, `migrate_station.py rollback` refuses with exit code `3` and changes nothing. Recordings captured while Stage 2 ran are always kept during a rollback; if the database schema version rose under Stage 2, the Stage 2 `silvasonic.db` (together with `-wal` and `-shm`) is moved aside under a dated name in the same `database/` directory and replaced by a copy of the snapshot while keeping the snapshot file itself.
