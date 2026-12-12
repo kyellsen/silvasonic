@@ -5295,8 +5295,10 @@ def _preflight_explicit_rollback_db_choice(
         if db_mode == "restore":
             raise InstallerError(
                 EXIT_PRECONDITION,
-                f"cannot use --restore-database when rolling back to Stage 1 release {prev_id} "
-                "(Stage 1 does not use the database)",
+                f"cannot use --restore-database when rolling back to Stage 1 release {prev_id}: "
+                "a native Stage 1 release only manages the Recorder (no database access) and "
+                "rollback to Stage 1 never restores the database; restore a pre-migration "
+                "backup manually if returning to the container stack",
             )
         return
 
