@@ -30,7 +30,6 @@ import fcntl
 import grp
 import hashlib
 import importlib
-import io
 import json
 import math
 import os
@@ -694,6 +693,32 @@ def _is_safe_relpath(rel_path: str) -> bool:
     return all(part not in ("", ".", "..") for part in rel_path.split("/"))
 
 
+#: Streaming chunk size (bytes) for zstd/tar verification, extraction, and file hashing (L5).
+_TAR_STREAM_CHUNK_BYTES = 1024 * 1024
+
+#: Upper bound on in-memory buffering for ``manifest.json`` and ``deploy/native/`` host files.
+_MAX_RETAINED_HOST_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _file_size_and_sha256(path: Path) -> tuple[int, str]:
+    """Return ``(size_bytes, sha256_hex)`` for ``path`` using bounded streaming reads."""
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
+
+
+def _should_retain_tarball_member(rel_path: str) -> bool:
+    """Return True if a tarball member is small metadata/host-config needed before unpack."""
+    return rel_path == "manifest.json" or rel_path.startswith("deploy/native/")
+
+
 def _decompress_zstd(data: bytes) -> bytes:
     """Decompress a Zstandard frame using Python 3.14 stdlib or the ``zstd`` CLI."""
     try:
@@ -721,52 +746,167 @@ def _decompress_zstd(data: bytes) -> bytes:
     return proc.stdout
 
 
+@contextlib.contextmanager
+def _open_zstd_tar_stream(tarball_path: Path) -> Iterator[tarfile.TarFile]:
+    """Stream-open a ``.tar.zst`` archive using Python 3.14 stdlib or ``zstd -dc`` (L5)."""
+    try:
+        stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        stdlib_zstd = None
+
+    if stdlib_zstd is not None:
+        zstd_error_cls = getattr(stdlib_zstd, "ZstdError", None)
+        try:
+            with stdlib_zstd.open(tarball_path, "rb") as zfh:
+                with tarfile.open(fileobj=zfh, mode="r|") as tf:
+                    yield tf
+                # Drain any trailing tar padding / zstd frame checksum bytes.
+                while zfh.read(_TAR_STREAM_CHUNK_BYTES):
+                    pass
+        except Exception as exc:
+            if isinstance(exc, InstallerError):
+                raise
+            if zstd_error_cls is not None and isinstance(exc, zstd_error_cls):
+                raise InstallerError(EXIT_VERIFICATION, f"corrupted zstd tarball: {exc}") from exc
+            if isinstance(exc, (tarfile.TarError, EOFError)):
+                raise InstallerError(EXIT_VERIFICATION, f"corrupted tar archive: {exc}") from exc
+            if isinstance(exc, OSError):
+                raise InstallerError(
+                    EXIT_VERIFICATION, f"cannot read tarball {tarball_path}: {exc}"
+                ) from exc
+            raise
+        return
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            "zstd is required to unpack .tar.zst on Python <3.14; "
+            "install it with: sudo apt-get install -y zstd",
+        )
+    try:
+        proc = subprocess.Popen(
+            [zstd_bin, "-dc", str(tarball_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise InstallerError(
+            EXIT_VERIFICATION, f"cannot launch zstd for {tarball_path}: {exc}"
+        ) from exc
+
+    try:
+        if proc.stdout is None:
+            raise InstallerError(EXIT_VERIFICATION, "zstd stdout pipe unavailable")
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                yield tf
+            while proc.stdout.read(_TAR_STREAM_CHUNK_BYTES):
+                pass
+        except (tarfile.TarError, EOFError) as exc:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            if proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            rc = proc.wait()
+            if rc != 0:
+                err = stderr_bytes.decode("utf-8", "replace").strip()
+                raise InstallerError(EXIT_VERIFICATION, f"corrupted zstd tarball: {err}") from exc
+            raise InstallerError(EXIT_VERIFICATION, f"corrupted tar archive: {exc}") from exc
+
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            err = stderr_bytes.decode("utf-8", "replace").strip()
+            raise InstallerError(EXIT_VERIFICATION, f"corrupted zstd tarball: {err}")
+    finally:
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=5)
+
+
 def _read_and_verify_tarball(
     tarball_path: Path,
 ) -> tuple[dict[str, Any], dict[str, bytes], str]:
-    """Read ``tarball_path``, verify ``manifest.json`` and every file checksum in memory."""
+    """Stream ``tarball_path``, verify ``manifest.json`` and every file checksum in O(1) RAM.
+
+    Returns ``(manifest, host_files, release_id)`` where ``host_files`` retains only
+    ``manifest.json`` and ``deploy/native/**`` bytes needed for conflict checks and
+    ``--dry-run`` previews; all other members are hashed in streaming chunks without
+    buffering the full archive in RAM (L5).
+    """
     if not tarball_path.is_file():
         raise InstallerError(EXIT_VERIFICATION, f"tarball not found: {tarball_path}")
-    try:
-        raw_bytes = tarball_path.read_bytes()
-    except OSError as exc:
-        raise InstallerError(EXIT_VERIFICATION, f"cannot read tarball {tarball_path}: {exc}") from (
-            exc
-        )
 
-    tar_bytes = _decompress_zstd(raw_bytes)
-    files: dict[str, bytes] = {}
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-            for member in tf.getmembers():
-                if member.isdir():
-                    continue
-                if not member.isfile():
-                    raise InstallerError(
-                        EXIT_VERIFICATION,
-                        f"tarball contains unsafe non-regular member: {member.name!r}",
-                    )
-                if not _is_safe_relpath(member.name):
-                    raise InstallerError(
-                        EXIT_VERIFICATION,
-                        f"tarball contains unsafe member path: {member.name!r}",
-                    )
-                if member.name in files:
-                    raise InstallerError(
-                        EXIT_VERIFICATION,
-                        f"tarball contains duplicate member: {member.name!r}",
-                    )
-                fh = tf.extractfile(member)
-                if fh is None:
-                    raise InstallerError(EXIT_VERIFICATION, f"cannot read member {member.name!r}")
-                files[member.name] = fh.read()
-    except tarfile.TarError as exc:
-        raise InstallerError(EXIT_VERIFICATION, f"corrupted tar archive: {exc}") from exc
+    member_digests: dict[str, tuple[int, str]] = {}
+    host_files: dict[str, bytes] = {}
+    with _open_zstd_tar_stream(tarball_path) as tf:
+        for member in tf:
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball contains unsafe non-regular member: {member.name!r}",
+                )
+            if not _is_safe_relpath(member.name):
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball contains unsafe member path: {member.name!r}",
+                )
+            if member.name in member_digests:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball contains duplicate member: {member.name!r}",
+                )
+            fh = tf.extractfile(member)
+            if fh is None:
+                raise InstallerError(EXIT_VERIFICATION, f"cannot read member {member.name!r}")
+            retain = _should_retain_tarball_member(member.name)
+            chunks: list[bytes] = []
+            hasher = hashlib.sha256()
+            total_size = 0
+            while True:
+                chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                hasher.update(chunk)
+                if retain:
+                    if total_size > _MAX_RETAINED_HOST_FILE_BYTES:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball host/metadata member exceeds size limit: {member.name!r}",
+                        )
+                    chunks.append(chunk)
+            member_digests[member.name] = (total_size, hasher.hexdigest())
+            if retain:
+                host_files[member.name] = b"".join(chunks)
 
-    if "manifest.json" not in files:
+    if "manifest.json" not in host_files:
         raise InstallerError(EXIT_VERIFICATION, "manifest.json is missing from tarball")
     try:
-        manifest = json.loads(files["manifest.json"].decode("utf-8"))
+        manifest = json.loads(host_files["manifest.json"].decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InstallerError(EXIT_VERIFICATION, f"invalid manifest.json: {exc}") from exc
     if not isinstance(manifest, dict):
@@ -858,24 +998,23 @@ def _read_and_verify_tarball(
         if rel in listed:
             raise InstallerError(EXIT_VERIFICATION, f"duplicate artifact path in manifest: {rel!r}")
         listed.add(rel)
-        if rel not in files:
+        if rel not in member_digests:
             raise InstallerError(EXIT_VERIFICATION, f"manifest artifact missing in tarball: {rel}")
-        data = files[rel]
-        if not isinstance(size, int) or isinstance(size, bool) or len(data) != size:
+        actual_size, actual_sha = member_digests[rel]
+        if not isinstance(size, int) or isinstance(size, bool) or actual_size != size:
             raise InstallerError(
                 EXIT_VERIFICATION,
-                f"size mismatch for {rel}: manifest={size}, actual={len(data)}",
+                f"size mismatch for {rel}: manifest={size}, actual={actual_size}",
             )
         if not isinstance(sha, str) or not _SHA256_RE.match(sha):
             raise InstallerError(EXIT_VERIFICATION, f"invalid sha256 for {rel}: {sha!r}")
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != sha:
+        if actual_sha != sha:
             raise InstallerError(
                 EXIT_VERIFICATION,
-                f"sha256 mismatch for {rel}: manifest={sha}, actual={actual}",
+                f"sha256 mismatch for {rel}: manifest={sha}, actual={actual_sha}",
             )
 
-    extra = sorted(set(files) - listed - {"manifest.json"})
+    extra = sorted(set(member_digests) - listed - {"manifest.json"})
     if extra:
         raise InstallerError(
             EXIT_VERIFICATION,
@@ -899,7 +1038,7 @@ def _read_and_verify_tarball(
         )
 
     release_id = f"{version}+{commit[:8]}"
-    return manifest, files, release_id
+    return manifest, host_files, release_id
 
 
 def _release_dir_matches_manifest(release_dir: Path, manifest: dict[str, Any]) -> bool:
@@ -917,10 +1056,13 @@ def _release_dir_matches_manifest(release_dir: Path, manifest: dict[str, Any]) -
         target = release_dir / entry["path"]
         if not target.is_file():
             return False
-        data = target.read_bytes()
-        if len(data) != entry["size_bytes"]:
+        try:
+            actual_size, actual_sha = _file_size_and_sha256(target)
+        except OSError as _exc:
             return False
-        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        if actual_size != entry["size_bytes"]:
+            return False
+        if actual_sha != entry["sha256"]:
             return False
     return True
 
@@ -1254,6 +1396,8 @@ def _unpack_release(
     release_id: str,
     manifest: dict[str, Any],
     files: dict[str, bytes],
+    *,
+    tarball_path: Path | None = None,
 ) -> Path:
     """Unpack verified release files into ``<root>/opt/silvasonic/releases/<release_id>/``."""
     _check_installed_release_conflict(root, release_id, manifest, files["manifest.json"])
@@ -1270,21 +1414,102 @@ def _unpack_release(
             f"refusing to replace directory referenced by current/previous in place: {final_dir}",
         )
 
-    exec_paths = {
-        entry["path"] for entry in manifest["artifacts"] if bool(entry.get("executable", False))
+    expected_artifacts: dict[str, tuple[int, str, bool]] = {
+        entry["path"]: (
+            entry["size_bytes"],
+            entry["sha256"],
+            bool(entry.get("executable", False)),
+        )
+        for entry in manifest["artifacts"]
     }
+    exec_paths = {path for path, (_, _, is_exec) in expected_artifacts.items() if is_exec}
+    expected_manifest_bytes = files["manifest.json"]
+    expected_manifest_sha = hashlib.sha256(expected_manifest_bytes).hexdigest()
+
     stage_dir = releases_root / f".staging-{release_id}-{os.getpid()}"
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
 
     try:
         stage_dir.mkdir(mode=0o755)
-        for rel_path in sorted(files):
-            dest = stage_dir / rel_path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(files[rel_path])
-            mode = 0o755 if rel_path in exec_paths else 0o644
-            os.chmod(dest, mode)
+        if tarball_path is not None:
+            extracted: set[str] = set()
+            with _open_zstd_tar_stream(tarball_path) as tf:
+                for member in tf:
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball contains unsafe non-regular member: {member.name!r}",
+                        )
+                    if not _is_safe_relpath(member.name):
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball contains unsafe member path: {member.name!r}",
+                        )
+                    if member.name in extracted:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball contains duplicate member: {member.name!r}",
+                        )
+                    if member.name == "manifest.json":
+                        exp_size = len(expected_manifest_bytes)
+                        exp_sha = expected_manifest_sha
+                        is_exec = False
+                    elif member.name in expected_artifacts:
+                        exp_size, exp_sha, is_exec = expected_artifacts[member.name]
+                    else:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"unlisted file(s) in tarball: {member.name}",
+                        )
+                    fh = tf.extractfile(member)
+                    if fh is None:
+                        raise InstallerError(
+                            EXIT_VERIFICATION, f"cannot read member {member.name!r}"
+                        )
+                    dest = stage_dir / member.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    hasher = hashlib.sha256()
+                    written = 0
+                    with dest.open("wb") as out_fh:
+                        while True:
+                            chunk = fh.read(_TAR_STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > exp_size:
+                                raise InstallerError(
+                                    EXIT_VERIFICATION,
+                                    f"tarball changed during unpack: size mismatch for "
+                                    f"{member.name} (expected {exp_size})",
+                                )
+                            hasher.update(chunk)
+                            out_fh.write(chunk)
+                    actual_sha = hasher.hexdigest()
+                    if written != exp_size or actual_sha != exp_sha:
+                        raise InstallerError(
+                            EXIT_VERIFICATION,
+                            f"tarball changed during unpack: checksum/size mismatch for "
+                            f"{member.name}",
+                        )
+                    os.chmod(dest, 0o755 if is_exec else 0o644)
+                    extracted.add(member.name)
+            expected_all = set(expected_artifacts) | {"manifest.json"}
+            missing = sorted(expected_all - extracted)
+            if missing:
+                raise InstallerError(
+                    EXIT_VERIFICATION,
+                    f"tarball changed during unpack; missing: {', '.join(missing)}",
+                )
+        else:
+            for rel_path in sorted(files):
+                dest = stage_dir / rel_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(files[rel_path])
+                mode = 0o755 if rel_path in exec_paths else 0o644
+                os.chmod(dest, mode)
 
         # Ensure root ownership and non-group/world writability on every directory and file.
         is_root = os.geteuid() == 0
@@ -4559,7 +4784,7 @@ def _cmd_install_unlocked(
 
     version_output = ""
     if not dry_run:
-        _unpack_release(root, release_id, manifest, files)
+        _unpack_release(root, release_id, manifest, files, tarball_path=tarball_path)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
         if is_stage2:
             _verify_unpacked_venv_imports(release_dir, owner)
