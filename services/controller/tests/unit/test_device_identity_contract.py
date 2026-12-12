@@ -182,7 +182,10 @@ class TestDeviceIdentityContract:
 
         scanner = DeviceScanner(cards_path=cards_file)
         with (
-            patch("silvasonic.controller.device_scanner._get_usb_info_for_card", side_effect=lookup),
+            patch(
+                "silvasonic.controller.device_scanner._get_usb_info_for_card",
+                side_effect=lookup,
+            ),
             capture_logs() as logs,
         ):
             # Cycle 1: good mic accepted with exact case; bad mic refused and logged once.
