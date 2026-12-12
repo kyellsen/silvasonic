@@ -2504,7 +2504,7 @@
                     start_error = None
                     unit_state = _is_active(unit)
                     was_active = unit_state in ("active", "activating", "reloading")
-                    subprocess.run(
+                    trigger_proc = subprocess.run(
                         [
                             "udevadm", "trigger",
                             "--subsystem-match=sound",
@@ -2514,18 +2514,27 @@
                         ],
                         capture_output=True, text=True, check=False,
                     )
-                    triggered = True
-                    info_proc = subprocess.run(
-                        [
-                            "udevadm", "info",
-                            "--query=property",
-                            f"--path={sound_dir / card_name}",
-                        ],
-                        capture_output=True, text=True, check=False,
-                    )
-                    udev_wants, udev_wants_error = _parse_udev_wants(
-                        info_proc.stdout, info_proc.stderr, info_proc.returncode, unit
-                    )
+                    if trigger_proc.returncode != 0:
+                        trig_err = (trigger_proc.stderr or "").strip()[:300]
+                        udev_wants = False
+                        udev_wants_error = (
+                            f"udevadm trigger exit {trigger_proc.returncode}: {trig_err}"
+                            if trig_err
+                            else f"udevadm trigger exit {trigger_proc.returncode}"
+                        )
+                    else:
+                        triggered = True
+                        info_proc = subprocess.run(
+                            [
+                                "udevadm", "info",
+                                "--query=property",
+                                f"--path={sound_dir / card_name}",
+                            ],
+                            capture_output=True, text=True, check=False,
+                        )
+                        udev_wants, udev_wants_error = _parse_udev_wants(
+                            info_proc.stdout, info_proc.stderr, info_proc.returncode, unit
+                        )
                     if was_active:
                         start_path = "already_active"
                     else:
