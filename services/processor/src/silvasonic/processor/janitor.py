@@ -1567,6 +1567,8 @@ def _parse_and_check_closed_journal(
     workspace: str,
     filename: str,
     result: JournalPruneResult,
+    *,
+    on_progress: Callable[[], None] | None = None,
 ) -> tuple[
     Literal["ok", "kept_audio_on_disk", "truncated", "unreadable"],
     tuple[str, ...],
@@ -1612,6 +1614,8 @@ def _parse_and_check_closed_journal(
     raw_paths_set: dict[str, None] = {}
     audio_paths_set: dict[str, None] = {}
     for line_no, line in enumerate(decoded.splitlines(), start=1):
+        if on_progress is not None and line_no % 2048 == 0:
+            on_progress()
         stripped = line.strip()
         if not stripped:
             log.warning(
@@ -1751,6 +1755,7 @@ def _scan_journal_candidates_sync(
     *,
     state: JournalPruneState | None = None,
     now_mono: float | None = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> list[_JournalCandidate]:
     """Inspect ``<workspace>/journal/`` files; return only eligible closed-day candidates.
 
@@ -1928,6 +1933,8 @@ def _scan_journal_candidates_sync(
             # still exists in data/{raw,processed}, skip reading/parsing completely.
             if dates_with_audio is None:
                 dates_with_audio = _workspace_audio_dates(workspace, ws_path, state, scan_mono)
+                if on_progress is not None:
+                    on_progress()
             if file_date.isoformat() in dates_with_audio:
                 log.debug(
                     "janitor.journal_kept_audio_on_disk",
@@ -1938,6 +1945,8 @@ def _scan_journal_candidates_sync(
                 result.kept_audio_on_disk += 1
                 continue
 
+            if on_progress is not None:
+                on_progress()
             try:
                 raw = jpath.read_bytes()
             except OSError as exc:
@@ -1960,7 +1969,12 @@ def _scan_journal_candidates_sync(
                 continue
 
             status, raw_paths, audio_paths = _parse_and_check_closed_journal(
-                raw, recordings_dir, workspace, fname, result
+                raw,
+                recordings_dir,
+                workspace,
+                fname,
+                result,
+                on_progress=on_progress,
             )
             if status in ("truncated", "unreadable"):
                 if state is not None:
@@ -2002,10 +2016,13 @@ def _unlink_verified_journals_sync(
     result: JournalPruneResult,
     *,
     state: JournalPruneState | None = None,
+    on_progress: Callable[[], None] | None = None,
 ) -> None:
     """Re-verify stat identity and audio absence, then unlink ONLY journal files."""
     root = recordings_dir.resolve()
     for cand in verified:
+        if on_progress is not None:
+            on_progress()
         try:
             lstat = os.lstat(cand.path)
         except FileNotFoundError:
@@ -2161,6 +2178,7 @@ async def _verify_and_prune_journal_candidates(
             verified,
             result,
             state=state,
+            on_progress=on_progress,
         )
 
 
@@ -2202,6 +2220,7 @@ async def prune_closed_journals(
         result,
         state=state,
         now_mono=now_mono,
+        on_progress=on_progress,
     )
     if not candidates:
         return result
@@ -2241,6 +2260,7 @@ async def prune_closed_journals_safe(
         result,
         state=state,
         now_mono=now_mono,
+        on_progress=on_progress,
     )
     if not candidates:
         return result
