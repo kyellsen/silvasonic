@@ -1,9 +1,20 @@
-"""Indexer — Filesystem polling and recording registration.
+"""Indexer — Segment journal ingestion, filesystem polling, and recording registration.
 
-Lists the Recorder workspace for promoted audio files in
-``{recordings_dir}/*/data/processed/*.{flac,wav}`` and ``*/data/raw/*.{flac,wav}``,
-extracts metadata via ``soundfile``, and registers new recordings in
-the ``recordings`` table.
+Tails each microphone's daily UTC segment journal
+(``{recordings_dir}/{workspace}/journal/segments-YYYY-MM-DD.jsonl``, ADR-0042 §2.7,
+B-7, Ruling S-1) incrementally by ``(inode, byte_offset)`` and lists the Recorder
+workspace for promoted audio files in ``{recordings_dir}/*/data/processed/*.{flac,wav}``
+and ``*/data/raw/*.{flac,wav}``.
+
+Under Ruling S-1 every file promoted into ``data/<stream>/`` has already
+completed ``fsync`` and directory sync — ``.buffer/`` is never inspected.
+The directory stays the truth for file existence (a journal line whose audio
+files are absent on disk never produces a ``recordings`` row); the journal is
+the truth for metadata (avoiding ``soundfile`` header decoding for journaled
+segments while falling back seamlessly to directory + ``soundfile`` probing
+for unjournaled legacy ``.wav`` or ``.buffer/``-rescued ``.flac`` files).
+Consecutive journal lines carrying different ``run_id`` values emit the exact
+cross-run gap computed from ``started_at``, ``frames``, and ``sample_rate_hz``.
 
 **One row per segment.**  Both streams of a segment carry the same name
 (ADR-0011) and the raw stream is always recorded, so a segment is named by
@@ -41,20 +52,26 @@ microphones where ``processed_enabled=false`` in the microphone profile.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import stat
 import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import soundfile as sf
 import structlog
+from pydantic import ValidationError
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
 from silvasonic.core.database.schema import SchemaVersionError
+from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
 from silvasonic.processor.modules.indexer_stats import IndexerStats
 from sqlalchemy import bindparam, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -97,6 +114,144 @@ PAIR_GRACE_S = 30.0
 #: registered are checked again.
 UNREGISTERED_RECHECK_S = 60.0
 
+#: Daily UTC segment journal filename pattern (ADR-0042 §2.7, B-7).
+JOURNAL_FILENAME_REGEX = re.compile(r"^segments-(\d{4}-\d{2}-\d{2})\.jsonl$")
+
+#: Highest segment-journal major version this Indexer understands (B-2).
+JOURNAL_SUPPORTED_MAJOR = 1
+
+#: Maximum byte length accepted for a single journal line (matches Rust journal.rs).
+_MAX_JOURNAL_LINE_BYTES = 1024 * 1024
+
+#: Upper bound on cached journal entries whose audio files are not on disk, per
+#: workspace, keeping memory bounded on restarts over multi-day journals.
+_MAX_UNMATERIALIZED_JOURNAL_ENTRIES = 1024
+
+
+def parse_journal_date(filename: str) -> date | None:
+    """Parse ``YYYY-MM-DD`` from ``segments-YYYY-MM-DD.jsonl``, or return ``None``."""
+    match = JOURNAL_FILENAME_REGEX.fullmatch(filename)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class CrossRunGap:
+    """Gap between consecutive journal entries carrying different ``run_id`` values."""
+
+    workspace: str
+    prev_run_id: str
+    run_id: str
+    prev_segment: str
+    segment: str
+    gap_s: float
+
+
+@dataclass
+class _JournalCursor:
+    """Incremental reader state (inode + byte offset) for one daily journal file."""
+
+    inode: int
+    offset: int
+
+
+def _parse_journal_line(
+    raw_line: bytes, workspace: str, journal_file: str
+) -> SegmentJournalEntry | None:
+    """Parse and validate one complete newline-terminated segment-journal line.
+
+    Tolerates unknown top-level and nested fields within major version 1 (B-2),
+    logs and refuses ``v > 1`` without crashing, and verifies that each listed
+    filename stem matches ``entry.segment``.
+    """
+    try:
+        line_str = raw_line.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error=f"utf8: {exc}",
+        )
+        return None
+    if not line_str:
+        return None
+    try:
+        data = json.loads(line_str)
+    except json.JSONDecodeError as exc:
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error=f"json: {exc.msg}",
+        )
+        return None
+    if not isinstance(data, dict):
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error="expected JSON object",
+        )
+        return None
+
+    raw_v = data.get("v", 1)
+    if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v < 1:
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error=f"invalid version {raw_v!r}",
+        )
+        return None
+    if raw_v > JOURNAL_SUPPORTED_MAJOR:
+        log.warning(
+            "indexer.journal_unsupported_version",
+            workspace=workspace,
+            journal_file=journal_file,
+            version=raw_v,
+        )
+        return None
+
+    try:
+        entry = SegmentJournalEntry.model_validate(data)
+    except ValidationError as exc:
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error=str(exc.errors(include_url=False, include_input=False)),
+        )
+        return None
+
+    raw_stem = entry.files.raw.name.rsplit(".", 1)[0]
+    if raw_stem != entry.segment:
+        log.warning(
+            "indexer.journal_line_invalid",
+            workspace=workspace,
+            journal_file=journal_file,
+            error=f"raw name {entry.files.raw.name!r} does not match segment {entry.segment!r}",
+        )
+        return None
+    if entry.files.processed is not None:
+        proc_stem = entry.files.processed.name.rsplit(".", 1)[0]
+        if proc_stem != entry.segment:
+            log.warning(
+                "indexer.journal_line_invalid",
+                workspace=workspace,
+                journal_file=journal_file,
+                error=(
+                    f"processed name {entry.files.processed.name!r} "
+                    f"does not match segment {entry.segment!r}"
+                ),
+            )
+            return None
+    return entry
+
 
 @dataclass
 class WavMeta:
@@ -134,6 +289,7 @@ class IndexResult:
     completed: int = 0
     waiting: int = 0
     database_error: str | None = None
+    cross_run_gaps: list[CrossRunGap] = field(default_factory=list)
 
 
 class Candidate(NamedTuple):
@@ -217,38 +373,229 @@ class IndexerState:
         listings: Directory listings taken so far, for tests and diagnosis.
     """
 
-    def __init__(self, pair_grace_s: float = PAIR_GRACE_S) -> None:
+    def __init__(
+        self,
+        pair_grace_s: float = PAIR_GRACE_S,
+        *,
+        on_progress: Callable[[], None] | None = None,
+    ) -> None:
         """Start with nothing known: the first cycle checks every file once.
 
         Args:
             pair_grace_s: How long one file of a dual-stream segment waits
                 for the other.
+            on_progress: Optional callback invoked during long indexing cycles
+                (for example ``health.touch`` to keep the systemd watchdog fresh).
         """
         self._directories: dict[tuple[str, str], _StreamDirectory] = {}
         #: Monotonic time each incomplete segment was first seen.
         self._first_seen: dict[tuple[str, str], float] = {}
         self.pair_grace_s = pair_grace_s
+        self.on_progress = on_progress
         self.broken: set[str] = set()
         #: Workspaces whose microphone was not registered, with the monotonic
         #: time of that check: their files wait ``UNREGISTERED_RECHECK_S``.
         self.unregistered: dict[str, float] = {}
         self.listings = 0
+        #: Per ``(workspace, journal_filename)`` incremental read cursor.
+        self._journal_cursors: dict[tuple[str, str], _JournalCursor] = {}
+        #: Per workspace cached journal entries keyed by ``files.raw.name``.
+        self._journal_entries: dict[str, OrderedDict[str, SegmentJournalEntry]] = {}
+        #: Last valid journal entry seen per workspace, for cross-run gap calculation.
+        self._last_journal_entry: dict[str, SegmentJournalEntry] = {}
+        #: Cross-run gaps observed during the most recent refresh(es).
+        self._pending_cross_run_gaps: list[CrossRunGap] = []
+
+    def _record_journal_entry(self, workspace: str, entry: SegmentJournalEntry) -> None:
+        """Store a parsed journal entry and emit cross-run gap / loss events."""
+        prev = self._last_journal_entry.get(workspace)
+        if prev is not None and prev.run_id != entry.run_id:
+            prev_end = prev.started_at + timedelta(
+                seconds=prev.files.raw.frames / prev.files.raw.sample_rate_hz
+            )
+            gap_s = (entry.started_at - prev_end).total_seconds()
+            gap = CrossRunGap(
+                workspace=workspace,
+                prev_run_id=prev.run_id,
+                run_id=entry.run_id,
+                prev_segment=prev.segment,
+                segment=entry.segment,
+                gap_s=gap_s,
+            )
+            self._pending_cross_run_gaps.append(gap)
+            log.warning(
+                "indexer.cross_run_gap",
+                workspace=gap.workspace,
+                prev_run_id=gap.prev_run_id,
+                run_id=gap.run_id,
+                prev_segment=gap.prev_segment,
+                segment=gap.segment,
+                gap_s=gap.gap_s,
+            )
+        self._last_journal_entry[workspace] = entry
+
+        if entry.frames_lost_before > 0:
+            log.warning(
+                "indexer.segment_frames_lost",
+                workspace=workspace,
+                segment=entry.segment,
+                run_id=entry.run_id,
+                sequence=entry.sequence,
+                frames_lost_before=entry.frames_lost_before,
+            )
+
+        bucket = self._journal_entries.setdefault(workspace, OrderedDict())
+        key = entry.files.raw.name
+        bucket[key] = entry
+        bucket.move_to_end(key)
+
+    def _refresh_journals(self, recordings_dir: Path, workspaces: list[str]) -> set[str]:
+        """Tail daily segment journals incrementally; return workspaces with new entries."""
+        present_journals: set[tuple[str, str]] = set()
+        workspaces_with_new: set[str] = set()
+
+        for workspace in sorted(workspaces):
+            jdir = recordings_dir / workspace / "journal"
+            try:
+                with os.scandir(jdir) as listing:
+                    daily_files: list[tuple[date, str, Path]] = []
+                    for entry in listing:
+                        parsed_date = parse_journal_date(entry.name)
+                        if parsed_date is not None:
+                            daily_files.append((parsed_date, entry.name, Path(entry.path)))
+            except FileNotFoundError, NotADirectoryError:
+                continue
+            except OSError as exc:
+                log.warning(
+                    "indexer.journal_dir_unreadable",
+                    workspace=workspace,
+                    error=repr(exc),
+                )
+                continue
+
+            daily_files.sort(key=lambda item: (item[0], item[1]))
+            for _file_date, fname, jpath in daily_files:
+                try:
+                    st = os.stat(jpath)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+
+                cursor_key = (workspace, fname)
+                present_journals.add(cursor_key)
+                cursor = self._journal_cursors.get(cursor_key)
+                if cursor is None or cursor.inode != st.st_ino or st.st_size < cursor.offset:
+                    offset = 0
+                else:
+                    offset = cursor.offset
+
+                if st.st_size == offset:
+                    self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
+                    continue
+
+                try:
+                    with jpath.open("rb") as fh:
+                        fh.seek(offset)
+                        while True:
+                            raw_line = fh.readline(_MAX_JOURNAL_LINE_BYTES + 1)
+                            if not raw_line:
+                                break
+                            if not raw_line.endswith(b"\n"):
+                                if len(raw_line) <= _MAX_JOURNAL_LINE_BYTES:
+                                    # Unterminated trailing line at EOF: retry next cycle
+                                    break
+                                # Oversized line: drain to newline (or stop if unterminated EOF)
+                                consumed = len(raw_line)
+                                terminated = False
+                                while True:
+                                    chunk = fh.readline(65536)
+                                    if not chunk:
+                                        break
+                                    consumed += len(chunk)
+                                    if chunk.endswith(b"\n"):
+                                        terminated = True
+                                        break
+                                if not terminated:
+                                    break
+                                offset += consumed
+                                log.warning(
+                                    "indexer.journal_line_invalid",
+                                    workspace=workspace,
+                                    journal_file=fname,
+                                    error="line exceeds maximum length",
+                                )
+                                continue
+
+                            offset += len(raw_line)
+                            parsed = _parse_journal_line(raw_line, workspace, fname)
+                            if parsed is not None:
+                                self._record_journal_entry(workspace, parsed)
+                                workspaces_with_new.add(workspace)
+                except OSError as exc:
+                    log.warning(
+                        "indexer.journal_read_failed",
+                        workspace=workspace,
+                        journal_file=fname,
+                        error=repr(exc),
+                    )
+                    continue
+
+                self._journal_cursors[cursor_key] = _JournalCursor(st.st_ino, offset)
+
+        for stale_key in self._journal_cursors.keys() - present_journals:
+            del self._journal_cursors[stale_key]
+
+        return workspaces_with_new
+
+    def _prune_journal_entries(self, workspaces: set[str]) -> None:
+        """Drop already-known entries and bound unmaterialized journal entries per workspace."""
+        for stale_ws in list(self._journal_entries.keys() - workspaces):
+            del self._journal_entries[stale_ws]
+            self._last_journal_entry.pop(stale_ws, None)
+
+        for workspace, bucket in list(self._journal_entries.items()):
+            raw_dir = self._directories.get((workspace, RAW))
+            proc_dir = self._directories.get((workspace, PROCESSED))
+            pending_names = (raw_dir.pending if raw_dir else set()) | (
+                proc_dir.pending if proc_dir else set()
+            )
+            known_names = (raw_dir.known if raw_dir else set()) | (
+                proc_dir.known if proc_dir else set()
+            )
+
+            # Drop entries whose files are already known and no longer pending
+            for name in list(bucket):
+                if name in known_names and name not in pending_names:
+                    del bucket[name]
+
+            # Cap unmaterialized entries (files not currently pending on disk)
+            unmaterialized = [name for name in bucket if name not in pending_names]
+            overflow = len(unmaterialized) - _MAX_UNMATERIALIZED_JOURNAL_ENTRIES
+            if overflow > 0:
+                for name in unmaterialized[:overflow]:
+                    del bucket[name]
 
     def refresh(self, recordings_dir: Path) -> None:
-        """List again every stream directory that changed since its last listing.
+        """List again every stream directory that changed and tail segment journals.
 
         Blocking file-system work: the Indexer runs it in a worker thread.
         Files gone from a listed directory are forgotten, so what the state
         holds stays bounded by the disk.  A directory that cannot be read
-        keeps its last listing.
+        keeps its last listing.  Under Ruling S-1, promoted files in ``data/``
+        are already fsynced — ``.buffer/`` is never inspected.
         """
         now_mono = time.monotonic()
         try:
             workspaces = [entry.name for entry in os.scandir(recordings_dir) if entry.is_dir()]
         except FileNotFoundError:
             workspaces = []
+
+        workspaces_with_new_journal = self._refresh_journals(recordings_dir, workspaces)
+
         present: set[tuple[str, str]] = set()
         for workspace in workspaces:
+            force_list = workspace in workspaces_with_new_journal
             for stream in _STREAMS:
                 path = recordings_dir / workspace / "data" / stream
                 key = (workspace, stream)
@@ -258,7 +605,7 @@ class IndexerState:
                     continue
                 present.add(key)
                 directory = self._directories.setdefault(key, _StreamDirectory())
-                if directory.is_current(mtime_ns, now_mono):
+                if not force_list and directory.is_current(mtime_ns, now_mono):
                     continue
                 listed_wall_ns = time.time_ns()
                 try:
@@ -274,6 +621,24 @@ class IndexerState:
                 directory.listed_mono = now_mono
         for key in self._directories.keys() - present:
             del self._directories[key]
+
+        self._prune_journal_entries(set(workspaces))
+
+    def journal_entry(self, workspace: str, filename: str) -> SegmentJournalEntry | None:
+        """Return the cached segment-journal entry for ``(workspace, filename)``, if any."""
+        bucket = self._journal_entries.get(workspace)
+        return bucket.get(filename) if bucket is not None else None
+
+    def journal_cursor(self, workspace: str, journal_filename: str) -> tuple[int, int] | None:
+        """Return ``(inode, byte_offset)`` tracked for a daily journal file, or ``None``."""
+        cursor = self._journal_cursors.get((workspace, journal_filename))
+        return (cursor.inode, cursor.offset) if cursor is not None else None
+
+    def drain_cross_run_gaps(self) -> list[CrossRunGap]:
+        """Return and clear cross-run gaps detected since the last drain."""
+        gaps = self._pending_cross_run_gaps
+        self._pending_cross_run_gaps = []
+        return gaps
 
     def segments(self, now: float | None = None) -> list[Segment]:
         """Return the segments with a file to register, oldest name first.
@@ -313,13 +678,17 @@ class IndexerState:
                     continue
                 key = (workspace, name)
                 first_seen[key] = self._first_seen.get(key, now)
+                entry = self.journal_entry(workspace, name)
+                seg_dual_stream = (
+                    entry.files.processed is not None if entry is not None else dual_stream
+                )
                 found.append(
                     Segment(
                         workspace,
                         name,
                         frozenset(new),
                         frozenset(present),
-                        dual_stream,
+                        seg_dual_stream,
                         now - first_seen[key],
                     )
                 )
@@ -335,6 +704,13 @@ class IndexerState:
                 directory.known.add(segment.name)
                 directory.pending.discard(segment.name)
         self._first_seen.pop((segment.workspace, segment.name), None)
+        still_pending = any(
+            (directory := self._directories.get((segment.workspace, stream))) is not None
+            and segment.name in directory.pending
+            for stream in _STREAMS
+        )
+        if not still_pending and (bucket := self._journal_entries.get(segment.workspace)):
+            bucket.pop(segment.name, None)
 
     def is_known(self, rel_path: str) -> bool:
         """Whether the file at ``rel_path`` is known to be indexed."""
@@ -461,11 +837,47 @@ def _read_metadata(
     return meta
 
 
+def _metadata_from_journal(
+    entry: SegmentJournalEntry, segment: Segment, streams: frozenset[str]
+) -> dict[str, WavMeta] | None:
+    """Build ``WavMeta`` from a validated segment-journal entry without touching audio files.
+
+    Returns ``None`` if *entry* does not cover every requested stream in *streams*,
+    signalling the caller to fall back to :func:`_read_metadata`.
+    """
+    meta: dict[str, WavMeta] = {}
+    if RAW in streams:
+        raw_entry = entry.files.raw
+        if raw_entry.name != segment.name:
+            return None
+        meta[RAW] = WavMeta(
+            duration_s=raw_entry.frames / raw_entry.sample_rate_hz,
+            sample_rate_hz=raw_entry.sample_rate_hz,
+            channels=raw_entry.channels,
+            size_bytes=raw_entry.size_bytes,
+        )
+    if PROCESSED in streams:
+        proc_entry = entry.files.processed
+        if proc_entry is None or proc_entry.name != segment.name:
+            return None
+        meta[PROCESSED] = WavMeta(
+            duration_s=proc_entry.frames / proc_entry.sample_rate_hz,
+            sample_rate_hz=proc_entry.sample_rate_hz,
+            channels=proc_entry.channels,
+            size_bytes=proc_entry.size_bytes,
+        )
+    return meta
+
+
 async def _insert(
     session: AsyncSession,
     segment: Segment,
     microphone_id: uuid.UUID,
     meta: dict[str, WavMeta],
+    *,
+    started_at: datetime | None = None,
+    clock_synced: bool | None = None,
+    duration_s: float | None = None,
 ) -> bool:
     """Register ``segment`` with the files in ``meta``; ``False`` if its row exists.
 
@@ -477,19 +889,26 @@ async def _insert(
     native = raw if raw is not None else processed
     if native is None:  # pragma: no cover - a segment has at least one file
         raise ValueError(f"no file of segment {segment.raw_path}")
+    resolved_started_at = (
+        started_at.astimezone(UTC) if started_at is not None else parse_timestamp(segment.name)
+    )
+    resolved_clock_synced = (
+        clock_synced if clock_synced is not None else is_clock_synced(segment.name)
+    )
+    resolved_duration_s = duration_s if duration_s is not None else (processed or native).duration_s
     statement = (
         sqlite_insert(Recording)
         .values(
-            started_at=parse_timestamp(segment.name),
+            started_at=resolved_started_at,
             microphone_id=microphone_id,
             raw_path=segment.raw_path,
             processed_path=segment.processed_path if processed is not None else None,
-            duration_s=(processed or native).duration_s,
+            duration_s=resolved_duration_s,
             sample_rate_hz=native.sample_rate_hz,
             channels=native.channels,
             raw_size_bytes=raw.size_bytes if raw is not None else 0,
             processed_size_bytes=processed.size_bytes if processed is not None else 0,
-            clock_synced=is_clock_synced(segment.name),
+            clock_synced=resolved_clock_synced,
         )
         .on_conflict_do_nothing(index_elements=["raw_path"])
     )
@@ -582,6 +1001,9 @@ async def index_recordings(
     result = IndexResult()
     state = state if state is not None else IndexerState()
     await asyncio.to_thread(state.refresh, recordings_dir)
+    result.cross_run_gaps = state.drain_cross_run_gaps()
+    if state.on_progress is not None:
+        state.on_progress()
     segments = state.segments()
     if not segments:
         return result
@@ -593,6 +1015,8 @@ async def index_recordings(
     microphone_ids: dict[str, uuid.UUID | None] = {}
 
     for segment in segments:
+        if state.on_progress is not None:
+            state.on_progress()
         row = existing.get(segment.raw_path)
         if row is not None:
             streams = _lacking(segment, row)
@@ -640,7 +1064,27 @@ async def index_recordings(
                 if state.unregistered.pop(workspace_name, None) is not None:
                     log.info("indexer.microphone_registered", workspace_name=workspace_name)
 
-            meta = await asyncio.to_thread(_read_metadata, recordings_dir, segment, streams)
+            journal_entry = state.journal_entry(segment.workspace, segment.name)
+            journal_meta = (
+                _metadata_from_journal(journal_entry, segment, streams)
+                if journal_entry is not None
+                else None
+            )
+            if journal_meta is not None and journal_entry is not None:
+                meta = journal_meta
+                insert_started_at: datetime | None = journal_entry.started_at
+                insert_clock_synced: bool | None = journal_entry.clock_synced
+                insert_duration_s: float | None = (
+                    journal_meta[RAW].duration_s
+                    if RAW in journal_meta
+                    else next(iter(journal_meta.values())).duration_s
+                )
+            else:
+                meta = await asyncio.to_thread(_read_metadata, recordings_dir, segment, streams)
+                insert_started_at = None
+                insert_clock_synced = None
+                insert_duration_s = None
+
             if row is None and microphone_id is not None:
                 if not segment.complete:
                     log.warning(
@@ -649,7 +1093,15 @@ async def index_recordings(
                         present=sorted(segment.present),
                         waited_s=round(segment.waited_s, 1),
                     )
-                if await _insert(session, segment, microphone_id, meta):
+                if await _insert(
+                    session,
+                    segment,
+                    microphone_id,
+                    meta,
+                    started_at=insert_started_at,
+                    clock_synced=insert_clock_synced,
+                    duration_s=insert_duration_s,
+                ):
                     result.new += 1
                     if stats:
                         stats.record_indexed(
