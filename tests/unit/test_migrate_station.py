@@ -1320,6 +1320,15 @@ def _setup_stage1_station(
     )
 
 
+def _load_migrate_module() -> Any:
+    spec = importlib.util.spec_from_file_location("migrate_station", _MIGRATE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["migrate_station"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _check_argv(fx: Stage1Fixture, *extra: str) -> list[str]:
     return [
         "--root",
@@ -1529,10 +1538,7 @@ class TestMigrateCheck:
     ) -> None:
         fx = _setup_stage1_station(tmp_path)
         try:
-            spec = importlib.util.spec_from_file_location("migrate_station", _MIGRATE_SCRIPT)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            mod = _load_migrate_module()
             monkeypatch.setenv("PATH", str(fx.bin_dir))
             monkeypatch.setattr(
                 mod,
@@ -1557,10 +1563,7 @@ class TestMigrateCheck:
     ) -> None:
         fx = _setup_stage1_station(tmp_path)
         try:
-            spec = importlib.util.spec_from_file_location("migrate_station", _MIGRATE_SCRIPT)
-            assert spec is not None and spec.loader is not None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            mod = _load_migrate_module()
             monkeypatch.setenv("PATH", str(fx.bin_dir))
             monkeypatch.setattr(mod, "_disk_free_bytes", lambda _p: 512 * 1024 * 1024)
 
