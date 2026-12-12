@@ -9,6 +9,7 @@ executables on ``PATH``.
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib
@@ -18,6 +19,7 @@ import json
 import os
 import platform
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from silvasonic.core.database.schema import STATION_APPLICATION_ID
 from silvasonic.core.schemas.release import ReleaseManifest
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -1738,3 +1741,832 @@ class TestStage2ModelStaging:
         assert code_skip == 0, out_skip
         assert out_skip["ok"] is True
         assert out_skip["models"]["skipped_all"] is True
+
+
+def _create_station_sqlite_db(
+    db_path: Path,
+    *,
+    schema_version: int = 1,
+    station_name: str = "station-alpha",
+    leave_uncheckpointed_wal: bool = False,
+) -> None:
+    """Create a genuine WAL-mode SQLite station DB with ``STATION_APPLICATION_ID``."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute(f"PRAGMA application_id = {STATION_APPLICATION_ID}")
+        conn.execute("CREATE TABLE stations (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        conn.execute("INSERT INTO stations (id, name) VALUES (1, ?)", (station_name,))
+        if schema_version >= 2:
+            conn.execute("CREATE TABLE v2_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            conn.execute("INSERT INTO v2_notes (id, body) VALUES (1, 'from-v2')")
+        conn.execute(f"PRAGMA user_version = {schema_version}")
+        if not leave_uncheckpointed_wal:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    os.chmod(db_path, 0o644)
+
+
+def _make_migrating_venv_python_bytes(
+    *,
+    target_schema_version: int,
+    fail_migrate: bool = False,
+) -> bytes:
+    """Build a fake ``venv/bin/python`` that runs real ``silvasonic.core.database.migrate``."""
+    core_src = str(_ROOT / "packages" / "core" / "src")
+    script = (
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if '-m' in args:\n"
+        "    m_idx = args.index('-m')\n"
+        "    if m_idx + 1 < len(args) and args[m_idx + 1] == 'silvasonic.core.database.migrate':\n"
+        f"        sys.path.insert(0, {core_src!r})\n"
+        "        from silvasonic.core.database import migrate as db_migrate\n"
+        "        from silvasonic.core.database.schema import Migration\n"
+        "        steps = [\n"
+        "            Migration(\n"
+        "                1, 'init',\n"
+        "                'CREATE TABLE stations (id INTEGER PRIMARY KEY, name TEXT NOT NULL);',\n"
+        "            ),\n"
+        "        ]\n"
+        f"        if {target_schema_version} >= 2:\n"
+        f"            if {fail_migrate!r}:\n"
+        "                steps.append(\n"
+        "                    Migration(2, 'broken', 'INSERT INTO nonexistent_table VALUES (1);')\n"
+        "                )\n"
+        "            else:\n"
+        "                steps.append(\n"
+        "                    Migration(\n"
+        "                        2,\n"
+        "                        'add_v2_notes',\n"
+        '                        "CREATE TABLE v2_notes "\n'
+        '                        "(id INTEGER PRIMARY KEY, body TEXT NOT NULL); "\n'
+        "                        \"INSERT INTO v2_notes (id, body) VALUES (1, 'from-v2');\",\n"
+        "                    )\n"
+        "                )\n"
+        f"        if {target_schema_version} >= 3:\n"
+        "            steps.append(\n"
+        "                Migration(\n"
+        "                    3,\n"
+        "                    'add_v3_flags',\n"
+        "                    'CREATE TABLE v3_flags '\n"
+        "                    '(id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);',\n"
+        "                )\n"
+        "            )\n"
+        "        rc = db_migrate.main(args[m_idx + 2 :], available=steps)\n"
+        "        sys.exit(rc)\n"
+        "env = dict(os.environ)\n"
+        "site_dir = str(Path(__file__).resolve().parent.parent / 'site-packages')\n"
+        "cur_pp = env.get('PYTHONPATH', '')\n"
+        "env['PYTHONPATH'] = site_dir + (os.pathsep + cur_pp if cur_pp else '')\n"
+        f"proc = subprocess.run([{sys.executable!r}, *args], env=env, check=False)\n"
+        "sys.exit(proc.returncode)\n"
+    )
+    return script.encode("utf-8")
+
+
+def _read_db_summary(db_path: Path) -> tuple[int, list[str], list[tuple[Any, ...]]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        tables = sorted(
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        )
+        rows = list(conn.execute("SELECT id, name FROM stations ORDER BY id"))
+        return version, tables, rows
+    finally:
+        conn.close()
+
+
+def _snapshot_data_files(data_dir: Path) -> set[str]:
+    """Return sorted relative paths of files under ``data_dir``, excluding transient WAL/SHM."""
+    result: set[str] = set()
+    for p in data_dir.rglob("*"):
+        if p.is_file() or p.is_symlink():
+            rel = p.relative_to(data_dir).as_posix()
+            if rel in ("database/silvasonic.db-wal", "database/silvasonic.db-shm"):
+                continue
+            result.add(rel)
+    return result
+
+
+@pytest.mark.unit
+class TestStage2DatabaseMigrationAndBackupPruning:
+    """R3(a, b, c): owner-user SQLite reads, unprivileged pre-switch migration, 3-backup pruning."""
+
+    def test_r3a_sqlite_reads_and_migration_run_via_runuser_never_as_root_in_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Static guard: install.py must NEVER import sqlite3 at module level.
+        tree = ast.parse(_INSTALL_SCRIPT.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "sqlite3", (
+                        "install.py must never import sqlite3 in-process"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "sqlite3", "install.py must never import sqlite3 in-process"
+
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="alpha")
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        # In-process simulated-root test: forbid sqlite3.connect and prove PRAGMA user_version
+        # still succeeds via runuser -u <db_owner>.
+        inst = _load_module("silvasonic_install_r3a", _INSTALL_SCRIPT)
+        owner = inst.resolve_data_root_owner(root, "/var/lib/silvasonic")
+        db_owner = inst._resolve_db_owner(db_path, owner)
+
+        def _forbid_sqlite_connect(*args: object, **kwargs: object) -> Any:
+            raise AssertionError(f"install.py opened SQLite directly in-process: {args} {kwargs}")
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(sqlite3, "connect", _forbid_sqlite_connect)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+        version = inst._read_sqlite_user_version(db_path, db_owner)
+        assert version == 1
+        ru_calls_before = [c["args"] for c in _read_calls(log_file) if c["tool"] == "runuser"]
+        assert any(
+            len(a) >= 4 and a[0] == "-u" and a[1] == db_owner.user and "-B" in a
+            for a in ru_calls_before
+        ), ru_calls_before
+
+        # Full CLI upgrade from v1 DB to v2 schema via real migrate.py under runuser.
+        log_file.write_text("", encoding="utf-8")
+        tb_v2, rel_v2 = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--containers-stopped", str(tb_v2)],
+        )
+        assert code == 0, out
+        assert out["ok"] is True
+        assert out["release_id"] == rel_v2
+
+        # Verify DB really migrated v1 -> v2 and a dated pre-migration VACUUM INTO backup exists.
+        ver_after, tables_after, rows_after = _read_db_summary(db_path)
+        assert ver_after == 2
+        assert "v2_notes" in tables_after
+        assert rows_after == [(1, "alpha")]
+        backups = sorted(db_path.parent.glob("silvasonic.db.pre-migration-*"))
+        assert len(backups) == 1
+        assert _read_db_summary(backups[0])[0] == 1
+
+        # Verify BOTH PRAGMA user_version reads and migrate ran via runuser -u <db_owner> with -B.
+        ru_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "runuser"]
+        migrate_calls = [
+            a
+            for a in ru_calls
+            if a[:2] == ["-u", db_owner.user]
+            and "silvasonic.core.database.migrate" in a
+            and "-B" in a
+        ]
+        assert len(migrate_calls) == 1, ru_calls
+        pragma_calls = [
+            a
+            for a in ru_calls
+            if a[:2] == ["-u", db_owner.user] and any("user_version" in str(arg) for arg in a)
+        ]
+        assert len(pragma_calls) >= 2, ru_calls
+
+        # B4 check: zero .pyc files anywhere in the unpacked release dir.
+        rel_dir = root / "opt" / "silvasonic" / "releases" / rel_v2
+        assert list(rel_dir.rglob("*.pyc")) == []
+
+    def test_r3a_refuses_root_owned_database_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_module("silvasonic_install_r3a_rootdb", _INSTALL_SCRIPT)
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1)
+        owner = inst.resolve_data_root_owner(root, "/var/lib/silvasonic")
+
+        real_lstat = os.lstat
+
+        def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is None and Path(path) == db_path:
+                fields = list(st)
+                fields[4] = 0  # st_uid = 0 (root)
+                return os.stat_result(fields)
+            return st
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        with pytest.raises(inst.InstallerError) as exc_info:
+            inst._resolve_db_owner(db_path, owner)
+        assert exc_info.value.code == inst.EXIT_PRECONDITION
+        assert "root" in str(exc_info.value).lower()
+
+    def test_r3b_migration_failure_aborts_before_switching_current_or_touching_units(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="intact-v1")
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        code1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_v1)]
+        )
+        assert code1 == 0, out1
+
+        etc_before = _tree_digest(root / "etc")
+        log_file.write_text("", encoding="utf-8")
+
+        # Upgrade to v2 whose migration fails (exit 1).
+        tb_v2_bad, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            caddyfile_extra="v2-only-change",
+            venv_python_bytes=_make_migrating_venv_python_bytes(
+                target_schema_version=2, fail_migrate=True
+            ),
+        )
+        code2, out2 = _run_installer(bin_dir, ["--root", str(root), "install", str(tb_v2_bad)])
+        assert code2 != 0, out2
+        assert out2["ok"] is False
+        assert "migration" in out2["error"].lower()
+
+        # current symlink, /etc, running services, and DB are completely untouched!
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _tree_digest(root / "etc") == etc_before
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert not any(a and a[0] in ("restart", "start", "stop") for a in sys_calls), sys_calls
+        ver, tables, rows = _read_db_summary(db_path)
+        assert ver == 1
+        assert "v2_notes" not in tables
+        assert rows == [(1, "intact-v1")]
+
+    def test_r3c_prunes_old_pre_migration_backups_keeping_newest_three_and_reports_paths(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="prune-test")
+
+        # Pre-seed 4 older dated pre-migration backups so the migration creates a 5th.
+        old_stamps = [
+            "20260101T000000Z",
+            "20260102T000000Z",
+            "20260103T000000Z",
+            "20260104T000000Z",
+        ]
+        old_paths: list[Path] = []
+        for idx, stamp in enumerate(old_stamps):
+            bp = db_path.with_name(f"silvasonic.db.pre-migration-{stamp}")
+            shutil.copy2(db_path, bp)
+            ts = 1_700_000_000 + idx * 100
+            os.utime(bp, (ts, ts))
+            old_paths.append(bp)
+
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+
+        # --dry-run must NEVER prune backups or modify the tree.
+        before_dry = _tree_digest(root)
+        code_dry, out_dry = _run_installer(
+            bin_dir,
+            ["--root", str(root), "--dry-run", "install", "--containers-stopped", str(tb_v2)],
+        )
+        assert code_dry == 0, out_dry
+        assert out_dry["pruned_backups"] == []
+        assert _tree_digest(root) == before_dry
+        assert all(p.is_file() for p in old_paths)
+
+        # Real install writes the 5th backup, keeps newest 3, deletes oldest 2, and reports them.
+        code, out = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--containers-stopped", str(tb_v2)],
+        )
+        assert code == 0, out
+        assert out["ok"] is True
+
+        expected_pruned = [str(old_paths[0]), str(old_paths[1])]
+        assert sorted(out["pruned_backups"]) == sorted(expected_pruned)
+        assert not old_paths[0].exists()
+        assert not old_paths[1].exists()
+        assert old_paths[2].is_file()
+        assert old_paths[3].is_file()
+
+        remaining = sorted(db_path.parent.glob("silvasonic.db.pre-migration-*"))
+        assert len(remaining) == 3, remaining
+
+
+@pytest.mark.unit
+class TestStage2RollbackAndDataMonotonicity:
+    """R3(d, e) & B6: non-destructive DB rollback, 2nd Recorder untouched, monotonic data root."""
+
+    def test_r3de_failed_first_recorder_auto_rollback_restores_db_keeps_second_recorder(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="pre-upgrade-v1")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        rec2 = "silvasonic-recorder@0869-0389-00000002.service"
+        bin_dir, log_file, state_file = _install_fake_tools(
+            tmp_path, root=root, active_units=[rec1, rec2]
+        )
+        _init_station_env(bin_dir, root)
+
+        # Install Stage 2 v1 (schema v1) cleanly with both Recorders running v1.
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            stage=2,
+            min_schema_version=1,
+            caddyfile_extra="v1-caddy",
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        code1, out1 = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "install",
+                "--containers-stopped",
+                "--check-timeout",
+                "3",
+                str(tb_v1),
+            ],
+        )
+        assert code1 == 0, out1
+        etc_v1 = _tree_digest(root / "etc")
+
+        # Configure rec1 to fail its post-restart release check on the v2 upgrade.
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec1] = "wrong_version"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            caddyfile_extra="v2-caddy",
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code2, out2 = _run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--check-timeout", "0.5", str(tb_v2)],
+        )
+        assert code2 == 5, out2
+        assert out2["ok"] is False
+        assert out2["rolled_back"] is True
+        assert out2["failed_unit"] == rec1
+
+        # 1. current and /etc reverted to v1.
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_v1
+        assert _tree_digest(root / "etc") == etc_v1
+
+        # 2. Restored DB equals pre-upgrade v1 state with mode 0644.
+        ver, tables, rows = _read_db_summary(db_path)
+        assert ver == 1
+        assert "v2_notes" not in tables
+        assert rows == [(1, "pre-upgrade-v1")]
+        assert (db_path.stat().st_mode & 0o777) == 0o644
+
+        # 3. Upgraded v2 DB was set aside under a dated .rollback-* name (NEVER deleted!).
+        set_aside = sorted(
+            p
+            for p in db_path.parent.glob("silvasonic.db.rollback-*")
+            if not p.name.endswith(("-wal", "-shm"))
+        )
+        assert len(set_aside) == 1, list(db_path.parent.iterdir())
+        sa_ver, sa_tables, _ = _read_db_summary(set_aside[0])
+        assert sa_ver == 2
+        assert "v2_notes" in sa_tables
+
+        # 4. Original pre-migration VACUUM INTO backup is still kept (copied, not moved).
+        pre_mig = sorted(db_path.parent.glob("silvasonic.db.pre-migration-*"))
+        assert len(pre_mig) == 1
+
+        # 5. silvasonic.target was stopped during DB rollback and restarted after;
+        #    rec1 restarted twice (forward + rollback); rec2 NEVER touched!
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_calls, sys_calls
+        stop_idx = sys_calls.index(["stop", "silvasonic.target"])
+        assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :], sys_calls
+        assert sys_calls.count(["restart", rec1]) == 2
+        assert ["restart", rec2] not in sys_calls
+
+    def test_r3_explicit_rollback_after_schema_upgrade_restores_db_non_destructively(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="before-v2")
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_v1, rel_v1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_v1)]
+            )[0]
+            == 0
+        )
+
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_v2)])[0] == 0
+        assert _read_db_summary(db_path)[0] == 2
+
+        # Leave live WAL/SHM sidecars beside the upgraded DB (simulating active v2 writes)
+        # to prove rollback moves -wal and -shm aside rather than replaying v2 WAL over v1!
+        wal_conn = sqlite3.connect(db_path, isolation_level=None)
+        wal_conn.execute("PRAGMA wal_autocheckpoint = 0")
+        wal_conn.execute("INSERT INTO v2_notes (id, body) VALUES (2, 'uncheckpointed-wal')")
+        wal_file = db_path.with_name(db_path.name + "-wal")
+        shm_file = db_path.with_name(db_path.name + "-shm")
+        assert wal_file.is_file()
+        wal_bytes_before = wal_file.read_bytes()
+        # Keep sidecar copies if closing checkpoints them; recreate live WAL on disk.
+        wal_conn.close()
+        if not wal_file.exists():
+            wal_file.write_bytes(wal_bytes_before)
+        if not shm_file.exists():
+            shm_file.write_bytes(b"SHM-SIDECAR-BYTES")
+
+        log_file.write_text("", encoding="utf-8")
+        rb_code, rb_out = _run_installer(bin_dir, ["--root", str(root), "rollback"])
+        assert rb_code == 0, rb_out
+        assert rb_out["ok"] is True
+        assert rb_out["current"] == rel_v1
+        assert rb_out["database_rollback"]["performed"] is True
+
+        # Restored DB is clean v1 with mode 0644 and no leftover v2 -wal/-shm.
+        ver, tables, rows = _read_db_summary(db_path)
+        assert ver == 1
+        assert "v2_notes" not in tables
+        assert rows == [(1, "before-v2")]
+        assert (db_path.stat().st_mode & 0o777) == 0o644
+
+        # Set-aside v2 DB and its moved -wal/-shm sidecars are preserved (never deleted!).
+        set_aside = Path(rb_out["database_rollback"]["set_aside_path"])
+        assert set_aside.is_file()
+        assert set_aside.with_name(set_aside.name + "-wal").is_file()
+        assert set_aside.with_name(set_aside.name + "-shm").is_file()
+
+        # silvasonic.target stopped before restore and restarted after.
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_calls
+        stop_idx = sys_calls.index(["stop", "silvasonic.target"])
+        assert ["restart", "silvasonic-database-migrate.service"] in sys_calls[stop_idx + 1 :]
+        assert ["restart", "silvasonic.target"] in sys_calls[stop_idx + 1 :]
+
+    def test_b6_data_root_files_only_grow_across_install_auto_rollback_and_explicit_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+
+        # Populate realistic station data across every data-root category.
+        immutable_files = {
+            "recordings/2026-12-12/mic0/seg001.flac": b"FLAC-AUDIO-BYTES-DO-NOT-DELETE",
+            "recorder/journal/seg001.json": b'{"segment":"seg001"}\n',
+            "models/birdnet/pinned.onnx": b"MODEL-WEIGHTS-DO-NOT-DELETE",
+            "config/station.yml": b"station:\n  name: forest-1\n",
+        }
+        for rel, content in immutable_files.items():
+            fp = data_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(content)
+
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="monotonic")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, _, state_file = _install_fake_tools(tmp_path, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        tb_v1, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.13.0",
+            commit="1111111111111111111111111111111111111111",
+            stage=2,
+            min_schema_version=1,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=1),
+        )
+        tb_v2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+
+        # Step 1: initial Stage 2 install.
+        files_0 = _snapshot_data_files(data_dir)
+        assert (
+            _run_installer(
+                bin_dir,
+                [
+                    "--root",
+                    str(root),
+                    "install",
+                    "--containers-stopped",
+                    "--check-timeout",
+                    "3",
+                    str(tb_v1),
+                ],
+            )[0]
+            == 0
+        )
+        files_1 = _snapshot_data_files(data_dir)
+        assert files_0 <= files_1
+
+        # Step 2: failed v2 upgrade -> automatic rollback (adds backup + .rollback-* set-aside).
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        st["fail_modes"][rec1] = "wrong_version"
+        state_file.write_text(json.dumps(st), encoding="utf-8")
+        code_fail, out_fail = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "0.5", str(tb_v2)]
+        )
+        assert code_fail == 5, out_fail
+        files_2 = _snapshot_data_files(data_dir)
+        assert files_1 <= files_2, f"files vanished on failed install rollback: {files_1 - files_2}"
+
+        # Step 3: add 3 older backups so clean v2 triggers S11-3 backup pruning (named exception).
+        for idx, stamp in enumerate(["20260101T000000Z", "20260102T000000Z", "20260103T000000Z"]):
+            bp = db_path.with_name(f"silvasonic.db.pre-migration-{stamp}")
+            shutil.copy2(db_path, bp)
+            ts = 1_700_000_000 + idx * 60
+            os.utime(bp, (ts, ts))
+        files_before_v2 = _snapshot_data_files(data_dir)
+        code_v2, out_v2 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_v2)]
+        )
+        assert code_v2 == 0, out_v2
+        pruned_rels = {Path(p).relative_to(data_dir).as_posix() for p in out_v2["pruned_backups"]}
+        assert len(pruned_rels) == 2
+        files_3 = _snapshot_data_files(data_dir)
+        assert (files_before_v2 - pruned_rels) <= files_3
+
+        # Step 4: explicit rollback back to v1 -> set of files only grows!
+        code_rb, out_rb = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+        )
+        assert code_rb == 0, out_rb
+        files_4 = _snapshot_data_files(data_dir)
+        assert files_3 <= files_4, f"files vanished on explicit rollback: {files_3 - files_4}"
+
+        # Every recording, journal, model, and config file remained byte-for-byte untouched!
+        for rel, expected in immutable_files.items():
+            assert (data_dir / rel).read_bytes() == expected
+
+
+@pytest.mark.unit
+class TestStage2UninstallAndStage1RollbackOwnership:
+    """B7: uninstall and Stage 1 rollback on a Stage 2 host never remove foreign system units."""
+
+    def test_b7_uninstall_on_stage2_removes_only_manifest_files_and_keeps_foreign_units(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        (data_dir / "recordings").mkdir(parents=True, exist_ok=True)
+        (data_dir / "recordings" / "keep.flac").write_bytes(b"KEEP-AUDIO")
+
+        # Foreign host units installed by Ansible or Debian packages (NOT in release manifest).
+        sys_dir = root / "etc" / "systemd" / "system"
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        foreign_net_helper = sys_dir / "silvasonic-network-helper.service"
+        foreign_net_helper.write_text(
+            "[Unit]\nDescription=Externally managed helper\n", encoding="utf-8"
+        )
+        foreign_caddy = sys_dir / "caddy.service"
+        foreign_caddy.write_text(
+            "[Unit]\nDescription=Debian Caddy package unit\n", encoding="utf-8"
+        )
+        foreign_other = sys_dir / "other-pkg.service"
+        foreign_other.write_text("[Unit]\nDescription=Unrelated system unit\n", encoding="utf-8")
+        foreign_caddy_dropin = sys_dir / "caddy.service.d" / "99-local-admin.conf"
+        foreign_caddy_dropin.parent.mkdir(parents=True, exist_ok=True)
+        foreign_caddy_dropin.write_text("[Service]\n# local admin drop-in\n", encoding="utf-8")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        # Stage 2 release that omits silvasonic-network-helper.service from its manifest.
+        tb_s2, rel_s2 = _build_stage2_tarball(
+            tmp_path,
+            stage=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-network-helper.service"},
+        )
+        code1, out1 = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_s2)]
+        )
+        assert code1 == 0, out1
+        enc_key = root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+        assert enc_key.is_file()
+        enc_key_bytes = enc_key.read_bytes()
+
+        log_file.write_text("", encoding="utf-8")
+        code_un, out_un = _run_installer(bin_dir, ["--root", str(root), "uninstall"])
+        assert code_un == 0, out_un
+        assert out_un["ok"] is True
+        assert out_un["releases_kept"] is True
+        assert out_un["data_kept"] is True
+
+        # silvasonic.target + active Recorder stopped; journald restarted (50-silvasonic.conf gone).
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_calls, sys_calls
+        assert ["stop", rec1] in sys_calls, sys_calls
+        assert ["restart", "systemd-journald"] in sys_calls, sys_calls
+        assert ["daemon-reload"] in sys_calls
+
+        # Manifest-owned Stage 2/1 host files removed + empty managed drop-in dirs removed.
+        assert not (sys_dir / "silvasonic.target").exists()
+        assert not (sys_dir / "silvasonic-api.service").exists()
+        assert not (sys_dir / "silvasonic-api.service.d").exists()
+        assert not (sys_dir / "silvasonic-birdnet.service.d").exists()
+        assert not (sys_dir / "silvasonic-recorder@.service").exists()
+        assert not (sys_dir / "caddy.service.d" / "silvasonic.conf").exists()
+        assert not (root / "etc" / "caddy" / "Caddyfile").exists()
+        assert not (root / "etc" / "systemd" / "journald.conf.d" / "50-silvasonic.conf").exists()
+
+        # Foreign units and foreign drop-ins NEVER disabled and NEVER removed!
+        assert foreign_net_helper.is_file()
+        assert foreign_caddy.is_file()
+        assert foreign_other.is_file()
+        assert foreign_caddy_dropin.is_file()
+        assert ["disable", "silvasonic-network-helper.service"] not in sys_calls
+        assert ["disable", "caddy.service"] not in sys_calls
+        assert ["disable", "other-pkg.service"] not in sys_calls
+
+        # Releases, data, station.env, and encryption-key preserved.
+        assert (root / "opt" / "silvasonic" / "releases" / rel_s2).is_dir()
+        assert (data_dir / "recordings" / "keep.flac").read_bytes() == b"KEEP-AUDIO"
+        assert (root / "etc" / "silvasonic" / "station.env").is_file()
+        assert enc_key.read_bytes() == enc_key_bytes
+
+    def test_b7_stage1_rollback_on_stage2_removes_only_stage2_files_keeps_foreign_units(
+        self, tmp_path: Path
+    ) -> None:
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="stage1-origin")
+
+        sys_dir = root / "etc" / "systemd" / "system"
+        sys_dir.mkdir(parents=True, exist_ok=True)
+        foreign_net_helper = sys_dir / "silvasonic-network-helper.service"
+        foreign_net_helper.write_text(
+            "[Unit]\nDescription=Ansible network helper\n", encoding="utf-8"
+        )
+        foreign_caddy = sys_dir / "caddy.service"
+        foreign_caddy.write_text("[Unit]\nDescription=Debian Caddy unit\n", encoding="utf-8")
+        foreign_other = sys_dir / "other-pkg.service"
+        foreign_other.write_text("[Unit]\nDescription=Foreign package unit\n", encoding="utf-8")
+
+        rec1 = "silvasonic-recorder@0869-0389-00000001.service"
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root, active_units=[rec1])
+        _init_station_env(bin_dir, root)
+
+        # 1. Start on Stage 1 release v1.
+        tb_s1, rel_s1 = _build_stage2_tarball(
+            tmp_path,
+            version="0.12.0",
+            commit="1111111111111111111111111111111111111111",
+            stage=1,
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--check-timeout", "3", str(tb_s1)]
+            )[0]
+            == 0
+        )
+
+        # 2. Upgrade to Stage 2 release v2 (omitting foreign network helper from manifest,
+        #    migrating DB v1 -> v2).
+        tb_s2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2222222222222222222222222222222222222222",
+            stage=2,
+            min_schema_version=2,
+            exclude_paths={"deploy/native/stage2/systemd/silvasonic-network-helper.service"},
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        code2, out2 = _run_installer(
+            bin_dir,
+            [
+                "--root",
+                str(root),
+                "install",
+                "--containers-stopped",
+                "--check-timeout",
+                "3",
+                str(tb_s2),
+            ],
+        )
+        assert code2 == 0, out2
+        assert (sys_dir / "silvasonic.target").is_file()
+        assert (root / "etc" / "caddy" / "Caddyfile").is_file()
+        assert _read_db_summary(db_path)[0] == 2
+        enc_key = root / "etc" / "silvasonic" / "credentials" / "encryption-key"
+        enc_key_bytes = enc_key.read_bytes()
+
+        # 3. Roll back to Stage 1 v1.
+        log_file.write_text("", encoding="utf-8")
+        rb_code, rb_out = _run_installer(
+            bin_dir, ["--root", str(root), "rollback", "--check-timeout", "3"]
+        )
+        assert rb_code == 0, rb_out
+        assert rb_out["ok"] is True
+        assert rb_out["current"] == rel_s1
+
+        # Stage 2 manifest-owned files removed; Stage 1 files restored.
+        assert not (sys_dir / "silvasonic.target").exists()
+        assert not (sys_dir / "silvasonic-api.service").exists()
+        assert not (sys_dir / "silvasonic-birdnet.service.d").exists()
+        assert not (sys_dir / "caddy.service.d" / "silvasonic.conf").exists()
+        assert not (root / "etc" / "caddy" / "Caddyfile").exists()
+        assert not (root / "etc" / "systemd" / "journald.conf.d" / "50-silvasonic.conf").exists()
+        assert (sys_dir / "silvasonic-recorder@.service").is_file()
+        assert (sys_dir / "silvasonic-recorder@.service.d" / "10-silvasonic-station.conf").is_file()
+
+        # Foreign units and encryption-key preserved!
+        assert foreign_net_helper.is_file()
+        assert foreign_caddy.is_file()
+        assert foreign_other.is_file()
+        assert enc_key.read_bytes() == enc_key_bytes
+
+        # Stage 2 target stopped & obsolete managed units disabled; Stage 2 services NOT restarted!
+        sys_calls = [c["args"] for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+        assert ["stop", "silvasonic.target"] in sys_calls, sys_calls
+        assert ["disable", "silvasonic.target"] in sys_calls, sys_calls
+        assert ["disable", "silvasonic-api.service"] in sys_calls, sys_calls
+        assert ["disable", "silvasonic-network-helper.service"] not in sys_calls
+        assert ["disable", "caddy.service"] not in sys_calls
+        assert ["disable", "other-pkg.service"] not in sys_calls
+        assert ["restart", "silvasonic.target"] not in sys_calls
+        assert ["restart", "silvasonic-database-migrate.service"] not in sys_calls
+        assert ["restart", "caddy.service"] not in sys_calls
+        assert ["restart", "systemd-journald"] in sys_calls
+        assert ["restart", rec1] in sys_calls
+
+        # DB rolled back non-destructively from v2 -> v1 with v2 set aside.
+        ver, tables, rows = _read_db_summary(db_path)
+        assert ver == 1
+        assert "v2_notes" not in tables
+        assert rows == [(1, "stage1-origin")]
+        set_aside = [
+            p
+            for p in db_path.parent.glob("silvasonic.db.rollback-*")
+            if not p.name.endswith(("-wal", "-shm"))
+        ]
+        assert len(set_aside) == 1
