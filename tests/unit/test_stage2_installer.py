@@ -5849,6 +5849,41 @@ class TestStage2RollbackAndDataMonotonicity:
         assert root_fchown_calls == [(fake_owner.uid, target_gid)], root_fchown_calls
         assert (db_c.stat().st_mode & 0o777) == 0o660
 
+    def test_rv4_l1_stage1_rollback_restore_database_refusal_message_is_accurate(
+        self, tmp_path: Path
+    ) -> None:
+        """RV4 L1: D5 Stage 1 --restore-database refusal does not misstate container stack DB."""
+        root, data_dir = _setup_station_root(tmp_path)
+        db_path = data_dir / "database" / "silvasonic.db"
+        _create_station_sqlite_db(db_path, schema_version=1, station_name="l1-msg")
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        tb_s1, _ = _build_stage2_tarball(tmp_path, version="0.12.0", commit="1" * 40, stage=1)
+        assert _run_installer(bin_dir, ["--root", str(root), "install", str(tb_s1)])[0] == 0
+        tb_s2, _ = _build_stage2_tarball(
+            tmp_path,
+            version="0.14.0",
+            commit="2" * 40,
+            stage=2,
+            min_schema_version=2,
+            venv_python_bytes=_make_migrating_venv_python_bytes(target_schema_version=2),
+        )
+        assert (
+            _run_installer(
+                bin_dir, ["--root", str(root), "install", "--containers-stopped", str(tb_s2)]
+            )[0]
+            == 0
+        )
+
+        code, out = _run_installer(bin_dir, ["--root", str(root), "rollback", "--restore-database"])
+        assert code == 3, out
+        assert out["ok"] is False
+        assert "stage 1 does not use the database" not in out["error"].lower(), out
+        assert "recorder" in out["error"].lower(), out
+        assert "container" in out["error"].lower(), out
+        assert _read_db_summary(db_path)[0] == 2
+
 
 @pytest.mark.unit
 class TestStage2UninstallAndStage1RollbackOwnership:
