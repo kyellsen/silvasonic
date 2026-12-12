@@ -1016,3 +1016,168 @@ class TestCrossRunGapEdgeCases:
         assert r2.cross_run_gaps[0].prev_segment == stem_b2
         assert r2.cross_run_gaps[0].run_id == "cccc3333"
         assert r2.cross_run_gaps[0].gap_s == pytest.approx(5.0)
+
+    async def test_absurd_frames_journal_line_is_logged_and_skipped_without_wedging_indexer(
+        self, tmp_path: Path
+    ) -> None:
+        """L1: A schema-valid line whose ``frames`` overflows ``timedelta`` is skipped safely."""
+        import wave
+
+        ws_bad = "mic-01"
+        jpath = tmp_path / ws_bad / "journal" / "segments-2027-03-01.jsonl"
+        stem_bad = "2027-03-01T10-00-00Z_10s_eeee0000_00000000"
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_bad,
+                run_id="eeee0000",
+                sequence=0,
+                started_at="2027-03-01T10:00:00Z",
+                raw_rate=48000,
+                raw_frames=10**18,
+                include_processed=False,
+            ),
+        )
+
+        # Unrelated workspace with a valid WAV must still index normally across cycles
+        other_wav = (
+            tmp_path / "mic-02" / "data" / "raw" / "2027-03-01T10-00-00Z_10s_dddd4444_00000000.wav"
+        )
+        other_wav.parent.mkdir(parents=True)
+        with wave.open(str(other_wav), "w") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x00" * 8000)
+
+        state = indexer.IndexerState()
+        with structlog.testing.capture_logs() as logs:
+            r1 = await indexer.index_recordings(_mock_session(), tmp_path, state=state)
+            r2 = await indexer.index_recordings(_mock_session(), tmp_path, state=state)
+
+        assert r1.new == 1
+        assert r1.errors == 0
+        assert r2.new == 0
+        assert r2.errors == 0
+        assert any(evt.get("event") == "indexer.journal_line_invalid" for evt in logs)
+        cursor = state.journal_cursor(ws_bad, "segments-2027-03-01.jsonl")
+        assert cursor is not None and cursor[1] == jpath.stat().st_size
+
+    async def test_cross_run_gap_preserved_and_emitted_after_transient_db_query_error(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: A transient DB failure during ``_existing_rows`` does not drop pending gaps."""
+        import sqlite3
+
+        from sqlalchemy.exc import OperationalError
+
+        ws = "ultra-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        stem_a0 = "2027-03-01T10-00-00Z_10s_aaaa1111_00000000"
+        stem_b0 = "2027-03-01T10-00-25Z_10s_bbbb2222_00000000"
+        for stem, run_id, started_at in [
+            (stem_a0, "aaaa1111", "2027-03-01T10:00:00Z"),
+            (stem_b0, "bbbb2222", "2027-03-01T10:00:25Z"),
+        ]:
+            _append_journal_line(
+                jpath,
+                _make_journal_entry(
+                    stem=stem,
+                    run_id=run_id,
+                    sequence=0,
+                    started_at=started_at,
+                    raw_rate=48000,
+                    raw_frames=480000,
+                    include_processed=False,
+                ),
+            )
+
+        state = indexer.IndexerState()
+        failing_session = AsyncMock()
+        failing_session.execute.side_effect = OperationalError(
+            "SELECT", {}, sqlite3.OperationalError("database is locked")
+        )
+        with pytest.raises(OperationalError):
+            await indexer.index_recordings(failing_session, tmp_path, state=state)
+
+        # Next cycle succeeds and emits the preserved A0 -> B0 cross-run gap
+        ok_session = AsyncMock()
+        empty_res = MagicMock()
+        empty_res.all.return_value = []
+        ok_session.execute.return_value = empty_res
+        with structlog.testing.capture_logs() as logs:
+            r2 = await indexer.index_recordings(ok_session, tmp_path, state=state)
+
+        assert len(r2.cross_run_gaps) == 1
+        assert r2.cross_run_gaps[0].prev_run_id == "aaaa1111"
+        assert r2.cross_run_gaps[0].run_id == "bbbb2222"
+        assert r2.cross_run_gaps[0].gap_s == pytest.approx(15.0)
+        assert any(evt.get("event") == "indexer.cross_run_gap" for evt in logs)
+
+    async def test_restart_over_already_indexed_segment_suppresses_frames_lost_replay(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: ``indexer.segment_frames_lost`` does not replay for already-indexed segments."""
+        ws = "ultra-01"
+        jpath = tmp_path / ws / "journal" / "segments-2027-03-01.jsonl"
+        stem_old = "2027-03-01T10-00-00Z_10s_aaaa1111_00000000"
+        stem_new = "2027-03-01T10-00-10Z_10s_aaaa1111_00000001"
+        stem_live = "2027-03-01T10-00-20Z_10s_aaaa1111_00000002"
+
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_old,
+                run_id="aaaa1111",
+                sequence=0,
+                started_at="2027-03-01T10:00:00Z",
+                frames_lost_before=512,
+                include_processed=False,
+            ),
+        )
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_new,
+                run_id="aaaa1111",
+                sequence=1,
+                started_at="2027-03-01T10:00:10Z",
+                frames_lost_before=128,
+                include_processed=False,
+            ),
+        )
+
+        # stem_old is already in DB; stem_new is not yet in DB
+        existing_res = MagicMock()
+        existing_res.all.return_value = [(f"{ws}/data/raw/{stem_old}.flac", None, 500000)]
+        session = AsyncMock()
+        session.execute.return_value = existing_res
+
+        state = indexer.IndexerState()
+        with structlog.testing.capture_logs() as logs1:
+            await indexer.index_recordings(session, tmp_path, state=state)
+
+        warn_segments = [
+            evt.get("segment") for evt in logs1 if evt.get("event") == "indexer.segment_frames_lost"
+        ]
+        assert warn_segments == [stem_new]
+
+        # Live append after initial scan still warns immediately
+        _append_journal_line(
+            jpath,
+            _make_journal_entry(
+                stem=stem_live,
+                run_id="aaaa1111",
+                sequence=2,
+                started_at="2027-03-01T10:00:20Z",
+                frames_lost_before=64,
+                include_processed=False,
+            ),
+        )
+        with structlog.testing.capture_logs() as logs2:
+            await indexer.index_recordings(session, tmp_path, state=state)
+
+        warn_live = [
+            evt.get("segment") for evt in logs2 if evt.get("event") == "indexer.segment_frames_lost"
+        ]
+        assert warn_live == [stem_live]
