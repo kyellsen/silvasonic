@@ -8,6 +8,7 @@ SQLite database opened read-only, fake ``systemctl``, and a fake
 
 from __future__ import annotations
 
+import argparse
 import ast
 import builtins
 import contextlib
@@ -30,6 +31,7 @@ import threading
 import time
 import tomllib
 import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -38,6 +40,158 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _ACCEPT_SCRIPT = _ROOT / "deploy" / "native" / "accept_recorder.py"
+_PYPROJECT_DEFAULT_TIMEOUT_S = float(
+    tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pytest"][
+        "ini_options"
+    ]["timeout"]
+)
+_DEFAULT_CONFIG_FAULT_TIMEOUT_S = 5.0
+_FAULT_BUDGET_HEADROOM_S = 10.0
+
+
+def _read_max_segment_duration_s(root: Path) -> float:
+    """Return the max ``segment_duration_s`` in ``root``'s recorder configs (default 10.0 s)."""
+    cfg_dir = root / "var" / "lib" / "silvasonic" / "config" / "recorder"
+    durations: list[float] = []
+    if cfg_dir.is_dir():
+        for cfg_path in cfg_dir.glob("*.json"):
+            if cfg_path.name.startswith(".") or cfg_path.is_symlink():
+                continue
+            try:
+                doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except OSError, json.JSONDecodeError:
+                continue
+            stream = doc.get("stream") if isinstance(doc, dict) else None
+            if isinstance(stream, dict):
+                dur = stream.get("segment_duration_s")
+                if isinstance(dur, int | float) and not isinstance(dur, bool) and dur > 0:
+                    durations.append(float(dur))
+    return max(durations) if durations else 10.0
+
+
+class _FaultTimeoutBudgetTracker:
+    """Accumulates worst-case ``accept_recorder.py`` fault wait seconds observed at runtime."""
+
+    def __init__(self, effective_timeout_s: float) -> None:
+        self.effective_timeout_s = effective_timeout_s
+        self.worst_case_wait_s = 0.0
+        self.recorded_calls: list[tuple[list[str], float]] = []
+
+    def record_argv(self, argv: list[str]) -> float:
+        """Compute and accumulate the worst-case fault wait for one invocation."""
+        if "--soak" in argv:
+            return 0.0
+        fault_timeout = _DEFAULT_CONFIG_FAULT_TIMEOUT_S
+        root_path: Path | None = None
+        faults: list[str] = []
+        has_usb_unbind = False
+
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "--fault-timeout" and i + 1 < len(argv):
+                with contextlib.suppress(ValueError):
+                    fault_timeout = float(argv[i + 1])
+                i += 2
+            elif tok.startswith("--fault-timeout="):
+                with contextlib.suppress(ValueError):
+                    fault_timeout = float(tok.split("=", 1)[1])
+                i += 1
+            elif tok == "--root" and i + 1 < len(argv):
+                root_path = Path(argv[i + 1])
+                i += 2
+            elif tok.startswith("--root="):
+                root_path = Path(tok.split("=", 1)[1])
+                i += 1
+            elif tok == "--fault" and i + 1 < len(argv):
+                faults.append(argv[i + 1])
+                i += 2
+            elif tok.startswith("--fault="):
+                faults.append(tok.split("=", 1)[1])
+                i += 1
+            elif tok == "--fault-usb-unbind" or tok.startswith("--fault-usb-unbind="):
+                has_usb_unbind = True
+                i += 2 if tok == "--fault-usb-unbind" else 1
+            else:
+                i += 1
+
+        if not faults and not has_usb_unbind:
+            return 0.0
+
+        seg_dur = _read_max_segment_duration_s(root_path) if root_path is not None else 10.0
+        call_wait = 0.0
+        for kind in faults:
+            if kind in ("config-change", "config-remove"):
+                call_wait += 2.0 * fault_timeout
+            elif kind == "sigkill":
+                call_wait += fault_timeout + seg_dur + 10.0
+        if has_usb_unbind:
+            call_wait += 2.0 * fault_timeout
+
+        self.worst_case_wait_s += call_wait
+        self.recorded_calls.append((list(argv), call_wait))
+        return call_wait
+
+    def assert_within_budget(self, node_id: str) -> None:
+        """Fail if pytest-timeout could kill this test before worst-case fault waits finish."""
+        if self.worst_case_wait_s <= 0.0:
+            return
+        needed = self.worst_case_wait_s + _FAULT_BUDGET_HEADROOM_S
+        assert self.effective_timeout_s >= needed, (
+            f"{node_id}: pytest timeout={self.effective_timeout_s:.1f}s < "
+            f"worst-case runtime fault waits {self.worst_case_wait_s:.1f}s "
+            f"+ {_FAULT_BUDGET_HEADROOM_S:.0f}s headroom "
+            f"({len(self.recorded_calls)} fault call(s))"
+        )
+
+
+@pytest.fixture(autouse=True)
+def _enforce_fault_timeout_budget(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Verify at runtime that every fault test's pytest timeout covers its worst-case waits."""
+    effective_timeout = _PYPROJECT_DEFAULT_TIMEOUT_S
+    mark = request.node.get_closest_marker("timeout")
+    if mark is not None:
+        if mark.args:
+            effective_timeout = float(mark.args[0])
+        elif "timeout" in mark.kwargs:
+            effective_timeout = float(mark.kwargs["timeout"])
+
+    tracker = _FaultTimeoutBudgetTracker(effective_timeout)
+    accept_str = str(_ACCEPT_SCRIPT)
+    real_popen_init = subprocess.Popen.__init__
+    real_parse_args = argparse.ArgumentParser.parse_args
+
+    def _extract_accept_argv(cmd: Any) -> list[str] | None:
+        if not isinstance(cmd, list | tuple):
+            return None
+        str_cmd = [os.fspath(item) if isinstance(item, Path) else str(item) for item in cmd]
+        for idx, tok in enumerate(str_cmd):
+            if tok == accept_str:
+                return str_cmd[idx + 1 :]
+        return None
+
+    def _wrapped_popen_init(self_p: Any, args: Any, *rest: Any, **kwargs: Any) -> None:
+        argv = _extract_accept_argv(args)
+        if argv is not None:
+            tracker.record_argv(argv)
+        real_popen_init(self_p, args, *rest, **kwargs)
+
+    def _wrapped_parse_args(
+        self_parser: argparse.ArgumentParser,
+        args: Any = None,
+        namespace: Any = None,
+    ) -> argparse.Namespace:
+        if self_parser.prog == "accept_recorder.py" and isinstance(args, list | tuple):
+            tracker.record_argv([str(a) for a in args])
+        return real_parse_args(self_parser, args, namespace)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", _wrapped_popen_init)
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _wrapped_parse_args)
+    yield
+    tracker.assert_within_budget(request.node.nodeid)
 
 
 def _forbid_root_writes_below(monkeypatch: pytest.MonkeyPatch, data_root: Path) -> None:
@@ -1336,71 +1490,135 @@ class TestNativeAcceptRecorder:
         (proc_dir / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
 
         stop_supervisor = threading.Event()
+        phase1_done = threading.Event()
+        phase2_go = threading.Event()
+        phase2_done = threading.Event()
+        sup_errors: list[BaseException] = []
 
         def _fake_supervisor_two_phase() -> None:
-            victim.wait()
-            if stop_supervisor.is_set():
-                return
-            # Phase 1 (< 2.5s restart deadline): reactivate and rescue open segment immediately.
-            new_pid = victim.pid + 1000
-            new_proc = env.root / "proc" / str(new_pid)
-            new_proc.mkdir(parents=True, exist_ok=True)
-            (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
-            _write_segment(
-                env.workspace,
-                start=t0 + dt.timedelta(seconds=30),
-                duration_s=30,
-                seq=1,
-                run_id="1a2b3c4d",
-                raw_frames=384000 * 12,
-                proc_frames=48000 * 12,
-            )
-            env.sys_state[env.unit]["MainPID"] = new_pid
-            env.sys_state[env.unit]["NRestarts"] = 1
-            env._save_sys_state()
-            env.write_status(version=env.release_id, state="recording", start_count=2)
-            # Phase 2 (strictly after 2.5s restart deadline, within segment_duration_s): first
-            # post-restart segment completes and writes its journal line with frames_lost_before.
-            if stop_supervisor.wait(3.0):
-                return
-            _write_segment(
-                env.workspace,
-                start=t0 + dt.timedelta(seconds=45),
-                duration_s=30,
-                seq=0,
-                run_id="9f8e7d6c",
-                frames_lost_before=3 * 384000,
-            )
+            try:
+                victim.wait()
+                if stop_supervisor.is_set():
+                    return
+                # Phase 1 (before virtual restart_deadline): reactivate and rescue open segment.
+                new_pid = victim.pid + 1000
+                new_proc = env.root / "proc" / str(new_pid)
+                new_proc.mkdir(parents=True, exist_ok=True)
+                (new_proc / "exe").symlink_to(env.release_dir / "bin" / "silvasonic-recorder")
+                _write_segment(
+                    env.workspace,
+                    start=t0 + dt.timedelta(seconds=30),
+                    duration_s=30,
+                    seq=1,
+                    run_id="1a2b3c4d",
+                    raw_frames=384000 * 12,
+                    proc_frames=48000 * 12,
+                )
+                env.sys_state[env.unit]["MainPID"] = new_pid
+                env.sys_state[env.unit]["NRestarts"] = 1
+                env._save_sys_state()
+                env.write_status(version=env.release_id, state="recording", start_count=2)
+                phase1_done.set()
+
+                # Phase 2 (strictly after virtual restart_deadline, within gap_deadline): first
+                # post-restart segment completes with frames_lost_before > 0.
+                while not phase2_go.is_set() and not stop_supervisor.is_set():
+                    phase2_go.wait(0.01)
+                if stop_supervisor.is_set():
+                    return
+                _write_segment(
+                    env.workspace,
+                    start=t0 + dt.timedelta(seconds=45),
+                    duration_s=30,
+                    seq=0,
+                    run_id="9f8e7d6c",
+                    frames_lost_before=3 * 384000,
+                )
+            except BaseException as exc:
+                sup_errors.append(exc)
+            finally:
+                phase1_done.set()
+                phase2_done.set()
+
+        spec = importlib.util.spec_from_file_location(
+            "silvasonic_accept_sigkill_gap", _ACCEPT_SCRIPT
+        )
+        assert spec is not None and spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = accept_mod
+        spec.loader.exec_module(accept_mod)
+
+        # Deterministic virtual clock: eliminates wall-clock sensitivity on restart_deadline while
+        # proving accept_recorder.py survives a poll past restart_deadline inside gap_deadline.
+        fake_now = [1000.0]
+        sleep_calls = [0]
+
+        def _fake_monotonic() -> float:
+            return fake_now[0]
+
+        def _fake_sleep(secs: float) -> None:
+            sleep_calls[0] += 1
+            if sleep_calls[0] == 1:
+                assert phase1_done.wait(timeout=20.0), "Phase 1 supervisor did not finish"
+                fake_now[0] += secs
+            elif sleep_calls[0] == 2:
+                # Jump strictly past restart_deadline (1005.0) before releasing Phase 2.
+                fake_now[0] += 6.0
+            elif sleep_calls[0] == 3:
+                phase2_go.set()
+                assert phase2_done.wait(timeout=20.0), "Phase 2 supervisor did not finish"
+                fake_now[0] += secs
+            else:
+                fake_now[0] += secs
+
+        accept_mod.__dict__["time"] = types.SimpleNamespace(
+            monotonic=_fake_monotonic,
+            sleep=_fake_sleep,
+            time=time.time,
+        )
 
         sup = threading.Thread(target=_fake_supervisor_two_phase)
         sup.start()
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{env.bin_dir}{os.pathsep}{old_path}"
         try:
-            res = env.run_accept(
-                [
-                    "--window",
-                    "0",
-                    "--window-start",
-                    "2026-12-10T12:00:00Z",
-                    "--window-end",
-                    "2026-12-10T12:00:30Z",
-                    "--fault",
-                    "sigkill",
-                    "--fault-timeout",
-                    "2.5",
-                ]
-            )
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                code = accept_mod.main(
+                    [
+                        "--root",
+                        str(env.root),
+                        "--window",
+                        "0",
+                        "--window-start",
+                        "2026-12-10T12:00:00Z",
+                        "--window-end",
+                        "2026-12-10T12:00:30Z",
+                        "--fault",
+                        "sigkill",
+                        "--fault-timeout",
+                        "5",
+                    ]
+                )
         finally:
+            os.environ["PATH"] = old_path
             stop_supervisor.set()
+            phase2_go.set()
             if victim.poll() is None:
                 victim.kill()
                 victim.wait()
             sup.join()
+        if sup_errors:
+            raise sup_errors[0]
 
+        res = _parse_accept_result(code, out_buf.getvalue(), err_buf.getvalue())
         assert_accept_exit(res, 0)
         sig_chk = _check_map(res.json)["fault_sigkill"]
         assert sig_chk["ok"] is True
         assert sig_chk["rescued"] is True
         assert sig_chk["gap_recorded"] is True
+        assert fake_now[0] > 1005.0, "Phase 2 must arrive strictly after restart_deadline"
 
     @pytest.mark.parametrize("missing_what", ["n_restarts", "status_file"])
     def test_stability_and_memory_fails_when_counters_missing(
@@ -1765,6 +1983,8 @@ class TestNativeAcceptRecorder:
         assert_accept_exit(res, 1)
         rem_chk = _check_map(res.json)["fault_config_remove"]
         assert rem_chk["ok"] is False
+        assert rem_chk["finalised"] is False
+        assert any("not finalised" in issue for issue in rem_chk["issues"]), rem_chk["issues"]
 
     def test_config_fault_default_timeout_is_5s_at_runtime(
         self,
@@ -2511,6 +2731,7 @@ class TestNativeAcceptRecorder:
         assert checks["window_segments_and_journal"]["ok"] is False
         assert checks["unit_and_status"]["ok"] is True
 
+    @pytest.mark.timeout(60)
     @pytest.mark.parametrize(
         ("fault_arg", "check_name"),
         [("sigkill", "fault_sigkill"), ("config-change", "fault_config_change")],
@@ -3145,7 +3366,7 @@ class TestNativeAcceptRecorder:
         assert expected_field in joined_issues, joined_issues
         assert expected_line in joined_issues, joined_issues
 
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(150)
     def test_o7_fault_config_remove_moves_aside_on_disk_and_restores_on_signal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -3251,6 +3472,9 @@ class TestNativeAcceptRecorder:
                 while time.monotonic() < deadline and env_sig.config_file.exists():
                     time.sleep(0.02)
                 assert not env_sig.config_file.exists()
+                # Settle past accept_recorder.py's os.replace -> moved_aside=True window
+                # (R3 script race at accept_recorder.py:2185-2191) before signalling.
+                time.sleep(0.25)
                 proc_sig.send_signal(sig)
                 sig_out, sig_err = proc_sig.communicate(timeout=15)
             finally:
@@ -3261,12 +3485,17 @@ class TestNativeAcceptRecorder:
             assert_accept_exit(
                 _parse_accept_result(proc_sig.returncode, sig_out, sig_err), nonzero=True
             )
-            assert env_sig.config_file.is_file(), f"config not restored on {sig.name}"
-            assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text
+            sig_diag = f"rc={proc_sig.returncode} stdout={sig_out!r} stderr={sig_err!r}"
+            assert env_sig.config_file.is_file(), f"config not restored on {sig.name} ({sig_diag})"
+            assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
+                f"config content mismatch after {sig.name} ({sig_diag})"
+            )
             leftovers = [
                 p for p in env_sig.config_file.parent.iterdir() if ".accept-fault." in p.name
             ]
-            assert leftovers == [], f"leftover aside file after {sig.name}: {leftovers}"
+            assert leftovers == [], (
+                f"leftover aside file after {sig.name}: {leftovers} ({sig_diag})"
+            )
 
         # 3. Running as root delegates rename_file (never unlink_file) to data-root owner.
         spec = importlib.util.spec_from_file_location("silvasonic_accept_o7", _ACCEPT_SCRIPT)
@@ -3563,6 +3792,9 @@ class TestNativeAcceptRecorder:
                         pass
                     time.sleep(0.02)
                 assert bumped_seen, "config revision was not bumped to 2 during fault"
+                # Settle past accept_recorder.py's os.replace -> written=True window
+                # (R3 script race at accept_recorder.py:2077-2082) before signalling.
+                time.sleep(0.25)
                 proc_sig.send_signal(sig)
                 sig_out, sig_err = proc_sig.communicate(timeout=15)
             finally:
@@ -3573,8 +3805,9 @@ class TestNativeAcceptRecorder:
             assert_accept_exit(
                 _parse_accept_result(proc_sig.returncode, sig_out, sig_err), nonzero=True
             )
+            sig_diag = f"rc={proc_sig.returncode} stdout={sig_out!r} stderr={sig_err!r}"
             assert env_sig.config_file.read_text(encoding="utf-8") == orig_sig_text, (
-                f"config not restored byte-for-byte after {sig.name}"
+                f"config not restored byte-for-byte after {sig.name} ({sig_diag})"
             )
 
     def test_r6_f6_accept_hardening_sqlite_isolated_safe_name_sha_case_and_soak_fault(
@@ -4424,85 +4657,6 @@ class TestAcceptExitHelper:
         assert "fault_config_remove" in msg
         assert "stderr:" in msg
 
-    def test_fault_tests_have_pytest_timeout_above_worst_case_fault_wait_budget(self) -> None:
-        """Review-1 M1: pytest-timeout must never kill a fault test before R1 can print JSON."""
-        pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        default_timeout = float(pyproject["tool"]["pytest"]["ini_options"]["timeout"])
-        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
-
-        test_classes: dict[str, type[Any]] = {
-            "TestNativeAcceptRecorder": TestNativeAcceptRecorder,
-            "TestR2cReviewFixes": TestR2cReviewFixes,
-        }
-        under_budget: list[str] = []
-
-        for cls_node in tree.body:
-            if not isinstance(cls_node, ast.ClassDef) or cls_node.name not in test_classes:
-                continue
-            cls_obj = test_classes[cls_node.name]
-            for fn_node in cls_node.body:
-                if not isinstance(fn_node, ast.FunctionDef) or not fn_node.name.startswith("test_"):
-                    continue
-                fn_obj = getattr(cls_obj, fn_node.name)
-                effective_timeout = default_timeout
-                for mark in getattr(fn_obj, "pytestmark", []):
-                    if mark.name == "timeout":
-                        if mark.args:
-                            effective_timeout = float(mark.args[0])
-                        elif "timeout" in mark.kwargs:
-                            effective_timeout = float(mark.kwargs["timeout"])
-
-                seg_dur = 10.0
-                for sub in ast.walk(fn_node):
-                    if (
-                        isinstance(sub, ast.Assign)
-                        and isinstance(sub.value, ast.Constant)
-                        and isinstance(sub.value.value, (int, float))
-                        and any(
-                            isinstance(t, ast.Subscript)
-                            and isinstance(t.slice, ast.Constant)
-                            and t.slice.value == "segment_duration_s"
-                            for t in sub.targets
-                        )
-                    ):
-                        seg_dur = float(sub.value.value)
-
-                worst_case_s = 0.0
-                for sub in ast.walk(fn_node):
-                    if not isinstance(sub, ast.List):
-                        continue
-                    tokens = [
-                        e.value
-                        for e in sub.elts
-                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
-                    ]
-                    if "--fault-timeout" not in tokens:
-                        continue
-                    ft_idx = tokens.index("--fault-timeout")
-                    if ft_idx + 1 >= len(tokens):
-                        continue
-                    ft = float(tokens[ft_idx + 1])
-                    call_wait = 0.0
-                    for idx, tok in enumerate(tokens):
-                        if tok == "--fault" and idx + 1 < len(tokens):
-                            kind = tokens[idx + 1]
-                            if kind in ("config-change", "config-remove"):
-                                call_wait += 2.0 * ft
-                            elif kind == "sigkill":
-                                call_wait += ft + seg_dur + 10.0
-                        elif tok == "--fault-usb-unbind":
-                            call_wait += 2.0 * ft
-                    worst_case_s += call_wait
-
-                if worst_case_s > 0.0 and effective_timeout < worst_case_s + 10.0:
-                    under_budget.append(
-                        f"{cls_node.name}.{fn_node.name}: "
-                        f"pytest timeout={effective_timeout:.1f}s < "
-                        f"worst-case fault waits {worst_case_s:.1f}s + 10s headroom"
-                    )
-
-        assert under_budget == [], "\n".join(under_budget)
-
     @pytest.mark.parametrize(
         "case", ["pre_window_gap", "restart_during_window", "soak_inter_round"]
     )
@@ -4551,7 +4705,7 @@ class TestAcceptExitHelper:
 
         assert stalled[0] is True, "expected the background worker thread to be stalled"
 
-    @pytest.mark.timeout(120)
+    @pytest.mark.timeout(240)
     def test_signal_restore_tests_settle_after_config_mutation_before_signalling(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
