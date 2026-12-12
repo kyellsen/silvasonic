@@ -838,6 +838,30 @@ class TestReleaseBytecode:
                 workers=1,
             )
 
+    def test_compile_release_bytecode_forwards_tmpdir_to_compileall(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release_dir, _stdlib_dir, _site_packages = _make_synthetic_release_tree(tmp_path)
+        custom_tmp = tmp_path / "custom-tmp"
+        custom_tmp.mkdir()
+        monkeypatch.setenv("TMPDIR", str(custom_tmp))
+
+        seen_env: dict[str, str] = {}
+
+        def fake_run(
+            cmd: list[str], *, env: dict[str, str], **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            seen_env.update(env)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(build_venv.subprocess, "run", fake_run)
+        build_venv.compile_release_bytecode(
+            release_dir,
+            python_executable=Path(sys.executable),
+            workers=0,
+        )
+        assert seen_env.get("TMPDIR") == str(custom_tmp)
+
     def test_verify_release_bytecode_handles_namespace_packages_and_unwitnessed_trace(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
