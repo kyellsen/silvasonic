@@ -1629,6 +1629,38 @@
             (silvasonic_network_helper_unit_removed is changed)
             or (silvasonic_network_helper_dropin_removed is changed)
 
+    # Stopping an older unit that still declared RuntimeDirectory=silvasonic
+    # deletes /run/silvasonic after install.py created it. Re-apply the native
+    # tmpfiles entry before starting the stack whenever the shared runtime
+    # directory is absent or root-owned so both container bind mounts and
+    # native Recorder ReadWritePaths exist without needing a reboot.
+    - name: Ensure the shared runtime directory exists before starting the stack
+      when: silvasonic_has_native_recorder | bool
+      block:
+        - name: Check whether the native tmpfiles entry is installed
+          ansible.builtin.stat:
+            path: /etc/tmpfiles.d/silvasonic.conf
+          register: silvasonic_tmpfiles_before_start
+
+        - name: Check whether the shared runtime directory exists
+          ansible.builtin.stat:
+            path: "{{ silvasonic_runtime_path }}"
+          register: silvasonic_runtime_dir_before_start
+
+        - name: Recreate the shared runtime directory from tmpfiles if absent
+          become: true
+          ansible.builtin.command:
+            argv:
+              - systemd-tmpfiles
+              - --create
+              - /etc/tmpfiles.d/silvasonic.conf
+          when:
+            - silvasonic_tmpfiles_before_start.stat.exists
+            - >-
+              (not silvasonic_runtime_dir_before_start.stat.exists)
+              or ((silvasonic_runtime_dir_before_start.stat.uid | default(0)) != (ansible_facts['user_uid'] | int))
+          changed_when: true
+
     # --- Start --------------------------------------------------------------
 
     # The compose file and the Controller ask for :latest.
