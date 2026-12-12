@@ -60,8 +60,7 @@ def parse_trusted_proxies(value: str) -> tuple[TrustedProxyNetwork, ...]:
             networks.append(ipaddress.ip_network(entry, strict=True))
         except ValueError:
             raise ValueError(
-                f"SILVASONIC_API_TRUSTED_PROXIES entry {entry!r} is not a valid IP address "
-                "or CIDR network."
+                "SILVASONIC_API_TRUSTED_PROXIES contains an invalid IP address or CIDR network."
             ) from None
     return tuple(networks)
 

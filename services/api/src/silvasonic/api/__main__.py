@@ -1,9 +1,12 @@
 """Entry point: ``python -m silvasonic.api`` serves the Station API with Uvicorn."""
 
+import json
 import logging
+import os
 import socket
 import sys
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import uvicorn
 from pydantic import ValidationError
@@ -83,18 +86,50 @@ class StationServer(uvicorn.Server):
         await super().shutdown(sockets)
 
 
-def _format_settings_error(exc: ValidationError) -> str:
-    """Format a startup configuration error naming the SILVASONIC_* setting without a traceback."""
-    parts: list[str] = []
-    for err in exc.errors():
+def _is_dev_mode() -> bool:
+    """Mirror ``silvasonic.core.logging``'s ``SILVASONIC_DEVELOPMENT_MODE`` check."""
+    return os.environ.get("SILVASONIC_DEVELOPMENT_MODE", "True").lower() in ("true", "1", "yes")
+
+
+def _settings_error_fields(exc: ValidationError) -> list[dict[str, str]]:
+    """Extract failing ``SILVASONIC_*`` field names and messages without setting values."""
+    items: list[dict[str, str]] = []
+    for err in exc.errors(include_input=False, include_url=False):
         loc = ".".join(str(part) for part in err.get("loc", ()))
-        env_name = f"SILVASONIC_{loc}" if loc and not loc.startswith("SILVASONIC_") else loc
-        msg = str(err.get("msg", "invalid value"))
-        if env_name and env_name not in msg:
-            parts.append(f"{env_name}: {msg}")
+        field = f"SILVASONIC_{loc}" if loc and not loc.startswith("SILVASONIC_") else loc
+        msg = str(err.get("msg", "invalid value")).removeprefix("Value error, ")
+        items.append({"field": field or "SILVASONIC_SETTINGS", "message": msg})
+    return items or [{"field": "SILVASONIC_SETTINGS", "message": "invalid configuration"}]
+
+
+def _format_settings_error(errors: list[dict[str, str]]) -> str:
+    """Format startup configuration errors in dev mode without echoing setting values."""
+    parts: list[str] = []
+    for item in errors:
+        field = item["field"]
+        msg = item["message"]
+        if field and field not in msg:
+            parts.append(f"{field}: {msg}")
         else:
             parts.append(msg)
-    return "; ".join(parts) or str(exc)
+    return "; ".join(parts)
+
+
+def _emit_settings_error(exc: ValidationError) -> None:
+    """Report a startup configuration failure on stderr (pure JSON when dev mode is off)."""
+    errors = _settings_error_fields(exc)
+    if _is_dev_mode():
+        print(f"Invalid API configuration: {_format_settings_error(errors)}", file=sys.stderr)
+        return
+    payload = {
+        "event": "api.invalid_configuration",
+        "level": "error",
+        "logger": "silvasonic.api",
+        "service": SERVICE_NAME,
+        "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "errors": errors,
+    }
+    print(json.dumps(payload), file=sys.stderr)
 
 
 def main() -> None:
@@ -102,7 +137,7 @@ def main() -> None:
     try:
         settings = ApiSettings()
     except ValidationError as exc:
-        print(f"Invalid API configuration: {_format_settings_error(exc)}", file=sys.stderr)
+        _emit_settings_error(exc)
         sys.exit(STARTUP_FAILURE)
     configure_uvicorn_logging()
     app = create_app(settings)
